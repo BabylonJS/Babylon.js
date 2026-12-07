@@ -1051,6 +1051,175 @@ describe("GUI and a pointer up whose press was canceled", () => {
             }
         });
 
+        it("keeps outer pickless XR hover-out separate from a nested manual pointer-out so the outer held control stays down until its own up", () => {
+            const manager = new GUI3DManager(scene);
+            try {
+                const layer = manager.utilityLayer!;
+                const meshA = createBox("nestedOutOuter", layer.utilityLayerScene);
+                const meshB = createBox("nestedOutInner", layer.utilityLayerScene);
+                meshB.position.x = 4;
+                meshA.computeWorldMatrix(true);
+                meshB.computeWorldMatrix(true);
+
+                const buttonA = new MeshButton3D(meshA, "buttonA");
+                const buttonB = new MeshButton3D(meshB, "buttonB");
+                manager.addControl(buttonA);
+                manager.addControl(buttonB);
+
+                const pickA = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const pickB = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const outerPointer = { pointerId: 316, pointerType: "xr" };
+                const innerPointer = { pointerId: 317, pointerType: "xr" };
+                const xrOwner = { kind: "xr-controller" };
+                const xrSession = { kind: "xr-session" };
+
+                const outA = vi.fn();
+                const upA = vi.fn();
+                const upB = vi.fn();
+                buttonA.onPointerOutObservable.add(outA);
+                buttonA.onPointerUpObservable.add(upA);
+                buttonB.onPointerUpObservable.add(upB);
+
+                scene._inputManager._simulatePointerMove(pickA, outerPointer, xrOwner, xrSession);
+                scene.simulatePointerDown(pickA, outerPointer);
+                scene.simulatePointerMove(pickB, innerPointer);
+                scene.simulatePointerDown(pickB, innerPointer);
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+                expect((manager as any)._lastControlDown[innerPointer.pointerId]).toBe(buttonB);
+
+                // Earlier public observer fires a nested manual pointer-out for a different pointer ID
+                layer.onPointerOutObservable.add(
+                    (pointerId) => {
+                        if (pointerId === outerPointer.pointerId) {
+                            layer.onPointerOutObservable.notifyObservers(innerPointer.pointerId);
+                        }
+                    },
+                    -1,
+                    true
+                );
+
+                scene._inputManager._simulatePointerOut(outerPointer.pointerId, xrOwner);
+
+                // Inner manual pointer-out released buttonB; outer pickless XR exit retired hover only and kept buttonA held
+                expect(upB).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[innerPointer.pointerId]).toBeUndefined();
+                expect(outA).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlOver[outerPointer.pointerId]).toBeUndefined();
+                expect(upA).not.toHaveBeenCalled();
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+
+                // Outer pointer's own pointer-up releases buttonA normally
+                scene.simulatePointerUp(pickA, outerPointer);
+                expect(upA).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBeUndefined();
+            } finally {
+                manager.dispose();
+            }
+        });
+
+        it("keeps outer manual and canceled pointer-outs intact across nested pickless or manual notifications", () => {
+            const manager = new GUI3DManager(scene);
+            try {
+                const layer = manager.utilityLayer!;
+                const meshA = createBox("reverseOutOuter", layer.utilityLayerScene);
+                const meshB = createBox("reverseOutInner", layer.utilityLayerScene);
+                meshB.position.x = 4;
+                meshA.computeWorldMatrix(true);
+                meshB.computeWorldMatrix(true);
+
+                const buttonA = new MeshButton3D(meshA, "buttonA");
+                const buttonB = new MeshButton3D(meshB, "buttonB");
+                manager.addControl(buttonA);
+                manager.addControl(buttonB);
+
+                const pickA = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const pickB = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const outerPointer = { pointerId: 318, pointerType: "xr" };
+                const innerPointer = { pointerId: 319, pointerType: "xr" };
+                const xrOwner = { kind: "xr-controller" };
+                const xrSession = { kind: "xr-session" };
+
+                const upA = vi.fn();
+                const clickA = vi.fn();
+                const upB = vi.fn();
+                buttonA.onPointerUpObservable.add(upA);
+                buttonA.onPointerClickObservable.add(clickA);
+                buttonB.onPointerUpObservable.add(upB);
+
+                // Part 1: outer manual out (even with target = layer) with nested pickless XR exit
+                scene.simulatePointerMove(pickA, outerPointer);
+                scene.simulatePointerDown(pickA, outerPointer);
+                scene._inputManager._simulatePointerMove(pickB, innerPointer, xrOwner, xrSession);
+                scene.simulatePointerDown(pickB, innerPointer);
+
+                const reverseObs = layer.onPointerOutObservable.add(
+                    (pointerId) => {
+                        if (pointerId === outerPointer.pointerId) {
+                            scene._inputManager._simulatePointerOut(innerPointer.pointerId, xrOwner);
+                        }
+                    },
+                    -1,
+                    true
+                );
+
+                layer.onPointerOutObservable.notifyObservers(outerPointer.pointerId, -1, layer);
+
+                expect(upA).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBeUndefined();
+                expect(upB).not.toHaveBeenCalled();
+                expect((manager as any)._lastControlDown[innerPointer.pointerId]).toBe(buttonB);
+
+                layer.onPointerOutObservable.remove(reverseObs);
+                scene.simulatePointerUp(pickB, innerPointer);
+                expect(upB).toHaveBeenCalledTimes(1);
+
+                // Part 2: outer canceled press pointer-out with nested manual out must preserve eventState.userInfo (_pressCanceled)
+                const mainBox = createBox("mainOccluder", scene);
+                mainBox.position.x = -4;
+                mainBox.computeWorldMatrix(true);
+                const mainPick = scene.pickWithRay(new Ray(new Vector3(-4, 0, -5), new Vector3(0, 0, 1), 100))!;
+                expect(mainPick.pickedMesh).toBe(mainBox);
+
+                const coHolder = { pointerId: 320, pointerType: "xr" };
+                scene.simulatePointerMove(pickA, outerPointer);
+                scene.simulatePointerDown(pickA, outerPointer);
+                scene.simulatePointerMove(pickA, coHolder);
+                scene.simulatePointerDown(pickA, coHolder);
+                scene.simulatePointerMove(pickB, innerPointer);
+                scene.simulatePointerDown(pickB, innerPointer);
+                expect((buttonA as any)._downCount).toBe(2);
+
+                let outerUserInfoAfterNested: unknown = null;
+                layer.onPointerOutObservable.add(
+                    (pointerId) => {
+                        if (pointerId === outerPointer.pointerId) {
+                            layer.onPointerOutObservable.notifyObservers(innerPointer.pointerId);
+                        }
+                    },
+                    -1,
+                    true
+                );
+                layer.onPointerOutObservable.add((pointerId, eventState) => {
+                    if (pointerId === outerPointer.pointerId) {
+                        outerUserInfoAfterNested = eventState.userInfo;
+                    }
+                });
+
+                scene._inputManager._simulatePointerCancel(mainPick, outerPointer);
+
+                expect(upB).toHaveBeenCalledTimes(2);
+                expect((manager as any)._lastControlDown[innerPointer.pointerId]).toBeUndefined();
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBeUndefined();
+                // _cancelPointerDown decrements only outerPointer, leaving coHolder's press intact (forcePointerUp would clear _downCount to 0)
+                expect((buttonA as any)._downCount).toBe(1);
+                expect((manager as any)._lastControlDown[coHolder.pointerId]).toBe(buttonA);
+                expect((outerUserInfoAfterNested as any)?.event?._pressCanceled).toBe(true);
+                expect(clickA).not.toHaveBeenCalled();
+            } finally {
+                manager.dispose();
+            }
+        });
+
         it("delivers pickless GUI3D pointer-out once so a synchronous replacement move and press onto another control stays intact", () => {
             const manager = new GUI3DManager(scene);
             const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
