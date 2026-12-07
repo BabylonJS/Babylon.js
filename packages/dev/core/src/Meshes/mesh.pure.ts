@@ -139,6 +139,10 @@ class _InstanceDataStorage {
     public masterMeshPreviousWorldMatrix: Nullable<Matrix>;
     /** @internal */
     public engine: AbstractEngine;
+    /** @internal */
+    public userInstancedBuffersStorage: any = undefined;
+    /** @internal */
+    public edgesShareWithInstances: any = undefined;
 }
 
 /**
@@ -183,6 +187,12 @@ class _ThinInstanceDataStorage {
     public worldMatrices: Nullable<Matrix[]> = null;
     /** @internal */
     public masterMeshPreviousWorldMatrix: Nullable<Matrix>;
+    /** @internal */
+    public userBuffersStorage: any = undefined;
+    /** @internal */
+    public enablePicking: any = undefined;
+    /** @internal */
+    public allowAutomaticStaticBufferRecreation: any = undefined;
 }
 
 /**
@@ -194,6 +204,7 @@ class _InternalMeshDataInfo {
     public _onBeforeBindObservable: Nullable<Observable<Mesh>>;
     public _onAfterRenderObservable: Nullable<Observable<Mesh>>;
     public _onBeforeDrawObservable: Nullable<Observable<Mesh>>;
+    public _onBeforeDrawObserver: Nullable<Observer<Mesh>> = null;
     public _onBetweenPassObservable: Nullable<Observable<SubMesh>>;
 
     public _areNormalsFrozen: boolean = false; // Will be used by ribbons mainly
@@ -464,16 +475,14 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return this._internalMeshDataInfo._onBeforeDrawObservable;
     }
 
-    private _onBeforeDrawObserver: Nullable<Observer<Mesh>>;
-
     /**
      * Sets a callback to call before drawing the mesh. It is recommended to use onBeforeDrawObservable instead
      */
     public set onBeforeDraw(callback: () => void) {
-        if (this._onBeforeDrawObserver) {
-            this.onBeforeDrawObservable.remove(this._onBeforeDrawObserver);
+        if (this._internalMeshDataInfo._onBeforeDrawObserver) {
+            this.onBeforeDrawObservable.remove(this._internalMeshDataInfo._onBeforeDrawObserver);
         }
-        this._onBeforeDrawObserver = this.onBeforeDrawObservable.add(callback);
+        this._internalMeshDataInfo._onBeforeDrawObserver = this.onBeforeDrawObservable.add(callback);
     }
 
     /** {@inheritDoc} */
@@ -544,7 +553,75 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     public _instanceDataStorage: _InstanceDataStorage;
 
     /** @internal */
+    public get _userInstancedBuffersStorage(): {
+        /** @internal */
+        data: { [key: string]: Float32Array };
+        /** @internal */
+        sizes: { [key: string]: number };
+        /** @internal */
+        vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
+        /** @internal */
+        strides: { [key: string]: number };
+        /** @internal */
+        vertexArrayObjects?: { [key: string]: WebGLVertexArrayObject };
+        /** @internal */
+        renderPasses?: {
+            [renderPassId: number]: { [kind: string]: Nullable<VertexBuffer> };
+        };
+    } {
+        return this._instanceDataStorage.userInstancedBuffersStorage;
+    }
+
+    /** @internal */
+    public set _userInstancedBuffersStorage(value: {
+        /** @internal */
+        data: { [key: string]: Float32Array };
+        /** @internal */
+        sizes: { [key: string]: number };
+        /** @internal */
+        vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
+        /** @internal */
+        strides: { [key: string]: number };
+        /** @internal */
+        vertexArrayObjects?: { [key: string]: WebGLVertexArrayObject };
+        /** @internal */
+        renderPasses?: {
+            [renderPassId: number]: { [kind: string]: Nullable<VertexBuffer> };
+        };
+    }) {
+        this._instanceDataStorage.userInstancedBuffersStorage = value;
+    }
+
+    /** @internal */
     public _thinInstanceDataStorage = new _ThinInstanceDataStorage();
+
+    /** @internal */
+    public get _userThinInstanceBuffersStorage(): {
+        /** @internal */
+        data: { [key: string]: Float32Array };
+        /** @internal */
+        sizes: { [key: string]: number };
+        /** @internal */
+        vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
+        /** @internal */
+        strides: { [key: string]: number };
+    } {
+        return this._thinInstanceDataStorage.userBuffersStorage;
+    }
+
+    /** @internal */
+    public set _userThinInstanceBuffersStorage(value: {
+        /** @internal */
+        data: { [key: string]: Float32Array };
+        /** @internal */
+        sizes: { [key: string]: number };
+        /** @internal */
+        vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
+        /** @internal */
+        strides: { [key: string]: number };
+    }) {
+        this._thinInstanceDataStorage.userBuffersStorage = value;
+    }
 
     /** @internal */
     public _shouldGenerateFlatShading: boolean = false;
@@ -804,7 +881,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         } else {
             this.metadata = source.metadata;
         }
-        this._internalMetadata = source._internalMetadata;
+        if (source._internalMetadata !== undefined) {
+            this._internalMetadata = source._internalMetadata;
+        }
         this.meshBlendingTag = source.meshBlendingTag;
 
         // Tags
@@ -984,15 +1063,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             parent = parentOrOptions as Nullable<Node>;
         }
 
-        if (source) {
-            this._copySource(source, doNotCloneChildren, clonePhysicsImpostor, cloneThinInstances);
-        }
-
-        // Parent
-        if (parent !== null) {
-            this.parent = parent;
-        }
-
         this._instanceDataStorage.hardwareInstancedRendering = this.getEngine().getCaps().instancedArrays;
 
         this._internalMeshDataInfo._onMeshReadyObserverAdded = (observer: Observer<Mesh>) => {
@@ -1015,6 +1085,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         };
 
         this.onMeshReadyObservable = new Observable(this._internalMeshDataInfo._onMeshReadyObserverAdded);
+
+        if (source) {
+            this._copySource(source, doNotCloneChildren, clonePhysicsImpostor, cloneThinInstances);
+        }
+
+        // Parent
+        if (parent !== null) {
+            this.parent = parent;
+        }
 
         if (source) {
             source.onClonedObservable.notifyObservers(this);

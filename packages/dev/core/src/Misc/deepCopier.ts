@@ -71,6 +71,10 @@ export class DeepCopier {
                 continue;
             }
 
+            if (sourceValue === undefined && destination[prop] === undefined) {
+                continue;
+            }
+
             try {
                 if (typeOfSourceValue === "object") {
                     if (sourceValue instanceof Uint8Array) {

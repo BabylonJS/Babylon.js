@@ -186,6 +186,28 @@ export function RegisterThinInstanceMesh(): void {
     }
     _Registered = true;
 
+    Object.defineProperty(Mesh.prototype, "thinInstanceEnablePicking", {
+        get: function (this: Mesh) {
+            return this._thinInstanceDataStorage.enablePicking;
+        },
+        set: function (this: Mesh, value: boolean) {
+            this._thinInstanceDataStorage.enablePicking = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+
+    Object.defineProperty(Mesh.prototype, "thinInstanceAllowAutomaticStaticBufferRecreation", {
+        get: function (this: Mesh) {
+            return this._thinInstanceDataStorage.allowAutomaticStaticBufferRecreation;
+        },
+        set: function (this: Mesh, value: boolean) {
+            this._thinInstanceDataStorage.allowAutomaticStaticBufferRecreation = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+
     Mesh.prototype.thinInstanceAdd = function (matrix: DeepImmutableObject<Matrix> | Array<DeepImmutableObject<Matrix>>, refresh: boolean = true): number {
         if (!this.getScene().getEngine().getCaps().instancedArrays) {
             Logger.Error("Thin Instances are not supported on this device as Instanced Array extension not supported");

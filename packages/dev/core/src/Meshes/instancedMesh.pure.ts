@@ -25,15 +25,15 @@ import { RegisterClass } from "../Misc/typeStore";
  */
 export class InstancedMesh extends AbstractMesh {
     private _sourceMesh: Mesh;
-    private _currentLOD: Mesh;
-    private _billboardWorldMatrix: Matrix;
+    private _currentLOD: Nullable<Mesh> = null;
+    private _billboardWorldMatrix: Nullable<Matrix> = null;
 
     /** @internal */
     public _indexInSourceMeshInstanceArray = -1;
     /** @internal */
     public _distanceToCamera: number = 0;
     /** @internal */
-    public _previousWorldMatrix: Nullable<Matrix>;
+    public _previousWorldMatrix: Nullable<Matrix> = null;
 
     /**
      * Creates a new InstancedMesh object from the mesh source.
@@ -497,14 +497,16 @@ export class InstancedMesh extends AbstractMesh {
         }
 
         const sourceMeshLODLevels = this.sourceMesh.getLODLevels();
+        let lod: Mesh;
         if (!sourceMeshLODLevels || sourceMeshLODLevels.length === 0) {
-            this._currentLOD = this.sourceMesh;
+            lod = this.sourceMesh;
         } else {
             const boundingInfo = this.getBoundingInfo();
-            this._currentLOD = <Mesh>this.sourceMesh.getLOD(camera, boundingInfo.boundingSphere);
+            lod = <Mesh>this.sourceMesh.getLOD(camera, boundingInfo.boundingSphere);
         }
+        this._currentLOD = lod;
 
-        return this._currentLOD;
+        return lod;
     }
 
     /**
@@ -677,6 +679,28 @@ export function RegisterInstancedMesh(): void {
         return;
     }
     _Registered = true;
+
+    Object.defineProperty(AbstractMesh.prototype, "instancedBuffers", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._instancedBuffers;
+        },
+        set: function (this: AbstractMesh, value: { [key: string]: any }) {
+            this._internalAbstractMeshDataInfo._instancedBuffers = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+
+    Object.defineProperty(Mesh.prototype, "edgesShareWithInstances", {
+        get: function (this: Mesh) {
+            return this._instanceDataStorage.edgesShareWithInstances;
+        },
+        set: function (this: Mesh, value: boolean) {
+            this._instanceDataStorage.edgesShareWithInstances = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
 
     Mesh._instancedMeshFactory = (name: string, mesh: Mesh): InstancedMesh => {
         const instance = new InstancedMesh(name, mesh);

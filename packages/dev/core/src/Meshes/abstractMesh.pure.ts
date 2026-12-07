@@ -359,6 +359,7 @@ class _InternalAbstractMeshDataInfo {
      * null for its own
      */
     public _pipelineWaitOwner: Nullable<_InternalAbstractMeshDataInfo> = null;
+    public _instancedBuffers: any = undefined;
 }
 
 /**

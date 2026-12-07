@@ -1,5 +1,5 @@
-import { type VertexBuffer } from "../Buffers/buffer";
-import { type Nullable } from "../types";
+export {};
+
 declare module "./mesh.pure" {
     /** @internal */
     // eslint-disable-next-line @typescript-eslint/naming-convention
@@ -21,24 +21,6 @@ declare module "./mesh.pure" {
          * true to use the edge renderer for all instances of this mesh
          */
         edgesShareWithInstances: boolean;
-
-        /** @internal */
-        _userInstancedBuffersStorage: {
-            /** @internal */
-            data: { [key: string]: Float32Array };
-            /** @internal */
-            sizes: { [key: string]: number };
-            /** @internal */
-            vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
-            /** @internal */
-            strides: { [key: string]: number };
-            /** @internal */
-            vertexArrayObjects?: { [key: string]: WebGLVertexArrayObject };
-            /** @internal */
-            renderPasses?: {
-                [renderPassId: number]: { [kind: string]: Nullable<VertexBuffer> };
-            };
-        };
     }
 }
 declare module "./abstractMesh.pure" {
