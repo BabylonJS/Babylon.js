@@ -27,7 +27,9 @@ function Setup(options: { webgpuSupported?: boolean; webgpuFails?: boolean } = {
     const webgpuEngine = {
         ...webglEngine,
         webGLVersion: undefined,
-        dispose: vi.fn(() => events.push("webgpu.dispose")),
+        dispose: vi.fn(() => {
+            events.push("webgpu.dispose");
+        }),
         initAsync: vi.fn(async () => {
             if (options.webgpuFails) {
                 throw new Error("WebGPU initialization failed");

@@ -72,7 +72,7 @@ describe("classic Playground snapshot", () => {
     });
 
     it("does not require Cannon for non-Babylon SceneLoader assets", () => {
-        const snapshot = CreateClassicSnapshot(Document(), 'BABYLON.SceneLoader.Append("", "scene.glb", scene);');
+        const snapshot = CreateClassicSnapshot(Document(), 'BABYLON.SceneLoader.Append("", "cannon.glb", scene);');
 
         expect(snapshot.modules["index.js"]).not.toContain("cannon.js");
     });
