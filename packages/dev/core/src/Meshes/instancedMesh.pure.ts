@@ -25,8 +25,7 @@ import { RegisterClass } from "../Misc/typeStore";
  */
 export class InstancedMesh extends AbstractMesh {
     private _sourceMesh: Mesh;
-    /** @internal */
-    public _currentLOD: Mesh;
+    private _currentLOD: Mesh;
     private _billboardWorldMatrix: Matrix;
 
     /** @internal */
@@ -416,31 +415,32 @@ export class InstancedMesh extends AbstractMesh {
     /**
      * @internal
      */
-    public override _activate(renderId: number, intermediateRendering: boolean): boolean {
-        super._activate(renderId, intermediateRendering);
+    public override _activate(renderId: number, intermediateRendering: boolean, lodMesh?: Nullable<AbstractMesh>): boolean {
+        super._activate(renderId, intermediateRendering, lodMesh);
 
         if (!this._sourceMesh.subMeshes) {
             Logger.Warn("Instances should only be created for meshes with geometry.");
         }
 
-        if (this._currentLOD) {
-            const differentSign = this._currentLOD._getWorldMatrixDeterminant() >= 0 !== this._getWorldMatrixDeterminant() >= 0;
+        const currentLOD = lodMesh && !lodMesh.isAnInstance ? (lodMesh as Mesh) : this._currentLOD;
+        if (currentLOD) {
+            const differentSign = currentLOD._getWorldMatrixDeterminant() >= 0 !== this._getWorldMatrixDeterminant() >= 0;
             if (differentSign) {
                 this._internalAbstractMeshDataInfo._actAsRegularMesh = true;
                 return true;
             }
             this._internalAbstractMeshDataInfo._actAsRegularMesh = false;
 
-            this._currentLOD._registerInstanceForRenderId(this, renderId);
+            currentLOD._registerInstanceForRenderId(this, renderId);
 
             if (intermediateRendering) {
-                if (!this._currentLOD._internalAbstractMeshDataInfo._isActiveIntermediate) {
-                    this._currentLOD._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = true;
+                if (!currentLOD._internalAbstractMeshDataInfo._isActiveIntermediate) {
+                    currentLOD._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = true;
                     return true;
                 }
             } else {
-                if (!this._currentLOD._internalAbstractMeshDataInfo._isActive) {
-                    this._currentLOD._internalAbstractMeshDataInfo._onlyForInstances = true;
+                if (!currentLOD._internalAbstractMeshDataInfo._isActive) {
+                    currentLOD._internalAbstractMeshDataInfo._onlyForInstances = true;
                     return true;
                 }
             }

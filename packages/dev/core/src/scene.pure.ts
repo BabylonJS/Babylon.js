@@ -5086,17 +5086,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     const lodEntry = frozenRendered ? null : mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
                     let meshToRender = frozenRendered ?? lodEntry?.[0] ?? mesh;
 
-                    if (mesh.isAnInstance && meshToRender !== mesh && !meshToRender.isAnInstance) {
-                        (mesh as InstancedMesh)._currentLOD = meshToRender as Mesh;
+                    if (!mesh.isAnInstance || meshToRender === mesh) {
+                        mesh._preActivate();
                     }
-
-                    mesh._preActivate();
                     if (meshToRender !== mesh) {
                         meshToRender._preActivate();
                         meshToRender._activate(this._renderId, false);
                     }
 
-                    if (mesh._activate(this._renderId, false)) {
+                    if (mesh._activate(this._renderId, false, meshToRender !== mesh ? meshToRender : undefined)) {
                         if (!mesh.isAnInstance) {
                             meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
                         } else if (mesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
@@ -5233,7 +5231,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     meshToRender.computeWorldMatrix();
                 }
 
-                mesh._preActivate();
+                if (mesh.isAnInstance && meshToRender !== mesh) {
+                    meshToRender._preActivate();
+                } else {
+                    mesh._preActivate();
+                }
 
                 if (
                     mesh.isVisible &&
@@ -5255,7 +5257,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                         step.action(mesh);
                     }
 
-                    if (mesh._activate(this._renderId, false)) {
+                    if (mesh._activate(this._renderId, false, meshToRender !== mesh ? meshToRender : undefined)) {
                         if (!mesh.isAnInstance) {
                             meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
                         } else {

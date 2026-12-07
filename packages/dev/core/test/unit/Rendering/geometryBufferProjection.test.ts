@@ -2568,8 +2568,6 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             camera1.setTarget(Vector3.Zero());
             const camera2 = new FreeCamera("lodFreezeCam2", new Vector3(5, 0, -3), scene);
             camera2.setTarget(new Vector3(5, 0, 0));
-            const rttCamera = new FreeCamera("lodFreezeRttCam", new Vector3(5, 0, -3), scene);
-            rttCamera.setTarget(new Vector3(5, 0, 0));
 
             const outputTarget = new RenderTargetTexture("lodFreezeOutput", 64, scene);
             camera2.outputRenderTarget = outputTarget;
@@ -2587,9 +2585,15 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             const inst = sourceMesh.createInstance("lodFreezeInst");
             inst.position.set(5, 0, 0);
 
+            // rtt1 (on camera1) uses near camera2, populating camera2's same-frame LOD cache with sourceMesh.
+            // rtt2 (on camera2) runs AFTER camera2's frozen color pass rebuild and hits camera2's cached LOD entry.
             const rtt = new RenderTargetTexture("lodFreezeRtt", 64, scene);
-            rtt.activeCamera = rttCamera;
+            rtt.activeCamera = camera2;
             rtt.renderList = [inst];
+
+            const rtt2 = new RenderTargetTexture("lodFreezeRtt2", 64, scene);
+            rtt2.activeCamera = camera2;
+            rtt2.renderList = [inst];
 
             scene.activeCamera = camera1;
             await vi.waitFor(() => expect(scene.isReady()).toBe(true));
@@ -2607,19 +2611,43 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             );
             expect(frozen).toBe(true);
 
-            // Attach the close-range RTT to camera1 so it flips inst._currentLOD to sourceMesh before camera2's pass rebuild.
             camera1.customRenderTargets.push(rtt);
+            camera2.customRenderTargets.push(rtt2);
+
             let lodAfterRtt: unknown = null;
             rtt.onAfterRenderObservable.add(() => {
                 lodAfterRtt = (inst as any)._currentLOD;
             });
 
+            let camera2GetLodCalls = 0;
+            const origGetLOD = inst.getLOD;
+            vi.spyOn(inst, "getLOD").mockImplementation((cam) => {
+                if (cam === camera2) {
+                    camera2GetLodCalls++;
+                }
+                return origGetLOD.call(inst, cam);
+            });
+
             const camera2LodBatches: Array<{ hardwareInstanced: boolean; renderSelf: boolean; instanceCount: number }> = [];
-            const origGetInstancesRenderList = lodMesh._getInstancesRenderList;
+            const origLodGetInstancesRenderList = lodMesh._getInstancesRenderList;
             vi.spyOn(lodMesh, "_getInstancesRenderList").mockImplementation((subMeshId, isReplacementMode) => {
-                const batch = origGetInstancesRenderList.call(lodMesh, subMeshId, isReplacementMode);
+                const batch = origLodGetInstancesRenderList.call(lodMesh, subMeshId, isReplacementMode);
                 if (engine.currentRenderPassId === outputTarget.renderPassId) {
                     camera2LodBatches.push({
+                        hardwareInstanced: !!batch.hardwareInstancedRendering[subMeshId],
+                        renderSelf: !!batch.renderSelf[subMeshId],
+                        instanceCount: batch.visibleInstances[subMeshId]?.length ?? 0,
+                    });
+                }
+                return batch;
+            });
+
+            const rtt2SourceBatches: Array<{ hardwareInstanced: boolean; renderSelf: boolean; instanceCount: number }> = [];
+            const origSourceGetInstancesRenderList = sourceMesh._getInstancesRenderList;
+            vi.spyOn(sourceMesh, "_getInstancesRenderList").mockImplementation((subMeshId, isReplacementMode) => {
+                const batch = origSourceGetInstancesRenderList.call(sourceMesh, subMeshId, isReplacementMode);
+                if (engine.currentRenderPassId === rtt2.renderPassId) {
+                    rtt2SourceBatches.push({
                         hardwareInstanced: !!batch.hardwareInstancedRendering[subMeshId],
                         renderSelf: !!batch.renderSelf[subMeshId],
                         instanceCount: batch.visibleInstances[subMeshId]?.length ?? 0,
@@ -2631,6 +2659,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             scene.activeCameras = [camera1, camera2];
             scene.render();
             expect(lodAfterRtt).toBe(sourceMesh);
+            expect(camera2GetLodCalls).toBe(1);
 
             const outputPassStorage = (lodMesh as any)._instanceDataStorage.renderPasses[outputTarget.renderPassId];
             expect(camera2LodBatches.length).toBeGreaterThan(0);
@@ -2644,19 +2673,41 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(outputPassStorage.instancesData[13]).toBeCloseTo(0);
             expect(outputPassStorage.instancesData[14]).toBeCloseTo(0);
 
-            // Second frame must stay consistent across repeated camera1 (+ RTT) -> camera2 switches.
+            const rtt2PassStorage = (sourceMesh as any)._instanceDataStorage.renderPasses[rtt2.renderPassId];
+            expect(rtt2SourceBatches.length).toBeGreaterThan(0);
+            expect(rtt2SourceBatches[0]).toEqual({
+                hardwareInstanced: true,
+                renderSelf: false,
+                instanceCount: 1,
+            });
+            expect(rtt2PassStorage?.instancesBuffer).toBeTruthy();
+            expect(rtt2PassStorage.instancesData[12]).toBeCloseTo(5);
+            expect(rtt2PassStorage.instancesData[13]).toBeCloseTo(0);
+            expect(rtt2PassStorage.instancesData[14]).toBeCloseTo(0);
+
+            // Second frame must stay consistent across repeated camera1 (+ rtt1) -> camera2 (color rebuild + rtt2) switches.
+            camera2GetLodCalls = 0;
             camera2LodBatches.length = 0;
+            rtt2SourceBatches.length = 0;
             scene.render();
             expect(lodAfterRtt).toBe(sourceMesh);
+            expect(camera2GetLodCalls).toBe(1);
             expect(camera2LodBatches[0]).toEqual({
                 hardwareInstanced: true,
                 renderSelf: false,
                 instanceCount: 1,
             });
             expect(outputPassStorage.instancesData[12]).toBeCloseTo(5);
+            expect(rtt2SourceBatches[0]).toEqual({
+                hardwareInstanced: true,
+                renderSelf: false,
+                instanceCount: 1,
+            });
+            expect(rtt2PassStorage.instancesData[12]).toBeCloseTo(5);
 
             outputTarget.dispose();
             rtt.dispose();
+            rtt2.dispose();
         } finally {
             scene.unfreezeActiveMeshes();
             vi.restoreAllMocks();
