@@ -2405,7 +2405,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     return true;
                 }
                 for (let i = 0; i < visibleInstanceCount; i++) {
-                    if (visibleInstances![i].getWorldMatrix().updateFlag !== packedFlags[i]) {
+                    if (visibleInstances![i]._getWorldMatrixForLOD(this).updateFlag !== packedFlags[i]) {
                         return true;
                     }
                 }
@@ -2532,9 +2532,12 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
                 for (let instanceIndex = 0; instanceIndex < visibleInstances.length; instanceIndex++) {
                     const instance = visibleInstances[instanceIndex];
-                    const matrix = instance.getWorldMatrix();
+                    const matrix = instance._getWorldMatrixForLOD(this);
                     packedInstances[instanceIndex] = instance;
                     instance._packedInstancesEpoch = packedEpoch;
+                    if (this !== instance.sourceMesh) {
+                        instance._trackPackedAlternateMesh(this);
+                    }
                     packedFlags[instanceIndex] = matrix.updateFlag;
                     matrix.copyToArray(instanceStorage.instancesData, offset);
 
@@ -2803,7 +2806,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                         const instance = visibleInstancesForSubMesh[instanceIndex];
 
                         // World
-                        const world = instance.getWorldMatrix();
+                        const world = instance._getWorldMatrixForLOD(this);
                         if (onBeforeDraw) {
                             onBeforeDraw(true, world, effectiveMaterial);
                         }
@@ -2861,7 +2864,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return lookup.has(instance);
     }
 
-    private _clearPackedInstancesReferencing(instance: InstancedMesh): void {
+    /** @internal */
+    public _clearPackedInstancesReferencing(instance: InstancedMesh): void {
         for (const renderPassId in this._instanceDataStorage.renderPasses) {
             const storage = this._instanceDataStorage.renderPasses[renderPassId];
             if (this._storageReferencesPackedInstance(storage, instance)) {
@@ -2913,6 +2917,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 dataStorage.instancesPreviousBuffer.dispose();
             }
             dataStorage.instancesPreviousBuffer = null;
+        }
+        if (dispose && dataStorage?._packedInstances) {
+            const packed = dataStorage._packedInstances;
+            for (let i = 0; i < packed.length; i++) {
+                const inst = packed[i];
+                if (this !== inst.sourceMesh) {
+                    inst._untrackPackedAlternateMesh(this);
+                }
+            }
         }
         this._clearPackedInstancesState(dataStorage, true);
     }
@@ -6146,10 +6159,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (instance._packedInstancesEpoch !== 0) {
                 // Release references to the removed instance from packed-instance caches only on render passes that reference it.
                 this._clearPackedInstancesReferencing(instance);
-                const lodLevels = this._internalMeshDataInfo._LODLevels;
-                for (let i = 0; i < lodLevels.length; i++) {
-                    lodLevels[i].mesh?._clearPackedInstancesReferencing(instance);
-                }
+                instance._clearPackedAlternateMeshes();
                 instance._packedInstancesEpoch = 0;
             }
         }

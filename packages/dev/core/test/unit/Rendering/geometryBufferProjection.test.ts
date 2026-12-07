@@ -24,6 +24,7 @@ import { LensFlareSystem } from "core/LensFlares/lensFlareSystem";
 import { Color3, Color4 } from "core/Maths/math.color";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
+import { AbstractMesh } from "core/Meshes/abstractMesh";
 import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
 import { VertexData } from "core/Meshes/mesh.vertexData";
@@ -2540,10 +2541,10 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(lodStorage._packedInstances).toEqual([lodInst]);
             expect(lodStorage._packedValidatedArray).not.toBeNull();
 
-            // Detach the LOD level before disposing the instance so lodMesh still holds packed entries when it next
+            // Disable the instance (without disposing it) and detach the LOD so lodMesh still holds packed entries when it next
             // renders source-only; cleanup in _getInstancesRenderList must run as a one-time transition.
+            lodInst.setEnabled(false);
             lodSource.removeLODLevel(lodMesh);
-            lodInst.dispose();
             const lodClearSpy = vi.spyOn(lodMesh as any, "_clearPackedInstancesState");
             scene.render();
             expect(lodClearSpy).toHaveBeenCalledTimes(1);
@@ -2552,6 +2553,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
             scene.render();
             expect(lodClearSpy).toHaveBeenCalledTimes(1);
+            lodInst.dispose();
         } finally {
             vi.restoreAllMocks();
             scene.dispose();
@@ -2566,7 +2568,9 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         try {
             const camera1 = new FreeCamera("lodFreezeCam1", new Vector3(0, 0, -25), scene);
             camera1.setTarget(Vector3.Zero());
-            const camera2 = new FreeCamera("lodFreezeCam2", new Vector3(5, 0, -3), scene);
+            // Place camera2 along +X (distance 3 < 10 -> near sourceMesh) so a billboard far LOD rotates ~90 deg around Y
+            // compared to non-billboard sourceMesh's identity orientation.
+            const camera2 = new FreeCamera("lodFreezeCam2", new Vector3(8, 0, 0), scene);
             camera2.setTarget(new Vector3(5, 0, 0));
 
             const outputTarget = new RenderTargetTexture("lodFreezeOutput", 64, scene);
@@ -2579,6 +2583,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
             const lodMesh = CreatePlane("lodFreezeFar", { size: 1 }, scene);
             lodMesh.material = new StandardMaterial("lodFreezeFarMat", scene);
+            lodMesh.billboardMode = Mesh.BILLBOARDMODE_ALL;
             (lodMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
             sourceMesh.addLODLevel(10, lodMesh);
 
@@ -2669,6 +2674,9 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 instanceCount: 1,
             });
             expect(outputPassStorage?.instancesBuffer).toBeTruthy();
+            // Frozen billboard far LOD must face camera2 along +X (~90 deg Y rotation, not sourceMesh identity).
+            expect(Math.abs(outputPassStorage.instancesData[0])).toBeLessThan(0.01);
+            expect(Math.abs(outputPassStorage.instancesData[2])).toBeGreaterThan(0.99);
             expect(outputPassStorage.instancesData[12]).toBeCloseTo(5);
             expect(outputPassStorage.instancesData[13]).toBeCloseTo(0);
             expect(outputPassStorage.instancesData[14]).toBeCloseTo(0);
@@ -2681,6 +2689,9 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 instanceCount: 1,
             });
             expect(rtt2PassStorage?.instancesBuffer).toBeTruthy();
+            // Non-billboard near sourceMesh in rtt2 must retain identity orientation.
+            expect(rtt2PassStorage.instancesData[0]).toBeCloseTo(1);
+            expect(rtt2PassStorage.instancesData[2]).toBeCloseTo(0);
             expect(rtt2PassStorage.instancesData[12]).toBeCloseTo(5);
             expect(rtt2PassStorage.instancesData[13]).toBeCloseTo(0);
             expect(rtt2PassStorage.instancesData[14]).toBeCloseTo(0);
@@ -2697,12 +2708,16 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 renderSelf: false,
                 instanceCount: 1,
             });
+            expect(Math.abs(outputPassStorage.instancesData[0])).toBeLessThan(0.01);
+            expect(Math.abs(outputPassStorage.instancesData[2])).toBeGreaterThan(0.99);
             expect(outputPassStorage.instancesData[12]).toBeCloseTo(5);
             expect(rtt2SourceBatches[0]).toEqual({
                 hardwareInstanced: true,
                 renderSelf: false,
                 instanceCount: 1,
             });
+            expect(rtt2PassStorage.instancesData[0]).toBeCloseTo(1);
+            expect(rtt2PassStorage.instancesData[2]).toBeCloseTo(0);
             expect(rtt2PassStorage.instancesData[12]).toBeCloseTo(5);
 
             outputTarget.dispose();
@@ -2828,8 +2843,8 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
             const altLodMesh = CreatePlane("customLodAlt", { size: 1 }, scene);
             altLodMesh.material = new StandardMaterial("customLodAltMat", scene);
+            altLodMesh.isVisible = false;
             (altLodMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
-            sourceMesh.addLODLevel(100, altLodMesh);
 
             const inst = sourceMesh.createInstance("customLodInst");
             inst.position.set(5, 0, 0);
@@ -2840,6 +2855,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             camera.customRenderTargets.push(rtt);
 
             const getLodSpy = vi.spyOn(inst, "getLOD");
+            // Return an unattached Mesh (never added via addLODLevel).
             scene.customLODSelector = (mesh) => (mesh === inst ? altLodMesh : mesh);
 
             await vi.waitFor(() => expect(scene.isReady()).toBe(true));
@@ -2872,6 +2888,27 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 expect(storage.instancesData[14]).toBeCloseTo(0);
             }
 
+            // Disposing inst must release its packed references on the unattached selector target even if the RTT never draws again.
+            const rttPassId = rtt.renderPassId;
+            camera.customRenderTargets.length = 0;
+            inst.dispose();
+            for (const passId of [camera.renderPassId, rttPassId]) {
+                const storage = (altLodMesh as any)._instanceDataStorage.renderPasses[passId];
+                expect(storage._packedInstances?.length ?? 0).toBe(0);
+                expect(storage._packedValidatedArray).toBeNull();
+                expect(storage._packedEpoch).toBe(0);
+            }
+
+            // Returning a non-Mesh AbstractMesh from customLODSelector must not throw or register on a non-Mesh target.
+            const inst2 = sourceMesh.createInstance("customLodInst2");
+            inst2.position.set(5, 0, 0);
+            const nonMeshTarget = new AbstractMesh("customNonMeshTarget", scene);
+            rtt.renderList = [inst2];
+            camera.customRenderTargets.push(rtt);
+            scene.customLODSelector = (mesh) => (mesh === inst2 ? nonMeshTarget : mesh);
+            expect(() => scene.render()).not.toThrow();
+
+            inst2.dispose();
             rtt.dispose();
         } finally {
             vi.restoreAllMocks();

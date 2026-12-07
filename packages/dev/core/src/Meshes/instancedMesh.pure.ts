@@ -27,6 +27,8 @@ export class InstancedMesh extends AbstractMesh {
     private _sourceMesh: Mesh;
     private _currentLOD: Mesh;
     private _billboardWorldMatrix: Matrix;
+    private _packedAlternateMesh: Nullable<Mesh> = null;
+    private _packedAlternateMeshes: Nullable<Set<Mesh>> = null;
 
     /** @internal */
     public _indexInSourceMeshInstanceArray = -1;
@@ -422,28 +424,31 @@ export class InstancedMesh extends AbstractMesh {
             Logger.Warn("Instances should only be created for meshes with geometry.");
         }
 
-        const currentLOD = lodMesh && !lodMesh.isAnInstance ? (lodMesh as Mesh) : this._currentLOD;
-        if (currentLOD) {
-            const differentSign = currentLOD._getWorldMatrixDeterminant() >= 0 !== this._getWorldMatrixDeterminant() >= 0;
+        const currentLOD = lodMesh !== undefined ? lodMesh : this._currentLOD;
+        if (currentLOD && !currentLOD.isAnInstance && typeof (currentLOD as Partial<Mesh>)._registerInstanceForRenderId === "function") {
+            const targetMesh = currentLOD as Mesh;
+            const differentSign = targetMesh._getWorldMatrixDeterminant() >= 0 !== this._getWorldMatrixDeterminant() >= 0;
             if (differentSign) {
                 this._internalAbstractMeshDataInfo._actAsRegularMesh = true;
                 return true;
             }
             this._internalAbstractMeshDataInfo._actAsRegularMesh = false;
 
-            currentLOD._registerInstanceForRenderId(this, renderId);
+            targetMesh._registerInstanceForRenderId(this, renderId);
 
             if (intermediateRendering) {
-                if (!currentLOD._internalAbstractMeshDataInfo._isActiveIntermediate) {
-                    currentLOD._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = true;
+                if (!targetMesh._internalAbstractMeshDataInfo._isActiveIntermediate) {
+                    targetMesh._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = true;
                     return true;
                 }
             } else {
-                if (!currentLOD._internalAbstractMeshDataInfo._isActive) {
-                    currentLOD._internalAbstractMeshDataInfo._onlyForInstances = true;
+                if (!targetMesh._internalAbstractMeshDataInfo._isActive) {
+                    targetMesh._internalAbstractMeshDataInfo._onlyForInstances = true;
                     return true;
                 }
             }
+        } else {
+            this._internalAbstractMeshDataInfo._actAsRegularMesh = false;
         }
         return false;
     }
@@ -461,23 +466,65 @@ export class InstancedMesh extends AbstractMesh {
     }
 
     /** @internal */
+    public _trackPackedAlternateMesh(mesh: Mesh): void {
+        if (this._packedAlternateMesh === mesh) {
+            return;
+        }
+        if (this._packedAlternateMeshes) {
+            this._packedAlternateMeshes.add(mesh);
+            return;
+        }
+        if (!this._packedAlternateMesh) {
+            this._packedAlternateMesh = mesh;
+            return;
+        }
+        this._packedAlternateMeshes = new Set<Mesh>([this._packedAlternateMesh, mesh]);
+        this._packedAlternateMesh = null;
+    }
+
+    /** @internal */
+    public _untrackPackedAlternateMesh(mesh: Mesh): void {
+        if (this._packedAlternateMesh === mesh) {
+            this._packedAlternateMesh = null;
+        } else if (this._packedAlternateMeshes) {
+            this._packedAlternateMeshes.delete(mesh);
+        }
+    }
+
+    /** @internal */
+    public _clearPackedAlternateMeshes(): void {
+        if (this._packedAlternateMesh) {
+            const mesh = this._packedAlternateMesh;
+            this._packedAlternateMesh = null;
+            mesh._clearPackedInstancesReferencing(this);
+        }
+        if (this._packedAlternateMeshes) {
+            const meshes = this._packedAlternateMeshes;
+            this._packedAlternateMeshes = null;
+            meshes.forEach((mesh) => {
+                mesh._clearPackedInstancesReferencing(this);
+            });
+        }
+    }
+
+    /** @internal */
     public override getWorldMatrix(): Matrix {
-        if (
-            this._currentLOD &&
-            this._currentLOD !== this._sourceMesh &&
-            this._currentLOD.billboardMode !== TransformNode.BILLBOARDMODE_NONE &&
-            this._currentLOD._masterMesh !== this
-        ) {
+        return this._getWorldMatrixForLOD(this._currentLOD);
+    }
+
+    /** @internal */
+    public _getWorldMatrixForLOD(lodMesh: Nullable<Mesh>): Matrix {
+        if (lodMesh && lodMesh !== this._sourceMesh && lodMesh.billboardMode !== TransformNode.BILLBOARDMODE_NONE && lodMesh._masterMesh !== this) {
             if (!this._billboardWorldMatrix) {
                 this._billboardWorldMatrix = new Matrix();
             }
-            const tempMaster = this._currentLOD._masterMesh;
-            this._currentLOD._masterMesh = this;
-            TmpVectors.Vector3[7].copyFrom(this._currentLOD.position);
-            this._currentLOD.position.set(0, 0, 0);
-            this._billboardWorldMatrix.copyFrom(this._currentLOD.computeWorldMatrix(true));
-            this._currentLOD.position.copyFrom(TmpVectors.Vector3[7]);
-            this._currentLOD._masterMesh = tempMaster;
+            const tempMaster = lodMesh._masterMesh;
+            lodMesh._masterMesh = this;
+            TmpVectors.Vector3[7].copyFrom(lodMesh.position);
+            lodMesh.position.set(0, 0, 0);
+            this._billboardWorldMatrix.copyFrom(lodMesh.computeWorldMatrix(true));
+            lodMesh.position.copyFrom(TmpVectors.Vector3[7]);
+            lodMesh._masterMesh = tempMaster;
             return this._billboardWorldMatrix;
         }
 
