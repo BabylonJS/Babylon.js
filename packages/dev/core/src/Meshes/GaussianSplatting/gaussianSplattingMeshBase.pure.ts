@@ -240,8 +240,8 @@ interface ICameraViewInfo {
     gpuAppliedRevision: number;
     gpuBuffersVersion: number;
     gpuLastSortFrameId: number;
-    // Worker sort only: the frame in which a pass last waited for this view's missing sort.
-    missingSortFrameId: number;
+    // Worker sort only: a pass waits for this view's missing sort, which was not posted yet.
+    missingSortPending: boolean;
 }
 /**
  * Representation of the types
@@ -1596,11 +1596,12 @@ export class GaussianSplattingMeshBase extends Mesh {
     // Requests a sort for the rendering camera's view after the first render, without invalidating the sorted views.
     private _requestMissingSort(camera: Camera): void {
         if (!this._gpuMode) {
-            // A never-sorted view is posted before the others. The worker may be busy: the next pass posts it then.
+            // A never-sorted view is posted before the others. The worker may be busy: a later pass posts it then.
+            const lastSortRequestId = this._sortRequestId;
             this._postToWorker(true);
             const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
-            if (cameraViewInfo) {
-                cameraViewInfo.missingSortFrameId = this._scene.getFrameId();
+            if (cameraViewInfo && cameraViewInfo.sortRequestId <= lastSortRequestId) {
+                cameraViewInfo.missingSortPending = true;
             }
             return;
         }
@@ -1640,9 +1641,9 @@ export class GaussianSplattingMeshBase extends Mesh {
         const activeViewInfos: ICameraViewInfo[] = [];
         this._collectActiveViewInfos(frameId, false, activeViewInfos);
         // A render target's own camera is collected only during its pass, when another camera's sort may hold the worker.
-        // A view that a pass waited for in the last frame is posted from the next pass.
+        // A view whose missing sort a pass waits for is posted from a later pass.
         this._cameraViewInfos.forEach((cameraViewInfos) => {
-            if (cameraViewInfos.sortAppliedId === 0 && frameId - cameraViewInfos.missingSortFrameId <= 1 && activeViewInfos.indexOf(cameraViewInfos) < 0) {
+            if (cameraViewInfos.missingSortPending && activeViewInfos.indexOf(cameraViewInfos) < 0) {
                 activeViewInfos.push(cameraViewInfos);
             }
         });
@@ -1687,6 +1688,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                     cameraViewInfos.sortCameraForward.set(cameraViewMatrix.m[2], cameraViewMatrix.m[6], cameraViewMatrix.m[10]);
                     cameraViewInfos.sortCameraPosition.copyFrom(camera.globalPosition);
                     cameraViewInfos.sortRequestId = ++this._sortRequestId;
+                    cameraViewInfos.missingSortPending = false;
                     cameraViewInfos.frameIdLastUpdate = frameId;
                     this._canPostToWorker = false;
                     this._forcedSortPending = false;
@@ -1767,7 +1769,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         if (!camera || !activeCameras?.length || scene._viewPassId !== Constants.RENDERPASS_MAIN) {
             return camera;
         }
-        return activeCameras.indexOf(camera.rigParent ?? camera) >= 0 ? camera : null;
+        return activeCameras.indexOf(camera) >= 0 || (camera.rigParent && activeCameras.indexOf(camera.rigParent) >= 0) ? camera : null;
     }
 
     // Fills `out` with the view infos of the active cameras and of the rendering camera, creating the missing ones.
@@ -1835,7 +1837,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             gpuAppliedRevision: 0,
             gpuBuffersVersion: 0,
             gpuLastSortFrameId: 0,
-            missingSortFrameId: Number.NEGATIVE_INFINITY,
+            missingSortPending: false,
         };
         out.push(newViewInfos);
         this._cameraViewInfos.set(cameraId, newViewInfos);
@@ -1990,6 +1992,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             info.splatIndexBufferSet = false;
             info.sortAppliedId = 0;
             info.sortRequestId = 0;
+            info.missingSortPending = false;
             info.mesh.forcedInstanceCount = 0;
         });
     }

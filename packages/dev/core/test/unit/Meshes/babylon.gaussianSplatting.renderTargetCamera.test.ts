@@ -1,3 +1,4 @@
+import { type Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
@@ -14,6 +15,7 @@ interface ICameraViewInfo {
     splatIndexBufferSet: boolean;
     sortRequestId: number;
     sortAppliedId: number;
+    frameIdLastUpdate: number;
 }
 
 const createSplatData = (count: number): ArrayBuffer => {
@@ -49,7 +51,7 @@ describe("GaussianSplatting render target camera after the first render", () => 
         engine.dispose();
     });
 
-    const sortedView = (camera: FreeCamera) =>
+    const sortedView = (camera: Camera) =>
         ({
             camera,
             cameraDirection: Vector3.Zero(),
@@ -64,7 +66,7 @@ describe("GaussianSplatting render target camera after the first render", () => 
         }) as ICameraViewInfo;
 
     // A splat sorted for, and rendered by, the given scene cameras, with a scripted sort worker.
-    const renderedWorkerSplat = (cameras: FreeCamera[]) => {
+    const renderedWorkerSplat = (cameras: Camera[]) => {
         const mesh = new GaussianSplattingMesh("splat", null, scene);
         const cameraViewInfos = Reflect.get(mesh, "_cameraViewInfos") as Map<number, ICameraViewInfo>;
         for (const camera of cameras) {
@@ -80,7 +82,7 @@ describe("GaussianSplatting render target camera after the first render", () => 
         return { mesh, cameraViewInfos, postMessage, depthMix };
     };
 
-    const captureOf = (mesh: GaussianSplattingMesh, camera: FreeCamera) => {
+    const captureOf = (mesh: GaussianSplattingMesh, camera: Camera) => {
         const rtt = new RenderTargetTexture("rtt", 64, scene);
         rtt.activeCamera = camera;
         rtt.renderList = [mesh];
@@ -93,7 +95,7 @@ describe("GaussianSplatting render target camera after the first render", () => 
     ])("is not ready for a render target camera it has never sorted for, with $title", ({ viewports }) => {
         const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
         scene.activeCamera = camera;
-        const sceneCameras = [camera];
+        const sceneCameras: Camera[] = [camera];
         if (viewports) {
             scene.activeCameras = Array.from({ length: viewports }, (_, i) => new FreeCamera("viewport" + i, new Vector3(i, 0, -10), scene));
             sceneCameras.push(...scene.activeCameras);
@@ -184,6 +186,50 @@ describe("GaussianSplatting render target camera after the first render", () => 
         expect(postedCameraIds[0]).toBe(moving.uniqueId);
         expect(postedCameraIds).toContain(captureCamera.uniqueId);
         expect(cameraViewInfos.get(captureCamera.uniqueId)!.sortAppliedId).toBeGreaterThan(0);
+    });
+
+    it("keeps a render target camera's first sort pending while it polls on alternate frames", () => {
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = camera;
+        const { mesh, cameraViewInfos, postMessage } = renderedWorkerSplat([camera]);
+        const captureCamera = new FreeCamera("captureCamera", new Vector3(0, 0, 10), scene);
+        const rtt = captureOf(mesh, captureCamera);
+        vi.spyOn(mesh as any, "_drawColorPass").mockImplementation((cameraMesh: any) => cameraMesh);
+
+        camera.position.x += 1;
+        scene.render();
+        expect(postMessage.mock.lastCall?.[0].cameraId).toBe(camera.uniqueId);
+        // The render target polls while the camera's sort holds the worker.
+        expect(rtt.isReadyForRendering()).toBe(false);
+        postMessage.mockClear();
+
+        // A frame without polling, with the camera's sort still in flight.
+        camera.position.x += 1;
+        scene.render();
+        expect(postMessage).not.toHaveBeenCalled();
+
+        // The camera's sort lands.
+        const viewInfo = cameraViewInfos.get(camera.uniqueId)!;
+        viewInfo.sortAppliedId = viewInfo.sortRequestId;
+        Reflect.set(mesh, "_canPostToWorker", true);
+
+        // The moving camera's next sort waits for the render target's pending one.
+        camera.position.x += 1;
+        scene.render();
+        expect(postMessage).toHaveBeenCalledOnce();
+        expect(postMessage.mock.calls[0][0].cameraId).toBe(captureCamera.uniqueId);
+    });
+
+    it("checks a rig camera listed in the active cameras without its rig parent", () => {
+        const parent = new FreeCamera("parent", new Vector3(0, 0, -10), scene);
+        const eye = new FreeCamera("eye", new Vector3(0, 0, -10), scene);
+        eye.rigParent = parent;
+        scene.activeCameras = [eye];
+        scene.activeCamera = eye;
+        const { mesh, postMessage } = renderedWorkerSplat([]);
+
+        expect(mesh.isReady()).toBe(false);
+        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ cameraId: eye.uniqueId }), expect.anything());
     });
 
     it("gives the worker to the visible camera, not to a render target view that is no longer rendered, after a sort mode switch", () => {
