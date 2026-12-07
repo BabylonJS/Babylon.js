@@ -25,6 +25,13 @@ export interface IPipelineContext {
     /** @internal */
     _name?: string;
 
+    /**
+     * Number of effects using this pipeline context, when effects share it through the WebGL2 pipeline cache.
+     * A pipeline context that no effect created (a precompiled one) starts without a count.
+     * @internal
+     */
+    _effectCount?: number;
+
     /** @internal */
     _getVertexShaderCode(): string | null;
 
@@ -49,7 +56,10 @@ export interface IPipelineContext {
     /** Releases the resources associated with the pipeline. */
     dispose(): void;
 
-    /** set the engine, in case it is not a part of the constructor */
+    /**
+     * Sets the engine, in case it is not a part of the constructor.
+     * @param engine The engine to use.
+     */
     setEngine<T extends AbstractEngine>(engine: T): void;
 
     /**
