@@ -1161,6 +1161,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     /**
      * Initializes the WebGPU context and dependencies, including the effect used for scissored clears.
+     * Note for subclasses overriding `initAsync`: when `await`ing asynchronous setup before calling `super.initAsync(...)`,
+     * forward or spread at least one of the incoming option objects so context-lost recovery can distinguish the recovery
+     * chain from a concurrent public `initAsync()` call.
      * @param glslangOptions Defines the GLSLang compiler options if necessary
      * @param twgslOptions Defines the Twgsl compiler options if necessary
      * @returns a promise notifying the readiness of the engine.
