@@ -2811,6 +2811,74 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("registers an InstancedMesh on the mesh returned by scene.customLODSelector without requiring getLOD", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("customLodCam", new Vector3(5, 0, -3), scene);
+            camera.setTarget(new Vector3(5, 0, 0));
+            scene.activeCamera = camera;
+
+            const sourceMesh = CreatePlane("customLodSource", { size: 1 }, scene);
+            sourceMesh.material = new StandardMaterial("customLodSourceMat", scene);
+            sourceMesh.isVisible = false;
+            (sourceMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+
+            const altLodMesh = CreatePlane("customLodAlt", { size: 1 }, scene);
+            altLodMesh.material = new StandardMaterial("customLodAltMat", scene);
+            (altLodMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+            sourceMesh.addLODLevel(100, altLodMesh);
+
+            const inst = sourceMesh.createInstance("customLodInst");
+            inst.position.set(5, 0, 0);
+
+            const rtt = new RenderTargetTexture("customLodRtt", 64, scene);
+            rtt.activeCamera = camera;
+            rtt.renderList = [inst];
+            camera.customRenderTargets.push(rtt);
+
+            const getLodSpy = vi.spyOn(inst, "getLOD");
+            scene.customLODSelector = (mesh) => (mesh === inst ? altLodMesh : mesh);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            const batchesByPass = new Map<number, { hardwareInstanced: boolean; renderSelf: boolean; instanceCount: number }>();
+            const origGetInstancesRenderList = altLodMesh._getInstancesRenderList;
+            vi.spyOn(altLodMesh, "_getInstancesRenderList").mockImplementation((subMeshId, isReplacementMode) => {
+                const batch = origGetInstancesRenderList.call(altLodMesh, subMeshId, isReplacementMode);
+                batchesByPass.set(engine.currentRenderPassId, {
+                    hardwareInstanced: !!batch.hardwareInstancedRendering[subMeshId],
+                    renderSelf: !!batch.renderSelf[subMeshId],
+                    instanceCount: batch.visibleInstances[subMeshId]?.length ?? 0,
+                });
+                return batch;
+            });
+
+            scene.render();
+            expect(getLodSpy).toHaveBeenCalledTimes(0);
+
+            for (const passId of [camera.renderPassId, rtt.renderPassId]) {
+                expect(batchesByPass.get(passId)).toEqual({
+                    hardwareInstanced: true,
+                    renderSelf: false,
+                    instanceCount: 1,
+                });
+                const storage = (altLodMesh as any)._instanceDataStorage.renderPasses[passId];
+                expect(storage?.instancesBuffer).toBeTruthy();
+                expect(storage.instancesData[12]).toBeCloseTo(5);
+                expect(storage.instancesData[13]).toBeCloseTo(0);
+                expect(storage.instancesData[14]).toBeCloseTo(0);
+            }
+
+            rtt.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {
