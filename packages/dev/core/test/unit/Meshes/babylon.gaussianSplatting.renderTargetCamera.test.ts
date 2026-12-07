@@ -140,7 +140,34 @@ describe("GaussianSplatting render target camera after the first render", () => 
         expect(cameraViewInfos.has(parked.uniqueId)).toBe(false);
     });
 
-    it("keeps drawing in the sorted viewports while a new viewport camera waits for its first sort", () => {
+    it("sorts a render target camera rendered after a moving viewport", () => {
+        const moving = new FreeCamera("moving", new Vector3(0, 0, -10), scene);
+        const viewport = new FreeCamera("viewport", new Vector3(1, 0, -10), scene);
+        scene.activeCameras = [moving, viewport];
+        const { mesh, cameraViewInfos, postMessage } = renderedWorkerSplat([moving, viewport]);
+        const captureCamera = new FreeCamera("captureCamera", new Vector3(0, 0, 10), scene);
+        viewport.customRenderTargets.push(captureOf(mesh, captureCamera));
+        vi.spyOn(mesh as any, "_drawColorPass").mockImplementation((cameraMesh: any) => cameraMesh);
+
+        for (let frame = 0; frame < 3; frame++) {
+            moving.position.x += 1;
+            scene.render();
+            // The worker's reply lands between frames.
+            const posted = postMessage.mock.lastCall?.[0];
+            if (posted) {
+                const viewInfo = cameraViewInfos.get(posted.cameraId)!;
+                viewInfo.splatIndexBufferSet = true;
+                viewInfo.sortAppliedId = viewInfo.sortRequestId;
+                Reflect.set(mesh, "_canPostToWorker", true);
+                postMessage.mockClear();
+            }
+        }
+
+        // The moving viewport's sort, posted first in each frame, must not hold the capture camera's first sort back.
+        expect(cameraViewInfos.get(captureCamera.uniqueId)?.sortAppliedId).not.toBe(0);
+    });
+
+    it("stays ready for the sorted viewports while a new viewport camera waits for its first sort", () => {
         const sorted = new FreeCamera("sorted", new Vector3(0, 0, -10), scene);
         const added = new FreeCamera("added", new Vector3(0, 0, 10), scene);
         const { mesh } = renderedWorkerSplat([sorted]);

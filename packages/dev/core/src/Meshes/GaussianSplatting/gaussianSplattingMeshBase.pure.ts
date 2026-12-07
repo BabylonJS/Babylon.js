@@ -1430,22 +1430,21 @@ export class GaussianSplattingMeshBase extends Mesh {
             return false;
         }
 
-        // render() draws nothing for a camera without its own applied index buffer. A render target with its own
-        // camera makes that camera the scene's active camera while it checks readiness and renders, so it is checked
-        // and sorted even when it is not one of the scene's active cameras.
+        // render() draws nothing for a camera without its own applied sort.
         if (sortRequired && !this._disableDepthSort && this._hasRenderedOnce) {
-            // Once rendered, the render loop continuously re-sorts as the camera/world changes. Only a camera that
-            // was never sorted for, such as a render target's own camera, waits: for its first sort.
+            // Once rendered, the render loop re-sorts as the cameras and the world change, so only the camera being
+            // rendered is checked. It waits for a sort when it has none: a render target's own camera before its first
+            // sort, a viewport camera added later, or any camera after a GPU sort output rebuild or a sort mode switch.
             const camera = this._getRenderingCamera();
             if (camera && !this._hasAppliedSort(this._cameraViewInfos.get(camera.uniqueId))) {
-                this._requestFirstSort();
+                this._requestMissingSort();
                 return false;
             }
         } else if (sortRequired && !this._disableDepthSort) {
             // Before the first successful render, require an applied index buffer. A pending refresh can
             // use the latest completed buffer, otherwise a transform changed every frame would starve the
             // first render.
-            // The scene's active cameras, then the rendering camera when it is not one of them.
+            // The cameras are the scene's active cameras, then the rendering camera when it is not one of them.
             const activeCameras = this._scene.activeCameras;
             const listCount = activeCameras?.length ?? 0;
             const renderingCamera = this._getRenderingCamera();
@@ -1459,7 +1458,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             for (let i = 0; i < cameraCount; i++) {
                 const camera = i < listCount ? activeCameras![i] : extraCamera!;
                 const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
-                if (!cameraViewInfo || !this._hasAppliedSort(cameraViewInfo)) {
+                if (!this._hasAppliedSort(cameraViewInfo)) {
                     sortBufferMissing = true;
                     continue;
                 }
@@ -1588,12 +1587,12 @@ export class GaussianSplattingMeshBase extends Mesh {
     }
 
     // Whether a view has its own applied index buffer, i.e. whether render() draws for its camera.
-    private _hasAppliedSort(cameraViewInfo: ICameraViewInfo | undefined): boolean {
+    private _hasAppliedSort(cameraViewInfo: ICameraViewInfo | undefined): cameraViewInfo is ICameraViewInfo {
         return !!cameraViewInfo && cameraViewInfo.splatIndexBufferSet && cameraViewInfo.sortAppliedId !== 0;
     }
 
-    // Requests the first sort of the active camera's view after the first render, without invalidating the sorted views.
-    private _requestFirstSort(): void {
+    // Requests a sort for the rendering camera's view after the first render, without invalidating the sorted views.
+    private _requestMissingSort(): void {
         if (!this._gpuMode) {
             // A never-sorted view is posted before the others.
             this._postToWorker(true);
@@ -1601,10 +1600,15 @@ export class GaussianSplattingMeshBase extends Mesh {
         }
         // Not forced: a forced GPU sort would re-sort every view.
         this._postToGpuSort(false);
-        // A screenshot or a render target can poll readiness while the scene does not render: sort now when compute work can be dispatched.
-        if (this._gpuMode && !this._scene._isInRenderingMeshEvaluation() && !this._scene.getEngine()._currentRenderTarget) {
+        // A screenshot or a render target can poll readiness while the scene does not render, so sort now if possible.
+        if (this._gpuMode && this._canRunGpuSortNow()) {
             this._runGpuSort();
         }
+    }
+
+    // Compute work can be dispatched outside the scene's mesh evaluation, with no render target bound.
+    private _canRunGpuSortNow(): boolean {
+        return !this._scene._isInRenderingMeshEvaluation() && !this._scene.getEngine()._currentRenderTarget;
     }
 
     /** @internal */
@@ -1629,6 +1633,13 @@ export class GaussianSplattingMeshBase extends Mesh {
         // list view infos for active cameras, creating the missing ones
         const activeViewInfos: ICameraViewInfo[] = [];
         this._collectActiveViewInfos(frameId, false, activeViewInfos);
+        // A render target's own camera is collected only during its pass, when another camera's sort may hold the worker.
+        // Its view waits for its first sort, so it is posted from the next pass.
+        this._cameraViewInfos.forEach((cameraViewInfos) => {
+            if (cameraViewInfos.sortAppliedId === 0 && activeViewInfos.indexOf(cameraViewInfos) < 0) {
+                activeViewInfos.push(cameraViewInfos);
+            }
+        });
         // Sort view infos: cameras without a completed initial sort come first so they don't get starved
         // by a `forced` re-sort of an already-initialized camera (which would consume `_canPostToWorker`).
         // A camera can already have the shared index buffer bound when another camera's first sort resizes it,
@@ -1739,9 +1750,10 @@ export class GaussianSplattingMeshBase extends Mesh {
         }
     }
 
-    // The camera being rendered, or checked for rendering. A scene with active cameras renders only them, but during a pass
-    // the scene's active camera is the one it draws with: a render target's own camera, or a rig camera. Outside a pass,
-    // the active camera of such a scene may be parked and never render: null.
+    // The camera being rendered or checked for rendering, or null. A scene with active cameras renders only them, but
+    // during a pass the scene's active camera is the camera the pass draws with, such as a render target's own camera
+    // or a rig camera. Outside a pass, the active camera of such a scene may be a parked camera that never renders.
+    // An object renderer (a render target) sets _viewPassId from initRender() to finishRender().
     private _getRenderingCamera(): Nullable<Camera> {
         const scene = this._scene;
         const camera = scene.activeCamera;
@@ -2041,7 +2053,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             return;
         }
         // Readiness polling must progress without a render loop. Once rendered, coalesce mutations at scene pre-render.
-        if ((!this._readyToDisplay || !this._hasRenderedOnce) && !this._scene._isInRenderingMeshEvaluation() && !this._scene.getEngine()._currentRenderTarget) {
+        if ((!this._readyToDisplay || !this._hasRenderedOnce) && this._canRunGpuSortNow()) {
             this._runGpuSort();
         }
     }
