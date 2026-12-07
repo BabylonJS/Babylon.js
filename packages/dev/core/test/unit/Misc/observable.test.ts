@@ -1,4 +1,5 @@
 import { Observable } from "core/Misc/observable";
+import "core/Misc/observable.extensions";
 import { describe, expect, it, vi } from "vitest";
 
 describe("Observable", () => {
@@ -26,5 +27,62 @@ describe("Observable", () => {
         observable.notifyObservers();
 
         expect(callback).toHaveBeenCalledOnce();
+    });
+
+    it("reuses per-depth synchronous EventStates when _usePerDepthEventState is enabled without sharing _eventState with Promise notifications", async () => {
+        const observable = new Observable<number>(undefined, true);
+        observable._usePerDepthEventState = true;
+
+        const seen: Array<{ value: number; state: unknown; target: unknown; userInfo: unknown }> = [];
+        let triggerNested = true;
+        let promise: Promise<number> | undefined;
+
+        observable.add((value, state) => {
+            seen.push({ value, state, target: state.target, userInfo: state.userInfo });
+            if (triggerNested && value === 1) {
+                triggerNested = false;
+                observable.notifyObservers(2, -1, "innerTarget", undefined, "innerInfo");
+                promise = observable.notifyObserversWithPromise(3, -1, "asyncTarget", undefined, "asyncInfo");
+            }
+        });
+        let outerAfterNested: { target: unknown; userInfo: unknown } | undefined;
+        observable.add((value, state) => {
+            if (value === 1) {
+                outerAfterNested = { target: state.target, userInfo: state.userInfo };
+            }
+        });
+
+        observable.notifyObservers(1, -1, "outerTarget", undefined, "outerInfo");
+        expect(outerAfterNested).toEqual({ target: "outerTarget", userInfo: "outerInfo" });
+        // Second sequential top-level dispatch reuses depth-0 state with cleared metadata
+        observable.notifyObservers(4);
+        await promise;
+
+        // Replay to late subscriber also uses depth-0 state cleanly
+        const replayed: Array<{ value: number; state: unknown; target: unknown; userInfo: unknown }> = [];
+        observable.add((value, state) => {
+            replayed.push({ value, state, target: state.target, userInfo: state.userInfo });
+        });
+
+        expect(seen).toHaveLength(4);
+        const [outer1, nested2, outer4, async3] = seen;
+        expect(nested2.state).not.toBe(outer1.state);
+        expect(outer4.state).toBe(outer1.state);
+        expect(outer4.target).toBeUndefined();
+        expect(outer4.userInfo).toBeUndefined();
+        expect(async3.state).not.toBe(outer1.state);
+        expect(async3.state).not.toBe(nested2.state);
+        expect(async3.target).toBe("asyncTarget");
+        expect(async3.userInfo).toBe("asyncInfo");
+
+        expect(replayed).toHaveLength(1);
+        expect(replayed[0].value).toBe(4);
+        expect(replayed[0].state).toBe(outer1.state);
+        expect(replayed[0].target).toBeUndefined();
+        expect(replayed[0].userInfo).toBeUndefined();
+
+        // clone preserves opt-in flag
+        const cloned = observable.clone();
+        expect(cloned._usePerDepthEventState).toBe(true);
     });
 });

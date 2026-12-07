@@ -173,6 +173,23 @@ export class Observable<T> implements IReadonlyObservable<T> {
      */
     public _eventState: EventState;
 
+    /**
+     * Opt-in per-depth synchronous EventState reuse so nested synchronous notifications stay isolated from each other
+     * and from asynchronous Promise notifications (which continue to use `_eventState`).
+     * @internal
+     */
+    public _usePerDepthEventState = false;
+
+    /**
+     * One-shot internal hook invoked with the active synchronous EventState right before the next `notifyObservers`
+     * loop runs (and cleared before any observer executes).
+     * @internal
+     */
+    public _onNextSyncState: Nullable<(state: EventState) => void> = null;
+
+    private _syncEventStates: Nullable<EventState[]> = null;
+    private _syncNotificationDepth = 0;
+
     private _onObserverAdded: Nullable<(observer: Observer<T>) => void>;
 
     /**
@@ -411,11 +428,28 @@ export class Observable<T> implements IReadonlyObservable<T> {
             this._hasNotified = true;
             this._lastNotifiedValue = eventData;
         }
+        const onNextSyncState = this._onNextSyncState;
+        this._onNextSyncState = null;
         if (!this._observers.length) {
             return true;
         }
 
-        const state = this._eventState;
+        let state: EventState;
+        const perDepth = this._usePerDepthEventState;
+        if (perDepth) {
+            const depth = this._syncNotificationDepth++;
+            if (!this._syncEventStates) {
+                this._syncEventStates = [];
+            }
+            state = this._syncEventStates[depth];
+            if (!state) {
+                state = new EventState(0);
+                this._syncEventStates[depth] = state;
+            }
+        } else {
+            state = this._eventState;
+        }
+
         state.mask = mask;
         state.target = target;
         state.currentTarget = currentTarget;
@@ -423,27 +457,39 @@ export class Observable<T> implements IReadonlyObservable<T> {
         state.lastReturnValue = eventData;
         state.userInfo = userInfo;
 
-        for (const obs of this._observers) {
-            if (obs._willBeUnregistered) {
-                continue;
+        try {
+            if (onNextSyncState) {
+                onNextSyncState(state);
             }
-
-            if (obs.mask & mask) {
-                if (obs.unregisterOnNextCall) {
-                    this._deferUnregister(obs);
+            for (const obs of this._observers) {
+                if (obs._willBeUnregistered) {
+                    continue;
                 }
 
-                if (obs.scope) {
-                    state.lastReturnValue = obs.callback.apply(obs.scope, [eventData, state]);
-                } else {
-                    state.lastReturnValue = obs.callback(eventData, state);
+                if (obs.mask & mask) {
+                    if (obs.unregisterOnNextCall) {
+                        this._deferUnregister(obs);
+                    }
+
+                    if (obs.scope) {
+                        state.lastReturnValue = obs.callback.apply(obs.scope, [eventData, state]);
+                    } else {
+                        state.lastReturnValue = obs.callback(eventData, state);
+                    }
+                }
+                if (state.skipNextObservers) {
+                    return false;
                 }
             }
-            if (state.skipNextObservers) {
-                return false;
+            return true;
+        } finally {
+            if (perDepth) {
+                state.initialize(0);
+                state.lastReturnValue = undefined;
+                state.userInfo = undefined;
+                this._syncNotificationDepth--;
             }
         }
-        return true;
     }
 
     /**
@@ -462,15 +508,41 @@ export class Observable<T> implements IReadonlyObservable<T> {
             return;
         }
 
-        const state = this._eventState;
-        state.mask = mask;
-        state.skipNextObservers = false;
+        let state: EventState;
+        const perDepth = this._usePerDepthEventState;
+        if (perDepth) {
+            const depth = this._syncNotificationDepth++;
+            if (!this._syncEventStates) {
+                this._syncEventStates = [];
+            }
+            state = this._syncEventStates[depth];
+            if (!state) {
+                state = new EventState(0);
+                this._syncEventStates[depth] = state;
+            }
+            state.initialize(mask);
+            state.lastReturnValue = undefined;
+            state.userInfo = undefined;
+        } else {
+            state = this._eventState;
+            state.mask = mask;
+            state.skipNextObservers = false;
+        }
 
         if (observer.unregisterOnNextCall) {
             this._deferUnregister(observer);
         }
 
-        observer.callback(eventData, state);
+        try {
+            observer.callback(eventData, state);
+        } finally {
+            if (perDepth) {
+                state.initialize(0);
+                state.lastReturnValue = undefined;
+                state.userInfo = undefined;
+                this._syncNotificationDepth--;
+            }
+        }
     }
 
     /**
@@ -512,6 +584,7 @@ export class Observable<T> implements IReadonlyObservable<T> {
         const result = new Observable<T>();
 
         result._observers = this._observers.slice(0);
+        result._usePerDepthEventState = this._usePerDepthEventState;
 
         return result;
     }
