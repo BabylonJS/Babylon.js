@@ -2664,6 +2664,102 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("uses O(1) epoch checks and lazy lookup sets when disposing unrendered or multi-pass instances", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camA = new FreeCamera("epochCamA", new Vector3(0, 0, -20), scene);
+            camA.setTarget(Vector3.Zero());
+            const camB = new FreeCamera("epochCamB", new Vector3(0, 0, -20), scene);
+            camB.setTarget(Vector3.Zero());
+            const outputB = new RenderTargetTexture("epochOutputB", 64, scene);
+            camB.outputRenderTarget = outputB;
+
+            const source = CreatePlane("epochSource", { size: 1 }, scene);
+            source.material = new StandardMaterial("epochMat", scene);
+            (source as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+
+            const instNever = source.createInstance("instNever");
+            instNever.setEnabled(false);
+            const instStale = source.createInstance("instStale");
+            const instPassA = source.createInstance("instPassA");
+            const instShared = source.createInstance("instShared");
+            const instPassB1 = source.createInstance("instPassB1");
+            const instPassB2 = source.createInstance("instPassB2");
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // 1. Pack instStale on pass A (older epoch), then repack pass A without instStale (newer epoch).
+            instStale.setEnabled(true);
+            instPassA.setEnabled(false);
+            instShared.setEnabled(false);
+            instPassB1.setEnabled(false);
+            instPassB2.setEnabled(false);
+            scene.activeCamera = camA;
+            scene.render();
+            expect(instStale._packedInstancesEpoch).toBeGreaterThan(0);
+
+            instStale.setEnabled(false);
+            instPassA.setEnabled(true);
+            instShared.setEnabled(true);
+            scene.render();
+            const passAStorage = (source as any)._instanceDataStorage.renderPasses[camA.renderPassId];
+            expect(passAStorage._packedEpoch).toBeGreaterThan(instStale._packedInstancesEpoch);
+            expect(passAStorage._packedInstanceLookup).toBeNull();
+
+            // 2. Pack pass B with [instShared, instPassB1, instPassB2] at a strictly newer epoch than pass A.
+            instPassA.setEnabled(false);
+            instShared.setEnabled(true);
+            instPassB1.setEnabled(true);
+            instPassB2.setEnabled(true);
+            scene.activeCamera = camB;
+            scene.render();
+            const passBStorage = (source as any)._instanceDataStorage.renderPasses[outputB.renderPassId];
+            expect(passBStorage._packedEpoch).toBeGreaterThan(passAStorage._packedEpoch);
+            expect(passBStorage._packedInstanceLookup).toBeNull();
+
+            // 3. Disposing a never-packed instance skips _clearPackedInstancesReferencing completely.
+            const clearRefSpy = vi.spyOn(source as any, "_clearPackedInstancesReferencing");
+            expect(instNever._packedInstancesEpoch).toBe(0);
+            instNever.dispose();
+            expect(clearRefSpy).toHaveBeenCalledTimes(0);
+
+            // 4. Disposing instStale (epoch < passA._packedEpoch and < passB._packedEpoch) does not build any lookup Set or clear either pass.
+            instStale.dispose();
+            expect(passAStorage._packedInstanceLookup).toBeNull();
+            expect(passBStorage._packedInstanceLookup).toBeNull();
+            expect(passAStorage._packedInstances).toEqual([instPassA, instShared]);
+            expect(passBStorage._packedInstances).toEqual([instShared, instPassB1, instPassB2]);
+
+            // 5. Disposing instPassB1 (epoch === passB._packedEpoch > passA._packedEpoch) clears pass B, builds pass A's lazy lookup once,
+            //    and preserves pass A. Disposing instPassB2 reuses the same lookup Set instance and still preserves pass A.
+            instPassB1.dispose();
+            expect(passBStorage._packedEpoch).toBe(0);
+            expect(passBStorage._packedInstances?.length ?? 0).toBe(0);
+            const passALookup = passAStorage._packedInstanceLookup;
+            expect(passALookup).toBeInstanceOf(Set);
+            expect(passAStorage._packedInstances).toEqual([instPassA, instShared]);
+
+            instPassB2.dispose();
+            expect(passAStorage._packedInstanceLookup).toBe(passALookup);
+            expect(passAStorage._packedInstances).toEqual([instPassA, instShared]);
+
+            // 6. Disposing instShared (epoch > passA._packedEpoch, present in pass A) must still clear pass A and release its lookup Set.
+            instShared.dispose();
+            expect(passAStorage._packedEpoch).toBe(0);
+            expect(passAStorage._packedInstanceLookup).toBeNull();
+            expect(passAStorage._packedInstances?.length ?? 0).toBe(0);
+            expect(passAStorage._packedValidatedArray).toBeNull();
+
+            outputB.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {

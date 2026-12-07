@@ -32,6 +32,8 @@ export class InstancedMesh extends AbstractMesh {
     /** @internal */
     public _indexInSourceMeshInstanceArray = -1;
     /** @internal */
+    public _packedInstancesEpoch = 0;
+    /** @internal */
     public _distanceToCamera: number = 0;
     /** @internal */
     public _previousWorldMatrix: Nullable<Matrix>;

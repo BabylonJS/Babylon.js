@@ -87,6 +87,8 @@ interface IInstanceDataStorageRenderPassVisibleInstances {
     [renderId: number]: Nullable<Array<InstancedMesh>>;
 }
 
+let _NextPackedInstancesEpoch = 0;
+
 /**
  * @internal
  **/
@@ -145,6 +147,10 @@ class _InstanceDataStorageRenderPass {
     public _packedFloatingOriginZ = 0;
     /** @internal */
     public _packedInFrozenMode = false;
+    /** @internal */
+    public _packedEpoch = 0;
+    /** @internal */
+    public _packedInstanceLookup: Nullable<Set<InstancedMesh>> = null;
 }
 
 /**
@@ -2520,11 +2526,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 const packedFlags = instanceStorage._packedMatrixFlags ?? (instanceStorage._packedMatrixFlags = []);
                 packedInstances.length = visibleInstanceCount;
                 packedFlags.length = visibleInstanceCount;
+                const packedEpoch = visibleInstanceCount > 0 ? ++_NextPackedInstancesEpoch : 0;
+                instanceStorage._packedEpoch = packedEpoch;
+                instanceStorage._packedInstanceLookup = null;
 
                 for (let instanceIndex = 0; instanceIndex < visibleInstances.length; instanceIndex++) {
                     const instance = visibleInstances[instanceIndex];
                     const matrix = instance.getWorldMatrix();
                     packedInstances[instanceIndex] = instance;
+                    instance._packedInstancesEpoch = packedEpoch;
                     packedFlags[instanceIndex] = matrix.updateFlag;
                     matrix.copyToArray(instanceStorage.instancesData, offset);
 
@@ -2553,6 +2563,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 const packedFlags = instanceStorage._packedMatrixFlags ?? (instanceStorage._packedMatrixFlags = []);
                 packedInstances.length = 0;
                 packedFlags.length = 0;
+                instanceStorage._packedEpoch = 0;
+                instanceStorage._packedInstanceLookup = null;
                 if (instanceStorage._packedUnsortedInstancesValid) {
                     instanceStorage._packedUnsortedInstancesValid = false;
                     if (instanceStorage._packedUnsortedInstances) {
@@ -2810,14 +2822,43 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     }
 
     private _storageReferencesPackedInstance(dataStorage: _InstanceDataStorageRenderPass | undefined, instance: InstancedMesh): boolean {
-        if (!dataStorage) {
+        if (!dataStorage || dataStorage._packedEpoch === 0) {
             return false;
         }
-        return (
-            (dataStorage._packedInstances !== null && dataStorage._packedInstances.indexOf(instance) !== -1) ||
-            (dataStorage._packedUnsortedInstances !== null && dataStorage._packedUnsortedInstances.indexOf(instance) !== -1) ||
-            (dataStorage._packedValidatedArray !== null && dataStorage._packedValidatedArray.indexOf(instance) !== -1)
-        );
+        const instanceEpoch = instance._packedInstancesEpoch;
+        if (instanceEpoch < dataStorage._packedEpoch) {
+            return false;
+        }
+        if (instanceEpoch === dataStorage._packedEpoch) {
+            return true;
+        }
+        // instanceEpoch > dataStorage._packedEpoch: instance was packed more recently in another pass/mesh,
+        // so it may or may not also appear in this older pass. Build a lazy Set once per packed epoch
+        // so repeated removals stay O(1) without adding any overhead during rendering.
+        let lookup = dataStorage._packedInstanceLookup;
+        if (!lookup) {
+            lookup = new Set<InstancedMesh>();
+            const packed = dataStorage._packedInstances;
+            if (packed) {
+                for (let i = 0; i < packed.length; i++) {
+                    lookup.add(packed[i]);
+                }
+            }
+            const unsorted = dataStorage._packedUnsortedInstances;
+            if (unsorted) {
+                for (let i = 0; i < unsorted.length; i++) {
+                    lookup.add(unsorted[i]);
+                }
+            }
+            const validated = dataStorage._packedValidatedArray;
+            if (validated && validated !== packed && validated !== unsorted) {
+                for (let i = 0; i < validated.length; i++) {
+                    lookup.add(validated[i]);
+                }
+            }
+            dataStorage._packedInstanceLookup = lookup;
+        }
+        return lookup.has(instance);
     }
 
     private _clearPackedInstancesReferencing(instance: InstancedMesh): void {
@@ -2854,6 +2895,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             dataStorage._packedUnsortedInstancesValid = false;
             dataStorage._packedTransparentSorted = false;
             dataStorage._packedInFrozenMode = false;
+            dataStorage._packedEpoch = 0;
+            dataStorage._packedInstanceLookup = null;
         }
     }
 
@@ -6100,11 +6143,14 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             instance._indexInSourceMeshInstanceArray = -1;
             this.instances.pop();
 
-            // Release references to the removed instance from packed-instance caches only on render passes that reference it.
-            this._clearPackedInstancesReferencing(instance);
-            const lodLevels = this._internalMeshDataInfo._LODLevels;
-            for (let i = 0; i < lodLevels.length; i++) {
-                lodLevels[i].mesh?._clearPackedInstancesReferencing(instance);
+            if (instance._packedInstancesEpoch !== 0) {
+                // Release references to the removed instance from packed-instance caches only on render passes that reference it.
+                this._clearPackedInstancesReferencing(instance);
+                const lodLevels = this._internalMeshDataInfo._LODLevels;
+                for (let i = 0; i < lodLevels.length; i++) {
+                    lodLevels[i].mesh?._clearPackedInstancesReferencing(instance);
+                }
+                instance._packedInstancesEpoch = 0;
             }
         }
     }
