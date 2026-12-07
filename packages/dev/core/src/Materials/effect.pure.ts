@@ -324,6 +324,25 @@ export class Effect implements IDisposable {
     // True when the asynchronous preparation of the current pipeline context failed and no other preparation was started since
     private _pipelinePreparationFailed = false;
 
+    // The pipeline contexts replaced by a preparation that has not completed yet (see _prepareEffect)
+    private _replacedPipelineContexts: Nullable<IPipelineContext[]> = null;
+
+    // Returns whether the context was waiting to be released as a replaced context, and stops waiting
+    private _forgetReplacedPipelineContext(pipelineContext: IPipelineContext): boolean {
+        const index = this._replacedPipelineContexts?.indexOf(pipelineContext) ?? -1;
+        if (index < 0) {
+            return false;
+        }
+        this._replacedPipelineContexts!.splice(index, 1);
+        return true;
+    }
+
+    private _releaseReplacedPipelineContext(pipelineContext: IPipelineContext): void {
+        if (this._forgetReplacedPipelineContext(pipelineContext) && !_ReleaseSharedPipeline(pipelineContext)) {
+            this._engine._deletePipelineContext(pipelineContext);
+        }
+    }
+
     /**
      * True when the effect has shader sources it can be compiled from (rebuilt after a context loss for instance).
      * An effect whose initial shader file loading failed has none; one whose reprocessing failed keeps the sources it was compiled from.
@@ -942,6 +961,11 @@ export class Effect implements IDisposable {
      */
     public _prepareEffect(keepExistingPipelineContext = false) {
         const previousPipelineContext = this._pipelineContext;
+        // The context the preparation replaces is released once the new one is compiled (or when the effect is disposed before that)
+        const replacedPipelineContext = keepExistingPipelineContext ? null : previousPipelineContext;
+        if (replacedPipelineContext) {
+            (this._replacedPipelineContexts ??= []).push(replacedPipelineContext);
+        }
 
         this._isReady = false;
         this._pipelinePreparationFailed = false;
@@ -971,10 +995,11 @@ export class Effect implements IDisposable {
                     disableParallelCompilation: this._disableParallelShaderCompilation,
                     shaderProcessingContext: this._processingContext,
                     onRenderingStateCompiled: (pipelineContext) => {
-                        if (previousPipelineContext && !keepExistingPipelineContext && !_ReleaseSharedPipeline(previousPipelineContext)) {
-                            this._engine._deletePipelineContext(previousPipelineContext);
+                        if (replacedPipelineContext) {
+                            this._releaseReplacedPipelineContext(replacedPipelineContext);
                         }
-                        if (pipelineContext) {
+                        // An engine that compiles asynchronously can complete after the effect was force-disposed (releaseEffects())
+                        if (pipelineContext && !this._isDisposed) {
                             this._onRenderingStateCompiled(pipelineContext);
                         }
                     },
@@ -1079,6 +1104,8 @@ export class Effect implements IDisposable {
         if (previousPipelineContext) {
             this._pipelineContext = previousPipelineContext;
             this._isReady = true;
+            // current again: it must not be released as a replaced context
+            this._forgetReplacedPipelineContext(previousPipelineContext);
             notifyErrors();
         }
 
@@ -1697,6 +1724,11 @@ export class Effect implements IDisposable {
             resetCachedPipeline(this._pipelineContext);
         }
         this._engine._releaseEffect(this);
+
+        // A preparation still pending releases the context it replaces once it completes: it no longer will
+        while (this._replacedPipelineContexts?.length) {
+            this._releaseReplacedPipelineContext(this._replacedPipelineContexts[0]);
+        }
 
         this.clearCodeCache();
 

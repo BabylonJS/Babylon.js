@@ -814,4 +814,63 @@ void main() {
             vi.useRealTimers();
         }
     });
+
+    // An engine that prepares the pipeline contexts asynchronously (as WebGPU): each preparation completes when the test says so
+    function prepareAsynchronously(onCompleted: (onReady: () => void) => void) {
+        const completions: Array<() => void> = [];
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(async (...args: unknown[]) => {
+            await new Promise<void>((resolve) => completions.push(resolve));
+            onCompleted(args[10] as () => void);
+        });
+        return async () => {
+            completions.shift()!();
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        };
+    }
+
+    it("releases the pipeline context a pending rebuild replaces when the effect is disposed before the rebuild completes", async () => {
+        const effect = createEffect({ fallbacks: null });
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+        const previous = effect.getPipelineContext()!;
+        const deletePipelineContext = vi.spyOn(engine, "_deletePipelineContext");
+        // the rebuilt context is released with the effect: its preparation does not complete (see WebGPUEngine._preparePipelineContextAsync)
+        const complete = prepareAsynchronously(() => {});
+
+        effect._prepareEffect();
+        const rebuilt = effect.getPipelineContext();
+        effect.dispose();
+        await complete();
+
+        expect(deletePipelineContext).toHaveBeenCalledWith(previous);
+        expect(deletePipelineContext.mock.calls.filter(([context]) => context === previous)).toHaveLength(1);
+        expect(rebuilt).not.toBe(previous);
+    });
+
+    it("releases the pipeline context a rebuild replaces once, when the rebuild completes", async () => {
+        const effect = createEffect({ fallbacks: null });
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+        const previous = effect.getPipelineContext()!;
+        const deletePipelineContext = vi.spyOn(engine, "_deletePipelineContext");
+        const complete = prepareAsynchronously((onReady) => onReady());
+
+        effect._prepareEffect();
+        await complete();
+        expect(effect.isReady()).toBe(true);
+        effect.dispose();
+
+        expect(deletePipelineContext.mock.calls.filter(([context]) => context === previous)).toHaveLength(1);
+    });
+
+    it("does not complete the compilation of an effect force-disposed (releaseEffects) while its pipeline context is prepared", async () => {
+        const complete = prepareAsynchronously((onReady) => onReady());
+        const onCompiled = vi.fn();
+
+        const effect = createEffect({ fallbacks: null, onCompiled });
+        await vi.waitFor(() => expect(effect._isShaderCodeProcessingPending).toBe(false));
+        effect.dispose(true);
+        await complete();
+
+        expect(onCompiled).not.toHaveBeenCalled();
+        expect(effect.isReady()).toBe(false);
+    });
 });

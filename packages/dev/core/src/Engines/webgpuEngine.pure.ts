@@ -697,6 +697,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     private _snapshotHeldBack = false;
     // bumped when the pending creations no longer apply (device lost, engine disposed)
     private _pendingPipelinesGeneration = 0;
+    // the pipeline contexts waiting for the shader translators or for the compilation of their modules (see _preparePipelineContextAsync)
+    private _pendingPipelineContextPreparations = 0;
 
     /**
      * When true (default), the "leftover" uniform buffer of an effect (the buffer that holds the uniforms not declared in a named
@@ -1545,6 +1547,27 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._uniformBuffers = uboList;
 
         super._restoreEngineAfterContextLost(initEngine);
+    }
+
+    protected override _flagContextRestored(): void {
+        void this._flagContextRestoredAsync();
+    }
+
+    // The effects rebuilt for the restored device compile asynchronously. Rendering resumes once the context is flagged restored: the clear
+    // quad, which draws without checking whether its effect is ready, must be ready by then.
+    private async _flagContextRestoredAsync(): Promise<void> {
+        const device = this._device;
+        try {
+            await this._clearQuad.whenReadyAsync();
+        } catch (error) {
+            Logger.Error(`${this.name}: context restoration failed: ${String(error)}`);
+            return;
+        }
+        if (this._isDisposed || this._device !== device) {
+            // disposed, or lost again and restored by another restoration
+            return;
+        }
+        super._flagContextRestored();
     }
 
     /**
@@ -2977,7 +3000,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const shaderLanguage = webGpuContext.shaderProcessingContext.shaderLanguage;
 
         if (shaderLanguage === ShaderLanguage.GLSL && !this._glslangAndTintAreFullyLoaded) {
-            await this.prepareGlslangAndTintAsync();
+            this._pendingPipelineContextPreparations++;
+            try {
+                await this.prepareGlslangAndTintAsync();
+            } finally {
+                this._pendingPipelineContextPreparations--;
+            }
 
             if (webGpuContext.isDisposed) {
                 // the effect was released while the shader translators were loading: building its resources now would leak them
@@ -3003,10 +3031,27 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             ? this._compileRawPipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, shaderLanguage)
             : this._compilePipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, defines, shaderLanguage);
 
-        // The context must not report ready before the modules are known to be valid, else every draw would use an invalid pipeline
-        const [vertexInfo, fragmentInfo] = await Promise.all([stages.vertexStage.module.getCompilationInfo(), stages.fragmentStage?.module.getCompilationInfo()]);
+        if (webGpuContext.stages) {
+            // A context compiled before, specialized again for the integer vertex buffers of a draw (see checkNonFloatVertexBuffers): the
+            // draw builds its pipeline from the new stages right after this call, so they are not waited for. Only the types of the
+            // attributes of shaders whose modules compiled change.
+            webGpuContext.stages = stages;
+            onReady();
+            return;
+        }
 
-        if (webGpuContext.isDisposed) {
+        // The context must not report ready before the modules are known to be valid, else every draw would use an invalid pipeline
+        let vertexInfo: GPUCompilationInfo, fragmentInfo: GPUCompilationInfo | undefined;
+        this._pendingPipelineContextPreparations++;
+        try {
+            [vertexInfo, fragmentInfo] = await Promise.all([stages.vertexStage.module.getCompilationInfo(), stages.fragmentStage?.module.getCompilationInfo()]);
+        } finally {
+            this._pendingPipelineContextPreparations--;
+        }
+
+        if (webGpuContext.isDisposed || this._isDisposed) {
+            // the effect, or the engine and its device, were released while the modules compiled (releaseEffects() does not dispose the
+            // pipeline contexts of the effects it releases, engine disposal included)
             return;
         }
 
@@ -4092,6 +4137,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         this._endCurrentRenderPass();
 
+        if (this._snapshotRendering.record && this._effectsAreBeingPrepared()) {
+            // the snapshot must not keep a frame rendered without the effects being prepared: recorded again at the next frame
+            this._snapshotRendering.invalidateRecording();
+        }
+
         if (this._snapshotHeldBack) {
             // draws were held back for their mesh, and no pipeline the snapshot waits for will record it again: record the next frame
             this._snapshotHeldBack = false;
@@ -4900,6 +4950,20 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             // eslint-disable-next-line github/no-then
             pending.then(created, created);
         }
+    }
+
+    // Whether effects of the engine are being prepared: they are not ready, so a frame rendered now misses their draws, or draws with the
+    // effects they replace (shader hot swapping)
+    private _effectsAreBeingPrepared(): boolean {
+        if (this._pendingPipelineContextPreparations > 0) {
+            return true;
+        }
+        for (const key in this._compiledEffects) {
+            if (this._compiledEffects[key]._isShaderCodeProcessingPending) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private _forgetPendingPipelines(): void {

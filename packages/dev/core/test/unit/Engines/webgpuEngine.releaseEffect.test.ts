@@ -135,6 +135,7 @@ describe("WebGPUEngine._preparePipelineContextAsync", () => {
             prepareGlslangAndTintAsync: async () => await loading,
             dbgShowShaderCode: false,
             _compilePipelineStageDescriptor: compileStages,
+            _pendingPipelineContextPreparations: 0,
         } as unknown as WebGPUEngine;
         return { engine, translatorsLoaded, compileStages };
     }
@@ -142,9 +143,24 @@ describe("WebGPUEngine._preparePipelineContextAsync", () => {
     function CreateWGSLEngine(stages: ReturnType<typeof CreateStages>): WebGPUEngine {
         return {
             dbgShowShaderCode: false,
+            _isDisposed: false,
+            _pendingPipelineContextPreparations: 0,
             _compilePipelineStageDescriptor: () => stages,
             _getWGSLShader: (WebGPUEngine.prototype as unknown as { _getWGSLShader: unknown })._getWGSLShader,
         } as unknown as WebGPUEngine;
+    }
+
+    // A shader module whose compilation completes when the test says so
+    function CreatePendingShaderModule(): { module: GPUShaderModule; compiled: () => void } {
+        let compiled!: () => void;
+        const compiling = new Promise<void>((resolve) => (compiled = resolve));
+        const module = {
+            getCompilationInfo: async () => {
+                await compiling;
+                return { messages: [] };
+            },
+        } as unknown as GPUShaderModule;
+        return { module, compiled };
     }
 
     async function PrepareAsync(
@@ -243,5 +259,61 @@ describe("WebGPUEngine._preparePipelineContextAsync", () => {
         await expect(preparation).resolves.toBeUndefined();
         expect(pipelineContext.stages).toBeFalsy();
         expect(onReady).not.toHaveBeenCalled();
+    });
+
+    it("does not complete the compilation of an effect whose engine is disposed while its modules compile", async () => {
+        // releaseEffects(), called by the engine's disposal, does not dispose the pipeline contexts of the effects it releases
+        const { module, compiled } = CreatePendingShaderModule();
+        const engine = CreateWGSLEngine(CreateStages(undefined, module));
+        const pipelineContext = CreateWGSLPipelineContext(engine);
+        const onReady = vi.fn();
+
+        const preparation = PrepareAsync(engine, pipelineContext, onReady);
+        (engine as unknown as { _isDisposed: boolean })._isDisposed = true;
+        compiled();
+        await preparation;
+
+        expect(pipelineContext.isDisposed).toBe(false);
+        expect(onReady).not.toHaveBeenCalled();
+    });
+
+    it("counts the preparation as pending while the modules compile", async () => {
+        const { module, compiled } = CreatePendingShaderModule();
+        const engine = CreateWGSLEngine(CreateStages(undefined, module));
+        const pending = () => (engine as unknown as { _pendingPipelineContextPreparations: number })._pendingPipelineContextPreparations;
+
+        const preparation = PrepareAsync(engine, CreateWGSLPipelineContext(engine), vi.fn());
+        expect(pending()).toBe(1);
+        compiled();
+        await preparation;
+
+        expect(pending()).toBe(0);
+    });
+
+    it("counts the preparation as pending while the shader translators load", async () => {
+        const { engine, translatorsLoaded } = CreateLoadingEngine();
+        const pending = () => (engine as unknown as { _pendingPipelineContextPreparations: number })._pendingPipelineContextPreparations;
+
+        const preparation = PrepareAsync(engine, CreateGLSLPipelineContext(engine), vi.fn());
+        expect(pending()).toBe(1);
+        translatorsLoaded();
+        await preparation;
+
+        expect(pending()).toBe(0);
+    });
+
+    it("updates the stages of a compiled context specialized again synchronously, for the draw that builds its pipeline right after", () => {
+        // checkNonFloatVertexBuffers() prepares the context of the effect again, then the draw reads its stages to build its pipeline
+        const { module } = CreatePendingShaderModule();
+        const stages = CreateStages(module, module);
+        const engine = CreateWGSLEngine(stages);
+        const pipelineContext = CreateWGSLPipelineContext(engine);
+        pipelineContext.stages = CreateStages();
+        const onReady = vi.fn();
+
+        void PrepareAsync(engine, pipelineContext, onReady);
+
+        expect(pipelineContext.stages).toBe(stages);
+        expect(onReady).toHaveBeenCalledOnce();
     });
 });

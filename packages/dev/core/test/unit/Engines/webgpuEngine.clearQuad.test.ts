@@ -8,7 +8,13 @@ import { EngineStore } from "core/Engines/engineStore";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
 import { type Effect } from "core/Materials/effect.pure";
 import { Deferred } from "core/Misc/deferred";
+import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable.pure";
+
+// A shader module that compiles without messages
+function CreateShaderModule(): GPUShaderModule {
+    return { getCompilationInfo: async () => ({ messages: [] }) } as unknown as GPUShaderModule;
+}
 
 function MockWebGPU() {
     const device = {
@@ -19,7 +25,7 @@ function MockWebGPU() {
         createCommandEncoder: vi.fn(),
         createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn() })),
         createSampler: vi.fn(),
-        createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => ({ getCompilationInfo: async () => ({ messages: [] }) })),
+        createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => CreateShaderModule()),
         destroy: vi.fn(),
         queue: { writeBuffer: vi.fn() },
     };
@@ -105,12 +111,59 @@ describe("WebGPUEngine clear quad initialization", () => {
             if (label === "vertex") {
                 throw new Error("clear quad shader failed");
             }
-            return {};
+            return CreateShaderModule();
         });
 
         await expect(WebGPUEngine.CreateAsync(document.createElement("canvas"))).rejects.toThrow("clear quad shader failed");
 
         expect(device.destroy).toHaveBeenCalledOnce();
         expect(EngineStore.Instances).toHaveLength(0);
+    });
+});
+
+describe("WebGPUEngine context restoration", () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    // The members _flagContextRestored() uses, after the effects were rebuilt for the restored device (their modules still compiling)
+    function CreateRestoredEngine(whenClearQuadReadyAsync: () => Promise<void>) {
+        const engine = Object.create(WebGPUEngine.prototype) as WebGPUEngine;
+        const restored = vi.fn();
+        Object.assign(engine, {
+            _device: {},
+            _isDisposed: false,
+            _contextWasLost: true,
+            _clearQuad: { whenReadyAsync: whenClearQuadReadyAsync },
+            onContextRestoredObservable: new Observable<WebGPUEngine>(),
+        });
+        engine.onContextRestoredObservable.add(restored);
+        const flagContextRestored = () => (engine as unknown as { _flagContextRestored: () => void })._flagContextRestored();
+        return { engine, restored, flagContextRestored };
+    }
+
+    it("resumes rendering once the rebuilt clear quad effect is ready, which a clear in onContextRestoredObservable draws with", async () => {
+        const clearQuadReady = new Deferred<void>();
+        const { engine, restored, flagContextRestored } = CreateRestoredEngine(async () => await clearQuadReady.promise);
+        vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+
+        flagContextRestored();
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        expect(restored).not.toHaveBeenCalled();
+        expect((engine as unknown as { _contextWasLost: boolean })._contextWasLost).toBe(true);
+
+        clearQuadReady.resolve();
+        await vi.waitFor(() => expect(restored).toHaveBeenCalledOnce());
+        expect((engine as unknown as { _contextWasLost: boolean })._contextWasLost).toBe(false);
+    });
+
+    it("does not flag the context restored when the rebuilt clear quad effect fails to compile", async () => {
+        const { restored, flagContextRestored } = CreateRestoredEngine(async () => await Promise.reject(new Error("clear quad shader failed")));
+        const error = vi.spyOn(Logger, "Error").mockImplementation(() => {});
+
+        flagContextRestored();
+
+        await vi.waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining("clear quad shader failed")));
+        expect(restored).not.toHaveBeenCalled();
     });
 });

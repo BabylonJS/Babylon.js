@@ -164,6 +164,8 @@ function CreateEngine(compatibilityMode: boolean) {
         _bundleList: bundleList,
         _snapshotRendering: new WebGPUSnapshotRendering(engine, Constants.SNAPSHOTRENDERING_STANDARD, bundleList),
         _snapshotPendingPipelines: new Set(),
+        _pendingPipelineContextPreparations: 0,
+        _compiledEffects: {},
         _snapshotRecordAgain: false,
         _snapshotHeldBack: false,
         _pendingPipelinesGeneration: 0,
@@ -790,6 +792,32 @@ describe("WebGPUEngine asynchronous pipeline creation, through the draw path", (
         expect(frame(...passes)).toEqual([["box/main"]]);
         expect(engine._snapshotRendering.play).toBe(true);
         expect(frame(...passes)).toEqual([["box/main"]]);
+    });
+
+    it("records the snapshot again at each frame while effects are being prepared, then replays the frame recorded once they are ready", () => {
+        const { engine, cache, draw, frame } = CreateEngine(true);
+        engine._snapshotRendering.enabled = true;
+        const box = newMesh("box");
+        cache.prepare("box/old", "box/new");
+        // the material draws with the effect it replaces while the new one is prepared (shader hot swapping)
+        let effectKey = "box/old";
+        const passes = [() => draw(box.owner, box.context(Constants.RENDERPASS_MAIN), effectKey)];
+
+        // the modules of the new effect compile (see _preparePipelineContextAsync)
+        engine._pendingPipelineContextPreparations = 1;
+        expect(frame(...passes)).toEqual([["box/old"]]);
+        expect(engine._snapshotRendering.record).toBe(true);
+        // its shader code is processed (an asynchronous loading of its shader files, say)
+        engine._pendingPipelineContextPreparations = 0;
+        engine._compiledEffects = { pending: { _isShaderCodeProcessingPending: true } };
+        expect(frame(...passes)).toEqual([["box/old"]]);
+        expect(engine._snapshotRendering.record).toBe(true);
+
+        engine._compiledEffects = {};
+        effectKey = "box/new";
+        expect(frame(...passes)).toEqual([["box/new"]]);
+        expect(engine._snapshotRendering.play).toBe(true);
+        expect(frame(() => {})).toEqual([["box/new"]]);
     });
 
     it("ignores a creation that completes after the pending creations were forgotten (a lost device)", async () => {
