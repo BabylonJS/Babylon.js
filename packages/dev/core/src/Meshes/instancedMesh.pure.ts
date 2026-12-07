@@ -933,12 +933,18 @@ export function RegisterInstancedMesh(): void {
                 } else {
                     data[offset] = value;
                 }
+                if (this.isDisposed()) {
+                    return;
+                }
 
                 offset += stride;
             }
 
             for (let instanceIndex = 0; instanceIndex < instanceCount; instanceIndex++) {
                 const instance = visibleInstances![instanceIndex];
+                if (!instance || instance.isDisposed() || !instance.instancedBuffers) {
+                    return;
+                }
 
                 const value = instance.instancedBuffers[kind] ?? 0;
 
@@ -948,6 +954,9 @@ export function RegisterInstancedMesh(): void {
                     value.copyToArray(data, offset);
                 } else {
                     data[offset] = value;
+                }
+                if (this.isDisposed() || instance.isDisposed()) {
+                    return;
                 }
 
                 offset += stride;

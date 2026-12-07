@@ -3580,6 +3580,240 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("recreates grown world and previous-world GPU buffers on the next successful draw after a skipped pack", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        scene.needsPreviousWorldMatrices = true;
+        try {
+            const camera = new FreeCamera("growSkipCam", new Vector3(0, 0, -20), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("growSkipMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("growSkipMat", scene);
+            mesh.alwaysSelectAsActiveMesh = true;
+
+            const origCreateDynamic = engine.createDynamicVertexBuffer;
+            vi.spyOn(engine, "createDynamicVertexBuffer").mockImplementation((data: any) => {
+                const buf = origCreateDynamic.call(engine, data);
+                buf.capacity = ArrayBuffer.isView(data) ? data.byteLength : typeof data === "number" ? data : data.length * 4;
+                return buf;
+            });
+
+            const updateCalls: Array<{ capacity: number; byteLength: number }> = [];
+            const origUpdateDynamic = engine.updateDynamicVertexBuffer;
+            vi.spyOn(engine, "updateDynamicVertexBuffer").mockImplementation((vb, data: any, byteOffset?: number, byteLength?: number) => {
+                const capacity = (vb as unknown as { capacity: number }).capacity;
+                const writeBytes = byteLength ?? (ArrayBuffer.isView(data) ? data.byteLength : data.length * 4);
+                updateCalls.push({ capacity, byteLength: writeBytes });
+                if (writeBytes > capacity) {
+                    throw new Error(`GPU write overflow: ${writeBytes} > ${capacity}`);
+                }
+                return origUpdateDynamic.call(engine, vb, data, byteOffset, byteLength);
+            });
+
+            let exhaustPack = false;
+            class ExhaustableInstancedMesh extends InstancedMesh {
+                public override getWorldMatrix(): Matrix {
+                    if (exhaustPack) {
+                        const ds = (mesh as any)._instanceDataStorage;
+                        const st = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+                        if (st) {
+                            st._packedEpoch = 0;
+                        }
+                    }
+                    return super.getWorldMatrix();
+                }
+            }
+
+            const inst0 = new ExhaustableInstancedMesh("growSkip0", mesh);
+            inst0.alwaysSelectAsActiveMesh = true;
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1: initial draw creates 32-instance (2048 B) world and previous-world GPU buffers.
+            scene.render();
+            const ds = (mesh as any)._instanceDataStorage;
+            const storage = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+            const initialMainBuf = storage.instancesBuffer;
+            const initialPrevBuf = storage.instancesPreviousBuffer;
+            expect(initialMainBuf.getBuffer().capacity).toBe(32 * 16 * 4);
+            expect(initialPrevBuf.getBuffer().capacity).toBe(32 * 16 * 4);
+
+            // Add 35 more instances so total matricesCount (37) exceeds 32 and grows CPU instancesBufferSize to 64*64=4096 B.
+            for (let i = 1; i <= 35; i++) {
+                const extra = mesh.createInstance(`growSkip${i}`);
+                extra.alwaysSelectAsActiveMesh = true;
+            }
+
+            // Frame 2: pack exhausts retries and returns early after CPU arrays grew to 4096 B.
+            exhaustPack = true;
+            scene.render();
+            expect(storage.instancesBufferSize).toBe(64 * 16 * 4);
+            expect(storage.instancesBuffer).toBe(initialMainBuf);
+            expect(storage.instancesPreviousBuffer).toBe(initialPrevBuf);
+
+            // Frame 3: next successful draw must recreate BOTH GPU buffers at 4096 B instead of writing into the old 2048 B VBOs.
+            exhaustPack = false;
+            updateCalls.length = 0;
+            expect(() => scene.render()).not.toThrow();
+            expect(storage.instancesBuffer).not.toBe(initialMainBuf);
+            expect(storage.instancesPreviousBuffer).not.toBe(initialPrevBuf);
+            expect(storage.instancesBuffer.getBuffer().capacity).toBe(64 * 16 * 4);
+            expect(storage.instancesPreviousBuffer.getBuffer().capacity).toBe(64 * 16 * 4);
+            for (const call of updateCalls) {
+                expect(call.byteLength).toBeLessThanOrEqual(call.capacity);
+            }
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("aborts submission safely when a custom instanced-buffer serializer disposes a later instance", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        scene.needsPreviousWorldMatrices = true;
+        try {
+            const camera = new FreeCamera("customAttrDisposeCam", new Vector3(0, 0, -5), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("customAttrDisposeMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("customAttrDisposeMat", scene);
+            mesh.isVisible = false;
+            mesh.registerInstancedBuffer("customTint", 4);
+            mesh.instancedBuffers.customTint = new Color4(1, 1, 1, 1);
+
+            const instA = mesh.createInstance("customAttrA");
+            instA.position.set(-1, 0, 0);
+            const instB = mesh.createInstance("customAttrB");
+            instB.position.set(1, 0, 0);
+            instB.instancedBuffers.customTint = new Color4(0, 1, 0, 1);
+
+            let disposeBOnSerialize = false;
+            instA.instancedBuffers.customTint = {
+                toArray: (array: Float32Array, index: number) => {
+                    array[index] = 1;
+                    array[index + 1] = 0;
+                    array[index + 2] = 0;
+                    array[index + 3] = 1;
+                    if (disposeBOnSerialize) {
+                        disposeBOnSerialize = false;
+                        instB.dispose();
+                    }
+                },
+            };
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1: normal baseline draw succeeds with both instances.
+            scene.render();
+            expect(instA._previousWorldMatrix!.m[12]).toBeCloseTo(-1);
+
+            // Frame 2: instA moves to -0.5, and its custom attribute serializer disposes instB mid-serialization.
+            // Must not throw TypeError, must skip drawing the invalidated batch, and must not advance motion history.
+            let drawCount = 0;
+            const origDraw = engine.drawElementsType;
+            vi.spyOn(engine, "drawElementsType").mockImplementation((...args) => {
+                drawCount++;
+                return origDraw.apply(engine, args);
+            });
+            instA.position.x = -0.5;
+            disposeBOnSerialize = true;
+            expect(() => scene.render()).not.toThrow();
+            expect(instB.isDisposed()).toBe(true);
+            expect(drawCount).toBe(0);
+            expect(instA._previousWorldMatrix!.m[12]).toBeCloseTo(-1);
+
+            // Frame 3: subsequent draw with surviving instA succeeds cleanly.
+            drawCount = 0;
+            scene.render();
+            expect(drawCount).toBe(1);
+            expect(instA._previousWorldMatrix!.m[12]).toBeCloseTo(-0.5);
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("commits motion history from sampled CPU matrices at full precision under floating origin and mid-pack source mutation", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        scene.needsPreviousWorldMatrices = true;
+        scene.floatingOriginOffset.set(10_000_000, 0, 0);
+        try {
+            const camera = new FreeCamera("motionOriginCam", new Vector3(0, 0, -5), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("motionOriginSrc", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("motionOriginMat", scene);
+            mesh.alwaysSelectAsActiveMesh = true;
+            mesh.position.set(10_000_000, 0, 0);
+
+            // Instance A supplies a Float64 world matrix at X = 10,000,000.50000001:
+            // subtracting origin 10,000,000 packs Float32 0.5, which if added back to 10,000,000 rounds to 10,000,000
+            // instead of the original 10,000,001 from direct CPU precision.
+            const float64Matrix = Matrix.Identity();
+            (float64Matrix as unknown as { _m: Float64Array })._m = new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10_000_000.50000001, 0, 0, 1]);
+            class HighPrecisionInstancedMesh extends InstancedMesh {
+                public override getWorldMatrix(): Matrix {
+                    return float64Matrix;
+                }
+            }
+            const instA = new HighPrecisionInstancedMesh("motionOriginA", mesh);
+            instA.alwaysSelectAsActiveMesh = true;
+
+            // Instance B mutates the source mesh's live world matrix after slot 0 has already been packed.
+            let mutateSourceDuringPack = true;
+            class MutatingSourceInstancedMesh extends InstancedMesh {
+                public override getWorldMatrix(): Matrix {
+                    if (mutateSourceDuringPack) {
+                        mutateSourceDuringPack = false;
+                        mesh.position.x = 10_000_050;
+                        mesh.computeWorldMatrix(true);
+                    }
+                    return super.getWorldMatrix();
+                }
+            }
+            const instB = new MutatingSourceInstancedMesh("motionOriginB", mesh);
+            instB.alwaysSelectAsActiveMesh = true;
+            instB.position.set(10_000_002, 0, 0);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1: source packed at 10,000,000 (then mutated to 10,000,050 by instB); instA packed at 10,000,000.50000001.
+            scene.render();
+            const ds = (mesh as any)._instanceDataStorage;
+            const storage = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+
+            // Upload buffer holds relative Float32 positions: source=0, instA=0.5, instB=2.
+            expect(storage.instancesData[12]).toBe(0);
+            expect(storage.instancesData[16 + 12]).toBe(0.5);
+            expect(storage.instancesData[32 + 12]).toBe(2);
+
+            // Committed previous matrices must reflect the sampled CPU matrices, NOT the mutated live source or Float32-reconstructed tie.
+            expect(ds.masterMeshPreviousWorldMatrix.m[12]).toBe(10_000_000);
+            expect(instA._previousWorldMatrix!.m[12]).toBe(Math.fround(10_000_000.50000001));
+            expect(instA._previousWorldMatrix!.m[12]).toBe(10_000_001);
+
+            // Frame 2: previous-world upload carries the exact committed history (10,000,000 for source, 10,000,001 for instA).
+            scene.render();
+            expect(storage.instancesPreviousData[12]).toBe(10_000_000);
+            expect(storage.instancesPreviousData[16 + 12]).toBe(10_000_001);
+            expect(storage.instancesData[12]).toBe(50);
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {
