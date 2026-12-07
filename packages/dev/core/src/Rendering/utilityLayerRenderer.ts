@@ -180,8 +180,6 @@ export class UtilityLayerRenderer implements IDisposable {
     private _simulatedPointerOutObserver: Nullable<Observer<number>> = null;
     private _forwardedHoverPointers = new Map<number, number>();
     private _activeSimulatedPointerOutStates: Nullable<Set<EventState>> = null;
-    private _fallbackPointerOutStates: Nullable<EventState[]> = null;
-    private _fallbackPointerOutDepth = 0;
     private _disposing = false;
     /**
      * Instantiates a UtilityLayerRenderer
@@ -591,88 +589,20 @@ export class UtilityLayerRenderer implements IDisposable {
 
     private _notifyPublicSimulatedPointerOut(pointerId: number): void {
         const observable = this.onPointerOutObservable;
-        if (observable._usePerDepthEventState) {
-            let markedState: Nullable<EventState> = null;
-            observable._onNextSyncState = (state: EventState) => {
-                if (state.target === this && state.lastReturnValue === pointerId && state.userInfo === undefined) {
-                    markedState = state;
-                    this._markSimulatedPointerOutState(state);
-                }
-            };
-            try {
-                observable.notifyObservers(pointerId, -1, this);
-            } finally {
-                observable._onNextSyncState = null;
-                if (markedState) {
-                    this._unmarkSimulatedPointerOutState(markedState);
-                }
+        let markedState: Nullable<EventState> = null;
+        observable._onNextSyncState = (state: EventState) => {
+            if (state.target === this && state.lastReturnValue === pointerId && state.userInfo === undefined) {
+                markedState = state;
+                this._markSimulatedPointerOutState(state);
             }
-            return;
-        }
-        const depth = this._fallbackPointerOutDepth++;
-        if (!this._fallbackPointerOutStates) {
-            this._fallbackPointerOutStates = [];
-        }
-        let state = this._fallbackPointerOutStates[depth];
-        if (!state) {
-            state = new EventState(0);
-            this._fallbackPointerOutStates[depth] = state;
-        }
-        state.initialize(-1, false, this);
-        state.userInfo = undefined;
-        this._markSimulatedPointerOutState(state);
+        };
         try {
-            // Supply the depth-pooled marked EventState to the replacement observable's outer notifyObservers call
-            // while restoring its original _eventState descriptor immediately on first read (before any observer runs)
-            // so notifyIfTriggered and subclass notifyObservers overrides are preserved and nested sync/Promise
-            // notifications still receive the replacement observable's separate unmarked _eventState.
-            const previousDescriptor = Object.getOwnPropertyDescriptor(observable, "_eventState");
-            if (previousDescriptor?.configurable || (!previousDescriptor && Object.isExtensible(observable))) {
-                let restored = false;
-                const restoreDescriptor = () => {
-                    if (!restored) {
-                        restored = true;
-                        if (previousDescriptor) {
-                            Object.defineProperty(observable, "_eventState", previousDescriptor);
-                        } else {
-                            delete (observable as { _eventState?: EventState })._eventState;
-                        }
-                    }
-                };
-                Object.defineProperty(observable, "_eventState", {
-                    configurable: true,
-                    enumerable: previousDescriptor ? previousDescriptor.enumerable : true,
-                    get: () => {
-                        restoreDescriptor();
-                        return state;
-                    },
-                    set: (value: EventState) => {
-                        restoreDescriptor();
-                        observable._eventState = value;
-                    },
-                });
-                try {
-                    observable.notifyObservers(pointerId, -1, this);
-                } finally {
-                    restoreDescriptor();
-                }
-            } else if (previousDescriptor?.writable) {
-                const previousState = observable._eventState;
-                observable._eventState = state;
-                try {
-                    observable.notifyObservers(pointerId, -1, this);
-                } finally {
-                    observable._eventState = previousState;
-                }
-            } else {
-                observable.notifyObservers(pointerId, -1, this);
-            }
+            observable.notifyObservers(pointerId, -1, this);
         } finally {
-            this._unmarkSimulatedPointerOutState(state);
-            state.initialize(0);
-            state.lastReturnValue = undefined;
-            state.userInfo = undefined;
-            this._fallbackPointerOutDepth--;
+            observable._onNextSyncState = null;
+            if (markedState) {
+                this._unmarkSimulatedPointerOutState(markedState);
+            }
         }
     }
 
