@@ -3274,6 +3274,18 @@ describe("ThinNativeEngine", () => {
             expect(texture.isReady).toBe(true);
         });
 
+        it.each(["texture.ktx2?v=2", "texture.ktx2?v=1.2", "getTexture.php?file=texture.ktx2"])("loads %s with the KTX loader", async (url) => {
+            const { engine, nativeEngine } = createEngine();
+            const ktx2Data = mockKtx2MipChain();
+
+            const texture = engine.createTexture(url, false, false, null, undefined, null, null, ktx2Data);
+            await flushAsync();
+
+            expect(AbstractEngine.GetCompatibleTextureLoader).toHaveBeenCalledWith(".ktx2", undefined);
+            expect(nativeEngine.loadRawTexture).toHaveBeenCalledOnce();
+            expect(texture.isReady).toBe(true);
+        });
+
         it("fails decoded multi-mip loads on runtimes without per-mip uploads", async () => {
             const { engine, nativeEngine } = createEngine();
             delete nativeEngine.updateTextureData;

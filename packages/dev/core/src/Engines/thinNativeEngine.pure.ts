@@ -75,6 +75,7 @@ import { type WebGLHardwareTexture } from "./WebGL/webGLHardwareTexture";
 import { _TimeToken } from "../Instrumentation/timeToken";
 import { PerfCounter } from "../Misc/perfCounter";
 import { DecodeBase64UrlToBinary } from "../Misc/fileTools.pure";
+import { GetExtensionFromUrl } from "../Misc/urlTools";
 
 declare const _native: INative;
 
@@ -3115,7 +3116,15 @@ export class ThinNativeEngine extends ThinEngine {
 
         // establish the file extension, if possible
         const lastDot = url.lastIndexOf(".");
-        const extension = forcedExtension ? forcedExtension : lastDot > -1 ? url.substring(lastDot).toLowerCase() : "";
+        let extension = forcedExtension ? forcedExtension : lastDot > -1 ? url.substring(lastDot).toLowerCase() : "";
+        const usesTextureLoader = (ext: string) => ext.endsWith(".ies") || ext.endsWith(".basis") || ext.endsWith(".ktx") || ext.endsWith(".ktx2");
+        // a query string (e.g. "texture.ktx2?v=2") hides the extension of the path
+        if (!forcedExtension && !usesTextureLoader(extension)) {
+            const pathExtension = GetExtensionFromUrl(url);
+            if (usesTextureLoader(pathExtension)) {
+                extension = pathExtension;
+            }
+        }
 
         // some formats are already supported by bimg, no need to try to load them with JS
         // leaving TextureLoader extension check for future use
