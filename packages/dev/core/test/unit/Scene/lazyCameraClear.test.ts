@@ -94,6 +94,7 @@ function CreateWorld(lazy: boolean): IWorld {
     box.material = new StandardMaterial("material", scene);
 
     const names = new Map<RenderTargetWrapper, string>();
+    const textures = new Map<RenderTargetTexture, string>();
     const frame: IFrame = { contents: {}, reads: [], events: [], fired: 0 };
     let label = "mesh";
 
@@ -111,7 +112,18 @@ function CreateWorld(lazy: boolean): IWorld {
         if (!target) {
             return "canvas";
         }
-        const name = names.get(target) ?? "another target";
+        let name = names.get(target);
+        if (!name) {
+            for (const [texture, textureName] of textures) {
+                const eyeLayersTarget = (texture as unknown as { _eyeLayers?: Nullable<{ renderTarget: RenderTargetWrapper }> })._eyeLayers?.renderTarget;
+                if (eyeLayersTarget === target) {
+                    name = textureName;
+                    names.set(target, textureName);
+                    break;
+                }
+            }
+        }
+        name ??= "another target";
         return target.is2DArray ? `${name} layer ${layers.get(target)}` : name;
     };
     const content = (target: string) => (frame.contents[target] ||= { color: [], depth: [], stencil: [] });
@@ -147,6 +159,7 @@ function CreateWorld(lazy: boolean): IWorld {
 
     const name = (texture: RenderTargetTexture, textureName: string) => {
         names.set(texture.renderTarget!, textureName);
+        textures.set(texture, textureName);
         return texture;
     };
     const paint = (what: string) => {
@@ -679,7 +692,7 @@ describe("Lazy clear of a camera's target", () => {
                     const targetName = CreateTargetName(target);
 
                     expect(lazy.contents).toEqual(eager.contents);
-                    expect(lazy.contents[name]).toBeDefined();
+                    expect(lazy.contents[name] !== undefined || Object.keys(lazy.contents).some((key) => key.startsWith(`${name} layer `))).toBe(true);
 
                     const events = lazy.events;
                     const clear = IndexOf(events, new RegExp(`^clear.* -> ${targetName}$`));
