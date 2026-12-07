@@ -31,7 +31,7 @@ describe("ShaderCodeCursor", () => {
     it("ignores parentheses in comments", () => {
         expect(cursorLines("for (/* ) */;;) {")).toEqual(["for (/* ) */;;", ") {"]);
         expect(cursorLines("float a = 1.0; /* ( */;; float b = 2.0;")).toEqual(["float a = 1.0;", "/* ( */;", "float b = 2.0;"]);
-        expect(cursorLines("float a = f(1.0); // (;;")).toEqual(["float a = f(1.0);", "// (;"]);
+        expect(cursorLines("float a = f(1.0); // (;;")).toEqual(["float a = f(1.0);", "// (;;"]);
     });
 
     it("never moves a semicolon to another line", () => {
@@ -50,5 +50,18 @@ describe("ShaderCodeCursor", () => {
 
     it("still drops empty statements outside parentheses", () => {
         expect(cursorLines("float a = 1.0;; float b = 2.0;")).toEqual(["float a = 1.0;", "float b = 2.0;"]);
+    });
+
+    it("keeps a line comment that holds a semicolon in one piece", () => {
+        expect(cursorLines("let a = b; // past the border; its copy across")).toEqual(["let a = b;", "// past the border; its copy across"]);
+        expect(cursorLines("foo( // first; second")).toEqual(["foo( // first; second"]);
+    });
+
+    it("still splits the statements before a line comment", () => {
+        expect(cursorLines("a = 1; b = 2; // one; two;")).toEqual(["a = 1;", "b = 2;", "// one; two;"]);
+    });
+
+    it("does not read a line comment inside a block comment", () => {
+        expect(cursorLines("/* // */ a = 1; b = 2;")).toEqual(["/* // */ a = 1;", "b = 2;"]);
     });
 });

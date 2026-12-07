@@ -73,6 +73,12 @@ export class ShaderCodeCursor {
                     let subLine = split[index];
                     ShaderCodeCursor._ScanCode(scan, subLine);
 
+                    if (scan.inLineComment) {
+                        // The rest of the line is a comment: its semicolons end no statement
+                        this._lines.push(split.slice(index).join(";").trim());
+                        break;
+                    }
+
                     subLine = subLine.trim();
 
                     if (!subLine) {
