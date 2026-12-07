@@ -29,6 +29,7 @@ import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
 import { VertexData } from "core/Meshes/mesh.vertexData";
 import { InstancedMesh } from "core/Meshes/instancedMesh";
+import { TransformNode } from "core/Meshes/transformNode";
 import { ParticleSystem } from "core/Particles/particleSystem";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import "core/Rendering/boundingBoxRenderer";
@@ -3365,6 +3366,129 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             vi.restoreAllMocks();
             scene1.dispose();
             scene2.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("preserves infinite-distance billboard LOD scale when camera.getWorldMatrix recomputes a scaled parent node", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camParent = new TransformNode("scaledCamParent", scene);
+            camParent.scaling.set(3, 3, 3);
+            camParent.position.set(2, 0, 0);
+            const camera = new FreeCamera("scaledParentCam", new Vector3(0, 0, -5), scene);
+            camera.parent = camParent;
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const lodMesh = CreatePlane("infiniteBillboardLod", { size: 1 }, scene);
+            lodMesh.billboardMode = Mesh.BILLBOARDMODE_ALL;
+            lodMesh.infiniteDistance = true;
+            lodMesh.scaling.set(2, 2, 2);
+
+            // Force camParent to be dirty so camera.getWorldMatrix() runs TransformNode.computeWorldMatrix()
+            // and writes camParent's scale (3,3,3) into TransformNode._TmpScaling.
+            camParent.position.x = 4;
+            camParent.markAsDirty();
+            camera.markAsDirty();
+
+            const result = new Matrix();
+            lodMesh._computeBillboardWorldMatrixWithParent(Matrix.Identity(), result, camera);
+
+            // Second call with camParent already synced gives the uncontaminated reference matrix.
+            const reference = new Matrix();
+            lodMesh._computeBillboardWorldMatrixWithParent(Matrix.Identity(), reference, camera);
+            const extractedScale = new Vector3();
+            const referenceScale = new Vector3();
+            result.decompose(extractedScale);
+            reference.decompose(referenceScale);
+            expect(extractedScale.x).toBeCloseTo(referenceScale.x);
+            expect(extractedScale.y).toBeCloseTo(referenceScale.y);
+            expect(extractedScale.z).toBeCloseTo(referenceScale.z);
+            expect(result.equalsWithEpsilon(reference, 1e-5)).toBe(true);
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("restarts packing cleanly without sparse holes when a getter disposes another packed instance mid-loop", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("midDisposeCam", new Vector3(0, 0, -5), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const sourceMesh = CreatePlane("midDisposeSrc", { size: 1 }, scene);
+            sourceMesh.material = new StandardMaterial("midDisposeSrcMat", scene);
+            sourceMesh.isVisible = false;
+            (sourceMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+
+            const altMesh = CreatePlane("midDisposeAlt", { size: 1 }, scene);
+            altMesh.material = new StandardMaterial("midDisposeAltMat", scene);
+            altMesh.isVisible = false;
+            (altMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+
+            const isTracking = (inst: any, mesh: Mesh): boolean => inst._packedAlternateMesh === mesh || !!inst._packedAlternateMeshes?.has(mesh);
+
+            const instA = sourceMesh.createInstance("midDisposeA");
+            instA.position.set(1, 0, 0);
+
+            let disposeAOnGetWorld = false;
+            class DisposingGetterInstancedMesh extends InstancedMesh {
+                public override getWorldMatrix(): Matrix {
+                    if (disposeAOnGetWorld) {
+                        disposeAOnGetWorld = false;
+                        instA.dispose();
+                    }
+                    return super.getWorldMatrix();
+                }
+            }
+
+            const instB = new DisposingGetterInstancedMesh("midDisposeB", sourceMesh);
+            instB.position.set(2, 0, 0);
+            const instC = sourceMesh.createInstance("midDisposeC");
+            instC.position.set(3, 0, 0);
+
+            const rtt = new RenderTargetTexture("midDisposeRtt", 64, scene);
+            rtt.activeCamera = camera;
+            rtt.renderList = [instB, instC];
+            camera.customRenderTargets.push(rtt);
+
+            scene.customLODSelector = (mesh) => (mesh === instA || mesh === instB || mesh === instC ? altMesh : mesh);
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1: warm both colorPass ([instA, instB, instC]) and rttPass ([instB, instC]).
+            scene.render();
+            const colorStorage = (altMesh as any)._instanceDataStorage.renderPasses[camera.renderPassId];
+            expect(colorStorage._packedInstances).toEqual([instA, instB, instC]);
+
+            // Frame 2: stop rendering RTT so rttPass keeps [instB, instC] alive on altMesh, while instB's getter
+            // disposes instA mid-pack during colorPass. Repacking must restart cleanly with no holes.
+            camera.customRenderTargets.length = 0;
+            disposeAOnGetWorld = true;
+            expect(() => scene.render()).not.toThrow();
+            expect(colorStorage._packedInstances).toEqual([instB, instC]);
+            expect(colorStorage.instancesData[12]).toBeCloseTo(2);
+            expect(colorStorage.instancesData[16 + 12]).toBeCloseTo(3);
+            expect(isTracking(instA, altMesh)).toBe(false);
+            expect(isTracking(instB, altMesh)).toBe(true);
+            expect(isTracking(instC, altMesh)).toBe(true);
+
+            // Subsequent unlink/dispose of instB must not encounter holes and must clear both passes cleanly.
+            expect(() => instB.dispose()).not.toThrow();
+            expect(colorStorage._packedInstances?.length ?? 0).toBe(0);
+            expect(isTracking(instB, altMesh)).toBe(false);
+
+            instC.dispose();
+            rtt.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
             engine.dispose();
         }
     });

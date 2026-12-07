@@ -1258,16 +1258,23 @@ export class TransformNode extends Node {
     public _computeBillboardWorldMatrixWithParent(parentWorldMatrix: Matrix, result: Matrix, camera: Nullable<Camera> = null): Matrix {
         camera = camera || this.getScene().activeCamera;
 
+        // Resolve camera world matrix before touching TransformNode._Tmp* scratch registers because
+        // a parented camera can recompute its parent through TransformNode.computeWorldMatrix().
+        let infiniteTx = 0;
+        let infiniteTy = 0;
+        let infiniteTz = 0;
+        if (this._infiniteDistance && !this.parent && camera) {
+            const m = camera.getWorldMatrix().m;
+            infiniteTx = m[12];
+            infiniteTy = m[13];
+            infiniteTz = m[14];
+        }
+
         const scaling = TransformNode._TmpScaling;
         scaling.copyFromFloats(this._scaling.x * this.scalingDeterminant, this._scaling.y * this.scalingDeterminant, this._scaling.z * this.scalingDeterminant);
 
         const translation = TransformNode._TmpTranslation;
-        if (this._infiniteDistance && !this.parent && camera) {
-            const m = camera.getWorldMatrix().m;
-            translation.copyFromFloats(m[12], m[13], m[14]);
-        } else {
-            translation.copyFromFloats(0, 0, 0);
-        }
+        translation.copyFromFloats(infiniteTx, infiniteTy, infiniteTz);
 
         let rotation: Quaternion;
         if (this._rotationQuaternion) {
@@ -1327,11 +1334,13 @@ export class TransformNode extends Node {
     private _applyBillboardToWorldMatrix(worldMatrix: Matrix, camera: Camera, useBillboardPosition: boolean): void {
         // Billboarding based on camera orientation (testing PG:http://www.babylonjs-playground.com/#UJEIL#13)
         if (!useBillboardPosition) {
+            // Get camera view matrix before writing TmpVectors.Vector3[0] in case a parented camera recomputes its parent.
+            const cameraViewMatrix = camera.getViewMatrix();
+
             const storedTranslation = TmpVectors.Vector3[0];
             worldMatrix.getTranslationToRef(storedTranslation); // Save translation
 
-            // Get camera view matrix
-            TmpVectors.Matrix[1].copyFrom(camera.getViewMatrix());
+            TmpVectors.Matrix[1].copyFrom(cameraViewMatrix);
 
             const isRH = this.getScene().useRightHandedSystem;
 
@@ -1376,12 +1385,14 @@ export class TransformNode extends Node {
         }
         // Billboarding based on camera position
         else {
+            // Resolve camera position before writing TmpVectors.Vector3[0].
+            const cameraPosition = camera.globalPosition;
+
             const storedTranslation = TmpVectors.Vector3[0];
             // Save translation
             worldMatrix.getTranslationToRef(storedTranslation);
 
             // Compute camera position in local space
-            const cameraPosition = camera.globalPosition;
             worldMatrix.invertToRef(TmpVectors.Matrix[1]);
             const camInObjSpace = TmpVectors.Vector3[1];
             Vector3.TransformCoordinatesToRef(cameraPosition, TmpVectors.Matrix[1], camInObjSpace);
