@@ -117,6 +117,10 @@ export function RegisterNativeEngineCubeTexture(): void {
             const pathExtension = GetExtensionFromUrl(rootUrl);
             if (pathExtension === ".env" || pathExtension === ".dds") {
                 extension = pathExtension;
+                if (extension === ".env") {
+                    // CubeTexture may have kept gamma space from the query suffix (e.g. "environment.env?fallback=preview.basis"); ENV data is linear
+                    texture._gammaSpace = false;
+                }
             }
         }
 

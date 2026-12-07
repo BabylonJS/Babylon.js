@@ -915,6 +915,25 @@ describe("ThinNativeEngine", () => {
             expect(cube.isReady()).toBe(true);
         });
 
+        it("loads environment.env?fallback=preview.basis as a linear RGBD ENV", async () => {
+            const engine = createCubeEngine(1);
+            const url = "environment.env?fallback=preview.basis";
+            const loadFile = vi.fn((_url: string, onSuccess: (data: ArrayBuffer) => void) => onSuccess(createEnvData()));
+            const loadCubeTextureWithMips = vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess());
+            Object.assign(engine, { _loadFile: loadFile, updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, { loadCubeTextureWithMips });
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(loadFile).toHaveBeenCalledTimes(1);
+            expect(loadFile.mock.calls[0][0]).toBe(url);
+            expect(loadCubeTextureWithMips).toHaveBeenCalledTimes(1);
+            expect(cube.isReady()).toBe(true);
+            expect(cube.isRGBD).toBe(true);
+            expect(cube.gammaSpace).toBe(false);
+        });
+
         it("loads the DDS of environment.dds?v=1.2 from that URL, not from face files", async () => {
             const engine = createCubeEngine();
             const url = "environment.dds?v=1.2";
