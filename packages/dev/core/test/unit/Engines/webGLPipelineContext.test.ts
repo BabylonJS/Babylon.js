@@ -113,6 +113,8 @@ describe("WebGLPipelineContext uniform blocks", () => {
         fill();
         const bindingQueries = gl.getUniformBlockIndex.mock.calls.length;
         expect(bindingQueries).toBe(2);
+        // only the INVALID_INDEX of the inactive block needs the context to be checked: a valid index proves the block is active
+        expect(gl.isContextLost).toHaveBeenCalledTimes(1);
         expect(pipelineContext._isUniformBlockActive("Material")).toBe(true);
         expect(pipelineContext._isUniformBlockActive("Scene")).toBe(false);
         expect(gl.getUniformBlockIndex).toHaveBeenCalledTimes(bindingQueries);
@@ -133,6 +135,7 @@ describe("WebGLPipelineContext uniform blocks", () => {
 
         fill();
         expect(pipelineContext._isUniformBlockActive("Material")).toBe(true);
+        expect(pipelineContext._isUniformBlockActive("Scene")).toBe(true);
         expect(pipelineContext._isUniformBlockActive("Displacement")).toBe(true);
 
         // the bindings are set up again on restoration

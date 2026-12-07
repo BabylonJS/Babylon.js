@@ -62,9 +62,11 @@ export class WebGLPipelineContext implements IPipelineContext {
      * @internal
      */
     public _setUniformBlockIndex(blockName: string, blockIndex: number): void {
-        // a lost context answers INVALID_INDEX for every block: the bindings are set up again when it is restored
-        if (!this.engine._gl?.isContextLost()) {
-            this._activeUniformBlocks[blockName] = blockIndex !== 0xffffffff;
+        if (blockIndex !== 0xffffffff) {
+            this._activeUniformBlocks[blockName] = true;
+        } else if (!this.engine._gl?.isContextLost()) {
+            // a lost context answers INVALID_INDEX for every block: the bindings are set up again when it is restored
+            this._activeUniformBlocks[blockName] = false;
         }
     }
 
