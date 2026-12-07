@@ -5086,6 +5086,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     const lodEntry = frozenRendered ? null : mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
                     let meshToRender = frozenRendered ?? lodEntry?.[0] ?? mesh;
 
+                    if (mesh.isAnInstance && meshToRender !== mesh && !meshToRender.isAnInstance) {
+                        (mesh as InstancedMesh)._currentLOD = meshToRender as Mesh;
+                    }
+
                     mesh._preActivate();
                     if (meshToRender !== mesh) {
                         meshToRender._preActivate();

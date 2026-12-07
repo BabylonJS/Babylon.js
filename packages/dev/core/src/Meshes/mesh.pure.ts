@@ -2292,7 +2292,13 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (!batchCache.visibleInstances[subMeshId] && defaultRenderId) {
                 batchCache.visibleInstances[subMeshId] = visibleInstances[defaultRenderId];
             }
-        } else if (!isReplacementMode && this.instances.length === 0 && (instanceDataStorage._packedInstances || instanceDataStorage._packedValidatedArray)) {
+        } else if (
+            !isReplacementMode &&
+            this.instances.length === 0 &&
+            (instanceDataStorage._packedValidatedArray !== null ||
+                (instanceDataStorage._packedInstances !== null && instanceDataStorage._packedInstances.length > 0) ||
+                (instanceDataStorage._packedUnsortedInstances !== null && instanceDataStorage._packedUnsortedInstances.length > 0))
+        ) {
             this._clearPackedInstancesState(instanceDataStorage);
         }
         batchCache.hardwareInstancedRendering[subMeshId] =
@@ -2801,6 +2807,29 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             engine._pipelineWaitOwner = pipelineWaitOwner;
         }
         return this;
+    }
+
+    private _storageReferencesPackedInstance(dataStorage: _InstanceDataStorageRenderPass | undefined, instance: InstancedMesh): boolean {
+        if (!dataStorage) {
+            return false;
+        }
+        return (
+            (dataStorage._packedInstances !== null && dataStorage._packedInstances.indexOf(instance) !== -1) ||
+            (dataStorage._packedUnsortedInstances !== null && dataStorage._packedUnsortedInstances.indexOf(instance) !== -1) ||
+            (dataStorage._packedValidatedArray !== null && dataStorage._packedValidatedArray.indexOf(instance) !== -1)
+        );
+    }
+
+    private _clearPackedInstancesReferencing(instance: InstancedMesh): void {
+        for (const renderPassId in this._instanceDataStorage.renderPasses) {
+            const storage = this._instanceDataStorage.renderPasses[renderPassId];
+            if (this._storageReferencesPackedInstance(storage, instance)) {
+                this._clearPackedInstancesState(storage);
+            }
+        }
+        if (this._storageReferencesPackedInstance(this._instanceDataStorage.dataStorageRenderPass, instance)) {
+            this._clearPackedInstancesState(this._instanceDataStorage.dataStorageRenderPass);
+        }
     }
 
     private _clearPackedInstancesState(dataStorage?: _InstanceDataStorageRenderPass, releaseArrays = false): void {
@@ -6071,11 +6100,12 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             instance._indexInSourceMeshInstanceArray = -1;
             this.instances.pop();
 
-            // Release references to the removed instance from packed-instance caches across all render passes.
-            for (const renderPassId in this._instanceDataStorage.renderPasses) {
-                this._clearPackedInstancesState(this._instanceDataStorage.renderPasses[renderPassId]);
+            // Release references to the removed instance from packed-instance caches only on render passes that reference it.
+            this._clearPackedInstancesReferencing(instance);
+            const lodLevels = this._internalMeshDataInfo._LODLevels;
+            for (let i = 0; i < lodLevels.length; i++) {
+                lodLevels[i].mesh?._clearPackedInstancesReferencing(instance);
             }
-            this._clearPackedInstancesState(this._instanceDataStorage.dataStorageRenderPass);
         }
     }
 

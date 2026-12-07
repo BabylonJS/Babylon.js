@@ -25,7 +25,8 @@ import { RegisterClass } from "../Misc/typeStore";
  */
 export class InstancedMesh extends AbstractMesh {
     private _sourceMesh: Mesh;
-    private _currentLOD: Mesh;
+    /** @internal */
+    public _currentLOD: Mesh;
     private _billboardWorldMatrix: Matrix;
 
     /** @internal */

@@ -741,6 +741,9 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             instA.position.x = 1;
             const instB = sourceMesh.createInstance("instB");
             instB.position.x = 5;
+            const instCulled = sourceMesh.createInstance("instCulled");
+            instCulled.position.x = 9;
+            instCulled.setEnabled(false);
 
             await vi.waitFor(() => expect(scene.isReady()).toBe(true));
 
@@ -795,6 +798,14 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             }
             expect(mainUpdateSpy).toHaveBeenCalledTimes(0);
             expect(outputUpdateSpy).toHaveBeenCalledTimes(1);
+
+            // Disposing an unrepresented (culled/disabled) instance must not invalidate warmed passes that never referenced it.
+            mainUpdateSpy.mockClear();
+            outputUpdateSpy.mockClear();
+            instCulled.dispose();
+            scene.render();
+            expect(mainUpdateSpy).toHaveBeenCalledTimes(0);
+            expect(outputUpdateSpy).toHaveBeenCalledTimes(0);
 
             // Changing the visible instance set on one pass (same buffer size) and re-freezing must refresh the other pass once.
             scene.unfreezeActiveMeshes();
@@ -2496,18 +2507,158 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(storage._packedValidatedArray).toBeNull();
             expect(storage._packedUnsortedInstances?.length ?? 0).toBe(0);
 
-            // Source-only render after all instances are disposed must still draw cleanly and retain nothing
+            // Source-only renders after all instances are disposed must draw cleanly, retain nothing,
+            // and avoid re-running _clearPackedInstancesState when scratch arrays are already empty.
             let drawCalls = 0;
             const origDraw = engine.drawElementsType;
             vi.spyOn(engine, "drawElementsType").mockImplementation((...args) => {
                 drawCalls++;
                 return origDraw.apply(engine, args);
             });
+            const clearSpy = vi.spyOn(mesh as any, "_clearPackedInstancesState");
             scene.render();
-            expect(drawCalls).toBe(1);
+            scene.render();
+            expect(drawCalls).toBe(2);
+            expect(clearSpy).toHaveBeenCalledTimes(0);
             expect(storage._packedInstances?.length ?? 0).toBe(0);
             expect(storage._packedValidatedArray).toBeNull();
+
+            // When a mesh with instances.length === 0 still holds packed entries (e.g. an LOD mesh that rendered another
+            // mesh's instances and later draws source-only), cleanup must run as a one-time transition.
+            const lodSource = CreatePlane("packedLodSource", { size: 1 }, scene);
+            lodSource.material = mesh.material;
+            lodSource.isVisible = false;
+            const lodMesh = CreatePlane("packedLodMesh", { size: 1 }, scene);
+            lodMesh.material = mesh.material;
+            lodSource.addLODLevel(0, lodMesh);
+            const lodInst = lodSource.createInstance("packedLodInst");
+            lodInst.position.set(0, 0, 5);
+            scene.render();
+
+            const lodStorage = lodMesh._getInstanceDataStorage();
+            expect(lodMesh.instances.length).toBe(0);
+            expect(lodStorage._packedInstances).toEqual([lodInst]);
+            expect(lodStorage._packedValidatedArray).not.toBeNull();
+
+            // Detach the LOD level before disposing the instance so lodMesh still holds packed entries when it next
+            // renders source-only; cleanup in _getInstancesRenderList must run as a one-time transition.
+            lodSource.removeLODLevel(lodMesh);
+            lodInst.dispose();
+            const lodClearSpy = vi.spyOn(lodMesh as any, "_clearPackedInstancesState");
+            scene.render();
+            expect(lodClearSpy).toHaveBeenCalledTimes(1);
+            expect(lodStorage._packedInstances?.length ?? 0).toBe(0);
+            expect(lodStorage._packedValidatedArray).toBeNull();
+
+            scene.render();
+            expect(lodClearSpy).toHaveBeenCalledTimes(1);
         } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps freeze-time LOD for InstancedMesh registration and submitted transform across a two-camera RTT pass rebuild", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera1 = new FreeCamera("lodFreezeCam1", new Vector3(0, 0, -25), scene);
+            camera1.setTarget(Vector3.Zero());
+            const camera2 = new FreeCamera("lodFreezeCam2", new Vector3(5, 0, -3), scene);
+            camera2.setTarget(new Vector3(5, 0, 0));
+            const rttCamera = new FreeCamera("lodFreezeRttCam", new Vector3(5, 0, -3), scene);
+            rttCamera.setTarget(new Vector3(5, 0, 0));
+
+            const outputTarget = new RenderTargetTexture("lodFreezeOutput", 64, scene);
+            camera2.outputRenderTarget = outputTarget;
+
+            const sourceMesh = CreatePlane("lodFreezeSource", { size: 1 }, scene);
+            sourceMesh.material = new StandardMaterial("lodFreezeSourceMat", scene);
+            sourceMesh.isVisible = false;
+            (sourceMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+
+            const lodMesh = CreatePlane("lodFreezeFar", { size: 1 }, scene);
+            lodMesh.material = new StandardMaterial("lodFreezeFarMat", scene);
+            (lodMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+            sourceMesh.addLODLevel(10, lodMesh);
+
+            const inst = sourceMesh.createInstance("lodFreezeInst");
+            inst.position.set(5, 0, 0);
+
+            const rtt = new RenderTargetTexture("lodFreezeRtt", 64, scene);
+            rtt.activeCamera = rttCamera;
+            rtt.renderList = [inst];
+
+            scene.activeCamera = camera1;
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Warm up and freeze on camera1 (distance > 10 -> lodMesh selected for inst).
+            scene.render();
+            let frozen = false;
+            scene.freezeActiveMeshes(
+                false,
+                () => {
+                    frozen = true;
+                },
+                undefined,
+                true
+            );
+            expect(frozen).toBe(true);
+
+            // Attach the close-range RTT to camera1 so it flips inst._currentLOD to sourceMesh before camera2's pass rebuild.
+            camera1.customRenderTargets.push(rtt);
+            let lodAfterRtt: unknown = null;
+            rtt.onAfterRenderObservable.add(() => {
+                lodAfterRtt = (inst as any)._currentLOD;
+            });
+
+            const camera2LodBatches: Array<{ hardwareInstanced: boolean; renderSelf: boolean; instanceCount: number }> = [];
+            const origGetInstancesRenderList = lodMesh._getInstancesRenderList;
+            vi.spyOn(lodMesh, "_getInstancesRenderList").mockImplementation((subMeshId, isReplacementMode) => {
+                const batch = origGetInstancesRenderList.call(lodMesh, subMeshId, isReplacementMode);
+                if (engine.currentRenderPassId === outputTarget.renderPassId) {
+                    camera2LodBatches.push({
+                        hardwareInstanced: !!batch.hardwareInstancedRendering[subMeshId],
+                        renderSelf: !!batch.renderSelf[subMeshId],
+                        instanceCount: batch.visibleInstances[subMeshId]?.length ?? 0,
+                    });
+                }
+                return batch;
+            });
+
+            scene.activeCameras = [camera1, camera2];
+            scene.render();
+            expect(lodAfterRtt).toBe(sourceMesh);
+
+            const outputPassStorage = (lodMesh as any)._instanceDataStorage.renderPasses[outputTarget.renderPassId];
+            expect(camera2LodBatches.length).toBeGreaterThan(0);
+            expect(camera2LodBatches[0]).toEqual({
+                hardwareInstanced: true,
+                renderSelf: false,
+                instanceCount: 1,
+            });
+            expect(outputPassStorage?.instancesBuffer).toBeTruthy();
+            expect(outputPassStorage.instancesData[12]).toBeCloseTo(5);
+            expect(outputPassStorage.instancesData[13]).toBeCloseTo(0);
+            expect(outputPassStorage.instancesData[14]).toBeCloseTo(0);
+
+            // Second frame must stay consistent across repeated camera1 (+ RTT) -> camera2 switches.
+            camera2LodBatches.length = 0;
+            scene.render();
+            expect(lodAfterRtt).toBe(sourceMesh);
+            expect(camera2LodBatches[0]).toEqual({
+                hardwareInstanced: true,
+                renderSelf: false,
+                instanceCount: 1,
+            });
+            expect(outputPassStorage.instancesData[12]).toBeCloseTo(5);
+
+            outputTarget.dispose();
+            rtt.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
             vi.restoreAllMocks();
             scene.dispose();
             engine.dispose();
