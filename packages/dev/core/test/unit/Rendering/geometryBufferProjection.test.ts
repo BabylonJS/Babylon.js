@@ -22,13 +22,13 @@ import "core/Layers/effectLayerSceneComponent";
 import { LensFlare } from "core/LensFlares/lensFlare";
 import { LensFlareSystem } from "core/LensFlares/lensFlareSystem";
 import { Color3, Color4 } from "core/Maths/math.color";
-import { Vector3 } from "core/Maths/math.vector";
+import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import { AbstractMesh } from "core/Meshes/abstractMesh";
 import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
 import { VertexData } from "core/Meshes/mesh.vertexData";
-import "core/Meshes/instancedMesh";
+import { InstancedMesh } from "core/Meshes/instancedMesh";
 import { ParticleSystem } from "core/Particles/particleSystem";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import "core/Rendering/boundingBoxRenderer";
@@ -3006,11 +3006,14 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(isTracking(inst2b, alt2)).toBe(true);
 
             // inst2a switches back to sourceMesh while inst2b stays packed on alt2.
+            // inst2a must be unlinked immediately before alt2 is disposed, while inst2b stays tracked.
             inst2aOnAlt2 = false;
             scene.render();
+            expect(isTracking(inst2a, alt2)).toBe(false);
+            expect((alt2 as any)._instanceDataStorage._trackedAlternateInstances?.has(inst2a) ?? false).toBe(false);
             expect(isTracking(inst2b, alt2)).toBe(true);
 
-            // Disposing alt2 must untrack alt2 from BOTH inst2a and inst2b.
+            // Disposing alt2 must untrack alt2 from remaining tracked instance inst2b.
             scene.customLODSelector = null as any;
             alt2.dispose();
             expect(isTracking(inst2a, alt2)).toBe(false);
@@ -3047,6 +3050,160 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             inst2a.dispose();
             inst2b.dispose();
             alt3.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("computes billboard LOD instance transforms without clobbering a visible multi-submesh target's cached world matrix", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("bbTargetCam", new Vector3(0, 0, -10), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const sourceMesh = CreatePlane("bbTargetSource", { size: 1 }, scene);
+            sourceMesh.material = new StandardMaterial("bbTargetSourceMat", scene);
+            sourceMesh.isVisible = false;
+
+            const targetMesh = CreatePlane("bbTargetVisible", { size: 1 }, scene);
+            const multiMat = new MultiMaterial("bbTargetMultiMat", scene);
+            multiMat.subMaterials.push(new StandardMaterial("bbSubMat0", scene), new StandardMaterial("bbSubMat1", scene));
+            targetMesh.material = multiMat;
+            targetMesh.subMeshes = [];
+            const totalVertices = targetMesh.getTotalVertices();
+            new SubMesh(0, 0, totalVertices, 0, 3, targetMesh);
+            new SubMesh(1, 0, totalVertices, 3, 3, targetMesh);
+            targetMesh.billboardMode = Mesh.BILLBOARDMODE_ALL;
+            targetMesh.position.set(-4, 2, 0);
+            targetMesh.isVisible = true;
+
+            const inst = sourceMesh.createInstance("bbTargetInst");
+            inst.position.set(7, -3, 1);
+
+            scene.customLODSelector = (mesh) => (mesh === inst ? targetMesh : mesh);
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            const packedBySubMesh: Array<{ subMeshId: number; slot0Tx: number; slot0Ty: number; slot1Tx: number; slot1Ty: number }> = [];
+            const origUpdate = (targetMesh as any)._updateInstancedBuffers;
+            vi.spyOn(targetMesh as any, "_updateInstancedBuffers").mockImplementation((...args: any[]) => {
+                const subMesh = args[0] as SubMesh;
+                const batch = args[1];
+                origUpdate.apply(targetMesh, args);
+                const data: Float32Array = batch.parent.instancesData;
+                packedBySubMesh.push({
+                    subMeshId: subMesh._id,
+                    slot0Tx: data[12],
+                    slot0Ty: data[13],
+                    slot1Tx: data[16 + 12],
+                    slot1Ty: data[16 + 13],
+                });
+            });
+
+            scene.render();
+
+            expect(packedBySubMesh).toHaveLength(2);
+            for (const entry of packedBySubMesh) {
+                expect(entry.slot0Tx).toBeCloseTo(-4);
+                expect(entry.slot0Ty).toBeCloseTo(2);
+                expect(entry.slot1Tx).toBeCloseTo(7);
+                expect(entry.slot1Ty).toBeCloseTo(-3);
+            }
+            const targetWorldM = targetMesh.getWorldMatrix().m;
+            expect(targetWorldM[12]).toBeCloseTo(-4);
+            expect(targetWorldM[13]).toBeCloseTo(2);
+            expect(targetWorldM[14]).toBeCloseTo(0);
+
+            inst.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("preserves InstancedMesh.getWorldMatrix overrides on hardware and fallback draw paths", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("overrideCam", new Vector3(0, 0, -5), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const sourceMesh = CreatePlane("overrideSource", { size: 1 }, scene);
+            sourceMesh.material = new StandardMaterial("overrideSourceMat", scene);
+            sourceMesh.isVisible = false;
+
+            class CustomWorldInstancedMesh extends InstancedMesh {
+                public customWorldMatrix = Matrix.Translation(11, -6, 3);
+                public callSuper = false;
+
+                public override getWorldMatrix(): Matrix {
+                    if (this.callSuper) {
+                        super.getWorldMatrix();
+                    }
+                    return this.customWorldMatrix;
+                }
+            }
+
+            const instDirect = new CustomWorldInstancedMesh("overrideDirect", sourceMesh);
+            instDirect.position.set(1, 2, 3);
+            const instWithSuper = new CustomWorldInstancedMesh("overrideSuper", sourceMesh);
+            instWithSuper.position.set(2, 3, 4);
+            instWithSuper.callSuper = true;
+            instWithSuper.customWorldMatrix = Matrix.Translation(-9, 4, 2);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Hardware-instanced draw path: packed buffer must receive the overridden world matrices.
+            scene.render();
+            const storage = (sourceMesh as any)._instanceDataStorage.dataStorageRenderPass;
+            expect(storage.instancesData[12]).toBeCloseTo(11);
+            expect(storage.instancesData[13]).toBeCloseTo(-6);
+            expect(storage.instancesData[14]).toBeCloseTo(3);
+            expect(storage.instancesData[16 + 12]).toBeCloseTo(-9);
+            expect(storage.instancesData[16 + 13]).toBeCloseTo(4);
+            expect(storage.instancesData[16 + 14]).toBeCloseTo(2);
+
+            // Updating the custom matrix on a frozen source mesh must be picked up by _havePackedInstanceInputsChanged.
+            sourceMesh.freezeWorldMatrix();
+            instDirect.customWorldMatrix = Matrix.Translation(15, 0, 0);
+            scene.render();
+            expect(storage.instancesData[12]).toBeCloseTo(15);
+
+            // Fallback (non-hardware-instanced) draw path must also submit the overridden matrices.
+            engine.getCaps().instancedArrays = false;
+            const fallbackSource = CreatePlane("overrideFallbackSource", { size: 1 }, scene);
+            fallbackSource.material = new StandardMaterial("overrideFallbackMat", scene);
+            fallbackSource.isVisible = false;
+            const fallbackDirect = new CustomWorldInstancedMesh("overrideFallbackDirect", fallbackSource);
+            fallbackDirect.position.set(1, 2, 3);
+            fallbackDirect.customWorldMatrix = Matrix.Translation(15, 0, 0);
+            const fallbackSuper = new CustomWorldInstancedMesh("overrideFallbackSuper", fallbackSource);
+            fallbackSuper.position.set(2, 3, 4);
+            fallbackSuper.callSuper = true;
+            fallbackSuper.customWorldMatrix = Matrix.Translation(-9, 4, 2);
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            const boundTx: number[] = [];
+            const origTransfer = fallbackSource.transferToEffect;
+            vi.spyOn(fallbackSource, "transferToEffect").mockImplementation((world: Matrix) => {
+                boundTx.push(world.m[12]);
+                return origTransfer.call(fallbackSource, world);
+            });
+            scene.render();
+            // First transferToEffect is bindForSubMesh(sourceMesh), followed by the two per-instance fallback draws.
+            expect(boundTx.slice(-2)).toEqual([15, -9]);
+
+            fallbackDirect.dispose();
+            fallbackSuper.dispose();
+            instDirect.dispose();
+            instWithSuper.dispose();
         } finally {
             vi.restoreAllMocks();
             scene.dispose();

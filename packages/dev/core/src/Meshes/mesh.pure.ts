@@ -307,6 +307,7 @@ const MeshCreationOptions: MeshCreationOptions = {
  */
 export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     // Consts
+    private static _TmpPreviousPackedInstances: Array<InstancedMesh> = [];
 
     /**
      * Mesh side orientation : usually the external or front surface
@@ -2526,6 +2527,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
                 const packedInstances = instanceStorage._packedInstances ?? (instanceStorage._packedInstances = []);
                 const packedFlags = instanceStorage._packedMatrixFlags ?? (instanceStorage._packedMatrixFlags = []);
+                let previousPackedCount = 0;
+                if (this._instanceDataStorage._trackedAlternateInstances && packedInstances.length > 0) {
+                    previousPackedCount = packedInstances.length;
+                    const tmpPrevious = Mesh._TmpPreviousPackedInstances;
+                    tmpPrevious.length = previousPackedCount;
+                    for (let i = 0; i < previousPackedCount; i++) {
+                        tmpPrevious[i] = packedInstances[i];
+                    }
+                }
                 packedInstances.length = visibleInstanceCount;
                 packedFlags.length = visibleInstanceCount;
                 const packedEpoch = visibleInstanceCount > 0 ? ++_NextPackedInstancesEpoch : 0;
@@ -2563,23 +2573,28 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     offset += 16;
                     instancesCount++;
                 }
+
+                if (previousPackedCount > 0) {
+                    const tmpPrevious = Mesh._TmpPreviousPackedInstances;
+                    this._untrackPackedInstancesDroppedFromPass(tmpPrevious, previousPackedCount, packedEpoch, instanceStorage);
+                    tmpPrevious.length = 0;
+                }
             } else {
                 const packedInstances = instanceStorage._packedInstances ?? (instanceStorage._packedInstances = []);
                 const packedFlags = instanceStorage._packedMatrixFlags ?? (instanceStorage._packedMatrixFlags = []);
-                packedInstances.length = 0;
-                packedFlags.length = 0;
                 instanceStorage._packedEpoch = 0;
                 instanceStorage._packedInstanceLookup = null;
+                if (this._instanceDataStorage._trackedAlternateInstances && packedInstances.length > 0) {
+                    this._untrackPackedInstancesDroppedFromPass(packedInstances, packedInstances.length, 0, instanceStorage);
+                }
+                packedInstances.length = 0;
+                packedFlags.length = 0;
                 if (instanceStorage._packedUnsortedInstancesValid) {
                     instanceStorage._packedUnsortedInstancesValid = false;
                     if (instanceStorage._packedUnsortedInstances) {
                         instanceStorage._packedUnsortedInstances.length = 0;
                     }
                 }
-            }
-
-            if (visibleInstanceCount === 0 && this._instanceDataStorage._trackedAlternateInstances && !this._hasAnyPackedInstances()) {
-                this._untrackTrackedAlternateInstances();
             }
 
             instanceStorage._packedRenderSelf = renderSelf;
@@ -2924,10 +2939,62 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return false;
     }
 
+    private _hasPackedInstanceInOtherPass(instance: InstancedMesh, excludeStorage: _InstanceDataStorageRenderPass): boolean {
+        const monoStorage = this._instanceDataStorage.dataStorageRenderPass;
+        if (monoStorage && monoStorage !== excludeStorage && this._storageReferencesPackedInstance(monoStorage, instance)) {
+            return true;
+        }
+        for (const renderPassId in this._instanceDataStorage.renderPasses) {
+            const storage = this._instanceDataStorage.renderPasses[renderPassId];
+            if (storage && storage !== excludeStorage && this._storageReferencesPackedInstance(storage, instance)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private _untrackPackedInstancesDroppedFromPass(
+        previousPacked: Array<InstancedMesh>,
+        previousCount: number,
+        activeEpoch: number,
+        clearedStorage: _InstanceDataStorageRenderPass
+    ): void {
+        if (!this._instanceDataStorage._trackedAlternateInstances) {
+            return;
+        }
+        if (!this._hasAnyPackedInstances()) {
+            this._untrackTrackedAlternateInstances();
+            return;
+        }
+        for (let i = 0; i < previousCount; i++) {
+            const inst = previousPacked[i];
+            if (activeEpoch !== 0 && inst._packedInstancesEpoch === activeEpoch) {
+                continue;
+            }
+            if (this !== inst.sourceMesh && !this._hasPackedInstanceInOtherPass(inst, clearedStorage)) {
+                this._untrackPackedAlternateInstance(inst);
+                inst._untrackPackedAlternateMesh(this);
+            }
+        }
+    }
+
     private _clearPackedInstancesState(dataStorage?: _InstanceDataStorageRenderPass, releaseArrays = false): void {
         if (dataStorage) {
+            const previousPacked = dataStorage._packedInstances;
             dataStorage._packedValidatedRevision = -1;
             dataStorage._packedValidatedArray = null;
+            dataStorage._packedUnsortedInstancesValid = false;
+            dataStorage._packedTransparentSorted = false;
+            dataStorage._packedInFrozenMode = false;
+            dataStorage._packedEpoch = 0;
+            dataStorage._packedInstanceLookup = null;
+            if (this._instanceDataStorage._trackedAlternateInstances) {
+                if (!this._hasAnyPackedInstances()) {
+                    this._untrackTrackedAlternateInstances();
+                } else if (previousPacked && previousPacked.length > 0) {
+                    this._untrackPackedInstancesDroppedFromPass(previousPacked, previousPacked.length, 0, dataStorage);
+                }
+            }
             if (releaseArrays) {
                 dataStorage._packedInstances = null;
                 dataStorage._packedUnsortedInstances = null;
@@ -2942,14 +3009,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 if (dataStorage._packedMatrixFlags) {
                     dataStorage._packedMatrixFlags.length = 0;
                 }
-            }
-            dataStorage._packedUnsortedInstancesValid = false;
-            dataStorage._packedTransparentSorted = false;
-            dataStorage._packedInFrozenMode = false;
-            dataStorage._packedEpoch = 0;
-            dataStorage._packedInstanceLookup = null;
-            if (this._instanceDataStorage._trackedAlternateInstances && !this._hasAnyPackedInstances()) {
-                this._untrackTrackedAlternateInstances();
             }
         }
     }

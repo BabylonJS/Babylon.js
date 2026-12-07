@@ -52,6 +52,7 @@ export class TransformNode extends Node {
     private static _TmpRotation = /*#__PURE__*/ Quaternion.Zero();
     private static _TmpScaling = /*#__PURE__*/ Vector3.Zero();
     private static _TmpTranslation = /*#__PURE__*/ Vector3.Zero();
+    private static _TmpLocalMatrix = /*#__PURE__*/ new Matrix();
     // eslint-disable-next-line @typescript-eslint/naming-convention
     private static _TmpRHRestore = /*#__PURE__*/ Matrix.Scaling(1, 1, -1);
 
@@ -1214,104 +1215,7 @@ export class TransformNode extends Node {
         }
 
         if (camera && this.billboardMode) {
-            // Billboarding based on camera orientation (testing PG:http://www.babylonjs-playground.com/#UJEIL#13)
-            if (!cache.useBillboardPosition) {
-                const storedTranslation = TmpVectors.Vector3[0];
-                this._worldMatrix.getTranslationToRef(storedTranslation); // Save translation
-
-                // Get camera view matrix
-                TmpVectors.Matrix[1].copyFrom(camera.getViewMatrix());
-
-                const isRH = this.getScene().useRightHandedSystem;
-
-                if (isRH) {
-                    // This operation is necessary to cancel out the scaling component of the matrix without decomposing it.
-                    // It's a trick to extract only the rotation part.
-                    TmpVectors.Matrix[1].multiplyToRef(TransformNode._TmpRHRestore, TmpVectors.Matrix[1]);
-                }
-
-                // This will cancel the camera rotation
-                TmpVectors.Matrix[1].setTranslationFromFloats(0, 0, 0);
-                TmpVectors.Matrix[1].invertToRef(TmpVectors.Matrix[0]);
-
-                if ((this.billboardMode & TransformNode.BILLBOARDMODE_ALL) !== TransformNode.BILLBOARDMODE_ALL) {
-                    TmpVectors.Matrix[0].decompose(undefined, TmpVectors.Quaternion[0], undefined);
-                    const eulerAngles = TmpVectors.Vector3[1];
-                    TmpVectors.Quaternion[0]._toEulerAnglesToRef(eulerAngles, true);
-
-                    if ((this.billboardMode & TransformNode.BILLBOARDMODE_X) !== TransformNode.BILLBOARDMODE_X) {
-                        eulerAngles.x = 0;
-                    }
-
-                    if ((this.billboardMode & TransformNode.BILLBOARDMODE_Y) !== TransformNode.BILLBOARDMODE_Y) {
-                        eulerAngles.y = 0;
-                    }
-
-                    if ((this.billboardMode & TransformNode.BILLBOARDMODE_Z) !== TransformNode.BILLBOARDMODE_Z) {
-                        eulerAngles.z = 0;
-                    }
-
-                    if (isRH) {
-                        eulerAngles.y += Math.PI; // Yaw correction
-                    }
-
-                    Matrix.RotationYawPitchRollToRef(eulerAngles.y, eulerAngles.x, eulerAngles.z, TmpVectors.Matrix[0]);
-                }
-                this._worldMatrix.setTranslationFromFloats(0, 0, 0);
-                this._worldMatrix.multiplyToRef(TmpVectors.Matrix[0], this._worldMatrix);
-
-                // Restore translation
-                this._worldMatrix.setTranslation(TmpVectors.Vector3[0]);
-            }
-            // Billboarding based on camera position
-            else {
-                const storedTranslation = TmpVectors.Vector3[0];
-                // Save translation
-                this._worldMatrix.getTranslationToRef(storedTranslation);
-
-                // Compute camera position in local space
-                const cameraPosition = camera.globalPosition;
-                this._worldMatrix.invertToRef(TmpVectors.Matrix[1]);
-                const camInObjSpace = TmpVectors.Vector3[1];
-                Vector3.TransformCoordinatesToRef(cameraPosition, TmpVectors.Matrix[1], camInObjSpace);
-                camInObjSpace.normalize();
-
-                // Find the lookAt info in local space
-                const yaw = -Math.atan2(camInObjSpace.z, camInObjSpace.x) + Math.PI / 2;
-                const len = Math.sqrt(camInObjSpace.x * camInObjSpace.x + camInObjSpace.z * camInObjSpace.z);
-                const pitch = -Math.atan2(camInObjSpace.y, len);
-                Quaternion.RotationYawPitchRollToRef(yaw, pitch, 0, TmpVectors.Quaternion[0]);
-
-                if ((this.billboardMode & TransformNode.BILLBOARDMODE_ALL) !== TransformNode.BILLBOARDMODE_ALL) {
-                    const eulerAngles = TmpVectors.Vector3[1];
-                    TmpVectors.Quaternion[0]._toEulerAnglesToRef(eulerAngles, true);
-
-                    if ((this.billboardMode & TransformNode.BILLBOARDMODE_X) !== TransformNode.BILLBOARDMODE_X) {
-                        eulerAngles.x = 0;
-                    }
-
-                    if ((this.billboardMode & TransformNode.BILLBOARDMODE_Y) !== TransformNode.BILLBOARDMODE_Y) {
-                        eulerAngles.y = 0;
-                    }
-
-                    if ((this.billboardMode & TransformNode.BILLBOARDMODE_Z) !== TransformNode.BILLBOARDMODE_Z) {
-                        eulerAngles.z = 0;
-                    }
-
-                    Matrix.RotationYawPitchRollToRef(eulerAngles.y, eulerAngles.x, eulerAngles.z, TmpVectors.Matrix[0]);
-                } else {
-                    Matrix.FromQuaternionToRef(TmpVectors.Quaternion[0], TmpVectors.Matrix[0]);
-                }
-
-                // Cancel translation
-                this._worldMatrix.setTranslationFromFloats(0, 0, 0);
-
-                // Rotate according to lookat (diff from local to lookat)
-                this._worldMatrix.multiplyToRef(TmpVectors.Matrix[0], this._worldMatrix);
-
-                // Restore translation
-                this._worldMatrix.setTranslation(TmpVectors.Vector3[0]);
-            }
+            this._applyBillboardToWorldMatrix(this._worldMatrix, camera, cache.useBillboardPosition);
         }
 
         // Normal matrix
@@ -1344,6 +1248,181 @@ export class TransformNode extends Node {
         this._worldMatrixDeterminantIsDirty = true;
 
         return this._worldMatrix;
+    }
+
+    /**
+     * Computes a billboard world matrix for this node as if positioned at the origin under the given parent world matrix,
+     * writing into `result` without mutating any cached transform state on this node.
+     * @internal
+     */
+    public _computeBillboardWorldMatrixWithParent(parentWorldMatrix: Matrix, result: Matrix, camera: Nullable<Camera> = null): Matrix {
+        camera = camera || this.getScene().activeCamera;
+
+        const scaling = TransformNode._TmpScaling;
+        scaling.copyFromFloats(this._scaling.x * this.scalingDeterminant, this._scaling.y * this.scalingDeterminant, this._scaling.z * this.scalingDeterminant);
+
+        const translation = TransformNode._TmpTranslation;
+        if (this._infiniteDistance && !this.parent && camera) {
+            const m = camera.getWorldMatrix().m;
+            translation.copyFromFloats(m[12], m[13], m[14]);
+        } else {
+            translation.copyFromFloats(0, 0, 0);
+        }
+
+        let rotation: Quaternion;
+        if (this._rotationQuaternion) {
+            if (this.reIntegrateRotationIntoRotationQuaternion && this._rotation.lengthSquared()) {
+                rotation = TransformNode._TmpRotation;
+                Quaternion.RotationYawPitchRollToRef(this._rotation.y, this._rotation.x, this._rotation.z, TmpVectors.Quaternion[0]);
+                this._rotationQuaternion.multiplyToRef(TmpVectors.Quaternion[0], rotation);
+            } else {
+                rotation = this._rotationQuaternion;
+            }
+        } else {
+            rotation = TransformNode._TmpRotation;
+            Quaternion.RotationYawPitchRollToRef(this._rotation.y, this._rotation.x, this._rotation.z, rotation);
+        }
+
+        const localMatrix = TransformNode._TmpLocalMatrix;
+        if (this._usePivotMatrix) {
+            const scaleMatrix = TmpVectors.Matrix[1];
+            Matrix.ScalingToRef(scaling.x, scaling.y, scaling.z, scaleMatrix);
+
+            const rotationMatrix = TmpVectors.Matrix[0];
+            rotation.toRotationMatrix(rotationMatrix);
+
+            this._pivotMatrix.multiplyToRef(scaleMatrix, TmpVectors.Matrix[4]);
+            TmpVectors.Matrix[4].multiplyToRef(rotationMatrix, localMatrix);
+
+            if (this._postMultiplyPivotMatrix) {
+                localMatrix.multiplyToRef(this._pivotMatrixInverse, localMatrix);
+            }
+
+            localMatrix.addTranslationFromFloats(translation.x, translation.y, translation.z);
+        } else {
+            Matrix.ComposeToRef(scaling, rotation, translation, localMatrix);
+        }
+
+        TmpVectors.Matrix[7].copyFrom(parentWorldMatrix);
+        const parentTranslation = TmpVectors.Vector3[5];
+        const parentScale = TmpVectors.Vector3[6];
+        const parentOrientation = TmpVectors.Quaternion[0];
+        TmpVectors.Matrix[7].decompose(parentScale, parentOrientation, parentTranslation);
+        Matrix.ScalingToRef(parentScale.x, parentScale.y, parentScale.z, TmpVectors.Matrix[7]);
+        TmpVectors.Matrix[7].setTranslation(parentTranslation);
+
+        if (TransformNode.BillboardUseParentOrientation) {
+            localMatrix.setTranslationFromFloats(0, 0, 0);
+        }
+
+        localMatrix.multiplyToRef(TmpVectors.Matrix[7], result);
+
+        if (camera && this._billboardMode) {
+            this._applyBillboardToWorldMatrix(result, camera, (this._billboardMode & TransformNode.BILLBOARDMODE_USE_POSITION) !== 0);
+        }
+
+        return result;
+    }
+
+    private _applyBillboardToWorldMatrix(worldMatrix: Matrix, camera: Camera, useBillboardPosition: boolean): void {
+        // Billboarding based on camera orientation (testing PG:http://www.babylonjs-playground.com/#UJEIL#13)
+        if (!useBillboardPosition) {
+            const storedTranslation = TmpVectors.Vector3[0];
+            worldMatrix.getTranslationToRef(storedTranslation); // Save translation
+
+            // Get camera view matrix
+            TmpVectors.Matrix[1].copyFrom(camera.getViewMatrix());
+
+            const isRH = this.getScene().useRightHandedSystem;
+
+            if (isRH) {
+                // This operation is necessary to cancel out the scaling component of the matrix without decomposing it.
+                // It's a trick to extract only the rotation part.
+                TmpVectors.Matrix[1].multiplyToRef(TransformNode._TmpRHRestore, TmpVectors.Matrix[1]);
+            }
+
+            // This will cancel the camera rotation
+            TmpVectors.Matrix[1].setTranslationFromFloats(0, 0, 0);
+            TmpVectors.Matrix[1].invertToRef(TmpVectors.Matrix[0]);
+
+            if ((this.billboardMode & TransformNode.BILLBOARDMODE_ALL) !== TransformNode.BILLBOARDMODE_ALL) {
+                TmpVectors.Matrix[0].decompose(undefined, TmpVectors.Quaternion[0], undefined);
+                const eulerAngles = TmpVectors.Vector3[1];
+                TmpVectors.Quaternion[0]._toEulerAnglesToRef(eulerAngles, true);
+
+                if ((this.billboardMode & TransformNode.BILLBOARDMODE_X) !== TransformNode.BILLBOARDMODE_X) {
+                    eulerAngles.x = 0;
+                }
+
+                if ((this.billboardMode & TransformNode.BILLBOARDMODE_Y) !== TransformNode.BILLBOARDMODE_Y) {
+                    eulerAngles.y = 0;
+                }
+
+                if ((this.billboardMode & TransformNode.BILLBOARDMODE_Z) !== TransformNode.BILLBOARDMODE_Z) {
+                    eulerAngles.z = 0;
+                }
+
+                if (isRH) {
+                    eulerAngles.y += Math.PI; // Yaw correction
+                }
+
+                Matrix.RotationYawPitchRollToRef(eulerAngles.y, eulerAngles.x, eulerAngles.z, TmpVectors.Matrix[0]);
+            }
+            worldMatrix.setTranslationFromFloats(0, 0, 0);
+            worldMatrix.multiplyToRef(TmpVectors.Matrix[0], worldMatrix);
+
+            // Restore translation
+            worldMatrix.setTranslation(TmpVectors.Vector3[0]);
+        }
+        // Billboarding based on camera position
+        else {
+            const storedTranslation = TmpVectors.Vector3[0];
+            // Save translation
+            worldMatrix.getTranslationToRef(storedTranslation);
+
+            // Compute camera position in local space
+            const cameraPosition = camera.globalPosition;
+            worldMatrix.invertToRef(TmpVectors.Matrix[1]);
+            const camInObjSpace = TmpVectors.Vector3[1];
+            Vector3.TransformCoordinatesToRef(cameraPosition, TmpVectors.Matrix[1], camInObjSpace);
+            camInObjSpace.normalize();
+
+            // Find the lookAt info in local space
+            const yaw = -Math.atan2(camInObjSpace.z, camInObjSpace.x) + Math.PI / 2;
+            const len = Math.sqrt(camInObjSpace.x * camInObjSpace.x + camInObjSpace.z * camInObjSpace.z);
+            const pitch = -Math.atan2(camInObjSpace.y, len);
+            Quaternion.RotationYawPitchRollToRef(yaw, pitch, 0, TmpVectors.Quaternion[0]);
+
+            if ((this.billboardMode & TransformNode.BILLBOARDMODE_ALL) !== TransformNode.BILLBOARDMODE_ALL) {
+                const eulerAngles = TmpVectors.Vector3[1];
+                TmpVectors.Quaternion[0]._toEulerAnglesToRef(eulerAngles, true);
+
+                if ((this.billboardMode & TransformNode.BILLBOARDMODE_X) !== TransformNode.BILLBOARDMODE_X) {
+                    eulerAngles.x = 0;
+                }
+
+                if ((this.billboardMode & TransformNode.BILLBOARDMODE_Y) !== TransformNode.BILLBOARDMODE_Y) {
+                    eulerAngles.y = 0;
+                }
+
+                if ((this.billboardMode & TransformNode.BILLBOARDMODE_Z) !== TransformNode.BILLBOARDMODE_Z) {
+                    eulerAngles.z = 0;
+                }
+
+                Matrix.RotationYawPitchRollToRef(eulerAngles.y, eulerAngles.x, eulerAngles.z, TmpVectors.Matrix[0]);
+            } else {
+                Matrix.FromQuaternionToRef(TmpVectors.Quaternion[0], TmpVectors.Matrix[0]);
+            }
+
+            // Cancel translation
+            worldMatrix.setTranslationFromFloats(0, 0, 0);
+
+            // Rotate according to lookat (diff from local to lookat)
+            worldMatrix.multiplyToRef(TmpVectors.Matrix[0], worldMatrix);
+
+            // Restore translation
+            worldMatrix.setTranslation(TmpVectors.Vector3[0]);
+        }
     }
 
     /**

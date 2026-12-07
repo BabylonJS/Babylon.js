@@ -1,7 +1,7 @@
 /** This file must only contain pure code and pure imports */
 
 import { type FloatArray, type IndicesArray, type Nullable } from "../types";
-import { Matrix, TmpVectors } from "../Maths/math.vector.pure";
+import { Matrix } from "../Maths/math.vector.pure";
 import { type Vector3 } from "../Maths/math.vector";
 import { Logger } from "../Misc/logger";
 import { type Camera } from "../Cameras/camera.pure";
@@ -24,9 +24,12 @@ import { RegisterClass } from "../Misc/typeStore";
  * Creates an instance based on a source mesh.
  */
 export class InstancedMesh extends AbstractMesh {
+    private static _TmpBillboardWorldMatrix = /*#__PURE__*/ new Matrix();
+
     private _sourceMesh: Mesh;
     private _currentLOD: Mesh;
     private _billboardWorldMatrix: Matrix;
+    private _computingBillboardWorldMatrix = false;
     private _packedAlternateMesh: Nullable<Mesh> = null;
     private _packedAlternateMeshes: Nullable<Set<Mesh>> = null;
 
@@ -524,26 +527,55 @@ export class InstancedMesh extends AbstractMesh {
 
     /** @internal */
     public override getWorldMatrix(): Matrix {
-        return this._getWorldMatrixForLOD(this._currentLOD);
+        if (this._computingBillboardWorldMatrix) {
+            return super.getWorldMatrix();
+        }
+        return this._computeWorldMatrixForLOD(this._currentLOD);
     }
 
     /** @internal */
     public _getWorldMatrixForLOD(lodMesh: Nullable<Mesh>): Matrix {
         if (lodMesh && lodMesh !== this._sourceMesh && lodMesh.billboardMode !== TransformNode.BILLBOARDMODE_NONE && lodMesh._masterMesh !== this) {
-            if (!this._billboardWorldMatrix) {
-                this._billboardWorldMatrix = new Matrix();
-            }
-            const tempMaster = lodMesh._masterMesh;
-            lodMesh._masterMesh = this;
-            TmpVectors.Vector3[7].copyFrom(lodMesh.position);
-            lodMesh.position.set(0, 0, 0);
-            this._billboardWorldMatrix.copyFrom(lodMesh.computeWorldMatrix(true));
-            lodMesh.position.copyFrom(TmpVectors.Vector3[7]);
-            lodMesh._masterMesh = tempMaster;
-            return this._billboardWorldMatrix;
+            return this._computeBillboardWorldMatrixForLOD(lodMesh);
+        }
+
+        if (this.getWorldMatrix !== InstancedMesh.prototype.getWorldMatrix) {
+            return this.getWorldMatrix();
         }
 
         return super.getWorldMatrix();
+    }
+
+    private _computeWorldMatrixForLOD(lodMesh: Nullable<Mesh>): Matrix {
+        if (lodMesh && lodMesh !== this._sourceMesh && lodMesh.billboardMode !== TransformNode.BILLBOARDMODE_NONE && lodMesh._masterMesh !== this) {
+            return this._computeBillboardWorldMatrixForLOD(lodMesh);
+        }
+
+        return super.getWorldMatrix();
+    }
+
+    private _computeBillboardWorldMatrixForLOD(lodMesh: Mesh): Matrix {
+        const hasCustomGetWorldMatrix = this.getWorldMatrix !== InstancedMesh.prototype.getWorldMatrix;
+        let parentWorldMatrix: Matrix;
+        if (hasCustomGetWorldMatrix) {
+            this._computingBillboardWorldMatrix = true;
+            try {
+                parentWorldMatrix = this.getWorldMatrix();
+            } finally {
+                this._computingBillboardWorldMatrix = false;
+            }
+        } else {
+            parentWorldMatrix = super.computeWorldMatrix(false);
+        }
+
+        const scratch = InstancedMesh._TmpBillboardWorldMatrix;
+        lodMesh._computeBillboardWorldMatrixWithParent(parentWorldMatrix, scratch);
+        if (!this._billboardWorldMatrix) {
+            this._billboardWorldMatrix = scratch.clone();
+        } else if (!this._billboardWorldMatrix.equals(scratch)) {
+            this._billboardWorldMatrix.copyFrom(scratch);
+        }
+        return this._billboardWorldMatrix;
     }
 
     /** @internal */
