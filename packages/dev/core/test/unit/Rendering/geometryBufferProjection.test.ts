@@ -3135,6 +3135,27 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             }
             expect(targetMesh.getWorldMatrix().m[12]).toBeCloseTo(-4);
 
+            // Reentrant inst.getWorldMatrix() read inside onAfterWorldMatrixUpdateObservable with a billboard parent
+            // (whose isSynchronized() always returns false) must not infinitely recurse.
+            const bbParent = new TransformNode("bbParentNode", scene);
+            bbParent.billboardMode = Mesh.BILLBOARDMODE_ALL;
+            bbParent.position.set(1, 0, 0);
+            inst.parent = bbParent;
+            (inst as any)._currentLOD = targetMesh;
+            let observerCalls = 0;
+            const obs = inst.onAfterWorldMatrixUpdateObservable.add(() => {
+                observerCalls++;
+                if (observerCalls > 4) {
+                    throw new Error("reentrant billboard refresh loop");
+                }
+                inst.getWorldMatrix();
+            });
+            expect(() => scene.render()).not.toThrow();
+            expect(observerCalls).toBeLessThanOrEqual(2);
+            inst.onAfterWorldMatrixUpdateObservable.remove(obs);
+            inst.parent = null;
+            bbParent.dispose();
+
             inst.dispose();
         } finally {
             vi.restoreAllMocks();
@@ -3358,6 +3379,28 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(alt1Storage._packedEpoch).toBe(0);
             expect(isTracking(outerB, alt1)).toBe(false);
 
+            // Frame 4: throwing getter on a transparent RTT pass that never renders again must also clear _packedUnsortedInstances.
+            const prevSortTransparent = Mesh.INSTANCEDMESH_SORT_TRANSPARENT;
+            Mesh.INSTANCEDMESH_SORT_TRANSPARENT = true;
+            try {
+                (alt1.material as StandardMaterial).alpha = 0.5;
+                (alt1 as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+                const transparentRtt = new RenderTargetTexture("throwTransparentRtt", 64, scene1);
+                transparentRtt.activeCamera = cam1;
+                transparentRtt.renderList = [outerA, outerB];
+                cam1.customRenderTargets.push(transparentRtt);
+                outerAOnAlt = true;
+                throwOnGetWorld = true;
+                expect(() => scene1.render()).toThrow("boom in getWorldMatrix");
+                cam1.customRenderTargets.length = 0;
+                const rttStorage = (alt1 as any)._instanceDataStorage.renderPasses[transparentRtt.renderPassId];
+                expect(rttStorage._packedUnsortedInstancesValid).toBe(false);
+                expect(rttStorage._packedUnsortedInstances?.length ?? 0).toBe(0);
+                transparentRtt.dispose();
+            } finally {
+                Mesh.INSTANCEDMESH_SORT_TRANSPARENT = prevSortTransparent;
+            }
+
             outerA.dispose();
             outerB.dispose();
             innerA.dispose();
@@ -3414,10 +3457,11 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         }
     });
 
-    it("restarts packing cleanly without sparse holes when a getter disposes another packed instance mid-loop", async () => {
+    it("restarts packing cleanly without sparse holes, preserves motion history and custom attributes, skips empty draws, and reuses pass scratch", async () => {
         const engine = new NullEngine();
         engine.getCaps().instancedArrays = true;
         const scene = new Scene(engine);
+        scene.needsPreviousWorldMatrices = true;
         try {
             const camera = new FreeCamera("midDisposeCam", new Vector3(0, 0, -5), scene);
             camera.setTarget(Vector3.Zero());
@@ -3427,64 +3471,108 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             sourceMesh.material = new StandardMaterial("midDisposeSrcMat", scene);
             sourceMesh.isVisible = false;
             (sourceMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+            sourceMesh.registerInstancedBuffer("color", 4);
+            sourceMesh.instancedBuffers.color = new Color4(1, 1, 1, 1);
 
             const altMesh = CreatePlane("midDisposeAlt", { size: 1 }, scene);
             altMesh.material = new StandardMaterial("midDisposeAltMat", scene);
             altMesh.isVisible = false;
             (altMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+            altMesh.registerInstancedBuffer("color", 4);
+            altMesh.instancedBuffers.color = new Color4(1, 1, 1, 1);
 
             const isTracking = (inst: any, mesh: Mesh): boolean => inst._packedAlternateMesh === mesh || !!inst._packedAlternateMeshes?.has(mesh);
 
             const instA = sourceMesh.createInstance("midDisposeA");
             instA.position.set(1, 0, 0);
+            instA.instancedBuffers.color = new Color4(1, 0, 0, 1);
 
-            let disposeAOnGetWorld = false;
+            const instB = sourceMesh.createInstance("midDisposeB");
+            instB.position.set(2, 0, 0);
+            instB.instancedBuffers.color = new Color4(0, 1, 0, 1);
+
+            let onGetWorldC: (() => void) | null = null;
             class DisposingGetterInstancedMesh extends InstancedMesh {
                 public override getWorldMatrix(): Matrix {
-                    if (disposeAOnGetWorld) {
-                        disposeAOnGetWorld = false;
-                        instA.dispose();
-                    }
+                    onGetWorldC?.();
                     return super.getWorldMatrix();
                 }
             }
 
-            const instB = new DisposingGetterInstancedMesh("midDisposeB", sourceMesh);
-            instB.position.set(2, 0, 0);
-            const instC = sourceMesh.createInstance("midDisposeC");
+            const instC = new DisposingGetterInstancedMesh("midDisposeC", sourceMesh);
             instC.position.set(3, 0, 0);
+            instC.instancedBuffers = { color: new Color4(0, 0, 1, 1) };
 
             const rtt = new RenderTargetTexture("midDisposeRtt", 64, scene);
             rtt.activeCamera = camera;
-            rtt.renderList = [instB, instC];
+            rtt.renderList = [instA, instC];
             camera.customRenderTargets.push(rtt);
 
             scene.customLODSelector = (mesh) => (mesh === instA || mesh === instB || mesh === instC ? altMesh : mesh);
             await vi.waitFor(() => expect(scene.isReady()).toBe(true));
 
-            // Frame 1: warm both colorPass ([instA, instB, instC]) and rttPass ([instB, instC]).
+            // Frame 1: warm both colorPass ([instA, instB, instC]) and rttPass ([instA, instC]).
             scene.render();
             const colorStorage = (altMesh as any)._instanceDataStorage.renderPasses[camera.renderPassId];
             expect(colorStorage._packedInstances).toEqual([instA, instB, instC]);
 
-            // Frame 2: stop rendering RTT so rttPass keeps [instB, instC] alive on altMesh, while instB's getter
-            // disposes instA mid-pack during colorPass. Repacking must restart cleanly with no holes.
+            // Warm unfrozen steady draw must reuse pass-owned _packedPreviousScratch without calling Array.prototype.slice.
             camera.customRenderTargets.length = 0;
-            disposeAOnGetWorld = true;
+            const sliceSpy = vi.spyOn(colorStorage._packedInstances, "slice");
+            scene.render();
+            expect(sliceSpy).toHaveBeenCalledTimes(0);
+            expect(colorStorage._packedPreviousScratch).toBeInstanceOf(Array);
+            expect(colorStorage._packedPreviousScratch.length).toBe(0);
+            sliceSpy.mockRestore();
+
+            // Frame 2: instA moves from x=1 -> x=1.5 (staying in frustum), while instC's getter disposes already-packed instB mid-loop.
+            // Restart must produce dense [instA, instC], keep instA's previous x=1 (not 1.5), and align custom color attributes.
+            instA.position.x = 1.5;
+            onGetWorldC = () => {
+                onGetWorldC = null;
+                instB.dispose();
+            };
             expect(() => scene.render()).not.toThrow();
-            expect(colorStorage._packedInstances).toEqual([instB, instC]);
-            expect(colorStorage.instancesData[12]).toBeCloseTo(2);
+            expect(colorStorage._packedInstances).toEqual([instA, instC]);
+            expect(colorStorage.instancesData[12]).toBeCloseTo(1.5);
             expect(colorStorage.instancesData[16 + 12]).toBeCloseTo(3);
-            expect(isTracking(instA, altMesh)).toBe(false);
-            expect(isTracking(instB, altMesh)).toBe(true);
+            expect(colorStorage.instancesPreviousData[12]).toBeCloseTo(1);
+            expect(colorStorage.instancesPreviousData[16 + 12]).toBeCloseTo(3);
+            const colorData: Float32Array = (altMesh as any)._userInstancedBuffersStorage.data["color"];
+            // Slot 0 = instA (red), Slot 1 = instC (blue).
+            expect(Array.from(colorData.slice(0, 4))).toEqual([1, 0, 0, 1]);
+            expect(Array.from(colorData.slice(4, 8))).toEqual([0, 0, 1, 1]);
+            expect(isTracking(instB, altMesh)).toBe(false);
+            expect(isTracking(instA, altMesh)).toBe(true);
             expect(isTracking(instC, altMesh)).toBe(true);
 
-            // Subsequent unlink/dispose of instB must not encounter holes and must clear both passes cleanly.
-            expect(() => instB.dispose()).not.toThrow();
+            // Frame 3: retry exhaustion (getter keeps invalidating _packedEpoch) must skip drawing completely.
+            let drawCount = 0;
+            const origDraw = engine.drawElementsType;
+            vi.spyOn(engine, "drawElementsType").mockImplementation((...args) => {
+                drawCount++;
+                return origDraw.apply(engine, args);
+            });
+            onGetWorldC = () => {
+                colorStorage._packedEpoch = 0;
+            };
+            scene.render();
+            expect(drawCount).toBe(0);
             expect(colorStorage._packedInstances?.length ?? 0).toBe(0);
-            expect(isTracking(instB, altMesh)).toBe(false);
+            onGetWorldC = null;
 
-            instC.dispose();
+            // Frame 4: when the last surviving instance is disposed mid-pack with renderSelf=false, draw must be skipped (0 draws).
+            instA.dispose();
+            drawCount = 0;
+            onGetWorldC = () => {
+                onGetWorldC = null;
+                instC.dispose();
+            };
+            scene.render();
+            expect(drawCount).toBe(0);
+            expect(colorStorage._packedInstances?.length ?? 0).toBe(0);
+            expect(isTracking(instC, altMesh)).toBe(false);
+
             rtt.dispose();
         } finally {
             vi.restoreAllMocks();

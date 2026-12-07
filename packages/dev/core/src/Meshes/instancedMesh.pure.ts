@@ -30,6 +30,7 @@ export class InstancedMesh extends AbstractMesh {
     private _currentLOD: Mesh;
     private _billboardWorldMatrix: Matrix;
     private _activeDrawLOD: Nullable<Mesh> | undefined = undefined;
+    private _refreshingBillboardParent = false;
     private _packedAlternateMesh: Nullable<Mesh> = null;
     private _packedAlternateMeshes: Nullable<Set<Mesh>> = null;
 
@@ -576,8 +577,13 @@ export class InstancedMesh extends AbstractMesh {
         const hasCustomGetWorldMatrix = this.getWorldMatrix !== InstancedMesh.prototype.getWorldMatrix;
         let parentWorldMatrix: Matrix;
         if (hasCustomGetWorldMatrix) {
-            if (this._needsWorldMatrixForceRefresh()) {
-                super.computeWorldMatrix(true);
+            if (!this._refreshingBillboardParent && this._needsWorldMatrixForceRefresh()) {
+                this._refreshingBillboardParent = true;
+                try {
+                    super.computeWorldMatrix(true);
+                } finally {
+                    this._refreshingBillboardParent = false;
+                }
             }
             const previousDrawLOD = this._activeDrawLOD;
             this._activeDrawLOD = null;
@@ -586,8 +592,17 @@ export class InstancedMesh extends AbstractMesh {
             } finally {
                 this._activeDrawLOD = previousDrawLOD;
             }
+        } else if (this._refreshingBillboardParent) {
+            parentWorldMatrix = super.getWorldMatrix();
+        } else if (this._needsWorldMatrixForceRefresh()) {
+            this._refreshingBillboardParent = true;
+            try {
+                parentWorldMatrix = super.computeWorldMatrix(true);
+            } finally {
+                this._refreshingBillboardParent = false;
+            }
         } else {
-            parentWorldMatrix = super.computeWorldMatrix(this._needsWorldMatrixForceRefresh());
+            parentWorldMatrix = super.computeWorldMatrix(false);
         }
 
         const scratch = InstancedMesh._TmpBillboardWorldMatrix;
