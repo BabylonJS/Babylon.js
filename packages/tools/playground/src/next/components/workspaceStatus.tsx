@@ -1,0 +1,112 @@
+import { type FunctionComponent, useCallback } from "react";
+
+import { Caption1, makeStyles, tokens } from "@fluentui/react-components";
+
+import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
+
+import { type EffectiveBackend, type RuntimeProfile } from "../contracts/document";
+import { type RunState } from "../contracts/runner";
+import { type IDocumentService, type IRunService } from "../contracts/services";
+import { type WorkspaceActions } from "../shell/workspaceActions";
+
+type WorkspaceStatusProps = {
+    actions: WorkspaceActions;
+    documentService: IDocumentService;
+    runService: IRunService;
+};
+
+const RuntimeLabels: Record<RuntimeProfile, string> = {
+    classic: "Classic",
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    "babylon-esm": "Babylon.js ESM",
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    "esm-module": "ESM module",
+};
+
+const RunLabels: Record<RunState, string> = { idle: "Idle", preparing: "Preparing", running: "Running", stopped: "Stopped", failed: "Run failed" };
+const BackendLabels: Record<EffectiveBackend, string> = { webgl1: "WebGL 1", webgl2: "WebGL 2", webgpu: "WebGPU" };
+
+const useStyles = makeStyles({
+    root: {
+        flexShrink: 0,
+        display: "flex",
+        flexWrap: "wrap",
+        alignItems: "center",
+        columnGap: tokens.spacingHorizontalM,
+        padding: `${tokens.spacingVerticalXXS} ${tokens.spacingHorizontalS}`,
+        overflowWrap: "anywhere",
+        color: tokens.colorNeutralForeground2,
+        borderTop: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
+    },
+});
+
+const WorkspaceFps: FunctionComponent<{ runService: IRunService }> = (props) => {
+    const { runService } = props;
+    const fps = useObservableState(
+        useCallback(() => (runService.fps === undefined ? undefined : Math.round(runService.fps)), [runService]),
+        runService.onChanged
+    );
+    return fps === undefined ? null : <Caption1>{fps} FPS</Caption1>;
+};
+
+/**
+ * Displays document and run status without announcing every FPS update.
+ * @param props The providers of document and run state.
+ * @returns The status strip.
+ */
+export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) => {
+    const { actions, documentService, runService } = props;
+    const classes = useStyles();
+    const runtime = useObservableState(
+        useCallback(() => documentService.document.runtime, [documentService]),
+        documentService.onChanged
+    );
+    const version = useObservableState(
+        useCallback(
+            () =>
+                (actions.availability.run && actions.runState === "running" ? actions.frameworkVersion : undefined) ??
+                documentService.document.framework.version ??
+                documentService.document.resolution?.dependencies["@babylonjs/core"]?.version,
+            [actions, documentService]
+        ),
+        actions.onChanged,
+        documentService.onChanged,
+        runService.onChanged
+    );
+    const saveState = useObservableState(
+        useCallback(
+            () =>
+                actions.isSaving
+                    ? "Saving"
+                    : documentService.isDirty
+                      ? "Unsaved changes"
+                      : actions.availability.save && documentService.origin.kind === "snippet"
+                        ? "Saved"
+                        : "Not saved",
+            [actions, documentService]
+        ),
+        actions.onChanged,
+        documentService.onChanged
+    );
+    const runState = useObservableState(
+        useCallback(() => actions.runState, [actions]),
+        actions.onChanged,
+        runService.onChanged
+    );
+    const backend = useObservableState(
+        useCallback(() => (actions.availability.run && runService.state === "running" ? runService.backend : undefined), [actions, runService]),
+        runService.onChanged
+    );
+
+    return (
+        <div className={classes.root} role="group" aria-label="Playground status">
+            <Caption1>{RuntimeLabels[runtime]}</Caption1>
+            {version && <Caption1>Version {version}</Caption1>}
+            {backend && <Caption1>{BackendLabels[backend]}</Caption1>}
+            <Caption1 aria-live="polite">{saveState}</Caption1>
+            {!actions.availability.save && <Caption1>Save unavailable</Caption1>}
+            <Caption1 aria-live="polite">{actions.availability.run ? RunLabels[runState] : "Preview execution unavailable"}</Caption1>
+            {actions.availability.run && <WorkspaceFps runService={runService} />}
+        </div>
+    );
+};

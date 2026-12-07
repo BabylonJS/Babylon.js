@@ -1,4 +1,4 @@
-import { type Nullable, type Scene, type EffectWrapperCreationOptions } from "core/index";
+import { type Nullable, type Scene, type EffectWrapperCreationOptions, type Effect } from "core/index";
 import { Constants } from "core/Engines/constants";
 import { EffectWrapper } from "core/Materials/effectRenderer.pure";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
@@ -122,8 +122,48 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         return this._epsilon;
     }
 
+    private _isEffectOrthographic = false;
+
+    // One reference per camera projection mode (perspective, orthographic), so that switching between a perspective and an
+    // orthographic camera reuses the effect already compiled for the other mode instead of releasing it on each switch.
+    // No initializer: the base constructor already calls updateEffect().
+    private _cameraModeEffects?: [Nullable<Effect>, Nullable<Effect>];
+
     public override updateEffect() {
+        this._isEffectOrthographic = this._isCameraOrthographic();
         super.updateEffect(this._getDefinesForSSAO());
+        this._keepEffectForCameraMode();
+    }
+
+    private _keepEffectForCameraMode() {
+        const effect = this._drawWrapper.effect;
+        const index = this._isEffectOrthographic ? 1 : 0;
+        this._cameraModeEffects ??= [null, null];
+        const keptEffect = this._cameraModeEffects[index];
+        if (keptEffect === effect) {
+            return;
+        }
+        if (effect) {
+            effect._refCount++;
+        }
+        this._cameraModeEffects[index] = effect;
+        keptEffect?.dispose();
+    }
+
+    private _releaseCameraModeEffects() {
+        this._cameraModeEffects?.[0]?.dispose();
+        this._cameraModeEffects?.[1]?.dispose();
+        this._cameraModeEffects = undefined;
+    }
+
+    /**
+     * Rebuilds the effect if the camera's projection mode differs from the one the current effect was built for.
+     * Does nothing without a camera.
+     */
+    public updateEffectForCameraMode() {
+        if (this.camera && this._isEffectOrthographic !== this._isCameraOrthographic()) {
+            this.updateEffect();
+        }
     }
 
     private _scene: Scene;
@@ -218,6 +258,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
 
     public override dispose() {
         this._randomTexture.dispose();
+        this._releaseCameraModeEffects();
 
         super.dispose();
     }
@@ -288,13 +329,17 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         return result;
     }
 
+    private _isCameraOrthographic() {
+        return this.camera?.mode === Camera.ORTHOGRAPHIC_CAMERA;
+    }
+
     private _getDefinesForSSAO() {
         const epsilon = this._epsilon ?? 0.02;
         const samples = this._samples ?? 8;
 
         let defines = `#define SSAO\n#define SAMPLES ${samples}\n#define EPSILON ${epsilon.toFixed(4)}`;
 
-        if (this.camera?.mode === Camera.ORTHOGRAPHIC_CAMERA) {
+        if (this._isCameraOrthographic()) {
             defines += `\n#define ORTHOGRAPHIC_CAMERA`;
         }
         if (this._normalsInWorldSpace) {

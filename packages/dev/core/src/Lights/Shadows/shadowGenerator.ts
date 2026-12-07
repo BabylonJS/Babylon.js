@@ -316,6 +316,14 @@ export class ShadowGenerator implements IShadowGenerator {
         this._normalBias = normalBias;
     }
 
+    /**
+     * Orient positive normal bias away from the light when the shadow pass draws both faces of a caster.
+     * Useful for double-sided geometry with inconsistently oriented normals.
+     * Normals perpendicular to the light get zero offset.
+     * This defaults to false because it can enlarge the shadow of a closed double-sided mesh.
+     */
+    public useLightFacingNormalBias = false;
+
     protected _blurBoxOffset = 1;
     /**
      * Gets the blur box offset: offset applied during the blur pass.
@@ -720,16 +728,19 @@ export class ShadowGenerator implements IShadowGenerator {
 
     /**
      * Enables or disables shadows with varying strength based on the transparency
-     * When it is enabled, the strength of the shadow is taken equal to mesh.visibility
-     * If you enabled an alpha texture on your material, the alpha value red from the texture is also combined to compute the strength:
-     *          mesh.visibility * alphaTexture.a
-     * The texture used is the diffuse by default, but it can be set to the opacity by setting useOpacityTextureForTransparentShadow
+     * When it is enabled, the strength of the shadow is taken equal to mesh.visibility * material.alpha
+     * If you enabled an alpha texture on your material, the alpha value read from the texture is also combined to compute the strength:
+     *          mesh.visibility * material.alpha * textureAlpha
+     * See useOpacityTextureForTransparentShadow for the texture and channel the alpha is read from.
      * Note that by definition transparencyShadow must be set to true for enableSoftTransparentShadow to work!
      */
     public enableSoftTransparentShadow: boolean = false;
 
     /**
-     * If this is true, use the opacity texture's alpha channel for transparent shadows instead of the diffuse one
+     * If this is true, use the opacity texture's alpha channel for transparent shadows instead of the diffuse one.
+     * For an OpenPBR material, the opacity texture is the geometry opacity texture, and the shadow reads its red channel.
+     * This option only applies while an OpenPBR material blends without alpha testing: when it alpha tests, the shadow
+     * map alpha tests the texture and channel of the material's own alpha test, regardless of this option.
      */
     public useOpacityTextureForTransparentShadow: boolean = false;
 
@@ -884,6 +895,11 @@ export class ShadowGenerator implements IShadowGenerator {
     protected _sceneUBOs: UniformBuffer[];
     protected _currentSceneUBO: UniformBuffer;
     protected _opacityTexture: Nullable<BaseTexture>;
+    // Whether the shadow map alpha tests _opacityTexture as the material's own alpha test: in its channel, times the
+    // material's alpha test factor (see Material._alphaTestsAllPassesAlike())
+    private _usesMaterialAlphaTest = false;
+    // Whether the shadow map reads the alpha of _opacityTexture from its red channel (see Material._getRedChannelAlphaTestTexture())
+    private _alphaFromRed = false;
 
     /**
      * @internal
@@ -1440,9 +1456,8 @@ export class ShadowGenerator implements IShadowGenerator {
         }
 
         // While a snapshot records again, a draw whose mesh, material and per-draw values did not change is encoded from the commands
-        // it was recorded with. forceBackFacesOnly changes the culling inside the full draw, and useOpacityTextureForTransparentShadow the
-        // texture of its alpha test (diffuseSampler): they are compared with the values the draw was recorded with
-        const domainState = (this.forceBackFacesOnly ? 1 : 0) + (this.useOpacityTextureForTransparentShadow ? 2 : 0);
+        // it was recorded with. Compare the culling override, the alpha-test texture selection, and the normal-bias shader variant.
+        const domainState = (this.forceBackFacesOnly ? 1 : 0) + (this.useOpacityTextureForTransparentShadow ? 2 : 0) + (this.useLightFacingNormalBias ? 4 : 0);
         const replayable =
             engine._recordsDraws &&
             // an instance drawn as a regular mesh (mirrored from its source): its full draw binds the uniform buffer of its source mesh,
@@ -1517,7 +1532,9 @@ export class ShadowGenerator implements IShadowGenerator {
             effect.setFloat2("depthValuesSM", this.getLight().getDepthMinZ(camera), this.getLight().getDepthMinZ(camera) + this.getLight().getDepthMaxZ(camera));
 
             if (isTransparent && this.enableSoftTransparentShadow) {
-                effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, this._opacityTexture?.getAlphaFromRGB ? 1 : 0);
+                // A material's own alpha test, or a texture whose red channel holds the alpha, keeps its channel rather than the luminance
+                const alphaFromRGB = !!this._opacityTexture?.getAlphaFromRGB && !this._usesMaterialAlphaTest && !this._alphaFromRed;
+                effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, alphaFromRGB ? 1 : 0);
             }
 
             // a buffer bound to the Material block of the depth effect by an observer of the draw is checked once they have run
@@ -1536,6 +1553,9 @@ export class ShadowGenerator implements IShadowGenerator {
                 if (this._opacityTexture) {
                     effect.setTexture("diffuseSampler", this._opacityTexture);
                     effect.setMatrix("diffuseMatrix", this._opacityTexture.getTextureMatrix() || this._defaultTextureMatrix);
+                    if (this._usesMaterialAlphaTest) {
+                        effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
+                    }
                 }
 
                 // Bones
@@ -1773,6 +1793,8 @@ export class ShadowGenerator implements IShadowGenerator {
             shadowDepthWrapper = material?.shadowDepthWrapper;
 
         this._opacityTexture = null;
+        this._usesMaterialAlphaTest = false;
+        this._alphaFromRed = false;
 
         if (!material) {
             return false;
@@ -1781,6 +1803,10 @@ export class ShadowGenerator implements IShadowGenerator {
         const defines: string[] = [];
 
         this._prepareShadowDefines(subMesh, useInstances, defines, isTransparent);
+
+        if (this.useLightFacingNormalBias && this.normalBias && !material.backFaceCulling && !this.forceBackFacesOnly) {
+            defines.push("#define SM_NORMALBIAS_TWOSIDED");
+        }
 
         if (shadowDepthWrapper) {
             if (!shadowDepthWrapper.isReadyForSubMesh(subMesh, defines, this, useInstances, this._scene.getEngine().currentRenderPassId)) {
@@ -1815,10 +1841,26 @@ export class ShadowGenerator implements IShadowGenerator {
             const needAlphaTesting = material.needAlphaTestingForMesh(mesh);
 
             if (needAlphaTesting || material.needAlphaBlendingForMesh(mesh)) {
-                if (this.useOpacityTextureForTransparentShadow) {
-                    this._opacityTexture = (material as any).opacityTexture;
-                } else {
-                    this._opacityTexture = material.getAlphaTestTexture();
+                const alphaTestsAllPassesAlike = material._alphaTestsAllPassesAlike();
+                if (needAlphaTesting && alphaTestsAllPassesAlike) {
+                    // The texture and channel of the material's own alpha test, whatever useOpacityTextureForTransparentShadow
+                    const redChannelTexture = material._getRedChannelAlphaTestTexture();
+                    this._alphaFromRed = !!redChannelTexture;
+                    this._opacityTexture = redChannelTexture ?? material.getAlphaTestTexture();
+                    this._usesMaterialAlphaTest = true;
+                } else if (!alphaTestsAllPassesAlike || (isTransparent && this.enableSoftTransparentShadow) || this.customShaderOptions) {
+                    // The texture that the transparent shadow options select. For a material that alpha tests all passes alike, the
+                    // stock shadow map only reads it to dither the soft transparent shadow of a caster that blends without alpha
+                    // testing: a hard transparent shadow is solid, and does not wait for the texture. A custom shadow map shader can
+                    // read it in any case.
+                    if (this.useOpacityTextureForTransparentShadow) {
+                        // A texture whose red channel holds the alpha that the material tests is its opacity texture
+                        const redChannelTexture = material._getRedChannelAlphaTestTexture();
+                        this._alphaFromRed = !!redChannelTexture;
+                        this._opacityTexture = redChannelTexture ?? (material as any).opacityTexture;
+                    } else {
+                        this._opacityTexture = material.getAlphaTestTexture();
+                    }
                 }
                 if (this._opacityTexture) {
                     if (!this._opacityTexture.isReady()) {
@@ -1828,9 +1870,16 @@ export class ShadowGenerator implements IShadowGenerator {
                     const alphaCutOff = (material as any).alphaCutOff ?? ShadowGenerator.DEFAULT_ALPHA_CUTOFF;
 
                     defines.push("#define ALPHATEXTURE");
+                    if (this._alphaFromRed) {
+                        defines.push("#define ALPHAFROMRED");
+                    }
                     if (needAlphaTesting) {
                         defines.push(`#define ALPHATESTVALUE ${alphaCutOff}${alphaCutOff % 1 === 0 ? "." : ""}`);
                     }
+                    if (this._usesMaterialAlphaTest) {
+                        defines.push("#define ALPHATESTFACTOR");
+                    }
+                    // Only the first two UV sets are available: a texture on a later set is sampled with the first one, as for every material.
                     if (mesh.isVerticesDataPresent(VertexBuffer.UVKind)) {
                         attribs.push(VertexBuffer.UVKind);
                         defines.push("#define UV1");
@@ -1935,6 +1984,7 @@ export class ShadowGenerator implements IShadowGenerator {
                     "morphTargetCount",
                     "boneTextureInfo",
                     "softTransparentShadowSM",
+                    "alphaTestFactor",
                     "morphTargetTextureInfo",
                     "morphTargetTextureIndices",
                     "bakedVertexAnimationSettings",
@@ -2324,6 +2374,9 @@ export class ShadowGenerator implements IShadowGenerator {
         serializationObject.frustumEdgeFalloff = this.frustumEdgeFalloff;
         serializationObject.bias = this.bias;
         serializationObject.normalBias = this.normalBias;
+        if (this.useLightFacingNormalBias) {
+            serializationObject.useLightFacingNormalBias = true;
+        }
         serializationObject.usePercentageCloserFiltering = this.usePercentageCloserFiltering;
         serializationObject.useContactHardeningShadow = this.useContactHardeningShadow;
         serializationObject.contactHardeningLightSizeUVRatio = this.contactHardeningLightSizeUVRatio;
@@ -2403,6 +2456,8 @@ export class ShadowGenerator implements IShadowGenerator {
         if (parsedShadowGenerator.normalBias !== undefined) {
             shadowGenerator.normalBias = parsedShadowGenerator.normalBias;
         }
+
+        shadowGenerator.useLightFacingNormalBias = !!parsedShadowGenerator.useLightFacingNormalBias;
 
         if (parsedShadowGenerator.usePercentageCloserFiltering) {
             shadowGenerator.usePercentageCloserFiltering = true;

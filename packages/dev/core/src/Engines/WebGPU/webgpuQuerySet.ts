@@ -16,6 +16,7 @@ export class WebGPUQuerySet {
     private _querySet: GPUQuerySet;
     private _queryBuffer: GPUBuffer;
     private _dstBuffers: GPUBuffer[] = [];
+    private _disposed = false;
 
     public get querySet(): GPUQuerySet {
         return this._querySet;
@@ -95,7 +96,7 @@ export class WebGPUQuerySet {
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
 
             return arrayBuf;
         } catch (err) {
@@ -125,7 +126,7 @@ export class WebGPUQuerySet {
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
 
             return value;
         } catch (err) {
@@ -155,7 +156,7 @@ export class WebGPUQuerySet {
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
 
             return value;
         } catch (err) {
@@ -173,11 +174,32 @@ export class WebGPUQuerySet {
         return this._engine.isDisposed || this._engine.uniqueId !== engineId || (err as { name?: unknown } | null)?.name === "AbortError";
     }
 
-    public dispose() {
+    // A buffer whose readback is done goes back to the pool. If the query set was disposed meanwhile, however it was, the buffer is
+    // destroyed: its copy was submitted and it is unmapped, so nothing uses it, and no frame may come to destroy it later.
+    private _recycleBuffer(buffer: GPUBuffer): void {
+        if (!this._disposed) {
+            this._dstBuffers[this._dstBuffers.length] = buffer;
+        } else {
+            buffer.destroy();
+        }
+    }
+
+    /**
+     * Destroys the query set and releases its buffers
+     * @param destroyBuffersNow destroys the buffers now rather than at the end of the next frame; only when no command that is not
+     * submitted yet uses them
+     */
+    public dispose(destroyBuffersNow = false) {
+        this._disposed = true;
         this._querySet.destroy();
-        this._bufferManager.releaseBuffer(this._queryBuffer);
-        for (let i = 0; i < this._dstBuffers.length; ++i) {
-            this._bufferManager.releaseBuffer(this._dstBuffers[i]);
+        const buffers = [this._queryBuffer, ...this._dstBuffers];
+        this._dstBuffers.length = 0;
+        for (const buffer of buffers) {
+            if (destroyBuffersNow) {
+                buffer.destroy();
+            } else {
+                this._bufferManager.releaseBuffer(buffer);
+            }
         }
     }
 }

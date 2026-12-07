@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Tools } from "core/Misc/tools.pure";
@@ -22,13 +22,11 @@ describe("Image SVG sources", () => {
             return {} as any;
         });
         let sanitizedBlob: Blob | undefined;
-        vi.stubGlobal("URL", {
-            createObjectURL: (blob: Blob) => {
-                sanitizedBlob = blob;
-                return "blob:sanitized";
-            },
-            revokeObjectURL: () => {},
+        vi.spyOn(URL, "createObjectURL").mockImplementation((blob) => {
+            sanitizedBlob = blob as Blob;
+            return "blob:sanitized";
         });
+        vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
 
         const image = new Image("image");
         image.source = "/icons.svg#logo";

@@ -141,6 +141,68 @@ describe("production build helpers", () => {
         expect(readFileSync(file, "utf8")).toBe("gltf\nbabylonjs\nbabylonjs-gui");
     });
 
+    it("builds MCP packaging prerequisites once when an editor shares their outputs", { timeout: 60_000 }, () => {
+        write("nx.json", readFileSync(resolve("nx.json"), "utf8"));
+        write("scripts/nxCleanCache.mjs", readFileSync(resolve("scripts/nxCleanCache.mjs"), "utf8"));
+        const nxPackage = JSON.parse(readFileSync(resolve("node_modules/nx/package.json"), "utf8"));
+        write("package.json", JSON.stringify({ private: true, workspaces: ["packages/tools/*", "packages/public/@babylonjs/*"], devDependencies: { nx: nxPackage.version } }));
+        write(".gitignore", ".nx\nnode_modules\n.counts\n**/dist\n");
+        const projectRoot = "packages/public/@babylonjs/mcp-servers";
+        const manifest = JSON.parse(readFileSync(resolve(projectRoot, "package.json"), "utf8"));
+        manifest.scripts.clean = "node clean.cjs";
+        manifest.scripts["copy:servers"] = "node copy.cjs";
+        write(`${projectRoot}/package.json`, JSON.stringify(manifest));
+        write(`${projectRoot}/clean.cjs`, 'require("node:fs").rmSync("dist", { recursive: true, force: true });');
+        const tools = [
+            "mcp-server-core",
+            "snippetLoader",
+            "ngeMcpCommon",
+            ...["flow-graph", "gui", "nge", "nme", "npe", "nrge", "smart-filters"].map((name) => `${name}-mcp-server`),
+        ];
+        for (const tool of tools) {
+            const toolRoot = `packages/tools/${tool}`;
+            const toolManifest = JSON.parse(readFileSync(resolve(toolRoot, "package.json"), "utf8"));
+            const dependencies = Object.fromEntries(
+                Object.entries({ ...toolManifest.dependencies, ...toolManifest.devDependencies }).filter(([name]) => name.startsWith("@tools/"))
+            );
+            write(`${toolRoot}/package.json`, JSON.stringify({ name: toolManifest.name, version: "1.0.0", scripts: { build: "node build.cjs" }, dependencies }));
+            write(
+                `${toolRoot}/build.cjs`,
+                `
+                    const fs = require("node:fs");
+                    fs.mkdirSync("dist", { recursive: true });
+                    fs.writeFileSync("dist/index.js", "built");
+                    const counter = ${JSON.stringify(join(directory, ".counts", tool))};
+                    fs.mkdirSync(require("node:path").dirname(counter), { recursive: true });
+                    fs.writeFileSync(counter, String(fs.existsSync(counter) ? Number(fs.readFileSync(counter)) + 1 : 1));
+                `
+            );
+        }
+        write(
+            `${projectRoot}/copy.cjs`,
+            `
+                const fs = require("node:fs");
+                for (const tool of ${JSON.stringify(tools.filter((tool) => tool.endsWith("-mcp-server")))}) {
+                    if (fs.readFileSync("../../../tools/" + tool + "/dist/index.js", "utf8") !== "built") throw new Error(tool);
+                }
+                fs.mkdirSync("dist", { recursive: true });
+                fs.writeFileSync("dist/packaged", "ready");
+            `
+        );
+        write("packages/tools/editor/package.json", JSON.stringify({ name: "editor", scripts: { build: "node build.cjs" }, dependencies: { "@tools/mcp-server-core": "1.0.0" } }));
+        write("packages/tools/editor/build.cjs", 'require("node:fs").readFileSync("../mcp-server-core/dist/index.js");');
+        symlinkSync(resolve("node_modules"), join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+        execFileSync(process.execPath, [resolve("node_modules/nx", nxPackage.bin.nx), "run-many", "--target=build", "--projects=@babylonjs/mcp-servers,editor", "--parallel=2"], {
+            cwd: directory,
+            encoding: "utf8",
+            env: { ...process.env, NX_DAEMON: "false", NX_TUI: "false", NX_ISOLATE_PLUGINS: "false" },
+        });
+        for (const tool of tools) {
+            expect(readFileSync(join(directory, ".counts", tool), "utf8"), tool).toBe("1");
+        }
+        expect(readFileSync(join(directory, projectRoot, "dist/packaged"), "utf8")).toBe("ready");
+    });
+
     it.each(["default", "shared-ui-components", "smart-filters", "smart-filters-blocks", "viewer", "mcp-servers"] as const)(
         "restores %s artifacts and invalidates shared configuration, dependencies, and build modes",
         (outputKind) => {

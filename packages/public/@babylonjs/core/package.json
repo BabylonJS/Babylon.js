@@ -1,6 +1,6 @@
 {
     "name": "@babylonjs/core",
-    "version": "9.38.0",
+    "version": "9.38.1",
     "main": "index.js",
     "module": "index.js",
     "types": "index.d.ts",
@@ -45,6 +45,7 @@
         "**/*debugging.js",
         "**/*decalMap.js",
         "**/*divideBlock.js",
+        "**/*lazyClear.js",
         "**/*loadingScreen.js",
         "**/*multiRender.js",
         "**/*pbrMaterial.js",
