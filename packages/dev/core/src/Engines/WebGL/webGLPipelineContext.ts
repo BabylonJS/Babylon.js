@@ -9,6 +9,7 @@ import { type AbstractEngine } from "../abstractEngine";
 export class WebGLPipelineContext implements IPipelineContext {
     private _valueCache: { [key: string]: any } = {};
     private _uniforms: { [key: string]: Nullable<WebGLUniformLocation> };
+    private _activeUniformBlocks: { [key: string]: boolean } = {};
 
     public engine: ThinEngine;
     public program: Nullable<WebGLProgram>;
@@ -53,6 +54,27 @@ export class WebGLPipelineContext implements IPipelineContext {
         this.engine = engine as ThinEngine;
     }
 
+    /**
+     * Gets whether the linked program has a uniform block as an active block (getUniformBlockIndex returns INVALID_INDEX otherwise):
+     * a block whose declaration is compiled out of the selected variant is not one. The answer is cached once the program is linked
+     * @param blockName the name of the uniform block
+     * @returns false if the linked program has no such active block, true if it has one or if it cannot be told yet (program not
+     * linked, no uniform buffers, context lost)
+     * @internal
+     */
+    public _isUniformBlockActive(blockName: string): boolean {
+        let active = this._activeUniformBlocks[blockName];
+        if (active === undefined) {
+            const gl = this.engine._gl as WebGL2RenderingContext | undefined;
+            if (!this.program || !gl || !this.engine.supportsUniformBuffers || !this.isReady || gl.isContextLost()) {
+                return true;
+            }
+            active = gl.getUniformBlockIndex(this.program, blockName) !== 0xffffffff;
+            this._activeUniformBlocks[blockName] = active;
+        }
+        return active;
+    }
+
     public _fillEffectInformation(
         effect: Effect,
         uniformBuffersNames: { [key: string]: number },
@@ -64,6 +86,7 @@ export class WebGLPipelineContext implements IPipelineContext {
         attributes: number[]
     ) {
         const engine = this.engine;
+        this._activeUniformBlocks = {};
         if (engine.supportsUniformBuffers) {
             for (const name in uniformBuffersNames) {
                 effect.bindUniformBlock(name, uniformBuffersNames[name]);

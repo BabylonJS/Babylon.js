@@ -515,7 +515,8 @@ export class ShadowDepthWrapper {
      * Starts checking, before the material bound in the current render pass is bound for a shadow map draw, that a buffer gets bound to
      * the Material block of the depth effect when that material binds none of its own the wrapper can see (a ShaderMaterial without a
      * "Material" uniform buffer, a material without uniform buffers): an observer of the draw can bind one
-     * (ShadowGenerator.onBeforeShadowMapRenderObservable). Nothing is checked otherwise
+     * (ShadowGenerator.onBeforeShadowMapRenderObservable). Nothing is checked otherwise, nor when the linked depth program does not
+     * have the block (its declaration is compiled out of the selected variant): no buffer is needed then
      * @param subMesh the sub mesh drawn
      * @param effect the depth effect it is drawn with
      * @returns true if the binding must be checked with _endMaterialBlockCheck once the observers have run
@@ -527,6 +528,11 @@ export class ShadowDepthWrapper {
             return false;
         }
         if (material._getMaterialBlockUniformBuffer()?.useUbo) {
+            return false;
+        }
+        // the source material binds a Material buffer, but the variant of its shaders the depth program is built from may compile out
+        // the block
+        if (!effect._isUniformBlockActive("Material")) {
             return false;
         }
         effect._forgetUniformBufferBinding("Material");

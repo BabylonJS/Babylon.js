@@ -17,6 +17,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { DrawWrapper } from "core/Materials/drawWrapper";
 import { WebGPUDrawContext } from "core/Engines/WebGPU/webgpuDrawContext";
+import { WebGLPipelineContext } from "core/Engines/WebGL/webGLPipelineContext";
 import { UniformBuffer } from "core/Materials/uniformBuffer";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateGround } from "core/Meshes/Builders/groundBuilder";
@@ -746,10 +747,10 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
 
         // the effects the camera material binds from now on
         const cameraSources: string[] = [];
-        const bind = cameraMaterial.bindForSubMesh.bind(cameraMaterial);
+        const bindForSubMesh = cameraMaterial.bindForSubMesh;
         vi.spyOn(cameraMaterial, "bindForSubMesh").mockImplementation((world, mesh, subMesh) => {
             cameraSources.push(subMesh.effect!.vertexSourceCodeBeforeMigration);
-            bind(world, mesh, subMesh);
+            bindForSubMesh.apply(cameraMaterial, [world, mesh, subMesh]);
         });
 
         drawnSources.length = 0;
@@ -850,11 +851,18 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         return { sphere, sourceMaterial, wrapper, generator, shadowMap, drawnSources };
     };
 
-    it.each(["named", "observer", "none"])(
-        "draws a render pass ShaderMaterial with the displacement shader only if a buffer is bound to its Material block (binding: %s)",
-        async (binding) => {
+    it.each([
+        ["named", "active"],
+        ["observer", "active"],
+        ["none", "active"],
+        ["none", "inactive"],
+    ])(
+        "draws a render pass ShaderMaterial with the displacement shader only if a buffer is bound to its Material block when the depth program reads it (binding: %s, block: %s)",
+        async (binding, block) => {
             const { sphere, wrapper, generator, shadowMap } = await createDisplacedCaster();
             shadowMap.refreshRate = 0;
+            // the null engine links no program: stand in for a WebGL2 depth program whose variant compiles out the Material block
+            const blockQueries = vi.spyOn(WebGLPipelineContext.prototype, "_isUniformBlockActive").mockImplementation((name) => block === "active" || name !== "Material");
 
             // the depth effect is built from the shaders of the source material, which read its Material block
             const layoutMaterial = new StandardMaterial("layout", scene);
@@ -881,10 +889,10 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
             shadowMap.onAfterRenderObservable.add(() => (inShadowMap = false));
             // the observers of the draw are notified even when it is skipped: count the draws submitted in the shadow map
             let draws = 0;
-            const processRendering = sphere._processRendering.bind(sphere);
+            const processRendering = sphere._processRendering;
             vi.spyOn(sphere, "_processRendering").mockImplementation((...args) => {
                 draws += inShadowMap ? 1 : 0;
-                return processRendering(...args);
+                return processRendering.apply(sphere, args);
             });
             shadowMap.resetRefreshCounter();
             for (let i = 0; i < 5; ++i) {
@@ -892,10 +900,14 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
             }
             await generator.forceCompilationAsync();
 
+            // without a buffer, the draw is skipped only when the linked depth program reads the block
+            const skipped = binding === "none" && block === "active";
             expect(shadowMapRenders).toBe(1);
-            expect(draws > 0).toBe(binding !== "none");
-            expect(warnings.mock.calls.filter(([message]) => String(message).includes("ShadowDepthWrapper")).length).toBe(binding === "none" ? 1 : 0);
+            expect(draws > 0).toBe(!skipped);
+            expect(warnings.mock.calls.filter(([message]) => String(message).includes("ShadowDepthWrapper")).length).toBe(skipped ? 1 : 0);
             expect(errors).not.toHaveBeenCalled();
+            // a material that binds no buffer of its own has its binding checked, after asking whether the depth program has the block
+            expect(blockQueries.mock.calls.some(([name]) => name === "Material")).toBe(binding !== "named");
         }
     );
 
@@ -924,10 +936,10 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         shadowMap.onBeforeRenderObservable.add(() => (inShadowMap = true));
         shadowMap.onAfterRenderObservable.add(() => (inShadowMap = false));
         let draws = 0;
-        const processRendering = sphere._processRendering.bind(sphere);
+        const processRendering = sphere._processRendering;
         vi.spyOn(sphere, "_processRendering").mockImplementation((...args) => {
             draws += inShadowMap ? 1 : 0;
-            return processRendering(...args);
+            return processRendering.apply(sphere, args);
         });
         shadowMap.resetRefreshCounter();
         for (let i = 0; i < 5; ++i) {
