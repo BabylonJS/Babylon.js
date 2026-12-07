@@ -16,6 +16,7 @@ import { Quaternion, Vector2, Vector3 } from "core/Maths/math.vector";
 import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Observable } from "core/Misc/observable";
+import "core/Misc/observable.extensions";
 import { TransformNode } from "core/Meshes/transformNode";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { Scene } from "core/scene";
@@ -1215,6 +1216,232 @@ describe("GUI and a pointer up whose press was canceled", () => {
                 expect((manager as any)._lastControlDown[coHolder.pointerId]).toBe(buttonA);
                 expect((outerUserInfoAfterNested as any)?.event?._pressCanceled).toBe(true);
                 expect(clickA).not.toHaveBeenCalled();
+            } finally {
+                manager.dispose();
+            }
+        });
+
+        it("preserves pickless pointer-out provenance across in-flight observable replacement and plain Observable fallback", () => {
+            const manager = new GUI3DManager(scene);
+            try {
+                const layer = manager.utilityLayer!;
+                const meshA = createBox("replaceObsOuter", layer.utilityLayerScene);
+                const meshB = createBox("replaceObsInner", layer.utilityLayerScene);
+                meshB.position.x = 4;
+                meshA.computeWorldMatrix(true);
+                meshB.computeWorldMatrix(true);
+
+                const buttonA = new MeshButton3D(meshA, "buttonA");
+                const buttonB = new MeshButton3D(meshB, "buttonB");
+                manager.addControl(buttonA);
+                manager.addControl(buttonB);
+
+                const pickA = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const pickB = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const outerPointer = { pointerId: 321, pointerType: "xr" };
+                const innerPointer = { pointerId: 322, pointerType: "xr" };
+                const xrOwner = { kind: "xr-controller" };
+                const xrSession = { kind: "xr-session" };
+
+                const outA = vi.fn();
+                const upA = vi.fn();
+                const upB = vi.fn();
+                buttonA.onPointerOutObservable.add(outA);
+                buttonA.onPointerUpObservable.add(upA);
+                buttonB.onPointerUpObservable.add(upB);
+
+                // Part 1: earlier listener replaces layer.onPointerOutObservable with a clone mid-dispatch
+                scene._inputManager._simulatePointerMove(pickA, outerPointer, xrOwner, xrSession);
+                scene.simulatePointerDown(pickA, outerPointer);
+
+                const replaceObs = layer.onPointerOutObservable.add(
+                    () => {
+                        layer.onPointerOutObservable = layer.onPointerOutObservable.clone();
+                    },
+                    -1,
+                    true
+                );
+
+                scene._inputManager._simulatePointerOut(outerPointer.pointerId, xrOwner);
+
+                expect(outA).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlOver[outerPointer.pointerId]).toBeUndefined();
+                expect(upA).not.toHaveBeenCalled();
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+
+                scene.simulatePointerUp(pickA, outerPointer);
+                expect(upA).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBeUndefined();
+
+                // Part 2: plain Observable replacement preserves pickless provenance while keeping nested manual outs separate
+                layer.onPointerOutObservable.remove(replaceObs);
+                const plainObservable = new Observable<number>();
+                for (const obs of layer.onPointerOutObservable.observers) {
+                    if (!obs._willBeUnregistered) {
+                        plainObservable.observers.push(obs);
+                    }
+                }
+                layer.onPointerOutObservable = plainObservable;
+
+                scene._inputManager._simulatePointerMove(pickA, outerPointer, xrOwner, xrSession);
+                scene.simulatePointerDown(pickA, outerPointer);
+                scene.simulatePointerMove(pickB, innerPointer);
+                scene.simulatePointerDown(pickB, innerPointer);
+
+                plainObservable.add(
+                    (pointerId) => {
+                        if (pointerId === outerPointer.pointerId) {
+                            plainObservable.notifyObservers(innerPointer.pointerId);
+                        }
+                    },
+                    -1,
+                    true
+                );
+
+                scene._inputManager._simulatePointerOut(outerPointer.pointerId, xrOwner);
+
+                expect(upB).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[innerPointer.pointerId]).toBeUndefined();
+                expect(upA).toHaveBeenCalledTimes(1); // still 1 from Part 1; not forced up by Part 2's pickless exit
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+
+                scene.simulatePointerUp(pickA, outerPointer);
+                expect(upA).toHaveBeenCalledTimes(2);
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBeUndefined();
+            } finally {
+                manager.dispose();
+            }
+        });
+
+        it("keeps Promise-based manual pointer-out separate from pickless dispatch even with notifyIfTriggered enabled", async () => {
+            const manager = new GUI3DManager(scene);
+            try {
+                const layer = manager.utilityLayer!;
+                layer.onPointerOutObservable.notifyIfTriggered = true;
+                const meshA = createBox("promiseOutOuter", layer.utilityLayerScene);
+                const meshB = createBox("promiseOutInner", layer.utilityLayerScene);
+                meshB.position.x = 4;
+                meshA.computeWorldMatrix(true);
+                meshB.computeWorldMatrix(true);
+
+                const buttonA = new MeshButton3D(meshA, "buttonA");
+                const buttonB = new MeshButton3D(meshB, "buttonB");
+                manager.addControl(buttonA);
+                manager.addControl(buttonB);
+
+                const pickA = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const pickB = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const outerPointer = { pointerId: 323, pointerType: "xr" };
+                const innerPointer = { pointerId: 324, pointerType: "xr" };
+                const xrOwner = { kind: "xr-controller" };
+                const xrSession = { kind: "xr-session" };
+
+                const upA = vi.fn();
+                const upB = vi.fn();
+                buttonA.onPointerUpObservable.add(upA);
+                buttonB.onPointerUpObservable.add(upB);
+
+                scene._inputManager._simulatePointerMove(pickA, outerPointer, xrOwner, xrSession);
+                scene.simulatePointerDown(pickA, outerPointer);
+                scene.simulatePointerMove(pickB, innerPointer);
+                scene.simulatePointerDown(pickB, innerPointer);
+
+                let nestedPromise: Promise<number> | undefined;
+                layer.onPointerOutObservable.add(
+                    (pointerId) => {
+                        if (pointerId === outerPointer.pointerId) {
+                            nestedPromise = layer.onPointerOutObservable.notifyObserversWithPromise(innerPointer.pointerId);
+                        }
+                    },
+                    -1,
+                    true
+                );
+
+                scene._inputManager._simulatePointerOut(outerPointer.pointerId, xrOwner);
+
+                expect(nestedPromise).toBeDefined();
+                expect(upA).not.toHaveBeenCalled();
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+
+                await nestedPromise;
+
+                expect(upB).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[innerPointer.pointerId]).toBeUndefined();
+                expect(upA).not.toHaveBeenCalled();
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+
+                scene.simulatePointerUp(pickA, outerPointer);
+                expect(upA).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBeUndefined();
+            } finally {
+                manager.dispose();
+            }
+        });
+
+        it("reuses synchronous onPointerOutObservable EventState by depth, clears metadata and marker on unwind, and keeps async state separate", async () => {
+            const manager = new GUI3DManager(scene);
+            try {
+                const layer = manager.utilityLayer!;
+                const mesh = createBox("reuseStateBox", layer.utilityLayerScene);
+                const button = new MeshButton3D(mesh, "button");
+                manager.addControl(button);
+                mesh.computeWorldMatrix(true);
+
+                const pick = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const ptrA = { pointerId: 325, pointerType: "xr" };
+                const ptrB = { pointerId: 326, pointerType: "xr" };
+                const xrOwner = { kind: "xr-controller" };
+                const xrSession = { kind: "xr-session" };
+                const up = vi.fn();
+                button.onPointerUpObservable.add(up);
+
+                const states: Array<{ id: number; state: unknown; target: unknown; userInfo: unknown; isSimulated: boolean }> = [];
+                let triggerNested = true;
+                layer.onPointerOutObservable.add(
+                    (pointerId, eventState) => {
+                        states.push({
+                            id: pointerId,
+                            state: eventState,
+                            target: eventState.target,
+                            userInfo: eventState.userInfo,
+                            isSimulated: layer._isSimulatedPointerOutEvent(eventState),
+                        });
+                        if (triggerNested && pointerId === ptrA.pointerId) {
+                            triggerNested = false;
+                            layer.onPointerOutObservable.notifyObservers(ptrB.pointerId);
+                        }
+                    },
+                    -1,
+                    true
+                );
+
+                // First pickless simulated out (depth 0) with nested manual out (depth 1)
+                scene._inputManager._simulatePointerMove(pick, ptrA, xrOwner, xrSession);
+                scene.simulatePointerDown(pick, ptrA);
+                scene._inputManager._simulatePointerOut(ptrA.pointerId, xrOwner);
+
+                // Subsequent manual out at depth 0 must reuse the depth-0 state with cleared metadata and marker
+                layer.onPointerOutObservable.notifyObservers(ptrA.pointerId);
+
+                // Async Promise notification must use a separate state from the synchronous pool
+                await layer.onPointerOutObservable.notifyObserversWithPromise(ptrB.pointerId);
+
+                expect(states).toHaveLength(4);
+                const [firstOuter, nestedInner, secondOuter, asyncEntry] = states;
+                expect(firstOuter.isSimulated).toBe(true);
+                expect(firstOuter.target).toBe(layer);
+                expect(nestedInner.state).not.toBe(firstOuter.state);
+                expect(nestedInner.isSimulated).toBe(false);
+                // Reused depth-0 state with cleared metadata & marker
+                expect(secondOuter.state).toBe(firstOuter.state);
+                expect(secondOuter.target).toBeUndefined();
+                expect(secondOuter.userInfo).toBeUndefined();
+                expect(secondOuter.isSimulated).toBe(false);
+                expect(up).toHaveBeenCalledTimes(1);
+                // Separate async state
+                expect(asyncEntry.state).not.toBe(firstOuter.state);
+                expect(asyncEntry.state).not.toBe(nestedInner.state);
+                expect(asyncEntry.isSimulated).toBe(false);
             } finally {
                 manager.dispose();
             }

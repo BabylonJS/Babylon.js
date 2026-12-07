@@ -11,19 +11,41 @@ import { type Camera } from "../Cameras/camera";
 import { Color3 } from "../Maths/math.color.pure";
 import { type IPointerEvent } from "../Events/deviceInputEvents";
 
+function NotifyObservableWithState<T>(observable: Observable<T>, eventData: T, mask: number, state: EventState): boolean {
+    state.lastReturnValue = eventData;
+    for (const obs of observable.observers) {
+        if (obs._willBeUnregistered) {
+            continue;
+        }
+        if (obs.mask & mask) {
+            if (obs.unregisterOnNextCall) {
+                observable._deferUnregister(obs);
+            }
+            if (obs.scope) {
+                state.lastReturnValue = obs.callback.apply(obs.scope, [eventData, state]);
+            } else {
+                state.lastReturnValue = obs.callback(eventData, state);
+            }
+        }
+        if (state.skipNextObservers) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
- * Observable for UtilityLayerRenderer.onPointerOutObservable that keeps EventState isolated per notification depth
- * so nested notifications cannot overwrite an outer dispatch's target, userInfo, skipNextObservers, or simulated-out tag.
+ * Observable for UtilityLayerRenderer.onPointerOutObservable that reuses synchronous EventState instances by active
+ * notification depth (avoiding per-frame allocations while keeping nested dispatches isolated) and leaves `_eventState`
+ * separate for asynchronous Promise-based notifications.
  */
 class PointerOutObservable extends Observable<number> {
-    private _simulatedEventStates = new WeakSet<EventState>();
+    private _syncEventStates: EventState[] = [];
+    private _syncNotificationDepth = 0;
+    private _hasNotifiedPointerOut = false;
+    private _lastNotifiedPointerOut?: number;
     private _pendingSimulatedPointerId: Nullable<number> = null;
     private _pendingSimulatedTarget: Nullable<UtilityLayerRenderer> = null;
-
-    /** @internal */
-    public _isSimulatedPointerOut(eventState: EventState): boolean {
-        return this._simulatedEventStates.has(eventState);
-    }
 
     /** @internal */
     public _notifySimulatedPointerOut(pointerId: number, target: UtilityLayerRenderer): boolean {
@@ -38,7 +60,54 @@ class PointerOutObservable extends Observable<number> {
     }
 
     /**
-     * Notify all observers using an isolated EventState for this notification depth.
+     * Create a new Observer with the specified callback.
+     * @param callback the callback that will be executed for that Observer
+     * @param mask the mask used to filter observers
+     * @param insertFirst if true the callback will be inserted at the first position
+     * @param scope optional scope for the callback to be called from
+     * @param unregisterOnFirstCall defines if the observer has to be unregistered after the next notification
+     * @returns the new observer created for the callback
+     */
+    public override add(callback?: null, mask?: number, insertFirst?: boolean, scope?: any, unregisterOnFirstCall?: boolean): null;
+    public override add(
+        callback: (eventData: number, eventState: EventState) => void,
+        mask?: number,
+        insertFirst?: boolean,
+        scope?: any,
+        unregisterOnFirstCall?: boolean
+    ): Observer<number>;
+    public override add(
+        callback?: ((eventData: number, eventState: EventState) => void) | null,
+        mask?: number,
+        insertFirst?: boolean,
+        scope?: any,
+        unregisterOnFirstCall?: boolean
+    ): Nullable<Observer<number>>;
+    public override add(
+        callback?: ((eventData: number, eventState: EventState) => void) | null,
+        mask: number = -1,
+        insertFirst = false,
+        scope: any = null,
+        unregisterOnFirstCall = false
+    ): Nullable<Observer<number>> {
+        const observer = super.add(callback, mask, insertFirst, scope, unregisterOnFirstCall);
+        if (observer && this._hasNotifiedPointerOut && this.notifyIfTriggered) {
+            this.notifyObserver(observer, this._lastNotifiedPointerOut as number);
+        }
+        return observer;
+    }
+
+    /**
+     * Clean the last notified state.
+     */
+    public override cleanLastNotifiedState(): void {
+        this._hasNotifiedPointerOut = false;
+        this._lastNotifiedPointerOut = undefined;
+        super.cleanLastNotifiedState();
+    }
+
+    /**
+     * Notify all observers using a depth-reused synchronous EventState separate from `_eventState`.
      * @param eventData defines the pointer ID to send to observers
      * @param mask defines the mask of the current notification
      * @param target defines the original target of the state
@@ -47,88 +116,87 @@ class PointerOutObservable extends Observable<number> {
      * @returns false if an observer set skipNextObservers to true
      */
     public override notifyObservers(eventData: number, mask: number = -1, target?: any, currentTarget?: any, userInfo?: any): boolean {
-        const isSimulated =
-            this._pendingSimulatedTarget !== null && eventData === this._pendingSimulatedPointerId && target === this._pendingSimulatedTarget && userInfo === undefined;
+        const simulatedTarget =
+            this._pendingSimulatedTarget !== null && eventData === this._pendingSimulatedPointerId && target === this._pendingSimulatedTarget && userInfo === undefined
+                ? this._pendingSimulatedTarget
+                : null;
         this._pendingSimulatedPointerId = null;
         this._pendingSimulatedTarget = null;
+        if (this.notifyIfTriggered) {
+            this._hasNotifiedPointerOut = true;
+            this._lastNotifiedPointerOut = eventData;
+        }
         if (!this.observers.length) {
-            return super.notifyObservers(eventData, mask, target, currentTarget, userInfo);
+            return true;
         }
-        const state = new EventState(mask, false, target, currentTarget);
+        const depth = this._syncNotificationDepth++;
+        let state = this._syncEventStates[depth];
+        if (!state) {
+            state = new EventState(0);
+            this._syncEventStates[depth] = state;
+        }
+        state.initialize(mask, false, target, currentTarget);
         state.userInfo = userInfo;
-        if (isSimulated) {
-            this._simulatedEventStates.add(state);
+        if (simulatedTarget) {
+            simulatedTarget._markSimulatedPointerOutState(state);
         }
-        return this._notifyWithState(eventData, mask, state);
+        try {
+            return NotifyObservableWithState(this, eventData, mask, state);
+        } finally {
+            if (simulatedTarget) {
+                simulatedTarget._unmarkSimulatedPointerOutState(state);
+            }
+            state.initialize(0);
+            state.lastReturnValue = undefined;
+            state.userInfo = undefined;
+            this._syncNotificationDepth--;
+        }
     }
 
     /**
-     * Notify a specific observer using an isolated EventState for this notification depth.
+     * Notify a specific observer using a depth-reused synchronous EventState separate from `_eventState`.
      * @param observer defines the observer to notify
      * @param eventData defines the pointer ID to send to the observer
      * @param mask defines the mask of the current notification
      */
     public override notifyObserver(observer: Observer<number>, eventData: number, mask: number = -1): void {
         if (this.notifyIfTriggered) {
-            const previousState = this._eventState;
-            this._eventState = new EventState(mask);
-            try {
-                super.notifyObserver(observer, eventData, mask);
-            } finally {
-                this._eventState = previousState;
-            }
-            return;
+            this._hasNotifiedPointerOut = true;
+            this._lastNotifiedPointerOut = eventData;
         }
         if (observer._willBeUnregistered) {
             return;
         }
-        const state = new EventState(mask);
+        const depth = this._syncNotificationDepth++;
+        let state = this._syncEventStates[depth];
+        if (!state) {
+            state = new EventState(0);
+            this._syncEventStates[depth] = state;
+        }
+        state.initialize(mask);
+        state.lastReturnValue = undefined;
+        state.userInfo = undefined;
         if (observer.unregisterOnNextCall) {
             this._deferUnregister(observer);
         }
-        observer.callback(eventData, state);
+        try {
+            observer.callback(eventData, state);
+        } finally {
+            state.initialize(0);
+            state.lastReturnValue = undefined;
+            state.userInfo = undefined;
+            this._syncNotificationDepth--;
+        }
     }
 
     /**
-     * Clone the current observable preserving per-depth EventState isolation.
+     * Clone the current observable preserving per-depth synchronous EventState reuse.
      * @returns the new observable
      */
     public override clone(): Observable<number> {
         const result = new PointerOutObservable();
         result.observers.push(...this.observers);
         return result;
-    }
-
-    private _notifyWithState(eventData: number, mask: number, state: EventState): boolean {
-        if (this.notifyIfTriggered) {
-            const previousState = this._eventState;
-            this._eventState = state;
-            try {
-                return super.notifyObservers(eventData, mask, state.target, state.currentTarget, state.userInfo);
-            } finally {
-                this._eventState = previousState;
-            }
-        }
-        state.lastReturnValue = eventData;
-        for (const obs of this.observers) {
-            if (obs._willBeUnregistered) {
-                continue;
-            }
-            if (obs.mask & mask) {
-                if (obs.unregisterOnNextCall) {
-                    this._deferUnregister(obs);
-                }
-                if (obs.scope) {
-                    state.lastReturnValue = obs.callback.apply(obs.scope, [eventData, state]);
-                } else {
-                    state.lastReturnValue = obs.callback(eventData, state);
-                }
-            }
-            if (state.skipNextObservers) {
-                return false;
-            }
-        }
-        return true;
     }
 }
 
@@ -276,13 +344,34 @@ export class UtilityLayerRenderer implements IDisposable {
     public onPointerOutObservable: Observable<number> = new PointerOutObservable();
 
     /**
-     * Checks whether the given EventState belongs to this layer's own pickless simulated pointer-out dispatch.
+     * Marks an active EventState as originating from this layer's pickless simulated pointer-out dispatch.
+     * @param eventState the active dispatch EventState
+     * @internal
+     */
+    public _markSimulatedPointerOutState(eventState: EventState): void {
+        if (!this._activeSimulatedPointerOutStates) {
+            this._activeSimulatedPointerOutStates = new Set<EventState>();
+        }
+        this._activeSimulatedPointerOutStates.add(eventState);
+    }
+
+    /**
+     * Removes an EventState from this layer's active pickless simulated pointer-out set on unwind.
+     * @param eventState the unwinding dispatch EventState
+     * @internal
+     */
+    public _unmarkSimulatedPointerOutState(eventState: EventState): void {
+        this._activeSimulatedPointerOutStates?.delete(eventState);
+    }
+
+    /**
+     * Checks whether the given EventState belongs to an active pickless simulated pointer-out dispatch on this layer.
      * @param eventState the EventState received by an onPointerOutObservable observer
-     * @returns true when eventState was created by a pickless simulated pointer-out on this layer
+     * @returns true when eventState belongs to an active pickless simulated pointer-out dispatch on this layer
      * @internal
      */
     public _isSimulatedPointerOutEvent(eventState: EventState): boolean {
-        return this.onPointerOutObservable instanceof PointerOutObservable && this.onPointerOutObservable._isSimulatedPointerOut(eventState);
+        return !!this._activeSimulatedPointerOutStates?.has(eventState);
     }
 
     /**
@@ -300,6 +389,9 @@ export class UtilityLayerRenderer implements IDisposable {
     private _originalPointerObserver: Nullable<Observer<PointerInfoPre>>;
     private _simulatedPointerOutObserver: Nullable<Observer<number>> = null;
     private _forwardedHoverPointers = new Map<number, number>();
+    private _activeSimulatedPointerOutStates: Nullable<Set<EventState>> = null;
+    private _fallbackPointerOutStates: Nullable<EventState[]> = null;
+    private _fallbackPointerOutDepth = 0;
     private _disposing = false;
     /**
      * Instantiates a UtilityLayerRenderer
@@ -688,15 +780,46 @@ export class UtilityLayerRenderer implements IDisposable {
         const notifyPublicLayerOut = notifyPublicOut
             ? () => {
                   if (!this._lastPointerEvents[pointerId] && !this._forwardedHoverPointers.has(pointerId)) {
-                      if (this.onPointerOutObservable instanceof PointerOutObservable) {
-                          this.onPointerOutObservable._notifySimulatedPointerOut(pointerId, this);
-                      } else {
-                          this.onPointerOutObservable.notifyObservers(pointerId, -1, this);
-                      }
+                      this._notifyPublicSimulatedPointerOut(pointerId);
                   }
               }
             : undefined;
         this.utilityLayerScene._inputManager._retireSimulatedPointerOutObservers(pointerId, outGeneration, notifyUtilityLayerOut, notifyPublicLayerOut);
+    }
+
+    private _notifyPublicSimulatedPointerOut(pointerId: number): void {
+        const observable = this.onPointerOutObservable;
+        if (observable instanceof PointerOutObservable) {
+            observable._notifySimulatedPointerOut(pointerId, this);
+            return;
+        }
+        if (!observable.observers.length) {
+            if (observable.notifyIfTriggered) {
+                observable.notifyObservers(pointerId, -1, this);
+            }
+            return;
+        }
+        const depth = this._fallbackPointerOutDepth++;
+        if (!this._fallbackPointerOutStates) {
+            this._fallbackPointerOutStates = [];
+        }
+        let state = this._fallbackPointerOutStates[depth];
+        if (!state) {
+            state = new EventState(0);
+            this._fallbackPointerOutStates[depth] = state;
+        }
+        state.initialize(-1, false, this);
+        state.userInfo = undefined;
+        this._markSimulatedPointerOutState(state);
+        try {
+            NotifyObservableWithState(observable, pointerId, -1, state);
+        } finally {
+            this._unmarkSimulatedPointerOutState(state);
+            state.initialize(0);
+            state.lastReturnValue = undefined;
+            state.userInfo = undefined;
+            this._fallbackPointerOutDepth--;
+        }
     }
 
     private _notifyObservers(prePointerInfo: PointerInfoPre, pickInfo: PickingInfo, pointerEvent: IPointerEvent, isUtilityHoverHit = false) {
