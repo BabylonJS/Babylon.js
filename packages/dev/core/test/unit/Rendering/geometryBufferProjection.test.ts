@@ -2900,14 +2900,42 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             }
 
             // Returning a non-Mesh AbstractMesh from customLODSelector must not throw or register on a non-Mesh target.
+            class NonMeshAbstractTarget extends AbstractMesh {
+                public get _positions() {
+                    return null;
+                }
+                public get geometry() {
+                    return null;
+                }
+                public copyVerticesData(): void {}
+                public getVertexBuffer() {
+                    return null;
+                }
+                public refreshBoundingInfo(): AbstractMesh {
+                    return this;
+                }
+            }
             const inst2 = sourceMesh.createInstance("customLodInst2");
             inst2.position.set(5, 0, 0);
-            const nonMeshTarget = new AbstractMesh("customNonMeshTarget", scene);
+            const nonMeshTarget = new NonMeshAbstractTarget("customNonMeshTarget", scene);
             rtt.renderList = [inst2];
             camera.customRenderTargets.push(rtt);
             scene.customLODSelector = (mesh) => (mesh === inst2 ? nonMeshTarget : mesh);
+            const activateResults: Array<{ passId: number; intermediate: boolean; lod: AbstractMesh | null; result: boolean }> = [];
+            const origActivate = inst2._activate;
+            vi.spyOn(inst2, "_activate").mockImplementation((renderId, intermediateRendering, lodMesh) => {
+                const result = origActivate.call(inst2, renderId, intermediateRendering, lodMesh);
+                activateResults.push({ passId: engine.currentRenderPassId, intermediate: intermediateRendering, lod: lodMesh ?? null, result });
+                return result;
+            });
             expect(() => scene.render()).not.toThrow();
+            expect(activateResults).toEqual([
+                { passId: camera.renderPassId, intermediate: false, lod: nonMeshTarget, result: false },
+                { passId: rtt.renderPassId, intermediate: true, lod: nonMeshTarget, result: false },
+            ]);
+            expect(inst2._internalAbstractMeshDataInfo._actAsRegularMesh).toBe(false);
 
+            nonMeshTarget.dispose();
             inst2.dispose();
             rtt.dispose();
         } finally {
