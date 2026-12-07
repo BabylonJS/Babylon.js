@@ -179,6 +179,8 @@ class _InstanceDataStorage {
     public masterMeshPreviousWorldMatrix: Nullable<Matrix>;
     /** @internal */
     public engine: AbstractEngine;
+    /** @internal */
+    public _trackedAlternateInstances: Nullable<Set<InstancedMesh>> = null;
 }
 
 /**
@@ -2576,6 +2578,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 }
             }
 
+            if (visibleInstanceCount === 0 && this._instanceDataStorage._trackedAlternateInstances && !this._hasAnyPackedInstances()) {
+                this._untrackTrackedAlternateInstances();
+            }
+
             instanceStorage._packedRenderSelf = renderSelf;
             instanceStorage._packedMasterMatrixFlag = renderSelf ? world.updateFlag : -1;
             instanceStorage._packedTransparentSorted = needsTransparentSort;
@@ -2877,6 +2883,47 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
     }
 
+    /** @internal */
+    public _trackPackedAlternateInstance(instance: InstancedMesh): void {
+        const tracked = this._instanceDataStorage._trackedAlternateInstances ?? (this._instanceDataStorage._trackedAlternateInstances = new Set<InstancedMesh>());
+        tracked.add(instance);
+    }
+
+    /** @internal */
+    public _untrackPackedAlternateInstance(instance: InstancedMesh): void {
+        const tracked = this._instanceDataStorage._trackedAlternateInstances;
+        if (tracked) {
+            tracked.delete(instance);
+            if (tracked.size === 0) {
+                this._instanceDataStorage._trackedAlternateInstances = null;
+            }
+        }
+    }
+
+    /** @internal */
+    public _untrackTrackedAlternateInstances(): void {
+        const tracked = this._instanceDataStorage._trackedAlternateInstances;
+        if (!tracked) {
+            return;
+        }
+        this._instanceDataStorage._trackedAlternateInstances = null;
+        tracked.forEach((instance) => {
+            instance._untrackPackedAlternateMesh(this);
+        });
+    }
+
+    private _hasAnyPackedInstances(): boolean {
+        if (this._instanceDataStorage.dataStorageRenderPass?._packedEpoch) {
+            return true;
+        }
+        for (const renderPassId in this._instanceDataStorage.renderPasses) {
+            if (this._instanceDataStorage.renderPasses[renderPassId]?._packedEpoch) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private _clearPackedInstancesState(dataStorage?: _InstanceDataStorageRenderPass, releaseArrays = false): void {
         if (dataStorage) {
             dataStorage._packedValidatedRevision = -1;
@@ -2901,10 +2948,14 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             dataStorage._packedInFrozenMode = false;
             dataStorage._packedEpoch = 0;
             dataStorage._packedInstanceLookup = null;
+            if (this._instanceDataStorage._trackedAlternateInstances && !this._hasAnyPackedInstances()) {
+                this._untrackTrackedAlternateInstances();
+            }
         }
     }
 
-    private _disposeInstanceDataStorageRenderPass(dataStorage?: _InstanceDataStorageRenderPass, dispose = false) {
+    /** @internal */
+    public _disposeInstanceDataStorageRenderPass(dataStorage?: _InstanceDataStorageRenderPass, dispose = false) {
         if (dataStorage?.instancesBuffer) {
             // Dispose instance buffer to be recreated in _renderWithInstances when rendered
             if (dispose) {
@@ -2917,15 +2968,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 dataStorage.instancesPreviousBuffer.dispose();
             }
             dataStorage.instancesPreviousBuffer = null;
-        }
-        if (dispose && dataStorage?._packedInstances) {
-            const packed = dataStorage._packedInstances;
-            for (let i = 0; i < packed.length; i++) {
-                const inst = packed[i];
-                if (this !== inst.sourceMesh) {
-                    inst._untrackPackedAlternateMesh(this);
-                }
-            }
         }
         this._clearPackedInstancesState(dataStorage, true);
     }

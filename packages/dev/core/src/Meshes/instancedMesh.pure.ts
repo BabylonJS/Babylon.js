@@ -471,15 +471,21 @@ export class InstancedMesh extends AbstractMesh {
             return;
         }
         if (this._packedAlternateMeshes) {
+            if (this._packedAlternateMeshes.has(mesh)) {
+                return;
+            }
             this._packedAlternateMeshes.add(mesh);
+            mesh._trackPackedAlternateInstance(this);
             return;
         }
         if (!this._packedAlternateMesh) {
             this._packedAlternateMesh = mesh;
+            mesh._trackPackedAlternateInstance(this);
             return;
         }
         this._packedAlternateMeshes = new Set<Mesh>([this._packedAlternateMesh, mesh]);
         this._packedAlternateMesh = null;
+        mesh._trackPackedAlternateInstance(this);
     }
 
     /** @internal */
@@ -488,6 +494,9 @@ export class InstancedMesh extends AbstractMesh {
             this._packedAlternateMesh = null;
         } else if (this._packedAlternateMeshes) {
             this._packedAlternateMeshes.delete(mesh);
+            if (this._packedAlternateMeshes.size === 0) {
+                this._packedAlternateMeshes = null;
+            }
         }
     }
 
@@ -496,13 +505,19 @@ export class InstancedMesh extends AbstractMesh {
         if (this._packedAlternateMesh) {
             const mesh = this._packedAlternateMesh;
             this._packedAlternateMesh = null;
-            mesh._clearPackedInstancesReferencing(this);
+            mesh._untrackPackedAlternateInstance(this);
+            if (!mesh.isDisposed()) {
+                mesh._clearPackedInstancesReferencing(this);
+            }
         }
         if (this._packedAlternateMeshes) {
             const meshes = this._packedAlternateMeshes;
             this._packedAlternateMeshes = null;
             meshes.forEach((mesh) => {
-                mesh._clearPackedInstancesReferencing(this);
+                mesh._untrackPackedAlternateInstance(this);
+                if (!mesh.isDisposed()) {
+                    mesh._clearPackedInstancesReferencing(this);
+                }
             });
         }
     }
@@ -919,10 +934,11 @@ export function RegisterInstancedMesh(): void {
 
     Mesh.prototype._disposeInstanceSpecificData = function () {
         for (const renderPassId in this._instanceDataStorage.renderPasses) {
-            this._instanceDataStorage.renderPasses[renderPassId].instancesBuffer?.dispose();
+            this._disposeInstanceDataStorageRenderPass(this._instanceDataStorage.renderPasses[renderPassId], true);
         }
         this._instanceDataStorage.renderPasses = {};
-        this._instanceDataStorage.dataStorageRenderPass?.instancesBuffer?.dispose();
+        this._disposeInstanceDataStorageRenderPass(this._instanceDataStorage.dataStorageRenderPass, true);
+        this._untrackTrackedAlternateInstances();
 
         while (this.instances.length) {
             this.instances[0].dispose();

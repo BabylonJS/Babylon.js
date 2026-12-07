@@ -2916,6 +2916,115 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("untracks alternate LOD meshes when cleared to zero instances or disposed without breaking multi-pass tracking", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("altTrackCam", new Vector3(0, 0, -3), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const sourceMesh = CreatePlane("altTrackSource", { size: 1 }, scene);
+            sourceMesh.material = new StandardMaterial("altTrackSourceMat", scene);
+            sourceMesh.isVisible = false;
+            (sourceMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+
+            const makeAltLod = (name: string) => {
+                const m = CreatePlane(name, { size: 1 }, scene);
+                m.material = new StandardMaterial(`${name}Mat`, scene);
+                m.isVisible = false;
+                (m as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+                return m;
+            };
+
+            const isTracking = (inst: any, mesh: Mesh): boolean => inst._packedAlternateMesh === mesh || !!inst._packedAlternateMeshes?.has(mesh);
+
+            // Case 1: Alternate LOD mesh has a frame with 0 visible instances (emptying _packedInstances), then is disposed.
+            const alt1 = makeAltLod("altTrack1");
+            const inst1 = sourceMesh.createInstance("altTrackInst1");
+            let useAlt1 = true;
+            scene.customLODSelector = (mesh) => (mesh === inst1 && useAlt1 ? alt1 : mesh);
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            scene.render();
+            expect(isTracking(inst1, alt1)).toBe(true);
+
+            // Frame with 0 visible instances on alt1 (alt1 renders self so _getInstancesRenderList clears packed state).
+            useAlt1 = false;
+            alt1.isVisible = true;
+            scene.render();
+            expect(isTracking(inst1, alt1)).toBe(false);
+            alt1.dispose();
+            expect(isTracking(inst1, alt1)).toBe(false);
+
+            // Case 2 & 3: Direct disposal of an alternate LOD mesh untracks both currently packed instances (inst2b)
+            // and instances that were packed on an earlier frame before switching back to sourceMesh (inst2a).
+            const alt2 = makeAltLod("altTrack2");
+            const inst2a = sourceMesh.createInstance("altTrackInst2a");
+            const inst2b = sourceMesh.createInstance("altTrackInst2b");
+            let inst2aOnAlt2 = true;
+            scene.customLODSelector = (mesh) => {
+                if (mesh === inst2b || (mesh === inst2a && inst2aOnAlt2)) {
+                    return alt2;
+                }
+                return mesh;
+            };
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            scene.render();
+            expect(isTracking(inst2a, alt2)).toBe(true);
+            expect(isTracking(inst2b, alt2)).toBe(true);
+
+            // inst2a switches back to sourceMesh while inst2b stays packed on alt2.
+            inst2aOnAlt2 = false;
+            scene.render();
+            expect(isTracking(inst2b, alt2)).toBe(true);
+
+            // Disposing alt2 must untrack alt2 from BOTH inst2a and inst2b.
+            scene.customLODSelector = null as any;
+            alt2.dispose();
+            expect(isTracking(inst2a, alt2)).toBe(false);
+            expect(isTracking(inst2b, alt2)).toBe(false);
+
+            // Case 4: Multi-pass (color + RTT) — releasing one render pass (disposing RTT) must NOT untrack alt3
+            // while color pass still has inst3 packed on alt3, so a subsequent inst3.dispose() clears color pass.
+            const alt3 = makeAltLod("altTrack3");
+            const inst3 = sourceMesh.createInstance("altTrackInst3");
+            const rtt = new RenderTargetTexture("altTrackRtt", 64, scene);
+            rtt.activeCamera = camera;
+            rtt.renderList = [inst3];
+            camera.customRenderTargets.push(rtt);
+            scene.customLODSelector = (mesh) => (mesh === inst3 ? alt3 : mesh);
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            scene.render();
+            expect(isTracking(inst3, alt3)).toBe(true);
+            expect((alt3 as any)._instanceDataStorage.renderPasses[camera.renderPassId]._packedInstances).toEqual([inst3]);
+            expect((alt3 as any)._instanceDataStorage.renderPasses[rtt.renderPassId]._packedInstances).toEqual([inst3]);
+
+            // Dispose RTT (calls alt3._releaseRenderPassId(rtt.renderPassId)). Color pass still holds inst3.
+            camera.customRenderTargets.length = 0;
+            rtt.dispose();
+            expect(isTracking(inst3, alt3)).toBe(true);
+
+            // Disposing inst3 must still clear alt3's color-pass packed cache.
+            inst3.dispose();
+            const colorStorage = (alt3 as any)._instanceDataStorage.renderPasses[camera.renderPassId];
+            expect(colorStorage._packedInstances?.length ?? 0).toBe(0);
+            expect(colorStorage._packedEpoch).toBe(0);
+
+            inst1.dispose();
+            inst2a.dispose();
+            inst2b.dispose();
+            alt3.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {
