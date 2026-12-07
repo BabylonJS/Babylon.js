@@ -1,0 +1,109 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { NullEngine } from "core/Engines/nullEngine";
+import { PreProcess } from "core/Engines/Processors/shaderProcessor";
+import { ShaderDefineExpression } from "core/Engines/Processors/Expressions/shaderDefineExpression";
+
+/**
+ * The shader preprocessor reads `!(...)` as the negation of the parenthesized group. It used to drop the `!` gathered before an opening
+ * parenthesis, so `#if !(X)` was `#if X` and kept the opposite branch.
+ */
+describe("ShaderProcessor: #if !(...)", () => {
+    let engine: NullEngine;
+
+    // the code that remains once the conditions are evaluated with these defines
+    function processed(code: string, defines: string[]): string {
+        let result = "";
+        const options = {
+            defines: defines.map((define) => "#define " + define),
+            indexParameters: {},
+            isFragment: true,
+            shouldUseHighPrecisionShader: false,
+            supportsUniformBuffers: true,
+            shadersRepository: "",
+            includesShadersStore: {},
+            processor: null,
+            version: "",
+            platformName: "",
+            processingContext: null,
+            isNDCHalfZRange: false,
+            useReverseDepthBuffer: false,
+        };
+        PreProcess(code, options as any, (migrated) => (result = migrated), engine);
+        return result;
+    }
+
+    // whether the branch of the condition is kept (rather than its #else)
+    function kept(condition: string, defines: string[]): boolean {
+        const code = processed(`#if ${condition}\nkeep_if\n#else\nkeep_else\n#endif\n`, defines);
+        return code.includes("keep_if") && !code.includes("keep_else");
+    }
+
+    beforeEach(() => {
+        engine = new NullEngine();
+    });
+
+    afterEach(() => {
+        engine.dispose();
+    });
+
+    it("negates a define in parentheses", () => {
+        expect(kept("!(X)", [])).toBe(true);
+        expect(kept("!(X)", ["X"])).toBe(false);
+        expect(kept("! (X)", [])).toBe(true);
+        expect(kept("! (X)", ["X"])).toBe(false);
+    });
+
+    it("negates defined() in parentheses", () => {
+        expect(kept("!(defined(X))", [])).toBe(true);
+        expect(kept("!(defined(X))", ["X"])).toBe(false);
+    });
+
+    it("negates a whole group", () => {
+        expect(kept("!(A && B)", [])).toBe(true);
+        expect(kept("!(A && B)", ["A"])).toBe(true);
+        expect(kept("!(A && B)", ["B"])).toBe(true);
+        expect(kept("!(A && B)", ["A", "B"])).toBe(false);
+    });
+
+    it("negates a group within && and ||, nested too", () => {
+        expect(kept("!(A && B) || C", ["A", "B"])).toBe(false);
+        expect(kept("!(A && B) || C", ["A", "B", "C"])).toBe(true);
+        expect(kept("!(A && B) || C", ["A"])).toBe(true);
+        expect(kept("A || !(B || C)", [])).toBe(true);
+        expect(kept("A || !(B || C)", ["C"])).toBe(false);
+        expect(kept("A || !(B || C)", ["A", "C"])).toBe(true);
+        expect(kept("C && !(A || B)", ["C"])).toBe(true);
+        expect(kept("C && !(A || B)", ["B", "C"])).toBe(false);
+        // !(A && !(B)) is !A || B
+        expect(kept("!(A && !(B))", [])).toBe(true);
+        expect(kept("!(A && !(B))", ["A"])).toBe(false);
+        expect(kept("!(A && !(B))", ["A", "B"])).toBe(true);
+    });
+
+    it("leaves groups without a negation, and !defined(X), as they were", () => {
+        expect(kept("(X)", [])).toBe(false);
+        expect(kept("(X)", ["X"])).toBe(true);
+        expect(kept("X && (Y || Z)", ["X", "Z"])).toBe(true);
+        expect(kept("X && (Y || Z)", ["Y", "Z"])).toBe(false);
+        expect(kept("!defined(X)", [])).toBe(true);
+        expect(kept("!defined(X)", ["X"])).toBe(false);
+        expect(kept("!defined(X) && (Y || Z)", ["Y"])).toBe(true);
+    });
+
+    it("keeps the reading a group holding a literal had, as a literal reads as a define that is not defined: #if !(1) keeps its #else", () => {
+        expect(kept("!(1)", [])).toBe(false);
+        expect(kept("!(0)", [])).toBe(false);
+        expect(kept("!(1) || X", [])).toBe(false);
+        expect(kept("!(1) || X", ["X"])).toBe(true);
+        // anywhere in the group
+        expect(kept("!(1 && X)", [])).toBe(false);
+        expect(kept("!(X || 1)", [])).toBe(false);
+        expect(kept("!(X || 1)", ["X"])).toBe(true);
+    });
+
+    it("writes the negation of a group back in infix", () => {
+        const postfix = ShaderDefineExpression.infixToPostfix("!(A && B) || C");
+        expect(postfix).toEqual(["A", "B", "&&", "!", "C", "||"]);
+        expect(ShaderDefineExpression.postfixToInfix(postfix)).toBe("(!((A&&B))||C)");
+    });
+});

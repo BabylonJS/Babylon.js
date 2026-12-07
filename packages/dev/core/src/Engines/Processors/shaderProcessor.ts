@@ -6,6 +6,7 @@ import { ShaderCodeTestNode } from "./shaderCodeTestNode";
 import { ShaderDefineIsDefinedOperator } from "./Expressions/Operators/shaderDefineIsDefinedOperator";
 import { ShaderDefineOrOperator } from "./Expressions/Operators/shaderDefineOrOperator";
 import { ShaderDefineAndOperator } from "./Expressions/Operators/shaderDefineAndOperator";
+import { ShaderDefineNotOperator } from "./Expressions/Operators/shaderDefineNotOperator";
 import { ShaderDefineExpression } from "./Expressions/shaderDefineExpression";
 import { ShaderDefineArithmeticOperator } from "./Expressions/Operators/shaderDefineArithmeticOperator";
 import { type _IProcessingOptions } from "./shaderProcessingOptions";
@@ -215,6 +216,20 @@ function ExtractOperation(expression: string) {
     return new ShaderDefineArithmeticOperator(define, operator, value);
 }
 
+// whether an expression tests anything but defines: a literal (1) is read as the name of a define, which is not defined
+function HoldsLiteral(expression: ShaderDefineExpression): boolean {
+    if (expression instanceof ShaderDefineIsDefinedOperator) {
+        return !RegexMacroName.test(expression.define);
+    }
+    if (expression instanceof ShaderDefineNotOperator) {
+        return HoldsLiteral(expression.operand);
+    }
+    if (expression instanceof ShaderDefineAndOperator || expression instanceof ShaderDefineOrOperator) {
+        return HoldsLiteral(expression.leftOperand) || HoldsLiteral(expression.rightOperand);
+    }
+    return false;
+}
+
 function BuildSubExpression(expression: string): ShaderDefineExpression {
     expression = expression.replace(RegexSe, "defined[$1]");
 
@@ -223,7 +238,24 @@ function BuildSubExpression(expression: string): ShaderDefineExpression {
     const stack: (string | ShaderDefineExpression)[] = [];
 
     for (const c of postfix) {
-        if (c !== "||" && c !== "&&") {
+        if (c === "!" && stack.length >= 1) {
+            // a group negated with "!(...)": only a group that tests defines is negated. A literal reads as a define that is not defined,
+            // so negating a group that holds one would turn a false condition true (#if !(1)): such a group keeps the reading it had
+            let v = stack[stack.length - 1];
+
+            if (typeof v === "string") {
+                v = v.replace(RegexSeRevert, "defined($1)");
+            }
+
+            const operand = typeof v === "string" ? ExtractOperation(v) : v;
+            if (HoldsLiteral(operand)) {
+                stack[stack.length - 1] = operand;
+            } else {
+                const operator = new ShaderDefineNotOperator();
+                operator.operand = operand;
+                stack[stack.length - 1] = operator;
+            }
+        } else if (c !== "||" && c !== "&&") {
             stack.push(c);
         } else if (stack.length >= 2) {
             let v1 = stack[stack.length - 1],

@@ -42,7 +42,10 @@ export class ShaderDefineExpression {
         const stack: string[] = [];
 
         for (const c of postfix) {
-            if (ShaderDefineExpression._OperatorPriority[c] === undefined) {
+            if (c === "!" && stack.length >= 1) {
+                // the negation of a parenthesized group
+                stack.push(`!(${stack.pop()})`);
+            } else if (ShaderDefineExpression._OperatorPriority[c] === undefined) {
                 stack.push(c);
             } else {
                 const v1 = stack[stack.length - 1],
@@ -118,14 +121,17 @@ export class ShaderDefineExpression {
                 token = idx < infix.length - 1 ? infix.substring(idx, 2 + idx) : "";
 
             if (c === "(") {
+                // a "!" right before the parenthesis negates the group: "!(" opens it, and "!" follows the group in the postfix
+                push(operand.trim() === "!" ? "!(" : c);
                 operand = "";
-                push(c);
             } else if (c === ")") {
                 pushOperand();
-                while (stackIdx !== -1 && peek() !== "(") {
+                while (stackIdx !== -1 && peek() !== "(" && peek() !== "!(") {
                     result.push(pop());
                 }
-                pop();
+                if (pop() === "!(") {
+                    result.push("!");
+                }
             } else if (ShaderDefineExpression._OperatorPriority[token] > 1) {
                 pushOperand();
                 while (stackIdx !== -1 && ShaderDefineExpression._OperatorPriority[peek()] >= ShaderDefineExpression._OperatorPriority[token]) {
@@ -144,6 +150,10 @@ export class ShaderDefineExpression {
         while (stackIdx !== -1) {
             if (peek() === "(") {
                 pop();
+            } else if (peek() === "!(") {
+                // a negated group left open negates what follows it
+                pop();
+                result.push("!");
             } else {
                 result.push(pop());
             }
