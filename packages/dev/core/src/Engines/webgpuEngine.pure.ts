@@ -5029,9 +5029,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Call this for effects and meshes that are not yet rendering but will be soon
      * (e.g. streaming content, predicted material changes, pre-loading the next level).
      *
-     * When passing an array, cache state is set once per entry and restored only at the end,
-     * making batch pre-warming efficient. All structured entries are validated synchronously before
-     * starting any compilation (throwing a {@link RangeError} if `writeMask` is not an integer in `0..15`).
+     * When passing an array, cache state is configured per entry and restored at the end (and
+     * before any later entry that infers winding, so user callbacks always observe live state).
+     * All structured entries are validated synchronously before starting any compilation
+     * (throwing a {@link RangeError} if `writeMask` is not an integer in `0..15`).
      *
      * @param options - a single options object, an array of options objects,
      *                  or a raw GPURenderPipelineDescriptor for complete control
@@ -5099,7 +5100,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 // (e.g. drawing, changing live blend state, or detaching geometry) never sees an
                 // earlier entry's temporary prewarm state.
                 let frontFace = entry.frontFace;
-                if (frontFace === undefined) {
+                if (frontFace === undefined || frontFace === null) {
                     if (cacheModified) {
                         restoreLiveCacheState();
                         cacheModified = false;
