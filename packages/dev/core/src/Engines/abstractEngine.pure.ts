@@ -726,7 +726,7 @@ export abstract class AbstractEngine {
                 continue;
             }
 
-            if (effect._shaderSourceLoadFailed && !effect._hasUsableSources) {
+            if (effect._loadError && !effect._hasUsableSources) {
                 // No sources to compile: the effect keeps the error of the shader file that failed to load
                 continue;
             }
