@@ -45,8 +45,8 @@ test.describe("Playground next editor", () => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
 
     for (const [runtime, version, rootShim] of [
-        ["classic", "9.38.0", false],
-        ["classic", "9.38.0", true],
+        ["classic", "9.37.0", false],
+        ["classic", "9.37.0", true],
         ["babylon-esm", "9.38.1", false],
     ] as const) {
         test(`type-checks the ${runtime} document against its exact framework pin${rootShim ? " with a root import override" : ""}`, async ({ page }) => {
@@ -99,7 +99,7 @@ test.describe("Playground next editor", () => {
             await expect(editor.locator(".view-lines")).not.toContainText("CreateSphere(123");
             await expect(errors).toHaveCount(rootShim ? 1 : 0, { timeout: 15000 });
             const startupDeclaration = "https://cdn.babylonjs.com/v9.38.0/babylon.d.ts";
-            expect(declarationRequests.filter((request) => request !== startupDeclaration)).toEqual(pinnedDeclaration === startupDeclaration ? [] : [pinnedDeclaration]);
+            expect(declarationRequests.filter((request) => request !== startupDeclaration)).toEqual([pinnedDeclaration]);
         });
     }
 

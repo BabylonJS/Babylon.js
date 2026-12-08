@@ -97,6 +97,7 @@ export const MakeWorkspaceServiceDefinition = (
             />
         );
         const identityContent: FunctionComponent = () => <WorkspaceIdentity documentService={documentService} />;
+        const currentPlaygroundContent: FunctionComponent = () => <CurrentPlaygroundLink documentService={documentService} />;
         const commandBarContent: FunctionComponent = () => <WorkspaceCommandBar actions={actions} documentService={documentService} runService={runService} />;
         const viewControlsContent: FunctionComponent = () => <WorkspaceViewControls controller={controller} />;
 
@@ -111,7 +112,7 @@ export const MakeWorkspaceServiceDefinition = (
                 verticalLocation: "top",
                 order: -100,
                 teachingMoment: false,
-                component: CurrentPlaygroundLink,
+                component: currentPlaygroundContent,
             }),
             shellService.addToolbarItem({
                 key: "PlaygroundIdentity",

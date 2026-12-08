@@ -101,6 +101,42 @@ test("Preview opens classic snippet links, protects edits and copies the loaded 
     await expect(share).toBeDisabled();
 });
 
+test("Classic fallback opens the saved V2 revision without preview edits", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
+    let snippetLoads = 0;
+    await page.route("https://snippet.babylonjs.com/CORPUS/7", async (route) => {
+        snippetLoads++;
+        await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+    });
+    await page.route("https://example.com/classic-core.js", (route) =>
+        route.fulfill({
+            contentType: "application/javascript",
+            headers: { "Access-Control-Allow-Origin": "*" },
+            body: "export const { Scene, FreeCamera, Vector3 } = globalThis.BABYLON;",
+        })
+    );
+    const url = new URL(nextUrl!);
+    url.hash = "CORPUS#7";
+    await page.goto(url.href);
+    const editor = page.getByTestId("playground-next-monaco");
+    await expect(editor.locator(".view-lines")).toContainText("bare-esm");
+    await editor.getByRole("textbox").press("Control+End");
+    await page.keyboard.insertText("\nconst previewOnlyEdit = true;");
+    await expect(editor.locator(".view-lines")).toContainText("previewOnlyEdit");
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.locator(`.${toastTitleClassNames.root}`).filter({ hasText: "Local edits stay in the preview." })).toBeVisible();
+
+    const classic = page.getByRole("link", { name: "Classic", exact: true });
+    await expect(classic).toHaveAttribute("href", /#CORPUS#7$/);
+    await classic.click();
+    await expect(page).toHaveURL(/#CORPUS#7$/);
+    const legacySource = page.locator("#monacoHost .view-lines");
+    await expect(legacySource).toContainText("bare-esm", { timeout: 30000 });
+    await expect(legacySource).not.toContainText("previewOnlyEdit");
+    expect(snippetLoads).toBe(2);
+});
+
 test("Preview asks before discarding edits when local draft storage fails", async ({ page }) => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
     await page.addInitScript(() => {

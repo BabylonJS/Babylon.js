@@ -156,9 +156,25 @@ export const WorkspaceIdentity: FunctionComponent<WorkspaceIdentityProps> = (pro
 
 /**
  * Keeps the legacy Playground one click away.
+ * @param props The document service supplying the saved revision, if any.
  * @returns The link to the current Playground.
  */
-export const CurrentPlaygroundLink: FunctionComponent = () => <Link url={CurrentPlaygroundUrl} target="current" size="small" value="Classic" title="Open the current Playground" />;
+export const CurrentPlaygroundLink: FunctionComponent<WorkspaceIdentityProps> = ({ documentService }) => {
+    const savedHash = useObservableState(() => {
+        const { origin } = documentService;
+        return origin.kind === "snippet" && origin.legacyFormat ? `#${origin.id}#${origin.revision}` : "";
+    }, documentService.onChanged);
+
+    return (
+        <Link
+            url={`${CurrentPlaygroundUrl}${savedHash}`}
+            target="current"
+            size="small"
+            value="Classic"
+            title={savedHash ? "Open the saved revision in the current Playground (local edits stay in the preview)" : "Open the current Playground"}
+        />
+    );
+};
 
 /**
  * Renders the commands supported by the current document and run services.
