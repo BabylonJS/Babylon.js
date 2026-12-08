@@ -126,7 +126,7 @@
         "lint:check-ci": "node scripts/lint.mjs --quiet && npm run lint:cycles && npm run check:treeshaking && npm run check:side-effects-sync",
         "lint:cycles": "npx --yes dpdm -T --no-tree --exit-code circular:1 \"./packages/dev/core/src/**/*\"",
         "update-all-dependencies": "npm update -ws",
-        "prepare-snapshot": "npm run build:snapshot -w @tools/babylon-server && build-tools -c ps",
+        "prepare-snapshot": "npm run build:snapshot -w @tools/babylon-server && build-tools -c ps && node packages/tools/playground/scripts/build-esm-bundles.mjs --outdir .snapshot",
         "start": "npx nx run-many --targets watch:dev:skip-compile serve --projects @babylonjs/root @tools/babylon-server --parallel 2 --skipNxCache true --outputStyle stream",
         "start:devhost": "npm run serve -w @tools/dev-host"
     },
