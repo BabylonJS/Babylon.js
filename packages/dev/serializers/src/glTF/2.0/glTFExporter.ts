@@ -248,11 +248,6 @@ export class GLTFExporter {
     public readonly _babylonScene: Scene;
     public readonly _imageData: { [fileName: string]: Blob } = {};
 
-    /**
-     * Baked animation sample rate
-     */
-    private _animationSampleRate: number;
-
     private readonly _options: Required<Omit<IExportOptions, "khrInteractivity">> & Pick<IExportOptions, "khrInteractivity">;
 
     public _shouldUseGlb: boolean = false;
@@ -444,7 +439,6 @@ export class GLTFExporter {
             shouldExportNode: () => true,
             shouldExportAnimation: () => true,
             metadataSelector: (metadata) => metadata?.gltf?.extras,
-            animationSampleRate: 1 / 60,
             exportWithoutWaitingForScene: false,
             exportUnusedUVs: false,
             removeNoopRootNodes: true,
@@ -452,6 +446,7 @@ export class GLTFExporter {
             meshCompressionMethod: "None",
             khrInteractivity: undefined,
             ...options,
+            animationSampleRate: options?.animationSampleRate ?? 1 / 60,
         };
 
         this._loadExtensions();
@@ -941,7 +936,7 @@ export class GLTFExporter {
                 this._bufferManager,
                 this._bufferViews,
                 this._accessors,
-                this._animationSampleRate,
+                this._options.animationSampleRate,
                 stateLH.getNodesSet(),
                 this._options.shouldExportAnimation,
                 this._animationGroupMap
@@ -1317,7 +1312,7 @@ export class GLTFExporter {
                     this._bufferManager,
                     this._bufferViews,
                     this._accessors,
-                    this._animationSampleRate,
+                    this._options.animationSampleRate,
                     state.convertToRightHanded,
                     this._options.shouldExportAnimation
                 );
@@ -1331,7 +1326,7 @@ export class GLTFExporter {
                         this._bufferManager,
                         this._bufferViews,
                         this._accessors,
-                        this._animationSampleRate,
+                        this._options.animationSampleRate,
                         state.convertToRightHanded,
                         this._options.shouldExportAnimation
                     );
