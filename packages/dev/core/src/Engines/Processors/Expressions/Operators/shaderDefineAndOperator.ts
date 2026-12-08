@@ -8,4 +8,8 @@ export class ShaderDefineAndOperator extends ShaderDefineExpression {
     public override isTrue(preprocessors: { [key: string]: string }): boolean {
         return this.leftOperand.isTrue(preprocessors) && this.rightOperand.isTrue(preprocessors);
     }
+
+    public override isFalse(preprocessors: { [key: string]: string }): boolean {
+        return this.leftOperand.isFalse(preprocessors) || this.rightOperand.isFalse(preprocessors);
+    }
 }

@@ -29,6 +29,15 @@ export class ShaderDefineExpression {
         return true;
     }
 
+    /**
+     * Whether the expression is known to be false. One that can't be evaluated is neither true nor false, and so is its negation
+     * @param preprocessors the defines
+     * @returns true if the expression is false
+     */
+    public isFalse(preprocessors: { [key: string]: string }): boolean {
+        return !this.isTrue(preprocessors);
+    }
+
     private static _OperatorPriority: { [name: string]: number } = {
         ")": 0,
         "(": 1,
@@ -121,8 +130,8 @@ export class ShaderDefineExpression {
                 token = idx < infix.length - 1 ? infix.substring(idx, 2 + idx) : "";
 
             if (c === "(") {
-                // a "!" right before the parenthesis negates the group: "!(" opens it, and "!" follows the group in the postfix
-                push(operand.trim() === "!" ? "!(" : c);
+                // an odd number of "!" right before the parenthesis negates the group: "!(" opens it, and "!" follows the group in the postfix
+                push(/^(!\s*!\s*)*!$/.test(operand.trim()) ? "!(" : c);
                 operand = "";
             } else if (c === ")") {
                 pushOperand();

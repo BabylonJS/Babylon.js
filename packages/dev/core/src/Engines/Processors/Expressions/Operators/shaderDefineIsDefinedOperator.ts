@@ -18,4 +18,10 @@ export class ShaderDefineIsDefinedOperator extends ShaderDefineExpression {
 
         return condition;
     }
+
+    public override isFalse(preprocessors: { [key: string]: string }) {
+        // a literal reads as a define that is not defined, but only 0 is false
+        const literal = parseInt(this.define);
+        return isNaN(literal) ? !this.isTrue(preprocessors) : literal === 0;
+    }
 }

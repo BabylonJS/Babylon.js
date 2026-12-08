@@ -216,20 +216,6 @@ function ExtractOperation(expression: string) {
     return new ShaderDefineArithmeticOperator(define, operator, value);
 }
 
-// whether an expression tests anything but defines: a literal (1) is read as the name of a define, which is not defined
-function HoldsLiteral(expression: ShaderDefineExpression): boolean {
-    if (expression instanceof ShaderDefineIsDefinedOperator) {
-        return !RegexMacroName.test(expression.define);
-    }
-    if (expression instanceof ShaderDefineNotOperator) {
-        return HoldsLiteral(expression.operand);
-    }
-    if (expression instanceof ShaderDefineAndOperator || expression instanceof ShaderDefineOrOperator) {
-        return HoldsLiteral(expression.leftOperand) || HoldsLiteral(expression.rightOperand);
-    }
-    return false;
-}
-
 function BuildSubExpression(expression: string): ShaderDefineExpression {
     expression = expression.replace(RegexSe, "defined[$1]");
 
@@ -239,8 +225,7 @@ function BuildSubExpression(expression: string): ShaderDefineExpression {
 
     for (const c of postfix) {
         if (c === "!" && stack.length >= 1) {
-            // a group negated with "!(...)": only a group that tests defines is negated. A literal reads as a define that is not defined,
-            // so negating a group that holds one would turn a false condition true (#if !(1)): such a group keeps the reading it had
+            // a group negated with "!(...)"
             let v = stack[stack.length - 1];
 
             if (typeof v === "string") {
@@ -248,7 +233,8 @@ function BuildSubExpression(expression: string): ShaderDefineExpression {
             }
 
             const operand = typeof v === "string" ? ExtractOperation(v) : v;
-            if (HoldsLiteral(operand)) {
+            if (operand instanceof ShaderDefineIsDefinedOperator && !RegexMacroName.test(operand.define)) {
+                // a literal alone keeps the reading it had: #if !(1), as #if !1, tests a define that never exists
                 stack[stack.length - 1] = operand;
             } else {
                 const operator = new ShaderDefineNotOperator();

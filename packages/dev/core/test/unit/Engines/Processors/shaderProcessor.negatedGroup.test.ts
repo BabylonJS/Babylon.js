@@ -90,15 +90,54 @@ describe("ShaderProcessor: #if !(...)", () => {
         expect(kept("!defined(X) && (Y || Z)", ["Y"])).toBe(true);
     });
 
-    it("keeps the reading a group holding a literal had, as a literal reads as a define that is not defined: #if !(1) keeps its #else", () => {
+    it("keeps the reading a literal alone had, as it reads as a define that is not defined: #if !(1) keeps its #else", () => {
         expect(kept("!(1)", [])).toBe(false);
         expect(kept("!(0)", [])).toBe(false);
         expect(kept("!(1) || X", [])).toBe(false);
         expect(kept("!(1) || X", ["X"])).toBe(true);
-        // anywhere in the group
-        expect(kept("!(1 && X)", [])).toBe(false);
-        expect(kept("!(X || 1)", [])).toBe(false);
-        expect(kept("!(X || 1)", ["X"])).toBe(true);
+    });
+
+    it("negates a group that holds a literal", () => {
+        expect(kept("!(defined(A) || 0)", [])).toBe(true);
+        expect(kept("!(defined(A) || 0)", ["A"])).toBe(false);
+        expect(kept("!(A && 0)", ["A"])).toBe(true);
+        expect(kept("!(A || 1)", [])).toBe(false);
+        expect(kept("!(A || 1)", ["A"])).toBe(false);
+        expect(kept("!(A && 1)", [])).toBe(true);
+        expect(kept("!(A && 1)", ["A"])).toBe(false);
+        // nested: !(0 || !A) is A
+        expect(kept("!(0 || !(A))", [])).toBe(false);
+        expect(kept("!(0 || !(A))", ["A"])).toBe(true);
+    });
+
+    it("keeps neither a comparison that can't be evaluated nor its negation", () => {
+        expect(kept("!(MODE == 0)", [])).toBe(false);
+        expect(kept("!(MODE == 0)", ["MODE 0"])).toBe(false);
+        expect(kept("!(MODE == 0)", ["MODE 1"])).toBe(true);
+        expect(kept("!(MODE > 1)", [])).toBe(false);
+        expect(kept("!(MODE > 1)", ["MODE 1"])).toBe(true);
+        expect(kept("!(MODE > 1)", ["MODE 2"])).toBe(false);
+        expect(kept("!(!(MODE == 0))", [])).toBe(false);
+        expect(kept("!(!(MODE == 0))", ["MODE 0"])).toBe(true);
+        // what else is in the group can settle it
+        expect(kept("!(MODE == 0 && A)", [])).toBe(true);
+        expect(kept("!(MODE == 0 && A)", ["A"])).toBe(false);
+        expect(kept("!(MODE == 0 || A)", [])).toBe(false);
+        expect(kept("!(MODE == 0 || A)", ["MODE 1"])).toBe(true);
+    });
+
+    it("counts the negations before a group", () => {
+        for (const [negations, odd] of [
+            ["!", true],
+            ["!!", false],
+            ["!!!", true],
+            ["!!!!", false],
+            ["! !", false],
+            ["! ! !", true],
+        ] as [string, boolean][]) {
+            expect(kept(`${negations}(defined(A))`, [])).toBe(odd);
+            expect(kept(`${negations}(defined(A))`, ["A"])).toBe(!odd);
+        }
     });
 
     it("writes the negation of a group back in infix", () => {
