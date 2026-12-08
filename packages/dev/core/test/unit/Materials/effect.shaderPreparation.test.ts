@@ -828,39 +828,46 @@ void main() {
         };
     }
 
-    it("releases the pipeline context a pending rebuild replaces when the effect is disposed before the rebuild completes", async () => {
-        const effect = createEffect({ fallbacks: null });
-        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
-        const previous = effect.getPipelineContext()!;
-        const deletePipelineContext = vi.spyOn(engine, "_deletePipelineContext");
-        // the rebuilt context is released with the effect: its preparation does not complete (see WebGPUEngine._preparePipelineContextAsync)
-        const complete = prepareAsynchronously(() => {});
+    // An engine that reports the context compiled, then finds an error in it (WebGPU validates the shader modules once they compiled)
+    function failAfterCompiled(error: string) {
+        return vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            throw new Error(error);
+        });
+    }
 
-        effect._prepareEffect();
-        const rebuilt = effect.getPipelineContext();
-        effect.dispose();
-        await complete();
+    it("reports an error found after the effect was compiled, and is no longer ready", async () => {
+        failAfterCompiled("FRAGMENT SHADER ERROR: 4:12: unresolved call target 'mixx'");
+        const onError = vi.fn();
+        const onCompiled = vi.fn();
+        engine.onEffectErrorObservable.add(onError);
 
-        expect(deletePipelineContext).toHaveBeenCalledWith(previous);
-        expect(deletePipelineContext.mock.calls.filter(([context]) => context === previous)).toHaveLength(1);
-        expect(rebuilt).not.toBe(previous);
+        const effect = createEffect({ fallbacks: null, onCompiled });
+        await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+        // the context is not ready either on WebGPU (WebGPUPipelineContext.compilationFailed)
+        vi.spyOn(effect.getPipelineContext()!, "isReady", "get").mockReturnValue(false);
+
+        expect(onCompiled).toHaveBeenCalledOnce();
+        expect(effect.getCompilationError()).toContain("unresolved call target 'mixx'");
+        expect(effect.isReady()).toBe(false);
+        expect(effect.allFallbacksProcessed()).toBe(true);
     });
 
-    it("releases the pipeline context a rebuild replaces once, when the rebuild completes", async () => {
-        const effect = createEffect({ fallbacks: null });
-        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
-        const previous = effect.getPipelineContext()!;
+    it("compiles the next fallback when an error is found after the effect was compiled, and releases the context that failed", async () => {
+        const prepare = failAfterCompiled("FRAGMENT SHADER ERROR: unsupported optional feature");
         const deletePipelineContext = vi.spyOn(engine, "_deletePipelineContext");
-        const complete = prepareAsynchronously((onReady) => onReady());
 
-        effect._prepareEffect();
-        await complete();
+        const effect = createEffect();
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
+        const failed = effect.getPipelineContext();
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
+
+        expect(effect.defines).not.toContain("#define OPTIONAL");
         expect(effect.isReady()).toBe(true);
-        effect.dispose();
-
-        expect(deletePipelineContext.mock.calls.filter(([context]) => context === previous)).toHaveLength(1);
+        expect(effect.getPipelineContext()).not.toBe(failed);
+        expect(deletePipelineContext).toHaveBeenCalledWith(failed);
     });
-
     it("does not complete the compilation of an effect force-disposed (releaseEffects) while its pipeline context is prepared", async () => {
         const complete = prepareAsynchronously((onReady) => onReady());
         const onCompiled = vi.fn();
