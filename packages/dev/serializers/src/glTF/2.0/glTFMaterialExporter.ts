@@ -237,7 +237,8 @@ export class GLTFMaterialExporter {
     // Images encoded as sRGB, keyed by internal texture uniqueId and requested mime type, or null for a texture that could not be encoded
     private _srgbImages = new Map<string, Promise<Nullable<number>>>();
 
-    // Cached image files of textures, which the export as stored can write, keyed alike, or null for a texture that has none.
+    // Cached image files of textures, which the export as stored can write, keyed alike and by the URL of the internal texture,
+    // or null for a texture that has none.
     // A file is kept only until it is exported.
     private _cachedImageFiles = new Map<string, Promise<Nullable<Blob>>>();
 
@@ -1404,7 +1405,10 @@ export class GLTFMaterialExporter {
         const key = this._getImageKey(babylonTexture)!;
         let imageIndex = this._cachedFileImages.get(key);
         if (imageIndex === undefined) {
-            let imageFile = this._cachedImageFiles.get(key);
+            // The file is also looked up by the URL of the source, which the engine can load another URL into, such as the original
+            // URL of a texture whose selected KTX variant is missing, so a lookup that missed before that load does not hide its file
+            const fileKey = `${key}|${babylonTexture.getInternalTexture()!.url}`;
+            let imageFile = this._cachedImageFiles.get(fileKey);
             if (imageFile === undefined) {
                 const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
                 // GetCachedImageAsync reads the texture's source before it waits, so the file is the one of this key
@@ -1416,13 +1420,13 @@ export class GLTFMaterialExporter {
                     }
                     return null;
                 })();
-                this._cachedImageFiles.set(key, imageFile);
+                this._cachedImageFiles.set(fileKey, imageFile);
             }
             const image = await imageFile;
             // Texture.replaceImage can give the texture another source meanwhile, whose file this is not
             if (verifySource && this._getImageKey(babylonTexture) !== key) {
                 if (image !== null && !this._cachedFileImages.has(key)) {
-                    this._cachedImageFiles.delete(key);
+                    this._cachedImageFiles.delete(fileKey);
                 }
                 return "changed";
             }
@@ -1435,7 +1439,7 @@ export class GLTFMaterialExporter {
                 this._cachedFileImages.set(key, imageIndex);
             }
             // Once exported, the file is found from its image
-            this._cachedImageFiles.delete(key);
+            this._cachedImageFiles.delete(fileKey);
         }
         return await imageIndex;
     }

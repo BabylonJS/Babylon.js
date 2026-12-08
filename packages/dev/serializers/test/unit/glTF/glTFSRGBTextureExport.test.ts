@@ -196,7 +196,7 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
                 { specularTexture?: { index: number }; specularColorTexture?: { index: number } } | undefined;
             return { color: extension?.specularColorTexture?.index, weight: extension?.specularTexture?.index };
         };
-        return { gltf, roots, imageTexelsAsync, specular };
+        return { gltf, files: result.files, roots, imageTexelsAsync, specular };
     }
 
     const encodedTexels = Array.from(EncodeLinearRGBAsSRGB(new Uint8Array(linearTexels)));
@@ -906,5 +906,44 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(finishedWhileLoading).toBe(true);
         expect(gltf.images).toHaveLength(2);
         expect(await imageTexelsAsync(specular(material).weight)).toEqual(Array.from(OnePixelRedPng));
+    });
+
+    it("exports the original KTX2 file of a specular weight texture that falls back to it from a missing KTX variant during the export", async () => {
+        const material = createMaterial("specular", createTexture("color", linearTexels, true));
+        const weight = new Texture("weight.png", scene, { invertY: false });
+        weight.name = "weight";
+        weight.gammaSpace = false;
+        // The NullEngine finishes its load of the texture, which would also end the wait for the fallback.
+        await new Promise<void>((resolve) => weight.onLoadObservable.addOnce(() => resolve()));
+        makeReadable(weight);
+        // The engine loads the KTX variant it selected, which is missing, into the texture's internal texture.
+        const internal = weight.getInternalTexture()!;
+        internal.url = "weight-astc.ktx";
+        internal._buffer = null;
+        internal.isReady = false;
+        material.metallicReflectanceTexture = weight;
+        // The file's bytes, which the export copies without decoding them
+        const ktx2 = OnePixelRedPng.slice();
+        const fetch = mockLoadFile(async (url: string) => {
+            if (url === "weight.ktx2") {
+                return ktx2.slice().buffer;
+            }
+            throw new Error("not found");
+        });
+        const exported = exportAsync();
+        // The export looks the variant's file up before the engine falls back to the original KTX2 URL, which it loads into the
+        // same internal texture.
+        await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("weight-astc.ktx"));
+        internal.url = "weight.ktx2";
+        internal.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5;
+        internal.isReady = true;
+        weight.onLoadObservable.notifyObservers(weight);
+        const { gltf, files, specular } = await exported;
+
+        expect(specular(material).weight).toBeDefined();
+        const source = (gltf.textures![specular(material).weight!].extensions?.KHR_texture_basisu as { source: number }).source;
+        const image = gltf.images![source];
+        expect(image.uri).toBe("weight.ktx2");
+        expect(Array.from(new Uint8Array(await (files[image.uri!] as Blob).arrayBuffer()))).toEqual(Array.from(ktx2));
     });
 });
