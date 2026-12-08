@@ -726,7 +726,7 @@ export abstract class AbstractEngine {
                 continue;
             }
 
-            if (effect._shaderSourceLoadFailed && !effect._hasUsableSources) {
+            if (effect._loadError && !effect._hasUsableSources) {
                 // No sources to compile: the effect keeps the error of the shader file that failed to load
                 continue;
             }
@@ -2250,14 +2250,14 @@ export abstract class AbstractEngine {
      */
     // Not mixed with Version for tooling purpose.
     public static get NpmPackage(): string {
-        return "babylonjs@9.38.1";
+        return "babylonjs@9.39.0";
     }
 
     /**
      * Returns the current version of the framework
      */
     public static get Version(): string {
-        return "9.38.1";
+        return "9.39.0";
     }
 
     /**

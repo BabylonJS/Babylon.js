@@ -121,6 +121,38 @@ describe("Engine context restoration", () => {
         expect(effect.getCompilationError()).toBe("");
     });
 
+    it("does not prepare an effect whose shader file failed to load and keeps its load error", async () => {
+        const engine = new NullEngine();
+        const loadFile = EngineFunctionContext.loadFile;
+        const logError = vi.spyOn(Logger, "Error").mockImplementation(() => {});
+        onTestFinished(() => {
+            EngineFunctionContext.loadFile = loadFile;
+            logError.mockRestore();
+            engine.dispose();
+        });
+        EngineFunctionContext.loadFile = (url, onSuccess, _onProgress, _offlineProvider, _useArrayBuffer, onError) => {
+            if (url.endsWith(".fragment.fx")) {
+                onSuccess(FragmentSource);
+            } else {
+                onError?.({ status: 404 } as any, new Error("Not Found") as any);
+            }
+            return {} as IFileRequest;
+        };
+        const onError = vi.fn();
+        const effect = engine.createEffect("failedShaderFile", EffectOptions({ onError }), engine);
+        await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+        const loadError = effect.getCompilationError();
+        expect(loadError).toContain("status 404");
+        const prepare = vi.spyOn(engine, "_preparePipelineContextAsync");
+
+        await RestoreAfterContextLostAsync(engine);
+
+        expect(prepare).not.toHaveBeenCalled();
+        expect(effect.getPipelineContext()).toBeNull();
+        expect(effect.getCompilationError()).toBe(loadError);
+        expect(onError).toHaveBeenCalledOnce();
+    });
+
     it("still rebuilds effects whose shader code was processed", async () => {
         const engine = new NullEngine();
         onTestFinished(() => engine.dispose());

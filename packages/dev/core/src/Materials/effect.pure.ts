@@ -316,10 +316,16 @@ export class Effect implements IDisposable {
     public _isShaderCodeProcessingPending = false;
 
     /**
-     * True when the last loading of a shader file of the effect failed. It is cleared when a later processing of the shader code succeeds.
+     * The error of the last loading of the shader code of the effect when it failed (a shader file failed to load or its
+     * processing threw), for whenCompiledAsync callers. The effect cannot get ready from it: it is cleared when a later
+     * processing of the shader code succeeds. Typed as an object (an Error at run time): the cause of an Error is unknown,
+     * which DeepImmutable cannot map, and the effect is reachable from types that it maps.
      * @internal
      */
-    public _shaderSourceLoadFailed = false;
+    public _loadError: Nullable<object>;
+
+    /** Rejections of the whenCompiledAsync calls waiting when the shader code fails to load */
+    private _loadWaiters: Nullable<Array<(error: Error) => void>>;
 
     /**
      * True when the effect has shader sources it can be compiled from (rebuilt after a context loss for instance).
@@ -330,7 +336,7 @@ export class Effect implements IDisposable {
         return !!(this._vertexSourceCode && this._fragmentSourceCode) || !!(this._vertexSourceCodeOverride && this._fragmentSourceCodeOverride);
     }
 
-    private static _BaseCache: { [key: number]: DataBuffer } = {};
+    private static _BaseCache: { [key: number]: DataBuffer | undefined } = {};
     private _processingContext: Nullable<_IShaderProcessingContext>;
     /** @internal What the current prepared sources were prepared with, for a define fallback to prepare them again. */
     public _preparedSources?: _IPreparedSources;
@@ -566,20 +572,26 @@ export class Effect implements IDisposable {
                 this._preparedSources = processorOptions.conditionalsEvaluated ? prepared : undefined;
                 this._isShaderCodeProcessingPending = false;
                 // Sources loaded again (a reprocessing after a failed one): the effect is no longer in the failed state
-                this._shaderSourceLoadFailed = false;
+                this._loadError = null;
                 this._prepareEffect(keepExistingPipelineContext);
             },
             this._shaderLanguage,
             this._engine,
             this,
-            (message) => {
+            (error, text) => {
                 if (this.isDisposed) {
                     return;
                 }
                 this._isShaderCodeProcessingPending = false;
-                this._shaderSourceLoadFailed = true;
-                // Define fallbacks cannot recover a shader file that failed to load.
-                this._processCompilationErrors(new Error(message), null, false);
+                // Recorded before the notification: whenCompiledAsync callers reject with it and the readiness poll stops
+                this._loadError = error;
+                // Pending whenCompiledAsync calls are settled before the public notification, which a listener can stop
+                // (a rejection runs its handlers asynchronously, so the list cannot change during the loop)
+                this._loadWaiters?.forEach((settle) => settle(error));
+                this._loadWaiters = null;
+                // Define fallbacks cannot recover a shader file that failed to load. The diagnostic gets the text already
+                // read from the error, which is not read again.
+                this._processCompilationErrors(text, null, false);
             }
         );
     }
@@ -738,8 +750,26 @@ export class Effect implements IDisposable {
      * @returns a promise to wait for completion.
      */
     public async whenCompiledAsync(): Promise<Effect> {
-        return await new Promise((resolve) => {
-            this.executeWhenCompiled(resolve);
+        return await new Promise((resolve, reject) => {
+            if (this.isReady()) {
+                resolve(this);
+                return;
+            }
+            // A shader file that failed to load will not compile: reject with its error instead of waiting forever
+            if (this._loadError) {
+                reject(this._loadError as Error);
+                return;
+            }
+            // Other errors keep the wait: a define fallback can still compile the effect.
+            // The load-error path settles the waiters before the public error listeners run; a compilation clears them.
+            const observer = this.onCompileObservable.add(resolve);
+            (this._loadWaiters ??= []).push((error) => {
+                this.onCompileObservable.remove(observer);
+                reject(error);
+            });
+            if (!this._pipelineContext || this._pipelineContext.isAsync) {
+                this._checkIsReady(null);
+            }
         });
     }
 
@@ -757,7 +787,7 @@ export class Effect implements IDisposable {
             func(effect);
         });
 
-        if ((!this._pipelineContext || this._pipelineContext.isAsync) && !this._shaderSourceLoadFailed) {
+        if ((!this._pipelineContext || this._pipelineContext.isAsync) && !this._loadError) {
             this._checkIsReady(null);
         }
     }
@@ -766,7 +796,7 @@ export class Effect implements IDisposable {
         _RetryWithInterval(
             () => {
                 // A shader file that failed to load already reported its error: the effect will not get ready
-                return this._isReadyInternal() || this._isDisposed || this._shaderSourceLoadFailed;
+                return this._isReadyInternal() || this._isDisposed || !!this._loadError;
             },
             () => {
                 // no-op - done in the _isReadyInternal call
@@ -922,6 +952,7 @@ export class Effect implements IDisposable {
         }
         this.onCompileObservable.notifyObservers(this);
         this.onCompileObservable.clear();
+        this._loadWaiters = null;
 
         // Unbind mesh reference in fallbacks
         if (this._fallbacks) {
@@ -1177,6 +1208,42 @@ export class Effect implements IDisposable {
         }
         Effect._BaseCache[bufferName] = buffer;
         this._engine.bindUniformBufferBase(buffer, bufferName, name);
+    }
+
+    /**
+     * Forgets the buffer bound to a uniform block of the effect, so that its next binding is not skipped by the binding cache, and
+     * _getBoundUniformBuffer returns undefined until a buffer is bound to the block again
+     * @param name Name of the uniform block
+     * @internal
+     */
+    public _forgetUniformBufferBinding(name: string): void {
+        const bufferName = this._uniformBuffersNames[name];
+        if (bufferName !== undefined) {
+            Effect._BaseCache[bufferName] = undefined;
+        }
+    }
+
+    /**
+     * Gets the buffer last bound to a uniform block of the effect
+     * @param name Name of the uniform block
+     * @returns the buffer, or undefined if none has been bound since _forgetUniformBufferBinding
+     * @internal
+     */
+    public _getBoundUniformBuffer(name: string): DataBuffer | undefined {
+        const bufferName = this._uniformBuffersNames[name];
+        return bufferName === undefined ? undefined : Effect._BaseCache[bufferName];
+    }
+
+    /**
+     * Gets whether the linked program of the effect has a uniform block: false when the block is not active in the program, its
+     * declaration being compiled out of the selected variant (WebGL2). The program is asked even for a block the effect does not
+     * list, its list being binding metadata and not the blocks of the program. True when the engine cannot tell
+     * @param name Name of the uniform block
+     * @returns false if no buffer needs to be bound to the block for a draw
+     * @internal
+     */
+    public _isUniformBlockActive(name: string): boolean {
+        return this._pipelineContext?._isUniformBlockActive?.(name) ?? true;
     }
 
     /**
