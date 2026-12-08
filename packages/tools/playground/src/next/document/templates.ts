@@ -7,7 +7,8 @@ const Templates: Record<RuntimeProfile, string> = {
     const camera = new BABYLON.ArcRotateCamera("camera", -Math.PI / 2, Math.PI / 2.5, 6, BABYLON.Vector3.Zero(), scene);
     camera.attachControl(canvas, true);
     new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, 0), scene);
-    BABYLON.MeshBuilder.CreateSphere("sphere", {}, scene);
+    BABYLON.MeshBuilder.CreateSphere("sphere", { diameter: 2 }, scene);
+    BABYLON.MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, scene);
     return scene;
 };
 `,
@@ -46,7 +47,7 @@ export function CreateDefaultDocument(runtime: RuntimeProfile): IPlaygroundDocum
         entry,
         files: { [entry]: Templates[runtime] },
         backend: "auto",
-        framework: { channel: "preview" },
+        framework: runtime === "classic" ? { channel: "stable", version: "9.38.0" } : { channel: "preview" },
         imports: {},
     };
 }

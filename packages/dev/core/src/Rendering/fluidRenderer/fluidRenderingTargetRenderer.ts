@@ -779,10 +779,9 @@ export class FluidRenderingTargetRenderer {
                     return;
                 }
 
-                const previousEffect = renderPostProcess.getEffect();
+                // updateEffect releases the effect it replaces
                 renderPostProcess.updateEffect(postProcessDefines);
                 reverseDepth = currentReverseDepth;
-                previousEffect.dispose();
             });
         }
 

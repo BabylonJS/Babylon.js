@@ -116,6 +116,29 @@ export function resetCachedPipeline(pipeline: IPipelineContext): void {
     }
 }
 
+/**
+ * Records that one more effect uses a pipeline context it got from the WebGL2 pipeline cache
+ * @internal
+ */
+// eslint-disable-next-line @typescript-eslint/naming-convention
+export function _RetainSharedPipeline(pipeline: IPipelineContext): void {
+    pipeline._effectCount = (pipeline._effectCount ?? 0) + 1;
+}
+
+/**
+ * Called when an effect stops using a pipeline context
+ * @returns true if other effects still use it, in which case it must not be deleted
+ * @internal
+ */
+// eslint-disable-next-line @typescript-eslint/naming-convention
+export function _ReleaseSharedPipeline(pipeline: IPipelineContext): boolean {
+    if ((pipeline._effectCount ?? 0) > 1) {
+        pipeline._effectCount!--;
+        return true;
+    }
+    return false;
+}
+
 /** @internal */
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export function _ProcessShaderCode(
@@ -125,7 +148,8 @@ export function _ProcessShaderCode(
     onFinalCodeReady?: (vertexCode: string, fragmentCode: string) => void,
     shaderLanguage?: ShaderLanguage,
     engine?: AbstractEngine,
-    effectContext?: Effect
+    effectContext?: Effect,
+    onLoadError?: (message: string) => void
 ) {
     let vertexSource: string | HTMLElement | IShaderPath;
     let fragmentSource: string | HTMLElement | IShaderPath;
@@ -159,6 +183,16 @@ export function _ProcessShaderCode(
     // This means that the shaders must be processed in sequence and synchronously, but the loading of the shader code can be done in parallel
     // as long as we wait for both shaders to be loaded before starting the processing.
     const shaderCodes: [string | undefined, string | undefined] = [undefined, undefined];
+    // Report a failed shader file load once, even if both stages fail.
+    let loadFailed = false;
+    const shaderLoadFailed =
+        onLoadError &&
+        ((message: string) => {
+            if (!loadFailed) {
+                loadFailed = true;
+                onLoadError(message);
+            }
+        });
     const shadersLoaded = () => {
         if (shaderCodes[0] && shaderCodes[1]) {
             const [vertexCode, fragmentCode] = shaderCodes;
@@ -207,7 +241,9 @@ export function _ProcessShaderCode(
             shaderCodes[0] = vertexCode;
             shadersLoaded();
         },
-        shaderLanguage
+        shaderLanguage,
+        undefined,
+        shaderLoadFailed
     );
     LoadShader(
         fragmentSource,
@@ -220,11 +256,21 @@ export function _ProcessShaderCode(
             shaderCodes[1] = fragmentCode;
             shadersLoaded();
         },
-        shaderLanguage
+        shaderLanguage,
+        undefined,
+        shaderLoadFailed
     );
 }
 
-function LoadShader(shader: any, key: string, optionalKey: string, callback: (data: any) => void, shaderLanguage?: ShaderLanguage, _loadFileInjection?: typeof _LoadFile) {
+function LoadShader(
+    shader: any,
+    key: string,
+    optionalKey: string,
+    callback: (data: any) => void,
+    shaderLanguage?: ShaderLanguage,
+    _loadFileInjection?: typeof _LoadFile,
+    onError?: (message: string) => void
+) {
     if (typeof HTMLElement !== "undefined") {
         // DOM element ?
         if (shader instanceof HTMLElement) {
@@ -272,8 +318,21 @@ function LoadShader(shader: any, key: string, optionalKey: string, callback: (da
         // we got to this point and loadFile was not injected - throw an error
         throw new Error("loadFileInjection is not defined");
     }
-    // Vertex shader
-    _loadFileInjection(shaderUrl + "." + key.toLowerCase() + ".fx", callback);
+    key = key.toLowerCase();
+    const url = shaderUrl + "." + key + ".fx";
+    _loadFileInjection(
+        url,
+        callback,
+        undefined,
+        undefined,
+        undefined,
+        onError &&
+            ((request, exception) => {
+                const status = request?.status ? ` (status ${request.status})` : "";
+                const reason = exception?.message ? `: ${exception.message}` : "";
+                onError(`Unable to load ${key} shader "${url}"${status}${reason}`);
+            })
+    );
 }
 
 function UseFinalCode(migratedVertexCode: string, migratedFragmentCode: string, baseName: any, shaderLanguage?: ShaderLanguage) {

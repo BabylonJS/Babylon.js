@@ -19,6 +19,7 @@ const BabylonDeclarations = `declare namespace BABYLON {
     class MeshBuilder {
         static CreateBox(name: string): { position: { x: number } };
         static CreateSphere(name: string, options: object, scene: Scene): object;
+        static CreateGround(name: string, options: object, scene: Scene): object;
     }
     class RayHelper {}
     class DebugLayer {}
@@ -85,8 +86,9 @@ test.describe("Playground next editor", () => {
             const editor = page.getByTestId("playground-next-monaco");
             const input = editor.getByRole("textbox");
             const errors = editor.locator(".squiggly-error");
+            const pinnedDeclaration = `https://cdn.babylonjs.com/v${version}/babylon.d.ts`;
             await expect(editor.locator(".view-lines")).toContainText(runtime === "classic" ? "BABYLON.ArcRotateCamera" : "new ArcRotateCamera");
-            await expect.poll(() => declarationRequests).toContain(`https://cdn.babylonjs.com/v${version}/babylon.d.ts`);
+            await expect.poll(() => declarationRequests).toContain(pinnedDeclaration);
             // Prove the worker has diagnosed this model before checking for zero errors.
             await input.press("Control+End");
             await page.keyboard.insertText(`\n${runtime === "classic" && !rootShim ? "BABYLON." : ""}MeshBuilder.CreateSphere(123, {}, null);`);
@@ -96,13 +98,15 @@ test.describe("Playground next editor", () => {
             await input.press("Backspace");
             await expect(editor.locator(".view-lines")).not.toContainText("CreateSphere(123");
             await expect(errors).toHaveCount(rootShim ? 1 : 0, { timeout: 15000 });
-            expect(declarationRequests.filter((request) => request.startsWith("https://cdn.babylonjs.com/"))).toEqual([`https://cdn.babylonjs.com/v${version}/babylon.d.ts`]);
+            const startupDeclaration = "https://cdn.babylonjs.com/v9.38.0/babylon.d.ts";
+            expect(declarationRequests.filter((request) => request !== startupDeclaration)).toEqual(pinnedDeclaration === startupDeclaration ? [] : [pinnedDeclaration]);
         });
     }
 
     test("runs Babylon completions and diagnostics using Monaco workers", async ({ page }, testInfo) => {
         const workers: string[] = [];
         const fallbackWarnings: string[] = [];
+        await page.route("https://snippet.babylonjs.com/WORKER/0", (route) => route.fulfill({ json: BuildPlaygroundDocumentEnvelope(CreateDefaultDocument("babylon-esm")) }));
         await page.route("**/*.d.ts", async (route) => {
             const path = new URL(route.request().url()).pathname;
             await route.fulfill({ contentType: "text/plain", body: path === "/babylon.d.ts" ? BabylonDeclarations : path === "/gui/babylon.gui.d.ts" ? GuiDeclarations : "" });
@@ -114,10 +118,13 @@ test.describe("Playground next editor", () => {
             }
         });
 
-        await page.goto(nextUrl!, { waitUntil: "load" });
+        const url = new URL(nextUrl!);
+        url.hash = "WORKER";
+        await page.goto(url.href, { waitUntil: "load" });
         await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
         const editor = page.getByTestId("playground-next-monaco");
         const input = editor.getByRole("textbox");
+        await expect(editor.locator(".view-lines")).toContainText("new ArcRotateCamera");
         const resetDocumentAsync = async () => {
             await page.getByRole("button", { name: "New" }).click();
             await page.getByRole("button", { name: "Discard and start new" }).click();

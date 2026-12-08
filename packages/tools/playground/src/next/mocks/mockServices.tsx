@@ -44,6 +44,7 @@ const MockTemplates: Record<RuntimeProfile, string> = {
     camera.attachControl(canvas, true);
     new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, 0), scene);
     BABYLON.MeshBuilder.CreateSphere("sphere", { diameter: 2 }, scene);
+    BABYLON.MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, scene);
     return scene;
 };
 `,
@@ -81,7 +82,7 @@ function CreateMockDocument(runtime: RuntimeProfile): IPlaygroundDocument {
         // eslint-disable-next-line @typescript-eslint/naming-convention
         files: { "index.js": MockTemplates[runtime] },
         backend: "auto",
-        framework: { channel: "stable", version: "0.0.0-mock" },
+        framework: { channel: "stable", version: "9.38.0" },
         imports: {},
     };
 }
@@ -91,7 +92,7 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
     produces: [DocumentServiceIdentity],
     factory: () => {
         const onChanged = new Observable<void>();
-        let document = CreateMockDocument("babylon-esm");
+        let document = CreateMockDocument("classic");
         let documentGeneration = 0;
         let metadata: IDocumentMetadata = { ...EmptyMetadata };
         let origin: DocumentOrigin = { kind: "new" };

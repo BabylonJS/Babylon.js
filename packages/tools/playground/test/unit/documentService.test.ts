@@ -239,9 +239,9 @@ describe("Playground preview document service", () => {
         await service.loadSnippetAsync("ABC123");
         expect(service.isDirty).toBe(false);
 
-        service.newDocument("classic");
+        service.newDocument("babylon-esm");
         expect(service.origin.kind).toBe("local");
-        expect(service.document).toMatchObject({ runtime: "babylon-esm", files: { "index.js": "local draft" } });
+        expect(service.document).toMatchObject({ runtime: "classic", files: { "index.js": "local draft" } });
         expect(service.isDirty).toBe(true);
     });
 

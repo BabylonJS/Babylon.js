@@ -97,7 +97,7 @@ function ReadSnippet(response: ISnippetServerResponse, id: string, revision: str
 export function CreateDocumentService(options: IDocumentServiceOptions = {}): IDocumentService & IDisposable & { flushDraft(): boolean } {
     const { getStorage, ownerWindow, fetchSnippet = FetchSnippet, writeV3, reportError = (error) => Logger.Warn(String(error)) } = options;
     const onChanged = new Observable<void>();
-    let document = CreateDefaultDocument("babylon-esm");
+    let document = CreateDefaultDocument("classic");
     let metadata = NewMetadata();
     let origin: DocumentOrigin = { kind: "new" };
     let baselineFiles: IPlaygroundDocument["files"] | undefined = document.files;
