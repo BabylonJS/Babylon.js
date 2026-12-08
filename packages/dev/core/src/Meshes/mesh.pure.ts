@@ -829,23 +829,38 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             "onBeforeDraw",
             "thinInstanceCount",
         ];
-        // Skip optional side-effect placeholder stubs when still unset (undefined) on source,
-        // so cloning does not invoke stub setters that add shadowing own properties on the clone,
-        // while still copying real registered accessors (such as renderOutline).
+        // Skip optional side-effect placeholder stubs when both source and clone resolve to the
+        // unregistered stub descriptors (without invoking any getters), so cloning does not invoke
+        // stub setters that add shadowing own properties while letting DeepCopier read real
+        // properties and custom getters exactly once.
         for (let i = 0; i < Mesh._OptionalClonePlaceholderProperties.length; i++) {
             const prop = Mesh._OptionalClonePlaceholderProperties[i];
-            if ((source as any)[prop] === undefined && !Object.prototype.hasOwnProperty.call(this, prop)) {
-                let proto = Object.getPrototypeOf(this);
-                while (proto) {
-                    const desc = Object.getOwnPropertyDescriptor(proto, prop);
-                    if (desc) {
-                        if (desc.set && !_IsSideEffectImplemented(desc.set)) {
-                            doNotCopyList.push(prop);
-                        }
-                        break;
-                    }
-                    proto = Object.getPrototypeOf(proto);
+            if (Object.prototype.hasOwnProperty.call(this, prop)) {
+                continue;
+            }
+            let destIsStub = false;
+            let proto: object | null = Object.getPrototypeOf(this);
+            while (proto) {
+                const desc = Object.getOwnPropertyDescriptor(proto, prop);
+                if (desc) {
+                    destIsStub = Boolean(desc.set && !_IsSideEffectImplemented(desc.set));
+                    break;
                 }
+                proto = Object.getPrototypeOf(proto);
+            }
+            if (!destIsStub) {
+                continue;
+            }
+            let sourceObj: object | null = source;
+            while (sourceObj) {
+                const desc = Object.getOwnPropertyDescriptor(sourceObj, prop);
+                if (desc) {
+                    if (desc.get && !_IsSideEffectImplemented(desc.get)) {
+                        doNotCopyList.push(prop);
+                    }
+                    break;
+                }
+                sourceObj = Object.getPrototypeOf(sourceObj);
             }
         }
         DeepCopier.DeepCopy(source, this, doNotCopyList, ["_poseMatrix"]);

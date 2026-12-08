@@ -332,22 +332,34 @@ describe("Babylon Mesh shape stability", () => {
     });
 
     it("copies unset registered optional properties like renderOutline during clone while still skipping missing-feature stubs", async () => {
-        // 1. Registered accessor (outlineRenderer imported): unset source.renderOutline must clear outline enabled on clone by Scene.addMesh.
+        // 1. Registered accessor (outlineRenderer imported in the same fresh module graph):
+        // unset source.renderOutline must clear an outline enabled on the clone by Scene.addMesh.
+        vi.resetModules();
+        const { NullEngine: RegNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: RegScene } = await import("core/scene");
+        const { Mesh: RegMesh } = await import("core/Meshes/mesh");
+        const { MeshBuilder: RegMeshBuilder } = await import("core/Meshes/meshBuilder");
+        const { _IsSideEffectImplemented: RegIsSideEffectImplemented } = await import("core/Misc/devTools");
         await import("core/Rendering/outlineRenderer");
 
-        class OutlineDefaultScene extends Scene {
+        const regDesc = Object.getOwnPropertyDescriptor(RegMesh.prototype, "renderOutline");
+        expect(regDesc?.set).toBeDefined();
+        expect(RegIsSideEffectImplemented(regDesc!.set)).toBe(true);
+
+        class OutlineDefaultScene extends RegScene {
             public enableOutlineOnAdd = false;
             public override addMesh(newMesh: any, recursive?: boolean): void {
                 super.addMesh(newMesh, recursive);
-                if (this.enableOutlineOnAdd && newMesh instanceof Mesh) {
+                if (this.enableOutlineOnAdd && newMesh instanceof RegMesh) {
                     newMesh.renderOutline = true;
                 }
             }
         }
 
-        const customScene = new OutlineDefaultScene(engine);
+        const regEngine = new RegNullEngine();
+        const customScene = new OutlineDefaultScene(regEngine);
         try {
-            const source = MeshBuilder.CreateBox("outlineSource", {}, customScene);
+            const source = RegMeshBuilder.CreateBox("outlineSource", {}, customScene);
             expect(source.renderOutline).toBeUndefined();
 
             customScene.enableOutlineOnAdd = true;
@@ -356,13 +368,22 @@ describe("Babylon Mesh shape stability", () => {
             expect(clone!.renderOutline).toBeFalsy();
         } finally {
             customScene.dispose();
+            regEngine.dispose();
         }
 
         // 2. Unregistered stub (.pure import without outlineRenderer): clone must skip stub setter and add no own property.
         vi.resetModules();
         const { NullEngine: FreshNullEngine } = await import("core/Engines/nullEngine");
         const { Scene: FreshScene } = await import("core/scene.pure");
+        const { AbstractMesh: FreshAbstractMesh } = await import("core/Meshes/abstractMesh.pure");
         const { Mesh: FreshMesh } = await import("core/Meshes/mesh.pure");
+        const { _IsSideEffectImplemented: FreshIsSideEffectImplemented } = await import("core/Misc/devTools");
+
+        expect(Object.getOwnPropertyDescriptor(FreshMesh.prototype, "renderOutline")).toBeUndefined();
+        const stubDesc = Object.getOwnPropertyDescriptor(FreshAbstractMesh.prototype, "renderOutline");
+        expect(stubDesc?.set).toBeDefined();
+        expect(FreshIsSideEffectImplemented(stubDesc!.set)).toBe(false);
+
         const freshEngine = new FreshNullEngine();
         const freshScene = new FreshScene(freshEngine);
         try {
@@ -373,6 +394,43 @@ describe("Babylon Mesh shape stability", () => {
         } finally {
             freshScene.dispose();
             freshEngine.dispose();
+        }
+    });
+
+    it("evaluates a stateful optional-property getter on source only once during clone", async () => {
+        vi.resetModules();
+        const { NullEngine: RegNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: RegScene } = await import("core/scene");
+        const { Mesh: RegMesh } = await import("core/Meshes/mesh");
+        const { _IsSideEffectImplemented: RegIsSideEffectImplemented } = await import("core/Misc/devTools");
+        await import("core/Rendering/outlineRenderer");
+
+        const regDesc = Object.getOwnPropertyDescriptor(RegMesh.prototype, "renderOutline");
+        expect(regDesc?.set).toBeDefined();
+        expect(RegIsSideEffectImplemented(regDesc!.set)).toBe(true);
+
+        const regEngine = new RegNullEngine();
+        const regScene = new RegScene(regEngine);
+        try {
+            let getterCalls = 0;
+            class StatefulOutlineMesh extends RegMesh {
+                public override get renderOutline(): boolean {
+                    getterCalls++;
+                    return (getterCalls === 1 ? undefined : true) as unknown as boolean;
+                }
+                public override set renderOutline(value: boolean) {
+                    super.renderOutline = value;
+                }
+            }
+
+            const source = new StatefulOutlineMesh("statefulSource", regScene);
+            const clone = source.clone("statefulClone");
+            expect(clone).not.toBeNull();
+            expect(getterCalls).toBe(1);
+            expect(clone!.renderOutline).toBeUndefined();
+        } finally {
+            regScene.dispose();
+            regEngine.dispose();
         }
     });
 
