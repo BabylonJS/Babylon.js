@@ -8,6 +8,7 @@ import { Mesh } from "core/Meshes/mesh";
 import { GaussianSplattingGpuSorter } from "core/Meshes/GaussianSplatting/gaussianSplattingGpuSorter";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { GaussianSplattingMeshBase } from "core/Meshes/GaussianSplatting/gaussianSplattingMeshBase";
+import { GaussianSplattingSortWorkerCommand } from "core/Meshes/GaussianSplatting/gaussianSplattingSortWorker";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -47,6 +48,7 @@ describe("GaussianSplatting render target camera after the first render", () => 
 
     afterEach(() => {
         vi.restoreAllMocks();
+        vi.unstubAllGlobals();
         scene.dispose();
         engine.dispose();
     });
@@ -218,6 +220,79 @@ describe("GaussianSplatting render target camera after the first render", () => 
         scene.render();
         expect(postMessage).toHaveBeenCalledOnce();
         expect(postMessage.mock.calls[0][0].cameraId).toBe(captureCamera.uniqueId);
+    });
+
+    // A splat with its own sort worker, whose replies the test delivers.
+    const splatWithWorker = () => {
+        const workers: { postMessage: ReturnType<typeof vi.fn>; onmessage: ((e: { data: unknown }) => void) | null }[] = [];
+        vi.stubGlobal(
+            "Worker",
+            class {
+                public postMessage = vi.fn();
+                public terminate = vi.fn();
+                public onmessage = null;
+                public onerror = null;
+                public constructor() {
+                    workers.push(this);
+                }
+            }
+        );
+        vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
+        const mesh = new GaussianSplattingMesh("splat", null, scene);
+        mesh.updateData(createSplatData(16));
+        const worker = workers[0];
+        const lastSort = () => worker.postMessage.mock.calls.filter((call) => call[0].command === GaussianSplattingSortWorkerCommand.SORT).at(-1)![0];
+        const reply = (sort: { cameraId: number; sortRequestId: number; rangeVersion: number }, rangeVersion = sort.rangeVersion) =>
+            worker.onmessage!({ data: { depthMix: new BigInt64Array(16), cameraId: sort.cameraId, sortRequestId: sort.sortRequestId, rangeVersion } });
+        return { mesh, lastSort, reply };
+    };
+
+    // A splat rendered by the scene camera, whose capture camera's first sort is in flight.
+    const captureSortInFlight = (pollAgain: boolean) => {
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = camera;
+        const { mesh, lastSort, reply } = splatWithWorker();
+        mesh._postToWorker(true);
+        // Reply until the data is fully sorted: a reply can post a follow-up sort.
+        for (let sort = lastSort(), replied = 0; sort.sortRequestId !== replied; sort = lastSort()) {
+            replied = sort.sortRequestId;
+            reply(sort);
+        }
+        Reflect.set(mesh, "_hasRenderedOnce", true);
+        const captureCamera = new FreeCamera("captureCamera", new Vector3(0, 0, 10), scene);
+        const rtt = captureOf(mesh, captureCamera);
+        expect(rtt.isReadyForRendering()).toBe(false);
+        const captureSort = lastSort();
+        expect(captureSort.cameraId).toBe(captureCamera.uniqueId);
+        if (pollAgain) {
+            expect(rtt.isReadyForRendering()).toBe(false);
+        }
+        return { camera, captureCamera, mesh, rtt, lastSort, reply, captureSort };
+    };
+
+    it("forgets a render target camera's first sort once its result is applied, even if it polled again meanwhile", () => {
+        const { camera, mesh, rtt, lastSort, reply, captureSort } = captureSortInFlight(true);
+        reply(captureSort);
+        expect(rtt.isReadyForRendering()).toBe(true);
+
+        // The scene camera is sorted again in a later frame, then new data forces a sort: the render target, no longer
+        // rendered, must not take the worker.
+        Reflect.set(scene, "_frameId", scene.getFrameId() + 1);
+        camera.position.x += 1;
+        mesh._postToWorker();
+        reply(lastSort());
+        mesh._postToWorker(true);
+        expect(lastSort().cameraId).toBe(camera.uniqueId);
+    });
+
+    it("keeps a render target camera's first sort pending when its result is rejected", () => {
+        const { captureCamera, mesh, lastSort, reply, captureSort } = captureSortInFlight(false);
+        // The active ranges changed while the sort was in flight: the result is discarded and a sort is posted again.
+        reply(captureSort, captureSort.rangeVersion - 1);
+        expect(lastSort().cameraId).toBe(captureCamera.uniqueId);
+        expect(lastSort().sortRequestId).toBeGreaterThan(captureSort.sortRequestId);
+        reply(lastSort());
+        expect(captureOf(mesh, captureCamera).isReadyForRendering()).toBe(true);
     });
 
     it("checks a rig camera listed in the active cameras without its rig parent", () => {

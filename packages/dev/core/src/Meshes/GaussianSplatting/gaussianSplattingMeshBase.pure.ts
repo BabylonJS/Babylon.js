@@ -240,7 +240,7 @@ interface ICameraViewInfo {
     gpuAppliedRevision: number;
     gpuBuffersVersion: number;
     gpuLastSortFrameId: number;
-    // Worker sort only: a pass waits for this view's missing sort, which was not posted yet.
+    // Worker sort only: a pass waits for this view's missing sort, until a sort result is applied to it.
     missingSortPending: boolean;
 }
 /**
@@ -1460,7 +1460,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             for (let i = 0; i < cameraCount; i++) {
                 const camera = i < listCount ? activeCameras![i] : extraCamera!;
                 const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
-                if (!this._hasAppliedSort(cameraViewInfo)) {
+                if (!cameraViewInfo || !this._hasAppliedSort(cameraViewInfo)) {
                     sortBufferMissing = true;
                     continue;
                 }
@@ -1589,18 +1589,18 @@ export class GaussianSplattingMeshBase extends Mesh {
     }
 
     // Whether a view has its own applied index buffer, i.e. whether render() draws for its camera.
-    private _hasAppliedSort(cameraViewInfo: ICameraViewInfo | undefined): cameraViewInfo is ICameraViewInfo {
+    private _hasAppliedSort(cameraViewInfo: ICameraViewInfo | undefined): boolean {
         return !!cameraViewInfo && cameraViewInfo.splatIndexBufferSet && cameraViewInfo.sortAppliedId !== 0;
     }
 
     // Requests a sort for the rendering camera's view after the first render, without invalidating the sorted views.
     private _requestMissingSort(camera: Camera): void {
         if (!this._gpuMode) {
-            // A never-sorted view is posted before the others. The worker may be busy: a later pass posts it then.
-            const lastSortRequestId = this._sortRequestId;
+            // A never-sorted view is posted before the others. The worker may be busy, or its result may be rejected:
+            // a later pass posts it then.
             this._postToWorker(true);
             const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
-            if (cameraViewInfo && cameraViewInfo.sortRequestId <= lastSortRequestId) {
+            if (cameraViewInfo && !this._hasAppliedSort(cameraViewInfo)) {
                 cameraViewInfo.missingSortPending = true;
             }
             return;
@@ -1688,7 +1688,6 @@ export class GaussianSplattingMeshBase extends Mesh {
                     cameraViewInfos.sortCameraForward.set(cameraViewMatrix.m[2], cameraViewMatrix.m[6], cameraViewMatrix.m[10]);
                     cameraViewInfos.sortCameraPosition.copyFrom(camera.globalPosition);
                     cameraViewInfos.sortRequestId = ++this._sortRequestId;
-                    cameraViewInfos.missingSortPending = false;
                     cameraViewInfos.frameIdLastUpdate = frameId;
                     this._canPostToWorker = false;
                     this._forcedSortPending = false;
@@ -1725,6 +1724,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                             cameraViewInfos.splatIndexBufferSet = true;
                         }
                         cameraViewInfos.sortAppliedId = cameraViewInfos.sortRequestId;
+                        cameraViewInfos.missingSortPending = false;
                         this._canPostToWorker = true;
                         this._readyToDisplay = true;
                         this._sortIsDirty = false;
@@ -4739,6 +4739,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                     cameraViewInfos.splatIndexBufferSet = true;
                 }
                 cameraViewInfos.sortAppliedId = sortRequestId;
+                cameraViewInfos.missingSortPending = false;
             }
             this._canPostToWorker = true;
             this._readyToDisplay = true;
