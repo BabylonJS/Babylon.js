@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import * as vm from "node:vm";
 import type { Plugin } from "rollup";
-import { legacyStaticMethodsPlugin, makeLegacyStaticMethodsConstructible, snapshotLegacyNamespace } from "../../../umdLegacyStaticMethods.mjs";
+import { makeLegacyStaticMethodsConstructible, snapshotLegacyNamespace } from "../../../umdLegacyStaticMethods.mjs";
 
 class Base {
     public static Created = 0;
@@ -92,6 +92,8 @@ describe("UMD legacy constructible static methods", () => {
         expect(ns.Vector).toBe(vectorClass);
         expect(ns.Vector.Zero()).toBeInstanceOf(vectorClass);
         expect(ns.Vector.FromInts(1, 2).x).toBe(2);
+        expect(ns.Vector.Zero.name).toBe("Zero");
+        expect(Base.Create.length).toBe(1);
         expect(Base.Clamp(5)).toBe(1);
         expect(ns.Vector.AddToRef).toBe(addToRef);
         expect(Object.getOwnPropertyDescriptor(Base, "Accessor")).toEqual(accessor);
@@ -135,6 +137,8 @@ describe("UMD legacy constructible static methods", () => {
 
         expect(new (added as any).Zero()).toBeInstanceOf(added);
         expect(() => new (host.Vector as any).Zero()).toThrow(TypeError);
+        // Wrappers keep the helper's scope alive, so the snapshot must not keep namespace values alive.
+        expect(previous.size).toBe(0);
     });
 
     it("is idempotent", () => {
@@ -187,6 +191,16 @@ describe("UMD legacy static methods Rollup integration", () => {
         expect(context.BABYLON).toBe(existing);
         expect(vm.runInContext("new BABYLON.Vector.Zero() instanceof BABYLON.Vector", context)).toBe(true);
         expect(() => new (HostClass as any).Make()).toThrow(TypeError);
+    });
+
+    it("loads into a Proxy-backed namespace that lists keys without descriptors", async () => {
+        const code = await generateAsync("export class Vector { static Zero() { return new Vector(); } }", "umd");
+        const target: Record<string, any> = {};
+        const existing = new Proxy(target, { ownKeys: () => [...Reflect.ownKeys(target), "Virtual"] });
+        const context = vm.createContext({ BABYLON: existing });
+        vm.runInContext(code, context);
+
+        expect(vm.runInContext("new BABYLON.Vector.Zero() instanceof BABYLON.Vector", context)).toBe(true);
     });
 
     it("emits nothing for side-effect-only IIFE scripts", async () => {

@@ -29,8 +29,11 @@ export function snapshotLegacyNamespace(namespace) {
     }
     const previous = new Map();
     for (const key of Object.getOwnPropertyNames(namespace)) {
+        // A Proxy-backed namespace can list a key without providing a descriptor for it.
         const descriptor = Object.getOwnPropertyDescriptor(namespace, key);
-        previous.set(key, "value" in descriptor ? descriptor.value : descriptor);
+        if (descriptor) {
+            previous.set(key, "value" in descriptor ? descriptor.value : descriptor);
+        }
     }
     return previous;
 }
@@ -80,17 +83,25 @@ export function makeLegacyStaticMethodsConstructible(namespace, previous) {
             const cls = owner;
             for (const key of Object.getOwnPropertyNames(cls)) {
                 const descriptor = Object.getOwnPropertyDescriptor(cls, key);
-                const original = descriptor.value;
+                const original = descriptor && descriptor.value;
                 // Skips accessors, constructors (classes, regular and already wrapped functions) and the
                 // allocation-free "ToRef" methods used on per-frame paths, which never return a new object.
                 if (typeof original !== "function" || isConstructor(original) || /ToRef$/.test(key) || !descriptor.writable || !descriptor.configurable) {
                     continue;
                 }
-                descriptor.value = function (...args) {
+                const wrapper = function (...args) {
                     // When called with `new`, ES5 would have used the new object as `this`, which is never
                     // what a static method expects, so use the owning class instead.
                     return original.apply(new.target ? cls : this, args);
                 };
+                // Keep the original arity and name for code that inspects them.
+                for (const property of ["length", "name"]) {
+                    const propertyDescriptor = Object.getOwnPropertyDescriptor(original, property);
+                    if (propertyDescriptor) {
+                        Object.defineProperty(wrapper, property, propertyDescriptor);
+                    }
+                }
+                descriptor.value = wrapper;
                 Object.defineProperty(cls, key, descriptor);
             }
         }
@@ -104,7 +115,7 @@ export function makeLegacyStaticMethodsConstructible(namespace, previous) {
         visitedNamespaces.add(ns);
         for (const key of Object.getOwnPropertyNames(ns)) {
             const descriptor = Object.getOwnPropertyDescriptor(ns, key);
-            if (!descriptor.enumerable || !("value" in descriptor)) {
+            if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) {
                 continue;
             }
             const value = descriptor.value;
@@ -124,6 +135,12 @@ export function makeLegacyStaticMethodsConstructible(namespace, previous) {
     };
 
     visitNamespace(namespace, 2, !!previous);
+
+    // The wrappers keep this scope alive, so release the namespace values it references.
+    if (previous) {
+        previous.clear();
+    }
+    visitedNamespaces.clear();
 }
 
 const SnapshotVariable = "__babylonLegacyStaticMethodsSnapshot";
