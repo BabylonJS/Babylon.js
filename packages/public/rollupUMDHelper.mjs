@@ -22,7 +22,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 import { transform as esbuildTransform } from "esbuild";
 import { downlevelJavaScriptToEs5 } from "../../scripts/downlevelJavaScriptToEs5.mjs";
 import { createTypeScriptEmitPlugins } from "./rollupTypeScript.mjs";
-import { LegacyStaticMethodsOutro } from "./umdLegacyStaticMethods.mjs";
+import { legacyStaticMethodsPlugin } from "./umdLegacyStaticMethods.mjs";
 
 // Repo root — used as the filterRoot for @rollup/plugin-typescript so that
 // `**/*.ts` patterns are matched against repo-relative paths (which never start
@@ -733,8 +733,8 @@ function shouldSuppressRollupWarning(warning) {
  *   ~10x faster builds at the cost of no type checking (types are already
  *   verified by the separate `tsc -b` step).  Defaults to false.
  * @param {boolean} [options.legacyStaticMethods]
- *   When true, static methods of exported classes stay constructible, as in the former ES5
- *   bundles (`new BABYLON.Vector3.Zero()`). Defaults to true, except in es6Mode.
+ *   When true, static methods of exported classes stay constructible in UMD output, as in the
+ *   former ES5 bundles (`new BABYLON.Vector3.Zero()`). Defaults to true, except in es6Mode.
  */
 export function commonUMDRollupConfiguration(options) {
     const {
@@ -809,8 +809,6 @@ export function commonUMDRollupConfiguration(options) {
     const externalPackageType = es6Mode ? "es6" : "umd";
     const externalsPlugin = babylonUMDExternalsPlugin([devPackageName, ...optionalExternalFunctionSkip], { bundleGltf2Interface, externalPackageType });
 
-    const outro = legacyStaticMethods ? LegacyStaticMethodsOutro : undefined;
-
     /**
      * Globals resolver used as Rollup's `output.globals` option.
      * Checks extra sub-path globals first, then falls back to the static map.
@@ -867,6 +865,7 @@ export function commonUMDRollupConfiguration(options) {
         ...(production ? [createTerserPlugin()] : []),
         ...(minToMax && production ? [copyMinToMaxPlugin(resolve(outputPath), primaryFilename, chunkNames)] : []),
         ...(es5EntryPoint && production ? [generateEs5Plugin(resolve(outputPath), primaryFilename, es5EntryPoint)] : []),
+        ...(legacyStaticMethods ? [legacyStaticMethodsPlugin()] : []),
     ];
 
     /**
@@ -930,7 +929,6 @@ export function commonUMDRollupConfiguration(options) {
             // Inline any dynamic imports so UMD format (which forbids code-splitting) is happy.
             inlineDynamicImports: true,
             freeze: false,
-            outro,
         },
         plugins,
         treeshake: false,
@@ -979,6 +977,7 @@ export function commonUMDRollupConfiguration(options) {
                 ...(production ? [createTerserPlugin()] : []),
                 ...(minToMax && production ? [copyMinToMaxPlugin(resolve(outputPath), primaryFilename, [chunkName])] : []),
                 ...(es5EntryPoint === chunkName && production ? [generateEs5Plugin(resolve(outputPath), primaryFilename, chunkName)] : []),
+                ...(legacyStaticMethods ? [legacyStaticMethodsPlugin()] : []),
             ];
             return {
                 input: inputFile,
@@ -994,7 +993,6 @@ export function commonUMDRollupConfiguration(options) {
                     // Inline any dynamic imports so UMD format (which forbids code-splitting) is happy.
                     inlineDynamicImports: true,
                     freeze: false,
-                    outro,
                 },
                 plugins: perEntryPlugins,
                 treeshake: false,
