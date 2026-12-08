@@ -829,12 +829,23 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             "onBeforeDraw",
             "thinInstanceCount",
         ];
-        // Skip optional side-effect placeholder properties when still unset (undefined) on source,
-        // so cloning does not invoke stub setters that add shadowing own properties on the clone.
+        // Skip optional side-effect placeholder stubs when still unset (undefined) on source,
+        // so cloning does not invoke stub setters that add shadowing own properties on the clone,
+        // while still copying real registered accessors (such as renderOutline).
         for (let i = 0; i < Mesh._OptionalClonePlaceholderProperties.length; i++) {
             const prop = Mesh._OptionalClonePlaceholderProperties[i];
-            if ((source as any)[prop] === undefined) {
-                doNotCopyList.push(prop);
+            if ((source as any)[prop] === undefined && !Object.prototype.hasOwnProperty.call(this, prop)) {
+                let proto = Object.getPrototypeOf(this);
+                while (proto) {
+                    const desc = Object.getOwnPropertyDescriptor(proto, prop);
+                    if (desc) {
+                        if (desc.set && !_IsSideEffectImplemented(desc.set)) {
+                            doNotCopyList.push(prop);
+                        }
+                        break;
+                    }
+                    proto = Object.getPrototypeOf(proto);
+                }
             }
         }
         DeepCopier.DeepCopy(source, this, doNotCopyList, ["_poseMatrix"]);
@@ -1015,9 +1026,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         doNotCloneChildren?: boolean,
         clonePhysicsImpostor: boolean = true
     ) {
-        if (!_PrototypeAccessorsInstalled) {
-            _InstallMeshPrototypeAccessors();
-        }
         super(name, scene);
 
         scene = this.getScene();
@@ -6510,13 +6518,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     }
 }
 
-let _PrototypeAccessorsInstalled = false;
-function _InstallMeshPrototypeAccessors(): void {
-    if (_PrototypeAccessorsInstalled) {
-        return;
-    }
-    _PrototypeAccessorsInstalled = true;
-
+if (!Object.getOwnPropertyDescriptor(Mesh.prototype, "edgesShareWithInstances")) {
     Object.defineProperties(Mesh.prototype, {
         edgesShareWithInstances: {
             get(this: Mesh) {
@@ -6582,7 +6584,6 @@ export function RegisterMesh(): void {
     }
     _Registered = true;
 
-    _InstallMeshPrototypeAccessors();
     RegisterClass("BABYLON.Mesh", Mesh);
 }
 

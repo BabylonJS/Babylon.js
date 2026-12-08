@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import * as path from "path";
+import * as ts from "typescript";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Scene } from "core/scene";
 import { FreeCamera } from "core/Cameras/freeCamera";
@@ -273,5 +275,175 @@ describe("Babylon Mesh shape stability", () => {
         expect(mesh._internalAbstractMeshDataInfo._thinInstanceEnablePicking).toBe(true);
         expect(mesh._internalAbstractMeshDataInfo._thinInstanceAllowAutomaticStaticBufferRecreation).toBe(true);
         expect(mesh._internalAbstractMeshDataInfo._instancedBuffers).toEqual({ custom: 1 });
+    });
+
+    it("type-checks subclass field declarations for moved mesh flags and instancedBuffers without TS2610", () => {
+        const coreDir = path.resolve(__dirname, "../../..");
+        const configPath = path.join(coreDir, "tsconfig.build.json");
+        const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+        expect(configFile.error).toBeUndefined();
+        const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, coreDir);
+        const options: ts.CompilerOptions = {
+            ...parsed.options,
+            noEmit: true,
+            composite: false,
+            incremental: false,
+            declaration: false,
+            skipLibCheck: true,
+        };
+
+        const fixturePath = path.join(coreDir, "src", "__subclassFieldCompatibilityFixture.ts");
+        const fixtureSource = `
+            import { AbstractMesh } from "core/Meshes/abstractMesh.pure";
+            import { Mesh } from "core/Meshes/mesh";
+            import "core/Meshes/instancedMesh";
+            import "core/Meshes/thinInstanceMesh";
+
+            export abstract class CustomAbstractMesh extends AbstractMesh {
+                public override instancedBuffers: { [key: string]: any } = {};
+            }
+
+            export class CustomPickingMesh extends Mesh {
+                public override edgesShareWithInstances = true;
+                public override thinInstanceEnablePicking = true;
+                public override thinInstanceAllowAutomaticStaticBufferRecreation = true;
+                public override instancedBuffers: { [key: string]: any } = { custom: 1 };
+                public override _userInstancedBuffersStorage: Mesh["_userInstancedBuffersStorage"] = undefined as any;
+                public override _userThinInstanceBuffersStorage: Mesh["_userThinInstanceBuffersStorage"] = undefined as any;
+            }
+        `;
+
+        const host = ts.createCompilerHost(options);
+        const origGetSourceFile = host.getSourceFile;
+        host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+            if (path.resolve(fileName) === fixturePath) {
+                return ts.createSourceFile(fileName, fixtureSource, languageVersion, true);
+            }
+            return origGetSourceFile.call(host, fileName, languageVersion, onError, shouldCreate);
+        };
+        const origFileExists = host.fileExists;
+        host.fileExists = (fileName) => path.resolve(fileName) === fixturePath || origFileExists.call(host, fileName);
+
+        const program = ts.createProgram([fixturePath], options, host);
+        const fixtureFile = program.getSourceFile(fixturePath);
+        expect(fixtureFile).toBeDefined();
+        const diagnostics = ts.getPreEmitDiagnostics(program, fixtureFile).map((d) => `TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`);
+        expect(diagnostics).toEqual([]);
+    });
+
+    it("copies unset registered optional properties like renderOutline during clone while still skipping missing-feature stubs", async () => {
+        // 1. Registered accessor (outlineRenderer imported): unset source.renderOutline must clear outline enabled on clone by Scene.addMesh.
+        await import("core/Rendering/outlineRenderer");
+
+        class OutlineDefaultScene extends Scene {
+            public enableOutlineOnAdd = false;
+            public override addMesh(newMesh: any, recursive?: boolean): void {
+                super.addMesh(newMesh, recursive);
+                if (this.enableOutlineOnAdd && newMesh instanceof Mesh) {
+                    newMesh.renderOutline = true;
+                }
+            }
+        }
+
+        const customScene = new OutlineDefaultScene(engine);
+        try {
+            const source = MeshBuilder.CreateBox("outlineSource", {}, customScene);
+            expect(source.renderOutline).toBeUndefined();
+
+            customScene.enableOutlineOnAdd = true;
+            const clone = source.clone("outlineClone");
+            expect(clone).not.toBeNull();
+            expect(clone!.renderOutline).toBeFalsy();
+        } finally {
+            customScene.dispose();
+        }
+
+        // 2. Unregistered stub (.pure import without outlineRenderer): clone must skip stub setter and add no own property.
+        vi.resetModules();
+        const { NullEngine: FreshNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: FreshScene } = await import("core/scene.pure");
+        const { Mesh: FreshMesh } = await import("core/Meshes/mesh.pure");
+        const freshEngine = new FreshNullEngine();
+        const freshScene = new FreshScene(freshEngine);
+        try {
+            const pureSource = new FreshMesh("pureOutlineSource", freshScene);
+            const pureClone = pureSource.clone("pureOutlineClone");
+            expect(pureClone).not.toBeNull();
+            expect(Object.prototype.hasOwnProperty.call(pureClone, "renderOutline")).toBe(false);
+        } finally {
+            freshScene.dispose();
+            freshEngine.dispose();
+        }
+    });
+
+    it("reads the live scene.activeCamera when visibility or frustum hooks switch cameras during active mesh evaluation", () => {
+        const camA = new FreeCamera("camA", new Vector3(0, 0, -10), scene);
+        const camB = new FreeCamera("camB", new Vector3(0, 0, -10), scene);
+        const camC = new FreeCamera("camC", new Vector3(0, 0, -10), scene);
+        camA.layerMask = 0x1;
+        camB.layerMask = 0x2;
+        camC.layerMask = 0x2;
+
+        class CameraSwitchingMesh extends Mesh {
+            public override get visibility(): number {
+                scene.activeCamera = camB;
+                return super.visibility;
+            }
+            public override isInFrustum(): boolean {
+                scene.activeCamera = camC;
+                return true;
+            }
+        }
+
+        const mesh = new CameraSwitchingMesh("camSwitchMesh", scene);
+        mesh.layerMask = 0x2;
+        mesh.alwaysSelectAsActiveMesh = false;
+        mesh.material = new StandardMaterial("camSwitchMat", scene);
+
+        scene.activeCamera = camA;
+        scene.render();
+
+        expect(scene.getActiveMeshes().data.slice(0, scene.getActiveMeshes().length)).toContain(mesh);
+        expect(camC._activeMeshes.data.slice(0, camC._activeMeshes.length)).toContain(mesh);
+        expect(camB._activeMeshes.data.slice(0, camB._activeMeshes.length)).not.toContain(mesh);
+        expect(camA._activeMeshes.data.slice(0, camA._activeMeshes.length)).not.toContain(mesh);
+    });
+
+    it("installs prototype descriptors on AbstractMesh and Mesh before exposing classes so sealing prototypes before construction works", async () => {
+        vi.resetModules();
+        const { NullEngine: FreshNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: FreshScene } = await import("core/scene.pure");
+        const { AbstractMesh: FreshAbstractMesh } = await import("core/Meshes/abstractMesh.pure");
+        const { Mesh: FreshMesh } = await import("core/Meshes/mesh.pure");
+
+        expect(Object.getOwnPropertyDescriptor(FreshAbstractMesh.prototype, "instancedBuffers")).toBeDefined();
+        expect(Object.getOwnPropertyDescriptor(FreshMesh.prototype, "edgesShareWithInstances")).toBeDefined();
+        expect(Object.getOwnPropertyDescriptor(FreshMesh.prototype, "thinInstanceEnablePicking")).toBeDefined();
+        expect(Object.getOwnPropertyDescriptor(FreshMesh.prototype, "thinInstanceAllowAutomaticStaticBufferRecreation")).toBeDefined();
+        expect(Object.getOwnPropertyDescriptor(FreshMesh.prototype, "_userInstancedBuffersStorage")).toBeDefined();
+        expect(Object.getOwnPropertyDescriptor(FreshMesh.prototype, "_userThinInstanceBuffersStorage")).toBeDefined();
+
+        Object.seal(FreshAbstractMesh.prototype);
+        Object.seal(FreshMesh.prototype);
+
+        const freshEngine = new FreshNullEngine();
+        const freshScene = new FreshScene(freshEngine);
+        try {
+            const baseline = new FreshMesh("sealedBaseline", freshScene);
+            const sealedMesh = new FreshMesh("sealedMesh", freshScene);
+            sealedMesh.instancedBuffers = { tag: 1 };
+            sealedMesh.edgesShareWithInstances = true;
+            sealedMesh.thinInstanceEnablePicking = true;
+            sealedMesh.thinInstanceAllowAutomaticStaticBufferRecreation = true;
+
+            expect(sealedMesh.instancedBuffers).toEqual({ tag: 1 });
+            expect(sealedMesh.edgesShareWithInstances).toBe(true);
+            expect(sealedMesh.thinInstanceEnablePicking).toBe(true);
+            expect(sealedMesh.thinInstanceAllowAutomaticStaticBufferRecreation).toBe(true);
+            expect(Object.keys(sealedMesh)).toEqual(Object.keys(baseline));
+        } finally {
+            freshScene.dispose();
+            freshEngine.dispose();
+        }
     });
 });

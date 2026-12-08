@@ -1196,9 +1196,6 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @param scene defines the hosting scene
      */
     constructor(name: string, scene: Nullable<Scene> = null) {
-        if (!_PrototypeAccessorsInstalled) {
-            _InstallAbstractMeshPrototypeAccessors();
-        }
         super(name, scene, false);
 
         scene = this.getScene();
@@ -3092,13 +3089,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     }
 }
 
-let _PrototypeAccessorsInstalled = false;
-function _InstallAbstractMeshPrototypeAccessors(): void {
-    if (_PrototypeAccessorsInstalled) {
-        return;
-    }
-    _PrototypeAccessorsInstalled = true;
-
+if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "instancedBuffers")) {
     Object.defineProperty(AbstractMesh.prototype, "instancedBuffers", {
         get(this: AbstractMesh) {
             return this._internalAbstractMeshDataInfo._instancedBuffers;
@@ -3122,7 +3113,6 @@ export function RegisterAbstractMesh(): void {
     }
     _Registered = true;
 
-    _InstallAbstractMeshPrototypeAccessors();
     RegisterClass("BABYLON.AbstractMesh", AbstractMesh);
 }
 

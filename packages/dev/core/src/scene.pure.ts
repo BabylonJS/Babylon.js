@@ -5091,15 +5091,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             mesh._preActivate();
 
-            const activeCamera = this.activeCamera;
             if (
                 mesh.isVisible &&
                 mesh.visibility > 0 &&
-                (mesh.layerMask & activeCamera.layerMask) !== 0 &&
+                (mesh.layerMask & this.activeCamera.layerMask) !== 0 &&
                 (this._skipFrustumClipping || mesh.alwaysSelectAsActiveMesh || mesh.isInFrustum(this._frustumPlanes))
             ) {
                 this._activeMeshes.push(mesh);
-                activeCamera._activeMeshes.push(mesh);
+                this.activeCamera._activeMeshes.push(mesh);
                 if (recordsEvaluation) {
                     this._renderingManager._recordRendered(meshToRender, this._activeMeshes.length - 1);
                 }
