@@ -1112,16 +1112,11 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
      */
     public setShape(body: PhysicsBody, shape: Nullable<PhysicsShape>): void {
         const shapeHandle = shape && shape._pluginData ? shape._pluginData : BigInt(0);
-        if (!(body.transformNode instanceof Mesh) || !body.transformNode._thinInstanceDataStorage?.matrixData) {
-            this._hknp.HP_Body_SetShape(body._pluginData.hpBodyId, shapeHandle);
-            this._internalUpdateMassProperties(body._pluginData);
-            return;
-        }
-        const m = body.transformNode;
-        const instancesCount = m._thinInstanceDataStorage?.instancesCount ?? 0;
-        for (let i = 0; i < instancesCount; i++) {
-            this._hknp.HP_Body_SetShape(body._pluginDataInstances[i].hpBodyId, shapeHandle);
-            this._internalUpdateMassProperties(body._pluginDataInstances[i]);
+        // What the body holds decides, not its node: the node's thin instances can change after the body is created
+        const pluginDatas = body._pluginDataInstances?.length ? body._pluginDataInstances : [body._pluginData];
+        for (const pluginData of pluginDatas) {
+            this._hknp.HP_Body_SetShape(pluginData.hpBodyId, shapeHandle);
+            this._internalUpdateMassProperties(pluginData);
         }
     }
 

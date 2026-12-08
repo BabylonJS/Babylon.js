@@ -1,4 +1,5 @@
 import { Vector3 } from "core/Maths/math.vector";
+import { Mesh } from "core/Meshes/mesh";
 import { type TransformNode } from "core/Meshes/transformNode";
 import { PhysicsPrestepType } from "core/Physics/v2/IPhysicsEnginePlugin";
 import { HavokPlugin } from "core/Physics/v2/Plugins/havokPlugin";
@@ -273,5 +274,34 @@ describe("HavokPlugin queries with no available world region", () => {
         expect(() => plugin.shapeCast({ ...baseQuery, ignoreBody } as unknown as IPhysicsShapeCastQuery, inputShapeResult, hitShapeResult)).not.toThrow();
         expect(inputShapeResult.hasHit).toBe(false);
         expect(hitShapeResult.hasHit).toBe(false);
+    });
+});
+
+describe("HavokPlugin setShape", () => {
+    const shape = { _pluginData: BigInt(7) } as any;
+
+    // a body over a mesh that has this many thin instances now, whatever it had when the body was created
+    function createBody(thinInstances: number, pluginData: any, pluginDataInstances: any[]): PhysicsBody {
+        const transformNode = Object.create(Mesh.prototype);
+        Object.defineProperty(transformNode, "_thinInstanceDataStorage", { value: { matrixData: new Float32Array(16 * thinInstances), instancesCount: thinInstances } });
+        return { transformNode, _pluginData: pluginData, _pluginDataInstances: pluginDataInstances } as any;
+    }
+
+    function setShape(body: PhysicsBody) {
+        const hknp = { HP_Body_SetShape: vi.fn() };
+        const plugin = Object.assign(Object.create(HavokPlugin.prototype), { _hknp: hknp, _internalUpdateMassProperties: vi.fn() }) as HavokPlugin;
+        plugin.setShape(body, shape);
+        return hknp.HP_Body_SetShape.mock.calls;
+    }
+
+    it("sets the shape of a body whose mesh got thin instances after the body was created", () => {
+        expect(setShape(createBody(2, { hpBodyId: BigInt(1) }, []))).toEqual([[BigInt(1), BigInt(7)]]);
+    });
+
+    it("sets the shape of the instances the body holds when its mesh got more thin instances", () => {
+        expect(setShape(createBody(3, undefined, [{ hpBodyId: BigInt(1) }, { hpBodyId: BigInt(2) }]))).toEqual([
+            [BigInt(1), BigInt(7)],
+            [BigInt(2), BigInt(7)],
+        ]);
     });
 });
