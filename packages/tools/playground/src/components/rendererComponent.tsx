@@ -326,7 +326,8 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     };
 
     private _canAutoRun() {
-        return !this.props.globalState.doNotRun && Utilities.ReadBoolFromStore("auto-run", true);
+        const { doNotRun, runtimeMode } = this.props.globalState;
+        return !doNotRun && (runtimeMode !== RuntimeMode.Editor || Utilities.ReadBoolFromStore("auto-run", true));
     }
 
     private _requestRun(request: RunRequest) {
@@ -400,19 +401,19 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
 
         this.props.globalState.onErrorObservable.notifyObservers(null);
 
-        const displayInspector = this._inspectorV2Token || this._scene?.debugLayer.isVisible();
-
         const webgpuPromise = WebGPUEngine ? WebGPUEngine.IsSupportedAsync : Promise.resolve(false);
         const webGPUSupported = await webgpuPromise;
 
-        await this._inspectorV2Token?.dispose();
-        this._inspectorV2Token = null;
-        // The preference can change while the renderer is waiting to read the editor contents.
+        // Recheck after the capability probe, before tearing down the current preview.
         if (runOptions?.automatic && !this._canAutoRun()) {
             this._activeRunAbortController = null;
             this._finishRun();
             return;
         }
+
+        const displayInspector = this._inspectorV2Token || this._scene?.debugLayer.isVisible();
+        await this._inspectorV2Token?.dispose();
+        this._inspectorV2Token = null;
 
         this._inspectableToken?.dispose();
         this._inspectableToken = null;

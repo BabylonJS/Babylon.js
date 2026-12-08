@@ -110,6 +110,44 @@ var createScene = function () {
     });
 }
 
+for (const view of ["frame", "full"]) {
+    test(`${view}.html ignores the editor Auto-run preference but honors ?norun`, async ({ page }) => {
+        test.slow();
+        await page.addInitScript(() => localStorage.setItem("auto-run", "false"));
+        await page.route("https://snippet.babylonjs.com/EMBEDOPTOUT/0", (route) =>
+            route.fulfill({
+                headers: { "access-control-allow-origin": "*" },
+                json: {
+                    jsonPayload: JSON.stringify({
+                        code: `var createScene = function () {
+    document.body.dataset.embedRan = "true";
+    return new BABYLON.Scene(engine);
+};`,
+                    }),
+                },
+            })
+        );
+
+        const embedUrl = new URL(url);
+        embedUrl.pathname = `${embedUrl.pathname.replace(/\/?$/, "/")}${view}.html`;
+        embedUrl.hash = "EMBEDOPTOUT#0";
+        const root = page.locator(`#pg-root-${view}`);
+        const waitRing = root.locator("#wait-ring");
+        const body = page.locator("body");
+
+        await page.goto(embedUrl.href, { waitUntil: "domcontentloaded" });
+        await expect(root).toBeVisible({ timeout: 30000 });
+        await expect(waitRing).toBeHidden({ timeout: 30000 });
+        await expect(body).toHaveAttribute("data-embed-ran", "true");
+
+        embedUrl.searchParams.set("norun", "");
+        await page.goto(embedUrl.href, { waitUntil: "domcontentloaded" });
+        await expect(root).toBeVisible({ timeout: 30000 });
+        await expect(waitRing).toBeHidden({ timeout: 30000 });
+        await expect(body).not.toHaveAttribute("data-embed-ran", "true");
+    });
+}
+
 test("Playground is loaded (Mobile)", async ({ page }) => {
     await page.goto(url, {
         waitUntil: "load",

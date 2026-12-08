@@ -23,7 +23,7 @@ vi.mock("@dev/core", async (importOriginal) => {
     };
 });
 
-import { Observable } from "@dev/core";
+import { Observable, WebGPUEngine } from "@dev/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RenderingComponent } from "../../src/components/rendererComponent";
 import { CreateTsCompilerClient } from "../../src/tools/monaco/ts/tsCompilerClient";
@@ -149,6 +149,29 @@ describe("RenderingComponent", () => {
             expect(run).toHaveBeenCalledOnce();
         } finally {
             firstRun.resolve();
+            renderer.componentWillUnmount();
+        }
+    });
+
+    it("keeps the Inspector open when Auto-run is turned off during the WebGPU probe", async () => {
+        const { state, firstRun, prepare, runQueueDrained, renderer } = createControlledRun();
+        const inspector = createInspectorToken();
+        (renderer as unknown as { _inspectorV2Token: typeof inspector })._inspectorV2Token = inspector;
+        const webgpuProbe = Promise.withResolvers<boolean>();
+        const probe = vi.spyOn(WebGPUEngine, "IsSupportedAsync", "get").mockReturnValue(webgpuProbe.promise);
+        firstRun.resolve();
+
+        try {
+            state.onEditorContentReadyObservable.notifyObservers();
+            expect(probe).toHaveBeenCalledOnce();
+            vi.mocked(Utilities.ReadBoolFromStore).mockReturnValue(false);
+            webgpuProbe.resolve(false);
+
+            await runQueueDrained.promise;
+            expect(inspector.dispose).not.toHaveBeenCalled();
+            expect(prepare).not.toHaveBeenCalled();
+        } finally {
+            webgpuProbe.resolve(false);
             renderer.componentWillUnmount();
         }
     });
