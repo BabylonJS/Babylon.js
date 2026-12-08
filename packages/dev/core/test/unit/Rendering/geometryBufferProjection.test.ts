@@ -4057,6 +4057,85 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("repacks a frozen batch on the next draw when a custom attribute serializer mutates floatingOriginOffset in place", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        const mutableOrigin = new Vector3(100, 0, 0);
+        vi.spyOn(scene, "floatingOriginOffset", "get").mockReturnValue(mutableOrigin);
+        try {
+            const camera = new FreeCamera("frozenOriginCam", new Vector3(0, 0, -5), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("frozenOriginSrc", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("frozenOriginMat", scene);
+            mesh.alwaysSelectAsActiveMesh = true;
+            mesh.position.set(110, 0, 0);
+            mesh.registerInstancedBuffer("customData", 4);
+            mesh.instancedBuffers.customData = new Color4(1, 1, 1, 1);
+
+            const inst = mesh.createInstance("frozenOriginInst");
+            inst.alwaysSelectAsActiveMesh = true;
+            inst.position.set(125, 0, 0);
+
+            let shiftOriginOnce = false;
+            inst.instancedBuffers.customData = {
+                toArray: (array: Float32Array, index: number) => {
+                    array[index] = 1;
+                    array[index + 1] = 0;
+                    array[index + 2] = 0;
+                    array[index + 3] = 1;
+                    if (shiftOriginOnce) {
+                        shiftOriginOnce = false;
+                        mutableOrigin.set(105, 0, 0);
+                    }
+                },
+            };
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            const uploadedWorldX: Array<{ srcX: number; instX: number }> = [];
+            const origUpdateDynamic = engine.updateDynamicVertexBuffer;
+            const ds = (mesh as any)._instanceDataStorage;
+            vi.spyOn(engine, "updateDynamicVertexBuffer").mockImplementation((vb, data: any, byteOffset?: number, byteLength?: number) => {
+                const storage = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+                if (storage?.instancesBuffer && vb === storage.instancesBuffer.getBuffer()) {
+                    uploadedWorldX.push({ srcX: data[12], instX: data[16 + 12] });
+                }
+                return origUpdateDynamic.call(engine, vb, data, byteOffset, byteLength);
+            });
+
+            // Freeze before Frame 1 so Frame 1 packs against origin 100 and mutates the live origin vector to 105 inside the serializer.
+            scene.freezeActiveMeshes();
+            expect(ds.isFrozen).toBe(true);
+            shiftOriginOnce = true;
+            scene.render();
+            const storage = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+            expect(storage.instancesData[12]).toBeCloseTo(10);
+            expect(storage.instancesData[16 + 12]).toBeCloseTo(25);
+            expect(storage._packedFloatingOriginX).toBe(100);
+
+            // Frame 2 (frozen): must detect origin changed (100 -> 105), repack, and upload matrices rebased to origin 105.
+            uploadedWorldX.length = 0;
+            scene.render();
+            expect(uploadedWorldX).toEqual([{ srcX: 5, instX: 20 }]);
+            expect(storage.instancesData[12]).toBeCloseTo(5);
+            expect(storage.instancesData[16 + 12]).toBeCloseTo(20);
+            expect(storage._packedFloatingOriginX).toBe(105);
+
+            // Frame 3 (frozen, steady state): origin matches 105, so no matrix upload occurs.
+            uploadedWorldX.length = 0;
+            scene.render();
+            expect(uploadedWorldX).toEqual([]);
+        } finally {
+            scene.unfreezeActiveMeshes();
+            scene.dispose();
+            engine.dispose();
+            vi.restoreAllMocks();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {

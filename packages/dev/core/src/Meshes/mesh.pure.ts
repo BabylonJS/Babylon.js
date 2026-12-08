@@ -2461,6 +2461,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         const renderSelf = batch.renderSelf[subMesh._id];
         const floatingOriginOffset = this._scene.floatingOriginOffset;
+        const packedOriginX = floatingOriginOffset.x;
+        const packedOriginY = floatingOriginOffset.y;
+        const packedOriginZ = floatingOriginOffset.z;
+        const packedInFrozenMode = instanceDataStorage.isFrozen;
+        const packedBatchRevision = instanceStorage._batchRevision;
         const trackPreviousMatrices = this._scene.needsPreviousWorldMatrices;
 
         const mainGpuBuffer = instanceStorage.instancesBuffer?.getBuffer();
@@ -2535,9 +2540,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
                     // Apply floatingOriginOffset to underlying data sent to buffer.
                     // Subtract from Float64 source to preserve precision at large coordinates.
-                    instanceStorage.instancesData[offset + 12] = worldM[12] - floatingOriginOffset.x;
-                    instanceStorage.instancesData[offset + 13] = worldM[13] - floatingOriginOffset.y;
-                    instanceStorage.instancesData[offset + 14] = worldM[14] - floatingOriginOffset.z;
+                    instanceStorage.instancesData[offset + 12] = worldM[12] - packedOriginX;
+                    instanceStorage.instancesData[offset + 13] = worldM[13] - packedOriginY;
+                    instanceStorage.instancesData[offset + 14] = worldM[14] - packedOriginZ;
 
                     offset += 16;
                     instancesCount++;
@@ -2664,9 +2669,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
                                 // Apply floatingOriginOffset to underlying data sent to buffer.
                                 // Subtract from Float64 source to preserve precision at large coordinates.
-                                instanceStorage.instancesData[offset + 12] = matrixM[12] - floatingOriginOffset.x;
-                                instanceStorage.instancesData[offset + 13] = matrixM[13] - floatingOriginOffset.y;
-                                instanceStorage.instancesData[offset + 14] = matrixM[14] - floatingOriginOffset.z;
+                                instanceStorage.instancesData[offset + 12] = matrixM[12] - packedOriginX;
+                                instanceStorage.instancesData[offset + 13] = matrixM[13] - packedOriginY;
+                                instanceStorage.instancesData[offset + 14] = matrixM[14] - packedOriginZ;
 
                                 offset += 16;
                                 instancesCount++;
@@ -2905,11 +2910,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 instanceStorage._packedRenderSelf = renderSelf;
                 instanceStorage._packedMasterMatrixFlag = renderSelf ? packedWorldUpdateFlag : -1;
                 instanceStorage._packedTransparentSorted = needsTransparentSort && packedMatchesBatch;
-                instanceStorage._packedFloatingOriginX = floatingOriginOffset.x;
-                instanceStorage._packedFloatingOriginY = floatingOriginOffset.y;
-                instanceStorage._packedFloatingOriginZ = floatingOriginOffset.z;
-                instanceStorage._packedInFrozenMode = instanceDataStorage.isFrozen;
-                instanceStorage._packedValidatedRevision = packedMatchesBatch ? instanceStorage._batchRevision : -1;
+                instanceStorage._packedFloatingOriginX = packedOriginX;
+                instanceStorage._packedFloatingOriginY = packedOriginY;
+                instanceStorage._packedFloatingOriginZ = packedOriginZ;
+                instanceStorage._packedInFrozenMode = packedInFrozenMode;
+                instanceStorage._packedValidatedRevision = packedMatchesBatch ? packedBatchRevision : -1;
                 instanceStorage._packedValidatedArray = packedMatchesBatch ? visibleInstances : null;
                 instanceStorage._packedCommitted = true;
 
