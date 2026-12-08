@@ -1,14 +1,8 @@
-interface IShaderCodeScan {
-    parenthesisDepth: number;
-    blockCommentDepth: number;
-    /** Where the line comment starts in the last scanned fragment, -1 if there is none */
-    lineCommentIndex: number;
-}
-
 /** @internal */
 export class ShaderCodeCursor {
     private _lines: string[] = [];
     private _comments = new Set<number>();
+    private _directives = new Set<number>();
     /** Block comments nest in WGSL, not in GLSL. To be set before the lines */
     nestedBlockComments = false;
     lineIndex: number;
@@ -17,9 +11,14 @@ export class ShaderCodeCursor {
         return this._lines[this.lineIndex];
     }
 
-    /** The current line is a line comment that followed code: text to write out, not to read */
+    /** The current line is all comment: text to write out, not to read */
     get currentLineIsComment(): boolean {
         return this._comments.has(this.lineIndex);
+    }
+
+    /** The current line has a "#" out of its comments */
+    get currentLineMayBeDirective(): boolean {
+        return this._directives.has(this.lineIndex);
     }
 
     get canRead(): boolean {
@@ -29,6 +28,7 @@ export class ShaderCodeCursor {
     set lines(value: string[]) {
         this._lines.length = 0;
         this._comments.clear();
+        this._directives.clear();
         let blockCommentDepth = 0;
 
         for (const line of value) {
@@ -38,100 +38,100 @@ export class ShaderCodeCursor {
             }
 
             // Block comments can span lines, so track them across every line
-            const startBlockCommentDepth = blockCommentDepth;
-            const lineScan: IShaderCodeScan = { parenthesisDepth: 0, blockCommentDepth: startBlockCommentDepth, lineCommentIndex: -1 };
-            this._scanCode(lineScan, line);
-            blockCommentDepth = lineScan.blockCommentDepth;
+            const startsInBlockComment = blockCommentDepth > 0;
+            const inComment: boolean[] = [];
+            blockCommentDepth = this._scanComments(line, blockCommentDepth, inComment);
 
-            // Prevent removing line break in macros.
-            if (line[0] === "#") {
-                this._lines.push(line);
+            // Prevent removing line break in macros, and do not split single line comments
+            if (!startsInBlockComment && (line[0] === "#" || line.trim().startsWith("//"))) {
+                this._pushLine(line, line);
                 continue;
             }
 
-            // Do not split single line comments
-            const trimmedLine = line.trim();
-
-            if (!trimmedLine) {
-                continue;
-            }
-
-            if (trimmedLine.startsWith("//")) {
-                this._lines.push(line);
-                continue;
-            }
-
-            // Work with semicolon in the line
-            const semicolonIndex = trimmedLine.indexOf(";");
-
-            if (semicolonIndex === -1) {
-                // No semicolon in the line
-                this._lines.push(trimmedLine);
-            } else if (semicolonIndex === trimmedLine.length - 1) {
-                // Single semicolon at the end of the line
-                // If trimmedLine == ";", we must not push, to be backward compatible with the old code!
-                if (trimmedLine.length > 1) {
-                    this._lines.push(trimmedLine);
-                }
-            } else {
-                // Semicolon in the middle of the line
-                const split = line.split(";");
-                // Parentheses are only counted in this line, so a kept semicolon always goes back right after the fragment it followed in the source.
-                const scan: IShaderCodeScan = { parenthesisDepth: 0, blockCommentDepth: startBlockCommentDepth, lineCommentIndex: -1 };
-
-                for (let index = 0; index < split.length; index++) {
-                    let subLine = split[index];
-                    this._scanCode(scan, subLine);
-
-                    if (scan.lineCommentIndex !== -1) {
-                        // The rest of the line is a comment: it goes in one piece, apart from the code before it
-                        const code = subLine.substring(0, scan.lineCommentIndex).trim();
-                        if (code) {
-                            this._lines.push(code);
-                        }
-                        this._comments.add(this._lines.length);
-                        this._lines.push([subLine.substring(scan.lineCommentIndex), ...split.slice(index + 1)].join(";").trim());
-                        break;
-                    }
-
-                    subLine = subLine.trim();
-
-                    if (!subLine) {
-                        // An empty statement inside parentheses belongs to a for loop header, as in "for (;;)":
-                        // keep its semicolon on the previous fragment of this line, or the header loses one.
-                        if (scan.parenthesisDepth > 0 && index !== split.length - 1) {
-                            this._lines[this._lines.length - 1] += ";";
-                        }
-                        continue;
-                    }
-
-                    this._lines.push(subLine + (index !== split.length - 1 ? ";" : ""));
-                }
-            }
+            this._pushStatements(line, inComment);
         }
     }
 
-    // Updates the parenthesis depth with a fragment of a line, skipping comments.
-    private _scanCode(scan: IShaderCodeScan, code: string): void {
-        for (let i = 0; i < code.length; i++) {
-            const char = code[i];
-            if (char === "/" && code[i + 1] === "*" && (scan.blockCommentDepth === 0 || this.nestedBlockComments)) {
-                scan.blockCommentDepth++;
-                i++;
-            } else if (scan.blockCommentDepth > 0) {
-                if (char === "*" && code[i + 1] === "/") {
-                    scan.blockCommentDepth--;
-                    i++;
+    // Splits a line after each semicolon of its code
+    private _pushStatements(line: string, inComment: boolean[]): void {
+        // Parentheses are only counted in this line, so a kept semicolon always goes back on a statement of it
+        let parenthesisDepth = 0;
+        let lastStatement = -1;
+        let start = 0;
+
+        for (let end = 0; end <= line.length; end++) {
+            const char = end === line.length ? "" : line[end];
+            if (char !== "" && (inComment[end] || char !== ";")) {
+                if (!inComment[end]) {
+                    parenthesisDepth = char === "(" ? parenthesisDepth + 1 : char === ")" ? Math.max(0, parenthesisDepth - 1) : parenthesisDepth;
                 }
-            } else if (char === "/" && code[i + 1] === "/") {
-                scan.lineCommentIndex = i;
-                return;
-            } else if (char === "(") {
-                scan.parenthesisDepth++;
-            } else if (char === ")") {
-                // A ")" closing a parenthesis opened on an earlier line ends that statement: start again from 0
-                scan.parenthesisDepth = Math.max(0, scan.parenthesisDepth - 1);
+                continue;
+            }
+
+            // What is only comment around the statement goes apart from it
+            let first = start;
+            while (first < end && (inComment[first] || line[first].trim() === "")) {
+                first++;
+            }
+            let last = end;
+            while (last > first && (inComment[last - 1] || line[last - 1].trim() === "")) {
+                last--;
+            }
+
+            this._pushComment(line.substring(start, first));
+            if (first < last) {
+                let code = "";
+                for (let i = first; i < last; i++) {
+                    code += inComment[i] ? "" : line[i];
+                }
+                lastStatement = this._lines.length;
+                this._pushLine(line.substring(first, last) + char, code);
+            } else if (char === ";" && parenthesisDepth > 0 && lastStatement !== -1) {
+                // An empty statement inside parentheses belongs to a for loop header, as in "for (;;)": keep its semicolon, or the header loses one
+                this._lines[lastStatement] += ";";
+            }
+            this._pushComment(line.substring(last, end));
+
+            start = end + 1;
+        }
+    }
+
+    private _pushLine(line: string, code: string): void {
+        if (code.includes("#")) {
+            this._directives.add(this._lines.length);
+        }
+        this._lines.push(line);
+    }
+
+    private _pushComment(text: string): void {
+        text = text.trim();
+        if (text) {
+            this._comments.add(this._lines.length);
+            this._lines.push(text);
+        }
+    }
+
+    // Tells which characters of a line are in a comment, from the depth of block comments it starts at. Returns the one it ends at
+    private _scanComments(line: string, blockCommentDepth: number, inComment: boolean[]): number {
+        for (let i = 0; i < line.length; i++) {
+            const pair = line.substring(i, i + 2);
+            if (pair === "/*" && (blockCommentDepth === 0 || this.nestedBlockComments)) {
+                blockCommentDepth++;
+                inComment[i] = inComment[++i] = true;
+            } else if (blockCommentDepth > 0) {
+                inComment[i] = true;
+                if (pair === "*/") {
+                    blockCommentDepth--;
+                    inComment[++i] = true;
+                }
+            } else if (pair === "//") {
+                inComment.length = line.length;
+                inComment.fill(true, i);
+                break;
+            } else {
+                inComment[i] = false;
             }
         }
+        return blockCommentDepth;
     }
 }

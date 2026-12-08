@@ -29,8 +29,8 @@ describe("ShaderCodeCursor", () => {
     });
 
     it("ignores parentheses in comments", () => {
-        expect(cursorLines("for (/* ) */;;) {")).toEqual(["for (/* ) */;;", ") {"]);
-        expect(cursorLines("float a = 1.0; /* ( */;; float b = 2.0;")).toEqual(["float a = 1.0;", "/* ( */;", "float b = 2.0;"]);
+        expect(cursorLines("for (/* ) */;;) {")).toEqual(["for (;;", "/* ) */", ") {"]);
+        expect(cursorLines("float a = 1.0; /* ( */;; float b = 2.0;")).toEqual(["float a = 1.0;", "/* ( */", "float b = 2.0;"]);
         expect(cursorLines("float a = f(1.0); // (;;")).toEqual(["float a = f(1.0);", "// (;;"]);
     });
 
@@ -45,7 +45,7 @@ describe("ShaderCodeCursor", () => {
     });
 
     it("keeps a for loop header that follows a block comment closed on this line", () => {
-        expect(cursorLines("/*\n * // */ for (;;) { break; }")).toEqual(["/*", "* // */ for (;;", ") { break;", "}"]);
+        expect(cursorLines("/*\n * // */ for (;;) { break; }")).toEqual(["/*", "* // */", "for (;;", ") { break;", "}"]);
     });
 
     it("still drops empty statements outside parentheses", () => {
@@ -62,6 +62,6 @@ describe("ShaderCodeCursor", () => {
     });
 
     it("does not read a line comment inside a block comment", () => {
-        expect(cursorLines("/* // */ a = 1; b = 2;")).toEqual(["/* // */ a = 1;", "b = 2;"]);
+        expect(cursorLines("/* // */ a = 1; b = 2;")).toEqual(["/* // */", "a = 1;", "b = 2;"]);
     });
 });
