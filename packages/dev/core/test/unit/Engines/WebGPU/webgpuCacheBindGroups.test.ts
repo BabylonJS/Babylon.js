@@ -192,6 +192,7 @@ describe("WebGPUCacheBindGroups", () => {
         const { cache, createBindGroup, layouts, shader } = createFixture();
         const view = { uniqueId: 1, underlyingResource: {} as GPUBuffer, capacity: 64 };
         const meshes = [0, 1, 2].map((i) => ({ uniqueId: 100 + i, underlyingResource: {} as GPUBuffer, capacity: 32 }));
+        const pipelineContext = { shaderProcessingContext: shader, bindGroupLayouts: [layouts] };
         // Draw contexts that become dirty once, as after a material change, and stay clean afterwards.
         const drawContexts = meshes.map((mesh) => {
             const drawContext = {
@@ -205,11 +206,7 @@ describe("WebGPUCacheBindGroups", () => {
         });
         const frame = () => {
             for (const drawContext of drawContexts) {
-                cache.getBindGroups(
-                    { shaderProcessingContext: shader, bindGroupLayouts: [layouts] } as never,
-                    drawContext as never,
-                    { textureState: 0, forceBindGroupCreation: false, isDirty: false } as never
-                );
+                cache.getBindGroups(pipelineContext as never, drawContext as never, { textureState: 0, forceBindGroupCreation: false, isDirty: false } as never);
             }
             cache.endFrame();
         };
@@ -233,6 +230,39 @@ describe("WebGPUCacheBindGroups", () => {
         expect(createBindGroup).not.toHaveBeenCalled();
         expect(lookup).not.toHaveBeenCalled();
         lookup.mockRestore();
+    });
+
+    it("does not reuse the bind groups of a clean draw context once its effect replaced its pipeline context with other bindings", () => {
+        // a fallback compiled after a compilation error found once the effect was drawn: the effect and its draw contexts stay the same
+        const { cache, createBindGroup, layouts, shader } = createFixture();
+        const view = { uniqueId: 1, underlyingResource: {} as GPUBuffer, capacity: 64 };
+        const mesh = { uniqueId: 2, underlyingResource: {} as GPUBuffer, capacity: 32 };
+        const drawContext = { buffers: { view, mesh }, dirty: true, isDirty: () => drawContext.dirty, resetIsDirty: () => (drawContext.dirty = false) };
+        const materialContext = { textureState: 0, forceBindGroupCreation: false, isDirty: false };
+        const failed = { shaderProcessingContext: shader, bindGroupLayouts: [layouts] };
+        // the fallback has no mesh binding
+        const fallbackLayouts = [{} as GPUBindGroupLayout];
+        const fallback = {
+            shaderProcessingContext: {
+                ...shader,
+                bufferNames: ["view"],
+                bindGroupLayoutEntries: [[{ binding: 0, buffer: {} }]],
+                bindGroupLayoutEntryInfo: [[{ name: "view" }]],
+                bindGroupEntries: [[{ binding: 0, resource: { buffer: view.underlyingResource, offset: 0, size: 64 } }]],
+            },
+            bindGroupLayouts: [fallbackLayouts],
+        };
+
+        const before = cache.getBindGroups(failed as never, drawContext as never, materialContext as never);
+        createBindGroup.mockClear();
+        const after = cache.getBindGroups(fallback as never, drawContext as never, materialContext as never);
+
+        expect(after).not.toBe(before);
+        expect(after).toHaveLength(1);
+        expect(createBindGroup).toHaveBeenCalledOnce();
+        expect(createBindGroup.mock.calls[0][0].layout).toBe(fallbackLayouts[0]);
+        // and the clean draw context keeps them for the next draws
+        expect(cache.getBindGroups(fallback as never, drawContext as never, materialContext as never)).toBe(after);
     });
 
     it("does not apply the single-buffer shortcut to empty or multi-entry groups", () => {

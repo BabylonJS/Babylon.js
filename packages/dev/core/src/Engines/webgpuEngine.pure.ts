@@ -5260,6 +5260,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         CopyInto(this._cacheRenderPipeline.colorFormats, draw.colorFormats);
         draw.depthFormat = this._depthTextureFormat;
         draw.pipeline = pipeline;
+        draw.pipelineContext = this._currentEffect!._pipelineContext as WebGPUPipelineContext;
         CopyInto(bindGroups, draw.bindGroups);
         draw.indexBuffer = indexBuffer ? indexBuffer.underlyingResource : null;
         draw.indexFormat = indexBuffer?.is32Bits ? WebGPUConstants.IndexFormat.Uint32 : WebGPUConstants.IndexFormat.Uint16;
@@ -5318,7 +5319,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             !WebGPUEngine._HasSameFormats(draw.colorFormats, this._cacheRenderPipeline.colorFormats) ||
             drawContext!.isDirty(materialContext.updateId) ||
             materialContext.isDirty ||
-            materialContext.forceBindGroupCreation
+            materialContext.forceBindGroupCreation ||
+            // the effect replaced its pipeline context since the draw was recorded (a fallback compiled after a compilation error)
+            draw.pipelineContext !== effect?._pipelineContext
         ) {
             return false;
         }

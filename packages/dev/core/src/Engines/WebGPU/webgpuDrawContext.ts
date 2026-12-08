@@ -25,6 +25,8 @@ export interface IWebGPURecordedDraw {
     /** the format of the depth attachment */
     depthFormat: GPUTextureFormat | undefined;
     pipeline: GPURenderPipeline;
+    /** the pipeline context of the effect the draw was recorded with, which a fallback can replace under the same effect */
+    pipelineContext: WebGPUPipelineContext;
     bindGroups: GPUBindGroup[];
     indexBuffer: Nullable<GPUBuffer>;
     indexFormat: GPUIndexFormat;
@@ -84,6 +86,12 @@ export class WebGPUDrawContext implements IDrawContext {
      * Cache of the bind groups. Will be reused for the next draw if isDirty==false (and materialContext.isDirty==false)
      */
     public bindGroups?: GPUBindGroup[];
+
+    /**
+     * @internal The pipeline context the bind groups were created for: an effect can replace its pipeline context (a fallback compiled
+     * after a compilation error), whose bindings can differ, without its draw contexts being reset
+     */
+    public _bindGroupsPipelineContext: Nullable<WebGPUPipelineContext> = null;
 
     /** @internal */
     public _recordedDraw?: IWebGPURecordedDraw;
@@ -239,6 +247,7 @@ export class WebGPUDrawContext implements IDrawContext {
         this._invalidateFastBundles();
         this._recordedDraw = undefined;
         this.bindGroups = undefined;
+        this._bindGroupsPipelineContext = null;
         this._vertexPullingEnabled = false;
     }
 
@@ -346,6 +355,7 @@ export class WebGPUDrawContext implements IDrawContext {
         this._invalidateFastBundles();
         this._recordedDraw = undefined;
         this.bindGroups = undefined;
+        this._bindGroupsPipelineContext = null;
         this.buffers = undefined as any;
         this._enableIndirectDraw = false;
     }
