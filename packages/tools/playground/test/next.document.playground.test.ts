@@ -12,6 +12,16 @@ const legacyUrl = new URL(`frame.html${snapshot}`, legacyBaseUrl.replace(/\/?$/,
 const nextUrl =
     process.env.PLAYGROUND_NEXT_URL ?? (process.env.PLAYGROUND_BASE_URL ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot : undefined);
 
+function RejectPreviewDraftWrites() {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+        if (key.startsWith("babylonjs:playground-next:v3:draft:")) {
+            throw new DOMException("Draft quota exceeded", "QuotaExceededError");
+        }
+        setItem.call(this, key, value);
+    };
+}
+
 test("Preview edits survive a reload without touching legacy revision storage", async ({ page }) => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
     await page.goto(nextUrl!);
@@ -101,15 +111,16 @@ test("Preview opens classic snippet links, protects edits and copies the loaded 
     await expect(share).toBeDisabled();
 });
 
-test("Classic fallback opens the saved V2 revision without preview edits", async ({ page }) => {
+test("Classic fallback opens the saved V2 revision and snapshot without losing unstored preview edits", async ({ page, context }) => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    await page.addInitScript(RejectPreviewDraftWrites);
     const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
     let snippetLoads = 0;
-    await page.route("https://snippet.babylonjs.com/CORPUS/7", async (route) => {
+    await context.route("https://snippet.babylonjs.com/CORPUS/7", async (route) => {
         snippetLoads++;
         await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
     });
-    await page.route("https://example.com/classic-core.js", (route) =>
+    await context.route("https://example.com/classic-core.js", (route) =>
         route.fulfill({
             contentType: "application/javascript",
             headers: { "Access-Control-Allow-Origin": "*" },
@@ -117,6 +128,9 @@ test("Classic fallback opens the saved V2 revision without preview edits", async
         })
     );
     const url = new URL(nextUrl!);
+    const selectedSnapshot = url.searchParams.get("snapshot") ?? "refs/heads/master";
+    url.searchParams.set("snapshot", selectedSnapshot);
+    url.searchParams.set("local-preview", "1");
     url.hash = "CORPUS#7";
     await page.goto(url.href);
     const editor = page.getByTestId("playground-next-monaco");
@@ -129,25 +143,32 @@ test("Classic fallback opens the saved V2 revision without preview edits", async
 
     const classic = page.getByRole("link", { name: "Classic", exact: true });
     await expect(classic).toHaveAttribute("href", /#CORPUS#7$/);
-    await classic.click();
-    await expect(page).toHaveURL(/#CORPUS#7$/);
-    const legacySource = page.locator("#monacoHost .view-lines");
+    const snapshotFramework = new URL(`/${selectedSnapshot}/babylon.js`, "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net");
+    const [classicPage, frameworkRequest] = await Promise.all([
+        page.waitForEvent("popup"),
+        context.waitForEvent("request", {
+            predicate: (request) => {
+                const requested = new URL(request.url());
+                return requested.origin === snapshotFramework.origin && requested.pathname === snapshotFramework.pathname;
+            },
+        }),
+        classic.click(),
+    ]);
+    const legacySource = classicPage.locator("#monacoHost .view-lines");
     await expect(legacySource).toContainText("bare-esm", { timeout: 30000 });
     await expect(legacySource).not.toContainText("previewOnlyEdit");
+    const destination = new URL(classicPage.url());
+    expect(destination.hash).toBe("#CORPUS#7");
+    expect([...destination.searchParams]).toEqual([["snapshot", selectedSnapshot]]);
+    expect(frameworkRequest.frame().page()).toBe(classicPage);
     expect(snippetLoads).toBe(2);
+    await expect(page).toHaveURL(url.href);
+    await expect(editor.locator(".view-lines")).toContainText("previewOnlyEdit");
 });
 
 test("Preview asks before discarding edits when local draft storage fails", async ({ page }) => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
-    await page.addInitScript(() => {
-        const setItem = Storage.prototype.setItem;
-        Storage.prototype.setItem = function (key, value) {
-            if (key.startsWith("babylonjs:playground-next:v3:draft:")) {
-                throw new DOMException("Draft quota exceeded", "QuotaExceededError");
-            }
-            setItem.call(this, key, value);
-        };
-    });
+    await page.addInitScript(RejectPreviewDraftWrites);
     await page.route("https://snippet.babylonjs.com/FIRST/0", async (route) => {
         const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
         await route.fulfill({ json: { ...metadata, jsonPayload: payload } });

@@ -159,19 +159,23 @@ export const WorkspaceIdentity: FunctionComponent<WorkspaceIdentityProps> = (pro
  * @param props The document service supplying the saved revision, if any.
  * @returns The link to the current Playground.
  */
-export const CurrentPlaygroundLink: FunctionComponent<WorkspaceIdentityProps> = ({ documentService }) => {
+export const CurrentPlaygroundLink: FunctionComponent<WorkspaceIdentityProps> = (props) => {
+    const { documentService } = props;
     const savedHash = useObservableState(() => {
         const { origin } = documentService;
         return origin.kind === "snippet" && origin.legacyFormat ? `#${origin.id}#${origin.revision}` : "";
     }, documentService.onChanged);
+    const snapshot = new URLSearchParams(location.search).get("snapshot");
+    // The legacy bootstrap uses the raw query value as a CDN path.
+    const snapshotQuery = snapshot ? `?snapshot=${snapshot.split("/").map(encodeURIComponent).join("/")}` : "";
 
     return (
         <Link
-            url={`${CurrentPlaygroundUrl}${savedHash}`}
-            target="current"
+            url={`${CurrentPlaygroundUrl}${snapshotQuery}${savedHash}`}
+            target={savedHash ? "new" : "current"}
             size="small"
             value="Classic"
-            title={savedHash ? "Open the saved revision in the current Playground (local edits stay in the preview)" : "Open the current Playground"}
+            title={savedHash ? "Open the saved revision in a new tab (local edits stay in the preview)" : "Open the current Playground"}
         />
     );
 };
