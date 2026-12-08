@@ -14,6 +14,7 @@ import { Texture } from "core/Materials/Textures/texture";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
 import { Logger } from "core/Misc/logger";
 import { Tools } from "core/Misc/tools";
+import { Constants } from "core/Engines/constants";
 import { type IAccessor, type ICamera, type IKHRMaterialsSpecular, type IMaterial } from "babylonjs-gltf2interface";
 import { GLTF2Export, type IExportOptions } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
@@ -1354,6 +1355,39 @@ describe("glTF exporter", () => {
             );
         });
 
+        it("exports for occlusion the metallic-roughness map it already wrote when an extension gives that map another image", async () => {
+            const packed = createMap("packed");
+            material.baseMetalnessTexture = packed;
+            material.specularRoughnessTexture = packed;
+            material._useMetallicFromMetallicTextureBlue = true;
+            material._useRoughnessFromMetallicTextureGreen = true;
+            material.ambientOcclusionTexture = packed;
+            GLTFExporter.RegisterExtension("test_replacing_texture_hook", () => ({
+                name: "test_replacing_texture_hook",
+                enabled: true,
+                required: false,
+                wasUsed: false,
+                dispose: () => {},
+                postExportTexture: (_context, _info, texture) => {
+                    if (texture === packed && packed.url === "packed.png") {
+                        // An image with no bytes the export can write as they are, so it would have to be read back.
+                        packed.updateURL("packed.gif");
+                    }
+                },
+            }));
+
+            try {
+                const { gltf, imageBytes } = await exportGltfAsync();
+
+                const exported = (gltf.materials as IMaterial[])[0];
+                expect(packed.url).toBe("packed.gif");
+                expect(exported.occlusionTexture?.index).toBe(exported.pbrMetallicRoughness!.metallicRoughnessTexture!.index);
+                expect(imageBytes).toEqual([twoPixelRgbaPng]);
+            } finally {
+                GLTFExporter.UnregisterExtension("test_replacing_texture_hook");
+            }
+        });
+
         it("exports one glTF texture for a WEBP metallic-roughness map that holds occlusion", async () => {
             const packed = createMap("packed", "image/webp");
             const occlusion = packed.clone();
@@ -1520,7 +1554,7 @@ describe("glTF exporter", () => {
             const map = createEngineMap("map");
             const internalTexture = map.getInternalTexture()!;
             // Read as a texture read back by rendering it, as a compressed one, which needs the given scene.
-            vi.spyOn(GLTFMaterialExporter.prototype as unknown as Record<string, () => Promise<boolean>>, "_mustRenderToReadAsync").mockResolvedValue(true);
+            vi.spyOn(GLTFMaterialExporter.prototype as unknown as Record<string, () => boolean>, "_mustRenderToRead").mockReturnValue(true);
             const references = internalTexture._references;
             const readbackScene = new Scene(testScene.scene.getEngine());
             vi.spyOn(BaseTexture.prototype, "readPixels").mockImplementation(function (this: BaseTexture, ...args: unknown[]) {
@@ -1557,6 +1591,35 @@ describe("glTF exporter", () => {
             await exportWithGraphAsync(graphResolving(weight, [weight], []));
 
             expect(readers).toEqual([weight]);
+        });
+
+        it("settles the export when a compressed map created with an engine is disposed as its read back for a graph begins", async () => {
+            // A map with no image bytes, so the exporter reads it back.
+            const weight = RawTexture.CreateRGBATexture(new Uint8Array([255, 0, 0, 64, 0, 255, 0, 192]), 2, 1, testScene.scene.getEngine()) as unknown as Texture;
+            weight.name = "weight";
+            // Loaded, and compressed, so the map is read back by rendering it in the scene of the material.
+            weight.getInternalTexture()!.isReady = true;
+            weight.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5;
+            material.specularWeightTexture = weight;
+            // Past the check that leaves out a map a NullEngine would have to read back.
+            vi.spyOn(GLTFMaterialExporter.prototype, "_canWriteImageWithoutReadbackAsync").mockResolvedValue(true);
+            const prototype = GLTFMaterialExporter.prototype as unknown as Record<string, (...args: unknown[]) => Promise<Uint8Array>>;
+            const readTextureAsync = prototype._readTextureAsync;
+            vi.spyOn(prototype, "_readTextureAsync").mockImplementation(function (this: unknown, texture: unknown, ...rest: unknown[]) {
+                // Disposed once the read has begun, before it resumes.
+                if (texture === weight) {
+                    queueMicrotask(() => weight.dispose());
+                }
+                return readTextureAsync.call(this, texture, ...rest);
+            });
+
+            const exported = exportWithGraphAsync(graphResolving(weight, [weight], [])).then(
+                () => "settled",
+                () => "settled"
+            );
+            const pending = new Promise((resolve) => setTimeout(() => resolve("pending"), 2000));
+
+            expect(await Promise.race([exported, pending])).toBe("settled");
         });
 
         it("writes the image it checked when the map is given an image of another type while the check loads it", async () => {

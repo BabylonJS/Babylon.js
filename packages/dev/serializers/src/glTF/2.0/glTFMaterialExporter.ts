@@ -1101,10 +1101,13 @@ export class GLTFMaterialExporter {
                         } else {
                             // An OpenPBR occlusion map that a metallic-roughness texture exported as it is does not hold
                             // is left out on a NullEngine, which cannot read it back, when its image cannot be written as it is.
+                            // A texture already exported as it is, as the metallic-roughness texture can be, is reused
+                            // whatever image it has been given since.
                             if (
                                 babylonPBRMaterial instanceof OpenPBRMaterial &&
                                 metallicRoughnessTexture &&
                                 babylonPBRMaterial.getScene().getEngine() instanceof NullEngine &&
+                                !this._textureMap.has(ambientTexture.uniqueId ?? ambientTexture) &&
                                 !(await this._canWriteImageWithoutReadbackAsync(ambientTexture, new AbortController().signal))
                             ) {
                                 Tools.Warn(
@@ -1410,7 +1413,20 @@ export class GLTFMaterialExporter {
      */
     private async _readTextureAsync(babylonTexture: BaseTexture, applyGammaCorrection: boolean, scene?: Scene): Promise<Uint8Array> {
         const internalTexture = babylonTexture.getInternalTexture();
-        if (babylonTexture.getScene() || !scene || !internalTexture || !(await this._mustRenderToReadAsync(babylonTexture))) {
+        if (babylonTexture.getScene() || !scene || !internalTexture) {
+            return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
+        }
+        // Its format is known once it is loaded. Disposing it while it loads ends the wait, but it can also be disposed,
+        // or given another internal texture, after it loads and before the read resumes.
+        if (!babylonTexture.isReady()) {
+            await WhenTextureReadyAsync(babylonTexture);
+            if (babylonTexture.getInternalTexture() !== internalTexture) {
+                throw new Error(`Texture ${babylonTexture.name} was disposed or given another internal texture while waiting for it to load.`);
+            }
+        }
+        // Decided, and the internal texture held, before anything yields, so that the read does not wait on, or read
+        // through, a texture disposed meanwhile.
+        if (!this._mustRenderToRead(babylonTexture)) {
             return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
         }
         // The texture reading it holds a reference of its own, so that disposing it, here or with the scene while it
@@ -1426,14 +1442,12 @@ export class GLTFMaterialExporter {
     }
 
     /**
-     * Gets whether a texture is read back by rendering it, which needs a scene, rather than read directly: whether it
-     * is compressed or 3D, as GetTextureDataAsync decides for a read of the whole texture.
-     * @param babylonTexture The texture
+     * Gets whether a loaded texture is read back by rendering it, which needs a scene, rather than read directly:
+     * whether it is compressed or 3D, as GetTextureDataAsync decides for a read of the whole texture.
+     * @param babylonTexture The texture, loaded
      * @returns Whether the texture is read back by rendering it
      */
-    private async _mustRenderToReadAsync(babylonTexture: BaseTexture): Promise<boolean> {
-        // Its format is known once it is loaded.
-        await WhenTextureReadyAsync(babylonTexture);
+    private _mustRenderToRead(babylonTexture: BaseTexture): boolean {
         return babylonTexture.is3D || !!babylonTexture.getInternalTexture()?.is3D || _IsCompressedTextureFormat(babylonTexture.textureFormat);
     }
 
