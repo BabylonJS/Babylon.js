@@ -435,6 +435,12 @@ export class GLTFExporter {
 
         this._babylonScene = babylonScene;
 
+        const sampleInterval = options?.animationSampleRate;
+        const hasValidSampleInterval = sampleInterval !== undefined && Number.isFinite(sampleInterval) && sampleInterval > 0;
+        if (sampleInterval !== undefined && !hasValidSampleInterval) {
+            Tools.Warn("Invalid glTF animationSampleRate; using the default interval of 1 / 60 seconds.");
+        }
+
         this._options = {
             shouldExportNode: () => true,
             shouldExportAnimation: () => true,
@@ -446,7 +452,7 @@ export class GLTFExporter {
             meshCompressionMethod: "None",
             khrInteractivity: undefined,
             ...options,
-            animationSampleRate: options?.animationSampleRate ?? 1 / 60,
+            animationSampleRate: hasValidSampleInterval ? sampleInterval : 1 / 60,
         };
 
         this._loadExtensions();

@@ -112,7 +112,7 @@ export interface IExportOptions {
     metadataSelector?(metadata: any): any;
 
     /**
-     * The interval in seconds between samples when baking animation curves. Must be finite and positive. Defaults to 1 / 60.
+     * The interval in seconds between samples when baking animation curves. Defaults to 1 / 60.
      */
     animationSampleRate?: number;
 

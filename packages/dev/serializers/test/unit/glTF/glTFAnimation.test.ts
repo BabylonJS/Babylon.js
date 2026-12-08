@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Animation } from "core/Animations/animation";
 import { AnimationGroup } from "core/Animations/animationGroup";
-import { QuadraticEase } from "core/Animations/easing";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
 import { type IAccessor, type IAnimationChannelTarget, type IAnimationSampler } from "babylonjs-gltf2interface";
@@ -97,40 +96,10 @@ describe("glTF Exporter - animations", () => {
     });
 
     it.each([
-        { label: "default", sampleInterval: undefined, expectedTimes: Array.from({ length: 61 }, (_, i) => i / 60) },
-        { label: "custom", sampleInterval: 0.3, expectedTimes: [0, 0.3, 0.6, 0.9, 1] },
-    ])("bakes an eased translation at the $label interval in seconds", async ({ sampleInterval, expectedTimes }) => {
-        const node = new TransformNode("animated", testScene.scene);
-        const animation = new Animation("move", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
-        const easing = new QuadraticEase();
-        animation.setKeys([
-            { frame: 0, value: Vector3.Zero(), easingFunction: sampleInterval === undefined ? undefined : easing },
-            { frame: 60, value: Vector3.One() },
-        ]);
-        if (sampleInterval === undefined) {
-            animation.setEasingFunction(easing);
-            node.animations.push(animation);
-        } else {
-            const group = new AnimationGroup("group", testScene.scene);
-            group.addTargetedAnimation(animation, node);
-        }
-
-        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: sampleInterval });
-        const sampler = gltf.animations?.[0]?.samplers[0];
-        if (!sampler) {
-            throw new Error("Expected an exported animation sampler");
-        }
-
-        expect(sampler.interpolation).toBe("LINEAR");
-        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual(expectedTimes.map(Math.fround));
-        const expectedValues = expectedTimes.flatMap((time) => {
-            const value = Math.fround(time * time);
-            return [-value, value, value];
-        });
-        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual(expectedValues);
-    });
-
-    it("bakes Euler rotation into quaternions at the default interval regardless of source frame rate", async () => {
+        { interval: undefined, times: Array.from({ length: 61 }, (_, i) => i / 60) },
+        { interval: 0.3, times: [0, 0.3, 0.6, 0.9, 1] },
+        ...[0, -1, NaN, Infinity].map((interval) => ({ interval, times: Array.from({ length: 61 }, (_, i) => i / 60) })),
+    ])("bakes Euler rotation into quaternions with animationSampleRate=$interval", async ({ interval, times }) => {
         testScene.scene.useRightHandedSystem = true;
         const node = new TransformNode("animated", testScene.scene);
         const endRotation = new Vector3(1, 2, 0);
@@ -141,7 +110,7 @@ describe("glTF Exporter - animations", () => {
         ]);
         node.animations.push(animation);
 
-        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene);
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: interval });
         const exportedAnimation = gltf.animations?.[0];
         if (!exportedAnimation) {
             throw new Error("Expected an exported animation");
@@ -152,9 +121,11 @@ describe("glTF Exporter - animations", () => {
         const outputs = ReadAccessor(gltf, bin, sampler.output);
 
         expect(channel.target.path).toBe("rotation");
-        expect(inputs).toEqual(Array.from({ length: 61 }, (_, i) => Math.fround(i / 60)));
+        expect(inputs).toEqual(times.map(Math.fround));
         expect(outputs).toHaveLength(inputs.length * 4);
-        expect(outputs.slice(30 * 4, 31 * 4)).toEqual(Quaternion.FromEulerVector(endRotation.scale(0.5)).asArray().map(Math.fround));
+        const intermediateIndex = Math.floor(times.length / 2);
+        const expectedRotation = Quaternion.FromEulerVector(endRotation.scale(times[intermediateIndex])).asArray().map(Math.fround);
+        expect(outputs.slice(intermediateIndex * 4, (intermediateIndex + 1) * 4)).toEqual(expectedRotation);
     });
 
     // https://forum.babylonjs.com/t/the-function-call-is-missing-parameter-shouldexportanimation/55466
@@ -220,15 +191,23 @@ describe("glTF Exporter - animations", () => {
         }
     });
 
-    it("rejects a zero sampling interval instead of stalling animation baking", async () => {
+    it("preserves an Euler rotation hold before the first moving segment", async () => {
+        testScene.scene.useRightHandedSystem = true;
         const node = new TransformNode("animated", testScene.scene);
         const animation = new Animation("rotate", "rotation", 30, Animation.ANIMATIONTYPE_VECTOR3);
         animation.setKeys([
             { frame: 0, value: Vector3.Zero() },
+            { frame: 15, value: Vector3.Zero() },
             { frame: 30, value: Vector3.One() },
         ]);
         node.animations.push(animation);
 
-        await expect(ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0 })).rejects.toThrow(/animationSampleRate/);
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.25 });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported animation sampler");
+        }
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.25, 0.5, 0.75, 1]);
+        expect(ReadAccessor(gltf, bin, sampler.output).slice(0, 12)).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
     });
 });

@@ -127,7 +127,7 @@ export class _GLTFAnimation {
             const inputs: number[] = [];
             const outputs: number[][] = [];
             const keyFrames = animation.getKeys();
-            const { interpolationType, shouldBakeAnimation } = _GLTFAnimation._DeduceInterpolation(animation, animationChannelTargetPath, useQuaternion);
+            const { interpolationType, shouldBakeAnimation } = _GLTFAnimation._DeduceInterpolation(keyFrames, animationChannelTargetPath, useQuaternion);
 
             if (shouldBakeAnimation) {
                 _GLTFAnimation._CreateBakedAnimation(babylonTransformNode, animation, animationChannelTargetPath, animationSampleRate, inputs, outputs, useQuaternion);
@@ -674,9 +674,6 @@ export class _GLTFAnimation {
     ) {
         const fps = animation.framePerSecond;
         const frameStep = sampleInterval * fps;
-        if (!(sampleInterval > 0) || !(frameStep > 0) || !Number.isFinite(frameStep)) {
-            throw new RangeError("Cannot bake glTF animation: animationSampleRate and the animation frame rate must produce a finite positive frame step.");
-        }
         const quaternionCache = Quaternion.Identity();
         const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode };
         const keyFrames = animation.getKeys();
@@ -904,12 +901,12 @@ export class _GLTFAnimation {
     /**
      * @internal
      * Determine the interpolation based on the key frames
-     * @param animation
+     * @param keyFrames
      * @param animationChannelTargetPath
      * @param useQuaternion
      */
     private static _DeduceInterpolation(
-        animation: Animation,
+        keyFrames: IAnimationKey[],
         animationChannelTargetPath: AnimationChannelTargetPath,
         useQuaternion: boolean
     ): { interpolationType: AnimationSamplerInterpolation; shouldBakeAnimation: boolean } {
@@ -921,15 +918,8 @@ export class _GLTFAnimation {
             return { interpolationType: AnimationSamplerInterpolation.LINEAR, shouldBakeAnimation: true };
         }
 
-        const keyFrames = animation.getKeys();
-        // Morph-target weights are interleaved across targets before export, not stored as a single interpolable curve.
-        const canBakeEasing = animationChannelTargetPath !== AnimationChannelTargetPath.WEIGHTS;
-        const easingFunction = animation.getEasingFunction();
         for (let i = 0, length = keyFrames.length; i < length; ++i) {
             key = keyFrames[i];
-            if (canBakeEasing && i + 1 < length && key.interpolation !== AnimationKeyInterpolation.STEP && (key.easingFunction || easingFunction)) {
-                return { interpolationType: AnimationSamplerInterpolation.LINEAR, shouldBakeAnimation: true };
-            }
             if (key.inTangent || key.outTangent) {
                 if (interpolationType) {
                     if (interpolationType !== AnimationSamplerInterpolation.CUBICSPLINE) {
