@@ -8,7 +8,6 @@ import { EngineStore } from "core/Engines/engineStore";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
 import { type Effect } from "core/Materials/effect.pure";
 import { Deferred } from "core/Misc/deferred";
-import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable.pure";
 
 // A shader module that compiles without messages

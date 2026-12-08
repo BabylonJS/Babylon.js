@@ -861,13 +861,50 @@ void main() {
         const effect = createEffect();
         await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
         const failed = effect.getPipelineContext();
+        const uniqueId = effect.uniqueId;
         await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
 
         expect(effect.defines).not.toContain("#define OPTIONAL");
         expect(effect.isReady()).toBe(true);
         expect(effect.getPipelineContext()).not.toBe(failed);
         expect(deletePipelineContext).toHaveBeenCalledWith(failed);
+        expect(deletePipelineContext.mock.calls.filter(([context]) => context === failed)).toHaveLength(1);
+        // the render pipelines cached for the effect (by its unique id) were created with the failed modules
+        expect(effect.uniqueId).not.toBe(uniqueId);
     });
+
+    it("keeps the context that failed after it was compiled while no fallback replaces it, as frozen materials still bind it", async () => {
+        failAfterCompiled("FRAGMENT SHADER ERROR: unsupported optional feature");
+        const onError = vi.fn();
+        engine.onEffectErrorObservable.add(onError);
+        let pendingFallback!: () => void;
+        // the fallback prepares its sources again asynchronously
+        vi.spyOn(fallbacks, "_prepareSourcesAgain").mockImplementation((effect: Effect) => {
+            pendingFallback = () => effect._prepareEffect();
+            return true;
+        });
+
+        const effect = createEffect();
+        const failed = effect.getPipelineContext();
+        // the fallback variant fails before it is compiled
+        const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("Fallback variant failed");
+        });
+        await vi.waitFor(() => expect(pendingFallback).toBeDefined());
+        vi.spyOn(failed!, "isReady", "get").mockReturnValue(false);
+
+        // while the sources of the fallback are prepared
+        expect(effect.getPipelineContext()).toBe(failed);
+        expect(effect.isReady()).toBe(false);
+
+        pendingFallback();
+
+        expect(prepare).toHaveBeenCalledTimes(2);
+        expect(effect.getPipelineContext()).toBe(failed);
+        expect(effect.isReady()).toBe(false);
+        expect(effect.allFallbacksProcessed()).toBe(true);
+    });
+
     it("does not complete the compilation of an effect force-disposed (releaseEffects) while its pipeline context is prepared", async () => {
         const complete = prepareAsynchronously((onReady) => onReady());
         const onCompiled = vi.fn();
