@@ -609,10 +609,20 @@ export class EffectWrapper {
         let isCreatingEffect = true;
         // Only allocated when a callback actually runs while the effect is created
         let callbacksWhileCreating: Nullable<(() => void)[]> = null;
+        // Each explicit updateEffect call registers its own callbacks independently (no requester deduplication).
+        // Lifetime cancellation is checked per wrapper: a disposed wrapper suppresses all its pending callbacks.
+        const isWrapperDisposed = () => this._isDisposed;
         const onEffectCompiled = userOnCompiled
             ? function (this: unknown, effect: Effect) {
+                  if (isWrapperDisposed()) {
+                      return;
+                  }
                   if (isCreatingEffect) {
-                      (callbacksWhileCreating ??= []).push(() => userOnCompiled.call(this, effect));
+                      (callbacksWhileCreating ??= []).push(() => {
+                          if (!isWrapperDisposed()) {
+                              userOnCompiled.call(this, effect);
+                          }
+                      });
                   } else {
                       userOnCompiled.call(this, effect);
                   }
@@ -620,8 +630,15 @@ export class EffectWrapper {
             : null;
         const onEffectError = userOnError
             ? function (this: unknown, effect: Effect, errors: string) {
+                  if (isWrapperDisposed()) {
+                      return;
+                  }
                   if (isCreatingEffect) {
-                      (callbacksWhileCreating ??= []).push(() => userOnError.call(this, effect, errors));
+                      (callbacksWhileCreating ??= []).push(() => {
+                          if (!isWrapperDisposed()) {
+                              userOnError.call(this, effect, errors);
+                          }
+                      });
                   } else {
                       userOnError.call(this, effect, errors);
                   }
@@ -641,8 +658,6 @@ export class EffectWrapper {
                     fallbacks: null,
                     onCompiled: onEffectCompiled,
                     onError: onEffectError,
-                    // The wrapper cancels the request of its callbacks when it is disposed while the effect compiles (see DrawWrapper.dispose)
-                    requester: this._drawWrapper,
                     indexParameters: indexParameters || this.options.indexParameters,
                     processCodeAfterIncludes: customShaderCodeProcessing?.processCodeAfterIncludes
                         ? (shaderType: string, code: string) => customShaderCodeProcessing.processCodeAfterIncludes!(this.name, shaderType, code)
@@ -757,6 +772,7 @@ export class EffectWrapper {
     private static _PendingReleases = /*#__PURE__*/ new WeakMap<Effect, number>();
 
     private _updateEffectId = 0;
+    private _isDisposed = false;
 
     /**
      * Binds the data to the effect.
@@ -781,6 +797,7 @@ export class EffectWrapper {
             this._onContextRestoredObserver = null;
         }
         this.onEffectCreatedObservable.clear();
+        this._isDisposed = true;
         this._drawWrapper.dispose(true);
     }
 }

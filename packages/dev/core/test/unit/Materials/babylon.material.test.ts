@@ -172,5 +172,39 @@ describe("Babylon Material", function () {
 
             scene.dispose();
         });
+
+        it("waits for the new variant when diffuseTexture changes while the first compile is pending", async () => {
+            const scene = new Scene(subject);
+            const mesh = MeshBuilder.CreateBox("mesh", { size: 1 }, scene);
+            const material = new StandardMaterial("material", scene);
+            const onCompiled = vi.fn();
+            // Hold the first compilation so that forceCompilation polls several times
+            const prepare = subject._preparePipelineContextAsync.bind(subject);
+            let firstCompile: (() => void) | undefined;
+            vi.spyOn(subject, "_preparePipelineContextAsync").mockImplementationOnce((...args) => {
+                firstCompile = () => prepare(...args);
+            });
+            const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh");
+
+            material.forceCompilation(mesh, (mat) => onCompiled(mat));
+            await vi.waitFor(() => expect(firstCompile).toBeDefined());
+
+            // Change a shader-affecting property while the first compile is held: pointsCloud changes the defines
+            // without depending on texture readiness
+            material.pointsCloud = true;
+
+            // Release the first compile — forceCompilation must not resolve with the non-pointsCloud variant
+            firstCompile!();
+            // Give forceCompilation time to poll again and pick up the pointsCloud variant
+            await vi.waitFor(() => expect(onCompiled).toHaveBeenCalledOnce());
+
+            // The last isReadyForSubMesh call that resolved forceCompilation must have used the pointsCloud defines
+            const lastCall = isReadyForSubMesh.mock.calls[isReadyForSubMesh.mock.calls.length - 1];
+            const tempSubMesh = lastCall[1] as { effect: { defines: string } };
+            expect(tempSubMesh.effect.defines.indexOf("POINTSIZE")).toBeGreaterThan(-1);
+            expect(onCompiled).toHaveBeenCalledExactlyOnceWith(material);
+
+            scene.dispose();
+        });
     });
 });

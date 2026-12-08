@@ -420,13 +420,6 @@ export class Effect implements IDisposable {
             this.defines = options.defines;
             this.onError = options.onError;
             this.onCompiled = options.onCompiled;
-            const requester = options.requester;
-            if (requester) {
-                this._creator = new WeakSet([requester]);
-                // Like a lookup in the engine cache, the selection of a new effect supersedes the pending request of the requester for a
-                // cached effect (see _getFromCache), which the effect does not take over: it calls the callbacks it is created with itself
-                requester._pendingEffect = null;
-            }
             this._fallbacks = options.fallbacks;
             this._indexParameters = options.indexParameters;
             this._transformFeedbackVaryings = options.transformFeedbackVaryings || null;
@@ -446,6 +439,16 @@ export class Effect implements IDisposable {
             extraInitializationsAsync = options.extraInitializationsAsync;
 
             cachedPipeline = options.existingPipelineContext;
+
+            // Cancellation committed after all option reads that can throw synchronously: if one throws, the effect is
+            // not created and the previous waiter keeps its callback (see _getFromCache)
+            const requester = options.requester;
+            if (requester) {
+                this._creator = new WeakSet([requester]);
+                // Like a lookup in the engine cache, the selection of a new effect supersedes the pending request of the requester for a
+                // cached effect (see _getFromCache), which the effect does not take over: it calls the callbacks it is created with itself
+                requester._pendingEffect = null;
+            }
         } else {
             this._engine = <AbstractEngine>engine;
             this.defines = defines == null ? "" : defines;

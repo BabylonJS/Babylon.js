@@ -1937,6 +1937,10 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                     tempSubMesh ??= new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
                     if (tempSubMesh.materialDefines) {
                         tempSubMesh.materialDefines._renderId = -1;
+                        // The temporary submesh is not in mesh.subMeshes, so markAsDirty never reaches its defines.
+                        // Refresh the define state so that property changes between polls (like diffuseTexture) are
+                        // picked up without losing the stable requester.
+                        tempSubMesh.materialDefines.markAllAsDirty();
                     }
                     if (!this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances)) {
                         if (tempSubMesh.effect && tempSubMesh.effect.getCompilationError() && tempSubMesh.effect.allFallbacksProcessed()) {

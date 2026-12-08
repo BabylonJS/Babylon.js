@@ -443,6 +443,78 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expect(fourthOnCompiled).not.toHaveBeenCalled();
     });
 
+    it("calls both callbacks when the same live wrapper updates to the same cached shader twice while it is compiling", async () => {
+        Object.assign(engine, { createEffect });
+        Effect.RegisterShader("cacheHitWrapper", shaders.fragmentSource, shaders.vertexSource);
+        try {
+            const createWrapper = (onCompiled: (effect: Effect) => void) =>
+                new EffectWrapper({
+                    engine,
+                    name: "wrapper",
+                    vertexShader: "cacheHitWrapper",
+                    fragmentShader: "cacheHitWrapper",
+                    useShaderStore: true,
+                    onCompiled,
+                    extraInitializationsAsync: deferCompilation,
+                });
+            const initialOnCompiled = vi.fn();
+            const secondOnCompiled = vi.fn();
+            const thirdOnCompiled = vi.fn();
+
+            const wrapper = createWrapper(initialOnCompiled);
+            // A second wrapper keeps the effect alive through its reference
+            const keeper = createWrapper(vi.fn());
+            const effect = wrapper.effect;
+            expect(keeper.effect).toBe(effect);
+            expect(effect.isReady()).toBe(false);
+
+            wrapper.updateEffect(null, null, null, undefined, secondOnCompiled);
+            wrapper.updateEffect(null, null, null, undefined, thirdOnCompiled);
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            expect(secondOnCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+            expect(thirdOnCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+            keeper.dispose();
+        } finally {
+            delete Effect.ShadersStore["cacheHitWrapperPixelShader"];
+            delete Effect.ShadersStore["cacheHitWrapperVertexShader"];
+        }
+    });
+
+    it("calls both callbacks when the same live wrapper updates to the same cached shader twice after it is ready", async () => {
+        Object.assign(engine, { createEffect });
+        Effect.RegisterShader("cacheHitWrapper", shaders.fragmentSource, shaders.vertexSource);
+        try {
+            const createWrapper = (onCompiled: (effect: Effect) => void) =>
+                new EffectWrapper({
+                    engine,
+                    name: "wrapper",
+                    vertexShader: "cacheHitWrapper",
+                    fragmentShader: "cacheHitWrapper",
+                    useShaderStore: true,
+                    onCompiled,
+                    extraInitializationsAsync: deferCompilation,
+                });
+            const initialOnCompiled = vi.fn();
+            const wrapper = createWrapper(initialOnCompiled);
+            const keeper = createWrapper(vi.fn());
+            const effect = wrapper.effect;
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            const firstOnCompiled = vi.fn();
+            const secondOnCompiled = vi.fn();
+            wrapper.updateEffect(null, null, null, undefined, firstOnCompiled);
+            wrapper.updateEffect(null, null, null, undefined, secondOnCompiled);
+
+            expect(firstOnCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+            expect(secondOnCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+            keeper.dispose();
+        } finally {
+            delete Effect.ShadersStore["cacheHitWrapperPixelShader"];
+            delete Effect.ShadersStore["cacheHitWrapperVertexShader"];
+        }
+    });
+
     it("does not call the callback of an effect wrapper disposed while the effect it got from the engine cache is compiling", async () => {
         // The effect wrappers look their effect up in the engine
         Object.assign(engine, { createEffect });
@@ -528,6 +600,41 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
 
         expect(onError).toHaveBeenCalledExactlyOnceWith(uncached, uncached.getCompilationError());
         expect(onCompiled).not.toHaveBeenCalled();
+    });
+
+    it("still calls the original pending callback when the replacement miss throws synchronously on its options", async () => {
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        // The original effect is a cache miss (the first creation)
+        const original = createWithOptions();
+        expect(original.isReady()).toBe(false);
+
+        // The requester waits for the original through a cache hit
+        createWithOptions({ onCompiled, onError, requester });
+        expect(requester._pendingEffect).toBe(original);
+
+        // A replacement miss whose options.fallbacks throws: the cancellation in the constructor must not have cleared the callback
+        const failure = new Error("Fallbacks getter throws");
+        const throwingOptions: IEffectCreationOptions = {
+            ...baseOptions(),
+            defines: "#define REPLACEMENT",
+            onCompiled: vi.fn(),
+            onError: vi.fn(),
+            requester,
+        };
+        Object.defineProperty(throwingOptions, "fallbacks", {
+            get: () => {
+                throw failure;
+            },
+        });
+        expect(() => createEffect.call(engine, shaders, throwingOptions, engine)).toThrow(failure);
+
+        // The original callback must still fire: the cancellation must not have taken effect
+        await vi.waitFor(() => expect(original.isReady()).toBe(true));
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(original);
+        expect(onError).not.toHaveBeenCalled();
     });
 
     it("does not call a request that an earlier one cancels while the readiness check of its lookup completes the compilation", async () => {
