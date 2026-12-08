@@ -20,7 +20,7 @@ import { type DeepImmutable, type Nullable } from "core/types";
 import { Color3 } from "core/Maths/math.color";
 import { Scalar } from "core/Maths/math.scalar";
 import { Tools } from "core/Misc/tools";
-import { GetTextureDataAsync, TextureTools, WhenTextureReadyAsync } from "core/Misc/textureTools";
+import { _IsCompressedTextureFormat, GetTextureDataAsync, TextureTools, WhenTextureReadyAsync } from "core/Misc/textureTools";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { Texture } from "core/Materials/Textures/texture";
@@ -244,6 +244,9 @@ export class GLTFMaterialExporter {
 
     // Images exported from cached image files, keyed alike
     private _cachedFileImages = new Map<string, Promise<number>>();
+
+    // Images that the export as stored drew from compressed texels and wrote as PNG, both of which keep alpha
+    private _alphaPreservingImages = new Set<number>();
 
     constructor(private readonly _exporter: GLTFExporter) {}
 
@@ -1332,6 +1335,15 @@ export class GLTFMaterialExporter {
             return "changed";
         }
         if (imageFile === null) {
+            // glTF reads a texture that it does not read as sRGB color data, the specular weight, from alpha, so the image that
+            // another slot drew from the same source with its alpha serves for it, without drawing it again
+            const drawnImage = asSRGB ? null : await this._getAlphaPreservingImageAsync(babylonTexture);
+            if (drawnImage === "changed") {
+                return "changed";
+            }
+            if (drawnImage !== null) {
+                return { index: drawnImage, asStored: true };
+            }
             const reason = error?.message ?? "a NullEngine cannot read it back";
             Tools.Warn(`Texture "${babylonTexture.name}" is not exported, since ${reason}, and it has no cached image file to export as stored.`);
             return "omitted";
@@ -1340,6 +1352,29 @@ export class GLTFMaterialExporter {
             this._warnExportedAsStored(babylonTexture, error);
         }
         return { index: imageFile, asStored: true };
+    }
+
+    /**
+     * Gets the image that the export as stored of another slot drew from a texture's current source, keeping its alpha.
+     * @param babylonTexture the texture
+     * @returns the image index, null if there is none, or "changed" if the texture's image was replaced meanwhile
+     */
+    private async _getAlphaPreservingImageAsync(babylonTexture: BaseTexture): Promise<Nullable<number> | "changed"> {
+        const internalTexture = babylonTexture.getInternalTexture();
+        const imageIndexPromise = internalTexture ? this._internalTextureToImage[internalTexture.uniqueId]?.[(babylonTexture as Texture).mimeType ?? "none"] : undefined;
+        if (imageIndexPromise === undefined) {
+            return null;
+        }
+        let imageIndex: number;
+        try {
+            imageIndex = await imageIndexPromise;
+        } catch {
+            return null;
+        }
+        if (babylonTexture.getInternalTexture() !== internalTexture) {
+            return "changed";
+        }
+        return this._alphaPreservingImages.has(imageIndex) ? imageIndex : null;
     }
 
     /**
@@ -1467,7 +1502,16 @@ export class GLTFMaterialExporter {
                 const pixels = await GetTextureDataAsync(babylonTexture);
                 const imageData = await EncodeImageAsync(pixels, size.width, size.height, mimeType);
 
-                return await this._exportImageAsync(babylonTexture.name, imageData);
+                const imageIndex = await this._exportImageAsync(babylonTexture.name, imageData);
+                // GetTextureDataAsync reads compressed texels by drawing them into an RGBA target, which keeps their alpha
+                if (
+                    mimeType === ImageMimeType.PNG &&
+                    babylonTexture.getInternalTexture()?.uniqueId === internalTextureUniqueId &&
+                    _IsCompressedTextureFormat(babylonTexture.textureFormat)
+                ) {
+                    this._alphaPreservingImages.add(imageIndex);
+                }
+                return imageIndex;
             })();
 
             internalTextureToImage[internalTextureUniqueId][requestedMimeType] = imageIndexPromise;

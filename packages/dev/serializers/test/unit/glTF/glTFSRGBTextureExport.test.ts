@@ -20,6 +20,7 @@ import { GLTF2Export } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import { RegisterKHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
 import { EncodeImageAsync } from "core/Misc/dumpTools";
+import { GetTextureDataAsync } from "core/Misc/textureTools";
 import { EncodeLinearRGBAsSRGB, GetUnreadableTexelsReason, ReadTexelsAsSRGBAsync, StoresSRGB } from "serializers/exportImageUtils";
 import { CreateMockWebGL2Canvas } from "../../../../core/test/unit/Engines/mockWebGL2Canvas";
 
@@ -29,6 +30,15 @@ vi.mock("core/Misc/dumpTools", async (importOriginal) => {
     return {
         ...original,
         EncodeImageAsync: vi.fn(async (pixels: Uint8Array) => new Blob([pixels.slice()], { type: "image/png" })),
+    };
+});
+
+// The export as stored reads compressed texels by drawing them, which needs a GPU, so a test that exports them gives the texels drawn.
+vi.mock("core/Misc/textureTools", async (importOriginal) => {
+    const original = await importOriginal<typeof import("core/Misc/textureTools")>();
+    return {
+        ...original,
+        GetTextureDataAsync: vi.fn(original.GetTextureDataAsync),
     };
 });
 
@@ -945,5 +955,37 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         const image = gltf.images![source];
         expect(image.uri).toBe("weight.ktx2");
         expect(Array.from(new Uint8Array(await (files[image.uri!] as Blob).arrayBuffer()))).toEqual(Array.from(ktx2));
+    });
+
+    it("reuses the image that the emissive slot drew from a shared DXT5 texture for the specular weight, with its alpha", async () => {
+        const material = createMaterial("specular", createTexture("color", linearTexels, true));
+        // A DXT5 texture loaded from a KTX1 file, which glTF cannot store, so the emissive slot draws it into an RGBA image.
+        const shared = new Texture("shared.ktx", scene, { invertY: false });
+        shared.name = "shared";
+        shared.gammaSpace = false;
+        shared.getInternalTexture()!._buffer = new Uint8Array(16);
+        makeReadable(shared);
+        shared.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5;
+        material.emissiveTexture = shared;
+        material.metallicReflectanceTexture = shared;
+        // The RGBA texels the draw reads, whose alpha differs from texel to texel
+        const drawn = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
+        const draw = vi.mocked(GetTextureDataAsync);
+        draw.mockClear();
+        draw.mockImplementationOnce(async () => new Uint8Array(drawn));
+        const warn = vi.spyOn(Logger, "Warn");
+        try {
+            const { gltf, specular, imageTexelsAsync } = await exportAsync();
+
+            // The texture is drawn once, for the emissive slot, whose image the weight shares.
+            expect(draw).toHaveBeenCalledTimes(1);
+            expect(specular(material).weight).toBe(gltf.materials![0].emissiveTexture!.index);
+            expect(gltf.images).toHaveLength(2);
+            const texels = await imageTexelsAsync(specular(material).weight);
+            expect(texels.filter((_, i) => i % 4 === 3)).toEqual([40, 80, 120, 160]);
+            expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("is not exported"));
+        } finally {
+            warn.mockRestore();
+        }
     });
 });
