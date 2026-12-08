@@ -304,4 +304,19 @@ describe("HavokPlugin setShape", () => {
             [BigInt(2), BigInt(7)],
         ]);
     });
+
+    it("sets the shape of a body that kept its own Havok body when it gained instances, each with its mass", () => {
+        const calls: string[] = [];
+        const plugin = Object.assign(Object.create(HavokPlugin.prototype), {
+            _hknp: { HP_Body_SetShape: (id: bigint) => calls.push(`shape ${id}`) },
+            _internalUpdateMassProperties: (pluginData: any) => calls.push(`mass ${pluginData.hpBodyId}`),
+        }) as HavokPlugin;
+        plugin.setShape(createBody(0, { hpBodyId: BigInt(1) }, [{ hpBodyId: BigInt(2) }, { hpBodyId: BigInt(3) }]), shape);
+        expect(calls).toEqual(["shape 1", "mass 1", "shape 2", "mass 2", "shape 3", "mass 3"]);
+    });
+
+    it("does nothing for a body that holds no Havok body", () => {
+        expect(setShape(createBody(0, undefined, []))).toEqual([]);
+        expect(setShape(createBody(2, null, []))).toEqual([]);
+    });
 });
