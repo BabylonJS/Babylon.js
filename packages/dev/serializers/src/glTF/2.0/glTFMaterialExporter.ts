@@ -1499,12 +1499,18 @@ export class GLTFMaterialExporter {
 
                 const mimeType = this._getImageMimeType(babylonTexture);
                 const size = babylonTexture.getSize();
+                // GetTextureDataAsync reads compressed texels by drawing them into an RGBA target without blending, which writes their alpha
+                // only while the engine writes color. Renderers that disable color writes enable them again before they return, so color
+                // writes that are enabled both before and after the readback were enabled for its draw.
+                const engine = babylonTexture.getInternalTexture()!.getEngine();
+                const colorWrite = _IsCompressedTextureFormat(babylonTexture.textureFormat) && engine.getColorWrite();
                 const pixels = await GetTextureDataAsync(babylonTexture);
+                const wroteAlpha = colorWrite && engine.getColorWrite();
                 const imageData = await EncodeImageAsync(pixels, size.width, size.height, mimeType);
 
                 const imageIndex = await this._exportImageAsync(babylonTexture.name, imageData);
-                // GetTextureDataAsync reads compressed texels by drawing them into an RGBA target, which keeps their alpha
                 if (
+                    wroteAlpha &&
                     mimeType === ImageMimeType.PNG &&
                     babylonTexture.getInternalTexture()?.uniqueId === internalTextureUniqueId &&
                     _IsCompressedTextureFormat(babylonTexture.textureFormat)
