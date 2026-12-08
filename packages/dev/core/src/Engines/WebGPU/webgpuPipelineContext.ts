@@ -36,6 +36,11 @@ export class WebGPUPipelineContext implements IPipelineContext {
 
     public stages: Nullable<IWebGPURenderPipelineStageDescriptor>;
 
+    /**
+     * True when a module of the stages failed to compile, which is only known once they compiled (see WebGPUEngine._preparePipelineContextAsync)
+     */
+    public compilationFailed = false;
+
     // The field is indexed by textureState. See @WebGPUMaterialContext.textureState for more information.
     public bindGroupLayouts: { [textureState: number]: GPUBindGroupLayout[] } = {};
 
@@ -53,7 +58,7 @@ export class WebGPUPipelineContext implements IPipelineContext {
     }
 
     public get isReady(): boolean {
-        if (this.stages) {
+        if (this.stages && !this.compilationFailed) {
             return true;
         }
 
