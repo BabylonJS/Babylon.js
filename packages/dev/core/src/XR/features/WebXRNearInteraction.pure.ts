@@ -962,6 +962,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         const hadPress = controllerData.downTriggered;
         const hadHover = controllerData.hoverPointerActive;
         if (!hadPress && !hadHover) {
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
             return;
         }
         const press = controllerData.activePress;
@@ -972,6 +973,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         controllerData.hoverPointerActive = false;
         const shouldCancelPress = hadPress && (!press || this._scene._inputManager._isSimulatedPressCurrent(controllerData.id, press));
         if (!shouldCancelPress && !hadHover) {
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
             return;
         }
         if (controllerData.xrController) {
@@ -999,6 +1001,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             }
         } finally {
             this._retiringControllersByPointerId.delete(controllerData.id);
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
         }
         if (failure) {
             throw failure.error;
@@ -1104,7 +1107,11 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
      */
     private _releaseDetachedPress(controllerData: ControllerData) {
         // Detached by code run by one of its pointer events: the event first reaches its remaining observers (see _sendPointerEvent)
-        if (controllerData.dispatching || (!controllerData.downTriggered && !controllerData.hoverPointerActive)) {
+        if (controllerData.dispatching) {
+            return;
+        }
+        if (!controllerData.downTriggered && !controllerData.hoverPointerActive) {
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
             return;
         }
         const sessionManager = this._xrSessionManager;

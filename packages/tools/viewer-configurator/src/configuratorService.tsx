@@ -3,12 +3,12 @@ import { type IShellService, ShellServiceIdentity } from "shared-ui-components/m
 
 import { QuestionCircleRegular } from "@fluentui/react-icons";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
+import { BabylonLogo } from "shared-ui-components/fluent/icons";
 import { Button } from "shared-ui-components/fluent/primitives/button";
 import { useCallback } from "react";
 
 import { type IViewerService, ViewerServiceIdentity } from "./viewerService";
 import { Configurator } from "./components/configurator/configurator";
-import { BabylonLogo } from "./components/icons";
 
 export const ConfiguratorServiceDefinition: ServiceDefinition<[], [IShellService, IViewerService]> = {
     friendlyName: "Configurator Service",

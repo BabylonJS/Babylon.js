@@ -173,7 +173,10 @@ export class NodeRenderGraphBaseShadowGeneratorBlock extends NodeRenderGraphBloc
         this._frameGraphTask.enableSoftTransparentShadow = value;
     }
 
-    /** If this is true, use the opacity texture's alpha channel for transparent shadows instead of the diffuse one */
+    /**
+     * If this is true, use the opacity texture for transparent shadows instead of the diffuse one.
+     * See {@link ShadowGenerator.useOpacityTextureForTransparentShadow} for the texture and channel each material uses.
+     */
     @editableInPropertyPage("Use opacity texture for transparent shadows", PropertyTypeForEdition.Boolean, "PROPERTIES")
     public get useOpacityTextureForTransparentShadow() {
         return this._frameGraphTask.useOpacityTextureForTransparentShadow;

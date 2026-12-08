@@ -701,4 +701,91 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         far.dispose();
         appTarget.dispose();
     });
+
+    it("does not leave a mesh hovered when onPrePointerObservable detaches far selection on the controller's first move", async () => {
+        const { end } = await startSession();
+        const { input } = createInput("first-move-detach-input");
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const xrPointerId: number = (far as any)._controllers["first-move-detach-input"].id;
+        expect((scene._inputManager as any)._simulatedHovers.has(xrPointerId)).toBe(false);
+
+        let detached = false;
+        const preObserver = scene.onPrePointerObservable.add((pi) => {
+            if (pi.type === PointerEventTypes.POINTERMOVE && pi.event.pointerId === xrPointerId && !detached) {
+                detached = true;
+                far.detach();
+            }
+        });
+
+        frame();
+
+        expect(detached).toBe(true);
+        expect((scene._inputManager as any)._meshUnderPointerId[xrPointerId]).toBeUndefined();
+        expect((scene._inputManager as any)._simulatedHovers.has(xrPointerId)).toBe(false);
+        expect((sessionManager as any)._sessionPointerIds.has(xrPointerId)).toBe(false);
+
+        scene.onPrePointerObservable.remove(preObserver);
+        end();
+        far.dispose();
+    });
+
+    it("unregisters transient XR pointer ids once their detach cleanup finishes while retaining ids with pending cleanup", async () => {
+        const { end } = await startSession();
+        const xrInput = {
+            controllers: [] as any[],
+            xrCamera: {},
+            onControllerAddedObservable: new Observable<any>(),
+            onControllerRemovedObservable: new Observable<any>(),
+            _onControllerDisposedObservable: new Observable<any>(),
+            _controllerBeingRemoved: null,
+        } as any;
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput,
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+
+        // Repeated transient inputs without held presses must not accumulate in _sessionPointerIds
+        for (let i = 0; i < 10; i++) {
+            const { input } = createInput(`transient-idle-${i}`);
+            xrInput.controllers.push(input);
+            xrInput.onControllerAddedObservable.notifyObservers(input);
+            const id: number = (far as any)._controllers[`transient-idle-${i}`].id;
+            expect((sessionManager as any)._sessionPointerIds.has(id)).toBe(true);
+
+            frame();
+            xrInput.controllers.pop();
+            xrInput.onControllerRemovedObservable.notifyObservers(input);
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            expect((sessionManager as any)._sessionPointerIds.has(id)).toBe(false);
+        }
+        expect((sessionManager as any)._sessionPointerIds.size).toBe(0);
+
+        // A transient input removed while holding a press outside an XR frame retains its id until the deferred frame cleanup runs
+        const { input: heldInput, trigger: heldTrigger } = createInput("transient-held");
+        xrInput.controllers.push(heldInput);
+        xrInput.onControllerAddedObservable.notifyObservers(heldInput);
+        const heldId: number = (far as any)._controllers["transient-held"].id;
+        frame();
+        heldTrigger(true);
+        expect((far as any)._controllers["transient-held"].pointerDownTriggered).toBe(true);
+        xrInput.controllers.pop();
+        xrInput.onControllerRemovedObservable.notifyObservers(heldInput);
+        expect((sessionManager as any)._sessionPointerIds.has(heldId)).toBe(true);
+
+        frame();
+        expect((sessionManager as any)._sessionPointerIds.has(heldId)).toBe(false);
+        expect((sessionManager as any)._sessionPointerIds.size).toBe(0);
+
+        end();
+        far.dispose();
+    });
 });

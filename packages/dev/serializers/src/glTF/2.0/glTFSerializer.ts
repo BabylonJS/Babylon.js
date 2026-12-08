@@ -4,6 +4,7 @@ import { type Animation } from "core/Animations/animation";
 import { type AnimationGroup } from "core/Animations/animationGroup";
 import { type Camera } from "core/Cameras/camera";
 import { type Material } from "core/Materials/material";
+import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { type IKHRInteractivity } from "babylonjs-gltf2interface";
 import { type GLTFData } from "./glTFData";
 import { GLTFExporter } from "./glTFExporter";
@@ -83,6 +84,25 @@ export interface IKHRInteractivityExportProvider {
      * @returns canonical KHR_interactivity extension payload
      */
     build(context: IKHRInteractivityExportContext): IKHRInteractivity;
+    /**
+     * Gets the materials the graphs reference, before the export. Each of them is exported as one glTF material that
+     * every primitive using it shares, so that the graph reaches all of them: an OpenPBR specular map that only some of
+     * them can sample, as the others lack its UV set, is exported but not bound to the material, with a warning. Any
+     * other material with such a map is exported as a glTF material for the primitives that can sample it and a copy
+     * without it for the others, and has no single glTF material to reference. When the provider cannot tell which
+     * materials the graphs reference, it returns undefined, or does not implement this, and every material counts as
+     * referenced.
+     * @returns the referenced Babylon materials, or undefined when the provider cannot tell
+     */
+    getReferencedMaterials?(): readonly Material[] | undefined;
+    /**
+     * Gets the textures the graphs reference, as textures, images or samplers, before the export. An OpenPBR specular
+     * map that is exported as a baked copy is also exported as it is when the graphs may reference it, so that they
+     * resolve the map itself. When the provider cannot tell which textures the graphs reference, it returns undefined,
+     * or does not implement this, and every texture counts as referenced.
+     * @returns the referenced Babylon textures, or undefined when the provider cannot tell
+     */
+    getReferencedTextures?(): readonly BaseTexture[] | undefined;
 }
 
 /**
@@ -118,6 +138,12 @@ export interface IExportOptions {
 
     /**
      * Begin serialization without waiting for the scene to be ready. Defaults to false.
+     *
+     * A blocking texture that failed to load with a load error (loadingError) does not keep its material from being
+     * ready. A video texture whose video fails to load reports no load error, so while a material uses it as a blocking
+     * texture, the scene is never ready and an export that waits for it never starts. Make such a texture nonblocking
+     * (`isBlocking = false`) for the export to start, and fail for an OpenPBR specular map whose video fails to load
+     * (KHR_materials_specular).
      */
     exportWithoutWaitingForScene?: boolean;
 
@@ -151,6 +177,31 @@ export interface IExportOptions {
 }
 
 /**
+ * Generates an export, then disposes the exporter, which releases what the extensions made for it, also when the
+ * export fails. A failure to dispose is logged, with the name of the extension, and a log callback that throws is
+ * ignored. When the export fails, its error is kept; when it succeeds, the first failure to dispose fails it with what
+ * the extension threw, once every extension is disposed.
+ * @param exporter The exporter
+ * @param generateAsync Generates the export
+ * @returns The exported data
+ */
+async function GenerateAndDisposeAsync(exporter: GLTFExporter, generateAsync: () => Promise<GLTFData>): Promise<GLTFData> {
+    let data: GLTFData;
+    try {
+        data = await generateAsync();
+    } catch (error) {
+        exporter.dispose();
+        throw error;
+    }
+    const failures = exporter._disposeExtensions();
+    if (failures.length) {
+        // Reject with what the extension threw, as the logged message names the extension.
+        throw failures[0].error;
+    }
+    return data;
+}
+
+/**
  * Class for generating glTF data from a Babylon scene.
  */
 export class GLTF2Export {
@@ -167,10 +218,7 @@ export class GLTF2Export {
         }
 
         const exporter = new GLTFExporter(scene, options);
-        const data = await exporter.generateGLTFAsync(fileName.replace(/\.[^/.]+$/, ""));
-        exporter.dispose();
-
-        return data;
+        return await GenerateAndDisposeAsync(exporter, async () => await exporter.generateGLTFAsync(fileName.replace(/\.[^/.]+$/, "")));
     }
 
     /**
@@ -186,9 +234,6 @@ export class GLTF2Export {
         }
 
         const exporter = new GLTFExporter(scene, options);
-        const data = await exporter.generateGLBAsync(fileName.replace(/\.[^/.]+$/, ""));
-        exporter.dispose();
-
-        return data;
+        return await GenerateAndDisposeAsync(exporter, async () => await exporter.generateGLBAsync(fileName.replace(/\.[^/.]+$/, "")));
     }
 }

@@ -1134,6 +1134,9 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 }
             }
             const pointerId = (pi.event as IPointerEvent).pointerId || this._defaultMousePointerId;
+            if (pi.type === PointerEventTypes.POINTERMOVE && (scene._inputManager?._getSupersededActiveMoveStartGeneration?.(pointerId) ?? -1) !== -1) {
+                return;
+            }
             if (pi.type === PointerEventTypes.POINTERUP && (pi.event as IPointerEvent)._pressCanceled) {
                 // Not picked again at the scene's pointer coordinates, which may be another pointer's by now: the pointer lets
                 // go of this texture without a click, and its pointer up reaches the scene's observers unless this texture
@@ -1321,6 +1324,9 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             }
 
             const pointerId = (pi.event as IPointerEvent).pointerId || this._defaultMousePointerId;
+            if (pi.type === PointerEventTypes.POINTERMOVE && (scene._inputManager?._getSupersededActiveMoveStartGeneration?.(pointerId) ?? -1) !== -1) {
+                return;
+            }
             if (pi.type === PointerEventTypes.POINTERUP && (pi.event as IPointerEvent)._pressCanceled) {
                 // Not picked on the mesh, wherever its ray is: the pointer lets go of this texture without a click
                 this._releaseCanceledPointer(pointerId, pi);

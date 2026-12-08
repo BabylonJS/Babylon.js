@@ -19,7 +19,7 @@ export class Utilities {
         const script = document.createElement("script");
         script.setAttribute("type", "text/javascript");
 
-        script.innerHTML = `try {${code};}
+        script.textContent = `try {${code};}
         catch(e) {
             handleException(e);
         }`;

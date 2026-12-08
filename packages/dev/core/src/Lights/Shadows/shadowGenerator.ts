@@ -728,16 +728,19 @@ export class ShadowGenerator implements IShadowGenerator {
 
     /**
      * Enables or disables shadows with varying strength based on the transparency
-     * When it is enabled, the strength of the shadow is taken equal to mesh.visibility
-     * If you enabled an alpha texture on your material, the alpha value red from the texture is also combined to compute the strength:
-     *          mesh.visibility * alphaTexture.a
-     * The texture used is the diffuse by default, but it can be set to the opacity by setting useOpacityTextureForTransparentShadow
+     * When it is enabled, the strength of the shadow is taken equal to mesh.visibility * material.alpha
+     * If you enabled an alpha texture on your material, the alpha value read from the texture is also combined to compute the strength:
+     *          mesh.visibility * material.alpha * textureAlpha
+     * See useOpacityTextureForTransparentShadow for the texture and channel the alpha is read from.
      * Note that by definition transparencyShadow must be set to true for enableSoftTransparentShadow to work!
      */
     public enableSoftTransparentShadow: boolean = false;
 
     /**
-     * If this is true, use the opacity texture's alpha channel for transparent shadows instead of the diffuse one
+     * If this is true, use the opacity texture's alpha channel for transparent shadows instead of the diffuse one.
+     * For an OpenPBR material, the opacity texture is the geometry opacity texture, and the shadow reads its red channel.
+     * This option only applies while an OpenPBR material blends without alpha testing: when it alpha tests, the shadow
+     * map alpha tests the texture and channel of the material's own alpha test, regardless of this option.
      */
     public useOpacityTextureForTransparentShadow: boolean = false;
 
@@ -892,6 +895,11 @@ export class ShadowGenerator implements IShadowGenerator {
     protected _sceneUBOs: UniformBuffer[];
     protected _currentSceneUBO: UniformBuffer;
     protected _opacityTexture: Nullable<BaseTexture>;
+    // Whether the shadow map alpha tests _opacityTexture as the material's own alpha test: in its channel, times the
+    // material's alpha test factor (see Material._alphaTestsAllPassesAlike())
+    private _usesMaterialAlphaTest = false;
+    // Whether the shadow map reads the alpha of _opacityTexture from its red channel (see Material._getRedChannelAlphaTestTexture())
+    private _alphaFromRed = false;
 
     /**
      * @internal
@@ -1153,7 +1161,7 @@ export class ShadowGenerator implements IShadowGenerator {
 
                 const isTransparent = material.needAlphaBlendingForMesh(renderingMesh);
 
-                isReady = this.isReady(subMesh, hardwareInstancedRendering, isTransparent) && isReady;
+                isReady = (this.isReady(subMesh, hardwareInstancedRendering, isTransparent) || this._isLeftOutOfShadowMap(subMesh)) && isReady;
             }
 
             return isReady;
@@ -1524,10 +1532,15 @@ export class ShadowGenerator implements IShadowGenerator {
             effect.setFloat2("depthValuesSM", this.getLight().getDepthMinZ(camera), this.getLight().getDepthMinZ(camera) + this.getLight().getDepthMaxZ(camera));
 
             if (isTransparent && this.enableSoftTransparentShadow) {
-                effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, this._opacityTexture?.getAlphaFromRGB ? 1 : 0);
+                // A material's own alpha test, or a texture whose red channel holds the alpha, keeps its channel rather than the luminance
+                const alphaFromRGB = !!this._opacityTexture?.getAlphaFromRGB && !this._usesMaterialAlphaTest && !this._alphaFromRed;
+                effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, alphaFromRGB ? 1 : 0);
             }
 
+            // a buffer bound to the Material block of the depth effect by an observer of the draw is checked once they have run
+            let checkMaterialBlock = false;
             if (shadowDepthWrapper) {
+                checkMaterialBlock = shadowDepthWrapper._startMaterialBlockCheck(subMesh, effect);
                 subMesh._setMainDrawWrapperOverride(drawWrapper);
                 if (shadowDepthWrapper.standalone) {
                     shadowDepthWrapper.baseMaterial.bindForSubMesh(effectiveMesh.getWorldMatrix(), renderingMesh, subMesh);
@@ -1540,6 +1553,9 @@ export class ShadowGenerator implements IShadowGenerator {
                 if (this._opacityTexture) {
                     effect.setTexture("diffuseSampler", this._opacityTexture);
                     effect.setMatrix("diffuseMatrix", this._opacityTexture.getTextureMatrix() || this._defaultTextureMatrix);
+                    if (this._usesMaterialAlphaTest) {
+                        effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
+                    }
                 }
 
                 // Bones
@@ -1584,16 +1600,21 @@ export class ShadowGenerator implements IShadowGenerator {
             this.onBeforeShadowMapRenderMeshObservable.notifyObservers(renderingMesh);
             this.onBeforeShadowMapRenderObservable.notifyObservers(effect);
 
+            // without a buffer bound to its Material block, the depth effect would read the one of another draw
+            const drawn = !checkMaterialBlock || shadowDepthWrapper!._endMaterialBlockCheck(subMesh, material, effect);
+
             // Draw
-            renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, worldOverride) => {
-                if (effectiveMesh !== renderingMesh && !isInstance) {
-                    renderingMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
-                    renderingMesh.transferToEffect(worldOverride);
-                } else {
-                    effectiveMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
-                    effectiveMesh.transferToEffect(isInstance ? worldOverride : world);
-                }
-            });
+            if (drawn) {
+                renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, worldOverride) => {
+                    if (effectiveMesh !== renderingMesh && !isInstance) {
+                        renderingMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
+                        renderingMesh.transferToEffect(worldOverride);
+                    } else {
+                        effectiveMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
+                        effectiveMesh.transferToEffect(isInstance ? worldOverride : world);
+                    }
+                });
+            }
 
             if (this.forceBackFacesOnly) {
                 engine.setState(true, 0, false, false, material.cullBackFaces);
@@ -1605,15 +1626,41 @@ export class ShadowGenerator implements IShadowGenerator {
 
             // as Mesh.render and the replay path: a caster still rendered for its instances or its batch but not drawn itself
             // submits nothing, so its slot keeps last frame's bytes and must not become this frame's reference
-            if (replayable && batch.renderSelf[subMesh._id]) {
+            if (drawn && replayable && batch.renderSelf[subMesh._id]) {
                 renderingMesh._keepRecordedDraw(drawWrapper, subMesh, material, effectiveMesh, false, this._getRecordedDrawsDomain(), domainState);
             }
         } else {
-            // Need to reset refresh rate of the shadowMap
-            if (this._shadowMap) {
+            // Need to reset refresh rate of the shadowMap, unless the caster cannot be drawn before its materials change
+            if (this._shadowMap && !this._isLeftOutOfShadowMap(subMesh)) {
                 this._shadowMap.resetRefreshCounter();
             }
         }
+    }
+
+    // a caster that is not ready because it cannot be drawn before its materials change (see ShadowDepthWrapper._isLeftOutOfShadowMap):
+    // nothing to wait for
+    private _isLeftOutOfShadowMap(subMesh: SubMesh): boolean {
+        return this._shadersLoaded && !!subMesh.getMaterial()?.shadowDepthWrapper?._isLeftOutOfShadowMap(subMesh);
+    }
+
+    // whether the shadow map has nothing left to wait for to draw the sub mesh, checked in its own render passes rather than in the pass
+    // of the caller: the material it draws there can differ from the camera material (setMaterialForRenderPass)
+    private _isReadyForShadowMap(subMesh: SubMesh, useInstances: boolean): boolean {
+        const engine = this._scene.getEngine();
+        const currentRenderPassId = engine.currentRenderPassId;
+        try {
+            const renderPassIds = this._shadowMap?.renderPassIds;
+            for (const renderPassId of renderPassIds?.length ? renderPassIds : [currentRenderPassId]) {
+                engine.currentRenderPassId = renderPassId;
+                const isTransparent = subMesh.getMaterial()?.needAlphaBlendingForMesh(subMesh.getMesh()) ?? false;
+                if (!this.isReady(subMesh, useInstances, isTransparent) && !this._isLeftOutOfShadowMap(subMesh)) {
+                    return false;
+                }
+            }
+        } finally {
+            engine.currentRenderPassId = currentRenderPassId;
+        }
+        return true;
     }
 
     protected _applyFilterValues(): void {
@@ -1673,13 +1720,7 @@ export class ShadowGenerator implements IShadowGenerator {
                 return;
             }
 
-            while (
-                this.isReady(
-                    subMeshes[currentIndex],
-                    localOptions.useInstances,
-                    subMeshes[currentIndex].getMaterial()?.needAlphaBlendingForMesh(subMeshes[currentIndex].getMesh()) ?? false
-                )
-            ) {
+            while (this._isReadyForShadowMap(subMeshes[currentIndex], localOptions.useInstances)) {
                 currentIndex++;
                 if (currentIndex >= subMeshes.length) {
                     if (onCompiled) {
@@ -1752,6 +1793,8 @@ export class ShadowGenerator implements IShadowGenerator {
             shadowDepthWrapper = material?.shadowDepthWrapper;
 
         this._opacityTexture = null;
+        this._usesMaterialAlphaTest = false;
+        this._alphaFromRed = false;
 
         if (!material) {
             return false;
@@ -1798,10 +1841,26 @@ export class ShadowGenerator implements IShadowGenerator {
             const needAlphaTesting = material.needAlphaTestingForMesh(mesh);
 
             if (needAlphaTesting || material.needAlphaBlendingForMesh(mesh)) {
-                if (this.useOpacityTextureForTransparentShadow) {
-                    this._opacityTexture = (material as any).opacityTexture;
-                } else {
-                    this._opacityTexture = material.getAlphaTestTexture();
+                const alphaTestsAllPassesAlike = material._alphaTestsAllPassesAlike();
+                if (needAlphaTesting && alphaTestsAllPassesAlike) {
+                    // The texture and channel of the material's own alpha test, whatever useOpacityTextureForTransparentShadow
+                    const redChannelTexture = material._getRedChannelAlphaTestTexture();
+                    this._alphaFromRed = !!redChannelTexture;
+                    this._opacityTexture = redChannelTexture ?? material.getAlphaTestTexture();
+                    this._usesMaterialAlphaTest = true;
+                } else if (!alphaTestsAllPassesAlike || (isTransparent && this.enableSoftTransparentShadow) || this.customShaderOptions) {
+                    // The texture that the transparent shadow options select. For a material that alpha tests all passes alike, the
+                    // stock shadow map only reads it to dither the soft transparent shadow of a caster that blends without alpha
+                    // testing: a hard transparent shadow is solid, and does not wait for the texture. A custom shadow map shader can
+                    // read it in any case.
+                    if (this.useOpacityTextureForTransparentShadow) {
+                        // A texture whose red channel holds the alpha that the material tests is its opacity texture
+                        const redChannelTexture = material._getRedChannelAlphaTestTexture();
+                        this._alphaFromRed = !!redChannelTexture;
+                        this._opacityTexture = redChannelTexture ?? (material as any).opacityTexture;
+                    } else {
+                        this._opacityTexture = material.getAlphaTestTexture();
+                    }
                 }
                 if (this._opacityTexture) {
                     if (!this._opacityTexture.isReady()) {
@@ -1811,9 +1870,16 @@ export class ShadowGenerator implements IShadowGenerator {
                     const alphaCutOff = (material as any).alphaCutOff ?? ShadowGenerator.DEFAULT_ALPHA_CUTOFF;
 
                     defines.push("#define ALPHATEXTURE");
+                    if (this._alphaFromRed) {
+                        defines.push("#define ALPHAFROMRED");
+                    }
                     if (needAlphaTesting) {
                         defines.push(`#define ALPHATESTVALUE ${alphaCutOff}${alphaCutOff % 1 === 0 ? "." : ""}`);
                     }
+                    if (this._usesMaterialAlphaTest) {
+                        defines.push("#define ALPHATESTFACTOR");
+                    }
+                    // Only the first two UV sets are available: a texture on a later set is sampled with the first one, as for every material.
                     if (mesh.isVerticesDataPresent(VertexBuffer.UVKind)) {
                         attribs.push(VertexBuffer.UVKind);
                         defines.push("#define UV1");
@@ -1918,6 +1984,7 @@ export class ShadowGenerator implements IShadowGenerator {
                     "morphTargetCount",
                     "boneTextureInfo",
                     "softTransparentShadowSM",
+                    "alphaTestFactor",
                     "morphTargetTextureInfo",
                     "morphTargetTextureIndices",
                     "bakedVertexAnimationSettings",

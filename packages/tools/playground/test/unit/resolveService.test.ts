@@ -90,14 +90,21 @@ describe("Playground resolver", () => {
         expect(fetchManifest).not.toHaveBeenCalled();
     });
 
-    it("does not fetch manifest, bundles, or Inspector for a root-only import", async () => {
+    it("pins adapter-owned core and Inspector roots without fetching either bundle", async () => {
         const fetchManifest = vi.fn();
         vi.stubGlobal("fetch", fetchManifest);
         const files = { "index.ts": 'import "@babylonjs/core";' };
-        const imports = { "@babylonjs/inspector": "https://cdn.babylonjs.com/v9.39.0/esm/babylon.inspector-v2.esm.js" };
-        const result = await ResolveDependenciesAsync(document({ files, imports, framework: { channel: "stable", version: "9.39.0" } }), files, async () => "1.0.0");
+        const result = await ResolveDependenciesAsync(document({ files, framework: { channel: "stable", version: "9.39.0" } }), files, async () => "1.0.0");
 
-        expect(Object.keys(result.importMap)).toEqual(["@babylonjs/core"]);
+        expect(result.importMap).toEqual({
+            "@babylonjs/core": "https://cdn.babylonjs.com/v9.39.0/esm/babylon.esm.js",
+            "@babylonjs/inspector": "https://cdn.babylonjs.com/v9.39.0/esm/babylon.inspector-v2.esm.js",
+        });
+        expect(result.resolution.dependencies["@babylonjs/inspector"]).toMatchObject({
+            version: "9.39.0",
+            immutable: true,
+            url: "https://cdn.babylonjs.com/v9.39.0/esm/babylon.inspector-v2.esm.js",
+        });
         expect(fetchManifest).not.toHaveBeenCalled();
     });
 
@@ -356,6 +363,55 @@ describe("Playground resolver", () => {
             phase: "compile",
             file: "index.ts",
             message: expect.stringContaining("did not compile to an executable module"),
+        });
+    });
+
+    it.each([
+        {
+            name: "a sibling import",
+            modules: { "index.ts": 'import "./helper.js";', "helper.ts": "export const value = 1;" },
+        },
+        {
+            name: "an exported Playground class",
+            modules: { "index.ts": "export class Playground {}" },
+        },
+    ])("rejects classic execution with $name instead of silently discarding module semantics", async ({ modules }) => {
+        const service = new ResolverService({
+            compileAsync: async () => ({ modules, sourceMaps: {} }),
+            dispose: () => {},
+        });
+
+        await expect(service.createSnapshotAsync(document({ runtime: "classic", files: modules }))).rejects.toMatchObject({
+            phase: "compile",
+            file: "index.ts",
+            message: expect.stringContaining("does not support module imports or exports"),
+        });
+    });
+
+    it("preserves a standalone Classic dynamic import of an absolute URL", async () => {
+        const source = 'void import("https://cdn.example/tool.js"); var createScene = function () {};';
+        const service = new ResolverService({
+            compileAsync: async () => ({ modules: { "index.ts": source }, sourceMaps: {} }),
+            dispose: () => {},
+        });
+
+        await expect(service.createSnapshotAsync(document({ runtime: "classic" }))).resolves.toMatchObject({
+            runtime: "classic",
+            modules: { "index.ts": expect.stringContaining("https://cdn.example/tool.js") },
+        });
+    });
+
+    it("rejects import.meta in Classic execution", async () => {
+        const source = "document.body.dataset.url = import.meta.url; var createScene = function () {};";
+        const service = new ResolverService({
+            compileAsync: async () => ({ modules: { "index.ts": source }, sourceMaps: {} }),
+            dispose: () => {},
+        });
+
+        await expect(service.createSnapshotAsync(document({ runtime: "classic" }))).rejects.toMatchObject({
+            phase: "compile",
+            file: "index.ts",
+            message: expect.stringContaining("does not support module imports or exports"),
         });
     });
 

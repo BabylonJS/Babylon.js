@@ -912,29 +912,36 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         }
 
         let failure: Nullable<{ error: unknown }> = null;
+        let hasPendingFrameCleanup = false;
         if (!controllerData.finalPointerUpTriggered && controllerData.pointerDownTriggered) {
             // Stay safe and fire a pointerup, in case it wasn't already triggered
             const pointerEventInit: PointerEventInit = {
                 pointerId: controllerData.id,
                 pointerType: "xr",
             };
+            const willDeferToNextFrame = !this._xrSessionManager.inXRFrameLoop && this._xrSessionManager.inXRSession;
+            hasPendingFrameCleanup = willDeferToNextFrame;
             try {
                 this._xrSessionManager.runInXRFrame(() => {
                     this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                     let frameFailure: Nullable<{ error: unknown }> = null;
                     try {
-                        this._scene.simulatePointerUp(controllerData.pick || new PickingInfo(), pointerEventInit);
-                    } catch (error) {
-                        frameFailure = { error };
-                    }
-                    controllerData.finalPointerUpTriggered = true;
-                    if (controllerData.hoverPointerActive) {
-                        controllerData.hoverPointerActive = false;
                         try {
-                            this._scene._inputManager._simulatePointerOut(controllerData.id, controllerData);
+                            this._scene.simulatePointerUp(controllerData.pick || new PickingInfo(), pointerEventInit);
                         } catch (error) {
-                            frameFailure ||= { error };
+                            frameFailure = { error };
                         }
+                        controllerData.finalPointerUpTriggered = true;
+                        if (controllerData.hoverPointerActive) {
+                            controllerData.hoverPointerActive = false;
+                            try {
+                                this._scene._inputManager._simulatePointerOut(controllerData.id, controllerData);
+                            } catch (error) {
+                                frameFailure ||= { error };
+                            }
+                        }
+                    } finally {
+                        this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
                     }
                     if (frameFailure) {
                         throw frameFailure.error;
@@ -951,6 +958,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             } catch (error) {
                 failure ||= { error };
             }
+        }
+        if (!hasPendingFrameCleanup) {
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
         }
         if (this._xrSessionManager.inXRSession) {
             // During a session, dispose the meshes on the next frame rather than in the middle of this one.

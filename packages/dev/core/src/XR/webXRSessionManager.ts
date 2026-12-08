@@ -870,6 +870,15 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     }
 
     /**
+     * Removes a feature-allocated pointer id from the active XR session once its detach cleanup has finished.
+     * @param pointerId the pointer id
+     * @internal
+     */
+    public _unregisterSessionPointerId(pointerId: number): void {
+        this._sessionPointerIds.delete(pointerId);
+    }
+
+    /**
      * Check if fixed foveation is supported on this device
      */
     public get isFixedFoveationSupported(): boolean {

@@ -17,6 +17,7 @@ import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { type MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
 import { Matrix } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type SubMesh } from "core/Meshes/subMesh";
@@ -27,19 +28,121 @@ import "core/Shaders/geometry.fragment";
 import "core/Shaders/geometry.vertex";
 import { geometryVertexShaderWGSL } from "core/ShadersWGSL/geometry.vertex";
 
+function mockMultipleRenderTargets(engine: NullEngine) {
+    engine.getCaps().maxDrawBuffers = 8;
+    engine.getCaps().drawBuffersExtension = true;
+    vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+    // As the WebGL engine does: the color textures, then the sampleable depth texture, which its source tells apart.
+    return vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+        const target = new RenderTargetWrapper(true, false, size, engine);
+        const textures = Array.from({ length: options.textureCount }, () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget));
+        if (options.generateDepthTexture) {
+            textures.push(new InternalTexture(engine, InternalTextureSource.Depth));
+        }
+        target.setTextures(textures);
+        return target;
+    });
+}
+
+describe("GeometryBufferRenderer color outputs", () => {
+    it("counts optional color outputs but not the sampleable depth attachment", async () => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = new StandardMaterial("material", scene);
+            for (const colors of [2, 3, 8, 2]) {
+                renderer.enableObjectId = false;
+                renderer.enableVelocity = colors >= 3;
+                renderer.enablePosition = colors === 8;
+                renderer.enableReflectivity = colors === 8;
+                renderer.enableScreenspaceDepth = colors === 8;
+                renderer.enableIrradiance = colors === 8;
+                renderer.enableObjectId = colors === 8;
+                const target = renderer.getGBuffer();
+                expect(target.count).toBe(colors);
+                expect(target.textures).toHaveLength(colors + 1);
+                await vi.waitFor(() => expect(renderer.isReady(mesh.subMeshes[0], false)).toBe(true));
+                expect(mesh.subMeshes[0].effect!.defines.split("\n")).toContain(`#define SCENE_MRT_COUNT ${colors}`);
+            }
+        } finally {
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    const restoreLostContext = (target: MultiRenderTarget) => {
+        target.renderTarget!._rebuild();
+        target._rebuild(true);
+    };
+    it.each<{ change: string; slot: number; disposePrevious?: boolean; then?: (target: MultiRenderTarget) => void }>([
+        { change: "replacing the first color texture", slot: 0 },
+        { change: "replacing the last color texture", slot: 7 },
+        { change: "replacing a color texture without disposing the previous one", slot: 3, disposePrevious: false },
+        // The texture list of the wrapper only: the generic wrapper binds no depth attachment, and the resize and restore cases replace colors.
+        { change: "replacing the depth texture", slot: 8 },
+        { change: "replacing a color texture, then resizing", slot: 3, then: (target) => target.resize({ width: 64, height: 32 }) },
+        { change: "replacing a color texture, then restoring a lost context", slot: 3, then: restoreLostContext },
+        { change: "replacing the last color texture, then restoring a lost context", slot: 7, then: restoreLostContext },
+    ])("keeps eight color outputs at the draw-buffer limit after $change", async ({ slot, disposePrevious, then }) => {
+        const engine = new NullEngine();
+        const createTarget = mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = new StandardMaterial("material", scene);
+            const expectColorOutputs = async (colors: number) => {
+                // The last target the engine was asked for, and the one in use: the color attachments, then the sampleable depth texture.
+                // Nine colors and no depth texture would fill as many slots, over the draw-buffer limit.
+                expect(createTarget.mock.lastCall![1]).toMatchObject({ textureCount: colors, generateDepthTexture: true });
+                const depth = [InternalTextureSource.Depth];
+                expect(renderer.getGBuffer().renderTarget!.textures!.map((texture) => texture.source)).toEqual([
+                    ...Array(colors).fill(InternalTextureSource.MultiRenderTarget),
+                    ...depth,
+                ]);
+                expect(renderer.getGBuffer().textures).toHaveLength(colors + 1);
+                await vi.waitFor(() => expect(renderer.isReady(mesh.subMeshes[0], false)).toBe(true));
+                expect(mesh.subMeshes[0].effect!.defines.split("\n")).toContain(`#define SCENE_MRT_COUNT ${colors}`);
+            };
+            renderer.enableVelocity = true;
+            renderer.enablePosition = true;
+            renderer.enableReflectivity = true;
+            renderer.enableScreenspaceDepth = true;
+            renderer.enableIrradiance = true;
+            renderer.enableObjectId = true;
+            await expectColorOutputs(8);
+
+            const target = renderer.getGBuffer();
+            const replacement = new InternalTexture(engine, slot === 8 ? InternalTextureSource.Depth : InternalTextureSource.MultiRenderTarget);
+            target.setInternalTexture(replacement, slot, disposePrevious);
+            // The replacement is in the slot before anything is rebuilt: the source alone cannot tell it from the texture it replaced.
+            expect(target.renderTarget!.textures![slot]).toBe(replacement);
+            const requests = createTarget.mock.calls.length;
+            then?.(target);
+            expect(createTarget).toHaveBeenCalledTimes(requests + (then ? 1 : 0));
+            await expectColorOutputs(8);
+
+            // Toggling a buffer builds a new target each time.
+            renderer.enableObjectId = false;
+            await expectColorOutputs(7);
+            renderer.enableObjectId = true;
+            await expectColorOutputs(8);
+        } finally {
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+});
+
 describe("GeometryBufferRenderer baked vertex animation", () => {
     it("selects the VAT shader variant and uses per-instance settings only for instanced draws", async () => {
         const engine = new NullEngine();
-        engine.getCaps().maxDrawBuffers = 8;
-        engine.getCaps().drawBuffersExtension = true;
-        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
-        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
-            const target = new RenderTargetWrapper(true, false, size, engine);
-            target.setTextures(
-                Array.from({ length: options.textureCount + (options.generateDepthTexture ? 1 : 0) }, () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget))
-            );
-            return target;
-        });
+        mockMultipleRenderTargets(engine);
         const scene = new Scene(engine);
         const renderer = new GeometryBufferRenderer(scene);
 

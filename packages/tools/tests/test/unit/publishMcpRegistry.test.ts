@@ -124,7 +124,7 @@ describe("MCP Registry publication", () => {
         expect(tarCall[2]!.env!.MCP_PRIVATE_KEY).toBeUndefined();
 
         const [loginCall, ...publishCalls] = publisherCalls;
-        expect(loginCall[1]).toEqual(["login", "dns", "--domain", McpRegistryDomain]);
+        expect(loginCall[1]).toEqual(["login", "http", "--domain", McpRegistryDomain]);
         expect(loginCall[1]).not.toContain("private-key");
         expect(loginCall[2]!.env!.MCP_PRIVATE_KEY).toBe("private-key");
         expect(publishCalls.map(([, args, options]) => [args, options!.cwd, options!.env!.MCP_PRIVATE_KEY])).toEqual(
@@ -178,7 +178,7 @@ describe("MCP Registry publication", () => {
         }
 
         expect(fakeRun).not.toHaveBeenCalled();
-        expect(lines[1]).toMatch(/ && MCP_PRIVATE_KEY=<secret> mcp-publisher login dns --domain babylonjs\.com\)$/);
+        expect(lines[1]).toMatch(/ && MCP_PRIVATE_KEY=<secret> mcp-publisher login http --domain babylonjs\.com\)$/);
         expect(lines.slice(2).every((line) => line.endsWith("mcp-publisher publish)"))).toBe(true);
     });
 
@@ -189,15 +189,15 @@ describe("MCP Registry publication", () => {
 });
 
 describe("MCP Registry publish commands", () => {
-    it("authenticates with DNS before publishing each pending manifest, without the key in arguments", () => {
+    it("authenticates with HTTP before publishing each pending manifest, without the key in arguments", () => {
         const commands = createMcpRegistryPublishCommands("repository", "mcp-publisher", ["a", "b"]);
 
         expect(commands).toEqual([
-            { command: "mcp-publisher", args: ["login", "dns", "--domain", McpRegistryDomain], cwd: "repository", needsPrivateKey: true },
+            { command: "mcp-publisher", args: ["login", "http", "--domain", McpRegistryDomain], cwd: "repository", needsPrivateKey: true },
             { command: "mcp-publisher", args: ["publish"], cwd: "a", needsPrivateKey: false },
             { command: "mcp-publisher", args: ["publish"], cwd: "b", needsPrivateKey: false },
         ]);
-        expect(formatPublishCommand(commands[0])).toBe(`(cd repository && MCP_PRIVATE_KEY=<secret> mcp-publisher login dns --domain ${McpRegistryDomain})`);
+        expect(formatPublishCommand(commands[0])).toBe(`(cd repository && MCP_PRIVATE_KEY=<secret> mcp-publisher login http --domain ${McpRegistryDomain})`);
     });
 
     it.each([
