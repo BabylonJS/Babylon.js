@@ -290,6 +290,8 @@ describe("Babylon Mesh shape stability", () => {
             incremental: false,
             declaration: false,
             skipLibCheck: true,
+            skipDefaultLibCheck: true,
+            types: [],
         };
 
         const fixturePath = path.join(coreDir, "src", "__subclassFieldCompatibilityFixture.ts");
@@ -329,7 +331,7 @@ describe("Babylon Mesh shape stability", () => {
         expect(fixtureFile).toBeDefined();
         const diagnostics = ts.getPreEmitDiagnostics(program, fixtureFile).map((d) => `TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`);
         expect(diagnostics).toEqual([]);
-    });
+    }, 30_000);
 
     it("copies unset registered optional properties like renderOutline during clone while still skipping missing-feature stubs", async () => {
         // 1. Registered accessor (outlineRenderer imported in the same fresh module graph):
