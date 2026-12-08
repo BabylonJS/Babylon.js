@@ -23,6 +23,7 @@ import { type IWebRequest } from "../Misc/interfaces/iWebRequest";
 import { type IFileRequest } from "../Misc/fileRequest";
 import { type Texture } from "../Materials/Textures/texture.pure";
 import { type LoadFileError } from "../Misc/fileTools.pure";
+import { GetExtensionFromUrl } from "../Misc/urlTools";
 import { type _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
 import { type IPipelineContext } from "./IPipelineContext";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
@@ -1850,7 +1851,18 @@ export abstract class AbstractEngine {
             extension = extension.split("?")[0];
         }
 
-        const loaderPromise = AbstractEngine.GetCompatibleTextureLoader(extension, mimeType);
+        let loaderPromise = AbstractEngine.GetCompatibleTextureLoader(extension, mimeType);
+
+        // a dot in the query string (e.g. "texture.ktx2?v=1.2") hides the extension of the path
+        if (!loaderPromise && !forcedExtension) {
+            const pathExtension = GetExtensionFromUrl(url);
+            if (pathExtension !== extension) {
+                loaderPromise = AbstractEngine.GetCompatibleTextureLoader(pathExtension, mimeType);
+                if (loaderPromise) {
+                    extension = pathExtension;
+                }
+            }
+        }
 
         if (scene) {
             scene.addPendingData(texture);
