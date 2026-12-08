@@ -93,6 +93,20 @@ var createScene = function () {
         playgroundUrl.hash = "RUNOPTOUT#1";
         await page.goto(playgroundUrl.href);
         await expect(body).toHaveAttribute("data-run-opt-out", "1");
+
+        if (!skipFromUrl) {
+            const editor = page.locator(".monaco-editor");
+            await editor.getByRole("textbox").press("ControlOrMeta+a");
+            await page.keyboard.insertText("Skybox");
+            await page.keyboard.press("Control+Space");
+            await expect(editor.locator(".suggest-widget").getByText("Scene : Setup a Skybox", { exact: true })).toBeVisible();
+
+            await page.keyboard.press("Escape");
+            await editor.getByRole("textbox").press("ControlOrMeta+a");
+            await page.keyboard.insertText('import { item } from "playground-test@local";');
+            await expect(editor.locator(".view-lines")).toContainText("playground-test@local");
+            await expect(editor.getByText("Resolve and start FS watch for local package for playground-test@local")).toBeVisible();
+        }
     });
 }
 

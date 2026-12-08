@@ -712,11 +712,9 @@ declare var canvas: HTMLCanvasElement;
 
         this._tsPipeline.setup(libContent);
 
-        // Register completion provider
-        this._completions.register(this.globalState.language as "JS" | "TS", this._templates.templates);
-
-        // Register code lens
-        this._codeLens.register(this.globalState.language as "JS" | "TS");
+        const playgroundLanguages = ["javascript", "typescript"];
+        this._completions.register(playgroundLanguages, this._templates.templates);
+        this._codeLens.register(playgroundLanguages);
 
         // Install definition provider
         this._definitions.installProvider();

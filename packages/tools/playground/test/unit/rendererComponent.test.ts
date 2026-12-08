@@ -10,6 +10,7 @@ vi.mock("../../src/tools/localSession", () => ({
 
 vi.mock("../../src/tools/utilities", () => ({
     Utilities: {
+        ReadBoolFromStore: vi.fn((_key: string, defaultValue: boolean) => defaultValue),
         ReadStringFromStore: vi.fn((_key: string, defaultValue: string) => defaultValue),
     },
 }));
@@ -26,7 +27,8 @@ import { Observable } from "@dev/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RenderingComponent } from "../../src/components/rendererComponent";
 import { CreateTsCompilerClient } from "../../src/tools/monaco/ts/tsCompilerClient";
-import { RuntimeMode, type GlobalState } from "../../src/globalState";
+import { RuntimeMode, type GlobalState, type IRunOptions } from "../../src/globalState";
+import { Utilities } from "../../src/tools/utilities";
 
 function createMockGlobalState() {
     return {
@@ -34,8 +36,8 @@ function createMockGlobalState() {
         runtimeMode: RuntimeMode.Editor,
         fpsElement: { textContent: "" },
         getRunnable: vi.fn(),
-        onRunRequiredObservable: new Observable<void>(),
-        onEditorContentReadyObservable: new Observable<void>(),
+        onRunRequiredObservable: new Observable<IRunOptions | void>(),
+        onEditorContentReadyObservable: new Observable<IRunOptions | void>(),
         onDownloadRequiredObservable: new Observable<void>(),
         onInspectorRequiredObservable: new Observable<void>(),
         onFullcreenRequiredObservable: new Observable<void>(),
@@ -59,8 +61,33 @@ function createInspectorToken() {
     return token;
 }
 
+function createControlledRun() {
+    const state = createMockGlobalState();
+    const firstRun = Promise.withResolvers<void>();
+    const scene = { debugLayer: { isVisible: () => false }, executeWhenReady: (callback: () => void) => callback() };
+    const engine = { scenes: [scene], runRenderLoop: vi.fn() };
+    const run = vi
+        .fn(async () => [scene, engine])
+        .mockImplementationOnce(async () => {
+            await firstRun.promise;
+            return [scene, engine];
+        });
+    const runner = { run, getPackSnapshot: () => ({ manifest: {} }) } as unknown as Awaited<ReturnType<GlobalState["getRunnable"]>>;
+    const prepare = vi.fn<GlobalState["getRunnable"]>(async () => runner);
+    state.getRunnable = prepare;
+    const runQueueDrained = Promise.withResolvers<void>();
+    state.onDisplayWaitRingObservable.add((visible) => {
+        if (!visible) {
+            runQueueDrained.resolve();
+        }
+    });
+    const renderer = new RenderingComponent({ globalState: state });
+    return { state, firstRun, run, prepare, runQueueDrained, renderer };
+}
+
 describe("RenderingComponent", () => {
     beforeEach(() => {
+        vi.mocked(Utilities.ReadBoolFromStore).mockImplementation((_key, defaultValue) => defaultValue);
         const windowMock = {
             addEventListener: vi.fn(),
             setTimeout,
@@ -86,6 +113,44 @@ describe("RenderingComponent", () => {
         const globalState = createMockGlobalState();
 
         expect(() => new RenderingComponent({ globalState })).not.toThrow();
+    });
+
+    it("runs a queued manual Run with diagnostics even if Auto-run is turned off", async () => {
+        const { state, firstRun, run, prepare, runQueueDrained, renderer } = createControlledRun();
+        try {
+            state.onEditorContentReadyObservable.notifyObservers({ skipDiagnostics: true });
+            await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+            state.onEditorContentReadyObservable.notifyObservers({ skipDiagnostics: true });
+            state.onRunRequiredObservable.notifyObservers();
+            state.onEditorContentReadyObservable.notifyObservers({ skipDiagnostics: true });
+            vi.mocked(Utilities.ReadBoolFromStore).mockReturnValue(false);
+
+            firstRun.resolve();
+            await runQueueDrained.promise;
+            expect(run).toHaveBeenCalledTimes(2);
+            expect(prepare.mock.calls.map(([options]) => options?.skipDiagnostics ?? false)).toEqual([true, false]);
+        } finally {
+            firstRun.resolve();
+            renderer.componentWillUnmount();
+        }
+    });
+
+    it("discards a queued automatic run when Auto-run is turned off", async () => {
+        const { state, firstRun, run, prepare, runQueueDrained, renderer } = createControlledRun();
+        try {
+            state.onEditorContentReadyObservable.notifyObservers({ skipDiagnostics: true });
+            await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+            state.onEditorContentReadyObservable.notifyObservers({ skipDiagnostics: true });
+            vi.mocked(Utilities.ReadBoolFromStore).mockReturnValue(false);
+
+            firstRun.resolve();
+            await runQueueDrained.promise;
+            expect(prepare).toHaveBeenCalledOnce();
+            expect(run).toHaveBeenCalledOnce();
+        } finally {
+            firstRun.resolve();
+            renderer.componentWillUnmount();
+        }
     });
 
     it("times out the renderer's first Run and completes the second Run on a replacement compiler worker", async () => {
