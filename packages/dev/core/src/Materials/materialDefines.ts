@@ -1,3 +1,7 @@
+// The defines a light adds for itself, with its index at the end (PrepareDefinesForLight and the shadow generators)
+const RegexLightDefine =
+    /^((AREA|CLUST|DIR|HEMI|POINT|SPOT)?LIGHT|LIGHTMAP(EXCLUDED|NOSPECULAR)|LIGHT_FALLOFF_(GLTF|PHYSICAL|STANDARD)|(IES|PROJECTED)LIGHTTEXTURE|RECTAREALIGHTEMISSIONTEXTURE|SHADOW[A-Z_]*)\d+$/;
+
 /**
  * Manages the defines for the Material
  */
@@ -181,9 +185,13 @@ export class MaterialDefines {
             }
         }
 
-        // The defines text (and with it the effect's cache key) must depend only on which defines are set, not on the order they were
-        // added in: a material that gains a light later would otherwise compile a second effect for the same shader
-        this._keys.sort();
+        // The lights' defines go first, in one order whenever each light came: a material that gains a light later would otherwise
+        // compile a second effect for the same shader. The others keep theirs: it can matter to what a plugin adds
+        const isLightDefine = (key: string) => RegexLightDefine.test(key) && this._externalProperties?.[key] === undefined;
+        const lightKeys = this._keys.filter(isLightDefine);
+        if (lightKeys.length) {
+            this._keys = lightKeys.sort().concat(this._keys.filter((key) => !isLightDefine(key)));
+        }
     }
 
     /**

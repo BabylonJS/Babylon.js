@@ -5,6 +5,8 @@ import { DirectionalLight } from "core/Lights/directionalLight";
 import { HemisphericLight } from "core/Lights/hemisphericLight";
 import { Vector3 } from "core/Maths/math.vector";
 import { MaterialDefines } from "core/Materials/materialDefines";
+import { MaterialPluginBase } from "core/Materials/materialPluginBase";
+import { NodeMaterialDefines } from "core/Materials/Node/nodeMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
@@ -36,6 +38,36 @@ describe("MaterialDefines key order", () => {
 
         expect(first.toString()).toBe(second.toString());
         expect(first.isEqual(second)).toBe(true);
+    });
+
+    it("keeps what a plugin adds in its order", () => {
+        const defines = new MaterialDefines({
+            Z_PLUGIN_ENABLED: { type: "boolean", default: true },
+            A_PLUGIN_CONFIG: { type: "string", default: "1\n#ifdef Z_PLUGIN_ENABLED\n#define PLUGIN_HELPER\n#endif" },
+            LIGHT9: { type: "boolean", default: true },
+        });
+        defines.LIGHT0 = true;
+        defines.rebuild();
+        const text = defines.toString();
+        expect(text.indexOf("#define Z_PLUGIN_ENABLED")).toBeLessThan(text.indexOf("#define A_PLUGIN_CONFIG"));
+        expect(text.indexOf("#define A_PLUGIN_CONFIG")).toBeLessThan(text.indexOf("#define LIGHT9"));
+    });
+
+    it("gives a node material the same text when a light came after what its blocks added", () => {
+        const late = new NodeMaterialDefines();
+        (late as any).LIGHT0 = true;
+        late.rebuild();
+        late.setValue("CONVERTTOGAMMA0", true);
+        (late as any).LIGHT1 = true;
+        late.rebuild();
+
+        const fresh = new NodeMaterialDefines();
+        (fresh as any).LIGHT0 = true;
+        (fresh as any).LIGHT1 = true;
+        fresh.rebuild();
+        fresh.setValue("CONVERTTOGAMMA0", true);
+
+        expect(late.toString()).toBe(fresh.toString());
     });
 
     describe("with a light added after a material compiled", () => {
@@ -89,6 +121,21 @@ describe("MaterialDefines key order", () => {
             expect(earlyText).toContain("#define LIGHT2");
             expect(earlyText).toBe(late.subMeshes[0].materialDefines!.toString());
             expect(early.subMeshes[0].effect).toBe(late.subMeshes[0].effect);
+        });
+
+        it("keeps two materials with the same plugins in a different order apart", async () => {
+            const createPlugins = (box: Mesh, names: string[]) =>
+                names.forEach((name) => new MaterialPluginBase(box.material!, name, 200, { [name.toUpperCase()]: true }, true, true));
+            const first = createBox("first");
+            createPlugins(first, ["PluginA", "PluginB"]);
+            const second = createBox("second");
+            createPlugins(second, ["PluginB", "PluginA"]);
+            expect(await compile(first)).toBe(true);
+            expect(await compile(second)).toBe(true);
+
+            const text = first.subMeshes[0].materialDefines!.toString();
+            expect(text).toContain("#define PLUGINA");
+            expect(text).not.toBe(second.subMeshes[0].materialDefines!.toString());
         });
     });
 });
