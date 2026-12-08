@@ -39,13 +39,28 @@ export class ShaderCodeCursor {
 
             // Block comments can span lines, so track them across every line
             const startsInBlockComment = blockCommentDepth > 0;
+            const hasComment = startsInBlockComment || line.includes("//") || line.includes("/*");
             const inComment: boolean[] = [];
-            blockCommentDepth = this._scanComments(line, blockCommentDepth, inComment);
+            if (hasComment) {
+                blockCommentDepth = this._scanComments(line, blockCommentDepth, inComment);
+            }
 
             // Prevent removing line break in macros, and do not split single line comments
             if (!startsInBlockComment && (line[0] === "#" || line.trim().startsWith("//"))) {
                 this._pushLine(line, line);
                 continue;
+            }
+
+            // Most lines hold no comment and a single statement
+            if (!hasComment) {
+                const statement = line.trim();
+                const semicolonIndex = statement.indexOf(";");
+                if (semicolonIndex === -1 || semicolonIndex === statement.length - 1) {
+                    if (statement && statement !== ";") {
+                        this._pushLine(statement, statement);
+                    }
+                    continue;
+                }
             }
 
             this._pushStatements(line, inComment);
