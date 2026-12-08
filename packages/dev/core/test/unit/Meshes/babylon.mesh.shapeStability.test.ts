@@ -434,6 +434,53 @@ describe("Babylon Mesh shape stability", () => {
         }
     });
 
+    it("evaluates optional-property stub checks in copy order when an earlier getter registers an optional feature during clone", async () => {
+        vi.resetModules();
+        const { NullEngine: PureNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: PureScene } = await import("core/scene.pure");
+        const { AbstractMesh: PureAbstractMesh } = await import("core/Meshes/abstractMesh.pure");
+        const { Mesh: PureMesh } = await import("core/Meshes/mesh.pure");
+        const { RegisterOutlineRenderer } = await import("core/Rendering/outlineRenderer.pure");
+        const { _IsSideEffectImplemented: PureIsSideEffectImplemented } = await import("core/Misc/devTools");
+
+        // Before cloning, outlineRenderer is NOT registered: AbstractMesh.prototype.renderOutline is still a stub.
+        expect(Object.getOwnPropertyDescriptor(PureMesh.prototype, "renderOutline")).toBeUndefined();
+        const initialStub = Object.getOwnPropertyDescriptor(PureAbstractMesh.prototype, "renderOutline");
+        expect(initialStub?.set).toBeDefined();
+        expect(PureIsSideEffectImplemented(initialStub!.set)).toBe(false);
+
+        const pureEngine = new PureNullEngine();
+        const pureScene = new PureScene(pureEngine);
+        try {
+            let registeredDuringClone = false;
+            class RegisteringOutlineMesh extends PureMesh {
+                public override get showBoundingBox(): boolean {
+                    if (!registeredDuringClone) {
+                        registeredDuringClone = true;
+                        RegisterOutlineRenderer();
+                        this.renderOutline = true;
+                    }
+                    return false;
+                }
+                public override set showBoundingBox(_value: boolean) {
+                    // no-op
+                }
+            }
+
+            const source = new RegisteringOutlineMesh("regDuringCloneSource", pureScene);
+            const clone = source.clone("regDuringCloneTarget");
+            expect(clone).not.toBeNull();
+            expect(registeredDuringClone).toBe(true);
+            const installedDesc = Object.getOwnPropertyDescriptor(PureMesh.prototype, "renderOutline");
+            expect(installedDesc?.set).toBeDefined();
+            expect(PureIsSideEffectImplemented(installedDesc!.set)).toBe(true);
+            expect(clone!.renderOutline).toBe(true);
+        } finally {
+            pureScene.dispose();
+            pureEngine.dispose();
+        }
+    });
+
     it("reads the live scene.activeCamera when visibility or frustum hooks switch cameras during active mesh evaluation", () => {
         const camA = new FreeCamera("camA", new Vector3(0, 0, -10), scene);
         const camB = new FreeCamera("camB", new Vector3(0, 0, -10), scene);
