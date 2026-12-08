@@ -1,11 +1,21 @@
 #logo-part {
     width: 350px;
     height: 350px;
+    max-width: 90vmin;
+    max-height: 90vmin;
     display: grid;
     grid-template-rows: 100%;
     grid-template-columns: 100%;
     align-items: center;
     justify-items: center;
+}
+
+#pg-root-full #wait-ring,
+#pg-root-frame #wait-ring {
+    position: absolute;
+    inset: 0;
+    grid-column: 1;
+    grid-row: 1;
 }
 
 #wait-ring {

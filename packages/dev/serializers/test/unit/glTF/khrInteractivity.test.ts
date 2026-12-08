@@ -7,6 +7,7 @@ import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
 import { GLTF2Export } from "../../../src/glTF/2.0/glTFSerializer";
 import { GLTFExporter } from "../../../src/glTF/2.0/glTFExporter";
+import { GetTextureImageSource } from "../../../src/glTF/2.0/glTFUtilities";
 import { RegisterKHR_interactivity } from "../../../src/glTF/2.0/Extensions/KHR_interactivity.pure";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -115,5 +116,23 @@ describe("KHR_interactivity serializer extension", () => {
         expect(exporter._getRootIndex("images", texture)).toBe(2);
         delete exporter._textures[0].extensions;
         expect(exporter._getRootIndex("images", texture)).toBe(0);
+    });
+
+    // The exporter looks up the image of every glTF texture this way each time it exports a texture.
+    it("reads the extensions of a glTF texture only once when looking up its image", () => {
+        for (const extensions of [undefined, {}, { KHR_texture_transform: {} }, { EXT_texture_webp: { source: 2 } }]) {
+            let reads = 0;
+            const texture = {
+                source: 1,
+                get extensions() {
+                    reads++;
+                    return extensions;
+                },
+            };
+
+            expect(GetTextureImageSource(texture), JSON.stringify(extensions)).toBe(extensions?.EXT_texture_webp?.source ?? 1);
+            expect(reads, JSON.stringify(extensions)).toBe(1);
+        }
+        expect(GetTextureImageSource(undefined)).toBeUndefined();
     });
 });
