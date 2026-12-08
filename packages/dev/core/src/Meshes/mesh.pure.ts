@@ -560,24 +560,12 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     /**
      * true to use the edge renderer for all instances of this mesh
      */
-    public get edgesShareWithInstances(): boolean {
-        return this._internalAbstractMeshDataInfo._edgesShareWithInstances;
-    }
-
-    public set edgesShareWithInstances(value: boolean) {
-        this._internalAbstractMeshDataInfo._edgesShareWithInstances = value;
-    }
+    declare public edgesShareWithInstances: boolean;
 
     /**
      * Gets or sets a boolean defining if we want picking to pick thin instances as well
      */
-    public get thinInstanceEnablePicking(): boolean {
-        return this._internalAbstractMeshDataInfo._thinInstanceEnablePicking;
-    }
-
-    public set thinInstanceEnablePicking(value: boolean) {
-        this._internalAbstractMeshDataInfo._thinInstanceEnablePicking = value;
-    }
+    declare public thinInstanceEnablePicking: boolean;
 
     /**
      * Indicates that a buffer created as static should be recreated if the buffer is updated (by calling thinInstanceSetMatrixAt or thinInstanceSetAttributeAt, for eg.)
@@ -585,19 +573,13 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
      * Note however that recreating a buffer each time there's a change will have some performance cost, that's why it is set to false by default.
      * You should set this flag to true only if your static buffers should change infrequently. If they change frequently, you should create your buffers as "dynamic" instead.
      */
-    public get thinInstanceAllowAutomaticStaticBufferRecreation(): boolean {
-        return this._internalAbstractMeshDataInfo._thinInstanceAllowAutomaticStaticBufferRecreation;
-    }
-
-    public set thinInstanceAllowAutomaticStaticBufferRecreation(value: boolean) {
-        this._internalAbstractMeshDataInfo._thinInstanceAllowAutomaticStaticBufferRecreation = value;
-    }
+    declare public thinInstanceAllowAutomaticStaticBufferRecreation: boolean;
 
     /** @internal */
     public _instanceDataStorage: _InstanceDataStorage;
 
     /** @internal */
-    public get _userInstancedBuffersStorage(): {
+    declare public _userInstancedBuffersStorage: {
         /** @internal */
         data: { [key: string]: Float32Array };
         /** @internal */
@@ -612,35 +594,13 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         renderPasses?: {
             [renderPassId: number]: { [kind: string]: Nullable<VertexBuffer> };
         };
-    } {
-        return this._instanceDataStorage.userInstancedBuffersStorage;
-    }
-
-    /** @internal */
-    public set _userInstancedBuffersStorage(value: {
-        /** @internal */
-        data: { [key: string]: Float32Array };
-        /** @internal */
-        sizes: { [key: string]: number };
-        /** @internal */
-        vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
-        /** @internal */
-        strides: { [key: string]: number };
-        /** @internal */
-        vertexArrayObjects?: { [key: string]: WebGLVertexArrayObject };
-        /** @internal */
-        renderPasses?: {
-            [renderPassId: number]: { [kind: string]: Nullable<VertexBuffer> };
-        };
-    }) {
-        this._instanceDataStorage.userInstancedBuffersStorage = value;
-    }
+    };
 
     /** @internal */
     public _thinInstanceDataStorage = new _ThinInstanceDataStorage();
 
     /** @internal */
-    public get _userThinInstanceBuffersStorage(): {
+    declare public _userThinInstanceBuffersStorage: {
         /** @internal */
         data: { [key: string]: Float32Array };
         /** @internal */
@@ -649,23 +609,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
         /** @internal */
         strides: { [key: string]: number };
-    } {
-        return this._thinInstanceDataStorage.userBuffersStorage;
-    }
-
-    /** @internal */
-    public set _userThinInstanceBuffersStorage(value: {
-        /** @internal */
-        data: { [key: string]: Float32Array };
-        /** @internal */
-        sizes: { [key: string]: number };
-        /** @internal */
-        vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
-        /** @internal */
-        strides: { [key: string]: number };
-    }) {
-        this._thinInstanceDataStorage.userBuffersStorage = value;
-    }
+    };
 
     /** @internal */
     public _shouldGenerateFlatShading: boolean = false;
@@ -1071,6 +1015,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         doNotCloneChildren?: boolean,
         clonePhysicsImpostor: boolean = true
     ) {
+        if (!_PrototypeAccessorsInstalled) {
+            _InstallMeshPrototypeAccessors();
+        }
         super(name, scene);
 
         scene = this.getScene();
@@ -6563,6 +6510,67 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     }
 }
 
+let _PrototypeAccessorsInstalled = false;
+function _InstallMeshPrototypeAccessors(): void {
+    if (_PrototypeAccessorsInstalled) {
+        return;
+    }
+    _PrototypeAccessorsInstalled = true;
+
+    Object.defineProperties(Mesh.prototype, {
+        edgesShareWithInstances: {
+            get(this: Mesh) {
+                return this._internalAbstractMeshDataInfo._edgesShareWithInstances;
+            },
+            set(this: Mesh, value: boolean) {
+                this._internalAbstractMeshDataInfo._edgesShareWithInstances = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+        thinInstanceEnablePicking: {
+            get(this: Mesh) {
+                return this._internalAbstractMeshDataInfo._thinInstanceEnablePicking;
+            },
+            set(this: Mesh, value: boolean) {
+                this._internalAbstractMeshDataInfo._thinInstanceEnablePicking = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+        thinInstanceAllowAutomaticStaticBufferRecreation: {
+            get(this: Mesh) {
+                return this._internalAbstractMeshDataInfo._thinInstanceAllowAutomaticStaticBufferRecreation;
+            },
+            set(this: Mesh, value: boolean) {
+                this._internalAbstractMeshDataInfo._thinInstanceAllowAutomaticStaticBufferRecreation = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+        _userInstancedBuffersStorage: {
+            get(this: Mesh) {
+                return this._instanceDataStorage.userInstancedBuffersStorage;
+            },
+            set(this: Mesh, value: Mesh["_userInstancedBuffersStorage"]) {
+                this._instanceDataStorage.userInstancedBuffersStorage = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+        _userThinInstanceBuffersStorage: {
+            get(this: Mesh) {
+                return this._thinInstanceDataStorage.userBuffersStorage;
+            },
+            set(this: Mesh, value: Mesh["_userThinInstanceBuffersStorage"]) {
+                this._thinInstanceDataStorage.userBuffersStorage = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+    });
+}
+
 let _Registered = false;
 /**
  * Register side effects for mesh.
@@ -6574,6 +6582,7 @@ export function RegisterMesh(): void {
     }
     _Registered = true;
 
+    _InstallMeshPrototypeAccessors();
     RegisterClass("BABYLON.Mesh", Mesh);
 }
 

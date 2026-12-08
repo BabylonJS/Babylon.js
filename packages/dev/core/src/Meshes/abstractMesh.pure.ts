@@ -419,13 +419,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * Object used to store instanced buffers defined by user
      * @see https://doc.babylonjs.com/features/featuresDeepDive/mesh/copies/instances#custom-buffers
      */
-    public get instancedBuffers(): { [key: string]: any } {
-        return this._internalAbstractMeshDataInfo._instancedBuffers;
-    }
-
-    public set instancedBuffers(value: { [key: string]: any }) {
-        this._internalAbstractMeshDataInfo._instancedBuffers = value;
-    }
+    declare public instancedBuffers: { [key: string]: any };
 
     /**
      * No billboard
@@ -1202,6 +1196,9 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @param scene defines the hosting scene
      */
     constructor(name: string, scene: Nullable<Scene> = null) {
+        if (!_PrototypeAccessorsInstalled) {
+            _InstallAbstractMeshPrototypeAccessors();
+        }
         super(name, scene, false);
 
         scene = this.getScene();
@@ -3095,6 +3092,25 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     }
 }
 
+let _PrototypeAccessorsInstalled = false;
+function _InstallAbstractMeshPrototypeAccessors(): void {
+    if (_PrototypeAccessorsInstalled) {
+        return;
+    }
+    _PrototypeAccessorsInstalled = true;
+
+    Object.defineProperty(AbstractMesh.prototype, "instancedBuffers", {
+        get(this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._instancedBuffers;
+        },
+        set(this: AbstractMesh, value: { [key: string]: any }) {
+            this._internalAbstractMeshDataInfo._instancedBuffers = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+}
+
 let _Registered = false;
 /**
  * Register side effects for abstractMesh.
@@ -3106,6 +3122,7 @@ export function RegisterAbstractMesh(): void {
     }
     _Registered = true;
 
+    _InstallAbstractMeshPrototypeAccessors();
     RegisterClass("BABYLON.AbstractMesh", AbstractMesh);
 }
 

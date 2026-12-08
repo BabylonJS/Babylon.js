@@ -255,4 +255,23 @@ describe("Babylon Mesh shape stability", () => {
             geomBindSpy.mockRestore();
         }
     });
+
+    it("allows subclasses to declare moved mesh flags and instancedBuffers as class fields (no TS2610)", () => {
+        class PickingMesh extends Mesh {
+            public override edgesShareWithInstances = true;
+            public override thinInstanceEnablePicking = true;
+            public override thinInstanceAllowAutomaticStaticBufferRecreation = true;
+            public override instancedBuffers: { [key: string]: any } = { custom: 1 };
+        }
+
+        const mesh = new PickingMesh("picking", scene);
+        expect(mesh.edgesShareWithInstances).toBe(true);
+        expect(mesh.thinInstanceEnablePicking).toBe(true);
+        expect(mesh.thinInstanceAllowAutomaticStaticBufferRecreation).toBe(true);
+        expect(mesh.instancedBuffers).toEqual({ custom: 1 });
+        expect(mesh._internalAbstractMeshDataInfo._edgesShareWithInstances).toBe(true);
+        expect(mesh._internalAbstractMeshDataInfo._thinInstanceEnablePicking).toBe(true);
+        expect(mesh._internalAbstractMeshDataInfo._thinInstanceAllowAutomaticStaticBufferRecreation).toBe(true);
+        expect(mesh._internalAbstractMeshDataInfo._instancedBuffers).toEqual({ custom: 1 });
+    });
 });
