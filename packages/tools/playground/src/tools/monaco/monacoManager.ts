@@ -110,7 +110,7 @@ export class MonacoManager {
             if (this._editorHost.editor) {
                 this._editorHost.editor.setValue(code);
                 this._files.setDirty(false);
-                this.globalState.onRunRequiredObservable.notifyObservers();
+                this.globalState.onEditorContentReadyObservable.notifyObservers();
                 this._syncBareImportStubsAsync();
             } else {
                 this.globalState.currentCode = code;
@@ -131,6 +131,9 @@ export class MonacoManager {
         });
 
         globalState.onLanguageChangedObservable.add(async () => {
+            if (this._hydrating) {
+                return;
+            }
             this._setNewContent();
             this._syncBareImportStubsAsync();
             this.invalidateRunnerCache();
@@ -162,9 +165,6 @@ export class MonacoManager {
             // Sync ATA after hydration to ensure types are loaded
             await this._syncBareImportStubsAsync();
 
-            // Scope skipDiagnostics to this hydration run request so it survives async
-            // engine checks in RenderingComponent without affecting downloads or manual runs.
-            globalState.onRunRequiredObservable.notifyObservers({ skipDiagnostics: true });
             this._hydrating = false;
             this._files.setDirty(false);
 
@@ -188,6 +188,8 @@ export class MonacoManager {
                     }
                 } catch {}
             }
+
+            globalState.onEditorContentReadyObservable.notifyObservers({ skipDiagnostics: true });
         });
 
         this.globalState.onFilesChangedObservable.add(() => {
@@ -581,10 +583,7 @@ export class MonacoManager {
         });
         if (this.globalState.currentCode) {
             this._editorHost.editor.setValue(this.globalState.currentCode);
-        }
-
-        if (this.globalState.currentCode) {
-            this.globalState.onRunRequiredObservable.notifyObservers();
+            this.globalState.onEditorContentReadyObservable.notifyObservers();
         }
 
         this._editorHost.editor.onDidChangeModel(() => {
@@ -832,7 +831,7 @@ export { Playground };`;
         this._initializeFileState(entry);
         this.globalState.onFilesChangedObservable.notifyObservers();
         this.globalState.onManifestChangedObservable.notifyObservers();
-        this.globalState.onRunRequiredObservable.notifyObservers();
+        this.globalState.onEditorContentReadyObservable.notifyObservers();
     }
 
     private _setNewContent() {
@@ -852,10 +851,6 @@ export { Playground };`;
         this.globalState.entryFilePath = undefined as any;
         this.globalState.activeFilePath = undefined as any;
 
-        // Only clear the snippet token when not loading a snippet.
-        // During loading, a language switch fires onLanguageChangedObservable which
-        // calls this method; clearing the token here would cause the next save to
-        // create a new snippet instead of incrementing the revision.
         if (!this.globalState.loadingCodeInProgress) {
             this.globalState.currentSnippetToken = "";
         }
@@ -864,8 +859,6 @@ export { Playground };`;
         this.globalState.onManifestChangedObservable.notifyObservers();
 
         this._setDefaultContent();
-
-        this.globalState.onRunRequiredObservable.notifyObservers();
 
         if (location.pathname.indexOf("pg/") !== -1) {
             (window as any).location.pathname = "";

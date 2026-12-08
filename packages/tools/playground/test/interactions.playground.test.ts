@@ -35,6 +35,67 @@ test("Playground exposes key desktop toolbar actions", async ({ page }) => {
     await expect(page.getByTitle("Run\nAlt+Enter")).toBeVisible();
 });
 
+for (const optOut of ["?norun", "the Auto-run preference"]) {
+    test(`A snippet loads without running with ${optOut}`, async ({ page }) => {
+        test.slow();
+        const playgroundUrl = new URL(url);
+        playgroundUrl.hash = "RUNOPTOUT#0";
+        const skipFromUrl = optOut === "?norun";
+        if (skipFromUrl) {
+            playgroundUrl.searchParams.set("norun", "");
+        } else {
+            await page.addInitScript(() => localStorage.setItem("auto-run", "false"));
+        }
+
+        await page.route("https://snippet.babylonjs.com/RUNOPTOUT/*", (route) => {
+            const revision = route.request().url().endsWith("/1") ? "1" : "0";
+            const scene = `
+var createScene = function () {
+    document.body.dataset.runOptOut = "${revision}";
+    return new BABYLON.Scene(engine);
+};`;
+            const payload = skipFromUrl
+                ? { code: scene }
+                : {
+                      code: JSON.stringify({
+                          v: 2,
+                          language: "TS",
+                          entry: "index.ts",
+                          files: { "index.ts": `${scene}\nexport { createScene };`, "extra.ts": "export const value = 42;" },
+                      }),
+                      version: 2,
+                  };
+            return route.fulfill({ headers: { "access-control-allow-origin": "*" }, json: { jsonPayload: JSON.stringify(payload) } });
+        });
+
+        await page.setViewportSize({ width: 1920, height: 1080 });
+        await page.goto(playgroundUrl.href, { waitUntil: "domcontentloaded" });
+        await expect(page.locator(".monaco-editor .view-lines")).toContainText("runOptOut", { timeout: 30000 });
+        await expect(page.locator("#wait-ring")).toBeHidden({ timeout: 30000 });
+        const body = page.locator("body");
+        await expect(body).not.toHaveAttribute("data-run-opt-out", "0");
+
+        if (skipFromUrl) {
+            await page.getByTitle("Run\nAlt+Enter").getByRole("img").click();
+        } else {
+            await page.keyboard.press("Alt+Enter");
+        }
+        await expect(body).toHaveAttribute("data-run-opt-out", "0");
+
+        if (!skipFromUrl) {
+            await page.getByTitle("Options", { exact: true }).click();
+            const autoRun = page.getByTitle("Playground code runs automatically after loading");
+            await expect(autoRun.getByRole("checkbox")).not.toBeChecked();
+            await autoRun.getByText("Auto-run", { exact: true }).click();
+            await expect(autoRun.getByRole("checkbox")).toBeChecked();
+        }
+
+        playgroundUrl.hash = "RUNOPTOUT#1";
+        await page.goto(playgroundUrl.href);
+        await expect(body).toHaveAttribute("data-run-opt-out", "1");
+    });
+}
+
 test("Playground is loaded (Mobile)", async ({ page }) => {
     await page.goto(url, {
         waitUntil: "load",

@@ -35,6 +35,7 @@ function createMockGlobalState() {
         fpsElement: { textContent: "" },
         getRunnable: vi.fn(),
         onRunRequiredObservable: new Observable<void>(),
+        onEditorContentReadyObservable: new Observable<void>(),
         onDownloadRequiredObservable: new Observable<void>(),
         onInspectorRequiredObservable: new Observable<void>(),
         onFullcreenRequiredObservable: new Observable<void>(),

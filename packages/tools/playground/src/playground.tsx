@@ -105,7 +105,7 @@ export class Playground extends React.Component<
             this.setState({ mode: value ? EditionMode.Desktop : EditionMode.RenderingOnly });
         });
 
-        this._globalState.doNotRun = location.search.indexOf("norun") !== -1 || !Utilities.ReadBoolFromStore("auto-run", true);
+        this._globalState.doNotRun = new URLSearchParams(location.search).has("norun");
         this._globalState.onEngineSwitchDialogRequiredObservable.add((request) => {
             this.setState({ engineSwitchDialog: request });
         });
