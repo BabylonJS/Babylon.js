@@ -178,6 +178,11 @@ describe("Babylon Material", function () {
             const mesh = MeshBuilder.CreateBox("mesh", { size: 1 }, scene);
             const material = new StandardMaterial("material", scene);
             const onCompiled = vi.fn();
+
+            // Prepare a ready texture before forceCompilation starts
+            const texture = new Texture("/test.png", scene);
+            await vi.waitFor(() => expect(texture.isReady()).toBe(true));
+
             // Hold the first compilation so that forceCompilation polls several times
             const prepare = subject._preparePipelineContextAsync.bind(subject);
             let firstCompile: (() => void) | undefined;
@@ -189,19 +194,18 @@ describe("Babylon Material", function () {
             material.forceCompilation(mesh, (mat) => onCompiled(mat));
             await vi.waitFor(() => expect(firstCompile).toBeDefined());
 
-            // Change a shader-affecting property while the first compile is held: pointsCloud changes the defines
-            // without depending on texture readiness
-            material.pointsCloud = true;
+            // Change a shader-affecting property while the first compile is held
+            material.diffuseTexture = texture;
 
-            // Release the first compile — forceCompilation must not resolve with the non-pointsCloud variant
+            // Release the first compile — forceCompilation must not resolve with the untextured variant
             firstCompile!();
-            // Give forceCompilation time to poll again and pick up the pointsCloud variant
+            // Give forceCompilation time to poll again and pick up the textured variant
             await vi.waitFor(() => expect(onCompiled).toHaveBeenCalledOnce());
 
-            // The last isReadyForSubMesh call that resolved forceCompilation must have used the pointsCloud defines
+            // The last isReadyForSubMesh call that resolved forceCompilation must have used the textured defines
             const lastCall = isReadyForSubMesh.mock.calls[isReadyForSubMesh.mock.calls.length - 1];
-            const tempSubMesh = lastCall[1] as { effect: { defines: string } };
-            expect(tempSubMesh.effect.defines.indexOf("POINTSIZE")).toBeGreaterThan(-1);
+            const tempSubMesh = lastCall[1] as { materialDefines: { DIFFUSE: boolean } };
+            expect(tempSubMesh.materialDefines.DIFFUSE).toBe(true);
             expect(onCompiled).toHaveBeenCalledExactlyOnceWith(material);
 
             scene.dispose();
