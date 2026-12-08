@@ -342,7 +342,7 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         expect(prewarmTargets[2].blend).toEqual(prewarmTargets[0].blend);
     });
 
-    it("resolves winding before installing temporary cache state and refreshes scratch secondary MRT blend settings per entry", async () => {
+    it("refreshes scratch secondary MRT blend settings when a later entry's winding observer mutates target 1", async () => {
         RegisterEnginesWebGPUExtensionsEngineAlpha();
         RegisterAbstractEngineStates();
         const { engine, device, mesh, draw } = createEngine(true);
@@ -355,8 +355,8 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         engine.setAlphaMode(Constants.ALPHA_COMBINE, false, 0);
         engine.setAlphaMode(Constants.ALPHA_ADD, false, 1);
 
-        // First entry warms a different primary mode (SUBTRACT) and its world-matrix observer changes target 1 from ADD to ONEONE.
-        const firstMesh = {
+        // Entry 1 uses scratch state while target 1 is still ADD; entry 2's observer then changes target 1 to ONEONE.
+        const secondMesh = {
             geometry: mesh.geometry,
             subMeshes: [
                 {
@@ -372,35 +372,76 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
 
         await Promise.all(
             engine.createRenderPipelineAsync([
-                { effect, mesh: firstMesh, alphaMode: Constants.ALPHA_SUBTRACT, depthWrite: false },
-                { effect, mesh, alphaMode: Constants.ALPHA_MULTIPLY, depthWrite: false },
+                { effect, mesh, alphaMode: Constants.ALPHA_SUBTRACT, depthWrite: false },
+                { effect, mesh: secondMesh, alphaMode: Constants.ALPHA_MULTIPLY, depthWrite: false },
             ])
         );
 
         expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(2);
         const firstTargets = (device.createRenderPipelineAsync.mock.calls[0][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
         const secondTargets = (device.createRenderPipelineAsync.mock.calls[1][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
-        const expectedOneOneBlend = {
-            color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-            alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
-        };
-        // Winding resolved before installing temporary cache state -> entry 1 keeps SUBTRACT on target 0 and both entries see target 1 = ONEONE.
         expect(firstTargets[0].blend).toEqual({
             color: { srcFactor: "zero", dstFactor: "one-minus-src", operation: "add" },
             alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
         });
-        expect(firstTargets[1].blend).toEqual(expectedOneOneBlend);
+        expect(firstTargets[1].blend).toEqual({
+            color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
+            alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+        });
         expect(secondTargets[0].blend).toEqual({
             color: { srcFactor: "dst", dstFactor: "zero", operation: "add" },
             alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
         });
-        expect(secondTargets[1].blend).toEqual(expectedOneOneBlend);
+        expect(secondTargets[1].blend).toEqual({
+            color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+            alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+        });
 
         // Matching draw with target 0 = MULTIPLY and target 1 = ONEONE must hit the warmed pipeline without synchronous compilation.
         engine.setAlphaMode(Constants.ALPHA_MULTIPLY, false, 0);
         engine.setAlphaMode(Constants.ALPHA_ONEONE, false, 1);
         draw(effect, {});
         expect(device.createRenderPipeline).not.toHaveBeenCalled();
+    });
+
+    it("restores live pipeline cache before invoking a later entry's winding observer so draws inside it see live blend state", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw } = createEngine(true);
+        const effect = createEffect([]);
+
+        // Live blend state is COMBINE.
+        engine.setAlphaMode(Constants.ALPHA_COMBINE, true);
+
+        // Entry 2 warms COMBINE on a mesh whose world-matrix observer draws synchronously.
+        const secondMesh = {
+            geometry: mesh.geometry,
+            subMeshes: [
+                {
+                    effect,
+                    getMaterial: () => ({ _isReverseSide: () => false }),
+                    getRenderingMesh: () => ({ _getDrawSideOrientation: () => 0 }),
+                },
+            ],
+            computeWorldMatrix: () => {
+                draw(effect, {});
+            },
+        } as unknown as AbstractMesh;
+
+        await Promise.all(
+            engine.createRenderPipelineAsync([
+                { effect, mesh, alphaMode: Constants.ALPHA_ADD },
+                { effect, mesh: secondMesh, alphaMode: Constants.ALPHA_COMBINE },
+            ])
+        );
+
+        // The synchronous draw inside the second callback must see live COMBINE, not entry 1's temporary ADD factors.
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(1);
+        const callbackDrawTarget = (device.createRenderPipeline.mock.calls[0][0] as GPURenderPipelineDescriptor).fragment?.targets?.[0] as GPUColorTargetState | undefined;
+        expect(callbackDrawTarget?.blend).toEqual({
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        });
     });
 
     it("rejects out-of-range writeMask values at the prewarm boundary regardless of cache state", async () => {
@@ -466,7 +507,22 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         engine.setAlphaMode(Constants.ALPHA_COMBINE, true);
         engine.setColorWrite(false);
 
-        const secondMesh = { geometry: mesh.geometry } as { geometry: AbstractMesh["geometry"] };
+        const secondObserver = vi.fn();
+        const secondMesh = {
+            geometry: mesh.geometry,
+            subMeshes: [
+                {
+                    effect,
+                    getMaterial: () => ({ _isReverseSide: () => false }),
+                    getRenderingMesh: () => ({ _getDrawSideOrientation: () => 0 }),
+                },
+            ],
+            computeWorldMatrix: secondObserver,
+        } as {
+            geometry: AbstractMesh["geometry"];
+            subMeshes: any[];
+            computeWorldMatrix: typeof secondObserver;
+        };
         const firstMesh = {
             geometry: mesh.geometry,
             subMeshes: [
@@ -487,6 +543,25 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
                 { effect, mesh: secondMesh as unknown as AbstractMesh, alphaMode: Constants.ALPHA_ADD, writeMask: 0xf },
             ])
         ).toThrow("mesh has no geometry");
+        expect(secondObserver).not.toHaveBeenCalled();
+
+        // A mesh whose own winding observer detaches its geometry must also throw the missing-geometry error.
+        const selfDetachingMesh = {
+            geometry: mesh.geometry,
+            subMeshes: [
+                {
+                    effect,
+                    getMaterial: () => ({ _isReverseSide: () => false }),
+                    getRenderingMesh: () => ({ _getDrawSideOrientation: () => 0 }),
+                },
+            ],
+            computeWorldMatrix: () => {
+                selfDetachingMesh.geometry = null;
+            },
+        } as { geometry: AbstractMesh["geometry"]; subMeshes: any[]; computeWorldMatrix: () => void };
+        expect(() => engine.createRenderPipelineAsync({ effect, mesh: selfDetachingMesh as unknown as AbstractMesh, alphaMode: Constants.ALPHA_ADD })).toThrow(
+            "mesh has no geometry"
+        );
 
         // Cache state must still be restored after the mid-batch throw.
         draw(effect, {});

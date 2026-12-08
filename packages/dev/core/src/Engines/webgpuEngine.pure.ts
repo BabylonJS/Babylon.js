@@ -5064,24 +5064,62 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const promises: Promise<GPURenderPipeline>[] = [];
         const cache = this._cacheRenderPipeline;
         let prewarmAlphaState: Nullable<AlphaState> = null;
+        let cacheModified = false;
+
+        const restoreLiveCacheState = () => {
+            cache.setColorFormat(this._colorFormat);
+            cache.setDepthStencilFormat(this._depthTextureFormat);
+            cache.setBuffers(this._currentVertexBuffers ?? null, this._currentIndexBuffer, this._currentOverrideVertexBuffers ?? null);
+            cache.setDepthCullingState(
+                this._depthCullingState.cull ?? false,
+                this._depthCullingState.frontFace ?? 2,
+                this._depthCullingState.cullFace ?? 1,
+                this._depthCullingState.zOffset,
+                this._depthCullingState.zOffsetUnits,
+                this._depthCullingState.depthTest ?? true,
+                this._depthCullingState.depthMask ?? true,
+                this._depthCullingState.depthFunc
+            );
+            cache.setAlphaBlendEnabled(this._alphaState._alphaBlend, this._alphaState._numTargetEnabled);
+            cache.setAlphaBlendFactors(this._alphaState._blendFunctionParameters, this._alphaState._blendEquationParameters);
+            cache.setStencilEnabled(this._stencilStateComposer.enabled ?? false);
+            cache.setWriteMask(this.getColorWrite() ? 0xf : 0);
+        };
 
         try {
             for (let i = 0; i < entries.length; i++) {
                 const entry = entries[i];
 
-                // Resolve winding before installing temporary cache state so any world-matrix observer
-                // side effects (e.g. changing live blend state or detaching geometry) settle first.
-                const frontFace = entry.frontFace ?? this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh);
+                // Reject an already-detached mesh before invoking its winding callback.
+                if (!entry.mesh.geometry) {
+                    throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
+                }
+
+                // Resolve winding with the live pipeline cache intact so any world-matrix observer
+                // (e.g. drawing, changing live blend state, or detaching geometry) never sees an
+                // earlier entry's temporary prewarm state.
+                let frontFace = entry.frontFace;
+                if (frontFace === undefined) {
+                    if (cacheModified) {
+                        restoreLiveCacheState();
+                        cacheModified = false;
+                    }
+                    frontFace = this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh);
+                }
+
+                // Re-read live geometry after winding resolution in case this mesh's own observer detached or replaced it.
+                const geometry = entry.mesh.geometry;
+                if (!geometry) {
+                    throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
+                }
+
+                cacheModified = true;
 
                 // Render target formats
                 cache.setColorFormat(entry.colorFormat ?? this._colorFormat);
                 cache.setDepthStencilFormat(entry.depthStencilFormat ?? this._depthTextureFormat);
 
-                // Vertex / index buffers from mesh (re-check live geometry in case an observer detached it)
-                const geometry = entry.mesh.geometry;
-                if (!geometry) {
-                    throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
-                }
+                // Vertex / index buffers from mesh
                 cache.setBuffers(geometry.getVertexBuffers(), geometry.getIndexBuffer(), null);
 
                 // Alpha / blend state
@@ -5155,24 +5193,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 }
             }
         } finally {
-            // Restore the cache state to the engine's current tracked state once after the entire batch
-            cache.setColorFormat(this._colorFormat);
-            cache.setDepthStencilFormat(this._depthTextureFormat);
-            cache.setBuffers(this._currentVertexBuffers ?? null, this._currentIndexBuffer, this._currentOverrideVertexBuffers ?? null);
-            cache.setDepthCullingState(
-                this._depthCullingState.cull ?? false,
-                this._depthCullingState.frontFace ?? 2,
-                this._depthCullingState.cullFace ?? 1,
-                this._depthCullingState.zOffset,
-                this._depthCullingState.zOffsetUnits,
-                this._depthCullingState.depthTest ?? true,
-                this._depthCullingState.depthMask ?? true,
-                this._depthCullingState.depthFunc
-            );
-            cache.setAlphaBlendEnabled(this._alphaState._alphaBlend, this._alphaState._numTargetEnabled);
-            cache.setAlphaBlendFactors(this._alphaState._blendFunctionParameters, this._alphaState._blendEquationParameters);
-            cache.setStencilEnabled(this._stencilStateComposer.enabled ?? false);
-            cache.setWriteMask(this.getColorWrite() ? 0xf : 0);
+            if (cacheModified) {
+                restoreLiveCacheState();
+            }
         }
 
         return promises;
