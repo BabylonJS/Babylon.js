@@ -444,6 +444,56 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         });
     });
 
+    it("treats null frontFace like omitted frontFace for cache restoration, winding inference, and cull-state key isolation", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw } = createEngine(true);
+        const effect = createEffect([]);
+
+        // Live blend state is COMBINE, live rasterization is unculled clockwise.
+        engine.setAlphaMode(Constants.ALPHA_COMBINE, true);
+        engine.setState(false, 0, true, true, true);
+
+        const inferredObserver = vi.fn(() => {
+            // Confirm cache was restored to live COMBINE before this callback runs.
+            const liveCache = (engine as any)._cacheRenderPipeline;
+            expect(liveCache._alphaBlendFuncParams).toBe((engine as any)._alphaState._blendFunctionParameters);
+        });
+        const nullFrontFaceMesh = {
+            geometry: mesh.geometry,
+            subMeshes: [
+                {
+                    effect,
+                    getMaterial: () => ({ _isReverseSide: () => false }),
+                    getRenderingMesh: () => ({ _getDrawSideOrientation: () => Constants.MATERIAL_CounterClockWiseSideOrientation }),
+                },
+            ],
+            computeWorldMatrix: inferredObserver,
+        } as unknown as AbstractMesh;
+
+        await Promise.all(
+            engine.createRenderPipelineAsync([
+                { effect, mesh, alphaMode: Constants.ALPHA_ADD, frontFace: 2 },
+                { effect, mesh: nullFrontFaceMesh, alphaMode: Constants.ALPHA_DISABLE, cullEnabled: true, frontFace: null as unknown as number },
+            ])
+        );
+
+        expect(inferredObserver).toHaveBeenCalledTimes(1);
+        expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(2);
+        const prewarmedDesc = device.createRenderPipelineAsync.mock.calls[1][0] as GPURenderPipelineDescriptor;
+        expect(prewarmedDesc.primitive?.frontFace).toBe("ccw");
+        expect(prewarmedDesc.primitive?.cullMode).toBe("back");
+
+        // An otherwise identical unculled clockwise draw must not collide with the back-culled prewarmed pipeline.
+        engine.setAlphaMode(Constants.ALPHA_DISABLE, true);
+        engine.setState(false, 0, true, true, true);
+        draw(effect, {});
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(1);
+        const drawDesc = device.createRenderPipeline.mock.calls[0][0] as GPURenderPipelineDescriptor;
+        expect(drawDesc.primitive?.cullMode).toBe("none");
+        expect(drawDesc.primitive?.frontFace).toBe("cw");
+    });
+
     it("rejects out-of-range writeMask values at the prewarm boundary regardless of cache state", async () => {
         RegisterEnginesWebGPUExtensionsEngineAlpha();
         RegisterAbstractEngineStates();
