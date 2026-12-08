@@ -20,8 +20,8 @@ export class ShaderDefineIsDefinedOperator extends ShaderDefineExpression {
     }
 
     public override isFalse(preprocessors: { [key: string]: string }) {
-        // a literal reads as a define that is not defined, but only 0 is false
-        const literal = parseInt(this.define);
-        return isNaN(literal) ? !this.isTrue(preprocessors) : literal === 0;
+        // a literal reads as a define that is not defined, but only 0 and !1 are false
+        const literal = /^\s*(!?)\s*(\d+)\s*$/.exec(this.define);
+        return literal ? (parseInt(literal[2]) === 0) !== (literal[1] === "!") : !this.isTrue(preprocessors);
     }
 }

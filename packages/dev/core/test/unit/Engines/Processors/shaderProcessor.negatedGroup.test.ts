@@ -105,6 +105,12 @@ describe("ShaderProcessor: #if !(...)", () => {
         expect(kept("!(A || 1)", ["A"])).toBe(false);
         expect(kept("!(A && 1)", [])).toBe(true);
         expect(kept("!(A && 1)", ["A"])).toBe(false);
+        // a negated literal too: !0 is 1
+        expect(kept("!(A && !0)", [])).toBe(true);
+        expect(kept("!(A && !0)", ["A"])).toBe(false);
+        expect(kept("!(A || !0)", [])).toBe(false);
+        expect(kept("!(A || !1)", [])).toBe(true);
+        expect(kept("!(A || !1)", ["A"])).toBe(false);
         // nested: !(0 || !A) is A
         expect(kept("!(0 || !(A))", [])).toBe(false);
         expect(kept("!(0 || !(A))", ["A"])).toBe(true);
