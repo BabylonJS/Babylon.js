@@ -899,102 +899,105 @@ export function RegisterInstancedMesh(): void {
         }
 
         let bindingsChanged = false;
-        for (const kind in this.instancedBuffers) {
-            let size = this._userInstancedBuffersStorage.sizes[kind];
-            const stride = this._userInstancedBuffersStorage.strides[kind];
+        try {
+            for (const kind in this.instancedBuffers) {
+                let size = this._userInstancedBuffersStorage.sizes[kind];
+                const stride = this._userInstancedBuffersStorage.strides[kind];
 
-            // Resize if required
-            const expectedSize = (instanceCount + 1) * stride;
+                // Resize if required
+                const expectedSize = (instanceCount + 1) * stride;
 
-            while (size < expectedSize) {
-                size *= 2;
-            }
-
-            if (this._userInstancedBuffersStorage.data[kind].length != size) {
-                this._userInstancedBuffersStorage.data[kind] = new Float32Array(size);
-                this._userInstancedBuffersStorage.sizes[kind] = size;
-                if (!usePerPassStorage && this._userInstancedBuffersStorage.vertexBuffers[kind]) {
-                    this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
-                    this._userInstancedBuffersStorage.vertexBuffers[kind] = null;
+                while (size < expectedSize) {
+                    size *= 2;
                 }
-            }
 
-            const data = this._userInstancedBuffersStorage.data[kind];
+                if (this._userInstancedBuffersStorage.data[kind].length != size) {
+                    this._userInstancedBuffersStorage.data[kind] = new Float32Array(size);
+                    this._userInstancedBuffersStorage.sizes[kind] = size;
+                    if (!usePerPassStorage && this._userInstancedBuffersStorage.vertexBuffers[kind]) {
+                        this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
+                        this._userInstancedBuffersStorage.vertexBuffers[kind] = null;
+                        bindingsChanged = true;
+                    }
+                }
 
-            // Update data buffer
-            let offset = 0;
-            if (renderSelf) {
-                const value = this.instancedBuffers[kind] ?? 0;
+                const data = this._userInstancedBuffersStorage.data[kind];
 
-                if (value.toArray) {
-                    value.toArray(data, offset);
-                } else if (value.copyToArray) {
-                    value.copyToArray(data, offset);
+                // Update data buffer
+                let offset = 0;
+                if (renderSelf) {
+                    const value = this.instancedBuffers[kind] ?? 0;
+
+                    if (value.toArray) {
+                        value.toArray(data, offset);
+                    } else if (value.copyToArray) {
+                        value.copyToArray(data, offset);
+                    } else {
+                        data[offset] = value;
+                    }
+                    if (this.isDisposed()) {
+                        return;
+                    }
+
+                    offset += stride;
+                }
+
+                for (let instanceIndex = 0; instanceIndex < instanceCount; instanceIndex++) {
+                    const instance = visibleInstances![instanceIndex];
+                    if (!instance || instance.isDisposed() || !instance.instancedBuffers) {
+                        return;
+                    }
+
+                    const value = instance.instancedBuffers[kind] ?? 0;
+
+                    if (value.toArray) {
+                        value.toArray(data, offset);
+                    } else if (value.copyToArray) {
+                        value.copyToArray(data, offset);
+                    } else {
+                        data[offset] = value;
+                    }
+                    if (this.isDisposed() || instance.isDisposed()) {
+                        return;
+                    }
+
+                    offset += stride;
+                }
+
+                // Update vertex buffer (per-pass in WebGPU, shared in WebGL)
+                if (perPassVertexBuffers) {
+                    const vertexBuffer = perPassVertexBuffers[kind];
+                    const buffer = vertexBuffer?.getBuffer();
+                    if (!vertexBuffer || !buffer || buffer.capacity < offset * Float32Array.BYTES_PER_ELEMENT) {
+                        // Another pass may already have recorded a snapshot using its own buffer.
+                        vertexBuffer?.dispose();
+                        perPassVertexBuffers[kind] = new VertexBuffer(this.getEngine(), data, kind, true, false, stride, true);
+                        bindingsChanged = true;
+                    } else {
+                        vertexBuffer.getWrapperBuffer().updateDirectly(data, 0, offset / stride);
+                    }
                 } else {
-                    data[offset] = value;
-                }
-                if (this.isDisposed()) {
-                    return;
-                }
-
-                offset += stride;
-            }
-
-            for (let instanceIndex = 0; instanceIndex < instanceCount; instanceIndex++) {
-                const instance = visibleInstances![instanceIndex];
-                if (!instance || instance.isDisposed() || !instance.instancedBuffers) {
-                    return;
-                }
-
-                const value = instance.instancedBuffers[kind] ?? 0;
-
-                if (value.toArray) {
-                    value.toArray(data, offset);
-                } else if (value.copyToArray) {
-                    value.copyToArray(data, offset);
-                } else {
-                    data[offset] = value;
-                }
-                if (this.isDisposed() || instance.isDisposed()) {
-                    return;
-                }
-
-                offset += stride;
-            }
-
-            // Update vertex buffer (per-pass in WebGPU, shared in WebGL)
-            if (perPassVertexBuffers) {
-                const vertexBuffer = perPassVertexBuffers[kind];
-                const buffer = vertexBuffer?.getBuffer();
-                if (!vertexBuffer || !buffer || buffer.capacity < offset * Float32Array.BYTES_PER_ELEMENT) {
-                    // Another pass may already have recorded a snapshot using its own buffer.
-                    vertexBuffer?.dispose();
-                    perPassVertexBuffers[kind] = new VertexBuffer(this.getEngine(), data, kind, true, false, stride, true);
-                    bindingsChanged = true;
-                } else {
-                    vertexBuffer.getWrapperBuffer().updateDirectly(data, 0, offset / stride);
-                }
-            } else {
-                if (!this._userInstancedBuffersStorage.vertexBuffers[kind]) {
-                    this._userInstancedBuffersStorage.vertexBuffers[kind] = new VertexBuffer(
-                        this.getEngine(),
-                        this._userInstancedBuffersStorage.data[kind],
-                        kind,
-                        true,
-                        false,
-                        stride,
-                        true
-                    );
-                    bindingsChanged = true;
-                } else {
-                    this._userInstancedBuffersStorage.vertexBuffers[kind].updateDirectly(data, 0);
+                    if (!this._userInstancedBuffersStorage.vertexBuffers[kind]) {
+                        this._userInstancedBuffersStorage.vertexBuffers[kind] = new VertexBuffer(
+                            this.getEngine(),
+                            this._userInstancedBuffersStorage.data[kind],
+                            kind,
+                            true,
+                            false,
+                            stride,
+                            true
+                        );
+                        bindingsChanged = true;
+                    } else {
+                        this._userInstancedBuffersStorage.vertexBuffers[kind].updateDirectly(data, 0);
+                    }
                 }
             }
-        }
-
-        if (bindingsChanged) {
-            this._invalidateInstanceVertexArrayObject();
-            this._invalidateVertexBufferBindings();
+        } finally {
+            if (bindingsChanged && !this.isDisposed()) {
+                this._invalidateInstanceVertexArrayObject();
+                this._invalidateVertexBufferBindings();
+            }
         }
     };
 

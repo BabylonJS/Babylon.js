@@ -30,6 +30,7 @@ import { SubMesh } from "core/Meshes/subMesh";
 import { VertexData } from "core/Meshes/mesh.vertexData";
 import { InstancedMesh } from "core/Meshes/instancedMesh";
 import { TransformNode } from "core/Meshes/transformNode";
+import { SnapshotRenderingHelper } from "core/Misc/snapshotRenderingHelper";
 import { ParticleSystem } from "core/Particles/particleSystem";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import "core/Rendering/boundingBoxRenderer";
@@ -3746,7 +3747,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         engine.getCaps().instancedArrays = true;
         const scene = new Scene(engine);
         scene.needsPreviousWorldMatrices = true;
-        scene.floatingOriginOffset.set(10_000_000, 0, 0);
+        vi.spyOn(scene, "floatingOriginOffset", "get").mockReturnValue(new Vector3(10_000_000, 0, 0));
         try {
             const camera = new FreeCamera("motionOriginCam", new Vector3(0, 0, -5), scene);
             camera.setTarget(Vector3.Zero());
@@ -3809,6 +3810,248 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(storage.instancesPreviousData[16 + 12]).toBe(10_000_001);
             expect(storage.instancesData[12]).toBe(50);
         } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps SnapshotRenderingHelper.updateMesh safe on empty batches before the first instanced draw and preserves packed-state cleanup", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
+        const scene = new Scene(engine);
+        scene.needsPreviousWorldMatrices = true;
+        try {
+            const camera = new FreeCamera("snapEmptyCam", new Vector3(0, 0, -5), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("snapEmptySrc", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("snapEmptyMat", scene);
+            mesh.isVisible = false;
+
+            const inst = mesh.createInstance("snapEmptyInst");
+            inst.isVisible = false;
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            const helper = new SnapshotRenderingHelper(scene);
+            let snapshotEnabled = true;
+            vi.spyOn(engine, "snapshotRendering", "get").mockImplementation(() => snapshotEnabled);
+            vi.spyOn(engine, "snapshotRenderingMode", "get").mockReturnValue(Constants.SNAPSHOTRENDERING_FAST);
+
+            // Before any instanced draw, instancesData is unallocated and the current pass has no visible batch.
+            const ds = (mesh as any)._instanceDataStorage;
+            const storage = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+            expect(storage?.instancesData).toBeUndefined();
+            expect(() => helper.updateMesh(mesh)).not.toThrow();
+
+            // After a visible instanced draw populates _packedInstances, a subsequent empty snapshot update must still clear packed state.
+            snapshotEnabled = false;
+            inst.isVisible = true;
+            scene.render();
+            const activeStorage = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+            expect(activeStorage._packedInstances.length).toBe(1);
+
+            inst.isVisible = false;
+            scene.render();
+            snapshotEnabled = true;
+            expect(() => helper.updateMesh(mesh)).not.toThrow();
+            expect(activeStorage._packedInstances.length).toBe(0);
+
+            helper.dispose();
+        } finally {
+            scene.dispose();
+            engine.dispose();
+            vi.restoreAllMocks();
+        }
+    });
+
+    it("invalidates vertex bindings when an earlier custom instanced attribute grows and a later attribute aborts via disposal", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        engine.getCaps().vertexArrayObject = true;
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("attrAbortVaoCam", new Vector3(0, 0, -20), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("attrAbortVaoSrc", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("attrAbortVaoMat", scene);
+            mesh.isVisible = false;
+            mesh.registerInstancedBuffer("attrA", 4);
+            mesh.registerInstancedBuffer("attrB", 4);
+            mesh.instancedBuffers.attrA = new Color4(1, 0, 0, 1);
+            mesh.instancedBuffers.attrB = new Color4(0, 1, 0, 1);
+
+            const instances: InstancedMesh[] = [];
+            for (let i = 0; i < 35; i++) {
+                const inst = mesh.createInstance(`attrAbortInst${i}`);
+                inst.alwaysSelectAsActiveMesh = true;
+                inst.instancedBuffers.attrA = new Color4(1, 0, 0, 1);
+                inst.instancedBuffers.attrB = new Color4(0, 1, 0, 1);
+                instances.push(inst);
+            }
+
+            const releasedVaos: unknown[] = [];
+            let nextVaoId = 1;
+            const recordedVaoInputs: Array<{ id: number; attrAVbo: unknown }> = [];
+            vi.spyOn(engine, "recordVertexArrayObject").mockImplementation((_vertexBuffers: any, _indexBuffer: any, _effect: any, overrideVertexBuffers?: any) => {
+                const vao = { id: nextVaoId++ } as unknown as WebGLVertexArrayObject;
+                recordedVaoInputs.push({ id: (vao as unknown as { id: number }).id, attrAVbo: overrideVertexBuffers?.attrA });
+                return vao;
+            });
+            vi.spyOn(engine, "releaseVertexArrayObject").mockImplementation((vao: WebGLVertexArrayObject) => {
+                releasedVaos.push(vao);
+            });
+            vi.spyOn(engine, "bindVertexArrayObject").mockImplementation(() => {});
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1: grow matrix buffers and attrB to 64 slots with 35 instances.
+            scene.render();
+
+            // Re-register attrA so it stays first in instancedBuffers order with a fresh 32-slot VBO while
+            // matrix buffers and attrB already hold 64-slot capacity.
+            mesh.registerInstancedBuffer("attrA", 4);
+            mesh.instancedBuffers.attrA = new Color4(1, 0, 0, 1);
+            for (const inst of instances) {
+                inst.instancedBuffers.attrA = new Color4(1, 0, 0, 1);
+            }
+
+            // Frame 2: render with 10 visible instances to cache a VAO pointing at the 32-slot attrA VBO.
+            for (let i = 10; i < instances.length; i++) {
+                instances[i].isVisible = false;
+            }
+            scene.render();
+            const userStorage = (mesh as any)._userInstancedBuffersStorage;
+            const oldAttrAVbo = userStorage.vertexBuffers.attrA;
+            expect(oldAttrAVbo).toBeTruthy();
+            expect(Object.keys(userStorage.vertexArrayObjects).length).toBeGreaterThan(0);
+
+            // Frame 3: unhide all 35 instances so attrA grows 32 -> 64 (replacing its VBO) while matrix buffers and
+            // attrB keep their 64-slot VBOs; last instance disposes itself while serializing attrB.
+            for (let i = 10; i < instances.length; i++) {
+                instances[i].isVisible = true;
+            }
+            const lastInst = instances[instances.length - 1];
+            let disposeSelfOnAttrB = true;
+            lastInst.instancedBuffers.attrB = {
+                toArray: (array: Float32Array, index: number) => {
+                    array[index] = 0;
+                    array[index + 1] = 1;
+                    array[index + 2] = 0;
+                    array[index + 3] = 1;
+                    if (disposeSelfOnAttrB) {
+                        disposeSelfOnAttrB = false;
+                        lastInst.dispose();
+                    }
+                },
+            };
+
+            const invalidateVaoSpy = vi.spyOn(mesh, "_invalidateInstanceVertexArrayObject");
+            const invalidateBindingsSpy = vi.spyOn(mesh, "_invalidateVertexBufferBindings");
+            releasedVaos.length = 0;
+            recordedVaoInputs.length = 0;
+
+            expect(() => scene.render()).not.toThrow();
+            expect(lastInst.isDisposed()).toBe(true);
+            const grownAttrAVbo = userStorage.vertexBuffers.attrA;
+            expect(grownAttrAVbo).toBeTruthy();
+            expect(grownAttrAVbo).not.toBe(oldAttrAVbo);
+            expect(invalidateVaoSpy).toHaveBeenCalledTimes(1);
+            expect(invalidateBindingsSpy).toHaveBeenCalledTimes(1);
+            expect(releasedVaos.length).toBeGreaterThan(0);
+            expect(Object.keys(userStorage.vertexArrayObjects).length).toBe(0);
+
+            // Frame 4: recovered draw with 34 surviving instances needs no buffer growth and must record a fresh VAO using the grown attrA VBO.
+            scene.render();
+            expect(userStorage.vertexBuffers.attrA).toBe(grownAttrAVbo);
+            expect(recordedVaoInputs.length).toBeGreaterThan(0);
+            expect(recordedVaoInputs[recordedVaoInputs.length - 1].attrAVbo).toBe(grownAttrAVbo);
+        } finally {
+            scene.dispose();
+            engine.dispose();
+            vi.restoreAllMocks();
+        }
+    });
+
+    it("retries frozen motion-history commit after a one-shot custom attribute serializer throws", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        scene.needsPreviousWorldMatrices = true;
+        try {
+            const camera = new FreeCamera("frozenThrowCam", new Vector3(0, 0, -5), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("frozenThrowSrc", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("frozenThrowMat", scene);
+            mesh.alwaysSelectAsActiveMesh = true;
+            mesh.position.set(0, 0, 0);
+            mesh.registerInstancedBuffer("customData", 4);
+            mesh.instancedBuffers.customData = new Color4(1, 1, 1, 1);
+
+            const inst = mesh.createInstance("frozenThrowInst");
+            inst.alwaysSelectAsActiveMesh = true;
+            inst.position.set(1, 0, 0);
+
+            let throwOnce = false;
+            inst.instancedBuffers.customData = {
+                toArray: (array: Float32Array, index: number) => {
+                    if (throwOnce) {
+                        throwOnce = false;
+                        throw new Error("one-shot serializer failure");
+                    }
+                    array[index] = 1;
+                    array[index + 1] = 0;
+                    array[index + 2] = 0;
+                    array[index + 3] = 1;
+                },
+            };
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1 (unfrozen): baseline draw commits source X = 0 and inst X = 1 into previous world matrices.
+            scene.render();
+            const ds = (mesh as any)._instanceDataStorage;
+            expect(ds.masterMeshPreviousWorldMatrix.m[12]).toBeCloseTo(0);
+            expect(inst._previousWorldMatrix!.m[12]).toBeCloseTo(1);
+
+            // Move source to X = 2 and instance to X = 5, freeze active meshes, and trigger a one-shot serializer throw on the frozen pack.
+            mesh.position.set(2, 0, 0);
+            mesh.computeWorldMatrix(true);
+            inst.position.set(5, 0, 0);
+            inst.computeWorldMatrix(true);
+            scene.freezeActiveMeshes();
+            expect(ds.isFrozen).toBe(true);
+            throwOnce = true;
+            expect(() => scene.render()).toThrow("one-shot serializer failure");
+            expect(ds.masterMeshPreviousWorldMatrix.m[12]).toBeCloseTo(0);
+            expect(inst._previousWorldMatrix!.m[12]).toBeCloseTo(1);
+
+            // Frame 2 (frozen retry): serializer succeeds and draws at source X = 2, inst X = 5; history must now commit both.
+            expect(() => scene.render()).not.toThrow();
+            expect(ds.masterMeshPreviousWorldMatrix.m[12]).toBeCloseTo(2);
+            expect(inst._previousWorldMatrix!.m[12]).toBeCloseTo(5);
+
+            // Frame 3 (unfrozen moving draw to source X = 4, inst X = 9): previous-world upload must carry X = 2 and X = 5 from the drawn frozen frame.
+            scene.unfreezeActiveMeshes();
+            mesh.position.set(4, 0, 0);
+            inst.position.set(9, 0, 0);
+            scene.render();
+            const storage = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+            expect(storage.instancesPreviousData[12]).toBeCloseTo(2);
+            expect(storage.instancesPreviousData[16 + 12]).toBeCloseTo(5);
+            expect(storage.instancesData[12]).toBeCloseTo(4);
+            expect(storage.instancesData[16 + 12]).toBeCloseTo(9);
+            expect(ds.masterMeshPreviousWorldMatrix.m[12]).toBeCloseTo(4);
+            expect(inst._previousWorldMatrix!.m[12]).toBeCloseTo(9);
+        } finally {
+            scene.unfreezeActiveMeshes();
             vi.restoreAllMocks();
             scene.dispose();
             engine.dispose();

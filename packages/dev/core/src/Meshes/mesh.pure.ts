@@ -152,6 +152,8 @@ class _InstanceDataStorageRenderPass {
     /** @internal */
     public _packedInFrozenMode = false;
     /** @internal */
+    public _packedCommitted = false;
+    /** @internal */
     public _packedEpoch = 0;
     /** @internal */
     public _packedInstanceLookup: Nullable<Set<InstancedMesh>> = null;
@@ -2344,6 +2346,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         needsTransparentSort: boolean,
         floatingOriginOffset: Vector3
     ): boolean {
+        if (!instanceStorage._packedCommitted) {
+            return true;
+        }
+
         // Fast path for unchanged frozen draws: once this batch revision and array have been validated against the GPU
         // buffer, avoid scanning instances on every submesh draw unless sort state or floating origin changed.
         if (
@@ -2486,27 +2492,36 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         let ownsSampledScratch = false;
         let stagedBaseOffset = 0;
         let stagedPackedCount = 0;
+        let packedWorldUpdateFlag = -1;
+        let packedMatchesBatch = false;
         let stableSubmitted: Nullable<Array<InstancedMesh>> = null;
         let ownsSubmittedScratch = false;
 
         try {
             if (shouldPack) {
-                if (trackPreviousMatrices) {
-                    const requiredDoubles = Math.max(instanceStorage.instancesData.length, (visibleInstanceCount + (renderSelf ? 1 : 0)) * 16);
+                const wasTransparentSorted = instanceStorage._packedTransparentSorted;
+                instanceStorage._packedCommitted = false;
+                instanceStorage._packedValidatedRevision = -1;
+                instanceStorage._packedValidatedArray = null;
+                instanceStorage._packedTransparentSorted = false;
+
+                const requiredDoubles = (visibleInstanceCount + (renderSelf ? 1 : 0)) * 16;
+                if (trackPreviousMatrices && requiredDoubles > 0) {
+                    const scratchLength = Math.max(instanceStorage.instancesData?.length ?? 0, requiredDoubles);
                     if (!instanceStorage._packedSampledWorldScratchInUse) {
                         instanceStorage._packedSampledWorldScratchInUse = true;
                         ownsSampledScratch = true;
-                        if (!instanceStorage._packedSampledWorldScratch || instanceStorage._packedSampledWorldScratch.length < requiredDoubles) {
-                            instanceStorage._packedSampledWorldScratch = new Float64Array(requiredDoubles);
+                        if (!instanceStorage._packedSampledWorldScratch || instanceStorage._packedSampledWorldScratch.length < scratchLength) {
+                            instanceStorage._packedSampledWorldScratch = new Float64Array(scratchLength);
                         }
                         stagedWorldData = instanceStorage._packedSampledWorldScratch;
                     } else {
-                        stagedWorldData = new Float64Array(requiredDoubles);
+                        stagedWorldData = new Float64Array(scratchLength);
                     }
                 }
 
                 const world = this.getWorldMatrix();
-                const worldUpdateFlag = world.updateFlag;
+                packedWorldUpdateFlag = world.updateFlag;
                 if (renderSelf) {
                     const worldM = world.asArray();
                     if (trackPreviousMatrices) {
@@ -2528,14 +2543,14 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     instancesCount++;
                 }
 
-                let packedMatchesBatch = true;
+                packedMatchesBatch = true;
                 let packFailed = false;
                 if (visibleInstances) {
                     if (needsTransparentSort) {
                         // Snapshot pre-sort order unless visibleInstances already holds the previous sorted order, so a later
                         // frozen pass rebuild in registration order can still match this sorted buffer without re-uploading.
                         let alreadyMatchesSorted =
-                            instanceStorage._packedTransparentSorted &&
+                            wasTransparentSorted &&
                             instanceStorage._packedUnsortedInstancesValid &&
                             instanceStorage._packedUnsortedInstances !== null &&
                             instanceStorage._packedInstances !== null &&
@@ -2756,16 +2771,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 if (packFailed || this.isDisposed()) {
                     return;
                 }
-
-                instanceStorage._packedRenderSelf = renderSelf;
-                instanceStorage._packedMasterMatrixFlag = renderSelf ? worldUpdateFlag : -1;
-                instanceStorage._packedTransparentSorted = needsTransparentSort && packedMatchesBatch;
-                instanceStorage._packedFloatingOriginX = floatingOriginOffset.x;
-                instanceStorage._packedFloatingOriginY = floatingOriginOffset.y;
-                instanceStorage._packedFloatingOriginZ = floatingOriginOffset.z;
-                instanceStorage._packedInFrozenMode = instanceDataStorage.isFrozen;
-                instanceStorage._packedValidatedRevision = packedMatchesBatch ? instanceStorage._batchRevision : -1;
-                instanceStorage._packedValidatedArray = packedMatchesBatch ? visibleInstances : null;
             } else {
                 instancesCount = (renderSelf ? 1 : 0) + visibleInstanceCount;
             }
@@ -2896,22 +2901,35 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 return;
             }
 
-            if (shouldPack && trackPreviousMatrices && stagedWorldData) {
-                if (renderSelf) {
-                    if (!instanceDataStorage.masterMeshPreviousWorldMatrix) {
-                        instanceDataStorage.masterMeshPreviousWorldMatrix = Matrix.FromArray(stagedWorldData, 0);
-                    } else {
-                        Matrix.FromArrayToRef(stagedWorldData, 0, instanceDataStorage.masterMeshPreviousWorldMatrix);
-                    }
-                }
-                if (stagedPackedCount > 0 && submittedInstances) {
-                    for (let i = 0; i < stagedPackedCount; i++) {
-                        const inst = submittedInstances[i];
-                        const slotOffset = stagedBaseOffset + i * 16;
-                        if (!inst._previousWorldMatrix) {
-                            inst._previousWorldMatrix = Matrix.FromArray(stagedWorldData, slotOffset);
+            if (shouldPack) {
+                instanceStorage._packedRenderSelf = renderSelf;
+                instanceStorage._packedMasterMatrixFlag = renderSelf ? packedWorldUpdateFlag : -1;
+                instanceStorage._packedTransparentSorted = needsTransparentSort && packedMatchesBatch;
+                instanceStorage._packedFloatingOriginX = floatingOriginOffset.x;
+                instanceStorage._packedFloatingOriginY = floatingOriginOffset.y;
+                instanceStorage._packedFloatingOriginZ = floatingOriginOffset.z;
+                instanceStorage._packedInFrozenMode = instanceDataStorage.isFrozen;
+                instanceStorage._packedValidatedRevision = packedMatchesBatch ? instanceStorage._batchRevision : -1;
+                instanceStorage._packedValidatedArray = packedMatchesBatch ? visibleInstances : null;
+                instanceStorage._packedCommitted = true;
+
+                if (trackPreviousMatrices && stagedWorldData) {
+                    if (renderSelf) {
+                        if (!instanceDataStorage.masterMeshPreviousWorldMatrix) {
+                            instanceDataStorage.masterMeshPreviousWorldMatrix = Matrix.FromArray(stagedWorldData, 0);
                         } else {
-                            Matrix.FromArrayToRef(stagedWorldData, slotOffset, inst._previousWorldMatrix);
+                            Matrix.FromArrayToRef(stagedWorldData, 0, instanceDataStorage.masterMeshPreviousWorldMatrix);
+                        }
+                    }
+                    if (stagedPackedCount > 0 && submittedInstances) {
+                        for (let i = 0; i < stagedPackedCount; i++) {
+                            const inst = submittedInstances[i];
+                            const slotOffset = stagedBaseOffset + i * 16;
+                            if (!inst._previousWorldMatrix) {
+                                inst._previousWorldMatrix = Matrix.FromArray(stagedWorldData, slotOffset);
+                            } else {
+                                Matrix.FromArrayToRef(stagedWorldData, slotOffset, inst._previousWorldMatrix);
+                            }
                         }
                     }
                 }
@@ -3242,6 +3260,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             dataStorage._packedUnsortedInstancesValid = false;
             dataStorage._packedTransparentSorted = false;
             dataStorage._packedInFrozenMode = false;
+            dataStorage._packedCommitted = false;
             dataStorage._packedEpoch = 0;
             dataStorage._packedInstanceLookup = null;
             if (this._instanceDataStorage._trackedAlternateInstances) {
