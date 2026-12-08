@@ -339,7 +339,7 @@ export class Effect implements IDisposable {
         return !!(this._vertexSourceCode && this._fragmentSourceCode) || !!(this._vertexSourceCodeOverride && this._fragmentSourceCodeOverride);
     }
 
-    private static _BaseCache: { [key: number]: DataBuffer } = {};
+    private static _BaseCache: { [key: number]: DataBuffer | undefined } = {};
     private _processingContext: Nullable<_IShaderProcessingContext>;
     /** @internal What the current prepared sources were prepared with, for a define fallback to prepare them again. */
     public _preparedSources?: _IPreparedSources;
@@ -1229,6 +1229,42 @@ export class Effect implements IDisposable {
         }
         Effect._BaseCache[bufferName] = buffer;
         this._engine.bindUniformBufferBase(buffer, bufferName, name);
+    }
+
+    /**
+     * Forgets the buffer bound to a uniform block of the effect, so that its next binding is not skipped by the binding cache, and
+     * _getBoundUniformBuffer returns undefined until a buffer is bound to the block again
+     * @param name Name of the uniform block
+     * @internal
+     */
+    public _forgetUniformBufferBinding(name: string): void {
+        const bufferName = this._uniformBuffersNames[name];
+        if (bufferName !== undefined) {
+            Effect._BaseCache[bufferName] = undefined;
+        }
+    }
+
+    /**
+     * Gets the buffer last bound to a uniform block of the effect
+     * @param name Name of the uniform block
+     * @returns the buffer, or undefined if none has been bound since _forgetUniformBufferBinding
+     * @internal
+     */
+    public _getBoundUniformBuffer(name: string): DataBuffer | undefined {
+        const bufferName = this._uniformBuffersNames[name];
+        return bufferName === undefined ? undefined : Effect._BaseCache[bufferName];
+    }
+
+    /**
+     * Gets whether the linked program of the effect has a uniform block: false when the block is not active in the program, its
+     * declaration being compiled out of the selected variant (WebGL2). The program is asked even for a block the effect does not
+     * list, its list being binding metadata and not the blocks of the program. True when the engine cannot tell
+     * @param name Name of the uniform block
+     * @returns false if no buffer needs to be bound to the block for a draw
+     * @internal
+     */
+    public _isUniformBlockActive(name: string): boolean {
+        return this._pipelineContext?._isUniformBlockActive?.(name) ?? true;
     }
 
     /**
