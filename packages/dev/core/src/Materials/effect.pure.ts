@@ -16,7 +16,6 @@ import {
 } from "../Engines/Processors/shaderProcessingOptions";
 import { type IMatrixLike, type IVector2Like, type IVector3Like, type IVector4Like, type IColor3Like, type IColor4Like, type IQuaternionLike } from "../Maths/math.like";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
-import { type WebGPUEngine } from "../Engines/webgpuEngine.pure";
 import { type IEffectFallbacks } from "./iEffectFallbacks";
 import { ShaderStore as EngineShaderStore } from "../Engines/shaderStore";
 import { ShaderLanguage } from "./shaderLanguage";
@@ -330,9 +329,6 @@ export class Effect implements IDisposable {
 
     // True when the asynchronous preparation of the current pipeline context failed and no other preparation was started since
     private _pipelinePreparationFailed = false;
-
-    // True when the current pipeline context failed after it was reported compiled (see _prepareEffect), until a new one is compiled
-    private _compiledPipelineContextFailed = false;
 
     /**
      * True when the effect has shader sources it can be compiled from (rebuilt after a context loss for instance).
@@ -953,7 +949,6 @@ export class Effect implements IDisposable {
         this._engine.bindSamplers(this);
 
         this._compilationError = "";
-        this._compiledPipelineContextFailed = false;
         this._isReady = true;
         if (this.onCompiled) {
             this.onCompiled(this);
@@ -1041,17 +1036,12 @@ export class Effect implements IDisposable {
                                 this._processCompilationErrors(e, previousPipelineContext);
                                 return;
                             }
-                            // The effect was reported compiled with this context, and the context it replaced was released then
+                            // The effect was reported compiled with this context (WebGPU finds the errors of its shader modules once they
+                            // compiled): the context it replaced is released, and the draws of the effect may already be cached with this one
+                            // (render pipelines, bind groups, bundles). The effect keeps it, not ready, and no fallback is tried: a fallback
+                            // would replace the context of an effect that was ready, which these caches do not expect.
                             this._isReady = false;
-                            this._compiledPipelineContextFailed = true;
-                            // The render pipelines created with the failed modules are cached by effect: a fallback must not reuse them
-                            this.uniqueId = Effect._UniqueIdSeed++;
-                            const engine = this._engine as WebGPUEngine;
-                            if (engine.snapshotRendering) {
-                                // a snapshot recorded with the effect replays the pipeline of the failed modules
-                                engine.snapshotRenderingReset();
-                            }
-                            this._processCompilationErrors(e, null);
+                            this._processCompilationErrors(e, null, false);
                         });
                     }
                 },
@@ -1134,18 +1124,13 @@ export class Effect implements IDisposable {
         // In case a previous compilation was successful, we need to restore the previous pipeline context
         if (previousPipelineContext) {
             this._pipelineContext = previousPipelineContext;
-            // not ready when it is the context that failed after it was reported compiled, which a fallback failed to replace
-            this._isReady = !this._compiledPipelineContextFailed;
+            this._isReady = true;
             notifyErrors();
         }
 
         // Lets try to compile fallbacks as long as we have some.
         if (fallbacks && allowFallbacks) {
-            if (!this._compiledPipelineContextFailed) {
-                this._pipelineContext = null;
-            }
-            // else the effect keeps the context that failed after it was reported compiled: the materials that do not check the effect
-            // again (frozen, already ready) still bind and draw it. The fallback prepared next replaces it, and releases it once compiled.
+            this._pipelineContext = null;
             // When the error is a variant failing to prepare, a rank that leaves its defines unchanged would only prepare it again.
             let hasNextVariant = false;
             while (!hasNextVariant && fallbacks.hasMoreFallbacks) {

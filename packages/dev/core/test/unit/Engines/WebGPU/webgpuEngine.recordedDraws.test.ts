@@ -102,12 +102,7 @@ describe("WebGPUEngine recorded draws", () => {
             createMaterialContext: () => materialContext,
         } as any);
         const markOwnerSlotUsed = vi.fn();
-        // the slot of the draw context in the leftover uniform buffer is bound: the draw records its commands
-        const effect = {
-            onBind: null,
-            _onBindObservable: null,
-            _pipelineContext: { uniformBuffer: { _markOwnerSlotUsed: markOwnerSlotUsed, _isOwnerSlotBound: () => true } },
-        } as any;
+        const effect = { onBind: null, _onBindObservable: null, _pipelineContext: { uniformBuffer: { _markOwnerSlotUsed: markOwnerSlotUsed } } } as any;
         drawWrapper.setEffect(effect);
         const drawContext = drawWrapper.drawContext as WebGPUDrawContext;
         materialContext.isDirty = false;
@@ -120,8 +115,7 @@ describe("WebGPUEngine recorded draws", () => {
             _currentRenderTarget: null,
             currentSampleCount: 1,
             _currentDrawContext: drawContext,
-            _currentEffect: effect,
-            _useOwnerKeyedUniformBufferSlots: true,
+            _currentEffect: { _pipelineContext: {} },
             _currentIndexBuffer: null,
             _bundleList: { numDrawCalls: 0, getBundleEncoder: () => encoder },
             _cacheRenderPipeline: { colorFormats: [], vertexBuffers: [{ effectiveBuffer: { underlyingResource: {} }, _validOffsetRange: true, byteOffset: 0 }] },
@@ -203,17 +197,6 @@ describe("WebGPUEngine recorded draws", () => {
         effect._onBindObservable = { hasObservers: () => true };
         expect(replay()).toBe(false);
         effect._onBindObservable = { hasObservers: () => false };
-        expect(replay()).toBe(true);
-    });
-
-    it("does not encode again a draw recorded with the pipeline context its effect replaced since (a fallback compiled after a compilation error)", () => {
-        const { effect, keep, replay } = setup();
-        expect(replay()).toBe(true);
-        const failed = effect._pipelineContext;
-        // the fallback has other bindings: the draw records its commands again with them
-        effect._pipelineContext = { uniformBuffer: failed.uniformBuffer };
-        expect(replay()).toBe(false);
-        keep();
         expect(replay()).toBe(true);
     });
 
@@ -428,8 +411,7 @@ describe("WebGPUEngine recorded draws and the render pass command batcher", () =
             createDrawContext: () => new WebGPUDrawContext({ createRawBuffer: () => ({}), setRawData: () => {}, releaseBuffer: () => true } as any, {} as any),
             createMaterialContext: () => materialContext,
         } as any);
-        const effect = { onBind: null, _onBindObservable: null, _pipelineContext: {} } as any;
-        drawWrapper.setEffect(effect);
+        drawWrapper.setEffect({ onBind: null, _onBindObservable: null, _pipelineContext: {} } as any);
         const drawContext = drawWrapper.drawContext as WebGPUDrawContext;
         materialContext.isDirty = false;
         drawContext.resetIsDirty(materialContext.updateId);
@@ -440,7 +422,7 @@ describe("WebGPUEngine recorded draws and the render pass command batcher", () =
             _currentRenderTarget: null,
             currentSampleCount: 1,
             _currentDrawContext: drawContext,
-            _currentEffect: effect,
+            _currentEffect: { _pipelineContext: {} },
             _currentIndexBuffer: drawKind === WebGPURenderPassDrawKind.INDEXED ? { underlyingResource: resource<GPUBuffer>(), is32Bits: true } : null,
             _cacheRenderPipeline: { colorFormats: [], vertexBuffers: [vertexBuffer], setAlphaBlendEnabled: () => {} },
             _bundleList: bundleList,

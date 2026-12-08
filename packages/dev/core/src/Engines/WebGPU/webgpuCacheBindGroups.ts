@@ -105,7 +105,7 @@ export class WebGPUCacheBindGroups {
 
         const cacheIsDisabled = this.disabled || materialContext.forceBindGroupCreation;
         if (!cacheIsDisabled) {
-            if (!drawContext.isDirty(materialContext.updateId) && !materialContext.isDirty && drawContext._bindGroupsPipelineContext === webgpuPipelineContext) {
+            if (!drawContext.isDirty(materialContext.updateId) && !materialContext.isDirty) {
                 WebGPUCacheBindGroups._NumBindGroupsNoLookupCurrentFrame++;
                 return drawContext.bindGroups!;
             }
@@ -145,7 +145,6 @@ export class WebGPUCacheBindGroups {
 
         drawContext.resetIsDirty(materialContext.updateId);
         materialContext.isDirty = false;
-        drawContext._bindGroupsPipelineContext = webgpuPipelineContext;
 
         if (bindGroups) {
             drawContext.bindGroups = bindGroups;
