@@ -573,10 +573,16 @@ export class PrePassRenderer {
         // would update it at the next draw, possibly after its attachments were cleared for that draw. A custom registration hook can have enabled
         // attachments that the requirements do not show.
         if (!this._hasUnknownCameraRequirements && this._cameraRequirements.length === this.renderTargets.length && this._isRequirementShared(index)) {
-            this._cameraRequirements.splice(index, 1);
-        } else {
-            this._hasStaleRequirements = true;
+            const requirement = this._cameraRequirements.splice(index, 1)[0];
+            this.renderTargets.splice(index, 1);
+            // The other render targets needed its effects at the last update, but may need others now, if the camera of one changed since.
+            if (requirement && !this._areCameraRequirementsUnchanged(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate)) {
+                this._hasStaleRequirements = true;
+            }
+            return;
         }
+
+        this._hasStaleRequirements = true;
         this.renderTargets.splice(index, 1);
     }
 
@@ -584,12 +590,19 @@ export class PrePassRenderer {
      * Checks if the requirement recorded for a render target is met by the other render targets: they need each of its effects, and image
      * processing if it needs it.
      * @param index The index of the render target
-     * @returns true if the render target needs nothing from the prepass that another render target does not need
+     * @returns true if the render target needs nothing from the prepass that another render target does not need, and has no post-process of
+     * its own if it needs something
      */
     private _isRequirementShared(index: number): boolean {
         const requirement = this._cameraRequirements[index];
         if (!requirement) {
             return true;
+        }
+
+        // Its own post-processes are disposed with it. An image processing post-process stops applying image processing by post-process when
+        // disposed, also for the other render targets: the update at the next check applies it again.
+        if (this.renderTargets[index].renderTargetTexture?.postProcesses?.length) {
+            return false;
         }
 
         let hasImageProcessing = !requirement.hasImageProcessing;

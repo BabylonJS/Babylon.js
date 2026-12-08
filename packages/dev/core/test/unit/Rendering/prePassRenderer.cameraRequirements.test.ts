@@ -497,6 +497,70 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
     });
 
+    it("prepares a render target for the camera it switched to before it draws when a render target that needed the effect of its former camera is disposed", () => {
+        const depth = Constants.PREPASS_DEPTH_TEXTURE_TYPE;
+        const normal = Constants.PREPASS_NORMAL_TEXTURE_TYPE;
+        const depthCamera = new FreeCamera("depthCamera", Vector3.Zero(), scene);
+        addEffect(depthCamera, "depthEffect", [depth]);
+        const normalCamera = new FreeCamera("normalCamera", Vector3.Zero(), scene);
+        addEffect(normalCamera, "normalEffect", [depth, normal]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        const createTarget = (name: string) => {
+            const target = new RenderTargetTexture(name, 16, scene);
+            target.renderList = [];
+            target.useCameraPostProcesses = true;
+            target.activeCamera = depthCamera;
+            scene.customRenderTargets.push(target);
+            return target;
+        };
+        const surviving = createTarget("surviving");
+        const disposed = createTarget("disposed");
+        scene.render();
+        scene.render();
+        expect(prePassRenderer.getIndex(depth)).not.toBe(-1);
+        expect(prePassRenderer.getIndex(normal)).toBe(-1);
+
+        // Changing the camera of a render target does not mark the prepass as dirty, and the requirement recorded for the other render target is
+        // the one recorded for this one.
+        surviving.activeCamera = normalCamera;
+        disposed.dispose();
+        let normalIndexAtDraw = -1;
+        surviving.onBeforeRenderObservable.addOnce(() => {
+            normalIndexAtDraw = prePassRenderer.getIndex(normal);
+        });
+        scene.render();
+
+        expect(normalIndexAtDraw).not.toBe(-1);
+        expect(surviving._prePassRenderTarget!.enabled).toBe(true);
+    });
+
+    it("applies image processing by post-process for the viewport at the next frame when a render target is disposed with its own image processing post-process", () => {
+        // The viewport has image processing and no prepass effect, and applies the exposure only when image processing is applied by post-process.
+        const viewport = scene.activeCamera!;
+        const viewportImageProcessing = new ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+        scene.imageProcessingConfiguration.exposure = 2;
+        // A render target with its own image processing post-process, which uses the scene's configuration too.
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.renderList = [];
+        const targetImageProcessing = new ImageProcessingPostProcess("targetImageProcessing", 1, null, undefined, engine);
+        target.addPostProcess(targetImageProcessing);
+        scene.customRenderTargets.push(target);
+        scene.render();
+        scene.render();
+        expect(targetImageProcessing.imageProcessingConfiguration).toBe(scene.imageProcessingConfiguration);
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        expect(viewportImageProcessing.getEffect().defines).toContain("#define EXPOSURE");
+
+        // Disposing its image processing post-process stops applying image processing by post-process.
+        target.dispose();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(false);
+        scene.render();
+
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        expect(viewportImageProcessing.getEffect().defines).toContain("#define EXPOSURE");
+    });
+
     it("draws the last camera checked after four camera switches by an observer of the check after the render targets, and selects the observer's camera after the frame", () => {
         const viewport = scene.activeCamera!;
         // The viewport draws to an output render target, whose render pass is the one its materials are read with.
