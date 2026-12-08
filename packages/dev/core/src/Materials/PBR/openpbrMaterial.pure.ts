@@ -41,6 +41,9 @@ import {
     PrepareDefinesForMergedUV,
     PrepareDefinesForMisc,
     PrepareDefinesForMultiview,
+    GetMultiviewEyeLayers,
+    EffectHasDefine,
+    EyeLayersNeedHighPrecision,
     PrepareDefinesForOIT,
     PrepareDefinesForPrePass,
     PrepareUniformsAndSamplersList,
@@ -265,6 +268,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public DEPTHPREPASS = false;
     public ALPHABLEND = false;
     public ALPHA_FROM_BASE_COLOR_TEXTURE = false;
+    public TRANSPARENCY_MODE_BLENDS = false;
     public ALPHATESTVALUE = "0.5";
     public PREMULTIPLYALPHA = false;
 
@@ -395,6 +399,16 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public REFRACTED_BACKGROUND = false;
 
     /**
+     * The background texture holds the view of each eye in a layer (multiview).
+     */
+    public REFRACTED_BACKGROUND_EYE_LAYERS = false;
+
+    /**
+     * The layers of the background are sampled in high precision (a full float capture).
+     */
+    public REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP = false;
+
+    /**
      * Refraction of direct lights.
      */
     public REFRACTED_LIGHTS = false;
@@ -450,6 +464,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public POINTSIZE = false;
     public FOG = false;
     public LOGARITHMICDEPTH = false;
+    public MULTIVIEW = false;
     public CAMERA_ORTHOGRAPHIC = false;
     public CAMERA_PERSPECTIVE = false;
     public AREALIGHTSUPPORTED = true;
@@ -593,12 +608,32 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _specularWeight: Property<number> = new Property<number>("specular_weight", 1, "vReflectanceInfo", 4, 3);
 
     /**
-     * Weight texture of the specular lobe.
+     * Weight texture of the specular lobe, read from its red channel unless a loader selects alpha.
      * See OpenPBR's specs for specular_weight
+     * The glTF loader can instead read the weight from the alpha channel of specularColorTexture, when both use the
+     * same texture. This then returns null, but assigning null still clears that weight. If specularColorTexture is
+     * then replaced or removed, its previous texture becomes this texture, still read from alpha, and stays in use.
      */
-    @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")
-    accessor specularWeightTexture: Nullable<BaseTexture>;
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public get specularWeightTexture(): Nullable<BaseTexture> {
+        // Material plugins can read this while the base class constructor runs, before the sampler exists.
+        return this._specularWeightTexture?.value ?? null;
+    }
+    public set specularWeightTexture(value: Nullable<BaseTexture>) {
+        // Assigning null also clears a weight read from the alpha channel of the specular color texture.
+        if (this._specularWeightTexture.value === value && !this._useSpecularWeightFromSpecularColorTexture) {
+            // The texture is unchanged, but _setSpecularWeightTextureFromAlpha can still select its alpha channel.
+            if (value && value === this._specularWeightTextureFromAlpha) {
+                this._specularWeightTextureFromAlpha = null;
+                if (!this._useSpecularWeightFromAlpha) {
+                    this._useSpecularWeightFromAlpha = true;
+                    this._markAllSubMeshesAsTexturesDirty();
+                }
+            }
+            return;
+        }
+        this._specularWeightTexture.value = value;
+        this._onSpecularWeightTextureChanged();
+    }
     private _specularWeightTexture: Sampler = new Sampler("specular_weight", "specularWeight", "SPECULAR_WEIGHT");
 
     /**
@@ -613,10 +648,23 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Specular Color Texture property.
      * See OpenPBR's specs for specular_color
+     * When the specular weight is read from the alpha channel of this texture, as the glTF loader does when both use
+     * the same texture, replacing or removing it does not release the previous texture: it becomes
+     * specularWeightTexture and the weight is still read from its alpha channel. Assign null to specularWeightTexture
+     * to stop using it, for instance before disposing of it.
      */
-    @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")
-    accessor specularColorTexture: Nullable<BaseTexture>;
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public get specularColorTexture(): Nullable<BaseTexture> {
+        // Material plugins can read this while the base class constructor runs, before the sampler exists.
+        return this._specularColorTexture?.value ?? null;
+    }
+    public set specularColorTexture(value: Nullable<BaseTexture>) {
+        const previous = this._specularColorTexture.value;
+        if (previous === value) {
+            return;
+        }
+        this._specularColorTexture.value = value;
+        this._onSpecularColorTextureChanged(previous);
+    }
     private _specularColorTexture: Sampler = new Sampler("specular_color", "specularColor", "SPECULAR_COLOR");
 
     /**
@@ -1571,16 +1619,132 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Specifies that the specular weight will be read from the alpha channel.
      * This is for compatibility with glTF's KHR_materials_specular extension.
+     * It applies to the current specular weight texture only: assigning another one resets it.
+     * Setting it does not mark the material dirty: use _setSpecularWeightTextureFromAlpha to select it.
      * @internal
      */
     public _useSpecularWeightFromAlpha = false;
 
     /**
+     * Called when specularWeightTexture is assigned. The channel choices belong to the textures they were made for,
+     * so a newly assigned texture is read from its own red channel unless it is assigned with
+     * _setSpecularWeightTextureFromAlpha, as a loader or a weight moved from the specular color texture does.
+     * @internal
+     */
+    public _onSpecularWeightTextureChanged(): void {
+        const texture = this._specularWeightTexture.value;
+        const packing = !texture && this._packingSpecularWeight;
+        if (packing) {
+            // Only the first assignment of null packs the weight, so a later one clears it.
+            this._packingSpecularWeight = false;
+        }
+        const fromAlpha = !!texture && texture === this._specularWeightTextureFromAlpha;
+        if (fromAlpha) {
+            // Only the first assignment of that texture is read from alpha.
+            this._specularWeightTextureFromAlpha = null;
+        }
+        this._useSpecularWeightFromAlpha = packing || fromAlpha;
+        this._useSpecularWeightFromSpecularColorTexture = packing;
+        this._markAllSubMeshesAsTexturesDirty();
+    }
+
+    /**
+     * The texture being assigned to specularWeightTexture by _setSpecularWeightTextureFromAlpha, so it is read from
+     * alpha by the time the observers of the property run. Any other texture is read from red. It stays set until
+     * that texture is assigned, so a setter wrapper can assign another texture, such as null, before forwarding this
+     * one, and is cleared then, so assigning that texture again afterwards reads it from red.
+     */
+    private _specularWeightTextureFromAlpha: Nullable<BaseTexture> = null;
+
+    /**
+     * Assigns specularWeightTexture and reads the weight from its alpha channel, as glTF's KHR_materials_specular
+     * stores it. Whatever observes specularWeightTexture sees the texture already read from alpha, including when the
+     * texture was already assigned and read from red.
+     * @param texture the specular weight texture
+     * @internal
+     */
+    public _setSpecularWeightTextureFromAlpha(texture: BaseTexture): void {
+        if (this._specularWeightTexture.value === texture && this._useSpecularWeightFromAlpha && !this._useSpecularWeightFromSpecularColorTexture) {
+            // Already assigned and read from alpha, so there is nothing for observers to see.
+            return;
+        }
+        const pending = this._specularWeightTextureFromAlpha;
+        this._specularWeightTextureFromAlpha = texture;
+        try {
+            this.specularWeightTexture = texture;
+        } finally {
+            this._specularWeightTextureFromAlpha = pending;
+        }
+    }
+
+    /**
+     * Set while specularWeightTexture is cleared to read the weight from the alpha channel of the specular color
+     * texture, so the weight is read from there by the time the observers of the property run. The first assignment
+     * of null clears it, so any later one, such as an observer clearing the texture, clears the weight as documented.
+     * _clearSpecularWeightTexture cancels it.
+     */
+    private _packingSpecularWeight = false;
+
+    /**
+     * Clears specularWeightTexture and a weight read from the alpha channel of the specular color texture, even when
+     * called while _packSpecularWeightInSpecularColorTexture is packing that weight. The explicit clear cancels that
+     * packing, so the assignment of null it was made for clears the weight too.
+     * @internal
+     */
+    public _clearSpecularWeightTexture(): void {
+        this._packingSpecularWeight = false;
+        this.specularWeightTexture = null;
+    }
+
+    /**
+     * Reads the specular weight from the alpha channel of the specular color texture and clears
+     * specularWeightTexture, as glTF's KHR_materials_specular does when both use the same texture. Whatever observes
+     * specularWeightTexture sees it cleared with the weight already read from the color texture.
+     * @internal
+     */
+    public _packSpecularWeightInSpecularColorTexture(): void {
+        if (this._specularWeightTexture.value) {
+            const pending = this._packingSpecularWeight;
+            this._packingSpecularWeight = true;
+            try {
+                this.specularWeightTexture = null;
+            } finally {
+                this._packingSpecularWeight = pending;
+            }
+            return;
+        }
+        // The weight texture is already null, so there is no change of the property to report.
+        this._useSpecularWeightFromSpecularColorTexture = true;
+        this._useSpecularWeightFromAlpha = true;
+        this._markAllSubMeshesAsTexturesDirty();
+    }
+
+    /**
      * Specifies that the specular weight will be read from the alpha channel of the specular color texture.
      * This is for compatibility with glTF's KHR_materials_specular extension.
+     * Assigning a specular weight texture, even null, resets it (except from _packSpecularWeightInSpecularColorTexture),
+     * and assigning another specular color texture moves the weight to the specular weight texture
+     * (see _onSpecularColorTextureChanged).
      * @internal
      */
     public _useSpecularWeightFromSpecularColorTexture = false;
+
+    /**
+     * Called when specularColorTexture changes. A specular weight read from the alpha channel of the previous
+     * texture stays with that texture, which becomes the specular weight texture, so the alpha channel of the
+     * new texture is not read as the weight.
+     * @param previous the previous specular color texture
+     */
+    private _onSpecularColorTextureChanged(previous: Nullable<BaseTexture>): void {
+        if (this._useSpecularWeightFromSpecularColorTexture && previous) {
+            // Through the public property, so whatever observes it sees the new weight texture. The assignment
+            // clears the color-alpha flag and marks the submeshes dirty.
+            this._setSpecularWeightTextureFromAlpha(previous);
+            return;
+        }
+        this._useSpecularWeightFromSpecularColorTexture = false;
+        this._markAllSubMeshesAsTexturesDirty();
+    }
 
     /**
      * Specifies if the material uses anisotropy weight read from the geometry tangent texture's blue channel.
@@ -2158,7 +2322,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * @returns whether or not the alpha value of the albedo texture should be used for alpha blending.
      */
     protected _shouldUseAlphaFromBaseColorTexture(): boolean {
-        return this._hasAlphaChannel() && this._transparencyMode !== Material.MATERIAL_OPAQUE && !this.geometryOpacityTexture;
+        return this.baseColorTexture != null && this.baseColorTexture.hasAlpha && this._useAlphaFromBaseColorTexture && this._transparencyMode !== Material.MATERIAL_OPAQUE;
     }
 
     /**
@@ -2166,6 +2330,58 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      */
     protected _hasAlphaChannel(): boolean {
         return (this.baseColorTexture != null && this.baseColorTexture.hasAlpha && this._useAlphaFromBaseColorTexture) || this.geometryOpacityTexture != null;
+    }
+
+    /**
+     * Gets the texture whose alpha channel the color pass alpha tests: the base color texture when its alpha is used
+     * and there is no geometry opacity texture. With a geometry opacity texture, the color pass alpha tests the red
+     * channel of that texture instead, so this returns null.
+     * @returns the texture used for the alpha test, or null if the alpha test does not read the alpha channel of a texture
+     */
+    public override getAlphaTestTexture(): Nullable<BaseTexture> {
+        if (!this.getScene().texturesEnabled || this.geometryOpacityTexture) {
+            return null;
+        }
+
+        return this._shouldUseAlphaFromBaseColorTexture() ? this.baseColorTexture : null;
+    }
+
+    /**
+     * Gets the geometry opacity texture: the color pass alpha tests its red channel.
+     * @returns the geometry opacity texture, or null if there is none or scene textures are disabled
+     * @internal
+     */
+    public override _getRedChannelAlphaTestTexture(): Nullable<BaseTexture> {
+        return this.getScene().texturesEnabled ? this.geometryOpacityTexture : null;
+    }
+
+    /**
+     * @internal
+     */
+    public override _alphaTestsAllPassesAlike(): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     */
+    public override _getAlphaTestFactor(): number {
+        // The color pass alpha tests the geometry opacity times the red channel of the geometry opacity texture and that
+        // texture's level, or else times the base color alpha. Report the constants that a pass sampling the texture
+        // alone cannot read. Keep 1, the texture alone as before, when the alpha test debug view (88) skips the alpha
+        // test, with a custom shader, or when texture repetition moves the color pass's sample away from the plain UV
+        // that the depth passes sample, following the define preparation's check. Parallax does not move it: OpenPBR
+        // does not apply the parallax offset yet (uvOffset stays zero in openpbrNormalMapFragment), so with parallax the
+        // color pass samples the plain UV and still multiplies in the constants.
+        const engine = this.getScene().getEngine();
+        const usesTextureRepetition = this.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
+        const testsConstantTimesTexture = !this.customShaderNameResolve && !usesTextureRepetition && this.debugMode !== 88;
+        if (!testsConstantTimesTexture) {
+            return 1;
+        }
+
+        const redChannelTexture = this._getRedChannelAlphaTestTexture();
+        return redChannelTexture ? this.geometryOpacity * redChannelTexture.level : this.geometryOpacity;
     }
 
     /**
@@ -2666,7 +2882,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
 
                 if (defines.REFRACTED_BACKGROUND) {
-                    ubo.setTexture("backgroundRefractionSampler", this._backgroundRefractionTexture);
+                    // the sampler of the effect drawing, which can be the previous variant while the next one compiles
+                    ubo.setTexture(
+                        "backgroundRefractionSampler",
+                        (defines.MULTIVIEW || defines.REFRACTED_BACKGROUND_EYE_LAYERS) && EffectHasDefine(effect, "REFRACTED_BACKGROUND_EYE_LAYERS")
+                            ? (this._backgroundRefractionTexture as RenderTargetTexture)._eyeLayersTexture
+                            : this._backgroundRefractionTexture
+                    );
                     ubo.updateMatrix("backgroundRefractionMatrix", this._backgroundRefractionTexture!.getReflectionTextureMatrix());
                     TmpVectors.Vector3[1].set(Math.log2(this._backgroundRefractionTexture!.getSize().width), 0, 0);
                     ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
@@ -2746,10 +2968,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public override getAnimatables(): IAnimatable[] {
         const results = super.getAnimatables();
 
-        // Loop through samplers and push animated textures to list.
+        // Loop through samplers and push animated textures to list, once each, since samplers can share a texture.
         for (const key in this._samplersList) {
             const sampler = this._samplersList[key];
-            if (sampler.value && sampler.value.animations && sampler.value.animations.length > 0) {
+            if (sampler.value && sampler.value.animations && sampler.value.animations.length > 0 && results.indexOf(sampler.value) === -1) {
                 results.push(sampler.value);
             }
         }
@@ -2801,7 +3023,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             }
         }
 
-        if (this._radianceTexture === texture) {
+        if (this._radianceTexture === texture || this._backgroundRefractionTexture === texture) {
             return true;
         }
 
@@ -2889,6 +3111,28 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         // Fallbacks
         const fallbacks = new EffectFallbacks();
         let fallbackRank = 0;
+
+        // HandleFallbacksForShadows only removes a light's shadow when SHADOWS is off, so a receiver whose shadow
+        // samplers take it past the fragment texture units would lose its secondary lights and never its shadows.
+        // Drop the shadows first and on their own, so the first retry keeps every light and every other feature.
+        let shadowFallbackRank = -1;
+        if (defines.SHADOWS) {
+            for (let lightIndex = 0; lightIndex < this._maxSimultaneousLights && defines["LIGHT" + lightIndex]; lightIndex++) {
+                if (defines["SHADOW" + lightIndex]) {
+                    shadowFallbackRank = fallbackRank;
+                    fallbacks.addFallback(shadowFallbackRank, "SHADOW" + lightIndex);
+                    // shadowsVertex writes a cascaded shadow's varyings under SHADOWCSM alone, and they are only
+                    // declared with SHADOW: drop both.
+                    if (defines["SHADOWCSM" + lightIndex]) {
+                        fallbacks.addFallback(shadowFallbackRank, "SHADOWCSM" + lightIndex);
+                    }
+                }
+            }
+        }
+        if (shadowFallbackRank >= 0) {
+            fallbackRank++;
+        }
+
         if (defines.USESPHERICALINVERTEX) {
             fallbacks.addFallback(fallbackRank++, "USESPHERICALINVERTEX");
         }
@@ -2923,7 +3167,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             fallbacks.addFallback(fallbackRank++, "TANGENT");
         }
 
-        fallbackRank = HandleFallbacksForShadows(defines, fallbacks, this._maxSimultaneousLights, fallbackRank);
+        // This removes each light after the first, one rank at a time. With a single light it returns 0, and the
+        // fallbacks below could then share the shadows' rank: keep them after it.
+        fallbackRank = Math.max(HandleFallbacksForShadows(defines, fallbacks, this._maxSimultaneousLights, fallbackRank), shadowFallbackRank + 1);
 
         if (defines.SPECULARTERM) {
             fallbacks.addFallback(fallbackRank++, "SPECULARTERM");
@@ -2950,7 +3196,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         if (defines.MULTIVIEW) {
-            fallbacks.addFallback(0, "MULTIVIEW");
+            // After the shadows, which a retry drops on their own.
+            fallbacks.addFallback(shadowFallbackRank + 1, "MULTIVIEW");
         }
 
         //Attributes
@@ -3281,6 +3528,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.ALPHATESTVALUE = `${this._alphaCutOff}${this._alphaCutOff % 1 === 0 ? "." : ""}`;
             defines.PREMULTIPLYALPHA = this.alphaMode === Constants.ALPHA_PREMULTIPLIED || this.alphaMode === Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
             defines.ALPHABLEND = this.needAlphaBlendingForMesh(mesh);
+            // Geometry opacity also makes opaque and alpha-tested materials blend. Alpha sources that only affect blending,
+            // such as vertex and instance color alpha, apply only when the transparency mode blends or is left unset.
+            defines.TRANSPARENCY_MODE_BLENDS = this._transparencyMode == null || this._transparencyModeIsBlend;
         }
 
         if (defines._areTexturesDirty) {
@@ -3391,13 +3641,23 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
 
+        // In multiview, a background rendered for the scene's camera holds the view of each eye in a layer
+        const backgroundEyeLayers = defines.REFRACTED_BACKGROUND ? GetMultiviewEyeLayers(this._backgroundRefractionTexture, defines.MULTIVIEW) : null;
+        const backgroundEyeLayersHighp = EyeLayersNeedHighPrecision(backgroundEyeLayers);
+        if (defines.REFRACTED_BACKGROUND_EYE_LAYERS !== !!backgroundEyeLayers || defines.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP !== backgroundEyeLayersHighp) {
+            defines.REFRACTED_BACKGROUND_EYE_LAYERS = !!backgroundEyeLayers;
+            defines.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP = backgroundEyeLayersHighp;
+            defines.markAsUnprocessed();
+        }
+
         // External config
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
 
         // Attribs
-        PrepareDefinesForAttributes(mesh, defines, true, true, true, this._transparencyMode !== Material.MATERIAL_OPAQUE);
+        // Vertex alpha is gated by TRANSPARENCY_MODE_BLENDS in the shader, which follows transparencyMode changes.
+        PrepareDefinesForAttributes(mesh, defines, true, true, true, true);
 
         // External config
         this._callbackPluginEventPrepareDefines(this._eventInfo);

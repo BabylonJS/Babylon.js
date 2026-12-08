@@ -33,10 +33,10 @@ vec4 slab_translucent_background = vec4(0., 0., 0., 1.);
                 float t_rg = clamp(t * 2.0, 0.0, 1.0);
                 float t_gb = clamp((t - 0.5) * 2.0, 0.0, 1.0);
                 vec3 refVec = mix(mix(refractedViewVectors[0], refractedViewVectors[1], t_rg), refractedViewVectors[2], t_gb);
-                vec3 uvw = vec3(backgroundRefractionMatrix * (view * vec4(vPositionW + refVec * geometry_thickness, 1.0)));
+                vec3 uvw = backgroundRefractionUVW(vPositionW + refVec * geometry_thickness);
                 vec2 coords = uvw.xy / uvw.z;
                 coords.y = 1.0 - coords.y;
-                vec4 s = texture2DLodEXT(backgroundRefractionSampler, coords + noiseOffset, refractionLOD);
+                vec4 s = sampleBackgroundRefraction(coords + noiseOffset, refractionLOD);
                 // Tent-function spectral weights: each peaks at its anchor wavelength
                 float rw = max(0.0, 1.0 - 2.0 * t);
                 float gw = max(0.0, 1.0 - abs(2.0 * t - 1.0));
@@ -51,21 +51,21 @@ vec4 slab_translucent_background = vec4(0., 0., 0., 1.);
         // Low quality: one sample per channel, noise-dithered when blurring.
         for (int i = 0; i < 3; i++) {
             vec3 refractedViewVector = refractedViewVectors[i];
-            vec3 uvw = vec3(backgroundRefractionMatrix * (view * vec4(vPositionW + refractedViewVector * geometry_thickness, 1.0)));
+            vec3 uvw = backgroundRefractionUVW(vPositionW + refractedViewVector * geometry_thickness);
             vec2 coords = uvw.xy / uvw.z;
             coords.y = 1.0 - coords.y;
             if (refractionLOD > 0.0) {
                 vec2 noiseOffset = noise.xy * lodTexelSize;
-                slab_translucent_background[i] = texture2DLodEXT(backgroundRefractionSampler, coords + noiseOffset, refractionLOD)[i];
+                slab_translucent_background[i] = sampleBackgroundRefraction(coords + noiseOffset, refractionLOD)[i];
             } else {
-                slab_translucent_background[i] = texture2DLodEXT(backgroundRefractionSampler, coords, 0.0)[i];
+                slab_translucent_background[i] = sampleBackgroundRefraction(coords, 0.0)[i];
             }
         }
         #endif
     }
     #else
     {
-        vec3 refractionUVW = vec3(backgroundRefractionMatrix * (view * vec4(vPositionW + refractedViewVector * geometry_thickness, 1.0)));
+        vec3 refractionUVW = backgroundRefractionUVW(vPositionW + refractedViewVector * geometry_thickness);
         vec2 refractionCoords = refractionUVW.xy / refractionUVW.z;
         refractionCoords.y = 1.0 - refractionCoords.y;
         if (refractionLOD > 0.0) {
@@ -79,17 +79,17 @@ vec4 slab_translucent_background = vec4(0., 0., 0., 1.);
                 vec2 u = vec2( cosA, sinA) * (0.5 * lodTexelSize);
                 vec2 v = vec2(-sinA, cosA) * (0.5 * lodTexelSize);
                 slab_translucent_background = 0.25 * (
-                    texture2DLodEXT(backgroundRefractionSampler, refractionCoords + u + v, refractionLOD) +
-                    texture2DLodEXT(backgroundRefractionSampler, refractionCoords - u + v, refractionLOD) +
-                    texture2DLodEXT(backgroundRefractionSampler, refractionCoords + u - v, refractionLOD) +
-                    texture2DLodEXT(backgroundRefractionSampler, refractionCoords - u - v, refractionLOD)
+                    sampleBackgroundRefraction(refractionCoords + u + v, refractionLOD) +
+                    sampleBackgroundRefraction(refractionCoords - u + v, refractionLOD) +
+                    sampleBackgroundRefraction(refractionCoords + u - v, refractionLOD) +
+                    sampleBackgroundRefraction(refractionCoords - u - v, refractionLOD)
                 );
             #else
                 vec2 noiseOffset = noise.xy * lodTexelSize;
-                slab_translucent_background = texture2DLodEXT(backgroundRefractionSampler, refractionCoords + noiseOffset, refractionLOD);
+                slab_translucent_background = sampleBackgroundRefraction(refractionCoords + noiseOffset, refractionLOD);
             #endif
         } else {
-            slab_translucent_background = texture2DLodEXT(backgroundRefractionSampler, refractionCoords, 0.0);
+            slab_translucent_background = sampleBackgroundRefraction(refractionCoords, 0.0);
         }
     }
     #endif

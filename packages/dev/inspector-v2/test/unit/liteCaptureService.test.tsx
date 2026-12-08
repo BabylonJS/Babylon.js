@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { type EngineContext, type SurfaceContext } from "@babylonjs/lite";

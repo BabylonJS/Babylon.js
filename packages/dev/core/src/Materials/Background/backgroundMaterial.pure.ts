@@ -213,6 +213,8 @@ class BackgroundMaterialDefines extends ImageProcessingDefinesMixin(BackgroundMa
     public SHADOWFLOAT = false;
     /** Defines whether logarithmic depth is enabled */
     public LOGARITHMICDEPTH = false;
+    /** Defines whether both eyes are rendered at once (multiview) */
+    public MULTIVIEW = false;
     /** Defines whether non-uniform scaling is applied */
     public NONUNIFORMSCALING = false;
     /** Defines whether alpha testing is enabled */

@@ -89,6 +89,14 @@ export function _SetGaussianPointSplattingControllerFactory(factory: GaussianPoi
 const _GaussianSplattingBytesPerSplat = 32;
 const _GaussianSplattingBytesPerShTexel = 16;
 
+function GetSourceAntialiased(source: object): boolean {
+    const explicit = (source as { antialiased?: boolean }).antialiased;
+    if (explicit !== undefined) {
+        return explicit;
+    }
+    return (source as { material?: { compensation?: boolean } | null }).material?.compensation === true;
+}
+
 interface IGaussianSplattingPartSource {
     name: string;
     _vertexCount: number;
@@ -96,6 +104,10 @@ interface IGaussianSplattingPartSource {
     _shData: Nullable<Uint8Array[]>;
     _shDegree: number;
     isCompound: boolean;
+    /** Opacity represented by a full alpha byte of `_splatsData` (default 1) */
+    opacityScale?: number;
+    /** Whether the part was trained with antialiasing (opacity compensation); falls back to the source mesh material when unset */
+    antialiased?: boolean;
     getWorldMatrix(): Matrix;
     getBoundingInfo(): BoundingInfo;
     dispose(): void;
@@ -330,6 +342,10 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
      * Visibility values for each part (0.0 to 1.0), indexed by part index.
      */
     protected _partVisibility: number[] = [];
+    /** Per-part opacity scale (the opacity represented by a full alpha byte); 1 for every format but SOG v3 */
+    protected _partOpacityScales: number[] = [];
+    /** Per-part antialiasing flag (the part's source material had compensation enabled when it was added) */
+    protected _partAntialiased: boolean[] = [];
 
     // Point-splatting settings, kept here so they can be set before the controller exists.
     private _pointScale = 1;
@@ -585,7 +601,7 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
         }
         this._lodBudgetParticipants = [];
         for (const proxy of this._partProxies) {
-            proxy.dispose();
+            proxy?.dispose();
         }
         this._partIndicesTexture?.dispose();
         this._partProxies = [];
@@ -650,7 +666,7 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
     /**
      * Whether the main color pass is rendered with the WebGPU compute point-splatting path instead of the
      * classic sorted quads. Off by default; other passes (shadows, picking, prepass) are unaffected. Falls
-     * back to the classic path for multiple or rig cameras, floating-origin scenes, clip planes, and streamed parts.
+     * back to the classic path for multiple or rig cameras, floating-origin scenes, clip planes, streamed parts, and content with opacity above 1 (SOG v3, including any such part of a compound).
      * Color rendering also falls back when the camera viewport does not cover the full target or projected-size visualization is enabled.
      * Wireframe, point-cloud, and other non-triangle fill modes use classic color, including scene-wide and mesh overrides.
      * Clipping and depth quantization use the supplied projection's planes, including frozen projections.
@@ -753,6 +769,23 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
      */
     public get _pointStreamingUnsupported(): boolean {
         return this._hasStreamingPart;
+    }
+
+    /**
+     * True when the mesh, or any part of a compound, has an opacity above 1 (SOG v3). Point splatting samples
+     * from opacity clamped to [0,1] before the Gaussian falloff, so it cannot reproduce them and the classic renderer is used.
+     * @internal
+     */
+    public get _pointOpacityUnsupported(): boolean {
+        if (this.opacityScale > 1) {
+            return true;
+        }
+        for (let i = 0; i < this._partOpacityScales.length; i++) {
+            if (this._partOpacityScales[i] > 1 && !this._tombstonedPartIndices.has(i)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -877,7 +910,7 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
         const partVisibilityData = this._partVisibilityData;
         partVisibilityData.length = this.partCount;
         for (let i = 0; i < this.partCount; i++) {
-            partVisibilityData[i] = this._partVisibility[i] ?? 1.0;
+            partVisibilityData[i] = (this._partVisibility[i] ?? 1.0) * (this._partOpacityScales[i] ?? 1.0);
         }
         effect.setArray("partVisibility", partVisibilityData);
     }
@@ -1108,6 +1141,26 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
     }
 
     /**
+     * Gets the opacity scale of a specific part of the compound: the opacity represented by a full alpha value of the part's data.
+     * It is 1 except for formats (SOG v3) whose opacity can exceed 1; the part's alpha is multiplied by it before the final clamp.
+     * @param partIndex index of the part, that must be between 0 and partCount - 1
+     * @returns the opacity scale of the part
+     */
+    public getPartOpacityScale(partIndex: number): number {
+        return this._partOpacityScales[partIndex] ?? 1.0;
+    }
+
+    /**
+     * Gets whether a part of the compound was trained with antialiasing, i.e. its source mesh material had opacity compensation
+     * enabled when it was added (what the SPLAT loader sets for antialiased files). Hosted streaming parts and unknown indices return false.
+     * @param partIndex index of the part
+     * @returns true if the part is antialiased
+     */
+    public getPartAntialiased(partIndex: number): boolean {
+        return this._partAntialiased[partIndex] === true;
+    }
+
+    /**
      * Sets the visibility for a specific part of the compound.
      * @param partIndex index of the part, that must be between 0 and partCount - 1
      * @param value the visibility value (0.0 to 1.0) to set
@@ -1220,6 +1273,8 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
     protected override _copyTextures(source: GaussianSplattingMeshBase): void {
         super._copyTextures(source);
         this._partIndicesTexture = (source as GaussianSplattingMesh)._partIndicesTexture?.clone()!;
+        this._partOpacityScales = (source as GaussianSplattingMesh)._partOpacityScales.slice();
+        this._partAntialiased = (source as GaussianSplattingMesh)._partAntialiased.slice();
     }
 
     protected override _onUpdateTextures(textureSize: Vector2) {
@@ -1355,6 +1410,8 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
             _shData: this._shData?.map((texture) => texture.subarray(shByteOffset, shByteOffset + shByteLength)) ?? null,
             _shDegree: this._shData ? this._shDegree : 0,
             isCompound: false,
+            opacityScale: this._partOpacityScales[proxy.partIndex] ?? 1,
+            antialiased: this._partAntialiased[proxy.partIndex] === true,
             getWorldMatrix: () => proxy.getWorldMatrix(),
             getBoundingInfo: () => proxy.getBoundingInfo(),
             dispose: () => {},
@@ -1510,6 +1567,12 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
             // First addPart on a plain mesh: assign its splats to part 0
             partIndicesA = new Uint8Array(splatCountA);
             nextPartIndex = splatCountA > 0 ? 1 : 0;
+            // The mesh's own data becomes part 0 and keeps its opacity scale; from now on the scale is per part
+            if (splatCountA > 0) {
+                this._partOpacityScales[0] = this.opacityScale;
+                this._partAntialiased[0] = GetSourceAntialiased(this);
+            }
+            this.opacityScale = 1;
         }
 
         this._partIndices = new Uint8Array(textureLength);
@@ -1525,6 +1588,8 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
             }
             const newPartIndex = nextPartIndex++;
             assignedPartIndices.push(newPartIndex);
+            this._partOpacityScales[newPartIndex] = other.opacityScale ?? 1;
+            this._partAntialiased[newPartIndex] = other._isReservedEmpty ? false : GetSourceAntialiased(other);
             assignedSplatsDataOffsets.push(dstOffset);
             this._partIndices.fill(newPartIndex, dstOffset, dstOffset + other._vertexCount);
             dstOffset += other._vertexCount;
@@ -2037,6 +2102,8 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
         this._partIndices = null;
         this._partMatrices = [];
         this._partVisibility = [];
+        this._partOpacityScales = [];
+        this._partAntialiased = [];
         this._cachedBoundingMin = null;
         this._cachedBoundingMax = null;
         this._part0LocalMin = null;
@@ -2636,6 +2703,11 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
         serializationObject.useGpuSort = this.useGpuSort;
         serializationObject.viewUpdateThreshold = this.viewUpdateThreshold;
         serializationObject._flipY = this._flipY;
+        serializationObject.opacityScale = this.opacityScale;
+        if (this._partProxies.length) {
+            serializationObject.partOpacityScales = Array.from({ length: this._partOpacityScales.length }, (_, i) => this._partOpacityScales[i] ?? 1);
+            serializationObject.partAntialiased = Array.from({ length: this._partOpacityScales.length }, (_, i) => this._partAntialiased[i] === true);
+        }
         serializationObject.pointSplattingScale = this._pointScale;
         serializationObject.pointSplattingRenderScale = this._pointRenderScale;
         serializationObject.pointSplattingOcclusionCulling = this._pointOcclusionCulling;
@@ -2711,8 +2783,9 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
 
         if (splatsData) {
             const flipY = parsedMesh._flipY ?? false;
-            mesh.updateData(splatsData, parsedShData, { flipY }, parsedPartIndices, parsedMesh.shDegree);
+            mesh.updateData(splatsData, parsedShData, { flipY, opacityScale: parsedMesh.opacityScale }, parsedPartIndices, parsedMesh.shDegree);
         }
+        mesh.opacityScale = parsedMesh.opacityScale ?? 1;
 
         // After updateData, which rebuilds the point-splatting state from the restored splats.
         if (parsedMesh.pointSplattingScale !== undefined) {
@@ -2732,6 +2805,17 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
             mesh.pointSplattingDepthRenderMode = true;
         }
 
+        // Restore every part's scale up front: part 0 of a compound built from a plain mesh has no proxy to restore it from.
+        if (Array.isArray(parsedMesh.partOpacityScales)) {
+            for (let i = 0; i < parsedMesh.partOpacityScales.length; i++) {
+                mesh._partOpacityScales[i] = parsedMesh.partOpacityScales[i] ?? 1;
+            }
+        }
+        if (Array.isArray(parsedMesh.partAntialiased)) {
+            for (let i = 0; i < parsedMesh.partAntialiased.length; i++) {
+                mesh._partAntialiased[i] = parsedMesh.partAntialiased[i] === true;
+            }
+        }
         if (parsedMesh.partProxies) {
             for (const serializedPart of parsedMesh.partProxies) {
                 const part = Object.assign({}, serializedPart);

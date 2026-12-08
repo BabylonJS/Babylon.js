@@ -19,7 +19,7 @@ import { EngineSelectionServiceDefinition } from "../../src/lite/engineSelection
 import { type EngineContext } from "@babylonjs/lite";
 
 // This test validates the Lite source barrel, consistent with the Full Inspector tests.
-// eslint-disable-next-line babylonjs/no-directory-barrel-imports, import/no-internal-modules
+// eslint-disable-next-line babylonjs/no-directory-barrel-imports
 import * as LitePublicApi from "../../src/lite/index";
 
 function CreateTestSelectionService(initialEntity: object | null = null): ISelectionService {

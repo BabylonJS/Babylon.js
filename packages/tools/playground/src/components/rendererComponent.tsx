@@ -2,7 +2,7 @@
 /* eslint-disable github/no-then */
 /* eslint-disable @typescript-eslint/no-floating-promises */
 import * as React from "react";
-import { type GlobalState, RuntimeMode, type InspectorV2Module } from "../globalState";
+import { type GlobalState, RuntimeMode, type InspectorV2Module, type IRunOptions } from "../globalState";
 import { Utilities } from "../tools/utilities";
 import { DownloadManager } from "../tools/downloadManager";
 import { AddFileRevision } from "../tools/localSession";
@@ -72,8 +72,8 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
             this.props.globalState.onErrorObservable.notifyObservers(e);
         };
 
-        this.props.globalState.onRunRequiredObservable.add(() => {
-            this._requestRun();
+        this.props.globalState.onRunRequiredObservable.add((options) => {
+            this._requestRun(options || undefined);
         });
 
         this._downloadManager = new DownloadManager(this.props.globalState);
@@ -157,6 +157,9 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
      * React lifecycle hook that runs when the component unmounts.
      */
     public override componentWillUnmount() {
+        this._activeRunId++;
+        this._activeRunAbortController?.abort(new Error("RenderingComponent unmounted."));
+        this._activeRunAbortController = null;
         this._smartAssetManagerCreatedObserver?.remove();
         this._smartAssetManagerCreatedObserver = null;
     }
@@ -252,6 +255,9 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     };
 
     private _notifyError(message: string) {
+        this._activeRunId++;
+        this._activeRunAbortController?.abort(new Error(message));
+        this._activeRunAbortController = null;
         this.props.globalState.onErrorObservable.notifyObservers({
             message: message,
         });
@@ -259,7 +265,13 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     }
 
     private _failRun(error: unknown, fallbackMessage: string) {
+        // Invalidate any in-flight background diagnostics and cancel in-flight compilation
+        // for this failed run so stale diagnostics cannot overwrite the fatal error banner
+        // and an abandoned compile cannot stall the compiler worker.
+        this._activeRunId++;
         const normalizedError = error instanceof Error ? error : new Error(fallbackMessage);
+        this._activeRunAbortController?.abort(normalizedError);
+        this._activeRunAbortController = null;
         (window as any).handleException(normalizedError);
         this._disposeTransientResources();
         this._finishRun();
@@ -288,6 +300,9 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
 
     private _preventReentrancy = false;
     private _queuedRunRequested = false;
+    private _queuedRunOptions: IRunOptions | undefined = undefined;
+    private _activeRunId = 0;
+    private _activeRunAbortController: AbortController | null = null;
 
     private _lastEngineKind: "webgpu" | "webgl2" | "webgl" | null = null;
 
@@ -304,24 +319,32 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         (window as any).canvas = fresh;
     };
 
-    private _requestRun() {
+    private _requestRun(options?: IRunOptions) {
         if (this._preventReentrancy) {
-            this._queuedRunRequested = true;
+            if (!this._queuedRunRequested) {
+                this._queuedRunRequested = true;
+                this._queuedRunOptions = options ? { ...options } : undefined;
+            } else if (!options?.skipDiagnostics && this._queuedRunOptions?.skipDiagnostics) {
+                // A manual run supersedes a queued hydration skip.
+                this._queuedRunOptions = { ...this._queuedRunOptions, skipDiagnostics: false };
+            }
             return;
         }
 
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
-        this._compileAndRunAsync();
+        this._compileAndRunAsync(options);
     }
 
     private _finishRun() {
         this._preventReentrancy = false;
 
         if (this._queuedRunRequested) {
+            const nextOptions = this._queuedRunOptions;
             this._queuedRunRequested = false;
+            this._queuedRunOptions = undefined;
             // Schedule the replay after the current stack unwinds so observers finish
             // handling the completed run before we start the queued one.
-            queueMicrotask(() => this._requestRun());
+            queueMicrotask(() => this._requestRun(nextOptions));
             return false;
         }
 
@@ -352,12 +375,21 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         }
     }
 
-    private async _compileAndRunAsync() {
+    private async _compileAndRunAsync(runOptions?: IRunOptions) {
         if (this._preventReentrancy) {
-            this._queuedRunRequested = true;
+            if (!this._queuedRunRequested) {
+                this._queuedRunRequested = true;
+                this._queuedRunOptions = runOptions ? { ...runOptions } : undefined;
+            } else if (!runOptions?.skipDiagnostics && this._queuedRunOptions?.skipDiagnostics) {
+                this._queuedRunOptions = { ...this._queuedRunOptions, skipDiagnostics: false };
+            }
             return;
         }
         this._preventReentrancy = true;
+        const runId = ++this._activeRunId;
+        this._activeRunAbortController?.abort(new Error("Superseded by a newer run."));
+        const runAbortController = new AbortController();
+        this._activeRunAbortController = runAbortController;
 
         this.props.globalState.onErrorObservable.notifyObservers(null);
 
@@ -429,7 +461,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
                     // Update FPS if camera is not a webxr camera
                     if (!(this._scene.activeCamera && this._scene.activeCamera.getClassName && this._scene.activeCamera.getClassName() === "WebXRCamera")) {
                         if (this.props.globalState.runtimeMode !== RuntimeMode.Full) {
-                            this.props.globalState.fpsElement.innerHTML = this._engine.getFps().toFixed() + " fps";
+                            this.props.globalState.fpsElement.textContent = this._engine.getFps().toFixed() + " fps";
                         }
                     }
                 });
@@ -471,7 +503,18 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
             // playground permanently stuck behind the loading overlay.
             let runner;
             try {
-                runner = await this._withTimeout(this.props.globalState.getRunnable!(), RunnableCreationTimeoutMs, "The playground timed out while preparing the runnable.");
+                runner = await this._withTimeout(
+                    this.props.globalState.getRunnable!({
+                        skipDiagnostics: runOptions?.skipDiagnostics,
+                        isRunActive: () => this._activeRunId === runId && !runAbortController.signal.aborted,
+                        signal: runAbortController.signal,
+                    }),
+                    RunnableCreationTimeoutMs,
+                    "The playground timed out while preparing the runnable."
+                );
+                if (this._activeRunAbortController === runAbortController) {
+                    this._activeRunAbortController = null;
+                }
                 if (runner) {
                     // Local file revision storage for #{snippetId}#local support
                     AddFileRevision(this.props.globalState, runner!.getPackSnapshot().manifest);

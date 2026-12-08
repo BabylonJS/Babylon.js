@@ -25,13 +25,14 @@ vi.mock("@dev/core", async (importOriginal) => {
 import { Observable } from "@dev/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RenderingComponent } from "../../src/components/rendererComponent";
+import { CreateTsCompilerClient } from "../../src/tools/monaco/ts/tsCompilerClient";
 import { RuntimeMode, type GlobalState } from "../../src/globalState";
 
 function createMockGlobalState() {
     return {
         MobileSizeTrigger: 768,
         runtimeMode: RuntimeMode.Editor,
-        fpsElement: { innerHTML: "" },
+        fpsElement: { textContent: "" },
         getRunnable: vi.fn(),
         onRunRequiredObservable: new Observable<void>(),
         onDownloadRequiredObservable: new Observable<void>(),
@@ -84,6 +85,75 @@ describe("RenderingComponent", () => {
         const globalState = createMockGlobalState();
 
         expect(() => new RenderingComponent({ globalState })).not.toThrow();
+    });
+
+    it("times out the renderer's first Run and completes the second Run on a replacement compiler worker", async () => {
+        const workers: StallingOnceWorker[] = [];
+        class StallingOnceWorker {
+            public onmessage: ((event: MessageEvent) => void) | null = null;
+            public terminate = vi.fn();
+            private readonly _willStall = workers.length === 0;
+
+            constructor() {
+                workers.push(this);
+            }
+
+            public postMessage = vi.fn(({ id }: { id: number }) => {
+                if (!this._willStall) {
+                    void Promise.resolve().then(() => {
+                        this.onmessage?.({ data: { type: "result", id, outputs: { "index.ts": { js: "export const ready = true;" } } } } as MessageEvent);
+                    });
+                }
+            });
+        }
+
+        vi.useFakeTimers();
+        window.setTimeout = setTimeout;
+        window.clearTimeout = clearTimeout;
+        const originalWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+        Object.defineProperty(globalThis, "Worker", { value: StallingOnceWorker, configurable: true });
+        const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+        const state = createMockGlobalState();
+        const client = CreateTsCompilerClient();
+        const complete = vi.fn();
+        const failure = vi.fn();
+        state.onRunExecutedObservable.add(complete);
+        state.onErrorObservable.add(failure);
+        const scene = { executeWhenReady: (callback: () => void) => callback() };
+        const engine = { scenes: [scene], runRenderLoop: vi.fn() };
+        const run = vi.fn(async () => [scene, engine]);
+        state.getRunnable = async (options) => {
+            await client.emitFilesAsync({ "index.ts": "export const ready: boolean = true;" }, options?.signal);
+            return { run, getPackSnapshot: () => ({ manifest: {} }) } as unknown as Awaited<ReturnType<GlobalState["getRunnable"]>>;
+        };
+        const renderer = new RenderingComponent({ globalState: state });
+        try {
+            state.onRunRequiredObservable.notifyObservers();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(workers[0].postMessage).toHaveBeenCalledOnce();
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect(failure.mock.lastCall?.[0]).toMatchObject({ message: "The playground timed out while preparing the runnable." });
+            expect(workers[0].terminate).toHaveBeenCalledOnce();
+            expect(run).not.toHaveBeenCalled();
+
+            state.onRunRequiredObservable.notifyObservers();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(workers).toHaveLength(2);
+            expect(workers[1].postMessage).toHaveBeenCalledOnce();
+            expect(run).toHaveBeenCalledOnce();
+            expect(complete).toHaveBeenCalledOnce();
+            expect(window.scene).toBe(scene);
+        } finally {
+            renderer.componentWillUnmount();
+            client.dispose();
+            if (originalWorker) {
+                Object.defineProperty(globalThis, "Worker", originalWorker);
+            } else {
+                delete (globalThis as Record<string, unknown>).Worker;
+            }
+            errors.mockRestore();
+            vi.useRealTimers();
+        }
     });
 
     it("does not close Inspector when Smart Assets already reopened it during a run", async () => {

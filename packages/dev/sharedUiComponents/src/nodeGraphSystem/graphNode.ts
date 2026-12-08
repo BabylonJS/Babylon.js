@@ -452,7 +452,7 @@ export class GraphNode {
     public refresh() {
         if (this._displayManager) {
             const headerText = this._displayManager.getHeaderText(this.content);
-            this._header.innerHTML = headerText;
+            this._header.textContent = headerText;
             this._header.title = headerText;
             this._displayManager.updatePreviewContent(this.content, this._content);
             const backgroundColor = this._displayManager.getBackgroundColor(this.content);
@@ -481,7 +481,7 @@ export class GraphNode {
                 });
             }
         } else {
-            this._header.innerHTML = this.content.name;
+            this._header.textContent = this.content.name;
             this._header.title = this.content.name;
         }
 
@@ -504,11 +504,11 @@ export class GraphNode {
             }
         }
 
-        this._comments.innerHTML = this.content.comments || "";
+        this._comments.textContent = this.content.comments || "";
         this._comments.title = this.content.comments || "";
 
         const executionTime = this.content.executionTime || 0;
-        this._executionTime.innerHTML = executionTime >= 0 ? `${executionTime.toFixed(2)} ms` : "";
+        this._executionTime.textContent = executionTime >= 0 ? `${executionTime.toFixed(2)} ms` : "";
 
         this.content.prepareHeaderIcon(this._headerIcon, this._headerIconImg);
     }

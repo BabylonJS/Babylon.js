@@ -31,6 +31,7 @@ import { type Scene } from "../../scene.pure";
 import { TransformNode } from "../../Meshes/transformNode.pure";
 import { Quaternion } from "../../Maths/math.vector.pure";
 import { type BaseTexture } from "../../Materials/Textures/baseTexture";
+import { TextureUsage } from "../../Engines/WebGPU/webgpuConstants";
 import { type WebXRFallbackLayerWrapper, type IWebXRFallbackLayerDimensions } from "./Layers/WebXRFallbackLayer";
 
 export { WebXRCompositionLayerWrapper, WebXRCubeLayerWrapper, WebXRMediaLayerWrapper, WebXRSpatialLayerWrapper } from "./Layers/WebXRCompositionLayer";
@@ -46,6 +47,15 @@ const WebGPUQuadLayerSubImageWarning =
 type WebXRGraphicsLayerInit = XRLayerInit & { textureType?: XRTextureType };
 type WebXRGPUGraphicsLayerInit = XRGPULayerInit;
 
+function GetRenderableLayerTextureUsage(textureUsage: GPUTextureUsageFlags | undefined): GPUTextureUsageFlags {
+    // Match Web IDL's [EnforceRange] unsigned long conversion before combining the flags.
+    const usage = Math.trunc(textureUsage ?? 0);
+    if (!Number.isFinite(usage) || usage < 0 || usage > 0xffffffff) {
+        throw new TypeError("WebXR textureUsage must be within the unsigned 32-bit range.");
+    }
+    return (usage | TextureUsage.RenderAttachment) >>> 0;
+}
+
 /**
  * Configuration options of the layers feature
  */
@@ -57,9 +67,12 @@ export interface IWebXRLayersOptions {
     preferMultiviewOnInit?: boolean;
 
     /**
-     * Optional configuration for the base projection layer.
+     * Optional configuration for the base projection layer. On WebGPU, textureUsage adds usages
+     * (for example GPUTextureUsage.TEXTURE_BINDING) to GPUTextureUsage.RENDER_ATTACHMENT, which is always
+     * kept because Babylon renders into the layer. Both the color and depth/stencil formats must support
+     * the requested usages; for example, depth24plus-stencil8 does not support STORAGE_BINDING.
      */
-    projectionLayerInit?: Partial<XRProjectionLayerInit>;
+    projectionLayerInit?: Partial<XRProjectionLayerInit> & Pick<XRGPUProjectionLayerInit, "textureUsage">;
 }
 
 /**
@@ -76,6 +89,8 @@ export interface IWebXRCompositionLayerCreationOptions<TWebGLInit, TWebGPUInit> 
     /**
      * WebGPU-specific initialization overrides.
      * Shared spatial and layout values are copied from `layerInit` before these overrides are applied.
+     * Babylon adds GPUTextureUsage.RENDER_ATTACHMENT for layers it renders into. For cube layers, the caller
+     * populates the faces and an explicit `textureUsage` is passed through (for example, COPY_DST for uploads).
      */
     gpuLayerInit?: Partial<TWebGPUInit>;
     /**
@@ -224,13 +239,28 @@ export class WebXRLayers extends WebXRAbstractFeature {
      * @returns true if successful.
      */
     public override attach(): boolean {
-        if (!super.attach()) {
+        if (this.isDisposed || this.attached) {
+            return false;
+        }
+        if (
+            !this._xrSessionManager.isNative &&
+            this.xrNativeFeatureName &&
+            this._xrSessionManager.enabledFeatures &&
+            this._xrSessionManager.enabledFeatures.indexOf(this.xrNativeFeatureName) === -1
+        ) {
             return false;
         }
 
         const engine = this._xrSessionManager.scene.getEngine();
+        const isWebGPU = engine.isWebGPU;
+        const webGPUProjectionTextureUsage = isWebGPU ? GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage) : undefined;
+
+        if (!super.attach()) {
+            return false;
+        }
+
         this._existingLayers.length = 0;
-        this._isWebGPU = engine.isWebGPU;
+        this._isWebGPU = isWebGPU;
 
         if (this._isWebGPU) {
             const binding = this._xrSessionManager._getGraphicsBinding();
@@ -240,7 +270,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             this._xrGPUBinding = binding.binding;
             // Multiview is not yet supported on the WebGPU XR path; force single-view (two sub-images).
             this._isMultiviewEnabled = false;
-            this._createWebGPUProjectionLayer();
+            this._createWebGPUProjectionLayer(webGPUProjectionTextureUsage);
         } else {
             const binding = this._xrSessionManager._getGraphicsBinding();
             if (binding.bindingType !== WebXRGraphicsBindingType.WebGL) {
@@ -250,6 +280,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             this._xrWebGLBinding = binding.binding;
 
             const projectionLayerInit = { ...DefaultXRProjectionLayerInit, ...this._options.projectionLayerInit };
+            delete projectionLayerInit.textureUsage;
             this._isMultiviewEnabled = this._options.preferMultiviewOnInit && engine.getCaps().multiview;
             this.createProjectionLayer(projectionLayerInit /*, projectionLayerMultiview*/);
         }
@@ -446,7 +477,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             const binding = this._xrGPUBinding!;
             const gpuParams = {
                 colorFormat: binding.getPreferredColorFormat(),
-                textureUsage: 0x10,
+                textureUsage: TextureUsage.RenderAttachment,
                 space: populatedParams.space,
                 viewPixelWidth: populatedParams.viewPixelWidth,
                 viewPixelHeight: populatedParams.viewPixelHeight,
@@ -456,6 +487,9 @@ export class WebXRLayers extends WebXRAbstractFeature {
             } as TWebGPUInit;
             copyWebGPUSpecificInit(populatedParams, gpuParams);
             Object.assign(gpuParams, options.gpuLayerInit);
+            if (layerType !== "XRCubeLayer") {
+                gpuParams.textureUsage = GetRenderableLayerTextureUsage(gpuParams.textureUsage);
+            }
             if (layerType === "XRCubeLayer" && gpuParams.viewPixelWidth !== gpuParams.viewPixelHeight) {
                 throw new Error("WebXR cube layer faces must have equal pixel width and height.");
             }
@@ -592,15 +626,18 @@ export class WebXRLayers extends WebXRAbstractFeature {
     /**
      * Creates the base projection layer for the WebGPU (XRGPUBinding) backend.
      * Single-view only for now (multiview is deferred); the color format is the binding's preferred format.
+     * @param textureUsage optional pre-validated texture usage mask for the projection layer
      * @returns the WebGPU projection layer wrapper
      */
-    private _createWebGPUProjectionLayer(): WebXRWebGPUProjectionLayerWrapper {
+    private _createWebGPUProjectionLayer(textureUsage?: GPUTextureUsageFlags): WebXRWebGPUProjectionLayerWrapper {
         if (!this._xrSessionManager.inXRSession) {
             throw new Error("Cannot create a layer outside of a WebXR session. Make sure the session has started before creating layers.");
         }
         this._validateLayerCount(this._existingLayers.length + 1);
         const binding = this._xrGPUBinding!;
         const init = CreateDefaultXRGPUProjectionLayerInit(binding.getPreferredColorFormat());
+        init.scaleFactor = this._options.projectionLayerInit?.scaleFactor ?? init.scaleFactor;
+        init.textureUsage = textureUsage ?? GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage);
         const projLayer = binding.createProjectionLayer(init);
         const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
         this.addXRSessionLayer(layer);
@@ -911,24 +948,33 @@ export class WebXRLayers extends WebXRAbstractFeature {
         if (!babylonLayer) {
             throw new Error("Could not find the babylon layer for the texture");
         }
-        const renderTargetTextures = new Set<RenderTargetTexture>();
-        const beforeRenderObservers: Observer<Scene>[] = [];
         const previousRenderOnlyInRenderTargetTextures = babylonLayer.renderOnlyInRenderTargetTextures;
+        // The provider replaces its render target when the sub-image is resized: the layer renders into the live one only.
+        let liveRenderTargetTexture: Nullable<RenderTargetTexture> = null;
+        const forgetLiveRenderTargetTexture = () => {
+            if (liveRenderTargetTexture) {
+                const index = babylonLayer.renderTargetTextures.indexOf(liveRenderTargetTexture);
+                if (index !== -1) {
+                    babylonLayer.renderTargetTextures.splice(index, 1);
+                }
+                liveRenderTargetTexture = null;
+            }
+        };
+        let beforeRenderObserver: Nullable<Observer<Scene>> = null;
         let cleanedUp = false;
         const renderTargetCreatedObserver = rttProvider.onRenderTargetTextureCreatedObservable.add((data) => {
             if (data.eye && data.eye === "right") {
                 return;
             }
+            forgetLiveRenderTargetTexture();
+            liveRenderTargetTexture = data.texture;
             data.texture.clearColor = new Color4(0, 0, 0, 0);
             babylonLayer.renderTargetTextures.push(data.texture);
-            renderTargetTextures.add(data.texture);
             babylonLayer.renderOnlyInRenderTargetTextures = true;
             // for stereo (not for gui) it should be onBeforeCameraRenderObservable
-            beforeRenderObservers.push(
-                this._xrSessionManager.scene.onBeforeRenderObservable.add(() => {
-                    data.texture.render();
-                })
-            );
+            beforeRenderObserver ??= this._xrSessionManager.scene.onBeforeRenderObservable.add(() => {
+                liveRenderTargetTexture?.render();
+            });
         });
         const cleanup = () => {
             if (cleanedUp) {
@@ -936,15 +982,9 @@ export class WebXRLayers extends WebXRAbstractFeature {
             }
             cleanedUp = true;
             rttProvider.onRenderTargetTextureCreatedObservable.remove(renderTargetCreatedObserver);
-            for (const observer of beforeRenderObservers) {
-                this._xrSessionManager.scene.onBeforeRenderObservable.remove(observer);
-            }
-            for (const renderTargetTexture of renderTargetTextures) {
-                const index = babylonLayer.renderTargetTextures.indexOf(renderTargetTexture);
-                if (index !== -1) {
-                    babylonLayer.renderTargetTextures.splice(index, 1);
-                }
-            }
+            this._xrSessionManager.scene.onBeforeRenderObservable.remove(beforeRenderObserver);
+            beforeRenderObserver = null;
+            forgetLiveRenderTargetTexture();
             babylonLayer.renderOnlyInRenderTargetTextures = previousRenderOnlyInRenderTargetTextures;
             this._layerCleanupFunctions.delete(wrapper);
         };

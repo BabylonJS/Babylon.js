@@ -186,11 +186,12 @@ export interface AbstractEngineOptions {
      * applied during construction, so it is already in effect for the first frame.
      *
      * A reversed depth buffer gives more depth precision to distant objects and reduces z-fighting, especially when the
-     * camera covers a large depth range. It is recommended for WebGPU. With WebGL it brings little or no gain, because the
-     * [-1, 1] clip space depth range loses the extra precision.
+     * camera covers a large depth range. It is recommended for WebGPU and for WebGL with the `useNDCHalfZRange` option
+     * and a floating-point depth attachment. WebGL's default [-1, 1] clip-space depth range provides little or no gain.
      * For the best precision, pair it with a floating-point depth buffer (on WebGPU, creating the engine with `stencil: false`
      * makes the main depth buffer `depth32float` instead of `depth24plus-stencil8`).
      *
+     * For WebXR rendering, keep this disabled so depth testing matches the runtime's projection.
      * Custom shaders that write or read depth values must account for the reversed range (see the `USE_REVERSE_DEPTHBUFFER` define).
      */
     useReverseDepthBuffer?: boolean;
@@ -565,7 +566,7 @@ export abstract class AbstractEngine {
     private _useReverseDepthBuffer = false;
     /**
      * Gets or sets a boolean indicating if depth buffer should be reverse, going from far to near.
-     * This can provide greater z depth for distant objects.
+     * This can provide greater z depth for distant objects. Keep this disabled while rendering WebXR views.
      */
     public get useReverseDepthBuffer(): boolean {
         return this._useReverseDepthBuffer;
@@ -724,6 +725,11 @@ export abstract class AbstractEngine {
                 continue;
             }
 
+            if (effect._shaderSourceLoadFailed && !effect._hasUsableSources) {
+                // No sources to compile: the effect keeps the error of the shader file that failed to load
+                continue;
+            }
+
             effect._pipelineContext = null; // because _prepareEffect will try to dispose this pipeline before recreating it and that would lead to webgl errors
             effect._prepareEffect();
         }
@@ -767,6 +773,9 @@ export abstract class AbstractEngine {
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
         setTimeout(async () => {
             this._clearEmptyResources();
+            if (this._lazyClearPending) {
+                this._cancelLazyClear();
+            }
 
             const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
             const depthFunc = this._depthCullingState.depthFunc;
@@ -819,6 +828,40 @@ export abstract class AbstractEngine {
     }
 
     public set snapshotRendering(activate) {
+        // Do nothing
+    }
+
+    /**
+     * The rendering groups of a rendering are about to be rendered. An engine that records the frame to play it without rendering the
+     * groups (fast snapshot rendering) records the clears issued between the groups until _endRenderingGroups().
+     * @internal
+     */
+    public _beginRenderingGroups(): void {
+        // Do nothing
+    }
+
+    /**
+     * Clears the depth and/or stencil buffer between two rendering groups. This is the clear of the rendering manager, as opposed to
+     * a clear the application issues while the groups are rendered.
+     * @param depth defines if the depth buffer must be cleared
+     * @param stencil defines if the stencil buffer must be cleared
+     * @internal
+     */
+    public _clearBetweenRenderingGroups(depth: boolean, stencil: boolean): void {
+        this.clear(null, false, depth, stencil);
+    }
+
+    /** @internal */
+    public _endRenderingGroups(): void {
+        // Do nothing
+    }
+
+    /**
+     * Issues again the clears the engine recorded while the rendering groups of this rendering were rendered in the recorded frame.
+     * This is for fast snapshot rendering, which does not render the groups.
+     * @internal
+     */
+    public _issueRenderingGroupClearsAgain(): void {
         // Do nothing
     }
 
@@ -1545,6 +1588,91 @@ export abstract class AbstractEngine {
     public abstract clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue?: number): void;
 
     /**
+     * Gets or sets a boolean indicating that the clear a scene issues when it starts rendering into the target of a camera is issued
+     * lazily (true by default). The engine then records that clear and issues it right before the first operation that reads or
+     * writes the target: the first draw into it, another clear of it, a read back, the end of the camera's rendering... When the
+     * camera renders render targets first (shadow maps, mirrors, effect layers), its target is cleared after them, in the render pass
+     * that draws the camera's meshes, instead of in a pass of its own that a tiled GPU stores and loads back. What is rendered does
+     * not change.
+     *
+     * This applies to the cameras that render into a render target (outputRenderTarget, WebXR layers, multiview). The clear of the
+     * canvas is recorded only if lazyCanvasClear is true as well. Set it to false to issue every clear at once.
+     *
+     * Engine and WebGPUEngine import the lazy clear (AbstractEngine/abstractEngine.lazyClear, thinEngine.lazyClear for WebGL): a
+     * ThinEngine without them issues every clear at once.
+     */
+    public lazyClear = true;
+
+    /**
+     * Gets or sets a boolean indicating that the clear a scene issues for a camera that renders into the canvas is issued lazily as
+     * well (false by default, see lazyClear). What reads the canvas without the engine (canvas.toDataURL, a 2D context drawing the
+     * canvas, raw WebGL calls) from a hook that runs between the camera's clear and its first draw (an observer of a render target
+     * the camera renders first, for instance) then finds the canvas as it was before the clear.
+     * What the engine reads (readPixels...) and what the browser presents are not affected. Leave it false if such a hook exists.
+     */
+    public lazyCanvasClear = false;
+
+    /** @internal Set by a scene while it clears the target of a camera: clear() may then record the clear instead of issuing it */
+    public _deferClears = false;
+    /** @internal Whether a clear is recorded and not issued yet */
+    public _lazyClearPending = false;
+    /** @internal Whether a clear is recorded for the bound target: what draws into the bound target, or reads it, issues the clear first */
+    public _lazyClearArmed = false;
+    /** @internal The render target of the recorded clear (null: the default framebuffer, or no clear is recorded) */
+    public _lazyClearTarget: Nullable<RenderTargetWrapper> = null;
+    /** @internal The face, lod and layer the current render target is bound with (see _GetSubTarget) */
+    public _currentSubTarget = 0;
+
+    /**
+     * @internal
+     * Identifies the part of a render target that bindFramebuffer binds
+     * @param faceIndex the face of a cube texture
+     * @param lodLevel the lod level
+     * @param layer the layer of a 2D array texture, or the slice of a 3D texture
+     * @returns a number that differs for two different parts
+     */
+    public static _GetSubTarget(faceIndex: number, lodLevel: number, layer: number): number {
+        return faceIndex + lodLevel * 8 + layer * 256;
+    }
+
+    /**
+     * @internal
+     * Records a clear of the bound target instead of issuing it, if the engine can issue it later with the same result (see
+     * abstractEngine.lazyClear, without which every clear is issued at once). A clear recorded for the same target, with nothing
+     * issued in between, is completed by this one.
+     * @param _color the clear color
+     * @param _backBuffer whether the color is cleared
+     * @param _depth whether the depth is cleared
+     * @param _stencil whether the stencil is cleared
+     * @param _stencilClearValue the value the stencil is cleared with
+     * @returns true if the clear is recorded: false if it must be issued now
+     */
+    public _deferClear(_color: Nullable<IColor4Like>, _backBuffer: boolean, _depth: boolean, _stencil: boolean, _stencilClearValue: number): boolean {
+        return false;
+    }
+
+    /**
+     * @internal
+     * Whether the clear a scene issues for the bound target when it starts rendering a frame can be recorded: false if it must
+     * be the first thing the frame issues
+     * @returns true if it can
+     */
+    public _canDeferFrameClear(): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     * Issues the recorded clear, if any. The engine does it before anything that reads or writes the target of the clear; a scene
+     * does it once the camera has rendered.
+     */
+    public _flushLazyClear(): void {
+        if (this._lazyClearPending) {
+            this._flushRecordedLazyClear();
+        }
+    }
+
+    /**
      * Gets a boolean indicating that only power of 2 textures are supported
      * Please note that you can still use non power of 2 textures but in this case the engine will forcefully convert them
      */
@@ -1663,6 +1791,16 @@ export abstract class AbstractEngine {
         return description;
     }
 
+    /**
+     * Checks whether a texture buffer holds decoded pixels that this engine uploads as it does an already decoded image.
+     * @param _buffer the buffer given to create a texture
+     * @returns false: only engines that upload decoded pixels, such as WebGPU, take them in place of an image
+     * @internal
+     */
+    protected _isUploadableDecodedPixels(_buffer: unknown): boolean {
+        return false;
+    }
+
     protected _createTextureBase(
         url: Nullable<string>,
         noMipmap: boolean,
@@ -1737,7 +1875,15 @@ export abstract class AbstractEngine {
             this._internalTexturesCache.push(texture);
         }
 
+        // set once an image load is reported, through onLoad or as a failed upload of decoded pixels, as below
+        let imageLoadReported = false;
+        // the buffer a fallback load is given: decoded pixels, or the source of pixels the upload rejected, would be uploaded again in place of the fallback image
+        let fallbackBuffer = this._isUploadableDecodedPixels(buffer) ? null : buffer;
         const onInternalError = (message?: string, exception?: any) => {
+            // an image loader, such as the built-in one, can pass on the exception of a callback of that report as a failed load: let it through instead
+            if (imageLoadReported) {
+                throw exception;
+            }
             if (scene) {
                 scene.removePendingData(texture);
             }
@@ -1758,7 +1904,7 @@ export abstract class AbstractEngine {
                         onError,
                         prepareTexture,
                         prepareTextureProcess,
-                        buffer,
+                        fallbackBuffer,
                         texture
                     );
                 }
@@ -1870,12 +2016,47 @@ export abstract class AbstractEngine {
                     texture._buffer = img;
                 }
 
-                prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
+                // the first observer to run when the texture reports itself loaded, which tells an upload error from a load callback's
+                let loadNotified = false;
+                const notificationObserver = texture.onLoadedObservable.add(
+                    (loaded) => {
+                        loadNotified = true;
+                        // the next observer gets this as the event state's last return value, as it would without this observer
+                        return loaded;
+                    },
+                    undefined,
+                    true
+                );
+                try {
+                    prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
+                } catch (e) {
+                    if (loadNotified) {
+                        // the load didn't fail, but a load callback threw: release the callbacks, as a load that completes does
+                        texture.onLoadedObservable.clear();
+                        imageLoadReported = true;
+                        throw e;
+                    }
+                    // A host's image loader can call this with the pixels it decoded, and not expect it to throw.
+                    if (!this._isUploadableDecodedPixels(img)) {
+                        throw e;
+                    }
+                    // the upload rejects decoded pixels it can't convert: report it as a failed load, and load the fallback from its URL
+                    fallbackBuffer = null;
+                    try {
+                        onInternalError("Unable to upload the decoded pixels", e);
+                    } finally {
+                        imageLoadReported = true;
+                    }
+                } finally {
+                    texture.onLoadedObservable.remove(notificationObserver);
+                }
             };
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
             // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
 
-            if (!fromData || isBase64) {
+            if (this._isUploadableDecodedPixels(buffer)) {
+                onload(<ImageBitmap>buffer);
+            } else if (!fromData || isBase64) {
                 if (buffer && (typeof (<HTMLImageElement>buffer).decoding === "string" || (<ImageBitmap>buffer).close)) {
                     onload(<HTMLImageElement>buffer);
                 } else {
@@ -2057,14 +2238,14 @@ export abstract class AbstractEngine {
      */
     // Not mixed with Version for tooling purpose.
     public static get NpmPackage(): string {
-        return "babylonjs@9.37.2";
+        return "babylonjs@9.38.1";
     }
 
     /**
      * Returns the current version of the framework
      */
     public static get Version(): string {
-        return "9.37.2";
+        return "9.38.1";
     }
 
     /**

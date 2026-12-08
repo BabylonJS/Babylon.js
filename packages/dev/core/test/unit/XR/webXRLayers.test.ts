@@ -1,8 +1,9 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { NullEngine } from "core/Engines/nullEngine";
+import { TextureUsage } from "core/Engines/WebGPU/webgpuConstants";
 import { DynamicTexture } from "core/Materials/Textures/dynamicTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type StandardMaterial } from "core/Materials/standardMaterial.pure";
@@ -297,6 +298,89 @@ describe("WebXRLayers", () => {
         });
     });
 
+    describe("WebGPU projection layer initialization", () => {
+        // Babylon renders color and depth into the layer, so RENDER_ATTACHMENT (0x10) stays in every mask: the binding
+        // spec requires callers that override textureUsage to include it. Expected masks are spelled out as literals.
+        it.each([
+            [undefined, undefined, 0x10],
+            [0.75, TextureUsage.RenderAttachment | TextureUsage.CopySrc, 0x11],
+            [1.5, TextureUsage.RenderAttachment | TextureUsage.TextureBinding, 0x14],
+            [undefined, 0, 0x10],
+            [undefined, TextureUsage.TextureBinding, 0x14],
+            [undefined, TextureUsage.CopySrc + 0.5, 0x11],
+            [undefined, 2 ** 31, 0x80000010],
+        ])("uses the requested scale (%s) and usage (%s) without passing WebGL formats to XRGPUBinding", (scaleFactor, textureUsage, expectedUsage) => {
+            const createProjectionLayer = vi.fn(() => ({ textureWidth: 1024, textureHeight: 512 }));
+            testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
+                return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._isWebGPU = true;
+            (engine as any)._device = {};
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { scaleFactor, textureUsage, colorFormat: 0x1908 } });
+
+            expect(feature.attach()).toBe(true);
+            expect(createProjectionLayer).toHaveBeenCalledExactlyOnceWith({
+                colorFormat: "rgba8unorm",
+                depthStencilFormat: "depth24plus-stencil8",
+                textureUsage: expectedUsage,
+                scaleFactor: scaleFactor ?? 1,
+            });
+        });
+
+        it.each([NaN, Infinity, -1, 2 ** 32])("rejects textureUsage %s before calling the projection binding or attaching the feature", (textureUsage) => {
+            const createProjectionLayer = vi.fn();
+            testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
+                return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._isWebGPU = true;
+            (engine as any)._device = {};
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { textureUsage } });
+            const onAttach = vi.fn();
+            feature.onFeatureAttachObservable.add(onAttach);
+            const frameObserversBefore = sessionManager.onXRFrameObservable.observers.length;
+
+            expect(() => feature.attach()).toThrow(TypeError);
+            expect(feature.attached).toBe(false);
+            expect(onAttach).not.toHaveBeenCalled();
+            expect(sessionManager.onXRFrameObservable.observers.length).toBe(frameObserversBefore);
+            expect(createProjectionLayer).not.toHaveBeenCalled();
+        });
+
+        it("returns false without throwing for an invalid textureUsage when layers are not enabled, feature is disposed, or already attached", () => {
+            const createProjectionLayer = vi.fn(() => ({ textureWidth: 1024, textureHeight: 512 }));
+            testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
+                return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._isWebGPU = true;
+            (engine as any)._device = {};
+            initializeSession();
+            (sessionManager.session as any).enabledFeatures = [];
+
+            // Ineligible session (layers not enabled): returns false without validating or throwing
+            const ineligible = new WebXRLayers(sessionManager, { projectionLayerInit: { textureUsage: -1 } });
+            expect(ineligible.attach()).toBe(false);
+            expect(ineligible.attached).toBe(false);
+            expect(createProjectionLayer).not.toHaveBeenCalled();
+
+            // Eligible session: disposed feature returns false without throwing
+            (sessionManager.session as any).enabledFeatures = ["layers"];
+            const disposed = new WebXRLayers(sessionManager, { projectionLayerInit: { textureUsage: -1 } });
+            disposed.dispose();
+            expect(disposed.attach()).toBe(false);
+            expect(createProjectionLayer).not.toHaveBeenCalled();
+
+            // Already-attached feature returns false without re-validating or throwing
+            const options: { projectionLayerInit: { textureUsage?: number } } = { projectionLayerInit: { textureUsage: TextureUsage.RenderAttachment } };
+            const attached = new WebXRLayers(sessionManager, options);
+            expect(attached.attach()).toBe(true);
+            options.projectionLayerInit.textureUsage = -1;
+            expect(attached.attach()).toBe(false);
+            expect(createProjectionLayer).toHaveBeenCalledTimes(1);
+        });
+    });
+
     describe("projection fixed foveation", () => {
         it("exposes XRProjectionLayer fixed foveation through the session manager convenience API", () => {
             const projectionLayer = { fixedFoveation: 0, textureHeight: 512, textureWidth: 1024 };
@@ -334,7 +418,9 @@ describe("WebXRLayers", () => {
             (engine as any)._gl = glContext;
             initializeSession();
             sessionManager.worldScalingFactor = 2;
-            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { scaleFactor: 0.75 } });
+            const feature = new WebXRLayers(sessionManager, {
+                projectionLayerInit: { scaleFactor: 0.75, textureUsage: TextureUsage.RenderAttachment | TextureUsage.TextureBinding },
+            });
 
             expect(feature.attach()).toBe(true);
 
@@ -538,8 +624,8 @@ describe("WebXRLayers", () => {
                 layerInit: { radius: 3, centralAngle: 1.25, aspectRatio: 1.5, isStatic: true },
                 gpuLayerInit: { depthStencilFormat: "depth24plus", space: gpuSpace, viewPixelWidth: 256 },
             });
-            feature.createEquirectLayer({ layerInit: { radius: 4, centralHorizontalAngle: Math.PI } });
-            feature.createCubeLayer();
+            feature.createEquirectLayer({ layerInit: { radius: 4, centralHorizontalAngle: Math.PI }, gpuLayerInit: { textureUsage: TextureUsage.TextureBinding } });
+            feature.createCubeLayer({ gpuLayerInit: { textureUsage: TextureUsage.CopyDst } });
 
             expect(binding.createCylinderLayer).toHaveBeenCalledWith(
                 expect.objectContaining({
@@ -557,8 +643,11 @@ describe("WebXRLayers", () => {
             expect(cylinder!.getWidth()).toBe(256);
             sessionManager.onXRReferenceSpaceChanged.notifyObservers({ name: "recentered" } as unknown as XRReferenceSpace);
             expect(cylinderLayer.space).toBe(gpuSpace);
-            expect(binding.createEquirectLayer).toHaveBeenCalledWith(expect.objectContaining({ radius: 4, centralHorizontalAngle: Math.PI }));
-            expect(binding.createCubeLayer).toHaveBeenCalledWith(expect.objectContaining({ colorFormat: "rgba8unorm", space: sessionManager.referenceSpace }));
+            // An overriding mask keeps RENDER_ATTACHMENT (0x10): Babylon renders into the layer.
+            expect(binding.createEquirectLayer).toHaveBeenCalledWith(expect.objectContaining({ radius: 4, centralHorizontalAngle: Math.PI, textureUsage: 0x14 }));
+            expect(binding.createCubeLayer).toHaveBeenCalledWith(expect.objectContaining({ colorFormat: "rgba8unorm", space: sessionManager.referenceSpace, textureUsage: 0x02 }));
+            expect(() => feature.createEquirectLayer({ gpuLayerInit: { textureUsage: 2 ** 32 } })).toThrow(TypeError);
+            expect(binding.createEquirectLayer).toHaveBeenCalledTimes(1);
             expect(() => feature.createCubeLayer({ gpuLayerInit: { viewPixelWidth: 256, viewPixelHeight: 128 } })).toThrow(
                 "WebXR cube layer faces must have equal pixel width and height."
             );
@@ -763,6 +852,49 @@ describe("WebXRLayers", () => {
             expect(babylonLayer.renderOnlyInRenderTargetTextures).toBe(false);
             expect(render).toHaveBeenCalledOnce();
             renderTargetTexture.dispose();
+        });
+
+        it("renders a fullscreen ADT only into the render target that replaced the previous one", () => {
+            const projectionLayer = { textureWidth: 1024, textureHeight: 512 };
+            const quadLayer = { layout: "mono", width: 0, height: 0, needsRedraw: true, destroy: vi.fn() };
+            const binding = {
+                createProjectionLayer: vi.fn(() => projectionLayer),
+                createQuadLayer: vi.fn(() => quadLayer),
+                getSubImage: vi.fn(),
+            };
+            testGlobals.XRWebGLBinding = vi.fn().mockImplementation(function () {
+                return binding;
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._gl = {};
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager);
+            feature.attach();
+            const texture = {};
+            addBabylonLayer(texture);
+            const wrapper = feature.addFullscreenAdvancedDynamicTexture(texture as any)!;
+            const provider = wrapper.renderTargetTextureProvider as WebXRCompositionLayerRenderTargetTextureProvider;
+            const [first, replacement] = ["first", "replacement"].map((name) => new RenderTargetTexture(`fullscreen ADT ${name}`, 1, scene));
+            const renderFirst = vi.spyOn(first, "render").mockImplementation(() => {});
+            const renderReplacement = vi.spyOn(replacement, "render").mockImplementation(() => {});
+            const babylonLayer = scene.layers[0];
+
+            provider.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: first, eye: "none" });
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            // The sub-image was resized: the provider retires the first target and creates its replacement.
+            first.dispose();
+            provider.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: replacement, eye: "none" });
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+
+            expect(renderFirst).toHaveBeenCalledOnce();
+            expect(renderReplacement).toHaveBeenCalledOnce();
+            expect(babylonLayer.renderTargetTextures).toEqual([replacement]);
+
+            expect(feature.removeXRSessionLayer(wrapper)).toBe(true);
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            expect(renderReplacement).toHaveBeenCalledOnce();
+            expect(babylonLayer.renderTargetTextures).toEqual([]);
+            expect(babylonLayer.renderOnlyInRenderTargetTextures).toBe(false);
+            replacement.dispose();
         });
 
         it("uses a Babylon VideoTexture for media fallbacks without taking control of playback", () => {

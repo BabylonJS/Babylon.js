@@ -17,6 +17,12 @@
 # 4. The 'resources.pipelines' source names must match the pipeline
 #    definition names in Azure DevOps ("CDN deploy pipeline",
 #    "BabylonNative Nightly CI").
+#
+# Checks that need neither secrets nor the deployed snapshot (formatting,
+# linting, TypeDoc, unit tests, Node/Windows compatibility, the full ES6 build,
+# and viewer tests) run in GitHub Actions: .github/workflows/ci.yml. Deploy runs
+# re-validate unit tests and the ES6 build here (DeployUnitTests and
+# DeployES6Checks) because they can deploy a revision Actions never checked.
 # =============================================================================
 
 trigger:
@@ -315,9 +321,11 @@ jobs:
     # ============================================================================
     # ES6 (libs + visualization)
     # Builds only the ES6 lib packages (core/gui/loaders/…) that the ES6
-    # visualization tests consume, then runs those tests. The editor/tool
-    # builds, tree-shaking check, and file-size report run in parallel in the
-    # sibling ES6Tools job, keeping them off the visualization critical path.
+    # visualization tests consume, then runs those tests. The file-size report
+    # runs in the sibling FileSizes job. The full ES6 build (editor/tool packages
+    # and check:treeshaking-all), publishability checks, and ES6 package tests
+    # run in GitHub Actions (.github/workflows/ci.yml), and again in
+    # DeployES6Checks before a deployment.
     # No dependencies - runs immediately
     # ============================================================================
     - job: ES6
@@ -341,8 +349,7 @@ jobs:
                 PUPPETEER_SKIP_DOWNLOAD: "true"
 
           # Only the lib packages (core/gui/loaders/…) are needed for the
-          # visualization tests below. The editor/tool builds and the
-          # tree-shaking check run in parallel in the ES6Tools job.
+          # visualization tests below.
           - bash: |
                 npm run build:assets:smart-filters && npm run build:es6:libs
             displayName: "npm build es6 libs"
@@ -390,16 +397,20 @@ jobs:
                 testResultsFiles: "./junit.xml"
 
     # ============================================================================
-    # ES6 TOOLS, TREE-SHAKING, AND FILE SIZES
-    # Runs the full ES6 build (editor/tool packages + check:treeshaking-all),
-    # validates publishability, and generates/uploads the file-size report.
-    # Split out of the ES6 job so this work runs in parallel with the ES6
-    # visualization tests instead of gating them. Blocking: tree-shaking and
-    # build failures fail the pipeline here just as they did in the ES6 job.
-    # No dependencies - runs immediately
+    # FILE SIZES
+    # Bundles the ES6 size-test cases, compares them with the production CDN
+    # (percentage thresholds) and, on PR builds, the latest master snapshot
+    # (per-case byte caps), failing on excessive growth, and publishes
+    # fileSizes.json to the snapshot, where Deploy reads it. These are the
+    # file-size steps of the former ES6Tools job; the rest of that job runs in
+    # GitHub Actions. Kept apart from the BrowserStack jobs, as ES6Tools was.
+    # Depends on: Build, so the upload lands after Build clears the snapshot
+    # path. It still finishes before the visualization jobs.
     # ============================================================================
-    - job: ES6Tools
-      displayName: "ES6 tools, tree-shaking, and file sizes"
+    - job: FileSizes
+      displayName: "File sizes"
+      dependsOn:
+          - Build
       steps:
           - template: templates/checkout-with-tag-override.yml
 
@@ -414,25 +425,14 @@ jobs:
 
           - script: npm ci
             displayName: "npm ci"
+            retryCountOnTaskFailure: 1
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
                 PUPPETEER_SKIP_DOWNLOAD: "true"
 
-          - task: Npm@1
-            displayName: "npm build es6"
-            inputs:
-                command: custom
-                customCommand: "run build:es6"
-
           - bash: |
-                npx nx run-many --target=prepublishOnly --all
-            displayName: "Make sure es6 packages are ready"
-
-          - task: Npm@1
-            displayName: "Test ES6 packages"
-            inputs:
-                command: custom
-                customCommand: "run test:es6-packages -w @tools/tests"
+                npm run build:assets:smart-filters && npm run build:es6:libs
+            displayName: "npm build es6 libs"
 
           - task: Npm@1
             displayName: "npm build modules size"
@@ -445,6 +445,8 @@ jobs:
             inputs:
                 command: custom
                 customCommand: "run generate-file-size-report -w @tools/tests"
+            env:
+                SNAPSHOT_CDN_URL: $(SNAPSHOT_CDN_URL)
 
           - script: |
                 cd packages/tools/tests/dist
@@ -459,235 +461,15 @@ jobs:
                   -F "zip=@snapshot.zip"
             displayName: "Upload file size results"
 
-    # ============================================================================
-    # FORMAT, LINT, AND MORE
-    # Checks formatting, linting, and circular dependencies
-    # No dependencies - runs immediately
-    # ============================================================================
-    - job: FormatLint
-      displayName: "Format, Lint, and more"
-      steps:
-          - template: templates/checkout-with-tag-override.yml
-
-          - task: UseNode@1
-            displayName: "Use Node 24.x"
-            continueOnError: true
-            retryCountOnTaskFailure: 1
-            inputs:
-                version: "24.x"
-
-          - template: templates/cache-steps.yml
-
-          - script: npm ci
-            displayName: "npm ci"
-            env:
-                PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
-                PUPPETEER_SKIP_DOWNLOAD: "true"
-
-          - script: npm run format:check
-            displayName: "Formatting"
-
-          - script: npm run lint:check-ci
-            displayName: "Linting"
-            env:
-                NODE_OPTIONS: "--max-old-space-size=8192"
-
-    # ============================================================================
-    # TYPEDOC CHECK
-    # Only runs on PRs (not on master branch)
-    # No dependencies - runs immediately
-    # ============================================================================
-    - job: TypeDocCheck
-      displayName: "TypeDoc check"
-      condition: ne(variables['BuildName'], 'refs/heads/master')
-      steps:
-          - template: templates/checkout-with-tag-override.yml
-            parameters:
-                fetchDepth: 0
-
-          - task: UseNode@1
-            displayName: "Use Node 24.x"
-            continueOnError: true
-            retryCountOnTaskFailure: 1
-            inputs:
-                version: "24.x"
-
-          - template: templates/cache-steps.yml
-
-          - script: npm ci
-            displayName: "npm ci"
-            retryCountOnTaskFailure: 1
-            env:
-                PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
-                PUPPETEER_SKIP_DOWNLOAD: "true"
-
-          - script: |
-                git branch
-                git fetch origin "+refs/heads/*:refs/remotes/origin/*"
-                git branch
-
-                GIT_CHANGES_COMMAND="git diff origin/master...HEAD --name-only --relative" npm run test:docs
-            displayName: "Run TypeDoc test"
-            env:
-                CI: "true"
-
-          - task: PublishTestResults@2
-            displayName: "Publish TypeDoc Results"
-            condition: succeededOrFailed()
-            inputs:
-                testResultsFormat: JUnit
-                testResultsFiles: "./junit.xml"
-                failTaskOnFailedTests: true
-
-    # ============================================================================
-    # DEPENDENCY COMPATIBILITY
-    # Exercise both supported Node minimums on Windows, plus Node 22 on Linux.
-    # The regular build and unit jobs cover Node 24 on Linux.
-    # ============================================================================
-    - job: DependencyCompatibility
-      displayName: "Node and Windows dependency compatibility"
-      dependsOn:
-          - FormatLint
-      strategy:
-          matrix:
-              WindowsNode22:
-                  vmImage: "windows-latest"
-                  NodeVersion: "22.22.2"
-              WindowsNode24:
-                  vmImage: "windows-latest"
-                  NodeVersion: "24.16.0"
-              LinuxNode22:
-                  vmImage: "ubuntu-latest"
-                  NodeVersion: "22.22.2"
-      pool:
-          vmImage: $(vmImage)
-      steps:
-          - template: templates/checkout-with-tag-override.yml
-
-          - task: UseNode@1
-            displayName: "Use Node $(NodeVersion)"
-            inputs:
-                version: $(NodeVersion)
-
-          - script: npx --yes npm@11.18.0 install --global npm@11.18.0
-            displayName: "Use npm 11.18.0"
-
-          - template: templates/cache-steps.yml
-
-          - script: npm ci
-            displayName: "Install locked dependencies"
-            env:
-                PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
-                PUPPETEER_SKIP_DOWNLOAD: "true"
-
-          - script: npm run build:source
-            displayName: "Build development packages"
-
-          - script: npm run test:unit -- --maxWorkers=2
-            displayName: "Unit tests"
-            env:
-                CI: "true"
-
-          - script: npm run build:umd:libs -- --maxParallel=2
-            displayName: "Build UMD libraries with Nx and Rollup"
-            env:
-                NX_DAEMON: "false"
-
-          - script: npm run build -w @tools/nme-mcp-server
-            displayName: "Build an ESM MCP server"
-
-          - script: npm run bundle:analyze -w @tools/viewer
-            displayName: "Build viewer analysis bundle"
-
-          - task: PublishTestResults@2
-            displayName: "Publish compatibility test results"
-            condition: succeededOrFailed()
-            inputs:
-                testResultsFormat: JUnit
-                testResultsFiles: "./junit.xml"
-                failTaskOnFailedTests: true
-
-    # ============================================================================
-    # UNIT TESTS
-    # Depends on: FormatLint (fail-fast gate only).
-    # Intentionally does NOT depend on Build: the unit suite runs in-process
-    # (vitest) and needs no Build snapshot. The one CDN-dependent assertion
-    # (moduleFileSize.test.ts -> fileSizes.json) already self-skips when the
-    # file is absent, so dropping the Build dependency changes no test outcome
-    # while moving this job out of the post-Build "wave 2" (keeps peak agents
-    # per PR at <= 8).
-    # ============================================================================
-    - job: UnitTests
-      displayName: "Unit tests"
-      dependsOn:
-          - FormatLint
-      steps:
-          - template: templates/checkout-with-tag-override.yml
-
-          - task: UseNode@1
-            displayName: "Use Node 24.x"
-            continueOnError: true
-            retryCountOnTaskFailure: 1
-            inputs:
-                version: "24.x"
-
-          - template: templates/cache-steps.yml
-
-          - task: Npm@1
-            displayName: "npm ci"
-            retryCountOnTaskFailure: 1
-            inputs:
-                command: custom
-                customCommand: "ci"
-
-          - script: npm run test:unit
-            displayName: "unit tests"
-            retryCountOnTaskFailure: 2
-            env:
-                CDN_BASE_URL: "$(SNAPSHOT_CDN_URL)/$(BuildName)"
-                HEADLESS: "true"
-
-          - task: PublishTestResults@2
-            displayName: "Publish Unit Test Results"
-            condition: succeededOrFailed()
-            inputs:
-                testResultsFormat: JUnit
-                testResultsFiles: "./junit.xml"
-
-          # DISABLED in classic pipeline - integration tests:
-          # - script: |
-          #     export DISPLAY=:99
-          #     Xvfb :99 -screen 0 1024x768x24 > /dev/null 2>&1 &
-          #     sleep 3
-          #     npm run test:integration
-          #   displayName: 'integration tests'
-          #   continueOnError: true
-          #   retryCountOnTaskFailure: 4
-          #   env:
-          #     CDN_BASE_URL: '$(SNAPSHOT_CDN_URL)/$(BuildName)'
-          #     HEADLESS: 'true'
-
-          # DISABLED in classic pipeline - interaction tests (moved to separate job):
-          # - script: |
-          #     npx playwright install --with-deps
-          #     export CDN_BASE_URL="$(SNAPSHOT_CDN_URL)/$(Build.SourceBranch)"
-          #     export BROWSERSTACK_USERNAME=$(BROWSERSTACK_USERNAME)
-          #     export BROWSERSTACK_ACCESS_KEY=$(BROWSERSTACK_ACCESS_KEY)
-          #     npm run test:interactions
-          #   displayName: 'interaction tests'
-          #   retryCountOnTaskFailure: 2
-          #   env:
-          #     CI: 'true'
 
     # ============================================================================
     # INTERACTION TESTS
-    # Depends on: Build, FormatLint
+    # Depends on: Build
     # ============================================================================
     - job: InteractionTests
       displayName: "Interaction tests"
       dependsOn:
           - Build
-          - FormatLint
       steps:
           - template: templates/checkout-with-tag-override.yml
 
@@ -755,7 +537,7 @@ jobs:
 
     # ============================================================================
     # KHR_INTERACTIVITY CONFORMANCE
-    # Depends on: Build, FormatLint
+    # Depends on: Build
     # Runs the pinned Khronos conformance corpus against the deployed snapshot (the same artifact the
     # other browser suites test), so nothing is built inside the test agent. Gated at the job level on
     # the Build job's affected-tags output so unaffected PRs never provision an agent.
@@ -764,7 +546,6 @@ jobs:
       displayName: "KHR_interactivity conformance"
       dependsOn:
           - Build
-          - FormatLint
       # Only run when a FlowGraph or glTF change (or a run-all "ALL" change) is detected by the Build
       # job's ComputeVisTags step. Evaluated before the agent is provisioned, so an unrelated PR neither
       # queues the job nor clones the repo. An unset value (e.g. ComputeVisTags failure) evaluates false
@@ -848,14 +629,13 @@ jobs:
 
     # ============================================================================
     # VISUALIZATION TESTS - WEBGL 2
-    # Depends on: Build, FormatLint
+    # Depends on: Build
     # Runs on BrowserStack
     # ============================================================================
     - job: VisualizationWebGL2
       displayName: "Visualization tests - WebGL 2"
       dependsOn:
           - Build
-          - FormatLint
       condition: succeeded()
       variables:
           AFFECTED_TAGS: $[ dependencies.Build.outputs['ComputeVisTags.AFFECTED_TAGS'] ]
@@ -933,14 +713,13 @@ jobs:
 
     # ============================================================================
     # VISUALIZATION TESTS - WEBGPU
-    # Depends on: Build, FormatLint
+    # Depends on: Build
     # Runs on BrowserStack
     # ============================================================================
     - job: VisualizationWebGPU
       displayName: "Visualization tests - WebGPU"
       dependsOn:
           - Build
-          - FormatLint
       variables:
           AFFECTED_TAGS: $[ dependencies.Build.outputs['ComputeVisTags.AFFECTED_TAGS'] ]
       steps:
@@ -1020,14 +799,13 @@ jobs:
 
     # ============================================================================
     # NATIVE TESTS (EXPERIMENTAL)
-    # Depends on: Build, FormatLint
+    # Depends on: Build
     # Runs on Windows agent pool
     # ============================================================================
     - job: NativeTests
       displayName: "Native tests (experimental)"
       dependsOn:
           - Build
-          - FormatLint
       timeoutInMinutes: 90
       pool:
           vmImage: windows-latest
@@ -1117,7 +895,7 @@ jobs:
 
     # ============================================================================
     # PERFORMANCE TESTS
-    # Depends on: Build, FormatLint
+    # Depends on: Build
     # Runs on BrowserStack — each test runs baseline + candidate interleaved
     # on the same remote machine to ensure consistent comparison.
     # Non-blocking: failures do not fail the overall pipeline.
@@ -1126,7 +904,6 @@ jobs:
       displayName: "Performance tests"
       dependsOn:
           - Build
-          - FormatLint
       continueOnError: true
       variables:
           AFFECTED_TAGS: $[ dependencies.Build.outputs['ComputeVisTags.AFFECTED_TAGS'] ]
@@ -1204,13 +981,12 @@ jobs:
 
     # ============================================================================
     # MEMORY LEAK TESTS
-    # Depends on: Build, FormatLint
+    # Depends on: Build
     # Split into two parallel jobs (ci + packages suites) — see
     # templates/memory-leak-job.yml. Each runs memlab locally (BrowserStack is
     # not viable for heap snapshots) and is non-blocking. Running them in
     # parallel instead of sequentially shortens the post-Build critical-path
-    # tail. UnitTests was moved out of "wave 2", so adding one job here keeps
-    # the peak parallel jobs per PR at <= 8.
+    # tail.
     # ============================================================================
     - template: templates/memory-leak-job.yml
       parameters:
@@ -1233,11 +1009,30 @@ jobs:
           alwaysComment: false
 
     # ============================================================================
-    # VIEWER TESTS
-    # No dependencies - runs immediately
+    # DEPLOYMENT VALIDATION
+    # Unit tests and the full ES6 checks run in GitHub Actions for pull requests
+    # and master pushes. A deployment can run on a revision those runs never
+    # validated (manual preview runs, or release-tag runs that start before CI
+    # finishes on the tag commit), so these jobs re-validate the exact checked-out
+    # revision and gate Deploy. They use Deploy's condition, so they are skipped
+    # on pull requests.
     # ============================================================================
-    - job: ViewerTests
-      displayName: "Viewer tests"
+    - job: DeployUnitTests
+      displayName: "Deployment validation - unit tests"
+      condition: >-
+          and(
+            succeeded(),
+            or(
+              eq(variables['DeployBranch'], 'master'),
+              eq(variables['DeployBranch'], 'preview')
+            ),
+            or(
+              eq(variables['Build.Reason'], 'Manual'),
+              eq(variables['Build.Reason'], 'ResourceTrigger'),
+              eq(variables['Build.Reason'], 'Schedule'),
+              eq(variables['Build.Reason'], 'BuildCompletion')
+            )
+          )
       steps:
           - template: templates/checkout-with-tag-override.yml
 
@@ -1249,39 +1044,89 @@ jobs:
                 version: "24.x"
 
           - template: templates/cache-steps.yml
-            parameters:
-                playwright: true
 
-          - task: Npm@1
+          - script: npm ci
             displayName: "npm ci"
             retryCountOnTaskFailure: 1
-            inputs:
-                command: custom
-                customCommand: "ci"
 
-          - task: Npm@1
-            displayName: "npm build"
+          - script: npm run test:unit -- --retry=2
+            displayName: "Unit tests"
+            env:
+                CI: "true"
+                HEADLESS: "true"
+
+          - task: PublishTestResults@2
+            displayName: "Publish unit test results"
+            condition: succeededOrFailed()
+            inputs:
+                testResultsFormat: JUnit
+                testResultsFiles: "./junit.xml"
+
+    - job: DeployES6Checks
+      displayName: "Deployment validation - ES6 build and package checks"
+      condition: >-
+          and(
+            succeeded(),
+            or(
+              eq(variables['DeployBranch'], 'master'),
+              eq(variables['DeployBranch'], 'preview')
+            ),
+            or(
+              eq(variables['Build.Reason'], 'Manual'),
+              eq(variables['Build.Reason'], 'ResourceTrigger'),
+              eq(variables['Build.Reason'], 'Schedule'),
+              eq(variables['Build.Reason'], 'BuildCompletion')
+            )
+          )
+      steps:
+          - template: templates/checkout-with-tag-override.yml
+
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
+            continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                command: custom
-                customCommand: "run build:dev"
+                version: "24.x"
 
-          - script: |
-                (npm run serve -w @tools/viewer &)
-                npx playwright install --with-deps
-                npm run test:playwright -w @tools/tests -- --project=viewer
-            displayName: "run tests"
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
             retryCountOnTaskFailure: 1
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
                 PUPPETEER_SKIP_DOWNLOAD: "true"
-                CI: "true"
-                BROWSER: "Chrome"
+
+          - script: npm run build:es6
+            displayName: "npm build es6"
+
+          - script: npx nx run-many --target=prepublishOnly --all
+            displayName: "Make sure es6 packages are ready"
+
+          - script: |
+                set -euo pipefail
+                # A release-triggered run checks out the latest version tag, which can
+                # predate the standalone MCP packages. Skip only when none exist.
+                shopt -s nullglob
+                standalonePackages=(packages/public/@babylonjs/*-mcp-server/package.json)
+                if (( ${#standalonePackages[@]} == 0 )) && \
+                    [[ "$BUILD_REASON" == "ResourceTrigger" || "$BUILD_REASON" == "BuildCompletion" ]]; then
+                    echo "This release checkout predates the standalone MCP server packages; nothing to verify."
+                    exit 0
+                fi
+                npm run verify:mcp-packages
+            displayName: "Verify standalone MCP server packages"
+            env:
+                BUILD_REASON: $(Build.Reason)
+
+          - script: npm run test:es6-packages -w @tools/tests
+            displayName: "Test ES6 packages"
 
     # ============================================================================
     # DEPLOY
-    # Depends on: Build, UnitTests, VisualizationWebGL2, ES6, ES6Tools,
-    #             VisualizationWebGPU, InteractionTests
+    # Depends on: Build, VisualizationWebGL2, ES6, FileSizes,
+    #             VisualizationWebGPU, InteractionTests, DeployUnitTests,
+    #             DeployES6Checks
     # Only runs on master/preview branch for Manual/ResourceTrigger/Schedule/
     # BuildCompletion builds
     # ============================================================================
@@ -1289,12 +1134,13 @@ jobs:
       displayName: "Deploy"
       dependsOn:
           - Build
-          - UnitTests
           - VisualizationWebGL2
           - ES6
-          - ES6Tools
+          - FileSizes
           - VisualizationWebGPU
           - InteractionTests
+          - DeployUnitTests
+          - DeployES6Checks
       condition: >-
           and(
             succeeded(),
