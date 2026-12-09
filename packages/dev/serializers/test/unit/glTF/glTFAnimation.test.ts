@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Animation } from "core/Animations/animation";
 import { AnimationGroup } from "core/Animations/animationGroup";
+import { OptimizeAnimations } from "core/Animations/animation.optimizations";
+import "core/Animations/animatable";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
 import { type IAccessor, type IAnimationChannelTarget, type IAnimationSampler } from "babylonjs-gltf2interface";
@@ -127,6 +129,58 @@ describe("glTF Exporter - animations", () => {
         const intermediateIndex = Math.floor(times.length / 2);
         const expectedRotation = Quaternion.FromEulerVector(endRotation.scale(times[intermediateIndex])).asArray().map(Math.fround);
         expect(outputs.slice(intermediateIndex * 4, (intermediateIndex + 1) * 4)).toEqual(expectedRotation);
+    });
+
+    it("rejects excessive bake work before evaluating the curve", async () => {
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("rotate", "rotation", 30, Animation.ANIMATIONTYPE_VECTOR3);
+        animation.setKeys([
+            {
+                frame: 0,
+                value: () => {
+                    throw new Error("The curve must not be sampled");
+                },
+            },
+            { frame: 1800, value: Vector3.One() },
+        ]);
+        node.animations.push(animation);
+
+        await expect(ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.000001 })).rejects.toThrow(/sample budget/);
+    });
+
+    it("samples optimized Euler tracks independently of the playback cursor", async () => {
+        const scene = testScene.scene;
+        scene.useRightHandedSystem = true;
+        const driverNode = new TransformNode("driver", scene);
+        const dependentNode = new TransformNode("dependent", scene);
+        const driver = new Animation("driver", "position", 30, Animation.ANIMATIONTYPE_VECTOR3);
+        driver.setKeys([
+            { frame: 0, value: Vector3.Zero() },
+            { frame: 15, value: Vector3.One() },
+            { frame: 30, value: Vector3.One() },
+        ]);
+        const dependent = new Animation("dependent", "rotation", 30, Animation.ANIMATIONTYPE_VECTOR3);
+        dependent.setKeys([
+            { frame: 0, value: Vector3.Zero() },
+            { frame: 15, value: new Vector3(1, 2, 0), outTangent: new Vector3(0.1, 0, 0) },
+            { frame: 30, value: new Vector3(2, 3, 0), inTangent: Vector3.Zero() },
+        ]);
+        scene.beginDirectAnimation(driverNode, [driver], 0, 30);
+        scene.beginDirectAnimation(dependentNode, [dependent], 0, 30);
+        OptimizeAnimations(scene, { mergeRuntimeAnimations: true, mergeKeyFrames: true });
+        driver.evaluate(20);
+        dependentNode.animations.push(dependent);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.25 });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported animation sampler");
+        }
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.25, 0.5, 0.75, 1]);
+        const outputs = ReadAccessor(gltf, bin, sampler.output);
+        expect(outputs.slice(4, 8)).toEqual(Quaternion.FromEulerAngles(0.5, 1, 0).asArray().map(Math.fround));
+        expect(outputs.slice(12, 16)).toEqual(Quaternion.FromEulerAngles(1.6875, 2.5, 0).asArray().map(Math.fround));
+        expect(driver._key).toBe(1);
     });
 
     // https://forum.babylonjs.com/t/the-function-call-is-missing-parameter-shouldexportanimation/55466

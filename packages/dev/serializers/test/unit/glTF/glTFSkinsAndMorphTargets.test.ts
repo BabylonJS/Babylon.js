@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Animation } from "core/Animations/animation";
+import { AnimationGroup } from "core/Animations/animationGroup";
 import { Bone } from "core/Bones/bone";
 import { Skeleton } from "core/Bones/skeleton";
 import { VertexBuffer } from "core/Buffers/buffer";
@@ -198,6 +200,38 @@ describe("glTF Exporter - skins and morph targets", () => {
         expect(gltf.accessors[targets[0].POSITION]).toMatchObject({ count: 3, type: "VEC3" });
         expect(ReadAccessor(gltf, bin, targets[0].POSITION)).toEqual([0, 0, 1, 0, 0, 1, 0, 0, 1]);
         expect(ReadAccessor(gltf, bin, targets[1].POSITION)).toEqual([0, 1, 0, 0, 1, 0, 0, 1, 0]);
+    });
+
+    it("keeps one weight per morph target at each key when a group mixes spline and linear tracks", async () => {
+        const { scene } = testScene;
+        const mesh = new Mesh("morphed", scene);
+        mesh.setVerticesData(VertexBuffer.PositionKind, TrianglePositions);
+        mesh.setIndices([0, 1, 2]);
+        const targets = new MorphTargetManager(scene);
+        mesh.morphTargetManager = targets;
+        const group = new AnimationGroup("weights", scene);
+        for (const isSpline of [true, false]) {
+            const target = new MorphTarget(isSpline ? "up" : "down", 0, scene);
+            target.setPositions(TrianglePositions.map((value, index) => (index % 3 === 1 ? value + (isSpline ? 1 : -1) : value)));
+            targets.addTarget(target);
+            const animation = new Animation(target.name, "influence", 30, Animation.ANIMATIONTYPE_FLOAT);
+            animation.setKeys([
+                { frame: 0, value: isSpline ? 0 : 0.25, outTangent: isSpline ? 0.25 : undefined },
+                { frame: 30, value: isSpline ? 1 : 0.75, inTangent: isSpline ? 0.25 : undefined },
+            ]);
+            group.addTargetedAnimation(animation, target);
+        }
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+        const animation = gltf.animations?.[0];
+        if (!animation) {
+            throw new Error("Expected exported morph weights");
+        }
+        expect(animation.channels[0].target.path).toBe("weights");
+        const sampler = animation.samplers[animation.channels[0].sampler];
+        expect(sampler.interpolation).toBe("LINEAR");
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 1]);
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([0, 0.25, 1, 0.75]);
     });
 
     // https://forum.babylonjs.com/t/gltfexporter-not-working-with-morph-targets/51337
