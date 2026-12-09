@@ -1183,6 +1183,24 @@ describe("PrePassRenderer targets of the scene", () => {
     const schedules: [name: string, schedule: Schedule, listed: boolean][] = [
         ["the render targets of the scene", fromList(() => scene.customRenderTargets), true],
         ["the render targets of its camera", fromList((owner) => owner.customRenderTargets), true],
+        [
+            "the render targets of its camera added in onAfterRenderTargetsRenderObservable",
+            (texture, owner) => {
+                const observer = scene.onAfterRenderTargetsRenderObservable.add(() => {
+                    if (owner.customRenderTargets.indexOf(texture) === -1) {
+                        owner.customRenderTargets.push(texture);
+                    }
+                });
+                return () => {
+                    scene.onAfterRenderTargetsRenderObservable.remove(observer);
+                    const index = owner.customRenderTargets.indexOf(texture);
+                    if (index !== -1) {
+                        owner.customRenderTargets.splice(index, 1);
+                    }
+                };
+            },
+            true,
+        ],
         ["a material of a mesh the cameras see", throughMaterial, true],
         [
             "a render from an observer of its camera",
@@ -3564,5 +3582,114 @@ describe("PrePassRenderer targets of the scene", () => {
         ssao.dispose();
         rtt.dispose();
         offscreenOutput.dispose();
+    });
+
+    it("replaces camera-local planned RTTs when pre-bind recheck switches to an offscreen camera sharing TAA without discarding scene or manual entries", async () => {
+        const canvasCam = camera("candidateA");
+        const offscreenCam = camera("offscreenB", [64, 32]);
+
+        // Share TAA (with reprojection) across candidateA and offscreenB; attach image processing to candidateA so
+        // candidateA's pre-bind check triggers onUpdateParameters and switches to offscreenB.
+        const taa = new TAARenderingPipeline("taaSharedSwitch", scene, [canvasCam, offscreenCam]);
+        taa.reprojectHistory = true;
+        const ippA = new ImageProcessingPostProcess("ippCandidateA", 1, canvasCam);
+
+        // Warm up offscreenB alone at its 64x32 output size so its TAA history is allocated and warmed.
+        scene.activeCamera = offscreenCam;
+        await settle();
+        frames(3);
+        const prePass = scene.prePassRenderer!;
+        const warmedWatch = watchTaa();
+        frames(2);
+        const warmedHistoryTextures = new Set(warmedWatch.textures());
+        expect(warmedHistoryTextures.size).toBe(2);
+        for (const tex of warmedHistoryTextures) {
+            expect([tex!.width, tex!.height]).toEqual([64, 32]);
+        }
+        expect(boundSizes()).toEqual([["offscreenB", 64, 32]]);
+        warmedWatch.restore();
+
+        // Also register an actual scene RTT draw and a manual render dependency that must NOT be discarded by the candidate retry.
+        const sceneRtt = new RenderTargetTexture("actualSceneRtt", { width: 32, height: 32 }, scene, false);
+        sceneRtt.renderList = [];
+        sceneRtt.activeCamera = camera("sceneRttCam");
+        scene.customRenderTargets.push(sceneRtt);
+
+        const manualRtt = new RenderTargetTexture("manualDepRtt", { width: 32, height: 32 }, scene, false);
+        manualRtt.renderList = [];
+        manualRtt.activeCamera = camera("manualRttCam");
+        manualRtt.render();
+        expect(manualRtt._prePassRenderTarget).toBeTruthy();
+
+        // Candidate A lists an RTT sharing A's post-processes (the shared TAA pipeline) that only A lists.
+        const candidateARtt = cameraless();
+        let candidateARttRendered = false;
+        candidateARtt.onAfterRenderObservable.add(() => {
+            candidateARttRendered = true;
+        });
+        canvasCam.customRenderTargets.push(candidateARtt);
+
+        let switching = false;
+        let switched = false;
+        sceneRtt.onAfterRenderObservable.addOnce(() => {
+            prePass.markAsDirty();
+            switching = true;
+        });
+        const switchObserver = scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+            if (switching && !switched && scene.activeCamera === canvasCam) {
+                switched = true;
+                scene.activeCamera = offscreenCam;
+            }
+        });
+
+        const switchWatch = watchTaa();
+        const createRttSpy = vi.spyOn(engine, "createRenderTargetTexture");
+
+        // Start the frame on candidateA; sceneRtt renders, then check 1 of the pre-bind recheck plans candidateARtt,
+        // triggers onUpdateParameters, switches to offscreenB, and check 2 must replace candidateA's camera-local entry
+        // so offscreenB stays at 64x32 with its warmed TAA history intact.
+        scene.activeCamera = canvasCam;
+        frame();
+
+        expect(switched).toBe(true);
+        expect(candidateARttRendered).toBe(false);
+        expect(scene.activeCamera).toBe(offscreenCam);
+        expect(boundSizes()).toEqual([["offscreenB", 64, 32]]);
+        expect(switchWatch.histories).toHaveLength(1);
+        expect(switchWatch.histories[0].camera).toBe("offscreenB");
+        expect(warmedHistoryTextures.has(switchWatch.histories[0].texture)).toBe(true);
+        expect(switchWatch.weights()).toEqual([taa.factor]);
+
+        // Offscreen B's TAA history must not have been recreated at canvas size.
+        const createdCanvasSizedHistory = createRttSpy.mock.calls.filter(([size]) => {
+            const w = typeof size === "number" ? size : size.width;
+            const h = typeof size === "number" ? size : size.height;
+            return w === CanvasSize[0] && h === CanvasSize[1];
+        });
+        expect(createdCanvasSizedHistory).toHaveLength(0);
+
+        // Candidate A's camera-local entry was released, while sceneRtt and manualRtt remain in the plan.
+        const plan = (prePass as any)._plan;
+        const liveTargets = plan.live.map((idx: number) => plan.targets[idx]);
+        expect(liveTargets).not.toContain(candidateARtt._prePassRenderTarget);
+        expect(liveTargets).toContain(sceneRtt._prePassRenderTarget);
+        expect(liveTargets).toContain(manualRtt._prePassRenderTarget);
+
+        // Next steady frame on offscreenB still uses the same warmed history at 64x32.
+        frame();
+        expect(boundSizes()).toEqual([["offscreenB", 64, 32]]);
+        expect(switchWatch.histories).toHaveLength(2);
+        expect(warmedHistoryTextures.has(switchWatch.histories[1].texture)).toBe(true);
+        expect(switchWatch.weights()).toEqual([taa.factor, taa.factor]);
+
+        switchWatch.restore();
+        createRttSpy.mockRestore();
+        scene.imageProcessingConfiguration.onUpdateParameters.remove(switchObserver);
+        scene.customRenderTargets.splice(scene.customRenderTargets.indexOf(sceneRtt), 1);
+        ippA.dispose(canvasCam);
+        taa.dispose();
+        candidateARtt.dispose();
+        sceneRtt.dispose();
+        manualRtt.dispose();
     });
 });

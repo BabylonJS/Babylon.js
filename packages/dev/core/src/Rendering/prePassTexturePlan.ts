@@ -21,6 +21,8 @@ export interface IPrePassTexturePlan {
     readonly last: number[];
     /** True for an entry scheduled for its camera as it is rendered: it counts until that camera is rendered again */
     readonly gathered: boolean[];
+    /** The camera-list scan token that last stamped each camera-listed entry (0 for scene, gathered, or manual entries) */
+    readonly cameraListScan: number[];
     /** The next entry of the same target (-1: none), or the next free entry */
     readonly next: number[];
     /** The entries in use, in no order: what the sweeps visit, however many entries the plan had before */
@@ -40,7 +42,7 @@ export interface IPrePassTexturePlan {
  * @internal
  */
 export function CreatePrePassTexturePlan(): IPrePassTexturePlan {
-    return { targets: [], cameras: [], renderers: [], last: [], gathered: [], next: [], live: [], slots: [], count: 0, free: -1, changed: false };
+    return { targets: [], cameras: [], renderers: [], last: [], gathered: [], cameraListScan: [], next: [], live: [], slots: [], count: 0, free: -1, changed: false };
 }
 
 /**
@@ -109,7 +111,8 @@ export function PlanPrePassTexture(
     last: number,
     gathered: boolean,
     mayChangeLayout: boolean,
-    sceneCamera: Nullable<Camera>
+    sceneCamera: Nullable<Camera>,
+    cameraListScanId = 0
 ): number {
     const manual = last === Infinity;
     if (!manual) {
@@ -131,6 +134,7 @@ export function PlanPrePassTexture(
         plan.cameras[index] = camera;
         plan.renderers[index] = null;
         plan.last[index] = last;
+        plan.cameraListScan[index] = 0;
         plan.next[index] = target._planIndex;
         target._planIndex = index;
         plan.slots[index] = plan.live.length;
@@ -139,6 +143,9 @@ export function PlanPrePassTexture(
     }
     plan.last[index] = Math.max(plan.last[index], last);
     plan.gathered[index] = gathered;
+    if (!manual && !gathered && camera) {
+        plan.cameraListScan[index] = cameraListScanId;
+    }
     return index;
 }
 
@@ -156,6 +163,7 @@ function Release(plan: IPrePassTexturePlan, index: number): void {
     plan.targets[index] = null;
     plan.cameras[index] = null;
     plan.renderers[index] = null;
+    plan.cameraListScan[index] = 0;
     plan.next[index] = plan.free;
     plan.free = index;
     // (the last entry in use takes its place)
@@ -173,16 +181,20 @@ function Release(plan: IPrePassTexturePlan, index: number): void {
  * since disposed
  * @param sceneCamera see GetPlannedCamera
  * @param camera if given, only its gathered entries are released (the camera is rendered again, and has scheduled its textures)
+ * @param cameraListScanId if given (when camera is omitted), camera-listed entries not stamped by this scan are also released without
+ * discarding scene render target entries, gathered entries, or manual renders
  * @internal
  */
-export function ReleasePrePassTextures(plan: IPrePassTexturePlan, renderId: number, sceneCamera: Nullable<Camera>, camera?: Camera): void {
+export function ReleasePrePassTextures(plan: IPrePassTexturePlan, renderId: number, sceneCamera: Nullable<Camera>, camera?: Camera, cameraListScanId?: number): void {
     // (visits the entries in use only; the one released is replaced by the last one, already visited)
     for (let k = plan.live.length - 1; k >= 0; k--) {
         const i = plan.live[k];
         if (
             camera
                 ? plan.last[i] < renderId && plan.cameras[i] === camera && plan.gathered[i]
-                : plan.last[i] < renderId || (plan.last[i] === Infinity && !!plan.cameras[i]?.isDisposed())
+                : plan.last[i] < renderId ||
+                  (plan.last[i] === Infinity && !!plan.cameras[i]?.isDisposed()) ||
+                  (cameraListScanId !== undefined && plan.cameras[i] !== null && !plan.gathered[i] && plan.last[i] !== Infinity && plan.cameraListScan[i] !== cameraListScanId)
         ) {
             // (a texture rendered by hand from a camera since disposed: the post-processes of that camera are no longer known)
             plan.changed ||= (plan.last[i] === Infinity && FollowsPlannedCameras(plan.targets[i]!)) || ChangesPrePassLayout(plan, i, sceneCamera);
@@ -316,6 +328,30 @@ export function IsListedBy(plan: IPrePassTexturePlan, target: PrePassRenderTarge
     for (let index = target._planIndex; index !== -1; index = plan.next[index]) {
         const scheduler = plan.cameras[index];
         if (scheduler && (scheduler === camera || scheduler === camera.rigParent) && !plan.gathered[index] && plan.last[index] !== Infinity && plan.last[index] >= renderId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @param plan the plan
+ * @param target the prepass target of a render target texture
+ * @param renderId the render of the scene
+ * @param camera the camera whose customRenderTargets list was scanned
+ * @param cameraListScanId the active camera-list scan token
+ * @returns true if that exact camera has a non-gathered listed entry stamped by the active scan for that render
+ * @internal
+ */
+export function HasCameraListedEntry(plan: IPrePassTexturePlan, target: PrePassRenderTarget, renderId: number, camera: Camera, cameraListScanId: number): boolean {
+    for (let index = target._planIndex; index !== -1; index = plan.next[index]) {
+        if (
+            plan.cameras[index] === camera &&
+            !plan.gathered[index] &&
+            plan.last[index] !== Infinity &&
+            plan.last[index] >= renderId &&
+            plan.cameraListScan[index] === cameraListScanId
+        ) {
             return true;
         }
     }

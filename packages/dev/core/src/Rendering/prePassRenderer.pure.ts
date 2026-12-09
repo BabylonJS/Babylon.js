@@ -26,6 +26,7 @@ import {
     GetPlannedCamera,
     GetPlannedCameraCount,
     GetPlannedPostProcesses,
+    HasCameraListedEntry,
     IsListedBy,
     IsPlannedWith,
     KeepsSizedState,
@@ -436,6 +437,8 @@ export class PrePassRenderer {
                 this._sceneRenderFrameId = this._scene.getFrameId();
                 this._sweepSceneTargets();
                 this._planRenderTargets();
+            } else {
+                this._reconcilePlannedRenderTargets();
             }
             this._currentTarget = this.defaultRT;
             // The render pass the camera draws its materials with, as set when it starts rendering: that of its output render target, if it has one.
@@ -488,6 +491,9 @@ export class PrePassRenderer {
         return cameras?.length ? cameras[cameras.length - 1] : this._scene.activeCamera;
     }
 
+    private _cameraListScanId = 0;
+    private _plannedCameraListCount = 0;
+
     /**
      * Plans the render targets of the scene and of the cameras about to be rendered, known before any camera draws: their prepass targets
      * exist from then on (the layout they add is in place before the first camera draws), and they count in exactly the renders they are
@@ -498,58 +504,141 @@ export class PrePassRenderer {
         const scene = this._scene;
         if (scene.frameGraph) {
             // (the frame graph renders the cameras: the scene schedules nothing for them)
+            this._plannedCameraListCount = 0;
             if (this._plan) {
                 ReleasePrePassTextures(this._plan, Infinity, null);
             }
             return;
         }
+        this._cameraListScanId++;
+        this._plannedCameraListCount = 0;
         if (scene.renderTargetsEnabled) {
             this._planRenderTargetList(scene.customRenderTargets, null);
-            const cameras = scene.activeCameras;
-            const count = cameras?.length || (scene.activeCamera ? 1 : 0);
-            for (let i = 0; i < count; i++) {
-                const camera = cameras?.length ? cameras[i] : scene.activeCamera!;
-                // (the render targets of a rig camera are rendered with each of its eyes)
-                this._planRenderTargetList(camera.customRenderTargets, camera);
-                for (let j = 0; j < camera._rigCameras.length; j++) {
-                    this._planRenderTargetList(camera._rigCameras[j].customRenderTargets, camera._rigCameras[j]);
-                }
-            }
+            this._scanCameraListedRenderTargets(false);
         }
         if (this._plan) {
-            ReleasePrePassTextures(this._plan, this._sceneRenderId, this._sceneTextureCamera);
+            ReleasePrePassTextures(this._plan, this._sceneRenderId, this._sceneTextureCamera, undefined, this._cameraListScanId);
             if (update) {
                 this._updateForPlan();
             }
         }
     }
 
+    private _scanCameraListedRenderTargets(advanceScanId = true): void {
+        if (advanceScanId) {
+            this._cameraListScanId++;
+            this._plannedCameraListCount = 0;
+        }
+        const scene = this._scene;
+        if (!scene.renderTargetsEnabled) {
+            return;
+        }
+        const cameras = scene.activeCameras;
+        const count = cameras?.length || (scene.activeCamera ? 1 : 0);
+        for (let i = 0; i < count; i++) {
+            const camera = cameras?.length ? cameras[i] : scene.activeCamera!;
+            // (the render targets of a rig camera are rendered with each of its eyes)
+            this._planRenderTargetList(camera.customRenderTargets, camera);
+            for (let j = 0; j < camera._rigCameras.length; j++) {
+                this._planRenderTargetList(camera._rigCameras[j].customRenderTargets, camera._rigCameras[j]);
+            }
+        }
+    }
+
+    // Reconciles camera-local customRenderTargets added or removed by onAfterRenderTargetsRenderObservable before the first camera draws,
+    // without running camera-changing imageProcessing notifications after the final framebuffer decision or rescanning steady frames.
+    private _reconcilePlannedRenderTargets(): void {
+        if (!this._hasCameraListedRenderTargetChanges()) {
+            return;
+        }
+        this._scanCameraListedRenderTargets(true);
+        if (this._plan) {
+            ReleasePrePassTextures(this._plan, this._sceneRenderId, this._sceneTextureCamera, undefined, this._cameraListScanId);
+            this._updateForPlan(false);
+        }
+    }
+
+    private _hasCameraListedRenderTargetChanges(): boolean {
+        const scene = this._scene;
+        if (scene.frameGraph) {
+            return false;
+        }
+        if (!scene.renderTargetsEnabled) {
+            return this._plannedCameraListCount > 0;
+        }
+        const plan = this._plan;
+        const cameras = scene.activeCameras;
+        const count = cameras?.length || (scene.activeCamera ? 1 : 0);
+        let listedCount = 0;
+        for (let i = 0; i < count; i++) {
+            const camera = cameras?.length ? cameras[i] : scene.activeCamera!;
+            const mainCount = this._countMatchingCameraListedTextures(camera.customRenderTargets, camera, plan);
+            if (mainCount < 0) {
+                return true;
+            }
+            listedCount += mainCount;
+            for (let j = 0; j < camera._rigCameras.length; j++) {
+                const rigCamera = camera._rigCameras[j];
+                const rigCount = this._countMatchingCameraListedTextures(rigCamera.customRenderTargets, rigCamera, plan);
+                if (rigCount < 0) {
+                    return true;
+                }
+                listedCount += rigCount;
+            }
+        }
+        return listedCount !== this._plannedCameraListCount;
+    }
+
+    private _countMatchingCameraListedTextures(textures: RenderTargetTexture[], camera: Camera, plan: Nullable<IPrePassTexturePlan>): number {
+        let count = 0;
+        for (let i = 0; i < textures.length; i++) {
+            const texture = textures[i];
+            if (texture.noPrePassRenderer) {
+                continue;
+            }
+            const target = texture._prePassRenderTarget;
+            if (!target) {
+                return -1;
+            }
+            if (texture.refreshRate === 0 && texture.currentRefreshId !== -1 && !this._engine.snapshotRendering) {
+                continue;
+            }
+            if (!plan || !HasCameraListedEntry(plan, target, this._sceneRenderId, camera, this._cameraListScanId)) {
+                return -1;
+            }
+            count++;
+        }
+        return count;
+    }
+
     private _planRenderTargetList(textures: RenderTargetTexture[], camera: Nullable<Camera>): void {
         for (let i = 0; i < textures.length; i++) {
-            this._planTexture(textures[i], camera, this._sceneRenderId, false);
+            if (this._planTexture(textures[i], camera, this._sceneRenderId, false) && camera) {
+                this._plannedCameraListCount++;
+            }
         }
     }
 
     // (a texture rendering the post-processes of the camera drawing it takes the layout of those of every camera scheduling it: updated
     // when they change, not in steady frames)
-    private _updateForPlan(): void {
+    private _updateForPlan(notifyImageProcessing = true): void {
         if (!this._plan!.changed || this._isUpdating) {
             return;
         }
         if (this._enabled) {
-            this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true);
+            this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true, notifyImageProcessing);
         } else if (!this._isDirty) {
             // A clean disabled prepass stays as it is, without updating the materials, if no planned render target needs it and the
             // other render targets and the materials need what they needed at the last update.
             if (this._hasStaleRequirements) {
-                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true);
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true, notifyImageProcessing);
                 return;
             }
             while (this._cameraRequirements.length < this.renderTargets.length) {
                 this._cameraRequirements.push(null);
             }
             if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true)) {
-                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true);
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true, notifyImageProcessing);
             } else {
                 this._usedPlanForUpdate = true;
                 this._plan!.changed = false;
@@ -581,9 +670,9 @@ export class PrePassRenderer {
         }
     }
 
-    private _planTexture(texture: RenderTargetTexture, camera: Nullable<Camera>, last: number, gathered: boolean): void {
+    private _planTexture(texture: RenderTargetTexture, camera: Nullable<Camera>, last: number, gathered: boolean): boolean {
         if (texture.noPrePassRenderer) {
-            return;
+            return false;
         }
         let target = texture._prePassRenderTarget;
         if (!target) {
@@ -593,9 +682,10 @@ export class PrePassRenderer {
         } else if (texture.refreshRate === 0 && texture.currentRefreshId !== -1 && !this._engine.snapshotRendering) {
             // A texture rendered once that has rendered keeps its result without rendering again until its refresh counter is reset: it no
             // longer takes part (read without advancing its scheduler). Under snapshot rendering, the recorded frame renders it every frame.
-            return;
+            return false;
         }
-        PlanPrePassTexture(this._plan!, target, camera, last, gathered, true, this._sceneTextureCamera);
+        PlanPrePassTexture(this._plan!, target, camera, last, gathered, true, this._sceneTextureCamera, gathered ? 0 : this._cameraListScanId);
+        return true;
     }
 
     // The render targets of the scene render before the render of the scene starts (see _setRenderTarget): they count in it from their
@@ -2107,13 +2197,15 @@ export class PrePassRenderer {
      * @param cameras The active cameras that draw the render targets in their custom render targets
      * @param forCreatedRenderTarget Whether the update is that of a new render target, drawn by the scene's active camera
      * @param usePlanned Whether planned multi-camera schedules apply to camera-inheriting render targets
+     * @param notifyImageProcessing Whether to notify imageProcessingConfiguration observers (false during post-bind plan reconciliation)
      */
     private _update(
         camera = this._getCameraForUpdate(),
         inheritedCamera = this._scene.activeCamera,
         cameras = this._scene.activeCameras,
         forCreatedRenderTarget = false,
-        usePlanned = true
+        usePlanned = true,
+        notifyImageProcessing = true
     ) {
         // A render target that a registration hook or an effect creates and draws during the update, which can clear a dirty prepass, does not
         // start the update again: the update in progress, or the next check, configures it.
@@ -2151,9 +2243,17 @@ export class PrePassRenderer {
             }
         }
 
-        // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and
-        // draw is configured before it draws.
-        this._setApplyByPostProcess(applyByPostProcess, true);
+        if (notifyImageProcessing) {
+            // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and
+            // draw is configured before it draws.
+            this._setApplyByPostProcess(applyByPostProcess, true);
+        } else {
+            const configuration = this._scene.imageProcessingConfiguration;
+            if (configuration._applyByPostProcess !== applyByPostProcess) {
+                configuration._applyByPostProcess = applyByPostProcess;
+                this._updateImageProcessingDefines(configuration);
+            }
+        }
     }
 
     /**
