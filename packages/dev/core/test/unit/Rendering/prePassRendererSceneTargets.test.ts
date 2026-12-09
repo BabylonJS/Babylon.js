@@ -17,6 +17,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { ImageProcessingPostProcess } from "core/PostProcesses/imageProcessingPostProcess";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { PostProcess } from "core/PostProcesses/postProcess";
 import { type PostProcessRenderPipeline } from "core/PostProcesses/RenderPipeline/postProcessRenderPipeline";
@@ -448,14 +449,24 @@ describe("PrePassRenderer targets of the scene", () => {
     it("keeps the default target where the scene is rendered when no camera renders at its size anymore", async () => {
         const canvas = camera("canvas");
         const target = camera("target", [64, 32]);
+        const box = CreateBox("poolBox", { size: 1 }, scene);
+        const mat = new StandardMaterial("poolMat", scene);
+        box.material = mat;
         const { prePass } = await setup([canvas, target]);
         const defaultRT = prePass.defaultRT;
         expect([defaultRT.getRenderWidth(), defaultRT.getRenderHeight()]).toEqual(CanvasSize);
         take(created);
 
+        const markDirtySpy = vi.spyOn(mat, "markAsDirty");
+        const registerSpy = vi.spyOn(PostProcess.prototype, "setPrePassRenderer");
+
         // only the render target camera is rendered from now on: its target is not the default one
         scene.activeCameras = [target];
-        frames(UnusedRenders);
+        frames(1);
+        // Switching to a camera with matching requirements checks them once without dirtying materials;
+        // subsequent steady frames and defaultRT promotion must neither rerun registration nor dirty materials.
+        registerSpy.mockClear();
+        frames(UnusedRenders - 1);
         expect(take(created)).toEqual([]);
         expect(take(disposed)).toEqual([]);
         expect(passes[0].target).not.toBe(defaultRT);
@@ -472,15 +483,22 @@ describe("PrePassRenderer targets of the scene", () => {
         for (const sample of sampled) {
             expect(passes[0].bound.textures).toContain(sample.texture);
         }
+        // Pool bookkeeping and defaultRT promotion must not invalidate requirements or dirty scene materials.
+        expect(markDirtySpy).not.toHaveBeenCalled();
+        expect(registerSpy).not.toHaveBeenCalled();
 
         // and back to the canvas
         scene.activeCameras = [canvas];
-        frames(UnusedRenders + 3);
+        frames(2);
+        registerSpy.mockClear();
+        frames(UnusedRenders + 1);
         expect(take(created)).toEqual(["640x360", "640x360"]);
         expect(take(disposed)).toEqual(["640x360", "64x32"]);
         expect(sceneTargets(prePass)).toEqual([defaultRT]);
         expect([passes[0].bound.width, passes[0].bound.height]).toEqual(CanvasSize);
         expect(sizesOf(alive)).toBe("640x360");
+        expect(markDirtySpy).not.toHaveBeenCalled();
+        expect(registerSpy).not.toHaveBeenCalled();
     });
 
     it("gives the default target the size cameras last rendered at when several targets outlive it", async () => {
@@ -3477,5 +3495,74 @@ describe("PrePassRenderer targets of the scene", () => {
 
         await scene.whenReadyAsync();
         rtt.dispose();
+    });
+
+    it("resolves a callback-producing plan update before committing the scene framebuffer when an observer switches to a canvas camera", async () => {
+        const offscreenCam = new FreeCamera("offscreen", new Vector3(0, 0, -5), scene);
+        const offscreenOutput = new RenderTargetTexture("offscreenOutput", { width: 64, height: 48 }, scene, false);
+        offscreenCam.outputRenderTarget = offscreenOutput;
+        const canvasCam = new FreeCamera("canvas", new Vector3(0, 0, -5), scene);
+        const ssaoCam = new FreeCamera("ssaoCam", new Vector3(0, 0, -5), scene);
+        scene.activeCamera = offscreenCam;
+
+        const mesh = CreateBox("box", { size: 1 }, scene);
+        const mat = new StandardMaterial("mat", scene);
+        mesh.material = mat;
+
+        // Attach SSAO2 and image processing only to ssaoCam (not active), then cleanly disable prepass.
+        const ssao = new SSAO2RenderingPipeline("ssao", scene, 1, [ssaoCam]);
+        const ipp = new ImageProcessingPostProcess("ipp", 1, ssaoCam);
+        const prePass = scene.prePassRenderer!;
+        prePass.update();
+        expect(prePass.enabled).toBe(false);
+
+        // Add a camera-local RTT on offscreenCam whose activeCamera triggers prepass + image processing when planned.
+        const rtt = new RenderTargetTexture("camLocalRtt", { width: 64, height: 48 }, scene, false);
+        rtt.renderList = [mesh];
+        rtt.activeCamera = ssaoCam;
+        rtt.useCameraPostProcesses = true;
+        offscreenCam.customRenderTargets.push(rtt);
+
+        let switched = false;
+        const observer = scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+            if (!switched && scene.imageProcessingConfiguration.applyByPostProcess) {
+                switched = true;
+                scene.activeCamera = canvasCam;
+            }
+        });
+
+        const describeTarget = (rt: Nullable<RenderTargetWrapper>) => (rt === null ? "canvas" : rt === offscreenOutput.renderTarget ? "offscreenOutput" : "other");
+        const clearTargets: string[] = [];
+        const drawTargets: string[] = [];
+        const origClear = engine.clear.bind(engine);
+        const clearSpy = vi.spyOn(engine, "clear").mockImplementation((color, backBuffer, depth, stencil) => {
+            if (scene.activeCamera === canvasCam) {
+                clearTargets.push(describeTarget(engine._currentRenderTarget));
+            }
+            return origClear(color, backBuffer, depth, stencil);
+        });
+        const drawObserver = scene.onBeforeDrawPhaseObservable.add(() => {
+            if (scene.activeCamera === canvasCam) {
+                drawTargets.push(describeTarget(engine._currentRenderTarget));
+            }
+        });
+
+        scene.render();
+
+        expect(switched).toBe(true);
+        expect(scene.activeCamera?.name).toBe("canvas");
+        expect(clearTargets.length).toBeGreaterThan(0);
+        expect(drawTargets.length).toBeGreaterThan(0);
+        expect(clearTargets.every((t) => t === "canvas")).toBe(true);
+        expect(drawTargets.every((t) => t === "canvas")).toBe(true);
+
+        clearSpy.mockRestore();
+        scene.onBeforeDrawPhaseObservable.remove(drawObserver);
+        scene.imageProcessingConfiguration.onUpdateParameters.remove(observer);
+        await scene.whenReadyAsync();
+        ipp.dispose(ssaoCam);
+        ssao.dispose();
+        rtt.dispose();
+        offscreenOutput.dispose();
     });
 });

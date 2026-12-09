@@ -431,10 +431,12 @@ export class PrePassRenderer {
             }
             this._currentTarget = this._enabled && this.defaultRT.enabled ? (this._lastSceneTarget = this._getSceneTarget(camera)) : this.defaultRT;
         } else {
-            this._sceneRenderId++;
-            this._sceneRenderFrameId = this._scene.getFrameId();
-            this._sweepSceneTargets();
-            this._planRenderTargets();
+            if (this._sceneRenderFrameId !== this._scene.getFrameId()) {
+                this._sceneRenderId++;
+                this._sceneRenderFrameId = this._scene.getFrameId();
+                this._sweepSceneTargets();
+                this._planRenderTargets();
+            }
             this._currentTarget = this.defaultRT;
             // The render pass the camera draws its materials with, as set when it starts rendering: that of its output render target, if it has one.
             const camera = this._scene.activeCamera;
@@ -490,8 +492,9 @@ export class PrePassRenderer {
      * Plans the render targets of the scene and of the cameras about to be rendered, known before any camera draws: their prepass targets
      * exist from then on (the layout they add is in place before the first camera draws), and they count in exactly the renders they are
      * listed in. Once per render of the scene: loops over these lists (empty for most cameras), allocating nothing once the targets exist.
+     * @param update whether to apply a changed plan immediately via _updateForPlan
      */
-    private _planRenderTargets(): void {
+    private _planRenderTargets(update = true): void {
         const scene = this._scene;
         if (scene.frameGraph) {
             // (the frame graph renders the cameras: the scene schedules nothing for them)
@@ -515,7 +518,9 @@ export class PrePassRenderer {
         }
         if (this._plan) {
             ReleasePrePassTextures(this._plan, this._sceneRenderId, this._sceneTextureCamera);
-            this._updateForPlan();
+            if (update) {
+                this._updateForPlan();
+            }
         }
     }
 
@@ -894,6 +899,10 @@ export class PrePassRenderer {
         const defaultRT = this.defaultRT;
         const rt = this._newRenderTarget(defaultRT.name, null, width, height);
         this._sceneTargets.push(rt);
+        // Non-default scene targets mirror defaultRT and carry no camera requirements of their own.
+        if (!this._isDirty && !this._hasStaleRequirements && this._cameraRequirements.length === this.renderTargets.length - 1) {
+            this._cameraRequirements.push(null);
+        }
         // The textures, samples, post-processes and state that _enable gave the default target
         rt.updateCount(this.mrtCount, { types: this._mrtTypes, formats: this._mrtFormats }, this._mrtNames.concat("prePass_DepthBuffer"));
         if (rt.samples !== defaultRT.samples) {
@@ -1055,6 +1064,15 @@ export class PrePassRenderer {
     public _removeRenderTarget(prePassRenderTarget: PrePassRenderTarget): void {
         const index = this.renderTargets.indexOf(prePassRenderTarget);
         if (index === -1) {
+            return;
+        }
+
+        // Pooled scene targets share defaultRT's layout and carry no independent camera requirements.
+        if (!prePassRenderTarget.renderTargetTexture && prePassRenderTarget !== this.defaultRT) {
+            if (this._cameraRequirements.length === this.renderTargets.length) {
+                this._cameraRequirements.splice(index, 1);
+            }
+            this.renderTargets.splice(index, 1);
             return;
         }
 
@@ -1793,6 +1811,12 @@ export class PrePassRenderer {
      * @param inheritedCamera The camera used by the scene's render targets without a camera of their own
      */
     public _updateForFrame(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): void {
+        if (this._sceneRenderFrameId !== this._scene.getFrameId()) {
+            this._sceneRenderId++;
+            this._sceneRenderFrameId = this._scene.getFrameId();
+            this._sweepSceneTargets();
+        }
+        this._planRenderTargets(false);
         this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras, true);
     }
 
@@ -1801,29 +1825,49 @@ export class PrePassRenderer {
             return;
         }
 
-        if (!this._isDirty && !this._hasStaleRequirements && !(usePlanned && this._plan?.changed)) {
-            const sameCameras = this._areCamerasForUpdate(cameras);
-            // A render target configured for the camera drawing it may need something else with these cameras, even if they did not change.
-            if (
-                !this._hasCameraOverride &&
-                sameCameras &&
-                this._cameraForUpdate === camera &&
-                this._inheritedCameraForUpdate === inheritedCamera &&
-                this._usedPlanForUpdate === usePlanned
-            ) {
-                return;
-            }
-
-            // Cameras whose post-processes need the same prepass effects keep the current attachments and material state.
-            if (this._meetsRequirements(camera, inheritedCamera, cameras, usePlanned)) {
-                this._hasCameraOverride = false;
-                this._cameraForUpdate = camera;
-                this._inheritedCameraForUpdate = inheritedCamera;
-                this._usedPlanForUpdate = usePlanned;
-                if (!sameCameras) {
-                    this._setCamerasForUpdate(cameras);
+        const planChanged = usePlanned && !!this._plan?.changed;
+        if (!this._isDirty && !this._hasStaleRequirements) {
+            if (planChanged) {
+                if (!this._enabled) {
+                    while (this._cameraRequirements.length < this.renderTargets.length) {
+                        this._cameraRequirements.push(null);
+                    }
+                    if (this._meetsRequirements(camera, inheritedCamera, cameras, usePlanned)) {
+                        this._hasCameraOverride = false;
+                        this._cameraForUpdate = camera;
+                        this._inheritedCameraForUpdate = inheritedCamera;
+                        this._usedPlanForUpdate = usePlanned;
+                        if (!this._areCamerasForUpdate(cameras)) {
+                            this._setCamerasForUpdate(cameras);
+                        }
+                        this._plan!.changed = false;
+                        return;
+                    }
                 }
-                return;
+            } else {
+                const sameCameras = this._areCamerasForUpdate(cameras);
+                // A render target configured for the camera drawing it may need something else with these cameras, even if they did not change.
+                if (
+                    !this._hasCameraOverride &&
+                    sameCameras &&
+                    this._cameraForUpdate === camera &&
+                    this._inheritedCameraForUpdate === inheritedCamera &&
+                    this._usedPlanForUpdate === usePlanned
+                ) {
+                    return;
+                }
+
+                // Cameras whose post-processes need the same prepass effects keep the current attachments and material state.
+                if (this._meetsRequirements(camera, inheritedCamera, cameras, usePlanned)) {
+                    this._hasCameraOverride = false;
+                    this._cameraForUpdate = camera;
+                    this._inheritedCameraForUpdate = inheritedCamera;
+                    this._usedPlanForUpdate = usePlanned;
+                    if (!sameCameras) {
+                        this._setCamerasForUpdate(cameras);
+                    }
+                    return;
+                }
             }
         }
 
@@ -1896,7 +1940,7 @@ export class PrePassRenderer {
     ): Nullable<Nullable<PostProcess>[]> {
         const renderTargetTexture = prePassRenderTarget.renderTargetTexture;
         if (!renderTargetTexture) {
-            return camera ? camera._postProcesses : null;
+            return prePassRenderTarget === this.defaultRT && camera ? camera._postProcesses : null;
         }
 
         if (renderTargetTexture.useCameraPostProcesses) {
@@ -2265,6 +2309,11 @@ export class PrePassRenderer {
         this._plannedPostProcesses.length = 0;
         if (usePlanned && this._plan) {
             this._plan.changed = false;
+        }
+        if (this.defaultRT.enabled) {
+            for (let i = 1; i < this._sceneTargets.length; i++) {
+                this._setRenderTargetEnabled(this._sceneTargets[i], true);
+            }
         }
         // The scene no longer renders a prepass (a render target texture still can): only the default target is kept
         for (let i = this._sceneTargets.length - 1; i > 0 && !this.defaultRT.enabled; i--) {
