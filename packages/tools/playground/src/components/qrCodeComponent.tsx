@@ -28,7 +28,7 @@ export class QRCodeComponent extends React.Component<IQRCodeComponentProps, { is
             return;
         }
 
-        document.getElementById("qr-code-image")!.innerHTML = "";
+        document.getElementById("qr-code-image")!.replaceChildren();
         $("#qr-code-image").qrcode({ text: "https://playground.babylonjs.com/frame.html" + location.hash });
     }
 

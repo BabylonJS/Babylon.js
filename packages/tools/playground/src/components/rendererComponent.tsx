@@ -2,7 +2,7 @@
 /* eslint-disable github/no-then */
 /* eslint-disable @typescript-eslint/no-floating-promises */
 import * as React from "react";
-import { type GlobalState, RuntimeMode, type InspectorV2Module } from "../globalState";
+import { type GlobalState, RuntimeMode, type InspectorV2Module, type IRunOptions } from "../globalState";
 import { Utilities } from "../tools/utilities";
 import { DownloadManager } from "../tools/downloadManager";
 import { AddFileRevision } from "../tools/localSession";
@@ -38,6 +38,8 @@ interface IRenderingComponentState {
     preferInspector: boolean;
 }
 
+type RunRequest = IRunOptions & { automatic: boolean };
+
 /**
  *
  */
@@ -72,8 +74,13 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
             this.props.globalState.onErrorObservable.notifyObservers(e);
         };
 
-        this.props.globalState.onRunRequiredObservable.add(() => {
-            this._requestRun();
+        this.props.globalState.onRunRequiredObservable.add((options) => {
+            this.props.globalState.doNotRun = false;
+            this._requestRun({ ...options, automatic: false });
+        });
+
+        this.props.globalState.onEditorContentReadyObservable.add((options) => {
+            this._requestRun({ ...options, automatic: true });
         });
 
         this._downloadManager = new DownloadManager(this.props.globalState);
@@ -157,6 +164,9 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
      * React lifecycle hook that runs when the component unmounts.
      */
     public override componentWillUnmount() {
+        this._activeRunId++;
+        this._activeRunAbortController?.abort(new Error("RenderingComponent unmounted."));
+        this._activeRunAbortController = null;
         this._smartAssetManagerCreatedObserver?.remove();
         this._smartAssetManagerCreatedObserver = null;
     }
@@ -252,6 +262,9 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     };
 
     private _notifyError(message: string) {
+        this._activeRunId++;
+        this._activeRunAbortController?.abort(new Error(message));
+        this._activeRunAbortController = null;
         this.props.globalState.onErrorObservable.notifyObservers({
             message: message,
         });
@@ -259,7 +272,13 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     }
 
     private _failRun(error: unknown, fallbackMessage: string) {
+        // Invalidate any in-flight background diagnostics and cancel in-flight compilation
+        // for this failed run so stale diagnostics cannot overwrite the fatal error banner
+        // and an abandoned compile cannot stall the compiler worker.
+        this._activeRunId++;
         const normalizedError = error instanceof Error ? error : new Error(fallbackMessage);
+        this._activeRunAbortController?.abort(normalizedError);
+        this._activeRunAbortController = null;
         (window as any).handleException(normalizedError);
         this._disposeTransientResources();
         this._finishRun();
@@ -287,7 +306,9 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     }
 
     private _preventReentrancy = false;
-    private _queuedRunRequested = false;
+    private _queuedRun: RunRequest | undefined;
+    private _activeRunId = 0;
+    private _activeRunAbortController: AbortController | null = null;
 
     private _lastEngineKind: "webgpu" | "webgl2" | "webgl" | null = null;
 
@@ -304,24 +325,43 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         (window as any).canvas = fresh;
     };
 
-    private _requestRun() {
+    private _canAutoRun() {
+        const { doNotRun, runtimeMode } = this.props.globalState;
+        return !doNotRun && (runtimeMode !== RuntimeMode.Editor || Utilities.ReadBoolFromStore("auto-run", true));
+    }
+
+    private _requestRun(request: RunRequest) {
+        if (request.automatic && !this._canAutoRun()) {
+            if (!this._preventReentrancy) {
+                this.props.globalState.onDisplayWaitRingObservable.notifyObservers(false);
+            }
+            return;
+        }
+
         if (this._preventReentrancy) {
-            this._queuedRunRequested = true;
+            if (
+                !this._queuedRun ||
+                (this._queuedRun.automatic && !request.automatic) ||
+                (this._queuedRun.automatic === request.automatic && this._queuedRun.skipDiagnostics && !request.skipDiagnostics)
+            ) {
+                this._queuedRun = request;
+            }
             return;
         }
 
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
-        this._compileAndRunAsync();
+        this._compileAndRunAsync(request);
     }
 
     private _finishRun() {
         this._preventReentrancy = false;
 
-        if (this._queuedRunRequested) {
-            this._queuedRunRequested = false;
+        const nextRun = this._queuedRun;
+        this._queuedRun = undefined;
+        if (nextRun && (!nextRun.automatic || this._canAutoRun())) {
             // Schedule the replay after the current stack unwinds so observers finish
             // handling the completed run before we start the queued one.
-            queueMicrotask(() => this._requestRun());
+            queueMicrotask(() => this._requestRun(nextRun));
             return false;
         }
 
@@ -352,22 +392,29 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         }
     }
 
-    private async _compileAndRunAsync() {
-        if (this._preventReentrancy) {
-            this._queuedRunRequested = true;
-            return;
-        }
+    private async _compileAndRunAsync(runOptions?: RunRequest) {
         this._preventReentrancy = true;
+        const runId = ++this._activeRunId;
+        this._activeRunAbortController?.abort(new Error("Superseded by a newer run."));
+        const runAbortController = new AbortController();
+        this._activeRunAbortController = runAbortController;
 
         this.props.globalState.onErrorObservable.notifyObservers(null);
-
-        const displayInspector = this._inspectorV2Token || this._scene?.debugLayer.isVisible();
 
         const webgpuPromise = WebGPUEngine ? WebGPUEngine.IsSupportedAsync : Promise.resolve(false);
         const webGPUSupported = await webgpuPromise;
 
+        // Recheck after the capability probe, before tearing down the current preview.
+        if (runOptions?.automatic && !this._canAutoRun()) {
+            this._activeRunAbortController = null;
+            this._finishRun();
+            return;
+        }
+
+        const displayInspector = this._inspectorV2Token || this._scene?.debugLayer.isVisible();
         await this._inspectorV2Token?.dispose();
         this._inspectorV2Token = null;
+
         this._inspectableToken?.dispose();
         this._inspectableToken = null;
 
@@ -429,7 +476,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
                     // Update FPS if camera is not a webxr camera
                     if (!(this._scene.activeCamera && this._scene.activeCamera.getClassName && this._scene.activeCamera.getClassName() === "WebXRCamera")) {
                         if (this.props.globalState.runtimeMode !== RuntimeMode.Full) {
-                            this.props.globalState.fpsElement.innerHTML = this._engine.getFps().toFixed() + " fps";
+                            this.props.globalState.fpsElement.textContent = this._engine.getFps().toFixed() + " fps";
                         }
                     }
                 });
@@ -471,7 +518,18 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
             // playground permanently stuck behind the loading overlay.
             let runner;
             try {
-                runner = await this._withTimeout(this.props.globalState.getRunnable!(), RunnableCreationTimeoutMs, "The playground timed out while preparing the runnable.");
+                runner = await this._withTimeout(
+                    this.props.globalState.getRunnable!({
+                        skipDiagnostics: runOptions?.skipDiagnostics,
+                        isRunActive: () => this._activeRunId === runId && !runAbortController.signal.aborted,
+                        signal: runAbortController.signal,
+                    }),
+                    RunnableCreationTimeoutMs,
+                    "The playground timed out while preparing the runnable."
+                );
+                if (this._activeRunAbortController === runAbortController) {
+                    this._activeRunAbortController = null;
+                }
                 if (runner) {
                     // Local file revision storage for #{snippetId}#local support
                     AddFileRevision(this.props.globalState, runner!.getPackSnapshot().manifest);

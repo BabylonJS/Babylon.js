@@ -104,7 +104,7 @@ export class PrePassRendererSceneComponent implements ISceneComponent {
     private _beforeClearStage() {
         if (this.scene.prePassRenderer) {
             this.scene.prePassRenderer._setRenderTarget(null);
-            this.scene.prePassRenderer.update();
+            this.scene.prePassRenderer._updateIfDirty();
         }
     }
 

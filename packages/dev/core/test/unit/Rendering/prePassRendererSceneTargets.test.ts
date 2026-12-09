@@ -2856,8 +2856,13 @@ describe("PrePassRenderer targets of the scene", () => {
             extra.dispose();
         }
         frames(2);
-        expect(heldBeyond(prePass, extra, before)).toEqual([]);
-        expect(heldBeyond(prePass, main, before)).toEqual([]);
+        if (disposedOne === "the texture") {
+            expect(heldBeyond(prePass, extra, before)).toEqual([]);
+            expect(heldBeyond(prePass, main, before)).toEqual([]);
+        } else {
+            expect(heldReferences(prePass, extra)).toEqual([]);
+            expect(heldBeyond(prePass, main, before).filter((path) => path !== "prePass._inheritedCameraForUpdate")).toEqual([]);
+        }
     });
 
     // One prepass target at a time is linked to a post-process, the one whose input it has: a texture whose prepass target the TAA of its

@@ -3,6 +3,45 @@ import { InstancedMesh } from "core/Meshes/instancedMesh";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Vector3 } from "core/Maths/math.vector";
 
+const FacetNormalPattern =
+    /normal[\s]+([-+]?[0-9]+(?:\.[0-9]*)?(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)/;
+const FacetVertexPattern =
+    /vertex[\s]+([-+]?[0-9]+(?:\.[0-9]*)?(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)/;
+
+function GetSafeSolidName(rawName: string): string {
+    if (!rawName) {
+        return "";
+    }
+    if (rawName.indexOf("\n") !== -1 || rawName.indexOf("\r") !== -1) {
+        let tokenEnd = 0;
+        while (tokenEnd < rawName.length && !/\s/.test(rawName[tokenEnd])) {
+            tokenEnd++;
+        }
+        return rawName.substring(0, tokenEnd);
+    }
+    if (/\s/.test(rawName[0])) {
+        return "";
+    }
+    let firstSpace = -1;
+    for (let i = 0; i < rawName.length; i++) {
+        if (/\s/.test(rawName[i])) {
+            firstSpace = i;
+            break;
+        }
+    }
+    if (firstSpace === -1) {
+        return rawName;
+    }
+    const suffix = rawName.substring(firstSpace);
+    const facetIndex = suffix.indexOf("facet");
+    const facetSuffix = facetIndex !== -1 ? suffix.substring(facetIndex + 5) : "";
+    const hasFacetData = facetIndex !== -1 && (FacetNormalPattern.test(facetSuffix) || FacetVertexPattern.test(facetSuffix));
+    if (suffix.indexOf("solid ") !== -1 || suffix.indexOf("endsolid") !== -1 || hasFacetData) {
+        return rawName.substring(0, firstSpace);
+    }
+    return rawName;
+}
+
 /**
  * Class for generating STL data from a Babylon scene.
  */
@@ -108,8 +147,10 @@ export class STLExport {
 
         for (let i = 0; i < meshes.length; i++) {
             const mesh = meshes[i];
+            let solidName = "";
             if (!binary && exportIndividualMeshes) {
-                data += "solid " + mesh.name + "\r\n";
+                solidName = GetSafeSolidName(mesh.name || "");
+                data += "solid " + solidName + "\r\n";
             }
             if (!doNotBakeTransform && mesh instanceof Mesh) {
                 mesh.bakeCurrentTransformIntoVertices();
@@ -137,7 +178,7 @@ export class STLExport {
                 }
             }
             if (!binary && exportIndividualMeshes) {
-                data += "endsolid " + name + "\r\n";
+                data += "endsolid " + solidName + "\r\n";
             }
         }
 

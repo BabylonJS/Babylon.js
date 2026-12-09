@@ -41,12 +41,14 @@ Relevant browser requirements:
 
 ### Dedicated runner subdomain (planned)
 
+- The current host rejects cross-origin runner URLs before mounting because an opaque frame cannot prove its final network origin before receiving source modules.
+- Enable this mode only after the deployment enforces and tests the framing policy below; do not restore `allow-same-origin` merely from configuration.
 - `sandbox="allow-scripts allow-same-origin allow-pointer-lock"`
 - The same explicit `allow` policy.
 - Validate the exact runner origin in addition to source window, channel, protocol, run ID, and nonce.
 - Serve only static runner assets from `https://pgrunner.babylonjs.com`. The runner must not set its own cookies, load analytics or third-party scripts, or host authenticated endpoints.
 - Before enabling this mode in production, verify the framing policy keeps editor-origin pages that execute snippets out of the runner frame, including after navigation.
-- Treat `localStorage`, IndexedDB, and Cache Storage as shared across tabs on the runner origin, not isolated per run. Clearing them at bootstrap or teardown can delete data used by another active run; it is not an isolation mechanism. Keep opaque mode as the default until the dedicated deployment defines and verifies the intended storage and persistence behavior.
+- `localStorage`, IndexedDB, and Cache Storage persist on the runner origin and are shared by all snippets, including across tabs. The runner does not clear them at startup or teardown. Snippets can affect each other's data, but the editor stores no data on the runner origin.
 
 Dedicated-origin mode preserves normal CORS and storage APIs and separates the runner from the editor DOM. It does not isolate cookies on a sibling subdomain. In anonymous Chromium on December 1, 2026, Google Analytics on the website, Playground, docs, Sandbox, forum, and Node Material Editor wrote `_ga` and `_ga_*` cookies scoped to `babylonjs.com`, even though the checked responses did not send `Set-Cookie`. Those analytics cookies will remain unchanged and can be visible to snippets on the runner.
 
