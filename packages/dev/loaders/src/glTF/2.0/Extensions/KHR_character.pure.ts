@@ -25,6 +25,9 @@ import {
     SampleCharacterSampler,
     ValidateCharacterSamplerInput,
 } from "./characterExpressionEvaluator";
+import { CharacterAssetData } from "./characterAssetData";
+
+export * from "./characterAssetData";
 
 /** Extensions that carry data only; the loader exposes their JSON in metadata. */
 const DATA_EXTENSIONS = [
@@ -92,7 +95,7 @@ function _GetGltfMetadata(node: TransformNode): any {
 
 /**
  * Loader extension for glTF extensions of the Khronos avatar (KHR_character) family that carry data only.
- * The authored JSON is exposed in `_internalMetadata.gltf[name]` on the Babylon.js object that corresponds
+ * The data is exposed through {@link CharacterAssetData.Get} on the root node. The authored JSON is also exposed in `_internalMetadata.gltf[name]` on the Babylon.js object that corresponds
  * to the glTF object it is attached to: the root node for top-level objects, the transform node for nodes,
  * the primitive mesh for mesh primitives, and the animation group for animations.
  * [Specification](https://github.com/KhronosGroup/glTF/pull/2512)
@@ -131,6 +134,9 @@ export class KHR_character_data implements IGLTFLoaderExtension {
         const topLevel = gltf.extensions?.[this.name];
         if (topLevel !== undefined && root) {
             _GetGltfMetadata(root)[this.name] = topLevel;
+        }
+        if (root) {
+            CharacterAssetData._GetOrCreate(root)._load(this.name, gltf);
         }
         for (const node of gltf.nodes ?? []) {
             const data = node.extensions?.[this.name];

@@ -4,7 +4,9 @@ import { Scene } from "core/scene";
 import { GLTFFileLoader, type IGLTFLoaderData } from "loaders/glTF/glTFFileLoader.pure";
 import { AccessorType, type IGLTF } from "babylonjs-gltf2interface";
 import "loaders/glTF/2.0/glTFLoader";
-import { KHR_character_expression } from "loaders/glTF/2.0/Extensions/KHR_character";
+import { KHR_character_expression, CharacterAssetData, CharacterSkeletonMapping } from "loaders/glTF/2.0/Extensions/KHR_character";
+import { Camera } from "core/Cameras/camera";
+import type { TransformNode } from "core/Meshes/transformNode";
 import {
     AggregateCharacterExpressionAdditive,
     ComposeCharacterExpressionRotation,
@@ -245,4 +247,160 @@ describe("KHR_character glTF loading", () => {
             expect([0, 1, 2].map((i) => manager.getTarget(i).influence)).toEqual([0.5, 0.75, 0.5].map((v) => expect.closeTo(v)));
         });
     }
+
+    function createDataAsset(): IGLTF {
+        const positions = [0, 0, 0, 1, 0, 0, 0, 1, 0];
+        const time = [0];
+        const rotation = [0, 0, Math.SQRT1_2, Math.SQRT1_2];
+        const views: number[][] = [positions, time, rotation];
+        const bytes = new Uint8Array(new Float32Array(views.flat()).buffer);
+        const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join("");
+        let offset = 0;
+        const bufferViews = views.map((view) => {
+            const bufferView = { buffer: 0, byteOffset: offset, byteLength: view.length * 4 };
+            offset += view.length * 4;
+            return bufferView;
+        });
+        const triangle = { attributes: { POSITION: 0 } };
+
+        return {
+            asset: { version: "2.0" },
+            extensionsUsed: [
+                "KHR_character",
+                "KHR_character_skeleton_mapping",
+                "KHR_character_reference_pose",
+                "KHR_node_visibility_hint",
+                "KHR_mesh_primitive_visibility_hint",
+                "KHR_node_camera_hint",
+                "KHR_node_lookat_target",
+            ],
+            extensions: {
+                KHR_character: { rootNode: 7 },
+                KHR_character_skeleton_mapping: { skeletalRigMappings: { test_rig: { hips: { node: 0 }, head: { node: 1, name: "Head" } } } },
+            },
+            scene: 0,
+            scenes: [{ nodes: [7] }],
+            nodes: [
+                { name: "body", mesh: 0 },
+                { name: "head", mesh: 1, translation: [0, 1, 0], children: [2], extensions: { KHR_node_visibility_hint: { roles: ["third_person"] } } },
+                { name: "hat", mesh: 1, extensions: { KHR_node_visibility_hint: { roles: ["first_person"] } } },
+                { name: "mirror", mesh: 1, extensions: { KHR_node_visibility_hint: { roles: ["ACME_mirror"] } } },
+                { name: "front", camera: 0, translation: [0, 1, 3], extensions: { KHR_node_camera_hint: { role: "default_view", camera: 0, targetNode: 1 } } },
+                { name: "full", translation: [0, 1, 5], extensions: { KHR_node_camera_hint: { role: "full_body", camera: 1, label: "Full body" } } },
+                { name: "eyes", translation: [0, 2, 0], extensions: { KHR_node_lookat_target: { hint: "eyes" } } },
+                { name: "character", children: [0, 1, 3, 4, 5, 6] },
+            ],
+            meshes: [{ primitives: [triangle, { ...triangle, extensions: { KHR_mesh_primitive_visibility_hint: { roles: ["first_person"] } } }] }, { primitives: [triangle] }],
+            cameras: [
+                { type: "perspective", perspective: { yfov: 0.5, znear: 0.1, zfar: 100 } },
+                { type: "orthographic", orthographic: { xmag: 1, ymag: 2, znear: 0.01, zfar: 10 } },
+            ],
+            animations: [
+                {
+                    name: "t_pose",
+                    samplers: [{ input: 1, output: 2 }],
+                    channels: [{ sampler: 0, target: { node: 1, path: "rotation" } }],
+                    extensions: { KHR_character_reference_pose: { poseType: "t_pose" } },
+                },
+            ],
+            accessors: [
+                { bufferView: 0, componentType: 5126, count: 3, type: AccessorType.VEC3, min: [0, 0, 0], max: [1, 1, 0] },
+                { bufferView: 1, componentType: 5126, count: 1, type: AccessorType.SCALAR, min: [0], max: [0] },
+                { bufferView: 2, componentType: 5126, count: 1, type: AccessorType.VEC4 },
+            ],
+            bufferViews,
+            buffers: [{ byteLength: bytes.length, uri: `data:application/octet-stream;base64,${btoa(binary)}` }],
+        } as IGLTF;
+    }
+
+    async function loadDataAsset(): Promise<CharacterAssetData> {
+        const loader = new GLTFFileLoader();
+        const data = (await loader.directLoad(scene, JSON.stringify(createDataAsset()))) as IGLTFLoaderData;
+        const result = await loader.importMeshAsync(null, scene, data, "");
+        return CharacterAssetData.Get(result.meshes[0])!;
+    }
+
+    it("resolves skeleton mapping roles by node index", async () => {
+        const asset = await loadDataAsset();
+        const mapping = asset.skeletonMapping!;
+        expect(mapping.getNode("test_rig", "hips")!.name).toBe("body");
+        expect(mapping.sets.get("test_rig")!.get("head")!.name).toBe("Head");
+        expect(mapping.getNode("test_rig", "Hips")).toBeNull();
+
+        const target = new CharacterSkeletonMapping();
+        target.sets.set("test_rig", new Map([["head", { role: "head", nodeIndex: 0, node: scene.getTransformNodeByName("eyes") }]]));
+        expect([...CharacterSkeletonMapping.CreateNodeNameMap(mapping, target, "test_rig")]).toEqual([["head", "eyes"]]);
+    });
+
+    it("reads a reference pose and fills untargeted properties from the node", async () => {
+        const asset = await loadDataAsset();
+        const pose = asset.getReferencePose("t_pose")!;
+        expect(pose.isValid).toBe(true);
+        // Tagging does not change core playback, so the loader may autostart the group like any other.
+        scene.animationGroups.forEach((group) => group.stop());
+
+        const head = scene.getNodeByName("head") as TransformNode;
+        const transform = pose.getLocalTransform(head)!;
+        expect(transform.rotationQuaternion.asArray()).toEqual([0, 0, Math.SQRT1_2, Math.SQRT1_2].map((v) => expect.closeTo(v)));
+        expect(transform.position.asArray()).toEqual([0, 1, 0]);
+
+        head.rotationQuaternion!.set(0, 0, 0, 1);
+        head.position.set(5, 5, 5);
+        pose.apply();
+        expect(head.rotationQuaternion!.z).toBeCloseTo(Math.SQRT1_2);
+        expect(head.position.asArray()).toEqual([0, 1, 0]);
+    });
+
+    it("combines node visibility hints with ancestors and primitive hints", async () => {
+        const asset = await loadDataAsset();
+        const visibility = asset.visibility!;
+        const mesh = (name: string) => scene.getMeshByName(name)!;
+        const views = (name: string) => [visibility.isVisible(mesh(name), ["first_person"]), visibility.isVisible(mesh(name), ["third_person"])];
+
+        expect(views("body_primitive0")).toEqual([true, true]);
+        expect(views("body_primitive1")).toEqual([true, false]);
+        expect(views("head")).toEqual([false, true]);
+        // Ancestor "third_person" AND own "first_person" leaves no standard view.
+        expect(views("hat")).toEqual([false, false]);
+        // An unrecognized custom role imposes no restriction.
+        expect(views("mirror")).toEqual([true, true]);
+        expect(visibility.isVisible(mesh("mirror"), ["first_person"], ["first_person", "third_person", "ACME_mirror"])).toBe(false);
+        // A standard role the application does not handle applies in every view.
+        expect(visibility.isVisible(mesh("head"), ["first_person"], ["first_person"])).toBe(true);
+
+        const bit = 0x10000000;
+        const original = mesh("head").layerMask;
+        visibility.applyFirstPersonLayerMask(bit);
+        expect(mesh("body_primitive0").layerMask).toBe(original | bit);
+        expect(mesh("body_primitive1").layerMask).toBe(bit);
+        expect(mesh("head").layerMask).toBe(original & ~bit);
+        expect(mesh("hat").layerMask).toBe(0);
+        visibility.reset();
+        expect(mesh("hat").layerMask).toBe(original);
+    });
+
+    it("exposes camera hints and creates cameras from their projection", async () => {
+        const asset = await loadDataAsset();
+        expect(asset.cameraHints.map((hint) => hint.displayName)).toEqual(["front", "Full body"]);
+        // A hint does not stop the loader from creating the node's core camera, and creates none itself.
+        expect(scene.cameras.length).toBe(1);
+
+        const front = asset.getDefaultView()!;
+        expect(front.isStandardRole).toBe(true);
+        expect(front.targetNode!.name).toBe("head");
+        const perspective = front.createCamera(scene);
+        expect(perspective.fov).toBe(0.5);
+        expect(perspective.parent).toBe(front.node);
+
+        const orthographic = asset.cameraHints[1].createCamera(scene);
+        expect(orthographic.mode).toBe(Camera.ORTHOGRAPHIC_CAMERA);
+        expect([orthographic.orthoLeft, orthographic.orthoTop]).toEqual([-1, 2]);
+        expect(asset.cameraHints[1].getSubjectPoint()).toBeNull();
+    });
+
+    it("exposes look-at targets", async () => {
+        const asset = await loadDataAsset();
+        expect(asset.lookAtTargets.map((target) => target.hint)).toEqual(["eyes"]);
+        expect(asset.lookAtTargets[0].getTargetPoint().y).toBeCloseTo(2);
+    });
 });
