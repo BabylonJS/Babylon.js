@@ -3,6 +3,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ActionManager } from "core/Actions/actionManager";
+import { ExecuteCodeAction } from "core/Actions/directActions";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Ray } from "core/Culling/ray";
@@ -264,7 +266,15 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
      */
     it("ends a far press held when the session ends once, on no target, session after session, and leaves a mouse press going", async () => {
         scene.simulatePointerDown(mousePick(), { pointerId: 1, pointerType: "mouse" });
+        const targetOuts: number[] = [];
+        target.actionManager = new ActionManager(scene);
+        target.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, (evt) => {
+                targetOuts.push((evt.additionalData as { pointerId?: number } | undefined)?.pointerId ?? -1);
+            })
+        );
         for (let session = 0; session < 3; session++) {
+            targetOuts.length = 0;
             const { end } = await startSession();
             const { input, trigger } = createInput(`input-${session}`);
             const feature = new WebXRControllerPointerSelection(sessionManager, {
@@ -277,6 +287,7 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
             sessionManager.onXRSessionEnded.addOnce(() => feature.detach());
             frame();
             const farId: number = (feature as any)._controllers[`input-${session}`].id;
+            expect((scene._inputManager as any)._meshUnderPointerId[farId]).toBe(target);
             log.length = 0;
             trigger(true);
             expect(log).toEqual([`xr ${farId} down`]);
@@ -285,6 +296,10 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
             frame();
 
             expect(log).toEqual([`xr ${farId} down`, `xr ${farId} up canceled`]);
+            expect(targetOuts).toEqual([farId]);
+            expect((scene._inputManager as any)._meshUnderPointerId[farId]).toBeUndefined();
+            expect((scene._inputManager as any)._simulatedHovers.has(farId)).toBe(false);
+            expect((sessionManager as any)._sessionPointerIds.has(farId)).toBe(false);
             expect(heldPointers()).toEqual([1]);
             feature.dispose();
         }
@@ -732,6 +747,120 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
 
         scene.onPrePointerObservable.remove(preObserver);
         end();
+        far.dispose();
+    });
+
+    it("does not clear an existing app-owned hover when onPrePointerObservable vetoes and detaches a missed XR move", async () => {
+        const appTarget = MeshBuilder.CreateBox("appHoverB", { size: 1 }, scene);
+        appTarget.position.set(10, 0, 0);
+        appTarget.computeWorldMatrix(true);
+        const appOuts: number[] = [];
+        appTarget.actionManager = new ActionManager(scene);
+        appTarget.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, (evt) => {
+                appOuts.push((evt.additionalData as { pointerId?: number } | undefined)?.pointerId ?? -1);
+            })
+        );
+
+        const { end } = await startSession();
+        const { input } = createInput("missed-first-move-detach");
+        // Aim XR ray away from every mesh so the XR move is a miss.
+        input.getWorldPointerRayToRef = (ray: Ray) => {
+            ray.origin.set(0, 50, -5);
+            ray.direction.set(0, 1, 0);
+            ray.length = 100;
+        };
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const xrPointerId: number = (far as any)._controllers["missed-first-move-detach"].id;
+
+        // App establishes hover on B using the same pointer id before the XR move runs.
+        const appPick = new PickingInfo();
+        appPick.hit = true;
+        appPick.pickedMesh = appTarget;
+        scene.simulatePointerMove(appPick, { pointerId: xrPointerId, pointerType: "mouse" });
+        expect((scene._inputManager as any)._meshUnderPointerId[xrPointerId]).toBe(appTarget);
+
+        let detached = false;
+        const preObserver = scene.onPrePointerObservable.add((pi) => {
+            if (pi.type === PointerEventTypes.POINTERMOVE && pi.event.pointerId === xrPointerId && !detached) {
+                detached = true;
+                pi.skipOnPointerObservable = true;
+                far.detach();
+            }
+        });
+
+        frame();
+
+        expect(detached).toBe(true);
+        expect(appOuts).toEqual([]);
+        expect((scene._inputManager as any)._meshUnderPointerId[xrPointerId]).toBe(appTarget);
+
+        scene.onPrePointerObservable.remove(preObserver);
+        end();
+        far.dispose();
+        appTarget.dispose();
+    });
+
+    it("preserves a far hover across an idle same-ID near detach and retires it when manager dispose ends the session", async () => {
+        const targetOuts: number[] = [];
+        target.actionManager = new ActionManager(scene);
+        target.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, (evt) => {
+                targetOuts.push((evt.additionalData as { pointerId?: number } | undefined)?.pointerId ?? -1);
+            })
+        );
+
+        const { end } = await startSession();
+        const { input } = createInput("shared-id-input");
+        const xrInput = createXRInput(input);
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput,
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const farId: number = (far as any)._controllers["shared-id-input"].id;
+
+        // Align near interaction's counter to the same numeric pointer id as far (matching their separate 200+ counters).
+        const prevNearCounter: number = (WebXRNearInteraction as any)._IdCounter;
+        (WebXRNearInteraction as any)._IdCounter = farId;
+        const near = new WebXRNearInteraction(sessionManager, { xrInput, useUtilityLayer: false });
+        try {
+            near.attach();
+        } finally {
+            (WebXRNearInteraction as any)._IdCounter = prevNearCounter;
+        }
+        const nearId: number = (near as any)._controllers["shared-id-input"].id;
+        expect(nearId).toBe(farId);
+        // Keep near idle (no hover/touch hits) so only far hovers target.
+        vi.spyOn(near as any, "_pickWithSphere").mockReturnValue(new PickingInfo());
+        (near as any)._controllers["shared-id-input"].touchCollisionMesh.isPickable = false;
+
+        frame();
+        expect((scene._inputManager as any)._meshUnderPointerId[farId]).toBe(target);
+        expect((scene._inputManager as any)._simulatedHovers.has(farId)).toBe(true);
+
+        // Idle near detach must not remove far's registration or disturb far's hover.
+        near.detach();
+        expect(targetOuts).toEqual([]);
+        expect((scene._inputManager as any)._meshUnderPointerId[farId]).toBe(target);
+        expect((sessionManager as any)._sessionPointerIds.has(farId)).toBe(true);
+
+        // Manager dispose starts async session cleanup without detaching far; session end must retire far's hover.
+        sessionManager.dispose();
+        end();
+        expect(targetOuts).toEqual([farId]);
+        expect((scene._inputManager as any)._meshUnderPointerId[farId]).toBeUndefined();
+        expect((scene._inputManager as any)._simulatedHovers.has(farId)).toBe(false);
+
+        near.dispose();
         far.dispose();
     });
 

@@ -1134,7 +1134,10 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 }
             }
             const pointerId = (pi.event as IPointerEvent).pointerId || this._defaultMousePointerId;
-            if (pi.type === PointerEventTypes.POINTERMOVE && (scene._inputManager?._getSupersededActiveMoveStartGeneration?.(pointerId) ?? -1) !== -1) {
+            if (
+                pi.type === PointerEventTypes.POINTERMOVE &&
+                (scene._inputManager?._isActiveMoveAborted?.(pointerId) || (scene._inputManager?._getSupersededActiveMoveStartGeneration?.(pointerId) ?? -1) !== -1)
+            ) {
                 return;
             }
             if (pi.type === PointerEventTypes.POINTERUP && (pi.event as IPointerEvent)._pressCanceled) {
@@ -1324,7 +1327,10 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             }
 
             const pointerId = (pi.event as IPointerEvent).pointerId || this._defaultMousePointerId;
-            if (pi.type === PointerEventTypes.POINTERMOVE && (scene._inputManager?._getSupersededActiveMoveStartGeneration?.(pointerId) ?? -1) !== -1) {
+            if (
+                pi.type === PointerEventTypes.POINTERMOVE &&
+                (scene._inputManager?._isActiveMoveAborted?.(pointerId) || (scene._inputManager?._getSupersededActiveMoveStartGeneration?.(pointerId) ?? -1) !== -1)
+            ) {
                 return;
             }
             if (pi.type === PointerEventTypes.POINTERUP && (pi.event as IPointerEvent)._pressCanceled) {

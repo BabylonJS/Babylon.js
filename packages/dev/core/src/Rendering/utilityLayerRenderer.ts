@@ -589,19 +589,28 @@ export class UtilityLayerRenderer implements IDisposable {
 
     private _notifyPublicSimulatedPointerOut(pointerId: number): void {
         const observable = this.onPointerOutObservable;
-        let markedState: Nullable<EventState> = null;
-        observable._onNextSyncState = (state: EventState) => {
-            if (state.target === this && state.lastReturnValue === pointerId && state.userInfo === undefined) {
-                markedState = state;
+        const previousHook = observable._onNextSyncState;
+        let consumed = false;
+        const hook = (state: EventState): Nullable<() => void> => {
+            if (!consumed && state.target === this && state.lastReturnValue === pointerId && state.userInfo === undefined) {
+                consumed = true;
+                if (observable._onNextSyncState === hook) {
+                    observable._onNextSyncState = previousHook;
+                }
                 this._markSimulatedPointerOutState(state);
+                return () => {
+                    this._unmarkSimulatedPointerOutState(state);
+                };
             }
+            return previousHook ? previousHook(state) || null : null;
         };
+        observable._onNextSyncState = hook;
         try {
             observable.notifyObservers(pointerId, -1, this);
         } finally {
-            observable._onNextSyncState = null;
-            if (markedState) {
-                this._unmarkSimulatedPointerOutState(markedState);
+            consumed = true;
+            if (observable._onNextSyncState === hook) {
+                observable._onNextSyncState = previousHook;
             }
         }
     }
@@ -700,6 +709,9 @@ export class UtilityLayerRenderer implements IDisposable {
     }
 
     private _handleSupersededMove(pointerId: number): boolean {
+        if (this.originalScene._inputManager._isActiveMoveAborted(pointerId)) {
+            return true;
+        }
         const supersededStartGeneration = this.originalScene._inputManager._getSupersededActiveMoveStartGeneration(pointerId);
         if (supersededStartGeneration === -1) {
             return false;

@@ -193,7 +193,8 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             id: WebXRNearInteraction._IdCounter++,
             pickedPointVisualCue: selectionMesh,
         };
-        this._xrSessionManager._registerSessionPointerId?.(this._controllers[xrController.uniqueId].id);
+        const controllerData = this._controllers[xrController.uniqueId];
+        this._xrSessionManager._registerSessionPointerId?.(controllerData.id, controllerData);
 
         this._controllers[xrController.uniqueId]._worldScaleObserver =
             this._controllers[xrController.uniqueId]._worldScaleObserver ||
@@ -962,7 +963,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         const hadPress = controllerData.downTriggered;
         const hadHover = controllerData.hoverPointerActive;
         if (!hadPress && !hadHover) {
-            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id, controllerData);
             return;
         }
         const press = controllerData.activePress;
@@ -973,7 +974,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         controllerData.hoverPointerActive = false;
         const shouldCancelPress = hadPress && (!press || this._scene._inputManager._isSimulatedPressCurrent(controllerData.id, press));
         if (!shouldCancelPress && !hadHover) {
-            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id, controllerData);
             return;
         }
         if (controllerData.xrController) {
@@ -1001,7 +1002,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             }
         } finally {
             this._retiringControllersByPointerId.delete(controllerData.id);
-            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id, controllerData);
         }
         if (failure) {
             throw failure.error;
@@ -1111,7 +1112,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             return;
         }
         if (!controllerData.downTriggered && !controllerData.hoverPointerActive) {
-            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id, controllerData);
             return;
         }
         const sessionManager = this._xrSessionManager;

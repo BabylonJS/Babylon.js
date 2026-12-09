@@ -138,6 +138,7 @@ export class InputManager {
         owner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>;
         accepted: boolean;
         superseded: boolean;
+        aborted: boolean;
         sceneMeshUpdated: boolean;
         startGeneration: number;
     }> = [];
@@ -483,13 +484,14 @@ export class InputManager {
         const startGeneration = this._advanceHoverGeneration();
         let slot = this._activeMoves[depth];
         if (!slot) {
-            slot = { pointerId, owner, accepted: false, superseded: false, sceneMeshUpdated: false, startGeneration };
+            slot = { pointerId, owner, accepted: false, superseded: false, aborted: false, sceneMeshUpdated: false, startGeneration };
             this._activeMoves[depth] = slot;
         } else {
             slot.pointerId = pointerId;
             slot.owner = owner;
             slot.accepted = false;
             slot.superseded = false;
+            slot.aborted = false;
             slot.sceneMeshUpdated = false;
             slot.startGeneration = startGeneration;
         }
@@ -518,6 +520,21 @@ export class InputManager {
                 if (sceneMeshUpdated) {
                     slot.sceneMeshUpdated = true;
                 }
+            }
+        }
+    }
+
+    private _markOuterActiveMovesAborted(pointerId: number, exclusiveEndDepth: number, matchOwner?: object): void {
+        for (let i = 0; i < exclusiveEndDepth; i++) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                if (matchOwner !== undefined) {
+                    const slotOwner = slot.owner;
+                    if (!slotOwner || (slotOwner.owner !== matchOwner && slotOwner.session !== matchOwner)) {
+                        continue;
+                    }
+                }
+                slot.aborted = true;
             }
         }
     }
@@ -572,6 +589,23 @@ export class InputManager {
             }
         }
         return -1;
+    }
+
+    /**
+     * Reports whether the innermost in-flight move for `pointerId` was aborted because its owner retired
+     * without a replacement move taking over.
+     * @param pointerId the pointer
+     * @returns true if the current move was aborted
+     * @internal
+     */
+    public _isActiveMoveAborted(pointerId: number): boolean {
+        for (let i = this._activeMoveDepth - 1; i >= 0; i--) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                return slot.aborted;
+            }
+        }
+        return false;
     }
 
     private _isHoverOwnedByRecord(pointerId: number, record: { owner: Nullable<object>; session: Nullable<object> }): boolean {
@@ -637,7 +671,7 @@ export class InputManager {
         for (let i = this._activeMoveDepth - 1; i >= 0; i--) {
             const entry = this._activeMoves[i];
             if (entry.pointerId === pointerId) {
-                if (entry.superseded) {
+                if (entry.superseded || entry.aborted) {
                     return;
                 }
                 entry.accepted = true;
@@ -665,15 +699,17 @@ export class InputManager {
         const moveDepth = this._pushActiveMove(pointerId, record);
         let accepted: boolean;
         let superseded: boolean;
+        let aborted: boolean;
         try {
             this._scene.onPrePointerObservable.notifyObservers(prePointerInfo);
         } finally {
             const slot = this._activeMoves[moveDepth];
             accepted = slot.accepted;
             superseded = slot.superseded;
+            aborted = slot.aborted;
             this._popActiveMove(moveDepth);
         }
-        return accepted && !superseded;
+        return accepted && !superseded && !aborted;
     }
 
     /**
@@ -745,6 +781,7 @@ export class InputManager {
         try {
             const skipped = this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERMOVE);
             const wasSuperseded = slot.superseded;
+            const wasAborted = slot.aborted;
             const wasSupersededBySceneMesh = slot.sceneMeshUpdated;
             const wasAccepted = slot.accepted;
             if (wasSuperseded) {
@@ -769,7 +806,7 @@ export class InputManager {
                 }
                 return;
             }
-            if (skipped) {
+            if (wasAborted || skipped) {
                 return;
             }
             this._markOuterActiveMovesSuperseded(evt.pointerId, moveDepth, true);
@@ -1062,12 +1099,12 @@ export class InputManager {
         if (owner !== undefined) {
             const currentHover = this._simulatedHovers.get(pointerId);
             if (!currentHover || (currentHover.owner !== owner && currentHover.session !== owner)) {
-                this._markOuterActiveMovesSuperseded(pointerId, this._activeMoveDepth, false, owner);
+                this._markOuterActiveMovesAborted(pointerId, this._activeMoveDepth, owner);
                 return false;
             }
         }
         this._simulatedHovers.delete(pointerId);
-        this._markOuterActiveMovesSuperseded(pointerId, this._activeMoveDepth, false, owner);
+        this._markOuterActiveMovesAborted(pointerId, this._activeMoveDepth, owner);
         const outDepth = this._activePointerOutDepth++;
         let outEntry = this._activePointerOuts[outDepth];
         if (!outEntry) {
@@ -1593,7 +1630,7 @@ export class InputManager {
                 skipped = this._checkPrePointerObservable(null, evt as IPointerEvent, moveType);
             } finally {
                 if (moveDepth !== -1) {
-                    wasSuperseded = this._activeMoves[moveDepth].superseded;
+                    wasSuperseded = this._activeMoves[moveDepth].superseded || this._activeMoves[moveDepth].aborted;
                     this._popActiveMove(moveDepth);
                 }
             }

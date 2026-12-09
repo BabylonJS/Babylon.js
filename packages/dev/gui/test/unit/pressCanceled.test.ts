@@ -1559,12 +1559,28 @@ describe("GUI and a pointer up whose press was canceled", () => {
                 scene.simulatePointerUp(pickA, outerPointer);
                 expect(upA).toHaveBeenCalledTimes(2);
 
-                // Part 2: replacement Observable subclass overriding notifyObservers must have its override called
+                // Part 2: replacement Observable subclass overriding notifyObservers must have its override called,
+                // keep the provenance hook scoped to A even when the override flushes a queued manual out for B before
+                // forwarding A, and clear A's mark before returning the pooled EventState so a subsequent manual out
+                // for C still releases C's held control.
                 const subclassCalls: number[] = [];
+                let queuedManualBefore: number | null = innerPointer.pointerId;
+                let queuedManualAfter: number | null = promisePointer.pointerId;
                 class TrackingObservable extends Observable<number> {
                     public override notifyObservers(eventData: number, mask?: number, target?: any, currentTarget?: any, userInfo?: any): boolean {
                         subclassCalls.push(eventData);
-                        return super.notifyObservers(eventData, mask, target, currentTarget, userInfo);
+                        if (eventData === outerPointer.pointerId && queuedManualBefore !== null) {
+                            const flushedBefore = queuedManualBefore;
+                            queuedManualBefore = null;
+                            super.notifyObservers(flushedBefore);
+                        }
+                        const result = super.notifyObservers(eventData, mask, target, currentTarget, userInfo);
+                        if (eventData === outerPointer.pointerId && queuedManualAfter !== null) {
+                            const flushedAfter = queuedManualAfter;
+                            queuedManualAfter = null;
+                            super.notifyObservers(flushedAfter);
+                        }
+                        return result;
                     }
                 }
                 const customObs = new TrackingObservable();
@@ -1573,11 +1589,23 @@ describe("GUI and a pointer up whose press was canceled", () => {
 
                 scene._inputManager._simulatePointerMove(pickA, outerPointer, xrOwner, xrSession);
                 scene.simulatePointerDown(pickA, outerPointer);
+                scene.simulatePointerMove(pickB, innerPointer);
+                scene.simulatePointerDown(pickB, innerPointer);
+                scene.simulatePointerMove(pickC, promisePointer);
+                scene.simulatePointerDown(pickC, promisePointer);
+
                 scene._inputManager._simulatePointerOut(outerPointer.pointerId, xrOwner);
 
                 expect(subclassCalls).toEqual([outerPointer.pointerId]);
+                // Manual pre-flush B must release B without consuming A's provenance hook.
+                expect(upB).toHaveBeenCalledTimes(2);
+                expect((manager as any)._lastControlDown[innerPointer.pointerId]).toBeUndefined();
+                // Engine simulated out A must still be marked so GUI3D preserves A's held control.
                 expect(upA).toHaveBeenCalledTimes(2);
                 expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+                // Manual post-flush C must see an unmarked pooled EventState and release C.
+                expect(upC).toHaveBeenCalledTimes(2);
+                expect((manager as any)._lastControlDown[promisePointer.pointerId]).toBeUndefined();
 
                 scene.simulatePointerUp(pickA, outerPointer);
                 expect(upA).toHaveBeenCalledTimes(3);

@@ -181,11 +181,12 @@ export class Observable<T> implements IReadonlyObservable<T> {
     public _usePerDepthEventState = false;
 
     /**
-     * One-shot internal hook invoked with the active synchronous EventState right before the next `notifyObservers`
-     * loop runs (and cleared before any observer executes).
+     * Internal hook invoked with each synchronous EventState right before `_dispatchObservers` runs.
+     * Return a cleanup callback when claiming a matching dispatch; the cleanup runs in `finally` before
+     * the EventState is returned to the pool.
      * @internal
      */
-    public _onNextSyncState: Nullable<(state: EventState) => void> = null;
+    public _onNextSyncState: Nullable<(state: EventState) => Nullable<() => void> | void> = null;
 
     private _syncEventStates: Nullable<EventState[]> = null;
     private _syncNotificationDepth = 0;
@@ -507,7 +508,6 @@ export class Observable<T> implements IReadonlyObservable<T> {
             this._lastNotifiedValue = eventData;
         }
         const onNextSyncState = this._onNextSyncState;
-        this._onNextSyncState = null;
         if (!this._observers.length) {
             return true;
         }
@@ -529,12 +529,16 @@ export class Observable<T> implements IReadonlyObservable<T> {
         state.lastReturnValue = eventData;
         state.userInfo = userInfo;
 
+        let onSyncStateCleanup: Nullable<() => void> = null;
         try {
             if (onNextSyncState) {
-                onNextSyncState(state);
+                onSyncStateCleanup = onNextSyncState(state) || null;
             }
             return this._dispatchObservers(eventData, mask, state);
         } finally {
+            if (onSyncStateCleanup) {
+                onSyncStateCleanup();
+            }
             state.initialize(0);
             state.lastReturnValue = undefined;
             state.userInfo = undefined;

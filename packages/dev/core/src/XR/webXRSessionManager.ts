@@ -120,8 +120,10 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     public readonly _onSessionCleanupObservable = new Observable<void>();
     // The pointer ids given to the controllers of the XR features (see _allocatePointerId)
     private static _NextPointerId = 200;
-    // Pointer ids used during the current XR session so hover owners can retire them when the session ends.
-    private readonly _sessionPointerIds = new Set<number>();
+    private static readonly _DefaultPointerOwner = {};
+    // Pointer ids used during the current XR session, keyed by controller owner so near and far features
+    // sharing a numeric id do not unregister each other's session-end hover sweep entry.
+    private readonly _sessionPointerIds = new Map<number, Set<object>>();
     // The frame observers of the runInXRFrame callbacks the current session queued (see runInXRFrame), in their places among
     // the other frame observers: the session's end removes those that have not run, so that none reaches a frame of a later
     // session. Weak: an observer that has run is removed from the frame observable, and from here with it.
@@ -519,7 +521,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                     failure ||= { error };
                 }
                 if (this._sessionPointerIds.size > 0) {
-                    const sessionPointerIds = Array.from(this._sessionPointerIds);
+                    const sessionPointerIds = Array.from(this._sessionPointerIds.keys());
                     this._sessionPointerIds.clear();
                     for (const pointerId of sessionPointerIds) {
                         try {
@@ -851,31 +853,46 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * gets its own, so that two inputs never share a pointer (Pointer Events: a pointerId identifies one pointer). The presses
      * the features dispatch belong to this manager (see InputManager._simulatePointerDown): when the session ends, those
      * still held are canceled, and no other press is.
+     * @param owner optional controller registration owner for per-controller unregistration
      * @returns the pointer id
      * @internal
      */
-    public _allocatePointerId(): number {
+    public _allocatePointerId(owner?: object): number {
         const id = WebXRSessionManager._NextPointerId++;
-        this._sessionPointerIds.add(id);
+        this._registerSessionPointerId(id, owner);
         return id;
     }
 
     /**
      * Records a feature-allocated pointer id as belonging to the active XR session so its hover is retired when the session ends.
      * @param pointerId the pointer id
+     * @param owner optional controller registration owner for per-controller unregistration
      * @internal
      */
-    public _registerSessionPointerId(pointerId: number): void {
-        this._sessionPointerIds.add(pointerId);
+    public _registerSessionPointerId(pointerId: number, owner: object = WebXRSessionManager._DefaultPointerOwner): void {
+        let owners = this._sessionPointerIds.get(pointerId);
+        if (!owners) {
+            owners = new Set<object>();
+            this._sessionPointerIds.set(pointerId, owners);
+        }
+        owners.add(owner);
     }
 
     /**
-     * Removes a feature-allocated pointer id from the active XR session once its detach cleanup has finished.
+     * Removes a controller's pointer id registration from the active XR session once its detach cleanup has finished.
      * @param pointerId the pointer id
+     * @param owner optional controller registration owner for per-controller unregistration
      * @internal
      */
-    public _unregisterSessionPointerId(pointerId: number): void {
-        this._sessionPointerIds.delete(pointerId);
+    public _unregisterSessionPointerId(pointerId: number, owner: object = WebXRSessionManager._DefaultPointerOwner): void {
+        const owners = this._sessionPointerIds.get(pointerId);
+        if (!owners) {
+            return;
+        }
+        owners.delete(owner);
+        if (owners.size === 0) {
+            this._sessionPointerIds.delete(pointerId);
+        }
     }
 
     /**

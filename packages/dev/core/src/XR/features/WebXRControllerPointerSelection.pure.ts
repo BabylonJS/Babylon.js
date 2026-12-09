@@ -148,7 +148,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         const { laserPointer, selectionMesh } = this._generateNewMeshPair(this._options.forceGripIfAvailable && xrController.grip ? xrController.grip : xrController.pointer);
 
         // get two new meshes
-        this._controllers[xrController.uniqueId] = {
+        const controllerData = {
             xrController,
             laserPointer,
             selectionMesh,
@@ -156,8 +156,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             pick: null,
             tmpRay: new Ray(new Vector3(), new Vector3()),
             disabledByNearInteraction: false,
-            id: this._xrSessionManager._allocatePointerId(),
+            id: 0,
         };
+        controllerData.id = this._xrSessionManager._allocatePointerId(controllerData);
+        this._controllers[xrController.uniqueId] = controllerData;
 
         if (this._attachedController) {
             if (
@@ -320,7 +322,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 
             const { laserPointer, selectionMesh } = this._generateNewMeshPair(webXRCamera);
 
-            this._controllers["camera"] = {
+            const gazeControllerData = {
                 webXRCamera,
                 laserPointer,
                 selectionMesh,
@@ -328,8 +330,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 pick: null,
                 tmpRay: new Ray(new Vector3(), new Vector3()),
                 disabledByNearInteraction: false,
-                id: this._xrSessionManager._allocatePointerId(),
+                id: 0,
             };
+            gazeControllerData.id = this._xrSessionManager._allocatePointerId(gazeControllerData);
+            this._controllers["camera"] = gazeControllerData;
             this._attachGazeMode();
         }
 
@@ -941,7 +945,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                             }
                         }
                     } finally {
-                        this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
+                        this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id, controllerData);
                     }
                     if (frameFailure) {
                         throw frameFailure.error;
@@ -959,8 +963,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 failure ||= { error };
             }
         }
-        if (!hasPendingFrameCleanup) {
-            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id);
+        // Keep the pointer registered if frame cleanup is deferred or hover is still active (e.g. session already
+        // ended with a trigger held so runInXRFrame discarded the callback and the session sweep must retire hover).
+        if (!hasPendingFrameCleanup && !controllerData.hoverPointerActive) {
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id, controllerData);
         }
         if (this._xrSessionManager.inXRSession) {
             // During a session, dispose the meshes on the next frame rather than in the middle of this one.
