@@ -45,6 +45,10 @@ export class WebGPUTimestampQuery {
         return this._enabled;
     }
 
+    public get passTimingEnabled(): boolean {
+        return this._enabled && this._measurePasses;
+    }
+
     public set enable(value: boolean) {
         if (this._enabled === value) {
             return;

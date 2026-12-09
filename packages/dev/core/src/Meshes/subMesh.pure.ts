@@ -206,6 +206,14 @@ export class SubMesh implements ICullable {
     public _lastColliderTransformMatrix: Nullable<Matrix> = null;
     /** @internal */
     public _wasDispatched = false;
+    /** @internal Set by dispose. The rendering queues read it for each entry they draw, and call _isRetired only when it is set. */
+    public _isDisposed = false;
+    /** @internal The bits of the rendering managers that dispatched it (RenderingManager._releaseBit). Unlike _wasDispatched, nothing resets them. */
+    public _queuedMask = 0;
+    /** @internal Written while a frozen rendering manager refreshes its queues (RenderingManager._beginReplacement to _endReplacement) */
+    public _queueStamp = 0;
+    /** @internal Written with _queueStamp: the index of the source of the frozen evaluation the submesh was dispatched for */
+    public _queueOrder = 0;
 
     /** @internal */
     public _renderId = 0;
@@ -495,6 +503,22 @@ export class SubMesh implements ICullable {
             return false;
         }
         return boundingInfo.isCompletelyInFrustum(frustumPlanes);
+    }
+
+    /**
+     * @internal
+     * A retired submesh was released by its mesh (new indices, a dispose) and is no longer one of its submeshes: its range may not fit the
+     * geometry anymore, so a rendering queue that still holds it does not draw it. A submesh disposed and then attached again (the save and
+     * restore of the submeshes around a geometry change) is live.
+     * @returns true if the submesh must not be drawn
+     */
+    public _isRetired(): boolean {
+        if (!this._isDisposed) {
+            return false;
+        }
+        // A submesh restored at the place it had (optimizeIndices) is found there; the search is for the arrays reordered since.
+        const subMeshes = this._mesh.subMeshes;
+        return subMeshes[this._id] !== this && subMeshes.indexOf(this) === -1;
     }
 
     /**
@@ -799,6 +823,28 @@ export class SubMesh implements ICullable {
      * @param immediate If true, the effect will be disposed immediately (false by default)
      */
     public dispose(immediate = false): void {
+        this._isDisposed = true;
+        let queuedMask = this._queuedMask;
+        if (queuedMask !== 0) {
+            // It may be an entry of the queues of the rendering managers that dispatched it: the count of each of their bits moves. The queues
+            // of frozen active meshes are not filled again: at its next start, the owner of such a manager evaluates this mesh again, as its
+            // evaluation does (Scene._dispatchReplacementSubMeshes, ObjectRenderer._dispatchReplacementSubMeshes).
+            // Nothing is cleared here: this can run while a list is read (an observer of a world matrix, of a draw). The rendering groups
+            // that hand their queues to code of the application before they draw them compare the count too (RenderingGroup).
+            const scene = this._mesh.getScene();
+            const counts = scene._releasedSubMeshCounts;
+            for (let bit = 0; queuedMask !== 0; bit++, queuedMask >>>= 1) {
+                if (queuedMask & 1) {
+                    counts[bit]++;
+                }
+            }
+            if (scene._activeMeshesFrozen) {
+                // A mesh frozen with the active meshes (freezeMeshes) draws only the submeshes that were ready when it was frozen: it
+                // would draw none of those that replace this one. It checks its submeshes at each draw again, as an unfrozen mesh does.
+                this._mesh._unFreeze();
+            }
+        }
+
         if (this._linesIndexBuffer) {
             this._mesh.getScene().getEngine()._releaseBuffer(this._linesIndexBuffer);
             this._linesIndexBuffer = null;

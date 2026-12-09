@@ -77,6 +77,8 @@ describe("Rendering group clears in fast snapshot rendering", () => {
 
             // the code under test
             clear: prototype.clear,
+            // the clears are issued at once, as they are with snapshot rendering: recording one would need the engine's own render passes
+            lazyClear: false,
             _beginRenderingGroups: prototype._beginRenderingGroups,
             _endRenderingGroups: prototype._endRenderingGroups,
             _clearBetweenRenderingGroups: prototype._clearBetweenRenderingGroups,
@@ -165,7 +167,7 @@ describe("Rendering group clears in fast snapshot rendering", () => {
         target.renderList = meshes;
         // the clears between the groups of a render target are its own
         for (let group = 1; group <= 3; group++) {
-            target.setRenderingAutoClearDepthStencil(group, true, true, true);
+            target.setRenderingAutoClearDepthStencil(group, true);
         }
         return target;
     }

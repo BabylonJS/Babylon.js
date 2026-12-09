@@ -305,6 +305,19 @@ export function RegisterEnginesWebGPUExtensionsEngineComputeShader(): void {
         bindingsMapping?: ComputeBindingMapping,
         gpuPerfCounter?: WebGPUPerfCounter
     ): void {
+        if (this._lazyClearTarget) {
+            // the compute shader may read or write an attachment of the target of the recorded clear (see AbstractEngine.lazyClear)
+            for (const key in bindings) {
+                const binding = bindings[key];
+                const type = binding.type;
+                if (type === ComputeBindingType.InternalTexture) {
+                    this._flushLazyClearOfTexture(binding.object as InternalTexture);
+                } else if (type === ComputeBindingType.Texture || type === ComputeBindingType.TextureWithoutSampler || type === ComputeBindingType.StorageTexture) {
+                    this._flushLazyClearOfTexture((binding.object as BaseTexture)._texture);
+                }
+            }
+        }
+
         this._endCurrentRenderPass();
 
         const contextPipeline = effect._pipelineContext as WebGPUComputePipelineContext;
@@ -321,11 +334,20 @@ export function RegisterEnginesWebGPUExtensionsEngineComputeShader(): void {
             });
         }
 
+        let passDescriptor: GPUComputePassDescriptor | undefined;
         if (gpuPerfCounter) {
             this._timestampQuery.startPass(ComputePassDescriptor, this._timestampIndex);
+            if (ComputePassDescriptor.timestampWrites !== undefined) {
+                passDescriptor = ComputePassDescriptor;
+            }
         }
 
-        const computePass = this._renderEncoder.beginComputePass(ComputePassDescriptor);
+        let computePass: GPUComputePassEncoder;
+        try {
+            computePass = this._renderEncoder.beginComputePass(passDescriptor);
+        } finally {
+            ComputePassDescriptor.timestampWrites = undefined;
+        }
 
         computePass.setPipeline(contextPipeline.computePipeline);
 
@@ -340,7 +362,7 @@ export function RegisterEnginesWebGPUExtensionsEngineComputeShader(): void {
         }
         computePass.end();
 
-        if (gpuPerfCounter) {
+        if (passDescriptor) {
             this._timestampQuery.endPass(this._timestampIndex, gpuPerfCounter);
             this._timestampIndex += 2;
         }

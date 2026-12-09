@@ -399,10 +399,11 @@ jobs:
     # ============================================================================
     # FILE SIZES
     # Bundles the ES6 size-test cases, compares them with the production CDN
-    # (failing on excessive growth), and publishes fileSizes.json to the
-    # snapshot, where Deploy reads it. These are the file-size steps of the
-    # former ES6Tools job; the rest of that job runs in GitHub Actions. Kept
-    # apart from the BrowserStack jobs, as ES6Tools was.
+    # (percentage thresholds) and, on PR builds, the latest master snapshot
+    # (per-case byte caps), failing on excessive growth, and publishes
+    # fileSizes.json to the snapshot, where Deploy reads it. These are the
+    # file-size steps of the former ES6Tools job; the rest of that job runs in
+    # GitHub Actions. Kept apart from the BrowserStack jobs, as ES6Tools was.
     # Depends on: Build, so the upload lands after Build clears the snapshot
     # path. It still finishes before the visualization jobs.
     # ============================================================================
@@ -444,6 +445,8 @@ jobs:
             inputs:
                 command: custom
                 customCommand: "run generate-file-size-report -w @tools/tests"
+            env:
+                SNAPSHOT_CDN_URL: $(SNAPSHOT_CDN_URL)
 
           - script: |
                 cd packages/tools/tests/dist

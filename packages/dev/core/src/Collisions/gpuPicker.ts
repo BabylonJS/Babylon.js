@@ -275,9 +275,8 @@ export class GPUPicker {
         return (r << 16) + (g << 8) + b;
     }
 
-    private _getReadBufferOffset(x: number, y: number, width: number, height: number): number {
-        const bufferY = this._cachedScene?.getEngine().isWebGPU ? height - y - 1 : y;
-        return (bufferY * width + x) * 4;
+    private _getReadBufferOffset(x: number, y: number, width: number): number {
+        return (y * width + x) * 4;
     }
 
     private _createColorPickingRenderTarget(scene: Scene, width: number, height: number): RenderTargetTexture {
@@ -1289,7 +1288,7 @@ export class GPUPicker {
                                         continue;
                                     }
 
-                                    const colorId = this._getColorIdFromReadBuffer(this._getReadBufferOffset(bufferX, bufferY, readW, readH));
+                                    const colorId = this._getColorIdFromReadBuffer(this._getReadBufferOffset(bufferX, bufferY, readW));
                                     if (colorId > 0) {
                                         // Thin?
                                         if (this._thinIdMap[colorId]) {
@@ -1348,8 +1347,8 @@ export class GPUPicker {
 
     private _enableScissor(x: number, y: number, w = 1, h = 1): void {
         if ((this._engine as WebGPUEngine | Engine).enableScissor) {
-            const scissorY = this._engine?.isWebGPU && this._pickingTexture ? this._pickingTexture.getSize().height - y - h : y;
-            (this._engine as WebGPUEngine | Engine).enableScissor(x, scissorY, w, h);
+            // WebGPU render targets are already Y-flipped by the engine, matching WebGL's bottom-origin coordinates.
+            (this._engine as WebGPUEngine | Engine).enableScissor(x, y, w, h);
         }
     }
     private _disableScissor(): void {
@@ -1460,7 +1459,7 @@ export class GPUPicker {
             return { pickedMesh, thinInstanceIndex };
         }
 
-        const colorId = this._getColorIdFromReadBuffer(this._getReadBufferOffset(bufferX, bufferY, readWidth, readHeight));
+        const colorId = this._getColorIdFromReadBuffer(this._getReadBufferOffset(bufferX, bufferY, readWidth));
 
         if (colorId > 0) {
             if (this._thinIdMap[colorId]) {
@@ -1544,8 +1543,7 @@ export class GPUPicker {
             return false;
         }
 
-        const readY = engine.isWebGPU ? texture.height - y - h : y;
-        await engine._readTexturePixels(texture, w, h, -1, 0, this._readbuffer, true, true, x, readY);
+        await engine._readTexturePixels(texture, w, h, -1, 0, this._readbuffer, true, true, x, y);
 
         return true;
     }
@@ -1566,8 +1564,7 @@ export class GPUPicker {
             this._depthReadbuffer = this._depthTextureType === Constants.TEXTURETYPE_UNSIGNED_BYTE ? new Uint8Array(requiredByteLength) : new Float32Array(requiredByteLength / 4);
         }
 
-        const readY = engine.isWebGPU ? texture.height - y - h : y;
-        return await engine._readTexturePixels(texture, w, h, -1, 0, this._depthReadbuffer, true, false, x, readY);
+        return await engine._readTexturePixels(texture, w, h, -1, 0, this._depthReadbuffer, true, false, x, y);
     }
 
     private _getDepthPickingView(renderWidth: number, renderHeight: number): Nullable<DepthPickingView> {
@@ -1855,7 +1852,7 @@ export class GPUPicker {
             return null;
         }
 
-        const index = this._getReadBufferOffset(x, y, width, height);
+        const index = this._getReadBufferOffset(x, y, width);
         let depth: number;
         if (pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray) {
             if (this._isDepthTexturePacked) {
