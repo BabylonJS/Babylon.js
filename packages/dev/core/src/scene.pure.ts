@@ -186,6 +186,23 @@ export const enum ScenePerformancePriority {
 }
 
 /**
+ * A camera selection that observers of the prepass checks of a frame made after its last check, applied at the end of the frame, and the
+ * selection the frame drew instead.
+ */
+interface IDeferredCameraSelection {
+    /** The active camera the observers selected, without active cameras */
+    camera: Nullable<Camera>;
+    /** The active cameras the observers selected, if any */
+    cameras: Nullable<Camera[]>;
+    /** The camera the last check prepared, which the frame drew first */
+    preparedCamera: Camera;
+    /** The active cameras the frame drew */
+    preparedCameras: Nullable<Camera[]>;
+    /** A copy of the active cameras the frame drew, as they were when it selected them, to notice changes made in place */
+    preparedCameraList: Camera[];
+}
+
+/**
  * Represents a scene to be rendered by the engine.
  * @see https://doc.babylonjs.com/features/featuresDeepDive/scene
  */
@@ -1180,6 +1197,20 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     public set skipPointerUpPicking(value) {
         this._pointerPickingConfiguration.skipPointerUpPicking = value;
+    }
+
+    /**
+     * Gets or sets whether to pick on demand for `POINTERUP` observers after a drag. Defaults to false.
+     * When enabled, the first read of `PointerInfo.pickInfo` uses the coordinates and picking camera from the release, with the scene state at the time of the read.
+     * Clicks, legacy callbacks, and releases with registered actions or pointer-up stages keep their existing picking behavior.
+     * `skipPointerUpPicking` takes precedence.
+     */
+    public get lazyPointerUpPicking(): boolean {
+        return this._pointerPickingConfiguration.lazyPointerUpPicking;
+    }
+
+    public set lazyPointerUpPicking(value: boolean) {
+        this._pointerPickingConfiguration.lazyPointerUpPicking = value;
     }
 
     /** Callback called when a pointer move is detected */
@@ -2558,7 +2589,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         const currentRenderPassId = engine.currentRenderPassId;
 
-        engine.currentRenderPassId = this.activeCamera?.renderPassId ?? currentRenderPassId;
+        // The render pass the active camera draws its materials with: that of its output render target, if it has one.
+        engine.currentRenderPassId = this.activeCamera ? this._getCameraRenderPassId(this.activeCamera) : currentRenderPassId;
 
         let isReady = true;
 
@@ -5499,7 +5531,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
 
         // Set the render pass id before evaluating active meshes so that instance registration in WebGPU (which is per render pass id) uses the correct pass id
-        this._engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+        this._engine.currentRenderPassId = this._getCameraRenderPassId(camera);
 
         // Meshes
         this._evaluateActiveMeshes();
@@ -5657,6 +5689,85 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._renderTargets.reset();
 
         this.onAfterCameraRenderObservable.notifyObservers(this.activeCamera);
+    }
+
+    /**
+     * Makes a camera the scene's selection for the rest of the frame: the camera that the last of the prepass checks after the render targets
+     * prepared, when observers of those checks still switch cameras after it. With active cameras, it comes first and each camera stays once in
+     * them: it moves to the front if they list it, or takes the place of the first one otherwise. They are replaced by a new array, as the
+     * observers may keep the arrays they set. Without them, it is set without onActiveCameraChanged, as for the cameras of the frame's render
+     * passes, so that no observer runs between this selection and the draw.
+     * @param camera The camera prepared by the last check
+     */
+    private _selectPreparedCamera(camera: Camera): void {
+        const activeCameras = this.activeCameras;
+        if (!activeCameras?.length) {
+            this._activeCamera = camera;
+            return;
+        }
+
+        const cameras = [camera];
+        for (let index = activeCameras.indexOf(camera) === -1 ? 1 : 0; index < activeCameras.length; index++) {
+            const activeCamera = activeCameras[index];
+            if (activeCamera !== camera) {
+                cameras.push(activeCamera);
+                // It may not have been active at the start of the frame, when the output render targets are prepared.
+                this._checkCameraRenderTarget(activeCamera);
+            }
+        }
+        this.activeCameras = cameras;
+    }
+
+    /**
+     * Applies, at the end of a frame, the camera selection that observers of its prepass checks made after the last check, when the frame drew
+     * the camera that check prepared instead. The selection is dropped if the scene's selection changed since, by assignment or by a change of
+     * the active cameras in place, or if one of its cameras is no longer in the scene. Without active cameras, the camera the frame drew stays
+     * active in that last case, and the observers of the camera change are notified of it.
+     * @param selection The observers' selection, and the one the frame drew
+     */
+    private _applyDeferredCameraSelection(selection: IDeferredCameraSelection): void {
+        const activeCameras = this.activeCameras;
+        const prepared = selection.preparedCameraList;
+        if (
+            activeCameras !== selection.preparedCameras ||
+            (activeCameras?.length ?? 0) !== prepared.length ||
+            (!prepared.length && this._activeCamera !== selection.preparedCamera)
+        ) {
+            return;
+        }
+        for (let index = 0; index < prepared.length; index++) {
+            if (activeCameras![index] !== prepared[index]) {
+                return;
+            }
+        }
+
+        if (selection.cameras) {
+            if (selection.cameras.every((camera) => this._isCameraInScene(camera))) {
+                this.activeCameras = selection.cameras;
+            }
+        } else if (this._isCameraInScene(selection.camera)) {
+            // Its observers are notified with the render pass its materials are drawn with, as for the camera restored after the render targets.
+            this._engine.currentRenderPassId = this._getCameraRenderPassId(selection.camera);
+            this.activeCamera = selection.camera;
+        } else {
+            // The camera the frame drew, selected without onActiveCameraChanged, stays active: its observers are notified now, with its render pass.
+            this._engine.currentRenderPassId = this._getCameraRenderPassId(selection.preparedCamera);
+            this.onActiveCameraChanged.notifyObservers(this);
+        }
+    }
+
+    /**
+     * Gets the render pass that a camera draws its materials with: that of its output render target, if it has one.
+     * @internal
+     * @param camera The camera
+     * @returns the render pass ID
+     */
+    public _getCameraRenderPassId(camera: Camera): number {
+        return camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+    }
+
+    private _isCameraInScene(camera: Nullable<Camera>): camera is Camera {
+        return !!camera && !camera.isDisposed() && this.cameras.indexOf(camera) !== -1;
     }
 
     private _processSubCameras(camera: Camera, bindFrameBuffer = true): void {
@@ -6051,6 +6162,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         this._frameId++;
         this._defaultFrameBufferCleared = false;
+        let deferredCameraSelection: Nullable<IDeferredCameraSelection> = null;
         this._checkCameraRenderTarget(this.activeCamera);
         if (this.activeCameras?.length) {
             for (const c of this.activeCameras) {
@@ -6125,11 +6237,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
 
             const currentActiveCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+            // Render targets without a camera use the camera active before the render targets, as the prepass expects, not one left by a previous target.
+            const defaultCamera = this.activeCamera || currentActiveCamera;
+            // A camera switch can change which post-processes need the prepass, here and in render targets without a camera.
+            this.prePassRenderer?.update();
             if (this.renderTargetsEnabled) {
                 Tools.StartPerformanceCounter("Custom render targets", this.customRenderTargets.length > 0);
                 for (let customIndex = 0; customIndex < this.customRenderTargets.length; customIndex++) {
                     const renderTarget = this.customRenderTargets[customIndex];
-                    const activeCamera = renderTarget.activeCamera || this.activeCamera;
+                    const activeCamera = renderTarget.activeCamera || defaultCamera;
 
                     this._renderRenderTarget(renderTarget, activeCamera, currentActiveCamera !== activeCamera, this.dumpNextRenderTargets);
                 }
@@ -6137,56 +6253,116 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._renderId++;
             }
 
-            this._engine.currentRenderPassId = currentActiveCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
-
-            // Restore back buffer
-            this.activeCamera = currentActiveCamera;
-            if (this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
-                this._bindFrameBuffer(this._activeCamera, false);
+            // Restore back buffer, with its render pass for the observers of the camera change. A render target can replace the first of the active cameras.
+            const restoredCamera = this.activeCameras?.length ? this.activeCameras[0] : currentActiveCamera;
+            if (restoredCamera !== currentActiveCamera) {
+                // Its output render target was not prepared for this frame with those of the cameras active at its start.
+                this._checkCameraRenderTarget(restoredCamera);
+            }
+            this._engine.currentRenderPassId = restoredCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+            this.activeCamera = restoredCamera;
+            // An observer of the camera change can select another camera, but the first of the active cameras draws first: that camera is the
+            // one bound, cleared and prepared for. Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged, as when it draws.
+            const firstCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+            this._activeCamera = firstCamera;
+            if (firstCamera !== currentActiveCamera && firstCamera !== restoredCamera) {
+                this._checkCameraRenderTarget(firstCamera);
+            }
+            this._engine.currentRenderPassId = firstCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+            // The render targets can change the prepass requirements, which decide the framebuffer to bind: check them again for the cameras that draw next.
+            // An observer of that check (such as onUpdateParameters of the image processing configuration) can change the camera that draws first, or
+            // disable the prepass, so the check runs again for that camera with the scene's current prepass renderer. Observers switching cameras
+            // back and forth must not loop: if they still switch cameras after the fourth check, the camera that check prepared is the scene's
+            // selection for this frame, and is bound, cleared and drawn first. The observers' last selection is applied at the end of the frame.
+            // A camera that the observers disposed or removed from the scene meanwhile is not drawn: the check runs for the camera selected instead,
+            // four more times at most. The observers can also change what the prepass needs without switching cameras, by detaching a camera's
+            // post-process for example: the check then runs again for the same camera, as the framebuffer bound depends on the prepass being
+            // prepared for it. If the observers still select another camera or change the prepass after the eighth check, no camera that a check
+            // prepared remains to draw: the frame draws no camera, and the camera selected is checked and drawn in the next frame.
+            let drawCamera = firstCamera;
+            let check = 1;
+            for (; check <= 8; check++) {
+                this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera);
+                const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                const isPrepared = !this.prePassRenderer?._needsUpdate;
+                if (selectedCamera === drawCamera) {
+                    if (isPrepared) {
+                        break;
+                    }
+                    continue;
+                }
+                if (check >= 4 && isPrepared && this.prePassRenderer && this._isCameraInScene(drawCamera)) {
+                    const cameras = this.activeCameras?.length ? this.activeCameras : null;
+                    this._selectPreparedCamera(drawCamera);
+                    deferredCameraSelection = {
+                        camera: selectedCamera,
+                        cameras,
+                        preparedCamera: drawCamera,
+                        preparedCameras: this.activeCameras,
+                        preparedCameraList: this.activeCameras ? this.activeCameras.slice() : [],
+                    };
+                    break;
+                }
+                drawCamera = selectedCamera;
+                this._activeCamera = drawCamera;
+                if (drawCamera !== currentActiveCamera) {
+                    this._checkCameraRenderTarget(drawCamera);
+                }
+                this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                if (!this.prePassRenderer) {
+                    break;
+                }
+            }
+            const drawsCameras = check <= 8;
+            this._activeCamera = drawCamera;
+            if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
+                this._bindFrameBuffer(drawCamera, false);
             }
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
-            for (const step of this._beforeClearStage) {
-                step.action();
-            }
-
-            // Clear
-            if (!this.prePass) {
-                if ((this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_NONE) || !this._engine._canDeferFrameClear()) {
-                    // the cameras of a rig may render into other targets, and a WebGL canvas is cleared first (the browser clears
-                    // it otherwise)
-                    this._clearFrameBuffer(this.activeCamera);
-                } else {
-                    this._clearFrameBufferLazily(this.activeCamera);
+            if (drawsCameras) {
+                for (const step of this._beforeClearStage) {
+                    step.action();
                 }
-            }
 
-            // Collects render targets from external components.
-            for (const step of this._gatherRenderTargetsStage) {
-                step.action(this._renderTargets);
-            }
-
-            // Multi-cameras? The cameras are rendered again in the next frames: their mesh draws may wait for their pipelines, unless this
-            // frame is rendered once (a screenshot)
-            const drawsMayWait = this._engine._drawsMayWait;
-            this._engine._drawsMayWait = this._engine._renderingOnce === 0;
-            try {
-                if (this.activeCameras && this.activeCameras.length > 0) {
-                    for (let cameraIndex = 0; cameraIndex < this.activeCameras.length; cameraIndex++) {
-                        this._processSubCameras(this.activeCameras[cameraIndex], cameraIndex > 0);
+                // Clear
+                if (!this.prePass) {
+                    if ((this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_NONE) || !this._engine._canDeferFrameClear()) {
+                        // the cameras of a rig may render into other targets, and a WebGL canvas is cleared first (the browser clears
+                        // it otherwise)
+                        this._clearFrameBuffer(this.activeCamera);
+                    } else {
+                        this._clearFrameBufferLazily(this.activeCamera);
                     }
-                } else {
-                    if (!this.activeCamera) {
-                        throw new Error("No camera defined");
-                    }
-
-                    this._processSubCameras(this.activeCamera, !!this.activeCamera.outputRenderTarget);
                 }
-            } finally {
-                this._engine._drawsMayWait = drawsMayWait;
-                // The cameras have rendered: their target is cleared, were no camera rendered into it
-                if (this._engine._lazyClearPending) {
-                    this._engine._flushLazyClear();
+
+                // Collects render targets from external components.
+                for (const step of this._gatherRenderTargetsStage) {
+                    step.action(this._renderTargets);
+                }
+
+                // Multi-cameras? The cameras are rendered again in the next frames: their mesh draws may wait for their pipelines, unless this
+                // frame is rendered once (a screenshot)
+                const drawsMayWait = this._engine._drawsMayWait;
+                this._engine._drawsMayWait = this._engine._renderingOnce === 0;
+                try {
+                    if (this.activeCameras && this.activeCameras.length > 0) {
+                        for (let cameraIndex = 0; cameraIndex < this.activeCameras.length; cameraIndex++) {
+                            this._processSubCameras(this.activeCameras[cameraIndex], cameraIndex > 0);
+                        }
+                    } else {
+                        if (!this.activeCamera) {
+                            throw new Error("No camera defined");
+                        }
+
+                        this._processSubCameras(this.activeCamera, !!this.activeCamera.outputRenderTarget);
+                    }
+                } finally {
+                    this._engine._drawsMayWait = drawsMayWait;
+                    // The cameras have rendered: their target is cleared, were no camera rendered into it
+                    if (this._engine._lazyClearPending) {
+                        this._engine._flushLazyClear();
+                    }
                 }
             }
         }
@@ -6229,6 +6405,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._activeParticles.addCount(0, true);
 
         this._engine.restoreDefaultFramebuffer();
+
+        if (deferredCameraSelection) {
+            this._applyDeferredCameraSelection(deferredCameraSelection);
+        }
     }
 
     /**
@@ -6645,7 +6825,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @param y position on screen
      * @param predicate Predicate function used to determine eligible meshes. Can be set to null. In this case, a mesh must be enabled, visible and with isPickable set to true. thinInstanceIndex is -1 when the mesh is non-instanced
      * @param fastCheck defines if the first intersection will be used (and not the closest)
-     * @param camera to use for computing the picking ray. Can be set to null. In this case, the scene.activeCamera will be used
+     * @param camera to use for the picking ray and camera-dependent mesh transforms. When omitted, the scene's default cameras are used
      * @param trianglePredicate defines an optional predicate used to select faces when a mesh intersection is detected
      * @returns a PickingInfo
      */
