@@ -288,6 +288,15 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
 
     /** @internal */
     protected _gammaSpace = true;
+
+    /**
+     * Gets the effective gamma setting without initializing shared internal texture state.
+     * @internal
+     */
+    public get _effectiveGammaSpace(): boolean {
+        return (this._texture?._gammaSpace ?? this._gammaSpace) && !this._texture?._useSRGBBuffer;
+    }
+
     /**
      * Define if the texture contains data in gamma space (most of the png/jpg aside bump).
      * HDR texture are usually stored in linear space.
@@ -295,15 +304,10 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
      */
     @serialize()
     public get gammaSpace(): boolean {
-        if (!this._texture) {
-            return this._gammaSpace;
-        } else {
-            if (this._texture._gammaSpace === null) {
-                this._texture._gammaSpace = this._gammaSpace;
-            }
+        if (this._texture && this._texture._gammaSpace === null) {
+            this._texture._gammaSpace = this._gammaSpace;
         }
-
-        return this._texture._gammaSpace && !this._texture._useSRGBBuffer;
+        return this._effectiveGammaSpace;
     }
 
     public set gammaSpace(gamma: boolean) {

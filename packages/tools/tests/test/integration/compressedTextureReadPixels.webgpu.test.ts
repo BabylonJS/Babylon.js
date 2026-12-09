@@ -370,3 +370,40 @@ test("uses the sampled cube's color space when its URL changes during a face rea
     expect(red[0]).toBeCloseTo((132 / 255) ** 2.2, 2);
     expect(red[1]).toBeCloseTo(59 / 255, 2);
 });
+
+test("exporting byte faces leaves shared cube gamma metadata unset", async ({ page }) => {
+    const { baseUrl } = getGlobalConfig();
+    await page.goto(baseUrl + "/empty.html");
+    await page.waitForFunction(() => window.BABYLON?.Tools);
+    const supported = await page.evaluate(async () => !!(await navigator.gpu?.requestAdapter()));
+    test.skip(!supported, "Requires WebGPU");
+    await page.evaluate(evaluateInitEngineForVisualization, {
+        engineName: "webgpu",
+        useLargeWorldRendering: false,
+        useReverseDepthBuffer: "false",
+        useNonCompatibilityMode: "false",
+        baseUrl,
+    });
+    const gamma = await page.evaluate(async () => {
+        const engine = window.engine as import("core/Engines/webgpuEngine").WebGPUEngine;
+        const internal = engine.wrapWebGPUTexture(
+            engine._device.createTexture({
+                size: [1, 1, 6],
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+            })
+        );
+        internal.isCube = true;
+        const texture = new window.BABYLON.BaseTexture(engine, internal);
+        texture.sphericalPolynomial = new window.BABYLON.SphericalPolynomial();
+        try {
+            const before = internal._gammaSpace;
+            const pixel = await texture.readPixels(0);
+            await window.BABYLON.EnvironmentTextureTools.CreateEnvTextureAsync(texture, { imageType: "image/png" });
+            return { before, after: internal._gammaSpace, byteFace: pixel instanceof Uint8Array };
+        } finally {
+            texture.dispose();
+        }
+    });
+    expect(gamma).toEqual({ before: null, after: null, byteFace: true });
+});

@@ -450,7 +450,7 @@ async function _GetTextureEncodedDataAsync(
     imageQuality?: number
 ) {
     const readPixelsInLinearSpace = texture.getInternalTexture()?._hardwareTexture?.readPixelsInLinearSpace;
-    const gammaSpace = texture.gammaSpace;
+    const gammaSpace = texture._effectiveGammaSpace;
     let faceData = await texture.readPixels(face, i, undefined, false);
     if (faceData && faceData.byteLength === (faceData as Uint8Array).length) {
         const faceDataFloat = new Float32Array(faceData.byteLength * 4);
