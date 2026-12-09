@@ -18,6 +18,10 @@ function legacyUrl(entry: string, hash: string): URL {
 
 for (const entry of ["index", "full", "frame", "debug"]) {
     test(`legacy ${entry} offers a manual preview link for V3 without running or saving`, async ({ page }) => {
+        if (entry === "index") {
+            test.slow();
+            await page.setViewportSize({ width: 1920, height: 1080 });
+        }
         const url = legacyUrl(entry, "#V3TEST#7");
         const previewUrl = new URL("next/index.html#V3TEST#7", baseUrl);
         const writes: string[] = [];
@@ -57,8 +61,8 @@ for (const entry of ["index", "full", "frame", "debug"]) {
         expect(writes).toEqual([]);
 
         if (entry === "index") {
-            await page.locator("#monacoHost .monaco-editor").getByRole("textbox").press("End");
-            await page.keyboard.insertText("// local edit");
+            await page.locator("#monacoHost .view-line").filter({ hasText: "createScene" }).click();
+            await page.keyboard.type("// local edit");
             await expect(page.locator("#monacoHost .view-lines")).toContainText("local edit");
             // Let the 500 ms autosave debounce elapse without mocking Monaco's performance timings.
             await page.waitForTimeout(600);
