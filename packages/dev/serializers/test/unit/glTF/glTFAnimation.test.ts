@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Animation } from "core/Animations/animation";
 import { AnimationGroup } from "core/Animations/animationGroup";
+import { QuadraticEase } from "core/Animations/easing";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
 import { type IAccessor, type IAnimationChannelTarget, type IAnimationSampler } from "babylonjs-gltf2interface";
@@ -93,6 +94,40 @@ describe("glTF Exporter - animations", () => {
             expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.5, 1]);
             expect(ReadAccessor(gltf, bin, sampler.output)).toEqual(channel.target.path === "translation" ? [0, 0, 0, 1, 0, 0, 1, 2, 0] : [1, 1, 1, 2, 2, 2, 3, 3, 3]);
         }
+    });
+
+    it.each([
+        { label: "animation-wide", sampleInterval: undefined, expectedTimes: Array.from({ length: 61 }, (_, i) => i / 60) },
+        { label: "per-keyframe", sampleInterval: 0.3, expectedTimes: [0, 0.3, 0.6, 0.9, 1] },
+    ])("bakes $label easing into the exported translation curve", async ({ sampleInterval, expectedTimes }) => {
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("move", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
+        const easing = new QuadraticEase();
+        animation.setKeys([
+            { frame: 0, value: Vector3.Zero(), easingFunction: sampleInterval === undefined ? undefined : easing },
+            { frame: 60, value: Vector3.One() },
+        ]);
+        if (sampleInterval === undefined) {
+            animation.setEasingFunction(easing);
+            node.animations.push(animation);
+        } else {
+            const group = new AnimationGroup("group", testScene.scene);
+            group.addTargetedAnimation(animation, node);
+        }
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: sampleInterval });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported animation sampler");
+        }
+
+        expect(sampler.interpolation).toBe("LINEAR");
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual(expectedTimes.map(Math.fround));
+        const expectedValues = expectedTimes.flatMap((time) => {
+            const value = Math.fround(time * time);
+            return [-value, value, value];
+        });
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual(expectedValues);
     });
 
     it.each([

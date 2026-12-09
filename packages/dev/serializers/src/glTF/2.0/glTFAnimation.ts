@@ -127,7 +127,7 @@ export class _GLTFAnimation {
             const inputs: number[] = [];
             const outputs: number[][] = [];
             const keyFrames = animation.getKeys();
-            const { interpolationType, shouldBakeAnimation } = _GLTFAnimation._DeduceInterpolation(keyFrames, animationChannelTargetPath, useQuaternion);
+            const { interpolationType, shouldBakeAnimation } = _GLTFAnimation._DeduceInterpolation(animation, animationChannelTargetPath, useQuaternion);
 
             if (shouldBakeAnimation) {
                 _GLTFAnimation._CreateBakedAnimation(babylonTransformNode, animation, animationChannelTargetPath, animationSampleRate, inputs, outputs, useQuaternion);
@@ -901,12 +901,12 @@ export class _GLTFAnimation {
     /**
      * @internal
      * Determine the interpolation based on the key frames
-     * @param keyFrames
+     * @param animation
      * @param animationChannelTargetPath
      * @param useQuaternion
      */
     private static _DeduceInterpolation(
-        keyFrames: IAnimationKey[],
+        animation: Animation,
         animationChannelTargetPath: AnimationChannelTargetPath,
         useQuaternion: boolean
     ): { interpolationType: AnimationSamplerInterpolation; shouldBakeAnimation: boolean } {
@@ -918,8 +918,15 @@ export class _GLTFAnimation {
             return { interpolationType: AnimationSamplerInterpolation.LINEAR, shouldBakeAnimation: true };
         }
 
+        const keyFrames = animation.getKeys();
+        // Morph-target weights are interleaved across targets before export, not stored as a single interpolable curve.
+        const canBakeEasing = animationChannelTargetPath !== AnimationChannelTargetPath.WEIGHTS;
+        const easingFunction = animation.getEasingFunction();
         for (let i = 0, length = keyFrames.length; i < length; ++i) {
             key = keyFrames[i];
+            if (canBakeEasing && i + 1 < length && key.interpolation !== AnimationKeyInterpolation.STEP && (key.easingFunction || easingFunction)) {
+                return { interpolationType: AnimationSamplerInterpolation.LINEAR, shouldBakeAnimation: true };
+            }
             if (key.inTangent || key.outTangent) {
                 if (interpolationType) {
                     if (interpolationType !== AnimationSamplerInterpolation.CUBICSPLINE) {
