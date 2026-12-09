@@ -57,8 +57,8 @@ for (const entry of ["index", "full", "frame", "debug"]) {
         expect(writes).toEqual([]);
 
         if (entry === "index") {
-            await page.locator("#monacoHost .view-lines").click({ position: { x: 10, y: 10 } });
-            await page.keyboard.type("// local edit");
+            await page.locator("#monacoHost .monaco-editor").getByRole("textbox").press("End");
+            await page.keyboard.insertText("// local edit");
             await expect(page.locator("#monacoHost .view-lines")).toContainText("local edit");
             // Let the 500 ms autosave debounce elapse without mocking Monaco's performance timings.
             await page.waitForTimeout(600);
