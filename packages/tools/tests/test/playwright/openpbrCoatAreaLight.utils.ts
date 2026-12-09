@@ -201,4 +201,22 @@ export function evaluateOpenPBRCoatAreaLightTests(engineName: "webgl2" | "webgpu
             expect(pixels.coated[channel], `the coat adds its area-light highlight: ${JSON.stringify(pixels)}`).toBeGreaterThan(pixels.uncoated[channel] + 32);
         }
     });
+
+    test(`OpenPBR compiles and lights the base without specular lighting under a rect area light (${engineName})`, async ({ page }) => {
+        await prepareCoatAreaLightPageAsync(page, engineName);
+        // A light with a black specular color keeps the area-light defines but drops SPECULARTERM. The shader must still
+        // compile, and the base must still receive the diffuse lighting.
+        const [coated] = await renderCoatCasesAsync(
+            page,
+            [{ name: "coated, black light specular", baseColor: [0.5, 0.5, 0.5], coatWeight: 1 }],
+            [[TargetSize / 2, TargetSize / 2]],
+            [0, 0, 0]
+        );
+
+        expect(coated.specularTerm, "the light's black specular color disables specular lighting").toBe(false);
+        // With a full light specular color the same uncoated base renders about 93 here, and the clear coat passes most of it.
+        for (let channel = 0; channel < 3; channel++) {
+            expect(coated.pixels[0][channel], `the base keeps its diffuse lighting: ${JSON.stringify(coated.pixels)}`).toBeGreaterThan(48);
+        }
+    });
 }

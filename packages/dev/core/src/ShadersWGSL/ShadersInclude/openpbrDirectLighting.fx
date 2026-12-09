@@ -49,13 +49,16 @@
 
     // Specular Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_glossy = computeOpenPBRAreaSpecularLighting(
-            preInfo{X},
-            shadowedLightSpecular,
-            baseDielectricReflectance.coloredF0,
-            baseDielectricReflectance.coloredF90
-        );
-        specularFresnel = computeOpenPBRAreaFresnel(preInfo{X}, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
+        // The LTC specular helpers, and the preLightingInfo terms they read, only exist with SPECULARTERM.
+        #ifdef SPECULARTERM
+            slab_glossy = computeOpenPBRAreaSpecularLighting(
+                preInfo{X},
+                shadowedLightSpecular,
+                baseDielectricReflectance.coloredF0,
+                baseDielectricReflectance.coloredF90
+            );
+            specularFresnel = computeOpenPBRAreaFresnel(preInfo{X}, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
+        #endif
     #else
         {
             #ifdef ANISOTROPIC_BASE
@@ -237,20 +240,22 @@
 
     // Metal Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
-            slab_metal = computeOpenPBRAreaConductorSpecularLighting(
-                preInfo{X},
-                shadowedLightSpecular,
-                baseConductorReflectance.coloredF0,
-                baseConductorReflectance.coloredF90
-            );
-        #else
-            slab_metal = computeOpenPBRAreaSpecularLighting(
-                preInfo{X},
-                shadowedLightSpecular,
-                baseConductorReflectance.coloredF0,
-                baseConductorReflectance.coloredF90
-            );
+        #ifdef SPECULARTERM
+            #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                slab_metal = computeOpenPBRAreaConductorSpecularLighting(
+                    preInfo{X},
+                    shadowedLightSpecular,
+                    baseConductorReflectance.coloredF0,
+                    baseConductorReflectance.coloredF90
+                );
+            #else
+                slab_metal = computeOpenPBRAreaSpecularLighting(
+                    preInfo{X},
+                    shadowedLightSpecular,
+                    baseConductorReflectance.coloredF0,
+                    baseConductorReflectance.coloredF90
+                );
+            #endif
         #endif
     #else
         {
@@ -286,13 +291,15 @@
 
     // Coat Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_coat = computeOpenPBRAreaSpecularLighting(
-            preInfoCoat{X},
-            shadowedLightSpecular,
-            vec3f(coatReflectance.F0),
-            vec3f(coatReflectance.F90)
-        );
-        coatFresnel = computeOpenPBRAreaFresnel(preInfoCoat{X}, coatReflectance.F0, coatReflectance.F90);
+        #ifdef SPECULARTERM
+            slab_coat = computeOpenPBRAreaSpecularLighting(
+                preInfoCoat{X},
+                shadowedLightSpecular,
+                vec3f(coatReflectance.F0),
+                vec3f(coatReflectance.F90)
+            );
+            coatFresnel = computeOpenPBRAreaFresnel(preInfoCoat{X}, coatReflectance.F0, coatReflectance.F90);
+        #endif
     #else
         {
             #ifdef ANISOTROPIC_COAT
