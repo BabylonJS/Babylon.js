@@ -169,8 +169,8 @@ export class MultiviewPostProcessing {
         }
 
         const engine = scene.getEngine() as Engine;
-        // the prepass is set up for the frame (scene.prePass)
-        scene.prePassRenderer?.update();
+        // use the prepass layout prepared for the frame, refreshing only if needed while preserving the frame's inherited camera
+        scene.prePassRenderer?._updateIfNeededForFrame();
         if (!this._getLayerPostProcess(engine).isReady() || !this._getEyesOutput(engine).isReady()) {
             // until it can read the views of the eyes, the eyes render without post-processes
             return false;

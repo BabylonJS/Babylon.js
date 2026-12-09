@@ -5852,7 +5852,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @returns the render pass ID
      */
     public _getCameraRenderPassId(camera: Camera): number {
-        return camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+        const renderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+        return this.prePassRenderer ? this.prePassRenderer._getCameraRenderPassId(camera, renderPassId) : renderPassId;
     }
 
     private _isCameraInScene(camera: Nullable<Camera>): camera is Camera {

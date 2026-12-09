@@ -18,6 +18,7 @@ import { type RenderTargetTexture } from "../Materials/Textures/renderTargetText
 import { type RenderTargetWrapper } from "../Engines/renderTargetWrapper";
 import { type ImageProcessingConfiguration } from "../Materials/imageProcessingConfiguration.pure";
 import { type ImageProcessingPostProcess } from "../PostProcesses/imageProcessingPostProcess";
+import { Observable, type Observer } from "../Misc/observable";
 import { GeometryBufferRenderer } from "../Rendering/geometryBufferRenderer.pure";
 import { RegisterPrePassRendererSceneComponent } from "./prePassRendererSceneComponent.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
@@ -456,6 +457,38 @@ export class PrePassRenderer {
 
     // the cameras whose materials prepared their defines without the prepass of the scene (weak: an entry goes with its camera)
     private readonly _suspendedCameras = new WeakSet<Camera>();
+    // companion render pass IDs used when the scene prepass is suspended for a camera, keyed by the camera's base render pass ID,
+    // so cameras sharing an output with different prepass modes keep separate draw wrappers while registering and drawing instances on one pass ID
+    private readonly _suspendedRenderPassIds = new Map<number, number>();
+    private _releaseRenderPassObserver: Nullable<Observer<number>> = null;
+
+    /**
+     * @internal
+     * Gets the render pass ID a camera draws with, separating cameras bypassing the scene prepass from cameras sharing the same
+     * base render pass ID (such as a shared outputRenderTarget) that render with it.
+     * @param camera the camera
+     * @param basePassId the camera's base render pass ID
+     * @returns the effective render pass ID for both instance registration and material draw wrappers
+     */
+    public _getCameraRenderPassId(camera: Camera, basePassId: number): number {
+        const suspended = (this._scene.activeCamera === camera && this._sceneTargetSuspended) || this._suspendedCameras.has(camera);
+        if (!suspended) {
+            return basePassId;
+        }
+        let suspendedPassId = this._suspendedRenderPassIds.get(basePassId);
+        if (suspendedPassId === undefined) {
+            suspendedPassId = this._engine.createRenderPassId(`${this._engine._renderPassNames[basePassId] ?? basePassId} (prepass suspended)`);
+            this._suspendedRenderPassIds.set(basePassId, suspendedPassId);
+            this._releaseRenderPassObserver ??= (this._engine._onReleaseRenderPassObservable ??= new Observable<number>()).add((releasedId) => {
+                const companion = this._suspendedRenderPassIds.get(releasedId);
+                if (companion !== undefined) {
+                    this._suspendedRenderPassIds.delete(releasedId);
+                    this._engine.releaseRenderPassId(companion);
+                }
+            });
+        }
+        return suspendedPassId;
+    }
 
     /**
      * @internal
@@ -1341,7 +1374,25 @@ export class PrePassRenderer {
      */
     public _updateIfDirty(): void {
         if (this._isDirty) {
-            this._update();
+            const camera = this._getCameraForUpdate();
+            const inheritedCamera =
+                this._inheritedCameraForUpdate && !this._inheritedCameraForUpdate.isDisposed() ? this._inheritedCameraForUpdate : this._scene.activeCamera || camera;
+            this._update(camera, inheritedCamera, this._scene.activeCameras);
+        }
+    }
+
+    /**
+     * Refreshes the prepass only if an update is needed, preserving the inherited camera prepared for the frame so mid-frame
+     * helpers (such as multiview post-processing) do not re-evaluate camera-inheriting scene render targets against the currently
+     * active camera.
+     * @internal
+     */
+    public _updateIfNeededForFrame(): void {
+        if (this._needsUpdate) {
+            const camera = this._getCameraForUpdate();
+            const inheritedCamera =
+                this._inheritedCameraForUpdate && !this._inheritedCameraForUpdate.isDisposed() ? this._inheritedCameraForUpdate : this._scene.activeCamera || camera;
+            this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras);
         }
     }
 
@@ -1826,6 +1877,14 @@ export class PrePassRenderer {
      */
     public dispose() {
         this._scene._setPreviousWorldMatricesRequired(this, false);
+        if (this._releaseRenderPassObserver) {
+            this._engine._onReleaseRenderPassObservable?.remove(this._releaseRenderPassObserver);
+            this._releaseRenderPassObserver = null;
+        }
+        for (const suspendedPassId of this._suspendedRenderPassIds.values()) {
+            this._engine.releaseRenderPassId(suspendedPassId);
+        }
+        this._suspendedRenderPassIds.clear();
         for (let i = this.renderTargets.length - 1; i >= 0; i--) {
             this.renderTargets[i].dispose();
         }

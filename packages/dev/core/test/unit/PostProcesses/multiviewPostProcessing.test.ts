@@ -15,6 +15,7 @@ import { Logger } from "core/Misc/logger";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { PostProcess } from "core/PostProcesses/postProcess";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import "core/Meshes/instancedMesh";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
@@ -1193,6 +1194,183 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
 
             expect(deleted).toEqual(rebuilt ? own : { color: null, depthStencil: null });
             expect(postProcessing._sceneTarget).toBeNull();
+        });
+
+        it("keeps separate material variants and writes auxiliary attachments when two multiview cameras share an output with different prepass modes", async () => {
+            engine.getCaps().instancedArrays = true;
+            const headWithPrePass = createHead();
+            createPrePassEffect(headWithPrePass);
+            addEyes(headWithPrePass);
+            const output = renderMultiview(headWithPrePass);
+
+            // Add a hardware-instanced mesh using per-render-pass instance storage (as on WebGPU) so we verify
+            // instance registration and drawing stay on the same pass ID in both modes.
+            const sourceMesh = CreateBox("instancedBox", { size: 1 }, scene) as any;
+            sourceMesh.position.set(0, 0, 3);
+            sourceMesh._instanceDataStorage.useMonoDataStorageRenderPass = false;
+            const instance = sourceMesh.createInstance("boxInstance");
+            instance.position.set(1, 0, 3);
+
+            // Warm up the prepass-enabled camera first so its effect is ready.
+            scene.activeCameras = [headWithPrePass];
+            await renderFrames(3);
+
+            // Now add a second multiview camera sharing the same output that bypasses the prepass.
+            const headBypass = new FreeCamera("headBypass", Vector3.Zero(), scene);
+            headBypass.cameraRigMode = Camera.RIG_MODE_CUSTOM;
+            addEyes(headBypass);
+            headBypass.outputRenderTarget = output;
+            headBypass._renderingMultiview = true;
+
+            scene.activeCameras = [headWithPrePass, headBypass];
+            await renderFrames(3);
+
+            const recorded: {
+                camera: string;
+                registerPassId: number | undefined;
+                passId: number;
+                target: unknown;
+                prePassDefines: boolean | undefined;
+                multiTarget: boolean | undefined;
+                prePassAttachments: boolean;
+                renderedInstances: number;
+            }[] = [];
+
+            let currentRecord: (typeof recorded)[number] | null = null;
+            const lastRegisterPassId = new Map<string, number>();
+            const origRegisterInstance = sourceMesh._registerInstanceForRenderId;
+            vi.spyOn(sourceMesh, "_registerInstanceForRenderId").mockImplementation(function (this: any, ...args: any[]) {
+                if (scene.activeCamera) {
+                    lastRegisterPassId.set(scene.activeCamera.name, engine.currentRenderPassId);
+                }
+                return origRegisterInstance.apply(this, args);
+            });
+            vi.mocked(engine.bindAttachments).mockImplementation((attachments) => {
+                if (currentRecord && attachments.length > 1) {
+                    currentRecord.prePassAttachments = true;
+                }
+            });
+            const origRenderWithInstances = sourceMesh._renderWithInstances;
+            vi.spyOn(sourceMesh, "_renderWithInstances").mockImplementation(function (this: any, ...args: any[]) {
+                if (currentRecord) {
+                    const batch = args[2];
+                    currentRecord.renderedInstances += (batch?.visibleInstances?.[args[0]?._id]?.length ?? 0) + 1;
+                }
+                return origRenderWithInstances.apply(this, args);
+            });
+
+            scene.onBeforeDrawPhaseObservable.add(() => {
+                const cam = scene.activeCamera!;
+                currentRecord = {
+                    camera: cam.name,
+                    registerPassId: lastRegisterPassId.get(cam.name),
+                    passId: engine.currentRenderPassId,
+                    target: engine._currentRenderTarget,
+                    prePassDefines: undefined,
+                    multiTarget: undefined,
+                    prePassAttachments: false,
+                    renderedInstances: 0,
+                };
+                recorded.push(currentRecord);
+            });
+            scene.onAfterDrawPhaseObservable.add(() => {
+                if (currentRecord) {
+                    const dw = sourceMesh.subMeshes[0]._getDrawWrapper(currentRecord.passId);
+                    currentRecord.prePassDefines = (dw?.defines as any)?.PREPASS;
+                    currentRecord.multiTarget = dw?.effect?._multiTarget;
+                    currentRecord = null;
+                }
+            });
+
+            // Capture two steady frames after warmup
+            await renderFrames(2);
+
+            const withPrePassDraws = recorded.filter((r) => r.camera === "head");
+            const bypassDraws = recorded.filter((r) => r.camera === "headBypass");
+            expect(withPrePassDraws).toHaveLength(2);
+            expect(bypassDraws).toHaveLength(2);
+
+            const prePassSceneTarget = (headWithPrePass._multiviewPostProcessing as any)._sceneTarget;
+            for (const draw of withPrePassDraws) {
+                expect(draw.target).toBe(prePassSceneTarget);
+                expect(draw.registerPassId).toBe(draw.passId);
+                expect(draw.prePassDefines).toBe(true);
+                expect(draw.multiTarget).toBe(true);
+                expect(draw.prePassAttachments).toBe(true);
+                expect(draw.renderedInstances).toBeGreaterThan(1);
+            }
+            for (const draw of bypassDraws) {
+                expect(draw.target).toBe(output.renderTarget);
+                expect(draw.registerPassId).toBe(draw.passId);
+                expect(draw.prePassDefines).toBe(false);
+                expect(draw.multiTarget).toBe(false);
+                expect(draw.prePassAttachments).toBe(false);
+                expect(draw.renderedInstances).toBeGreaterThan(1);
+            }
+            // Keys are distinct between modes and stable across frames.
+            expect(withPrePassDraws[0].passId).toBe(withPrePassDraws[1].passId);
+            expect(bypassDraws[0].passId).toBe(bypassDraws[1].passId);
+            expect(withPrePassDraws[0].passId).not.toBe(bypassDraws[0].passId);
+        });
+
+        it("uses the frame's prepared prepass layout without rebuilding when a scene custom render target inherits a spectator camera with distinct requirements", async () => {
+            const head = createHead();
+            const { prePassRenderer } = createPrePassEffect(head);
+            addEyes(head);
+            renderMultiview(head);
+
+            const spectator = new FreeCamera("spectator", new Vector3(0, 0, -5), scene);
+            const spectatorPass = new PassPostProcess("spectatorNormals", 1, spectator);
+            spectatorPass._prePassEffectConfiguration = {
+                name: "normals",
+                texturesRequired: [Constants.PREPASS_NORMAL_TEXTURE_TYPE],
+                enabled: true,
+            };
+
+            // A scene custom render target without its own camera inherits the spectator (active at start of each steady frame).
+            const inheritingRtt = new RenderTargetTexture("inheritingRtt", 64, scene, false);
+            inheritingRtt.useCameraPostProcesses = true;
+            inheritingRtt.renderList = scene.meshes;
+            scene.customRenderTargets.push(inheritingRtt);
+
+            scene.activeCameras = [head, spectator];
+            await renderFrames(4);
+
+            const updateSpy = vi.spyOn(prePassRenderer as any, "_update");
+            const matDirtySpy = vi.spyOn(scene.defaultMaterial, "markAsDirty");
+
+            // Steady multi-frame loop: no prepass rebuilds, and both head (depth) and spectator-inherited RTT (normals) attachments remain present.
+            for (let frame = 0; frame < 3; frame++) {
+                scene.render();
+                expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
+                expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).not.toBe(-1);
+            }
+            expect(updateSpy).not.toHaveBeenCalled();
+            expect(matDirtySpy).not.toHaveBeenCalled();
+
+            // Even when a mid-frame refresh is necessary right before the head prepares, the frame's inherited camera (spectator) is preserved.
+            let dirtiedOnce = false;
+            const dirtyObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {
+                if (!dirtiedOnce && !scene._intermediateRendering) {
+                    dirtiedOnce = true;
+                    prePassRenderer.markAsDirty();
+                }
+            });
+            updateSpy.mockClear();
+            scene.render();
+            scene.onAfterRenderTargetsRenderObservable.remove(dirtyObserver);
+            expect(dirtiedOnce).toBe(true);
+            expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
+            expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).not.toBe(-1);
+
+            // Subsequent steady frames stay rebuild-free.
+            updateSpy.mockClear();
+            scene.render();
+            scene.render();
+            expect(updateSpy).not.toHaveBeenCalled();
+            expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).not.toBe(-1);
+
+            inheritingRtt.dispose();
         });
     });
 });
