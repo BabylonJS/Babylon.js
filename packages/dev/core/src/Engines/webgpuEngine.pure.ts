@@ -3754,9 +3754,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             buffer
         );
 
-        if (!createPolynomials) {
-            texture._sphericalPolynomial = texture._sphericalPolynomial ?? new SphericalPolynomial();
-        }
+        texture._isPrefiltered = true;
 
         return texture;
     }
