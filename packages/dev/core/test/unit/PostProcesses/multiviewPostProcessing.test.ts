@@ -727,7 +727,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
                 composedBy.push(scene.activeCamera!.name);
                 return directRender.call(scene.postProcessManager, ...args);
             });
-            const draws = recordHeadDraw(() => head.renderPassId, head);
+            const draws = recordHeadDraw(() => scene._getCameraRenderPassId(head), head);
             const pending = pendEyePath();
 
             await renderFrames();
@@ -930,7 +930,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             ]);
             const defines = (renderPassId: number) => (scene.meshes[0].subMeshes[0]._getDrawWrapper(renderPassId)?.defines as any)?.PREPASS;
             expect(defines(mono.renderPassId)).toBe(true);
-            expect(defines(head.renderPassId)).toBe(false);
+            expect(defines(scene._getCameraRenderPassId(head))).toBe(false);
         });
 
         // The composition of the prepass (the subsurface scattering of materials, then the image processing) runs for each eye, and writes
