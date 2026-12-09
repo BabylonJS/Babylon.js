@@ -428,8 +428,21 @@ export function RegisterSpriteSceneComponent(): void {
         }
 
         this._pointerOverSprite = sprite;
+        this._inputManager?._onPointerOverSpriteChanged(sprite);
         if (this._pointerOverSprite && this._pointerOverSprite.actionManager) {
             this._pointerOverSprite.actionManager.processTrigger(Constants.ACTION_OnPointerOverTrigger, ActionEvent.CreateNewFromSprite(this._pointerOverSprite, this));
+        }
+    };
+
+    Scene.prototype._retirePointerOverSprite = function (sprite: Sprite): void {
+        if (this._pointerOverSprite !== sprite) {
+            return;
+        }
+
+        this._pointerOverSprite = null;
+        this._inputManager?._onPointerOverSpriteChanged(null);
+        if (sprite.actionManager) {
+            sprite.actionManager.processTrigger(Constants.ACTION_OnPointerOutTrigger, ActionEvent.CreateNewFromSprite(sprite, this));
         }
     };
 

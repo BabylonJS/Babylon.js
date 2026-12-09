@@ -1101,10 +1101,271 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         expect(scene.getPointerOverSprite()).toBe(spriteC);
         expect(deliveredMoves).toEqual([]);
 
+        // Also verify installing sprite C via a synchronous move inside sprite A's pointer-out action
+        // fires A's out once, enters C once, and keeps C hovered after retirement returns.
+        const far3 = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far3.attach();
+        let pickTargetSprite: Sprite | null = spriteA;
+        vi.mocked(scene.pickSprite).mockImplementation(() => {
+            const pick = new PickingInfo();
+            if (pickTargetSprite) {
+                pick.hit = true;
+                pick.pickedSprite = pickTargetSprite;
+            }
+            return pick;
+        });
+        scene.setPointerOverSprite(null);
+        aimAtMesh = false;
+        detached = false;
+        spriteAOutCount = 0;
+        let spriteCOverCount = 0;
+        let moveToSpriteCOnOut = false;
+        spriteC.actionManager = new ActionManager(scene);
+        spriteC.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => {
+                spriteCOverCount++;
+            })
+        );
+        spriteA.actionManager = new ActionManager(scene);
+        spriteA.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                spriteAOutCount++;
+                if (moveToSpriteCOnOut) {
+                    moveToSpriteCOnOut = false;
+                    pickTargetSprite = spriteC;
+                    scene.simulatePointerMove(new PickingInfo(), { pointerId: 1, pointerType: "mouse" });
+                }
+            })
+        );
+        meshB.actionManager = new ActionManager(scene);
+        meshB.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => {
+                if (!detached) {
+                    detached = true;
+                    far3.detach();
+                }
+            })
+        );
+
+        frame();
+        expect(scene.getPointerOverSprite()).toBe(spriteA);
+
+        deliveredMoves.length = 0;
+        moveToSpriteCOnOut = true;
+        pickTargetSprite = null;
+        aimAtMesh = true;
+        frame();
+
+        expect(detached).toBe(true);
+        expect(spriteAOutCount).toBe(1);
+        expect(spriteCOverCount).toBe(1);
+        expect(scene.getPointerOverSprite()).toBe(spriteC);
+        expect(deliveredMoves).toEqual([1]);
+
         end();
         scene.onPointerObservable.remove(moveObserver);
         far.dispose();
         far2.dispose();
+        far3.dispose();
+        meshB.dispose();
+        spriteManager.dispose();
+    });
+
+    it("retires the previous sprite hover when a mesh pointer-over detach sends a same-ID move consumed by a fullscreen GUI control", async () => {
+        const spriteManager = new SpriteManager("xrGuiSupersededSprites", "", 1, 64, scene);
+        await vi.waitUntil(() => (spriteManager.spriteRenderer as any)._shadersLoaded === true);
+        (scene as any)._registerTransientComponents();
+        const spriteA = new Sprite("spriteA", spriteManager);
+        spriteA.actionManager = new ActionManager(scene);
+
+        let spriteAOutCount = 0;
+        spriteA.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                spriteAOutCount++;
+            })
+        );
+
+        const meshB = MeshBuilder.CreateBox("meshBGui", { size: 2 }, scene);
+        meshB.position.set(5, 0, 0);
+        meshB.isPickable = true;
+        meshB.computeWorldMatrix(true);
+        meshB.actionManager = new ActionManager(scene);
+
+        const { end } = await startSession();
+        const { input } = createInput("sprite-to-mesh-gui-input");
+        let aimAtMesh = false;
+        input.getWorldPointerRayToRef = (ray: Ray) => {
+            if (aimAtMesh) {
+                ray.origin.set(5, 0, -5);
+                ray.direction.set(0, 0, 1);
+                ray.length = 100;
+            } else {
+                ray.origin.set(0, 50, -5);
+                ray.direction.set(0, 1, 0);
+                ray.length = 100;
+            }
+        };
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const xrPointerId: number = (far as any)._controllers["sprite-to-mesh-gui-input"].id;
+
+        vi.spyOn(scene, "pickSprite").mockImplementation(() => {
+            const pick = new PickingInfo();
+            if (!aimAtMesh) {
+                pick.hit = true;
+                pick.pickedSprite = spriteA;
+            }
+            return pick;
+        });
+
+        // Simulate a fullscreen GUI control that consumes the replacement same-ID move via onPrePointerObservable
+        // (marking the outer aborted XR move superseded without touching sprite hover) and listens for simulated pointer-out.
+        let consumeReplacementGuiMove = false;
+        let guiHoveredPointerId: number | null = null;
+        let guiHoverGeneration = -1;
+        let guiOutCount = 0;
+        const guiPreObserver = scene.onPrePointerObservable.add((pi) => {
+            if (consumeReplacementGuiMove && pi.type === PointerEventTypes.POINTERMOVE && pi.event.pointerId === xrPointerId) {
+                consumeReplacementGuiMove = false;
+                guiHoveredPointerId = xrPointerId;
+                guiHoverGeneration = (scene._inputManager as any)._hoverGeneration;
+                scene._inputManager._claimSimulatedHover(xrPointerId);
+                pi.skipOnPointerObservable = true;
+            }
+        });
+        const guiOutObserver = (scene._inputManager as any)._onSimulatedPointerOutObservable.add((pid: number, state: any) => {
+            if (pid === guiHoveredPointerId && (typeof state?.userInfo !== "number" || guiHoverGeneration < state.userInfo)) {
+                guiHoveredPointerId = null;
+                guiOutCount++;
+            }
+        });
+
+        let detached = false;
+        meshB.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => {
+                if (!detached) {
+                    detached = true;
+                    far.detach();
+                    consumeReplacementGuiMove = true;
+                    scene.simulatePointerMove(new PickingInfo(), { pointerId: xrPointerId, pointerType: "mouse" });
+                }
+            })
+        );
+
+        // Frame 1: tracked far pointer hovers sprite A.
+        frame();
+        expect(scene.getPointerOverSprite()).toBe(spriteA);
+        expect(spriteAOutCount).toBe(0);
+
+        const deliveredMoves: number[] = [];
+        const moveObserver = scene.onPointerObservable.add((pi) => {
+            deliveredMoves.push((pi.event as IPointerEvent).pointerId);
+        }, PointerEventTypes.POINTERMOVE);
+
+        // Frame 2: tracked far pointer hits mesh B, detaches, and dispatches a same-ID move consumed by fullscreen GUI.
+        aimAtMesh = true;
+        frame();
+
+        expect(detached).toBe(true);
+        expect(spriteAOutCount).toBe(1);
+        expect(scene.getPointerOverSprite()).toBeNull();
+        expect(deliveredMoves).toEqual([]);
+        expect(guiHoveredPointerId).toBe(xrPointerId);
+        expect(guiOutCount).toBe(0);
+
+        scene.onPrePointerObservable.remove(guiPreObserver);
+        (scene._inputManager as any)._onSimulatedPointerOutObservable.remove(guiOutObserver);
+        scene.onPointerObservable.remove(moveObserver);
+        end();
+        far.dispose();
+        meshB.dispose();
+        spriteManager.dispose();
+    });
+
+    it("leaves a mouse-established sprite hover intact when an XR controller's first move hits a mesh and detaches", async () => {
+        const spriteManager = new SpriteManager("xrMixedInputSprites", "", 1, 64, scene);
+        await vi.waitUntil(() => (spriteManager.spriteRenderer as any)._shadersLoaded === true);
+        (scene as any)._registerTransientComponents();
+        const spriteA = new Sprite("spriteA", spriteManager);
+        spriteA.actionManager = new ActionManager(scene);
+
+        let spriteAOutCount = 0;
+        spriteA.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                spriteAOutCount++;
+            })
+        );
+
+        const meshB = MeshBuilder.CreateBox("meshBMixed", { size: 2 }, scene);
+        meshB.position.set(5, 0, 0);
+        meshB.isPickable = true;
+        meshB.computeWorldMatrix(true);
+        meshB.actionManager = new ActionManager(scene);
+
+        const { end } = await startSession();
+        const { input } = createInput("mixed-input-xr");
+        input.getWorldPointerRayToRef = (ray: Ray) => {
+            ray.origin.set(5, 0, -5);
+            ray.direction.set(0, 0, 1);
+            ray.length = 100;
+        };
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+
+        vi.spyOn(scene, "pickSprite").mockImplementation(() => {
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.pickedSprite = spriteA;
+            return pick;
+        });
+
+        // Mouse (pointerId 1) establishes hover on sprite A.
+        scene.simulatePointerMove(new PickingInfo(), { pointerId: 1, pointerType: "mouse" });
+        expect(scene.getPointerOverSprite()).toBe(spriteA);
+        expect(spriteAOutCount).toBe(0);
+
+        let detached = false;
+        meshB.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => {
+                if (!detached) {
+                    detached = true;
+                    far.detach();
+                }
+            })
+        );
+
+        const deliveredMoves: number[] = [];
+        const moveObserver = scene.onPointerObservable.add((pi) => {
+            deliveredMoves.push((pi.event as IPointerEvent).pointerId);
+        }, PointerEventTypes.POINTERMOVE);
+
+        // Far controller's first move hits mesh B and detaches during mesh pointer-over:
+        // the aborted XR move must not retire the mouse's hover on sprite A.
+        frame();
+
+        expect(detached).toBe(true);
+        expect(spriteAOutCount).toBe(0);
+        expect(scene.getPointerOverSprite()).toBe(spriteA);
+        expect(deliveredMoves).toEqual([]);
+
+        scene.onPointerObservable.remove(moveObserver);
+        end();
+        far.dispose();
         meshB.dispose();
         spriteManager.dispose();
     });

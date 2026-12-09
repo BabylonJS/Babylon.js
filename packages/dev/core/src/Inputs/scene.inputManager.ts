@@ -143,8 +143,20 @@ export class InputManager {
         startGeneration: number;
     }> = [];
     private _activeMoveDepth = 0;
+    private _activeMovePointerId: Nullable<number> = null;
     private _hoverGeneration = 0;
     private _spriteHoverGeneration = 0;
+    private _spriteHoverPointerId: Nullable<number> = null;
+
+    /**
+     * Records a change to the scene's hovered sprite and captures the active pointer move that established it, if any.
+     * @param sprite defines the newly hovered sprite, or null when cleared
+     * @internal
+     */
+    public _onPointerOverSpriteChanged(sprite: Nullable<unknown>): void {
+        this._spriteHoverGeneration++;
+        this._spriteHoverPointerId = sprite ? this._activeMovePointerId : null;
+    }
     /**
      * Notified with a pointer id when a simulated pointer leaves whatever it hovers without moving onto anything (see
      * _simulatePointerOut): every hover owner other than the scene (a utility layer, a GUI) forgets that pointer's hover.
@@ -280,20 +292,23 @@ export class InputManager {
             }
         }
 
-        const spriteBeforeMeshEnter = pickResult?.pickedMesh && scene.getPointerOverSprite ? scene.getPointerOverSprite() : null;
+        const spriteBeforeMeshEnter = pickResult?.pickedMesh && scene._retirePointerOverSprite ? scene.getPointerOverSprite() : null;
         const spriteHoverGenerationBeforeMeshEnter = this._spriteHoverGeneration;
+        const spriteHoverPointerIdBeforeMeshEnter = this._spriteHoverPointerId;
 
         this._setCursorAndPointerOverMesh(pickResult, evt, scene);
         if (activeMoveSlot?.aborted) {
-            // Mesh entry would have retired any prior sprite hover in _pointerMoveStage; preserve that cleanup without
-            // delivering the aborted move or clearing a replacement sprite hover installed during mesh enter.
+            // Mesh entry would have retired any prior sprite hover in _pointerMoveStage; preserve that cleanup only when
+            // this aborting pointer established the sprite hover and it was not replaced during mesh enter, clearing the
+            // hover before notifying its out action so nested moves cannot re-fire out or have their hover overwritten.
             if (
                 spriteBeforeMeshEnter &&
-                !activeMoveSlot.superseded &&
+                spriteHoverPointerIdBeforeMeshEnter !== null &&
+                spriteHoverPointerIdBeforeMeshEnter === evt.pointerId &&
                 this._spriteHoverGeneration === spriteHoverGenerationBeforeMeshEnter &&
                 scene.getPointerOverSprite?.() === spriteBeforeMeshEnter
             ) {
-                scene.setPointerOverSprite?.(null);
+                scene._retirePointerOverSprite?.(spriteBeforeMeshEnter);
             }
             return;
         }
@@ -303,9 +318,12 @@ export class InputManager {
             // Therefore, we need to force a pick to update the pickResult
             pickResult = pickResult || this._pickMove(evt);
             const isMeshPicked = pickResult?.pickedMesh ? true : false;
-            pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, isMeshPicked, canvas);
-            if (pickResult?.pickedSprite) {
-                this._spriteHoverGeneration++;
+            const previousActiveMovePointerId = this._activeMovePointerId;
+            this._activeMovePointerId = evt.pointerId ?? null;
+            try {
+                pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, isMeshPicked, canvas);
+            } finally {
+                this._activeMovePointerId = previousActiveMovePointerId;
             }
             if (activeMoveSlot?.aborted) {
                 return;
