@@ -153,6 +153,23 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
                 isDirty = true;
                 onChanged.notifyObservers();
             },
+            addFile: (path, content = "") => {
+                document = { ...document, files: { ...document.files, [path]: content } };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
+            renameFile: (path, nextPath) => {
+                const files = Object.fromEntries(Object.entries(document.files).map(([file, content]) => [file === path ? nextPath : file, content]));
+                document = { ...document, entry: document.entry === path ? nextPath : document.entry, files };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
+            removeFile: (path) => {
+                const files = Object.fromEntries(Object.entries(document.files).filter(([file]) => file !== path));
+                document = { ...document, entry: document.entry === path ? Object.keys(files)[0] : document.entry, files };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
             setMetadata: (partial) => {
                 metadata = { ...metadata, ...partial };
                 isDirty = true;

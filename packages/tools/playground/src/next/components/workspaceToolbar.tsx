@@ -16,20 +16,7 @@ import {
     mergeClasses,
     tokens,
 } from "@fluentui/react-components";
-import {
-    AddRegular,
-    CodeRegular,
-    FullScreenMaximizeRegular,
-    FullScreenMinimizeRegular,
-    LayoutColumnTwoRegular,
-    MoreHorizontalRegular,
-    OpenRegular,
-    PlayRegular,
-    SaveRegular,
-    ShareRegular,
-    StopRegular,
-    WindowDevToolsRegular,
-} from "@fluentui/react-icons";
+import { AddRegular, CodeRegular, MoreHorizontalRegular, OpenRegular, PlayRegular, SaveRegular, ShareRegular, StopRegular, WindowDevToolsRegular } from "@fluentui/react-icons";
 
 import { BabylonLogo } from "shared-ui-components/fluent/icons";
 import { Button } from "shared-ui-components/fluent/primitives/button";
@@ -40,7 +27,7 @@ import { useObservableState } from "shared-ui-components/modularTool/hooks/obser
 
 import { type IDocumentService, type IRunService } from "../contracts/services";
 import { type WorkspaceActions } from "../shell/workspaceActions";
-import { type IWorkspaceController, type WorkspaceView, NarrowWorkspaceQuery } from "./workspace";
+import { type IWorkspaceController, NarrowWorkspaceQuery } from "./workspace";
 
 type WorkspaceIdentityProps = {
     documentService: IDocumentService;
@@ -96,13 +83,10 @@ const useStyles = makeStyles({
         alignItems: "center",
         gap: tokens.spacingHorizontalXXS,
     },
-    splitToggle: {
-        [NarrowStylesMediaQuery]: {
-            display: "none",
-        },
-    },
     viewControls: {
+        display: "none",
         [NarrowStylesMediaQuery]: {
+            display: "flex",
             "& button[aria-pressed='true']": {
                 borderBottom: `${tokens.strokeWidthThick} solid ${tokens.colorBrandStroke1}`,
             },
@@ -129,6 +113,11 @@ const useStyles = makeStyles({
         display: "none",
         [CompactActionsMediaQuery]: {
             display: "flex",
+        },
+    },
+    classicLink: {
+        [NarrowStylesMediaQuery]: {
+            display: "none",
         },
     },
 });
@@ -169,14 +158,17 @@ export const CurrentPlaygroundLink: FunctionComponent<WorkspaceIdentityProps> = 
     // Classic splits the raw query and inserts the ref as a replacement string in a CDN URL.
     const snapshotQuery = snapshot ? `?snapshot=${snapshot.replace(/%(?![\da-f]{2})|[=$&#?\\]/gi, encodeURIComponent)}` : "";
 
+    const classes = useStyles();
     return (
-        <Link
-            url={`${CurrentPlaygroundUrl}${snapshotQuery}${savedHash}`}
-            target={savedHash ? "new" : "current"}
-            size="small"
-            value="Classic"
-            title={savedHash ? "Open the saved revision in a new tab (local edits stay in the preview)" : "Open the current Playground"}
-        />
+        <div className={classes.classicLink}>
+            <Link
+                url={`${CurrentPlaygroundUrl}${snapshotQuery}${savedHash}`}
+                target={savedHash ? "new" : "current"}
+                size="small"
+                value="Classic"
+                title={savedHash ? "Open the saved revision in a new tab (local edits stay in the preview)" : "Open the current Playground"}
+            />
+        </div>
     );
 };
 
@@ -333,69 +325,26 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
 export const WorkspaceViewControls: FunctionComponent<WorkspaceViewControlsProps> = (props) => {
     const { controller } = props;
     const classes = useStyles();
-    const view = useObservableState(
-        useCallback(() => controller.view, [controller]),
-        controller.onChanged
-    );
     const narrowView = useObservableState(
         useCallback(() => controller.narrowView, [controller]),
         controller.onChanged
     );
-    const isFullscreen = useObservableState(
-        useCallback(() => controller.isFullscreen, [controller]),
-        controller.onChanged
-    );
-    const canFullscreen = useObservableState(
-        useCallback(() => controller.canFullscreen, [controller]),
-        controller.onChanged
-    );
-    const isNarrow = useObservableState(
-        useCallback(() => controller.isNarrow, [controller]),
-        controller.onChanged
-    );
 
-    const setView = (nextView: WorkspaceView, checked: boolean) => {
-        if (!checked) {
-            return;
-        }
-        if (isNarrow && nextView !== "split") {
+    const setView = (nextView: "code" | "scene", checked: boolean) => {
+        if (checked) {
             controller.setNarrowView(nextView);
-        } else {
-            controller.setView(nextView);
         }
     };
 
     return (
         <div className={mergeClasses(classes.controls, classes.viewControls)} role="group" aria-label="Workspace view">
-            <div className={classes.splitToggle}>
-                <ToggleButton
-                    title="Split code and preview"
-                    appearance="transparent"
-                    checkedIcon={LayoutColumnTwoRegular}
-                    value={view === "split"}
-                    onChange={(checked) => setView("split", checked)}
-                />
-            </div>
+            <ToggleButton title="Code view" appearance="transparent" checkedIcon={CodeRegular} value={narrowView === "code"} onChange={(checked) => setView("code", checked)} />
             <ToggleButton
-                title="Code view"
-                appearance="transparent"
-                checkedIcon={CodeRegular}
-                value={isNarrow ? narrowView === "code" : view === "code"}
-                onChange={(checked) => setView("code", checked)}
-            />
-            <ToggleButton
-                title="Preview view"
+                title="Scene view"
                 appearance="transparent"
                 checkedIcon={WindowDevToolsRegular}
-                value={isNarrow ? narrowView === "preview" : view === "preview"}
-                onChange={(checked) => setView("preview", checked)}
-            />
-            <Button
-                title={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
-                appearance="transparent"
-                icon={isFullscreen ? FullScreenMinimizeRegular : FullScreenMaximizeRegular}
-                disabled={!canFullscreen}
-                onClick={async () => await controller.toggleFullscreenAsync()}
+                value={narrowView === "scene"}
+                onChange={(checked) => setView("scene", checked)}
             />
         </div>
     );

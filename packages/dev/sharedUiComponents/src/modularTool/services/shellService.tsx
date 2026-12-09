@@ -211,6 +211,13 @@ export type SidePaneDefinition = {
      * user to lose the complex visual state when switching between tabs.
      */
     keepMounted?: boolean;
+
+    /**
+     * Whether the pane's containing side pane can be moved to a child window.
+     * Defaults to true. If any pane in a side pane container disables undocking, the container
+     * remains docked because top and bottom panes move together.
+     */
+    allowUndock?: boolean;
 };
 
 type RegisteredSidePane = {
@@ -226,6 +233,17 @@ type SidePaneContainer = {
     collapse(): void;
     expand(): void;
 };
+
+/**
+ * Returns whether a side pane container can be moved to a child window.
+ * A container moves all of its top and bottom panes together, so one restrictive pane keeps the
+ * complete container docked.
+ * @param sidePanes The panes currently hosted by one side pane container.
+ * @returns True when every pane permits undocking.
+ */
+export function _CanUndockSidePaneContainer(sidePanes: readonly Readonly<SidePaneDefinition>[]): boolean {
+    return sidePanes.every((entry) => entry.allowUndock !== false);
+}
 
 /**
  * Describes content that can be added to the shell's central area (between the side panes and toolbars - e.g. the main content).
@@ -815,6 +833,7 @@ function usePane(
     const currentSidePanes = useMemo(() => sidePanes.filter((entry) => entry.horizontalLocation === location), [sidePanes, location]);
     const topPanes = useMemo(() => currentSidePanes.filter((entry) => entry.verticalLocation === "top"), [currentSidePanes]);
     const bottomPanes = useMemo(() => currentSidePanes.filter((entry) => entry.verticalLocation === "bottom"), [currentSidePanes]);
+    const allowUndock = _CanUndockSidePaneContainer(currentSidePanes);
 
     const getValidDockOperations = useCallback(
         (verticalLocation: VerticalLocation) => {
@@ -880,7 +899,7 @@ function usePane(
         (undocked: boolean) => {
             if (!undocked) {
                 childWindow.current?.close();
-            } else {
+            } else if (allowUndock) {
                 const paneContainer = paneContainerRef.current;
                 if (!paneContainer) {
                     // It shouldn't be possible to get here and have this ref be null, but just in case,
@@ -905,14 +924,29 @@ function usePane(
                 }
             }
         },
-        [childWindow, location]
+        [allowUndock, childWindow, location]
     );
 
     const expandCollapseButton = useMemo(() => {
         const expandCollapseIcon =
             location === "left" ? collapsed ? <PanelLeftExpandRegular /> : <PanelLeftContractRegular /> : collapsed ? <PanelRightExpandRegular /> : <PanelRightContractRegular />;
 
-        return (
+        const button = (
+            <Tooltip content={collapsed ? "Show Side Pane" : "Hide Side Pane"}>
+                <Button
+                    className={mergeClasses(
+                        classes.paneCollapseButton,
+                        toolbarMode === "compact" ? (location === "left" ? classes.paneCollapseButtonWithRightBorder : classes.paneCollapseButtonWithLeftBorder) : undefined
+                    )}
+                    size="small"
+                    appearance="transparent"
+                    icon={expandCollapseIcon}
+                    onClick={onExpandCollapseClick}
+                />
+            </Tooltip>
+        );
+
+        return allowUndock ? (
             <Menu positioning="below-end">
                 <MenuTrigger disableButtonEnhancement={true}>
                     {(triggerProps) => (
@@ -943,8 +977,10 @@ function usePane(
                     </MenuList>
                 </MenuPopover>
             </Menu>
+        ) : (
+            button
         );
-    }, [collapsed, onExpandCollapseClick, location]);
+    }, [allowUndock, collapsed, onExpandCollapseClick, location, setUndocked, toolbarMode]);
 
     const createPaneTabList = useCallback(
         (
@@ -1108,6 +1144,12 @@ function usePane(
         }
     }, [childWindow, isChildWindowOpen, topPanes, bottomPanes]);
 
+    useEffect(() => {
+        if (isChildWindowOpen && !allowUndock) {
+            childWindow.current?.close();
+        }
+    }, [allowUndock, childWindow, isChildWindowOpen]);
+
     // This memoizes the pane itself, which may or may not include the tab list, depending on the toolbar mode.
     const corePane = useMemo(() => {
         return (
@@ -1224,11 +1266,15 @@ function usePane(
                     <div ref={paneContainerRef} className={classes.paneContainer}>
                         {(topPanes.length > 0 || bottomPanes.length > 0) && (
                             <div className={`${classes.pane} ${location === "left" ? classes.paneLeft : classes.paneRight}`}>
-                                <Collapse orientation="horizontal" visible={!collapsed}>
+                                <Collapse
+                                    orientation="horizontal"
+                                    visible={!collapsed}
+                                    unmountOnExit={!topPanes.some((pane) => pane.keepMounted) && !bottomPanes.some((pane) => pane.keepMounted)}
+                                >
                                     <div
                                         ref={composedHorizontalElementRef}
                                         className={classes.paneContainer}
-                                        style={{ width: `clamp(${minWidth}px, calc(${defaultWidth}px + var(${paneWidthAdjustCSSVar}, 0px)), 1000px)` }}
+                                        style={{ width: `min(100vw, clamp(${minWidth}px, calc(${defaultWidth}px + var(${paneWidthAdjustCSSVar}, 0px)), 1000px))` }}
                                     >
                                         {corePane}
                                     </div>

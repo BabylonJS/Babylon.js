@@ -1,10 +1,9 @@
-import { makeStyles, Tab, TabList, tokens } from "@fluentui/react-components";
+import { makeStyles, tokens } from "@fluentui/react-components";
 import { type FunctionComponent, useCallback, useEffect, useId, useRef } from "react";
 
 import { type IDisposable, type IObserver } from "core/index";
 import { RandomGUID } from "core/Misc/guid";
 import { Observable } from "core/Misc/observable";
-import { Collapse } from "shared-ui-components/fluent/primitives/collapse";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 import { useThemeMode } from "shared-ui-components/modularTool/hooks/themeHooks";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
@@ -13,6 +12,7 @@ import "monaco-editor/editor/editor.main";
 import * as monaco from "monaco-editor/editor/editor.api";
 
 import { ExtFromPath, MonacoLanguageFor } from "../../tools/monaco/utils/path";
+import { DocumentTabs } from "../components/documentTabs";
 import { type IDocumentService, type IEditorDiagnostic, type IEditorService, DocumentServiceIdentity, EditorServiceIdentity } from "../contracts/services";
 import { BabylonTypeEnvironment } from "./babylonTypeEnvironment";
 import { RegisterGlsl } from "./glsl";
@@ -26,15 +26,6 @@ const useStyles = makeStyles({
         minWidth: 0,
         minHeight: 0,
         backgroundColor: tokens.colorNeutralBackground1,
-    },
-    tabs: {
-        display: "flex",
-        flexShrink: 0,
-        gap: tokens.spacingHorizontalXXS,
-        padding: `${tokens.spacingVerticalXS} ${tokens.spacingHorizontalXS}`,
-        overflowX: "auto",
-        borderBottom: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
-        backgroundColor: tokens.colorNeutralBackground2,
     },
     editor: {
         flexGrow: 1,
@@ -59,22 +50,21 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
     const classes = useStyles();
     const editorHostRef = useRef<HTMLDivElement>(null);
     const { isDarkMode } = useThemeMode();
+    const typingStatus = useObservableState(
+        useCallback(() => service.typingStatus, [service]),
+        service.onTypingStatusChanged
+    );
+    const activeFile = useObservableState(
+        useCallback(() => service.activeFile, [service]),
+        service.onActiveFileChanged
+    );
     const files = Object.keys(
         useObservableState(
             useCallback(() => service.documentService.document.files, [service]),
             service.documentService.onChanged
         )
     );
-    const activeFile = useObservableState(
-        useCallback(() => service.activeFile, [service]),
-        service.onActiveFileChanged
-    );
-    const typingStatus = useObservableState(
-        useCallback(() => service.typingStatus, [service]),
-        service.onTypingStatusChanged
-    );
     const panelId = useId();
-    const hasTabs = files.length > 1;
     const activeTab = activeFile === undefined ? -1 : files.indexOf(activeFile);
 
     useEffect(() => {
@@ -91,25 +81,7 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
 
     return (
         <div className={classes.root} data-testid="playground-next-editor">
-            <Collapse visible={hasTabs}>
-                {/* Shared UI has no tab primitive, so use Fluent's accessible tab interaction directly. */}
-                <TabList
-                    className={classes.tabs}
-                    aria-label="Document files"
-                    selectedValue={activeFile}
-                    onTabSelect={(_event, data) => {
-                        if (typeof data.value === "string") {
-                            service.selectFile(data.value);
-                        }
-                    }}
-                >
-                    {files.map((file, index) => (
-                        <Tab key={file} id={`${panelId}-tab-${index}`} value={file} aria-controls={panelId}>
-                            {file}
-                        </Tab>
-                    ))}
-                </TabList>
-            </Collapse>
+            <DocumentTabs documentService={service.documentService} editorService={service} panelId={panelId} selectFile={(file) => service.selectFile(file)} />
             {typingStatus && (
                 <div className={classes.typingStatus} role="status">
                     {typingStatus}
@@ -117,10 +89,10 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
             )}
             <div
                 ref={editorHostRef}
-                className={classes.editor}
                 id={panelId}
-                role={hasTabs ? "tabpanel" : undefined}
-                aria-labelledby={hasTabs && activeTab >= 0 ? `${panelId}-tab-${activeTab}` : undefined}
+                className={classes.editor}
+                role="tabpanel"
+                aria-labelledby={activeTab >= 0 ? `${panelId}-tab-${activeTab}` : undefined}
                 data-testid="playground-next-monaco"
             />
         </div>

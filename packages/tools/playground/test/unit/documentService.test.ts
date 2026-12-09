@@ -25,6 +25,31 @@ function CreateStorage() {
 }
 
 describe("Playground preview document service", () => {
+    it("adds, renames, and removes authored files while keeping a valid entry", () => {
+        const service = CreateDocumentService();
+
+        service.addFile("helpers/math.js", "export const value = 1;");
+        service.renameFile("index.js", "scene.js");
+
+        expect(service.document.entry).toBe("scene.js");
+        expect(service.document.files).toMatchObject({ "scene.js": expect.any(String), "helpers/math.js": "export const value = 1;" });
+
+        service.removeFile("scene.js");
+        expect(service.document.entry).toBe("helpers/math.js");
+        expect(service.document.files).toEqual({ "helpers/math.js": "export const value = 1;" });
+        expect(() => service.removeFile("helpers/math.js")).toThrow("at least one file");
+        service.dispose();
+    });
+
+    it("rejects duplicate and non-project-relative file paths", () => {
+        const service = CreateDocumentService();
+
+        expect(() => service.addFile("../outside.js")).toThrow("project-relative");
+        expect(() => service.renameFile("index.js", "/scene.js")).toThrow("project-relative");
+        expect(() => service.addFile("index.js")).toThrow("already exists");
+        service.dispose();
+    });
+
     it("increments the generation only when a new document is installed, including a reload of the same snippet", async () => {
         const response = BuildPlaygroundDocumentEnvelope(CreateDefaultDocument("esm-module"));
         const fetchSnippet = vi.fn().mockResolvedValueOnce(response).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(response);

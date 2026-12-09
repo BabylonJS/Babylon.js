@@ -1,12 +1,16 @@
 import { type FunctionComponent } from "react";
 
+import { CodeRegular, ErrorCircleRegular, WindowDevToolsRegular } from "@fluentui/react-icons";
+
 import { type IDisposable } from "core/index";
 import { Observable } from "core/Misc/observable";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 import { type IShellService, ShellServiceIdentity } from "shared-ui-components/modularTool/services/shellService";
 import { type IToastService, ToastServiceIdentity } from "shared-ui-components/modularTool/services/toastService";
 
-import { type NarrowWorkspaceView, type IWorkspaceController, type WorkspaceView, NarrowWorkspaceQuery, Workspace } from "../components/workspace";
+import { RuntimeOutputPane } from "../components/runtimeOutputPane";
+import { ScenePane } from "../components/scenePane";
+import { type NarrowWorkspaceView, type IWorkspaceController, NarrowWorkspaceQuery, Workspace } from "../components/workspace";
 import { WorkspaceStatus } from "../components/workspaceStatus";
 import { CurrentPlaygroundLink, WorkspaceCommandBar, WorkspaceIdentity, WorkspaceViewControls } from "../components/workspaceToolbar";
 import {
@@ -35,67 +39,50 @@ export const MakeWorkspaceServiceDefinition = (
     consumes: [ShellServiceIdentity, DocumentServiceIdentity, EditorServiceIdentity, ResolverServiceIdentity, RunServiceIdentity, ToastServiceIdentity],
     factory: (shellService, documentService, editorService, resolverService, runService, toastService) => {
         const onChanged = new Observable<void>();
-        let view: WorkspaceView = "split";
         let narrowView: NarrowWorkspaceView = "code";
         const fullscreenDocument = root.ownerDocument;
-        // Fluent menus portal to the document body rather than the Playground root.
-        const fullscreenTarget = fullscreenDocument.documentElement;
         const narrowQuery = fullscreenDocument.defaultView?.matchMedia(NarrowWorkspaceQuery);
         const actions = MakeWorkspaceActions(fullscreenDocument, documentService, resolverService, runService, toastService, availability);
 
-        const notifyViewChanged = () => onChanged.notifyObservers();
-        fullscreenDocument.addEventListener("fullscreenchange", notifyViewChanged);
-        narrowQuery?.addEventListener("change", notifyViewChanged);
+        const synchronizeLayout = () => {
+            const container = shellService.rightSidePaneContainer;
+            if (!container) {
+                return;
+            }
+            if (narrowQuery?.matches && narrowView === "code") {
+                container.collapse();
+            } else {
+                container.expand();
+            }
+        };
+        const onNarrowChange = () => {
+            synchronizeLayout();
+            onChanged.notifyObservers();
+        };
+        narrowQuery?.addEventListener("change", onNarrowChange);
         const controller: IWorkspaceController = {
-            get view() {
-                return view;
-            },
             get narrowView() {
                 return narrowView;
             },
             get isNarrow() {
                 return narrowQuery?.matches ?? false;
             },
-            get isFullscreen() {
-                return fullscreenDocument.fullscreenElement === fullscreenTarget;
-            },
-            get canFullscreen() {
-                return fullscreenDocument.fullscreenEnabled;
-            },
             onChanged,
-            setView: (nextView) => {
-                if (view !== nextView) {
-                    view = nextView;
-                    onChanged.notifyObservers();
-                }
-            },
             setNarrowView: (nextView) => {
                 if (narrowView !== nextView) {
                     narrowView = nextView;
+                    synchronizeLayout();
                     onChanged.notifyObservers();
                 }
             },
-            toggleFullscreenAsync: async () => {
-                try {
-                    if (fullscreenDocument.fullscreenElement === fullscreenTarget) {
-                        await fullscreenDocument.exitFullscreen();
-                    } else {
-                        await fullscreenTarget.requestFullscreen();
-                    }
-                } catch (error) {
-                    toastService.showToast(`Could not change fullscreen mode: ${error instanceof Error ? error.message : String(error)}`, { intent: "error" });
-                }
-            },
+            synchronizeLayout,
         };
 
-        const workspaceContent: FunctionComponent = () => (
-            <Workspace
-                editorService={editorService}
-                runService={runService}
-                controller={controller}
-                footer={<WorkspaceStatus actions={actions} documentService={documentService} runService={runService} />}
-            />
-        );
+        const workspaceContent: FunctionComponent = () => <Workspace editorService={editorService} controller={controller} />;
+        const sceneContent: FunctionComponent = () => <ScenePane actions={actions} runService={runService} />;
+        const consoleContent: FunctionComponent = () => <RuntimeOutputPane editorService={editorService} runService={runService} mode="console" />;
+        const problemsContent: FunctionComponent = () => <RuntimeOutputPane editorService={editorService} runService={runService} mode="problems" />;
+        const statusContent: FunctionComponent = () => <WorkspaceStatus actions={actions} documentService={documentService} runService={runService} />;
         const identityContent: FunctionComponent = () => <WorkspaceIdentity documentService={documentService} />;
         const currentPlaygroundContent: FunctionComponent = () => <CurrentPlaygroundLink documentService={documentService} />;
         const commandBarContent: FunctionComponent = () => <WorkspaceCommandBar actions={actions} documentService={documentService} runService={runService} />;
@@ -105,6 +92,40 @@ export const MakeWorkspaceServiceDefinition = (
             shellService.addCentralContent({
                 key: "PlaygroundWorkspace",
                 component: workspaceContent,
+            }),
+            shellService.addSidePane({
+                key: "PlaygroundScene",
+                title: "Scene",
+                icon: WindowDevToolsRegular,
+                content: sceneContent,
+                horizontalLocation: "right",
+                verticalLocation: "top",
+                order: -100,
+                teachingMoment: false,
+                keepMounted: true,
+                allowUndock: false,
+            }),
+            shellService.addSidePane({
+                key: "PlaygroundConsole",
+                title: "Console",
+                icon: CodeRegular,
+                content: consoleContent,
+                horizontalLocation: "right",
+                verticalLocation: "bottom",
+                order: -100,
+                teachingMoment: false,
+                keepMounted: true,
+            }),
+            shellService.addSidePane({
+                key: "PlaygroundProblems",
+                title: "Problems",
+                icon: ErrorCircleRegular,
+                content: problemsContent,
+                horizontalLocation: "right",
+                verticalLocation: "bottom",
+                order: -90,
+                teachingMoment: false,
+                keepMounted: true,
             }),
             shellService.addToolbarItem({
                 key: "CurrentPlayground",
@@ -138,13 +159,19 @@ export const MakeWorkspaceServiceDefinition = (
                 teachingMoment: false,
                 component: viewControlsContent,
             }),
+            shellService.addToolbarItem({
+                key: "PlaygroundStatus",
+                horizontalLocation: "left",
+                verticalLocation: "bottom",
+                order: -1000,
+                teachingMoment: false,
+                component: statusContent,
+            }),
         ];
-
         return {
             dispose: () => {
                 actions.dispose();
-                fullscreenDocument.removeEventListener("fullscreenchange", notifyViewChanged);
-                narrowQuery?.removeEventListener("change", notifyViewChanged);
+                narrowQuery?.removeEventListener("change", onNarrowChange);
                 onChanged.clear();
                 for (const registration of registrations) {
                     registration.dispose();

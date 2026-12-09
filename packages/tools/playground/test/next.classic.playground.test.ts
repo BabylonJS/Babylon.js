@@ -13,7 +13,7 @@ test("classic Playground renders the default scene", async ({ page }) => {
     expect(root).toMatchObject({ x: 0, y: 0, width: page.viewportSize()!.width, height: page.viewportSize()!.height });
 
     await page.getByRole("button", { name: "Run" }).click();
-    await expect(page.getByText("Running", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("playground-next-scene-pane").getByText("Running", { exact: true })).toBeVisible({ timeout: 30_000 });
     await expect(page.locator("[data-testid='playground-next-preview-host'] iframe")).toHaveCount(1);
     const canvas = page.frameLocator("[data-testid='playground-next-preview-host'] iframe").locator("canvas");
     await expect

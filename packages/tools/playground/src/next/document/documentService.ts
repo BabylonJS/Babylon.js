@@ -31,6 +31,14 @@ function NewMetadata(): IDocumentMetadata {
     return { name: "", description: "", tags: "" };
 }
 
+function ValidateFilePath(path: string): string {
+    const normalized = path.trim().replaceAll("\\", "/");
+    if (!normalized || normalized.startsWith("/") || normalized.endsWith("/") || normalized.split("/").some((segment) => !segment || segment === "." || segment === "..")) {
+        throw new Error("Use a non-empty project-relative file path.");
+    }
+    return normalized;
+}
+
 function LegacyBackend(engine: string | undefined): BackendPreference {
     switch (engine) {
         case "WebGL":
@@ -350,6 +358,45 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                 return;
             }
             document = { ...document, files: { ...document.files, [path]: content } };
+            trackFile(path);
+            markEdited();
+        },
+        addFile(path, content = "") {
+            const normalized = ValidateFilePath(path);
+            if (Object.prototype.hasOwnProperty.call(document.files, normalized)) {
+                throw new Error(`The file "${normalized}" already exists.`);
+            }
+            document = { ...document, files: { ...document.files, [normalized]: content } };
+            trackFile(normalized);
+            markEdited();
+        },
+        renameFile(path, nextPath) {
+            if (!Object.prototype.hasOwnProperty.call(document.files, path)) {
+                throw new Error(`The file "${path}" does not exist.`);
+            }
+            const normalized = ValidateFilePath(nextPath);
+            if (normalized === path) {
+                return;
+            }
+            if (Object.prototype.hasOwnProperty.call(document.files, normalized)) {
+                throw new Error(`The file "${normalized}" already exists.`);
+            }
+            const files = Object.fromEntries(Object.entries(document.files).map(([file, content]) => [file === path ? normalized : file, content]));
+            document = { ...document, entry: document.entry === path ? normalized : document.entry, files };
+            trackFile(path);
+            trackFile(normalized);
+            markEdited();
+        },
+        removeFile(path) {
+            if (!Object.prototype.hasOwnProperty.call(document.files, path)) {
+                return;
+            }
+            if (Object.keys(document.files).length === 1) {
+                throw new Error("A Playground document must contain at least one file.");
+            }
+            const files = Object.fromEntries(Object.entries(document.files).filter(([file]) => file !== path));
+            const entry = document.entry === path ? Object.keys(files)[0]! : document.entry;
+            document = { ...document, entry, files };
             trackFile(path);
             markEdited();
         },

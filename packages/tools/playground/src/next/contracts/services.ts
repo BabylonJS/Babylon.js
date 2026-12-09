@@ -48,6 +48,12 @@ export interface IDocumentService extends IService<typeof DocumentServiceIdentit
     loadSnippetAsync(id: string, options?: { discardUnsavedChanges?: boolean }): Promise<void>;
     /** Replaces one file's content. */
     setFileContent(path: string, content: string): void;
+    /** Adds a new authored file. */
+    addFile(path: string, content?: string): void;
+    /** Renames an authored file and updates the entry path when needed. */
+    renameFile(path: string, nextPath: string): void;
+    /** Removes an authored file. The last file cannot be removed. */
+    removeFile(path: string): void;
     /** Updates metadata. */
     setMetadata(metadata: Partial<IDocumentMetadata>): void;
     /** Saves a new revision of the current snippet (or a new snippet when unsaved). */

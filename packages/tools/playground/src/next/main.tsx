@@ -7,6 +7,7 @@ import { EditorServiceDefinition } from "./editor/editorService";
 import { MakeReadyServiceDefinition } from "./readyService";
 import { ResolverServiceDefinition } from "./resolve/resolverService";
 import { RunServiceDefinition } from "./runtime/adapters/classic/runServiceDefinition";
+import { NarrowWorkspaceQuery } from "./components/workspace";
 import { MakeWorkspaceServiceDefinition } from "./shell/workspaceService";
 
 const RootElement = document.getElementById("root")!;
@@ -24,5 +25,8 @@ MakeModularTool({
         MakeReadyServiceDefinition(RootElement),
     ],
     toolbarMode: "full",
+    rightPaneDefaultCollapsed: matchMedia(NarrowWorkspaceQuery).matches,
+    rightPaneDefaultWidth: 560,
+    rightPaneMinWidth: 320,
     showThemeSelector: true,
 });
