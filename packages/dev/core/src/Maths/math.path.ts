@@ -275,7 +275,9 @@ export class Arc2 {
         // Its sweep can be anything up to 360 degrees, so it is not the shorter way around.
         this.orientation = det < 0 ? Orientation.CW : Orientation.CCW;
         const sweep = this.orientation === Orientation.CW ? a1 - a3 : a3 - a1;
-        this.angle = Angle.FromDegrees(((sweep % 360) + 360) % 360);
+        // A second modulo rounds a very small positive sweep to zero (360 + epsilon == 360 in float64).
+        // Wrap only the negative case without a second remainder.
+        this.angle = Angle.FromDegrees(sweep < 0 ? sweep + 360 : sweep);
     }
 }
 

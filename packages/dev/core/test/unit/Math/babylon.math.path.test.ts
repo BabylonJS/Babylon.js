@@ -172,4 +172,14 @@ describe("Arc2", () => {
         expect(points[27].x).toBeCloseTo(end.x, 10);
         expect(points[27].y).toBeCloseTo(end.y, 10);
     });
+
+    it("samples a nearly-straight arc (subnormal sweep) without collapsing to a point", () => {
+        // Three nearly collinear points going straight up. The circumradius is huge and the sweep
+        // angle is tiny (< 1e-14 degrees). The double-modulo form ((sweep + 360) % 360) rounds
+        // 360 + epsilon to 360 in float64 and then takes 360 % 360 = 0, collapsing the arc.
+        const e = 2 ** -60;
+        const points = new Path2(0, 0).addArcTo(-e, 1, -3 * e, 2, 2).getPoints();
+        expect(points[1].y).toBeGreaterThan(0.5);
+        expect(points[2].y).toBeGreaterThan(1.5);
+    });
 });
