@@ -203,8 +203,10 @@ export class Playground extends React.Component<
             return (
                 <>
                     <MonacoComponent globalState={this._globalState} className="hidden" refObject={this._monacoRef} />
-                    <div className="canvasZone" id="pg-root-full">
-                        <RenderingComponent globalState={this._globalState} />
+                    <div id="pg-root-full">
+                        <div className="canvasZone" id="canvasZone">
+                            <RenderingComponent globalState={this._globalState} />
+                        </div>
                         <ErrorDisplayComponent globalState={this._globalState} />
                         <WaitRingComponent globalState={this._globalState} />
                     </div>
@@ -222,8 +224,10 @@ export class Playground extends React.Component<
             return (
                 <>
                     <MonacoComponent globalState={this._globalState} className="hidden" refObject={this._monacoRef} />
-                    <div className="canvasZone" id="pg-root-frame">
-                        <RenderingComponent globalState={this._globalState} />
+                    <div id="pg-root-frame">
+                        <div className="canvasZone" id="canvasZone">
+                            <RenderingComponent globalState={this._globalState} />
+                        </div>
                         <FooterComponent globalState={this._globalState} />
                         <ErrorDisplayComponent globalState={this._globalState} />
                         <WaitRingComponent globalState={this._globalState} />

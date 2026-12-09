@@ -1553,6 +1553,7 @@ export class ThinEngine extends AbstractEngine {
         const program = (pipelineContext as WebGLPipelineContext).program!;
 
         const uniformLocation = this._gl.getUniformBlockIndex(program, blockName);
+        (pipelineContext as WebGLPipelineContext)._setUniformBlockIndex(blockName, uniformLocation);
 
         this._gl.uniformBlockBinding(program, uniformLocation, index);
     }

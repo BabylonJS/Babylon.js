@@ -382,7 +382,7 @@ export class Path2 {
             return res;
         };
         const startPoint = this._points[this._points.length - 1];
-        for (let i = 0; i <= numberOfSegments; i++) {
+        for (let i = 1; i <= numberOfSegments; i++) {
             const step = i / numberOfSegments;
             const x = equation(step, startPoint.x, controlX, endX);
             const y = equation(step, startPoint.y, controlY, endY);
@@ -420,7 +420,7 @@ export class Path2 {
             return res;
         };
         const startPoint = this._points[this._points.length - 1];
-        for (let i = 0; i <= numberOfSegments; i++) {
+        for (let i = 1; i <= numberOfSegments; i++) {
             const step = i / numberOfSegments;
             const x = equation(step, startPoint.x, originTangentX, destinationTangentX, endX);
             const y = equation(step, startPoint.y, originTangentY, destinationTangentY, endY);

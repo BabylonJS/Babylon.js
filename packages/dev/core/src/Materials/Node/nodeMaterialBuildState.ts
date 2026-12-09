@@ -857,6 +857,9 @@ export class NodeMaterialBuildState {
             if (output.type === NodeMaterialBlockConnectionPointTypes.Color3 || output.type === NodeMaterialBlockConnectionPointTypes.Vector3) {
                 return `toLinearSpaceVec3(${output.associatedVariableName})`;
             }
+            if (output.type === NodeMaterialBlockConnectionPointTypes.Color4 || output.type === NodeMaterialBlockConnectionPointTypes.Vector4) {
+                return `toLinearSpaceVec4(${output.associatedVariableName})`;
+            }
 
             return `toLinearSpace(${output.associatedVariableName})`;
         }

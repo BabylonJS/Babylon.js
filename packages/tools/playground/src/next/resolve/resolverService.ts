@@ -1,9 +1,13 @@
 import { type IDisposable } from "core/index";
+import { init, parse } from "es-module-lexer";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 
 import { ResolverServiceIdentity, type DeepReadonly, type IExecutionSnapshot, type IPlaygroundDocument, type IResolverService, type IRunError } from "../contracts";
+import { CreateClassicSnapshot } from "../runtime/adapters/classic/classicSnapshot";
 import { ResolveDependenciesAsync, type IResolutionOptions, type PackageVersionResolver } from "./resolutionPolicy";
 import { CreateWorkerCompiler, type IModuleCompiler } from "./workerCompiler";
+
+const HistoricalAssetBaseUrl = "https://playground.babylonjs.com/";
 
 const ResolvePackageVersionAsync: PackageVersionResolver = async (packageName, signal) => {
     const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`, { signal });
@@ -49,6 +53,18 @@ export class ResolverService implements IResolverService, IDisposable {
             throw RunError("compile", error);
         }
 
+        if (document.runtime === "classic") {
+            await init;
+            const [imports, exports] = parse(compiled.modules[document.entry], document.entry);
+            if (Object.keys(compiled.modules).length !== 1 || imports.some(({ d }) => d < 0) || exports.length > 0) {
+                throw RunError("compile", {
+                    message: "Classic Playground execution does not support module imports or exports yet. Open this snippet in the existing Playground.",
+                    file: document.entry,
+                });
+            }
+            return CreateClassicSnapshot(document, compiled.modules[document.entry]);
+        }
+
         try {
             const resolved = await ResolveDependenciesAsync(document, compiled.modules, this._resolvePackageVersion, this._options, signal);
             signal?.throwIfAborted();
@@ -61,7 +77,7 @@ export class ResolverService implements IResolverService, IDisposable {
                 sourceMaps: compiled.sourceMaps,
                 importMap: resolved.importMap,
                 resolution: resolved.resolution,
-                assetBase: document.assetBase,
+                assetBase: new URL(document.assetBase ?? HistoricalAssetBaseUrl, globalThis.location?.href ?? HistoricalAssetBaseUrl).href,
             };
         } catch (error) {
             throw RunError("resolve", error);

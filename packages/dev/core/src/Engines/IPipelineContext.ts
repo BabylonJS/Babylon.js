@@ -41,6 +41,13 @@ export interface IPipelineContext {
     /** @internal */
     _handlesSpectorRebuildCallback?(onCompiled: (compiledObject: any) => void): void;
 
+    /**
+     * Gets whether the linked program has a uniform block as an active block: a block whose declaration is compiled out of the selected
+     * variant is not one. Pipeline contexts that cannot tell do not implement it
+     * @internal
+     */
+    _isUniformBlockActive?(blockName: string): boolean;
+
     /** @internal */
     _fillEffectInformation(
         effect: Effect,

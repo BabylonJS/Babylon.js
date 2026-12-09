@@ -23,6 +23,7 @@ import { type IWebRequest } from "../Misc/interfaces/iWebRequest";
 import { type IFileRequest } from "../Misc/fileRequest";
 import { type Texture } from "../Materials/Textures/texture.pure";
 import { type LoadFileError } from "../Misc/fileTools.pure";
+import { GetExtensionFromUrl } from "../Misc/urlTools";
 import { type _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
 import { type IPipelineContext } from "./IPipelineContext";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
@@ -725,7 +726,7 @@ export abstract class AbstractEngine {
                 continue;
             }
 
-            if (effect._shaderSourceLoadFailed && !effect._hasUsableSources) {
+            if (effect._loadError && !effect._hasUsableSources) {
                 // No sources to compile: the effect keeps the error of the shader file that failed to load
                 continue;
             }
@@ -1850,7 +1851,18 @@ export abstract class AbstractEngine {
             extension = extension.split("?")[0];
         }
 
-        const loaderPromise = AbstractEngine.GetCompatibleTextureLoader(extension, mimeType);
+        let loaderPromise = AbstractEngine.GetCompatibleTextureLoader(extension, mimeType);
+
+        // a dot in the query string (e.g. "texture.ktx2?v=1.2") hides the extension of the path
+        if (!loaderPromise && !forcedExtension) {
+            const pathExtension = GetExtensionFromUrl(url);
+            if (pathExtension !== extension) {
+                loaderPromise = AbstractEngine.GetCompatibleTextureLoader(pathExtension, mimeType);
+                if (loaderPromise) {
+                    extension = pathExtension;
+                }
+            }
+        }
 
         if (scene) {
             scene.addPendingData(texture);
@@ -2238,14 +2250,14 @@ export abstract class AbstractEngine {
      */
     // Not mixed with Version for tooling purpose.
     public static get NpmPackage(): string {
-        return "babylonjs@9.38.1";
+        return "babylonjs@9.39.0";
     }
 
     /**
      * Returns the current version of the framework
      */
     public static get Version(): string {
-        return "9.38.1";
+        return "9.39.0";
     }
 
     /**
