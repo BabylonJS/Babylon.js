@@ -14,7 +14,7 @@ export class SaveManager {
      */
     public constructor(public globalState: GlobalState) {
         globalState.onSaveRequiredObservable.add((options) => {
-            if (globalState.unsupportedPlaygroundDocument) {
+            if (globalState.loadingCodeInProgress || globalState.unsupportedPlaygroundDocument) {
                 return;
             }
             // If save options are provided, apply them and skip the metadata dialog.
@@ -105,7 +105,7 @@ export class SaveManager {
     }
 
     private async _saveSnippetAsync() {
-        if (this.globalState.unsupportedPlaygroundDocument) {
+        if (this.globalState.loadingCodeInProgress || this.globalState.unsupportedPlaygroundDocument) {
             return;
         }
         const manifest = GenerateV2Manifest(this.globalState) as IV2Manifest;
@@ -123,6 +123,10 @@ export class SaveManager {
                 },
             }
         );
+
+        if (this.globalState.loadingCodeInProgress || this.globalState.unsupportedPlaygroundDocument) {
+            return;
+        }
 
         if (location.pathname && location.pathname.indexOf("pg/") !== -1) {
             let newHref: string;

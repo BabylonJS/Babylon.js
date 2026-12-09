@@ -278,6 +278,30 @@ describe("LoadManager", () => {
             expect(loadCode).not.toHaveBeenCalled();
         });
 
+        it("does not hydrate an older legacy load after the V3 handoff", async () => {
+            const globalState = createMockGlobalState();
+            const hydrate = vi.fn();
+            const dialog = Promise.withResolvers<boolean>();
+            globalState.onV2HydrateRequiredObservable.add(hydrate);
+            globalState.showEngineSwitchDialogAsync.mockReturnValueOnce(dialog.promise);
+            mockFetchSnippet.mockResolvedValue({});
+            mockParseSnippetResponse.mockResolvedValueOnce(makePlaygroundResult({ engineType: "WebGPU" }));
+            mockParseSnippetResponse.mockRejectedValueOnce(new PlaygroundDocumentRequiresPreviewError());
+            location.hash = "#LEGACY#0";
+            void new LoadManagerCtor(globalState as never);
+            await vi.waitFor(() => expect(globalState.showEngineSwitchDialogAsync).toHaveBeenCalledOnce());
+
+            location.hash = "#PREVIEW#7";
+            const error = new Promise((resolve) => globalState.onErrorObservable.add(resolve));
+            globalState.onLoadRequiredObservable.notifyObservers("#PREVIEW#7");
+            await error;
+            dialog.resolve(true);
+            await dialog.promise;
+
+            expect(globalState.unsupportedPlaygroundDocument).toBe(true);
+            expect(hydrate).not.toHaveBeenCalled();
+        });
+
         it("fetches and processes a V2 multi-file snippet", async () => {
             const globalState = createMockGlobalState();
 

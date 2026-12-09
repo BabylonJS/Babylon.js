@@ -27,10 +27,11 @@ afterEach(() => {
 
 describe("Babylon Server Playground snippets", () => {
     it.each([
-        ["V1", Source, undefined],
-        ["V2", JSON.stringify({ v: 2, language: "JS", entry: "scene.js", files: { "scene.js": `export ${Source}` } }), "WebGPU"],
-    ])("returns an executable ESM result for %s", async (_version, code, engine) => {
-        const fetch = StubSnippetResponse({ code, engine });
+        ["V1", Source, undefined, undefined],
+        ["V1 with version metadata", Source, undefined, 3],
+        ["V2 with version metadata", JSON.stringify({ v: 2, language: "JS", entry: "scene.js", files: { "scene.js": `export ${Source}` } }), "WebGPU", 3],
+    ])("returns an executable ESM result for %s", async (_case, code, engine, version) => {
+        const fetch = StubSnippetResponse({ code, engine, version });
         const result = await LoadPlaygroundAsync(SnippetId);
 
         expect(fetch).toHaveBeenCalledExactlyOnceWith("https://snippet.babylonjs.com/ABC123/2");
@@ -49,7 +50,7 @@ describe("Babylon Server Playground snippets", () => {
     it.each([
         ["the codec wrapper", BuildPlaygroundDocumentPayload(V3Document)],
         ["the decoded document alone", { code: Source, unicode: BuildPlaygroundDocumentPayload(V3Document).unicode }],
-        ["an explicit wrapper with malformed code", { version: 3, code: Source }],
+        ["the raw document", V3Document],
     ])("reports unsupported V3 before returning legacy executables (%s)", async (_case, payload) => {
         StubSnippetResponse(payload);
         await expect(LoadPlaygroundAsync(SnippetId)).rejects.toThrow('Snippet "ABC123#2" is a Playground V3 document. Babylon Server cannot run V3 documents.');

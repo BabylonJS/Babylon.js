@@ -36,17 +36,23 @@ describe("visual testing read-snippet helper", () => {
         expect(() => extractCode(MakeResponse({ code: JSON.stringify({ ...Document, entry }) }))).toThrow("Playground V3 document entry must identify a source file.");
     });
 
-    it("does not fall back to V2 for a wrapper explicitly marked V3", () => {
-        const code = JSON.stringify({ v: 2, entry: "index.js", files: { "index.js": "legacy" } });
-        expect(() => extractCode(MakeResponse({ code, version: 3 }))).toThrow("Expected a Playground V3 document with formatVersion 3.");
+    it("extracts the entry from a raw V3 document", () => {
+        expect(extractCode(MakeResponse(Document))).toBe(Document.files[Document.entry]);
+    });
+
+    it("rejects invalid UTF-8 in V3 without changing legacy Unicode decoding", () => {
+        const [before, after] = JSON.stringify(Document).split("こんにちは 🌍");
+        const malformed = Buffer.concat([Buffer.from(before), Buffer.from([0xff]), Buffer.from(after)]);
+        expect(() => extractCode(MakeResponse({ unicode: malformed.toString("base64") }))).toThrow("Playground V3 payload unicode must be valid Base64-encoded UTF-8.");
+        expect(extractCode(MakeResponse({ unicode: "/w==" }))).toBe("\ufffd");
     });
 
     it("preserves V1 code and the V2 entry selection", () => {
         const source = "var createScene = () => 'こんにちは';\n";
         const unicode = Buffer.from(source, "utf8").toString("base64");
-        expect(extractCode(MakeResponse({ code: "ignored", unicode }))).toBe(source);
+        expect(extractCode(MakeResponse({ code: "ignored", unicode, version: 3 }))).toBe(source);
 
         const v2 = { v: 2, entry: "src/scene.js", files: { "index.js": "not the entry", "src/scene.js": source } };
-        expect(extractCode(MakeResponse({ code: JSON.stringify(v2), version: 2 }))).toBe(source);
+        expect(extractCode(MakeResponse({ code: JSON.stringify(v2), version: 3 }))).toBe(source);
     });
 });

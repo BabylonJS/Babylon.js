@@ -93,8 +93,16 @@ function extractCode(snippetResponse) {
         // Legacy single-file source need not be JSON.
     }
 
-    if (manifest?.formatVersion === 3) {
-        const { entry, files } = manifest;
+    const document = payload.formatVersion === 3 ? payload : manifest;
+    if (document?.formatVersion === 3) {
+        if (document === manifest && payload.unicode !== undefined) {
+            try {
+                new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(payload.unicode), (byte) => byte.charCodeAt(0)));
+            } catch (error) {
+                throw new Error("Playground V3 payload unicode must be valid Base64-encoded UTF-8.", { cause: error });
+            }
+        }
+        const { entry, files } = document;
         if (
             typeof entry !== "string" ||
             !entry ||
@@ -107,9 +115,6 @@ function extractCode(snippetResponse) {
             throw new Error("Playground V3 document entry must identify a source file.");
         }
         return files[entry];
-    }
-    if (payload.version === 3) {
-        throw new Error("Expected a Playground V3 document with formatVersion 3.");
     }
     if (manifest?.v === 2 && manifest.files && manifest.entry) {
         return manifest.files[manifest.entry];

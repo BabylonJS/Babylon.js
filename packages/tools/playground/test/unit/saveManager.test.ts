@@ -39,6 +39,8 @@ function createMockGlobalState() {
         currentSnippetTags: "test,save",
         currentSnippetToken: "",
         currentSnippetRevision: "",
+        loadingCodeInProgress: false,
+        unsupportedPlaygroundDocument: false,
         files: { "index.js": "export function createScene() { return {}; }" } as Record<string, string>,
         activeFilePath: "index.js",
         importsMap: {},
@@ -128,6 +130,33 @@ describe("SaveManager", () => {
     });
 
     describe("saving a new snippet", () => {
+        it("does not save to the previous snippet while the next document is loading", () => {
+            const globalState = createMockGlobalState();
+            globalState.currentSnippetToken = "OLD";
+            globalState.loadingCodeInProgress = true;
+
+            void new SaveManager(globalState);
+            globalState.onSaveRequiredObservable.notifyObservers();
+
+            expect(mockSaveSnippet).not.toHaveBeenCalled();
+        });
+
+        it("does not change the URL when a save completes after the V3 handoff", async () => {
+            const globalState = createMockGlobalState();
+            const save = Promise.withResolvers<ISaveSnippetResult>();
+            mockSaveSnippet.mockReturnValueOnce(save.promise);
+
+            void new SaveManager(globalState);
+            globalState.onSaveRequiredObservable.notifyObservers();
+            expect(mockSaveSnippet).toHaveBeenCalledOnce();
+            globalState.unsupportedPlaygroundDocument = true;
+            save.resolve({ snippetId: "NEW123", id: "NEW123", version: "0" });
+            await save.promise;
+
+            expect(history.replaceState).not.toHaveBeenCalled();
+            expect(globalState.currentSnippetToken).toBe("");
+        });
+
         it("calls SaveSnippet with the correct manifest and metadata", async () => {
             const globalState = createMockGlobalState();
 

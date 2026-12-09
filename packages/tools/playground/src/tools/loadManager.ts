@@ -51,7 +51,6 @@ export class LoadManager {
     }
 
     private _showUnsupportedDocument(error: PlaygroundDocumentRequiresPreviewError, snippetId?: string) {
-        this._previousHash = "";
         this.globalState.unsupportedPlaygroundDocument = true;
         this.globalState.currentSnippetToken = "";
         this.globalState.currentSnippetRevision = "";
@@ -77,10 +76,13 @@ export class LoadManager {
         this.globalState.onErrorObservable.notifyObservers({ message });
     }
 
-    private async _waitForHydrationObserverAsync() {
+    private async _waitForHydrationObserverAsync(generation: number) {
         const startTime = Date.now();
 
         while (!this.globalState.onV2HydrateRequiredObservable.hasObservers()) {
+            if (generation !== this._loadGeneration) {
+                return false;
+            }
             if (Date.now() - startTime >= HydrationObserverTimeoutMs) {
                 this._notifyLoadFailure("The playground editor timed out while preparing the loaded snippet.");
                 return false;
@@ -179,6 +181,11 @@ export class LoadManager {
         } else if (!location.hash) {
             if (this._previousHash) {
                 this._loadGeneration++;
+                this._previousHash = "";
+                if (this.globalState.loadingCodeInProgress) {
+                    this.globalState.loadingCodeInProgress = false;
+                    this.globalState.onDisplayWaitRingObservable.notifyObservers(false);
+                }
             }
             this._clearUnsupportedDocument();
         }
@@ -188,9 +195,10 @@ export class LoadManager {
      * Processes a parsed playground snippet result from the snippet loader,
      * applying engine switch logic and hydrating the editor.
      * @param result - The parsed playground snippet result
+     * @param generation - The load that produced this result
      * @param suppressEngineSwitchDialog - Whether to suppress the engine switch dialog
      */
-    private async _processPlaygroundResultAsync(result: IPlaygroundSnippetResult, suppressEngineSwitchDialog = false) {
+    private async _processPlaygroundResultAsync(result: IPlaygroundSnippetResult, generation: number, suppressEngineSwitchDialog: boolean) {
         // Apply metadata
         this.globalState.currentSnippetTitle = result.metadata.name || "";
         this.globalState.currentSnippetDescription = result.metadata.description || "";
@@ -203,12 +211,11 @@ export class LoadManager {
             const engineInURL = url.searchParams.get("engine") || url.search.includes("webgpu");
             const currentEngine = Utilities.ReadStringFromStore("engineVersion", "WebGL2", true);
             if (!engineInURL && currentEngine !== targetEngine && !suppressEngineSwitchDialog) {
-                if (
-                    await this.globalState.showEngineSwitchDialogAsync({
-                        currentEngine,
-                        targetEngine,
-                    })
-                ) {
+                const switchEngine = await this.globalState.showEngineSwitchDialogAsync({ currentEngine, targetEngine });
+                if (generation !== this._loadGeneration) {
+                    return;
+                }
+                if (switchEngine) {
                     Utilities.StoreStringToStore("engineVersion", targetEngine, true);
                     this.globalState.onEngineChangedObservable.notifyObservers(targetEngine);
                 }
@@ -216,7 +223,7 @@ export class LoadManager {
         }
 
         // A #local revision can be read before MonacoManager subscribes.
-        if (!(await this._waitForHydrationObserverAsync())) {
+        if (!(await this._waitForHydrationObserverAsync(generation)) || generation !== this._loadGeneration) {
             return;
         }
 
@@ -244,11 +251,12 @@ export class LoadManager {
     private _processJsonPayloadFromString(data: string, suppressEngineSwitchDialog = false) {
         const generation = this._loadGeneration;
         // eslint-disable-next-line github/no-then
-        void this._processJsonPayloadFromStringAsync(data, suppressEngineSwitchDialog).catch((error) => {
+        void this._processJsonPayloadFromStringAsync(data, generation, suppressEngineSwitchDialog).catch((error) => {
+            if (generation !== this._loadGeneration) {
+                return;
+            }
             if (error instanceof PlaygroundDocumentRequiresPreviewError) {
-                if (generation === this._loadGeneration) {
-                    this._showUnsupportedDocument(error);
-                }
+                this._showUnsupportedDocument(error);
                 return;
             }
             const message = error instanceof Error ? error.message : "Failed to process the playground snippet.";
@@ -256,16 +264,19 @@ export class LoadManager {
         });
     }
 
-    private async _processJsonPayloadFromStringAsync(data: string, suppressEngineSwitchDialog = false) {
+    private async _processJsonPayloadFromStringAsync(data: string, generation: number, suppressEngineSwitchDialog: boolean) {
         const response = JSON.parse(data) as ISnippetServerResponse;
         const snippetId = this.globalState.currentSnippetToken ? `${this.globalState.currentSnippetToken}#${this.globalState.currentSnippetRevision || "0"}` : "local#0";
         const result = await ParseSnippetResponse(response, snippetId, { moduleFormat: "esm" });
+        if (generation !== this._loadGeneration) {
+            return;
+        }
 
         if (result.type !== "playground") {
             throw new Error(`Expected a playground snippet but got "${result.type}".`);
         }
 
-        await this._processPlaygroundResultAsync(result, suppressEngineSwitchDialog);
+        await this._processPlaygroundResultAsync(result, generation, suppressEngineSwitchDialog);
     }
 
     private _loadPlayground(id: string, suppressEngineSwitchDialog = false) {
@@ -329,6 +340,6 @@ export class LoadManager {
         // A remote ID is not a save target until it is known to be a legacy snippet.
         this.globalState.currentSnippetToken = id.split("#")[0];
         this.globalState.currentSnippetRevision = revision;
-        await this._processPlaygroundResultAsync(result, suppressEngineSwitchDialog);
+        await this._processPlaygroundResultAsync(result, generation, suppressEngineSwitchDialog);
     }
 }
