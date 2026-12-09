@@ -313,6 +313,9 @@ export interface EffectWrapperCreationOptions {
     allowEmptySourceTexture?: boolean;
 }
 
+// The state of the effect an update creates: the callbacks the effect calls before it is returned wait in the list
+type CreatingEffect = { isCreating: boolean; callbacks: Nullable<(() => void)[]> };
+
 /**
  * Wraps an effect to be used for rendering
  */
@@ -606,44 +609,14 @@ export class EffectWrapper {
         // The callbacks keep the receiver they were called with (the effect, when it calls them as its own methods).
         const userOnCompiled = this.options.useShaderStore ? (onCompiled ?? this.options.onCompiled) : onCompiled || this.options.onCompiled;
         const userOnError = onError ?? this.options.onError;
-        let isCreatingEffect = true;
-        // Only allocated when a callback actually runs while the effect is created
-        let callbacksWhileCreating: Nullable<(() => void)[]> = null;
-        // Each explicit updateEffect call registers its own callbacks independently (no requester deduplication).
-        // Lifetime cancellation is checked per wrapper: a disposed wrapper suppresses all its pending callbacks.
-        const isWrapperDisposed = () => this._isDisposed;
-        const onEffectCompiled = userOnCompiled
-            ? function (this: unknown, effect: Effect) {
-                  if (isWrapperDisposed()) {
-                      return;
-                  }
-                  if (isCreatingEffect) {
-                      (callbacksWhileCreating ??= []).push(() => {
-                          if (!isWrapperDisposed()) {
-                              userOnCompiled.call(this, effect);
-                          }
-                      });
-                  } else {
-                      userOnCompiled.call(this, effect);
-                  }
-              }
-            : null;
-        const onEffectError = userOnError
-            ? function (this: unknown, effect: Effect, errors: string) {
-                  if (isWrapperDisposed()) {
-                      return;
-                  }
-                  if (isCreatingEffect) {
-                      (callbacksWhileCreating ??= []).push(() => {
-                          if (!isWrapperDisposed()) {
-                              userOnError.call(this, effect, errors);
-                          }
-                      });
-                  } else {
-                      userOnError.call(this, effect, errors);
-                  }
-              }
-            : null;
+        // The callbacks only allocate the list when one actually runs while the effect is created
+        const creating: CreatingEffect = { isCreating: true, callbacks: null };
+        const lifetime = this._lifetime;
+        // Each explicit updateEffect call registers its own callbacks independently (no requester deduplication). The lifetime of the
+        // wrapper cancels them: a disposed wrapper suppresses all its pending callbacks. The callbacks are created outside of this
+        // method, so that the effect, which keeps them, only holds the token disposal invalidates and not the (disposed) wrapper
+        const onEffectCompiled = userOnCompiled ? EffectWrapper._WrapCallback(lifetime, creating, userOnCompiled) : null;
+        const onEffectError = userOnError ? EffectWrapper._WrapCallback(lifetime, creating, userOnError) : null;
         let effect: Effect;
 
         if (this.options.useShaderStore) {
@@ -688,16 +661,24 @@ export class EffectWrapper {
             );
         }
 
-        isCreatingEffect = false;
+        creating.isCreating = false;
+
+        if (lifetime.disposed) {
+            // A callback called while the effect was created (a waiter of the cached effect) disposed the wrapper, which gave back the
+            // reference to its previous effect: only the reference this update acquired is left to give back, and the wrapper keeps no effect.
+            creating.callbacks = null;
+            EffectWrapper._ReleaseReplacedEffect(effect, previousEffect);
+            return;
+        }
 
         if (updateId !== this._updateEffectId) {
             // A nested update replaced the previous effect (and gave back its reference) while this one was created: it is the newer
             // request, so the wrapper keeps its effect and only gives back the reference it got on this one. The callbacks get this
             // effect, so the reference is given back once they ran.
             try {
-                EffectWrapper._RunCallbacks(callbacksWhileCreating);
+                EffectWrapper._RunCallbacks(creating.callbacks);
             } finally {
-                callbacksWhileCreating = null;
+                creating.callbacks = null;
                 EffectWrapper._ReleaseReplacedEffect(effect, this._drawWrapper.effect!);
             }
             return;
@@ -711,14 +692,31 @@ export class EffectWrapper {
             EffectWrapper._ReleaseReplacedEffect(previousEffect, effect);
         }
 
-        EffectWrapper._RunCallbacks(callbacksWhileCreating);
+        EffectWrapper._RunCallbacks(creating.callbacks);
         // The effect keeps the wrapped callbacks: they must not retain the processed entries
-        callbacksWhileCreating = null;
+        creating.callbacks = null;
 
         // An updateEffect() call from onCompiled already notified the observers with the effect that replaced this one
         if (this._drawWrapper.effect === effect) {
             this.onEffectCreatedObservable.notifyObservers(effect);
         }
+    }
+
+    private static _WrapCallback<Args extends unknown[]>(lifetime: { disposed: boolean }, creating: CreatingEffect, callback: (effect: Effect, ...args: Args) => void) {
+        return function (this: unknown, effect: Effect, ...args: Args) {
+            if (lifetime.disposed) {
+                return;
+            }
+            if (creating.isCreating) {
+                (creating.callbacks ??= []).push(() => {
+                    if (!lifetime.disposed) {
+                        callback.call(this, effect, ...args);
+                    }
+                });
+            } else {
+                callback.call(this, effect, ...args);
+            }
+        };
     }
 
     private static _RunCallbacks(callbacks: Nullable<(() => void)[]>) {
@@ -734,9 +732,9 @@ export class EffectWrapper {
      * Gives back the reference a wrapper held on an effect it replaced. An effect still preparing its shaders is released once its
      * compilation settles: disposing it earlier stops the preparation, and the callers waiting for its compilation would never be called.
      * @param previousEffect the replaced effect
-     * @param effect the effect that replaced it
+     * @param effect the effect that replaced it, if the wrapper has one
      */
-    private static _ReleaseReplacedEffect(previousEffect: Effect, effect: Effect) {
+    private static _ReleaseReplacedEffect(previousEffect: Effect, effect: Nullable<Effect>) {
         if (previousEffect === effect || previousEffect.isDisposed || previousEffect.isReady() || previousEffect.getCompilationError()) {
             previousEffect.dispose();
             return;
@@ -772,7 +770,7 @@ export class EffectWrapper {
     private static _PendingReleases = /*#__PURE__*/ new WeakMap<Effect, number>();
 
     private _updateEffectId = 0;
-    private _isDisposed = false;
+    private _lifetime = { disposed: false };
 
     /**
      * Binds the data to the effect.
@@ -797,7 +795,7 @@ export class EffectWrapper {
             this._onContextRestoredObserver = null;
         }
         this.onEffectCreatedObservable.clear();
-        this._isDisposed = true;
+        this._lifetime.disposed = true;
         this._drawWrapper.dispose(true);
     }
 }

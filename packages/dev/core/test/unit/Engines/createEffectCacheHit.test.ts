@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { ThinEngine } from "core/Engines/thinEngine.pure";
@@ -21,6 +23,12 @@ const shaders = { vertexSource: "void main() { gl_Position = vec4(0.0); }", frag
 // Without it, the null engine compiles these sources before the effect constructor returns. Like the shader imports of the
 // built-in materials, it keeps the effect compiling until the test awaits.
 const deferCompilation = async () => {};
+
+// Runs a full garbage collection: the unit tests run in node, which only exposes the collector once the flag is set
+const collectGarbage = () => {
+    setFlagsFromString("--expose-gc");
+    (runInNewContext("gc") as () => void)();
+};
 
 type CreateEffect = typeof ThinEngine.prototype.createEffect;
 
@@ -70,7 +78,13 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
             // The null engine has no WebGL context to release
             restore: () => Object.assign(engine, { _gl: undefined }),
         };
-        const gl = { LINK_STATUS: 0x8b82, getExtension: () => parallelShaderCompile, getProgramParameter: compilation.getProgramParameter, deleteShader: () => {} };
+        const gl = {
+            LINK_STATUS: 0x8b82,
+            getExtension: () => parallelShaderCompile,
+            getProgramParameter: compilation.getProgramParameter,
+            deleteShader: () => {},
+            deleteProgram: () => {},
+        };
         engine.getCaps().parallelShaderCompile = parallelShaderCompile;
         Object.assign(engine, { _gl: gl });
         return compilation;
@@ -544,6 +558,120 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
             expect(onCompiled).toHaveBeenCalledExactlyOnceWith(effect);
             expect(disposedOnCompiled).not.toHaveBeenCalled();
         } finally {
+            delete Effect.ShadersStore["cacheHitWrapperPixelShader"];
+            delete Effect.ShadersStore["cacheHitWrapperVertexShader"];
+        }
+    });
+
+    it("does not keep a disposed effect wrapper alive through the callbacks the cached effect keeps for it", async () => {
+        Object.assign(engine, { createEffect });
+        Effect.RegisterShader("cacheHitWrapper", shaders.fragmentSource, shaders.vertexSource);
+        try {
+            const createWrapper = (onCompiled: (effect: Effect) => void, extraInitializationsAsync?: () => Promise<void>) =>
+                new EffectWrapper({
+                    engine,
+                    name: "wrapper",
+                    vertexShader: "cacheHitWrapper",
+                    fragmentShader: "cacheHitWrapper",
+                    useShaderStore: true,
+                    onCompiled,
+                    extraInitializationsAsync,
+                });
+            const keeperOnCompiled = vi.fn();
+            const wrapperOnCompiled = vi.fn();
+            const updateOnCompiled = vi.fn();
+
+            // The keeper owns the compiling effect, so that it keeps the callbacks of the other wrappers after they are disposed. The
+            // compilation waits for the test, because the effect forgets the callbacks once it is compiled
+            let releaseCompilation = () => {};
+            const compilationGate = new Promise<void>((resolve) => (releaseCompilation = resolve));
+            const keeper = createWrapper(keeperOnCompiled, async () => await compilationGate);
+            const effect = keeper.effect;
+            expect(effect.isReady()).toBe(false);
+            // The wrapper only gets the effect: it passes no extra initialization, whose closure holds the wrapper by design
+            const disposed = new WeakRef(
+                (() => {
+                    const wrapper = createWrapper(wrapperOnCompiled);
+                    expect(wrapper.effect).toBe(effect);
+                    wrapper.updateEffect(null, null, null, undefined, updateOnCompiled);
+                    wrapper.dispose();
+                    return wrapper;
+                })()
+            );
+            // A WeakRef keeps its target alive until the end of the current job
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            collectGarbage();
+
+            expect(disposed.deref()).toBeUndefined();
+            expect(effect.isReady()).toBe(false);
+            releaseCompilation();
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+            expect(keeperOnCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+            expect(wrapperOnCompiled).not.toHaveBeenCalled();
+            expect(updateOnCompiled).not.toHaveBeenCalled();
+            keeper.dispose();
+        } finally {
+            delete Effect.ShadersStore["cacheHitWrapperPixelShader"];
+            delete Effect.ShadersStore["cacheHitWrapperVertexShader"];
+        }
+    });
+
+    it("keeps the effect another wrapper uses when the wrapper that updates to an effect that compiles in its lookup is disposed by an earlier waiter of that effect", async () => {
+        Object.assign(engine, { createEffect });
+        Effect.RegisterShader("cacheHitWrapper", shaders.fragmentSource, shaders.vertexSource);
+        const compilation = useParallelCompilation();
+        try {
+            const createWrapper = (defines: string, onCompiled: (effect: Effect) => void) =>
+                new EffectWrapper({
+                    engine,
+                    name: "wrapper",
+                    vertexShader: "cacheHitWrapper",
+                    fragmentShader: "cacheHitWrapper",
+                    useShaderStore: true,
+                    defines,
+                    onCompiled,
+                    extraInitializationsAsync: deferCompilation,
+                });
+            const variantA = "#define VARIANT_A";
+            const variantB = "#define VARIANT_B";
+            const updatingOnCompiled = vi.fn();
+
+            // Two wrappers share the ready effect A
+            compilation.completed = true;
+            const live = createWrapper(variantA, vi.fn());
+            const updating = createWrapper(variantA, vi.fn());
+            const effectA = live.effect;
+            expect(updating.effect).toBe(effectA);
+            await vi.waitFor(() => expect(effectA.isReady()).toBe(true));
+            expect(effectA._refCount).toBe(2);
+
+            // An earlier waiter of the compiling effect B disposes the updating wrapper when B is compiled
+            compilation.completed = false;
+            const waiter = createWrapper(variantB, () => updating.dispose());
+            const effectB = waiter.effect;
+            await vi.waitFor(() => expect(getContext(effectB)?.onCompiled).toBeDefined());
+            expect(effectB.isReady()).toBe(false);
+
+            // The lookup of the update completes the compilation of B (like WebGL with parallel shader compilation) and runs the waiter
+            compilation.completed = true;
+            updating.updateEffect(variantB, null, null, undefined, updatingOnCompiled);
+
+            expect(effectB.isReady()).toBe(true);
+            // The live wrapper keeps A, and the disposed one neither draws with B nor keeps a reference to it
+            expect(live.effect).toBe(effectA);
+            expect(effectA.isDisposed).toBe(false);
+            expect(effectA._refCount).toBe(1);
+            expect(updating.drawWrapper.effect).toBeNull();
+            expect(effectB.isDisposed).toBe(false);
+            expect(effectB._refCount).toBe(1);
+            expect(updatingOnCompiled).not.toHaveBeenCalled();
+
+            waiter.dispose();
+            expect(effectB.isDisposed).toBe(true);
+            live.dispose();
+            expect(effectA.isDisposed).toBe(true);
+        } finally {
+            compilation.restore();
             delete Effect.ShadersStore["cacheHitWrapperPixelShader"];
             delete Effect.ShadersStore["cacheHitWrapperVertexShader"];
         }
