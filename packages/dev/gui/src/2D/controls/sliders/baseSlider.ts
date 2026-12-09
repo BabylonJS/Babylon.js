@@ -295,7 +295,32 @@ export class BaseSlider extends Control {
         } else {
             value = this._minimum + ((x - this._currentMeasure.left) / this._currentMeasure.width) * (this._maximum - this._minimum);
         }
-        this.value = this._step ? Math.round(value / this._step) * this._step : value;
+        this.value = this._step ? this._snapToStep(value) : value;
+    }
+
+    /**
+     * Snaps a value to the step grid, which starts at minimum (minimum, minimum + step, ...),
+     * and removes the floating-point noise of the multiplication (e.g. 3 * 0.1 = 0.30000000000000004)
+     * @param value defines the value to snap
+     * @returns the snapped value
+     */
+    private _snapToStep(value: number): number {
+        const snapped = this._minimum + Math.round((value - this._minimum) / this._step) * this._step;
+        const decimals = Math.max(BaseSlider._CountDecimals(this._step), BaseSlider._CountDecimals(this._minimum));
+        return decimals > 0 ? parseFloat(snapped.toFixed(Math.min(decimals, 100))) : snapped;
+    }
+
+    private static _CountDecimals(value: number): number {
+        if (!isFinite(value)) {
+            return 0;
+        }
+        let decimals = 0;
+        let scale = 1;
+        while (Math.round(value * scale) / scale !== value && decimals < 20) {
+            scale *= 10;
+            decimals++;
+        }
+        return decimals;
     }
 
     public override _onPointerDown(target: Control, coordinates: Vector2, pointerId: number, buttonIndex: number, pi: PointerInfoBase): boolean {
