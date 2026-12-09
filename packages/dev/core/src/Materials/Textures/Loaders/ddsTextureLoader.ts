@@ -3,6 +3,7 @@ import { SphericalPolynomial } from "../../../Maths/sphericalPolynomial";
 import { type InternalTexture } from "../../../Materials/Textures/internalTexture";
 import { type IInternalTextureLoader } from "./internalTextureLoader";
 import { type DDSInfo, DDSTools } from "../../../Misc/dds.pure";
+import { RegisterBaseTexturePolynomial } from "../baseTexture.polynomial.pure";
 
 import { type Engine } from "core/Engines/engine";
 
@@ -25,6 +26,8 @@ export class _DDSTextureLoader implements IInternalTextureLoader {
      * @param onLoad defines the callback to trigger once the texture is ready
      */
     public loadCubeData(imgs: ArrayBufferView | ArrayBufferView[], texture: InternalTexture, createPolynomials: boolean, onLoad: Nullable<(data?: any) => void>): void {
+        RegisterBaseTexturePolynomial();
+
         const engine = texture.getEngine() as Engine;
         let info: DDSInfo | undefined;
         let loadMipmap: boolean = false;
