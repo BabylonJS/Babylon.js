@@ -320,7 +320,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
             // When camera.outputRenderTarget has its own renderPassId and resolves a different material from
-            // camera.renderPassId, PrePassRenderer's _beforeCameraDraw hook switches the color draw to camera.renderPassId.
+            // camera.renderPassId, both the color pass and PrePassRenderer use outputTarget.renderPassId.
             const outputTarget = new RenderTargetTexture("cameraOutput", 64, scene);
             try {
                 camera.outputRenderTarget = outputTarget;
@@ -333,28 +333,35 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 expect(scene._getColorRenderPassId(camera)).toBe(outputTarget.renderPassId);
                 expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
-                // With PrePassRenderer enabled, the color draw uses camera.renderPassId (BackgroundMaterial).
+                // With PrePassRenderer enabled, the color draw still uses outputTarget.renderPassId (StandardMaterial).
                 const prePass = scene.enablePrePassRenderer();
                 expect(prePass).not.toBeNull();
-                expect(scene._getColorRenderPassId(camera)).toBe(camera.renderPassId);
-                expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+                expect(scene._getColorRenderPassId(camera)).toBe(outputTarget.renderPassId);
+                expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
                 // Reversing the two materials confirms the opposite direction: outputTarget has BackgroundMaterial,
                 // camera.renderPassId has StandardMaterial.
                 mesh.material = stdOutputOverride;
                 mesh.setMaterialForRenderPass(outputTarget.renderPassId, bgBase);
+                expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                // Clearing camera.outputRenderTarget returns the color draw to camera.renderPassId (StandardMaterial).
+                camera.outputRenderTarget = null;
+                expect(scene._getColorRenderPassId(camera)).toBe(camera.renderPassId);
                 expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
-                // Disabling PrePassRenderer returns the color draw to outputTarget.renderPassId (BackgroundMaterial).
+                // Disabling PrePassRenderer keeps camera.renderPassId when outputRenderTarget is null, and
+                // returns to outputTarget.renderPassId when outputRenderTarget is restored.
                 scene.disablePrePassRenderer();
+                camera.outputRenderTarget = outputTarget;
                 expect(scene._getColorRenderPassId(camera)).toBe(outputTarget.renderPassId);
                 expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
-                // Detaching PrePassRenderer inside the per-camera onBeforeRenderTargetsRenderObservable callback
+                // Switching camera.outputRenderTarget inside the per-camera onBeforeRenderTargetsRenderObservable callback
                 // (armed from onBeforeCameraRenderObservable so the scene-level render-targets notification does not
                 // consume it early) must keep mesh/instance preparation, G-buffer projection, and color draw on
                 // outputTarget.renderPassId, including WebGPU per-pass instanced meshes.
-                scene.enablePrePassRenderer();
+                camera.outputRenderTarget = null;
                 mesh.material = stdOutputOverride;
                 mesh.setMaterialForRenderPass(outputTarget.renderPassId, bgBase);
                 const instance = mesh.createInstance("planeInstance");
@@ -373,7 +380,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 } finally {
                     gbrEngine.currentRenderPassId = prevPass;
                 }
-                let passAtDetach: number | undefined;
+                let passAtSwitch: number | undefined;
                 let drawnPassId: number | undefined;
                 let drawnMaterial: unknown;
                 let drawnInstances: unknown[] | undefined;
@@ -394,15 +401,15 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                         drawnInstances = batch.visibleInstances[subMesh._id]?.slice() ?? [];
                     }
                 });
-                const armDetachObserver = scene.onBeforeCameraRenderObservable.addOnce(() => {
+                const armSwitchObserver = scene.onBeforeCameraRenderObservable.addOnce(() => {
                     scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
-                        passAtDetach = gbrEngine.currentRenderPassId;
-                        scene.disablePrePassRenderer();
+                        passAtSwitch = gbrEngine.currentRenderPassId;
+                        camera.outputRenderTarget = outputTarget;
                     });
                 });
                 try {
                     scene.render();
-                    expect(passAtDetach).toBe(camera.renderPassId);
+                    expect(passAtSwitch).toBe(camera.renderPassId);
                     expect(drawnPassId).toBe(outputTarget.renderPassId);
                     expect(drawnMaterial).toBe(bgBase);
                     expect(drawnInstances).toEqual([instance]);
@@ -411,9 +418,9 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                     expect(animateSpy).toHaveBeenCalledTimes(1);
                     expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
-                    // Same PrePass detach transition with freezeActiveMeshes() enabled must still populate WebGPU
+                    // Same pass transition with freezeActiveMeshes() enabled must still populate WebGPU
                     // per-pass instanced meshes on the new pass instead of dropping them.
-                    scene.enablePrePassRenderer();
+                    camera.outputRenderTarget = null;
                     scene.render();
                     scene.freezeActiveMeshes();
                     await vi.waitFor(() => expect((scene as unknown as { _activeMeshesFrozen: boolean })._activeMeshesFrozen).toBe(true));
@@ -423,7 +430,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                     animateSpy.mockClear();
                     scene.onBeforeCameraRenderObservable.addOnce(() => {
                         scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
-                            scene.disablePrePassRenderer();
+                            camera.outputRenderTarget = outputTarget;
                         });
                     });
                     scene.render();
@@ -435,7 +442,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 } finally {
                     scene.unfreezeActiveMeshes();
                     mesh.onBeforeRenderObservable.remove(drawObserver);
-                    scene.onBeforeCameraRenderObservable.remove(armDetachObserver);
+                    scene.onBeforeCameraRenderObservable.remove(armSwitchObserver);
                     scene.onBeforeActiveMeshesEvaluationObservable.remove(evalCountObserver);
                     animateSpy.mockRestore();
                     particles.dispose();
@@ -1249,6 +1256,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             const renderOrder: string[] = [];
             customTrigger.onBeforeRenderObservable.addOnce(() => {
                 renderOrder.push("trigger");
+                camera.outputRenderTarget = null;
                 scene.enablePrePassRenderer();
             });
             // Queue customTrigger ahead of GeometryBufferRenderer (which registers at step 5) so customTrigger runs

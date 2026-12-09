@@ -27,8 +27,8 @@ export class InstancedMesh extends AbstractMesh {
     private static _TmpBillboardWorldMatrix = /*#__PURE__*/ new Matrix();
 
     private _sourceMesh: Mesh;
-    private _currentLOD: Mesh;
-    private _billboardWorldMatrix: Matrix;
+    private _currentLOD: Nullable<Mesh> = null;
+    private _billboardWorldMatrix: Nullable<Matrix> = null;
     private _activeDrawLOD: Nullable<Mesh> | undefined = undefined;
     private _refreshingBillboardParent = false;
     private _packedAlternateMesh: Nullable<Mesh> = null;
@@ -41,7 +41,7 @@ export class InstancedMesh extends AbstractMesh {
     /** @internal */
     public _distanceToCamera: number = 0;
     /** @internal */
-    public _previousWorldMatrix: Nullable<Matrix>;
+    public _previousWorldMatrix: Nullable<Matrix> = null;
 
     /**
      * Creates a new InstancedMesh object from the mesh source.
@@ -631,14 +631,16 @@ export class InstancedMesh extends AbstractMesh {
         }
 
         const sourceMeshLODLevels = this.sourceMesh.getLODLevels();
+        let lod: Mesh;
         if (!sourceMeshLODLevels || sourceMeshLODLevels.length === 0) {
-            this._currentLOD = this.sourceMesh;
+            lod = this.sourceMesh;
         } else {
             const boundingInfo = this.getBoundingInfo();
-            this._currentLOD = <Mesh>this.sourceMesh.getLOD(camera, boundingInfo.boundingSphere);
+            lod = <Mesh>this.sourceMesh.getLOD(camera, boundingInfo.boundingSphere);
         }
+        this._currentLOD = lod;
 
-        return this._currentLOD;
+        return lod;
     }
 
     /**
@@ -1025,9 +1027,11 @@ export function RegisterInstancedMesh(): void {
             this.instances[0].dispose();
         }
 
-        for (const kind in this.instancedBuffers) {
-            if (this._userInstancedBuffersStorage.vertexBuffers[kind]) {
-                this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
+        if (this._userInstancedBuffersStorage) {
+            for (const kind in this.instancedBuffers) {
+                if (this._userInstancedBuffersStorage.vertexBuffers[kind]) {
+                    this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
+                }
             }
         }
 

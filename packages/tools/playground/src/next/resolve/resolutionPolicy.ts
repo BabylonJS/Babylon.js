@@ -223,6 +223,11 @@ export async function ResolveDependenciesAsync(
     const importMap: Record<string, string> = Object.create(null);
     const dependencies: Record<string, IResolvedDependency> = Object.create(null);
     const framework = document.runtime === "babylon-esm" ? FrameworkBaseUrl(document.framework, options) : undefined;
+    if (framework) {
+        // The adapter creates the engine and loads Inspector lazily through the same import map as the snippet.
+        specifiers.add("@babylonjs/core");
+        specifiers.add("@babylonjs/inspector");
+    }
     const { active, unused } = SavedPackageVersions(document, specifiers);
     let manifest: Awaited<ReturnType<typeof LoadFrameworkManifestAsync>> | undefined;
 
