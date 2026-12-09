@@ -98,6 +98,7 @@ describe("glTF Exporter - animations", () => {
     it.each([
         { interval: undefined, times: Array.from({ length: 61 }, (_, i) => i / 60) },
         { interval: 0.3, times: [0, 0.3, 0.6, 0.9, 1] },
+        { interval: Number.MAX_VALUE, times: [0, 1] },
         ...[0, -1, NaN, Infinity].map((interval) => ({ interval, times: Array.from({ length: 61 }, (_, i) => i / 60) })),
     ])("bakes Euler rotation into quaternions with animationSampleRate=$interval", async ({ interval, times }) => {
         testScene.scene.useRightHandedSystem = true;

@@ -687,7 +687,7 @@ export class _GLTFAnimation {
             }
             const endTime = Tools.FloatRound(endFrame / fps);
             for (let sample = 0; sample < sampleCount; ++sample) {
-                const frame = startFrame + sample * frameStep;
+                const frame = sample === 0 ? startFrame : startFrame + sample * frameStep;
                 const time = Tools.FloatRound(frame / fps);
                 // Sample the exact end frame as the start of the next segment.
                 if (sample > 0 && time >= endTime) {
