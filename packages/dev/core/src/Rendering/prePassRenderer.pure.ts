@@ -528,8 +528,27 @@ export class PrePassRenderer {
     // (a texture rendering the post-processes of the camera drawing it takes the layout of those of every camera scheduling it: updated
     // when they change, not in steady frames)
     private _updateForPlan(): void {
-        if (this._plan!.changed && this._enabled) {
-            this._update();
+        if (!this._plan!.changed || this._isUpdating) {
+            return;
+        }
+        if (this._enabled) {
+            this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true);
+        } else if (!this._isDirty) {
+            // A clean disabled prepass stays as it is, without updating the materials, if no planned render target needs it and the
+            // other render targets and the materials need what they needed at the last update.
+            if (this._hasStaleRequirements) {
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true);
+                return;
+            }
+            while (this._cameraRequirements.length < this.renderTargets.length) {
+                this._cameraRequirements.push(null);
+            }
+            if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true)) {
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true);
+            } else {
+                this._usedPlanForUpdate = true;
+                this._plan!.changed = false;
+            }
         }
     }
 

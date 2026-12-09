@@ -3248,4 +3248,234 @@ describe("PrePassRenderer targets of the scene", () => {
             expect(new Set(watched.weights()).size).toBe(1);
         });
     });
+
+    describe.each([
+        ["every-frame", RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME],
+        ["render-once", RenderTargetTexture.REFRESHRATE_RENDER_ONCE],
+    ])("cold-start camera customRenderTargets RTT (%s) whose activeCamera uses SSAO2", (_label, refreshRate) => {
+        it("enables prepass attachments on the first frame while the scene camera has no prepass effects", async () => {
+            const main = new FreeCamera("main", new Vector3(0, 0, -5), scene);
+            const ssaoCam = new FreeCamera("ssaoCam", new Vector3(0, 0, -5), scene);
+            scene.activeCamera = main;
+
+            const mesh = CreateBox("box", { size: 1 }, scene);
+            const mat = new StandardMaterial("mat", scene);
+            mesh.material = mat;
+
+            const ssao = new SSAO2RenderingPipeline("ssao", scene, 1, [ssaoCam]);
+            const prePass = scene.prePassRenderer!;
+            expect(prePass).toBeTruthy();
+
+            const rtt = new RenderTargetTexture("camRtt", { width: 64, height: 48 }, scene, false);
+            rtt.renderList = [mesh];
+            rtt.activeCamera = ssaoCam;
+            rtt.useCameraPostProcesses = true;
+            rtt.refreshRate = refreshRate;
+            main.customRenderTargets.push(rtt);
+
+            const rttDrawStates: { enabled: boolean; targetEnabled: boolean; mrtCount: number; boundPrePass: boolean }[] = [];
+            let inRttRender = false;
+            let boundPrePassInRender = false;
+            const origBindFramebuffer = engine.bindFramebuffer.bind(engine);
+            const bindFramebufferSpy = vi.spyOn(engine, "bindFramebuffer").mockImplementation((texture, ...args) => {
+                if (inRttRender && rtt._prePassRenderTarget && texture === rtt._prePassRenderTarget.renderTarget) {
+                    boundPrePassInRender = true;
+                }
+                return origBindFramebuffer(texture, ...args);
+            });
+            rtt.onBeforeBindObservable.add(() => {
+                inRttRender = true;
+                boundPrePassInRender = false;
+            });
+            rtt.onAfterUnbindObservable.add(() => {
+                inRttRender = false;
+                rttDrawStates.push({
+                    enabled: prePass.enabled,
+                    targetEnabled: !!rtt._prePassRenderTarget?.enabled,
+                    mrtCount: rtt._prePassRenderTarget?.count ?? 0,
+                    boundPrePass: boundPrePassInRender,
+                });
+            });
+
+            // Cold start: first scene.render() without any prior warm-up frame
+            passes.length = 0;
+            sampled.length = 0;
+            scene.render();
+
+            expect(prePass.enabled).toBe(true);
+            expect(prePass.defaultRT.enabled).toBe(false);
+            expect(rtt._prePassRenderTarget).toBeTruthy();
+            expect(rtt._prePassRenderTarget!.enabled).toBe(true);
+            expect(rttDrawStates).toHaveLength(1);
+            expect(rttDrawStates[0].enabled).toBe(true);
+            expect(rttDrawStates[0].targetEnabled).toBe(true);
+            expect(rttDrawStates[0].mrtCount).toBeGreaterThan(1);
+            expect(rttDrawStates[0].boundPrePass).toBe(true);
+            const mainPass = passes.find((p) => p.camera === "main");
+            expect(mainPass).toBeTruthy();
+            expect(mainPass!.bound).toBeNull();
+
+            // Second frame: render-once RTT must not re-render; every-frame RTT renders again with prepass
+            passes.length = 0;
+            scene.render();
+            if (refreshRate === RenderTargetTexture.REFRESHRATE_RENDER_ONCE) {
+                expect(rttDrawStates).toHaveLength(1);
+            } else {
+                expect(rttDrawStates).toHaveLength(2);
+                expect(rttDrawStates[1].enabled).toBe(true);
+                expect(rttDrawStates[1].targetEnabled).toBe(true);
+                expect(rttDrawStates[1].boundPrePass).toBe(true);
+            }
+
+            bindFramebufferSpy.mockRestore();
+            await scene.whenReadyAsync();
+            ssao.dispose();
+            rtt.dispose();
+        });
+    });
+
+    it("enables prepass on the first frame for a render-once gathered RTT whose activeCamera uses SSAO2", async () => {
+        const main = new FreeCamera("main", new Vector3(0, 0, -5), scene);
+        const ssaoCam = new FreeCamera("ssaoCam", new Vector3(0, 0, -5), scene);
+        scene.activeCamera = main;
+
+        const mesh = CreateBox("box", { size: 1 }, scene);
+        const mat = new StandardMaterial("mat", scene);
+        const rtt = new RenderTargetTexture("gatheredRtt", { width: 64, height: 48 }, scene, false);
+        rtt.renderList = [mesh];
+        rtt.activeCamera = ssaoCam;
+        rtt.useCameraPostProcesses = true;
+        rtt.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
+        mat.reflectionTexture = rtt;
+        mesh.material = mat;
+
+        const ssao = new SSAO2RenderingPipeline("ssao", scene, 1, [ssaoCam]);
+        const prePass = scene.prePassRenderer!;
+
+        const rttDrawStates: { enabled: boolean; targetEnabled: boolean; mrtCount: number; boundPrePass: boolean }[] = [];
+        let inRttRender = false;
+        let boundPrePassInRender = false;
+        const origBindFramebuffer = engine.bindFramebuffer.bind(engine);
+        const bindFramebufferSpy = vi.spyOn(engine, "bindFramebuffer").mockImplementation((texture, ...args) => {
+            if (inRttRender && rtt._prePassRenderTarget && texture === rtt._prePassRenderTarget.renderTarget) {
+                boundPrePassInRender = true;
+            }
+            return origBindFramebuffer(texture, ...args);
+        });
+        rtt.onBeforeBindObservable.add(() => {
+            inRttRender = true;
+            boundPrePassInRender = false;
+        });
+        rtt.onAfterUnbindObservable.add(() => {
+            inRttRender = false;
+            rttDrawStates.push({
+                enabled: prePass.enabled,
+                targetEnabled: !!rtt._prePassRenderTarget?.enabled,
+                mrtCount: rtt._prePassRenderTarget?.count ?? 0,
+                boundPrePass: boundPrePassInRender,
+            });
+        });
+
+        scene.render();
+
+        expect(prePass.enabled).toBe(true);
+        expect(prePass.defaultRT.enabled).toBe(false);
+        expect(rttDrawStates).toHaveLength(1);
+        expect(rttDrawStates[0].enabled).toBe(true);
+        expect(rttDrawStates[0].targetEnabled).toBe(true);
+        expect(rttDrawStates[0].mrtCount).toBeGreaterThan(1);
+        expect(rttDrawStates[0].boundPrePass).toBe(true);
+
+        bindFramebufferSpy.mockRestore();
+        await scene.whenReadyAsync();
+        ssao.dispose();
+        rtt.dispose();
+    });
+
+    it("enables prepass on the first frame for a render-once RTT inheriting a secondary activeCamera with SSAO2", async () => {
+        const main = new FreeCamera("main", new Vector3(0, 0, -5), scene);
+        const ssaoCam = new FreeCamera("ssaoCam", new Vector3(0, 0, -5), scene);
+        scene.activeCameras = [main, ssaoCam];
+
+        const mesh = CreateBox("box", { size: 1 }, scene);
+        const mat = new StandardMaterial("mat", scene);
+        mesh.material = mat;
+
+        const ssao = new SSAO2RenderingPipeline("ssao", scene, 1, [ssaoCam]);
+        const prePass = scene.prePassRenderer!;
+
+        const rtt = new RenderTargetTexture("secondaryCamRtt", { width: 64, height: 48 }, scene, false);
+        rtt.renderList = [mesh];
+        rtt.useCameraPostProcesses = true;
+        rtt.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
+        ssaoCam.customRenderTargets.push(rtt);
+
+        const rttDrawStates: { enabled: boolean; targetEnabled: boolean; mrtCount: number; boundPrePass: boolean }[] = [];
+        let inRttRender = false;
+        let boundPrePassInRender = false;
+        const origBindFramebuffer = engine.bindFramebuffer.bind(engine);
+        const bindFramebufferSpy = vi.spyOn(engine, "bindFramebuffer").mockImplementation((texture, ...args) => {
+            if (inRttRender && rtt._prePassRenderTarget && texture === rtt._prePassRenderTarget.renderTarget) {
+                boundPrePassInRender = true;
+            }
+            return origBindFramebuffer(texture, ...args);
+        });
+        rtt.onBeforeBindObservable.add(() => {
+            inRttRender = true;
+            boundPrePassInRender = false;
+        });
+        rtt.onAfterUnbindObservable.add(() => {
+            inRttRender = false;
+            rttDrawStates.push({
+                enabled: prePass.enabled,
+                targetEnabled: !!rtt._prePassRenderTarget?.enabled,
+                mrtCount: rtt._prePassRenderTarget?.count ?? 0,
+                boundPrePass: boundPrePassInRender,
+            });
+        });
+
+        scene.render();
+
+        expect(prePass.enabled).toBe(true);
+        expect(prePass.defaultRT.enabled).toBe(false);
+        expect(rttDrawStates).toHaveLength(1);
+        expect(rttDrawStates[0].enabled).toBe(true);
+        expect(rttDrawStates[0].targetEnabled).toBe(true);
+        expect(rttDrawStates[0].mrtCount).toBeGreaterThan(1);
+        expect(rttDrawStates[0].boundPrePass).toBe(true);
+
+        bindFramebufferSpy.mockRestore();
+        await scene.whenReadyAsync();
+        ssao.dispose();
+        rtt.dispose();
+    });
+
+    it("keeps a cleanly disabled prepass disabled without marking materials dirty when planning a plain camera RTT", async () => {
+        const main = new FreeCamera("main", new Vector3(0, 0, -5), scene);
+        scene.activeCamera = main;
+
+        const mesh = CreateBox("box", { size: 1 }, scene);
+        const mat = new StandardMaterial("mat", scene);
+        mesh.material = mat;
+
+        const prePass = scene.enablePrePassRenderer()!;
+        // First update leaves prepass cleanly disabled
+        prePass.update();
+        expect(prePass.enabled).toBe(false);
+
+        const rtt = new RenderTargetTexture("plainRtt", { width: 64, height: 48 }, scene, false);
+        rtt.renderList = [mesh];
+        main.customRenderTargets.push(rtt);
+
+        const markDirtySpy = vi.spyOn(mat, "markAsDirty");
+        scene.render();
+
+        expect(prePass.enabled).toBe(false);
+        expect(rtt._prePassRenderTarget).toBeTruthy();
+        expect(rtt._prePassRenderTarget!.enabled).toBe(false);
+        expect(markDirtySpy).not.toHaveBeenCalled();
+
+        await scene.whenReadyAsync();
+        rtt.dispose();
+    });
 });
