@@ -310,6 +310,8 @@ describe("glTF Exporter - animations", () => {
         node.animations.push(animation);
         const dispose = vi.fn();
         const cleanupError = new Error("Extension cleanup failed");
+        const originalLogError = Logger.Error;
+        const originalOnNewCacheEntry = Logger.OnNewCacheEntry;
         const logError = vi.spyOn(Logger, "Error").mockImplementation(() => {});
         const name = "TEST_animation_bake_cleanup";
         GLTFExporter.RegisterExtension(name, () => ({ name, enabled: true, required: false, wasUsed: false, dispose }));
@@ -325,12 +327,23 @@ describe("glTF Exporter - animations", () => {
             expect(dispose).toHaveBeenCalledTimes(2);
             expect(logError).toHaveBeenCalledWith([expect.stringContaining("cleanup failed"), cleanupError]);
 
+            const logCallback = vi.fn(() => {
+                throw new Error("Application log callback failed");
+            });
+            Logger.OnNewCacheEntry = logCallback;
+            logError.mockImplementation(originalLogError);
+            await expect(exportAt(1e-10)).rejects.toThrow(/sample budget.*Increase animationSampleRate/);
+            expect(logCallback).toHaveBeenCalledWith(expect.stringContaining("cleanup failed"));
+            expect(dispose).toHaveBeenCalledTimes(3);
+            Logger.OnNewCacheEntry = originalOnNewCacheEntry;
+
             logError.mockClear();
             await expect(exportAt(0.5)).rejects.toBe(cleanupError);
-            expect(dispose).toHaveBeenCalledTimes(3);
+            expect(dispose).toHaveBeenCalledTimes(4);
             expect(logError).not.toHaveBeenCalled();
         } finally {
             GLTFExporter.UnregisterExtension(name);
+            Logger.OnNewCacheEntry = originalOnNewCacheEntry;
             logError.mockRestore();
         }
     });

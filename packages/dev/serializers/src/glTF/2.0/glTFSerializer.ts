@@ -192,7 +192,11 @@ export class GLTF2Export {
             try {
                 exporter.dispose();
             } catch (cleanupError) {
-                Logger.Error(["glTF exporter cleanup failed after generation failed.", cleanupError]);
+                try {
+                    Logger.Error(["glTF exporter cleanup failed after generation failed.", cleanupError]);
+                } catch {
+                    // Application log callbacks must not replace the original export error.
+                }
             }
             throw error;
         }
