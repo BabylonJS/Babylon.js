@@ -45,7 +45,7 @@ describe("ThinNativeEngine cube texture polynomial registration", () => {
                 getTextureWidth: () => 1,
                 getTextureHeight: () => 1,
             },
-        }) as ThinNativeEngine;
+        }) as InstanceType<typeof ThinNativeEngine>;
 
         const onLoad = vi.fn();
         const cube = new CubeTexture(`environment.${extension}`, engine, { buffer, prefiltered: true, createPolynomials: true, onLoad });
