@@ -40,6 +40,7 @@ function createMockGlobalState() {
         currentSnippetToken: "",
         currentSnippetRevision: "",
         loadingCodeInProgress: false,
+        documentGeneration: 0,
         unsupportedPlaygroundDocument: false,
         files: { "index.js": "export function createScene() { return {}; }" } as Record<string, string>,
         activeFilePath: "index.js",
@@ -141,20 +142,33 @@ describe("SaveManager", () => {
             expect(mockSaveSnippet).not.toHaveBeenCalled();
         });
 
-        it("does not change the URL when a save completes after the V3 handoff", async () => {
+        it.each(["success", "failure"])("ignores a stale save %s after a different document is ready", async (outcome) => {
             const globalState = createMockGlobalState();
             const save = Promise.withResolvers<ISaveSnippetResult>();
+            const saved = vi.fn();
+            const error = vi.fn();
+            globalState.onSavedObservable.add(saved);
+            globalState.onErrorObservable.add(error);
             mockSaveSnippet.mockReturnValueOnce(save.promise);
+            globalState.currentSnippetToken = "OLD";
 
             void new SaveManager(globalState);
             globalState.onSaveRequiredObservable.notifyObservers();
             expect(mockSaveSnippet).toHaveBeenCalledOnce();
-            globalState.unsupportedPlaygroundDocument = true;
-            save.resolve({ snippetId: "NEW123", id: "NEW123", version: "0" });
-            await save.promise;
+            globalState.documentGeneration++;
+            globalState.currentSnippetToken = "OTHER";
+            if (outcome === "success") {
+                save.resolve({ snippetId: "OLD#1", id: "OLD", version: "1" });
+                await save.promise;
+            } else {
+                save.reject(new Error("Save failed"));
+                await expect(save.promise).rejects.toThrow("Save failed");
+            }
 
             expect(history.replaceState).not.toHaveBeenCalled();
-            expect(globalState.currentSnippetToken).toBe("");
+            expect(globalState.currentSnippetToken).toBe("OTHER");
+            expect(saved).not.toHaveBeenCalled();
+            expect(error).not.toHaveBeenCalled();
         });
 
         it("calls SaveSnippet with the correct manifest and metadata", async () => {

@@ -47,6 +47,10 @@ describe("visual testing read-snippet helper", () => {
         expect(extractCode(MakeResponse({ unicode: "/w==" }))).toBe("\ufffd");
     });
 
+    it.each(["", Buffer.from('{"formatVersion":3').toString("base64")])("rejects an empty or truncated authoritative V3 document (%s)", (unicode) => {
+        expect(() => extractCode(MakeResponse({ code: JSON.stringify(Document), unicode, version: 3 }))).toThrow("Playground V3 payload unicode must contain a V3 document.");
+    });
+
     it("preserves V1 code and the V2 entry selection", () => {
         const source = "var createScene = () => 'こんにちは';\n";
         const unicode = Buffer.from(source, "utf8").toString("base64");
@@ -54,5 +58,6 @@ describe("visual testing read-snippet helper", () => {
 
         const v2 = { v: 2, entry: "src/scene.js", files: { "index.js": "not the entry", "src/scene.js": source } };
         expect(extractCode(MakeResponse({ code: JSON.stringify(v2), version: 3 }))).toBe(source);
+        expect(extractCode(MakeResponse({ code: JSON.stringify(v2), unicode: "", version: 3 }))).toBe(source);
     });
 });

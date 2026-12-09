@@ -57,6 +57,7 @@ export class Playground extends React.Component<
     private _globalState: GlobalState;
     private _syncTitle: () => void = () => {};
     private _savedObserver: IObserver | null = null;
+    private _documentResetObserver: IObserver | null = null;
 
     /**
      *
@@ -131,6 +132,7 @@ export class Playground extends React.Component<
         this._syncTitle();
         window.addEventListener("hashchange", this._syncTitle);
         this._savedObserver = this._globalState.onSavedObservable.add(this._syncTitle);
+        this._documentResetObserver = this._globalState.onDocumentResetObservable.add(this._syncTitle);
     }
 
     override componentDidMount() {
@@ -140,6 +142,7 @@ export class Playground extends React.Component<
     override componentWillUnmount() {
         window.removeEventListener("hashchange", this._syncTitle);
         this._savedObserver?.remove();
+        this._documentResetObserver?.remove(true);
     }
 
     override componentDidUpdate() {

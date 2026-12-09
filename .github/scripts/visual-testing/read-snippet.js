@@ -77,29 +77,39 @@ function decodeBase64ToString(base64Data) {
     return Buffer.from(base64Data, "base64").toString("utf8");
 }
 
+function parseJsonSource(source) {
+    try {
+        return JSON.parse(source);
+    } catch {
+        // Legacy single-file source need not be JSON.
+        return undefined;
+    }
+}
+
 function extractCode(snippetResponse) {
     const rawPayload = snippetResponse.jsonPayload ?? snippetResponse.payload ?? "{}";
     const payload = JSON.parse(rawPayload);
-    let codeField = String(payload.code ?? "");
+    const plainCode = String(payload.code ?? "");
+    const mirror = parseJsonSource(plainCode);
+    const identifiedV3 = payload.formatVersion === 3 || mirror?.formatVersion === 3;
+    const codeField = !identifiedV3 && payload.unicode ? decodeBase64ToString(payload.unicode) : plainCode;
+    const manifest = codeField === plainCode ? mirror : parseJsonSource(codeField);
 
-    if (payload.unicode) {
-        codeField = decodeBase64ToString(payload.unicode);
-    }
-
-    let manifest;
-    try {
-        manifest = JSON.parse(codeField);
-    } catch {
-        // Legacy single-file source need not be JSON.
-    }
-
-    const document = payload.formatVersion === 3 ? payload : manifest;
-    if (document?.formatVersion === 3) {
-        if (document === manifest && payload.unicode !== undefined) {
+    if (identifiedV3 || manifest?.formatVersion === 3) {
+        let document = payload.formatVersion === 3 ? payload : manifest;
+        if (document !== payload && payload.unicode !== undefined) {
+            if (typeof payload.unicode !== "string") {
+                throw new Error("Playground V3 payload unicode must be a string.");
+            }
+            let source;
             try {
-                new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(payload.unicode), (byte) => byte.charCodeAt(0)));
+                source = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(payload.unicode), (byte) => byte.charCodeAt(0)));
             } catch (error) {
                 throw new Error("Playground V3 payload unicode must be valid Base64-encoded UTF-8.", { cause: error });
+            }
+            document = parseJsonSource(source);
+            if (document?.formatVersion !== 3) {
+                throw new Error("Playground V3 payload unicode must contain a V3 document.");
             }
         }
         const { entry, files } = document;

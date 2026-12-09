@@ -27,8 +27,9 @@ export class SaveManager {
             }
 
             if (!this.globalState.currentSnippetTitle || !this.globalState.currentSnippetDescription || !this.globalState.currentSnippetTags) {
+                const generation = globalState.documentGeneration;
                 this.globalState.onMetadataWindowHiddenObservable.addOnce((status) => {
-                    if (status) {
+                    if (status && generation === globalState.documentGeneration) {
                         this._saveSnippet();
                     }
                 });
@@ -43,8 +44,9 @@ export class SaveManager {
                 return;
             }
             if (!this.globalState.currentSnippetTitle || !this.globalState.currentSnippetDescription || !this.globalState.currentSnippetTags) {
+                const generation = globalState.documentGeneration;
                 this.globalState.onMetadataWindowHiddenObservable.addOnce((status) => {
-                    if (status) {
+                    if (status && generation === globalState.documentGeneration) {
                         this._localSaveSnippet();
                     }
                 });
@@ -97,14 +99,17 @@ export class SaveManager {
     }
 
     private _saveSnippet() {
+        const generation = this.globalState.documentGeneration;
         // eslint-disable-next-line github/no-then
-        void this._saveSnippetAsync().catch((error) => {
+        void this._saveSnippetAsync(generation).catch((error) => {
             Logger.Error("Failed to save snippet:", error);
-            this.globalState.onErrorObservable.notifyObservers({ message: "Unable to save your code. It may be too long." });
+            if (generation === this.globalState.documentGeneration) {
+                this.globalState.onErrorObservable.notifyObservers({ message: "Unable to save your code. It may be too long." });
+            }
         });
     }
 
-    private async _saveSnippetAsync() {
+    private async _saveSnippetAsync(generation: number) {
         if (this.globalState.loadingCodeInProgress || this.globalState.unsupportedPlaygroundDocument) {
             return;
         }
@@ -124,7 +129,7 @@ export class SaveManager {
             }
         );
 
-        if (this.globalState.loadingCodeInProgress || this.globalState.unsupportedPlaygroundDocument) {
+        if (generation !== this.globalState.documentGeneration) {
             return;
         }
 

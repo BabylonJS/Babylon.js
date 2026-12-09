@@ -9,12 +9,14 @@ import { FetchSnippet, ParseSnippetResponse, PlaygroundDocumentRequiresPreviewEr
 const HydrationObserverTimeoutMs = 10000;
 export class LoadManager {
     private _previousHash = "";
-    private _loadGeneration = 0;
 
     public constructor(public globalState: GlobalState) {
         // Check the url to prepopulate data
         this._checkHash();
         window.addEventListener("hashchange", () => this._checkHash());
+        globalState.onDocumentResetObservable.add(() => {
+            this._previousHash = "";
+        });
 
         globalState.onLoadRequiredObservable.add((id) => {
             globalState.onDisplayWaitRingObservable.notifyObservers(true);
@@ -29,43 +31,29 @@ export class LoadManager {
         });
 
         globalState.onLocalLoadRequiredObservable.add(async () => {
+            const generation = globalState.documentGeneration;
             globalState.onDisplayWaitRingObservable.notifyObservers(true);
             const json = await this._pickJsonFileAsync();
+            if (generation !== globalState.documentGeneration) {
+                return;
+            }
             if (json) {
-                this._loadGeneration++;
-                this._previousHash = "";
-                location.hash = "";
-                this._clearUnsupportedDocument();
+                globalState.resetDocument();
+                globalState.loadingCodeInProgress = true;
+                globalState.onDisplayWaitRingObservable.notifyObservers(true);
                 this._processJsonPayloadFromString(json);
-            } else {
+            } else if (!globalState.loadingCodeInProgress) {
                 globalState.onDisplayWaitRingObservable.notifyObservers(false);
             }
         });
     }
 
-    private _clearUnsupportedDocument() {
-        if (this.globalState.unsupportedPlaygroundDocument) {
-            this.globalState.unsupportedPlaygroundDocument = false;
-            this.globalState.onErrorObservable.notifyObservers(null);
-        }
-    }
-
-    private _showUnsupportedDocument(error: PlaygroundDocumentRequiresPreviewError, snippetId?: string) {
-        this.globalState.unsupportedPlaygroundDocument = true;
+    private _showUnsupportedDocument() {
         this.globalState.currentSnippetToken = "";
         this.globalState.currentSnippetRevision = "";
         this.globalState.loadingCodeInProgress = false;
+        this.globalState.setUnsupportedPlaygroundDocument("This V3 snippet cannot run in the legacy Playground.");
         this.globalState.onDisplayWaitRingObservable.notifyObservers(false);
-
-        let previewUrl: string | undefined;
-        if (snippetId) {
-            const base = new URL(location.href);
-            base.pathname = base.pathname.replace(/\/pg\/.*/, "/");
-            const preview = new URL("next/index.html", base);
-            preview.hash = snippetId.split("#").map(encodeURIComponent).join("#");
-            previewUrl = preview.href;
-        }
-        this.globalState.onErrorObservable.notifyObservers({ message: error.message, previewUrl });
     }
 
     private _notifyLoadFailure(message: string) {
@@ -80,7 +68,7 @@ export class LoadManager {
         const startTime = Date.now();
 
         while (!this.globalState.onV2HydrateRequiredObservable.hasObservers()) {
-            if (generation !== this._loadGeneration) {
+            if (generation !== this.globalState.documentGeneration) {
                 return false;
             }
             if (Date.now() - startTime >= HydrationObserverTimeoutMs) {
@@ -178,16 +166,12 @@ export class LoadManager {
             }
             this._previousHash = pgHash;
             this._loadPlayground(pgHash.substring(1), suppressEngineSwitchDialog);
-        } else if (!location.hash) {
-            if (this._previousHash) {
-                this._loadGeneration++;
+        } else if (!location.hash && this._previousHash) {
+            if (this.globalState.loadingCodeInProgress || this.globalState.unsupportedPlaygroundDocument) {
+                this.globalState.resetDocument();
+            } else {
                 this._previousHash = "";
-                if (this.globalState.loadingCodeInProgress) {
-                    this.globalState.loadingCodeInProgress = false;
-                    this.globalState.onDisplayWaitRingObservable.notifyObservers(false);
-                }
             }
-            this._clearUnsupportedDocument();
         }
     }
 
@@ -212,7 +196,7 @@ export class LoadManager {
             const currentEngine = Utilities.ReadStringFromStore("engineVersion", "WebGL2", true);
             if (!engineInURL && currentEngine !== targetEngine && !suppressEngineSwitchDialog) {
                 const switchEngine = await this.globalState.showEngineSwitchDialogAsync({ currentEngine, targetEngine });
-                if (generation !== this._loadGeneration) {
+                if (generation !== this.globalState.documentGeneration) {
                     return;
                 }
                 if (switchEngine) {
@@ -223,7 +207,7 @@ export class LoadManager {
         }
 
         // A #local revision can be read before MonacoManager subscribes.
-        if (!(await this._waitForHydrationObserverAsync(generation)) || generation !== this._loadGeneration) {
+        if (!(await this._waitForHydrationObserverAsync(generation)) || generation !== this.globalState.documentGeneration) {
             return;
         }
 
@@ -249,14 +233,14 @@ export class LoadManager {
      * @param suppressEngineSwitchDialog - Whether to suppress the engine switch dialog
      */
     private _processJsonPayloadFromString(data: string, suppressEngineSwitchDialog = false) {
-        const generation = this._loadGeneration;
+        const generation = this.globalState.documentGeneration;
         // eslint-disable-next-line github/no-then
         void this._processJsonPayloadFromStringAsync(data, generation, suppressEngineSwitchDialog).catch((error) => {
-            if (generation !== this._loadGeneration) {
+            if (generation !== this.globalState.documentGeneration) {
                 return;
             }
             if (error instanceof PlaygroundDocumentRequiresPreviewError) {
-                this._showUnsupportedDocument(error);
+                this._showUnsupportedDocument();
                 return;
             }
             const message = error instanceof Error ? error.message : "Failed to process the playground snippet.";
@@ -268,7 +252,7 @@ export class LoadManager {
         const response = JSON.parse(data) as ISnippetServerResponse;
         const snippetId = this.globalState.currentSnippetToken ? `${this.globalState.currentSnippetToken}#${this.globalState.currentSnippetRevision || "0"}` : "local#0";
         const result = await ParseSnippetResponse(response, snippetId, { moduleFormat: "esm" });
-        if (generation !== this._loadGeneration) {
+        if (generation !== this.globalState.documentGeneration) {
             return;
         }
 
@@ -280,9 +264,9 @@ export class LoadManager {
     }
 
     private _loadPlayground(id: string, suppressEngineSwitchDialog = false) {
-        const generation = ++this._loadGeneration;
-        this._clearUnsupportedDocument();
+        const generation = ++this.globalState.documentGeneration;
         this.globalState.loadingCodeInProgress = true;
+        this.globalState.setUnsupportedPlaygroundDocument(null);
         try {
             if (id[0] === "#") {
                 id = id.substring(1);
@@ -305,11 +289,11 @@ export class LoadManager {
             // Use the snippet loader to fetch and parse the snippet
             // eslint-disable-next-line github/no-then
             void this._fetchAndProcessSnippetAsync(id, revision, generation, suppressEngineSwitchDialog).catch((error) => {
-                if (generation !== this._loadGeneration) {
+                if (generation !== this.globalState.documentGeneration) {
                     return;
                 }
                 if (error instanceof PlaygroundDocumentRequiresPreviewError) {
-                    this._showUnsupportedDocument(error, `${token}#${revision || "0"}`);
+                    this._showUnsupportedDocument();
                     return;
                 }
                 this.globalState.currentSnippetToken = token;
@@ -325,11 +309,11 @@ export class LoadManager {
 
     private async _fetchAndProcessSnippetAsync(id: string, revision: string, generation: number, suppressEngineSwitchDialog: boolean) {
         const serverResponse = await FetchSnippet(id, this.globalState.SnippetServerUrl);
-        if (generation !== this._loadGeneration) {
+        if (generation !== this.globalState.documentGeneration) {
             return;
         }
         const result = await ParseSnippetResponse(serverResponse, id, { moduleFormat: "esm" });
-        if (generation !== this._loadGeneration) {
+        if (generation !== this.globalState.documentGeneration) {
             return;
         }
 

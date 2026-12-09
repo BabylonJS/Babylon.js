@@ -52,7 +52,11 @@ export class MonacoManager {
     private _lastRunConfig: IRunConfig | null = null;
     private _lastRunConfigHash: string | null = null;
 
-    private _hydrating = false;
+    private _hydratingGeneration?: number;
+    private _switchingHydratedLanguage = false;
+    private get _hydrating() {
+        return this._hydratingGeneration === this.globalState.documentGeneration;
+    }
     private _diagnosticsGeneration = 0;
     private _initialized = false;
     private _skipOnceLocal = false;
@@ -71,10 +75,7 @@ export class MonacoManager {
 
         globalState.onNewRequiredObservable.add(() => {
             if (Utilities.CheckSafeMode("Are you sure you want to create a new playground?")) {
-                if (globalState.unsupportedPlaygroundDocument) {
-                    globalState.unsupportedPlaygroundDocument = false;
-                    globalState.onErrorObservable.notifyObservers(null);
-                }
+                globalState.resetDocument();
                 this._setNewContent();
                 this._resetEditor(true);
             }
@@ -82,6 +83,9 @@ export class MonacoManager {
 
         globalState.onClearRequiredObservable.add(() => {
             if (Utilities.CheckSafeMode("Are you sure you want to remove all your code?")) {
+                if (globalState.loadingCodeInProgress || globalState.unsupportedPlaygroundDocument) {
+                    globalState.resetDocument();
+                }
                 this._editorHost.editor?.setValue("");
                 this._resetEditor();
             }
@@ -134,10 +138,11 @@ export class MonacoManager {
             this._editorHost.editor?.updateOptions({ fontSize: parseInt(Utilities.ReadStringFromStore("font-size", "14")) } as any);
         });
 
-        globalState.onLanguageChangedObservable.add(async () => {
-            if (this._hydrating) {
+        globalState.onLanguageChangedObservable.add(() => {
+            if (this._switchingHydratedLanguage) {
                 return;
             }
+            globalState.resetDocument();
             this._setNewContent();
             this._syncBareImportStubsAsync();
             this.invalidateRunnerCache();
@@ -151,12 +156,21 @@ export class MonacoManager {
 
         // V2 hydrate
         this.globalState.onV2HydrateRequiredObservable.add(async ({ files, entry, imports, language }) => {
-            this._hydrating = true;
-            while (!this._initialized) {
+            const generation = globalState.documentGeneration;
+            this._hydratingGeneration = generation;
+            while (!this._initialized && this._hydrating) {
                 await new Promise((resolve) => setTimeout(resolve, 100));
             }
+            if (generation !== globalState.documentGeneration) {
+                return;
+            }
             if (language !== this.globalState.language) {
-                Utilities.SwitchLanguage(language, this.globalState, true);
+                this._switchingHydratedLanguage = true;
+                try {
+                    Utilities.SwitchLanguage(language, this.globalState, true);
+                } finally {
+                    this._switchingHydratedLanguage = false;
+                }
             }
             const first = entry && files[entry] ? entry : Object.keys(files)[0];
             this.setFiles(files, first, entry, imports);
@@ -167,9 +181,16 @@ export class MonacoManager {
             this._tsPipeline.forceSyncModels();
 
             // Sync ATA after hydration to ensure types are loaded
-            await this._syncBareImportStubsAsync();
-
-            this._hydrating = false;
+            try {
+                await this._syncBareImportStubsAsync();
+            } finally {
+                if (this._hydratingGeneration === generation) {
+                    this._hydratingGeneration = undefined;
+                }
+            }
+            if (generation !== globalState.documentGeneration) {
+                return;
+            }
             this._files.setDirty(false);
 
             const lastLocalJson = ReadLastLocal(this.globalState);
@@ -414,6 +435,9 @@ export class MonacoManager {
         const skipDiagnostics = !!runOptions?.skipDiagnostics;
 
         const onDiagnosticError: V2RunnerOptions["onDiagnosticError"] = ({ path, message, line, column }) => {
+            if (this.globalState.unsupportedPlaygroundDocument || runOptions?.isRunActive?.() === false) {
+                return;
+            }
             const err = new CompilationError();
             err.message = `${path}:${line}:${column} ${message}`;
             err.lineNumber = line;
@@ -853,18 +877,10 @@ export { Playground };`;
         this.globalState.entryFilePath = undefined as any;
         this.globalState.activeFilePath = undefined as any;
 
-        if (!this.globalState.loadingCodeInProgress) {
-            this.globalState.currentSnippetToken = "";
-        }
-
         this.globalState.onFilesChangedObservable.notifyObservers();
         this.globalState.onManifestChangedObservable.notifyObservers();
 
         this._setDefaultContent();
-
-        if (location.pathname.indexOf("pg/") !== -1) {
-            (window as any).location.pathname = "";
-        }
 
         this._syncBareImportStubsAsync();
     }
