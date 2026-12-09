@@ -449,8 +449,9 @@ async function _GetTextureEncodedDataAsync(
     imageType: string,
     imageQuality?: number
 ) {
-    let faceData = await texture.readPixels(face, i, undefined, false);
     const readPixelsInLinearSpace = texture.getInternalTexture()?._hardwareTexture?.readPixelsInLinearSpace;
+    const gammaSpace = texture.gammaSpace;
+    let faceData = await texture.readPixels(face, i, undefined, false);
     if (faceData && faceData.byteLength === (faceData as Uint8Array).length) {
         const faceDataFloat = new Float32Array(faceData.byteLength * 4);
         for (let i = 0; i < faceData.byteLength; i++) {
@@ -460,7 +461,7 @@ async function _GetTextureEncodedDataAsync(
             }
         }
         faceData = faceDataFloat;
-    } else if (faceData && texture.gammaSpace && !readPixelsInLinearSpace) {
+    } else if (faceData && gammaSpace && !readPixelsInLinearSpace) {
         const floatData = faceData as Float32Array;
         for (let i = 0; i < floatData.length; i++) {
             // Gamma to linear

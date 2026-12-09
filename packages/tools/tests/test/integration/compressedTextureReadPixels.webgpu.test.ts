@@ -298,3 +298,75 @@ test("computes irradiance and exports linear colors from the available mips of a
     expect(result.exportedCoefficient).toBe(0.375);
     expect(result.reloadedRed).toBeCloseTo(59 / 255, 2);
 });
+
+test("uses the sampled cube's color space when its URL changes during a face read", async ({ page }) => {
+    const { baseUrl } = getGlobalConfig();
+    await page.goto(baseUrl + "/empty.html");
+    await page.waitForFunction(() => window.BABYLON?.Tools);
+    const supported = await page.evaluate(async () => (await navigator.gpu?.requestAdapter())?.features.has("texture-compression-bc"));
+    test.skip(!supported, "Requires texture-compression-bc");
+    await page.evaluate(evaluateInitEngineForVisualization, {
+        engineName: "webgpu",
+        useLargeWorldRendering: false,
+        useReverseDepthBuffer: "false",
+        useNonCompatibilityMode: "false",
+        baseUrl,
+    });
+    const red = await page.evaluate(async () => {
+        const engine = window.engine as import("core/Engines/webgpuEngine").WebGPUEngine;
+        const scene = new window.BABYLON.Scene(engine);
+        const device = engine._device;
+        const cubes = (["bc1-rgba-unorm", "bc1-rgba-unorm-srgb"] as const).map((format) => {
+            const gpu = device.createTexture({
+                size: [4, 4, 6],
+                mipLevelCount: 3,
+                format,
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+            });
+            const block = new Uint8Array([0, 128, 0, 0, 0, 0, 0, 0]);
+            for (let face = 0; face < 6; face++) {
+                device.queue.writeTexture({ texture: gpu, origin: [0, 0, face] }, block, { bytesPerRow: 8 }, [4, 4]);
+            }
+            const internal = engine.wrapWebGPUTexture(gpu);
+            internal.url = format;
+            internal.isCube = true;
+            internal.generateMipMaps = true;
+            engine.getLoadedTexturesCache().push(internal);
+            return internal;
+        });
+        let url: string | undefined;
+        try {
+            const texture = new window.BABYLON.CubeTexture(cubes[0].url, scene);
+            texture.sphericalPolynomial = new window.BABYLON.SphericalPolynomial();
+            const readPixels = texture.readPixels.bind(texture);
+            let resume!: () => void;
+            const gate = new Promise<void>((resolve) => (resume = resolve));
+            texture.readPixels = async (...args) => {
+                texture.readPixels = readPixels;
+                const pixels = await readPixels(...args)!;
+                await gate;
+                return pixels;
+            };
+            const exporting = window.BABYLON.EnvironmentTextureTools.CreateEnvTextureAsync(texture, { imageType: "image/png" });
+            texture.updateURL(cubes[1].url);
+            resume();
+            url = URL.createObjectURL(new Blob([await exporting]));
+            const reloaded = await new Promise<InstanceType<typeof window.BABYLON.CubeTexture>>((resolve, reject) => {
+                const cube = new window.BABYLON.CubeTexture(url!, scene, { forcedExtension: ".env", prefiltered: true, onLoad: () => resolve(cube), onError: reject });
+            });
+            const first = (await reloaded.readPixels(0)) as Float32Array;
+            const second = (await reloaded.readPixels(1)) as Float32Array;
+            return [first[0], second[0]];
+        } finally {
+            scene.dispose();
+            for (const cube of cubes) {
+                cube.dispose();
+            }
+            if (url) {
+                URL.revokeObjectURL(url);
+            }
+        }
+    });
+    expect(red[0]).toBeCloseTo((132 / 255) ** 2.2, 2);
+    expect(red[1]).toBeCloseTo(59 / 255, 2);
+});
