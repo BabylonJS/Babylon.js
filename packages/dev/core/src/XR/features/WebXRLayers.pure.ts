@@ -205,6 +205,46 @@ export class WebXRLayers extends WebXRAbstractFeature {
     private _compositionLayerTextureMapping: WeakMap<XRCompositionLayer, ThinTexture> = new WeakMap();
     private _layerToRTTProviderMapping: WeakMap<XRCompositionLayer, WebXRLayerRenderTargetTextureProvider<WebXRSupportedLayerType>> = new WeakMap();
     private _layerCleanupFunctions = new WeakMap<WebXRLayerWrapper<WebXRSupportedLayerType>, () => void>();
+    /**
+     * Removals the session has not accepted yet: the layer stays tracked (and rendered, if it was) until it does. A removal is
+     * here only while it is the latest edit of its layer: adding the layer again supersedes it, see {@link _pendingAdditions}.
+     */
+    private _pendingRemovals = new Map<WebXRLayerWrapper<WebXRSupportedLayerType>, { dispose: boolean }>();
+    /**
+     * The additions the session has not accepted or rejected yet, while each is the latest edit of its layer. The render
+     * state edits of a layer apply in order, and each one updates the layer's tracking only while no later edit of the same
+     * layer supersedes it: a removal followed by an addition in the same turn leaves the layer tracked, whatever order the
+     * session settles them in.
+     */
+    private _pendingAdditions = new Map<WebXRLayerWrapper<WebXRSupportedLayerType>, object>();
+    /**
+     * The latest addition of each layer while the session has not settled it, whether or not a removal requested since
+     * supersedes it: only that addition arms the layer's entry in {@link _additionsNotInEffect}.
+     */
+    private _latestAdditions = new Map<WebXRLayerWrapper<WebXRSupportedLayerType>, object>();
+    /**
+     * Composition layers tracked (and counted) whose addition is not in effect yet, with the XR frame (and its timestamp) in
+     * which the session accepted it, or null while the request is queued or pending. The runtime rejects sub-image requests
+     * for a layer that the render state in effect does not hold, so frames leave these alone until it does.
+     */
+    private _additionsNotInEffect = new Map<WebXRLayerWrapper<WebXRSupportedLayerType>, Nullable<{ frame: Nullable<XRFrame>; timestamp: number }>>();
+    /** The layers this feature's factories created, which it releases when it is detached unless the app took them over. */
+    private _ownedLayers = new WeakSet<WebXRLayerWrapper<WebXRSupportedLayerType>>();
+    /**
+     * Layers the app took over (the session accepted their removal without disposal, or the feature stopped tracking them
+     * without disposing them) and that no addition the session accepted has made this feature's to release again. Kept apart
+     * from the pending edits: adding such a layer again tracks it at once, but until the session accepts that addition the
+     * layer is still the app's, whatever stops tracking it meanwhile.
+     */
+    private _keptByApp = new WeakSet<WebXRLayerWrapper<WebXRSupportedLayerType>>();
+    /** Counts the detaches: a request made before a detach no longer decides anything about its layer once it settles. */
+    private _detachCount = 0;
+    /**
+     * Owned layers whose addition the session rejected: not among this feature's layers or its layer count, but still
+     * released when the feature is detached. Adding one again or removing it takes it out. The app can still put one in the
+     * render state through the session manager, so removing or detaching one takes it out of the render state first.
+     */
+    private _rejectedLayers: WebXRLayerWrapper<WebXRSupportedLayerType>[] = [];
 
     constructor(
         _xrSessionManager: WebXRSessionManager,
@@ -285,6 +325,9 @@ export class WebXRLayers extends WebXRAbstractFeature {
             this.createProjectionLayer(projectionLayerInit /*, projectionLayerMultiview*/);
         }
         this._projectionLayerInitialized = true;
+        // The features manager detaches features when the session ends, but its observer is cleared when the session
+        // manager is disposed; the session cleanup runs either way.
+        this._addNewAttachObserver(this._xrSessionManager._onSessionCleanupObservable, () => this.detach());
         this._addNewAttachObserver(this._xrSessionManager.onXRReferenceSpaceChanged, (referenceSpace) => {
             for (const layer of this._existingLayers) {
                 if (layer instanceof WebXRSpatialLayerWrapper && layer.usesSessionReferenceSpace) {
@@ -300,11 +343,37 @@ export class WebXRLayers extends WebXRAbstractFeature {
         if (!super.detach()) {
             return false;
         }
-        for (const layer of this._existingLayers) {
-            this._layerCleanupFunctions.get(layer)?.();
-            layer.dispose();
+        if (this._xrSessionManager.inXRSession) {
+            // Take the composition layers of this feature out of the render state; the session manager disposes them once
+            // the session stops using them. Projection layers stay: the session keeps rendering through them until they
+            // are replaced or the session ends.
+            // A layer whose addition was rejected is taken out as well: the app can have put it in the render state itself
+            // since (the edit leaves the render state alone if none of them is there).
+            const retiring: XRLayer[] = [];
+            for (const tracked of [this._existingLayers, this._rejectedLayers]) {
+                for (const wrappedLayer of tracked) {
+                    if (wrappedLayer.layerType !== "XRProjectionLayer") {
+                        retiring.push(wrappedLayer.layer);
+                    }
+                }
+            }
+            this._editRenderStateLayers((layer) => retiring.includes(layer));
         }
-        this._existingLayers.length = 0;
+        for (const tracked of [this._existingLayers, this._rejectedLayers]) {
+            for (const layer of tracked) {
+                // A layer the app asked to remove without disposing it is the app's from now on. So is a layer it took over
+                // earlier and added again, while the session has not accepted that addition: the last edit the session
+                // accepted decides, unless a removal requested since asks otherwise.
+                const pendingRemoval = this._pendingRemovals.get(layer);
+                this._releaseLayer(layer, pendingRemoval ? pendingRemoval.dispose : !this._keptByApp.has(layer));
+            }
+            tracked.length = 0;
+        }
+        this._detachCount++;
+        this._pendingRemovals.clear();
+        this._pendingAdditions.clear();
+        this._latestAdditions.clear();
+        this._additionsNotInEffect.clear();
         for (const layer of this._fallbackLayers) {
             layer.dispose();
         }
@@ -452,7 +521,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             return null;
         }
 
-        this._validateLayerCount(this._existingLayers.length + 1);
+        this._validateLayerCount(this._renderStateLayerCount + 1);
         const dimensions = this._getProjectionLayerDimensions();
         const defaultViewPixelWidth = layerType === "XRCubeLayer" ? Math.min(dimensions.width, dimensions.height) : dimensions.width;
         const defaultViewPixelHeight = layerType === "XRCubeLayer" ? defaultViewPixelWidth : dimensions.height;
@@ -549,6 +618,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             const rttProvider = wrapper.createRenderTargetTextureProvider(this._xrSessionManager);
             this._layerToRTTProviderMapping.set(layer, rttProvider);
         }
+        this._ownedLayers.add(wrapper);
         this.addXRSessionLayer(wrapper);
         return wrapper;
     }
@@ -584,7 +654,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             return null;
         }
 
-        this._validateLayerCount(this._existingLayers.length + 1);
+        this._validateLayerCount(this._renderStateLayerCount + 1);
         const populatedParams = {
             space: this._xrSessionManager.referenceSpace,
             layout: "mono",
@@ -602,6 +672,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             transformInfo.ownsNode,
             options.layerInit?.space === undefined
         );
+        this._ownedLayers.add(wrapper);
         this.addXRSessionLayer(wrapper);
         return wrapper;
     }
@@ -615,11 +686,13 @@ export class WebXRLayers extends WebXRAbstractFeature {
     public createProjectionLayer(params = DefaultXRProjectionLayerInit, multiview = this._isMultiviewEnabled): WebXRProjectionLayerWrapper {
         const extendedParams = this._extendXRLayerInit(params, multiview);
         this._validateLayerInit(extendedParams, multiview);
-        this._validateLayerCount(this._existingLayers.length + 1);
+        this._validateLayerCount(this._renderStateLayerCount + 1);
 
         const projLayer = this._xrWebGLBinding.createProjectionLayer(extendedParams);
         const layer = new WebXRProjectionLayerWrapper(projLayer, multiview, this._xrWebGLBinding);
-        this.addXRSessionLayer(layer);
+        this._ownedLayers.add(layer);
+        // The projection layer of an attach is not returned to anyone: if the session rejects it, release it now.
+        this._addXRSessionLayer(layer, !this._projectionLayerInitialized);
         return layer;
     }
 
@@ -633,14 +706,15 @@ export class WebXRLayers extends WebXRAbstractFeature {
         if (!this._xrSessionManager.inXRSession) {
             throw new Error("Cannot create a layer outside of a WebXR session. Make sure the session has started before creating layers.");
         }
-        this._validateLayerCount(this._existingLayers.length + 1);
+        this._validateLayerCount(this._renderStateLayerCount + 1);
         const binding = this._xrGPUBinding!;
         const init = CreateDefaultXRGPUProjectionLayerInit(binding.getPreferredColorFormat());
         init.scaleFactor = this._options.projectionLayerInit?.scaleFactor ?? init.scaleFactor;
         init.textureUsage = textureUsage ?? GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage);
         const projLayer = binding.createProjectionLayer(init);
         const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
-        this.addXRSessionLayer(layer);
+        this._ownedLayers.add(layer);
+        this._addXRSessionLayer(layer, !this._projectionLayerInitialized);
         return layer;
     }
 
@@ -1054,41 +1128,231 @@ export class WebXRLayers extends WebXRAbstractFeature {
 
     /**
      * Add a new layer to the already-existing list of layers
+     * If the session rejects the render state with the layer (or the layer limit no longer allows it once the render state
+     * requests before it settle), the layer is no longer tracked or counted. A layer this feature created stays its own:
+     * it is released when the feature is detached, unless it is added again or removed first. Any other layer is the app's
+     * to add again or dispose.
      * @param wrappedLayer the new layer to add to the existing ones
      */
     public addXRSessionLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>) {
-        this._validateLayerCount(this._existingLayers.length + 1);
-        this._existingLayers.push(wrappedLayer);
-        this.setXRSessionLayers(this._existingLayers);
+        this._addXRSessionLayer(wrappedLayer, false);
+    }
+
+    /**
+     * Adds a layer to the render state. The layer is tracked (counted and rendered into) from now on; if the session rejects
+     * the render state with it, it is no longer tracked.
+     * @param wrappedLayer the layer to add
+     * @param disposeIfRejected whether to dispose the wrapper if the session rejects it (nobody else can release it)
+     */
+    private _addXRSessionLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, disposeIfRejected: boolean): void {
+        this._validateLayerCount(this._renderStateLayerCount + 1);
+        const rejectedIndex = this._rejectedLayers.indexOf(wrappedLayer);
+        if (rejectedIndex !== -1) {
+            this._rejectedLayers.splice(rejectedIndex, 1);
+        }
+        // A removal of this layer that the session has not accepted yet still applies first, but no longer stops tracking
+        // the layer: this addition, which applies after it, decides.
+        this._pendingRemovals.delete(wrappedLayer);
+        const addition = {};
+        const detachCount = this._detachCount;
+        this._pendingAdditions.set(wrappedLayer, addition);
+        this._latestAdditions.set(wrappedLayer, addition);
+        if (this._existingLayers.indexOf(wrappedLayer) === -1) {
+            this._existingLayers.push(wrappedLayer);
+        }
+        // Edit the render state rather than rebuilding it from this feature's layers, so layers added by the app (or by
+        // another feature) stay. A projection layer goes first and replaces a retired one.
+        const added = wrappedLayer.layer;
+        if (
+            wrappedLayer instanceof WebXRCompositionLayerWrapper &&
+            wrappedLayer.layerType !== "XRProjectionLayer" &&
+            wrappedLayer.usesRenderTargetProvider &&
+            wrappedLayer.renderTargetTextureProvider &&
+            !this._layerToRTTProviderMapping.has(wrappedLayer.layer)
+        ) {
+            // Removed earlier without being disposed: rendered into again, through the provider it kept.
+            this._layerToRTTProviderMapping.set(wrappedLayer.layer, wrappedLayer.renderTargetTextureProvider);
+        }
+        const isProjection = wrappedLayer.layerType === "XRProjectionLayer";
+        // The first layer of an attach (its projection layer) becomes the base layer, which feeds the WebXR camera.
+        const becomesBaseLayer = !this._projectionLayerInitialized && this._existingLayers[0] === wrappedLayer;
+        if (!isProjection) {
+            // Not rendered into until the render state with it is in effect (projection layers follow the base layer).
+            this._additionsNotInEffect.set(wrappedLayer, null);
+        }
+        this._editRenderStateLayers(
+            (layer) => layer === added,
+            isProjection,
+            added,
+            (accepted) => {
+                if (accepted && becomesBaseLayer) {
+                    // The session composes this projection layer once the render state with it is in effect, in place of
+                    // its previous base layer, whether or not this feature still tracks the layer (a detach leaves
+                    // projection layers in the render state): the camera switches to it then.
+                    this._xrSessionManager._useBaseLayerWrapperWhenInEffect(wrappedLayer as WebXRLayerWrapper);
+                }
+                if (detachCount !== this._detachCount) {
+                    // Detached meanwhile: the layer was released then, and an addition made since settles on its own.
+                    return;
+                }
+                const latest = this._pendingAdditions.get(wrappedLayer) === addition;
+                if (latest) {
+                    this._pendingAdditions.delete(wrappedLayer);
+                }
+                const latestAddition = this._latestAdditions.get(wrappedLayer) === addition;
+                if (latestAddition) {
+                    this._latestAdditions.delete(wrappedLayer);
+                }
+                if (!accepted) {
+                    // A later addition of the layer settles after this one and decides; a later removal has nothing left to
+                    // take out (see _untrackRejectedLayer).
+                    if (latest || this._pendingRemovals.has(wrappedLayer)) {
+                        this._untrackRejectedLayer(wrappedLayer, disposeIfRejected);
+                    }
+                    return;
+                }
+                // The session holds the layer through this feature again: the feature releases it like any layer it tracks.
+                this._keptByApp.delete(wrappedLayer);
+                if (latestAddition && this._additionsNotInEffect.has(wrappedLayer)) {
+                    // The render state with it takes effect when a later frame starts (WebXR Device API, updateRenderState():
+                    // the pending render state is applied when the next animation frame starts). Only the latest addition of
+                    // the layer arms the entry: while a later one is pending, a removal requested in between can replace the
+                    // render state of this one, and the runtime rejects a sub-image request for a layer that the render
+                    // state in effect does not hold (WebXR Layers, getSubImage() and getViewSubImage(): InvalidStateError).
+                    this._additionsNotInEffect.set(wrappedLayer, { frame: this._xrSessionManager.currentFrame, timestamp: this._xrSessionManager.currentTimestamp });
+                }
+            },
+            // A composition layer whose addition is still queued when the feature is detached is not added: the detach
+            // released it (and took this feature's composition layers out of the render state), and the session manager
+            // may have disposed it since. A projection layer is added still, as a detach leaves projection layers in the
+            // render state; the session manager keeps it until then (see WebXRSessionManager._isLayerInUse).
+            isProjection ? undefined : () => detachCount === this._detachCount
+        );
+    }
+
+    private _untrackRejectedLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, dispose: boolean): void {
+        const index = this._existingLayers.indexOf(wrappedLayer);
+        if (index === -1) {
+            // Detached (and retired) or removed meanwhile.
+            return;
+        }
+        this._existingLayers.splice(index, 1);
+        this._additionsNotInEffect.delete(wrappedLayer);
+        // A removal requested meanwhile has nothing left to take out of the render state, but may still ask to dispose.
+        const pendingRemoval = this._pendingRemovals.get(wrappedLayer);
+        this._pendingRemovals.delete(wrappedLayer);
+        if (dispose || pendingRemoval) {
+            // Disposed, unless the app removed it without disposing it: then it is the app's now.
+            this._releaseLayer(wrappedLayer, dispose || pendingRemoval!.dispose);
+        } else if (this._ownedLayers.has(wrappedLayer)) {
+            // Out of this feature's layers and the layer count, but still released when the feature is detached.
+            this._rejectedLayers.push(wrappedLayer);
+        }
     }
 
     /**
      * Removes a non-projection layer from the current XR session.
+     * The removal is requested now; once the session accepts it, the layer is no longer tracked or rendered. If the session
+     * rejects it, the layer stays, and removing it can be tried again. When `dispose` is true, the wrapper is disposed (and
+     * its native composition layer destroyed) once an XR frame starts with the render state without it, or when the session
+     * ends if that comes first: the runtime can still use the layer until then.
+     * A layer this feature created whose addition the session rejected is removed the same way: the app can have put it in
+     * the render state through the session manager since. A rejected projection layer is released without a request.
      * @param wrappedLayer the layer wrapper to remove
      * @param dispose whether to dispose the wrapper and destroy its native composition layer
-     * @returns whether the layer was present and removed
+     * @returns whether the layer was present and its removal requested
      */
     public removeXRSessionLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, dispose = true): boolean {
-        const index = this._existingLayers.indexOf(wrappedLayer);
-        if (index === -1) {
+        // A rejected addition is one request: it does not tell whether the layer is in the render state now (the app can
+        // have put it there through the session manager), so its removal is requested like any other.
+        const rejected = this._rejectedLayers.indexOf(wrappedLayer) !== -1;
+        if (!rejected && this._existingLayers.indexOf(wrappedLayer) === -1) {
             return false;
         }
         if (wrappedLayer.layerType === "XRProjectionLayer") {
-            Logger.Warn("The active projection layer cannot be removed from WebXRLayers.");
-            return false;
+            if (!rejected) {
+                Logger.Warn("The active projection layer cannot be removed from WebXRLayers.");
+                return false;
+            }
+            // A removal never takes a projection layer out of the render state: if the app put this one there, the session
+            // renders through it until another replaces it or the session ends, and the wrapper is disposed after that.
+            this._pendingRemovals.delete(wrappedLayer);
+            this._commitRemoval(wrappedLayer, dispose);
+            return true;
         }
+        const pendingRemoval = this._pendingRemovals.get(wrappedLayer);
+        if (pendingRemoval) {
+            pendingRemoval.dispose ||= dispose;
+            return true;
+        }
+        if (!this._xrSessionManager.inXRSession) {
+            this._commitRemoval(wrappedLayer, dispose);
+            return true;
+        }
+        const removal = { dispose };
+        this._pendingRemovals.set(wrappedLayer, removal);
+        // An addition of this layer that the session has not settled yet no longer decides its tracking: this removal does.
+        this._pendingAdditions.delete(wrappedLayer);
+        const removed = wrappedLayer.layer;
+        this._editRenderStateLayers(
+            (layer) => layer === removed,
+            false,
+            undefined,
+            (accepted) => {
+                if (accepted && !removal.dispose) {
+                    // The layer is the app's from now on, even if a later edit of it supersedes this removal: adding it
+                    // again does not make it this feature's to release unless the session accepts that addition.
+                    this._ownedLayers.delete(wrappedLayer);
+                    this._keptByApp.add(wrappedLayer);
+                }
+                if (this._pendingRemovals.get(wrappedLayer) !== removal) {
+                    // Detached, or added again (which supersedes this removal), meanwhile.
+                    return;
+                }
+                this._pendingRemovals.delete(wrappedLayer);
+                if (accepted) {
+                    this._commitRemoval(wrappedLayer, removal.dispose);
+                }
+            }
+        );
+        return true;
+    }
 
-        this._existingLayers.splice(index, 1);
+    private _commitRemoval(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, dispose: boolean): void {
+        for (const tracked of [this._existingLayers, this._rejectedLayers]) {
+            const index = tracked.indexOf(wrappedLayer);
+            if (index !== -1) {
+                tracked.splice(index, 1);
+                this._releaseLayer(wrappedLayer, dispose);
+                return;
+            }
+        }
+    }
+
+    /**
+     * Releases a layer this feature no longer tracks: every path that stops tracking one ends here.
+     * @param wrappedLayer the layer wrapper
+     * @param dispose true to dispose the wrapper once the session no longer uses its layer; false to leave it to the app,
+     * which owns it from now on even if this feature created it
+     */
+    private _releaseLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, dispose: boolean): void {
+        this._additionsNotInEffect.delete(wrappedLayer);
+        this._latestAdditions.delete(wrappedLayer);
+        this._releaseLayerBindings(wrappedLayer);
+        this._ownedLayers.delete(wrappedLayer);
+        if (dispose) {
+            this._xrSessionManager._retireLayerWrapper(wrappedLayer);
+        } else {
+            this._keptByApp.add(wrappedLayer);
+        }
+    }
+
+    private _releaseLayerBindings(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>): void {
         this._layerCleanupFunctions.get(wrappedLayer)?.();
         if (wrappedLayer instanceof WebXRCompositionLayerWrapper) {
             this._layerToRTTProviderMapping.delete(wrappedLayer.layer);
             this._compositionLayerTextureMapping.delete(wrappedLayer.layer);
         }
-        this.setXRSessionLayers(this._existingLayers);
-        if (dispose) {
-            wrappedLayer.dispose();
-        }
-        return true;
     }
 
     /**
@@ -1128,10 +1392,77 @@ export class WebXRLayers extends WebXRAbstractFeature {
         // Clear out the layer-related fields.
         renderStateInit.baseLayer = undefined;
         renderStateInit.layers = wrappedLayers.map((wrappedLayer) => wrappedLayer.layer);
-        this._xrSessionManager.updateRenderState(renderStateInit);
-        if (!this._projectionLayerInitialized) {
-            this._xrSessionManager._setBaseLayerWrapper(wrappedLayers.length > 0 ? (wrappedLayers.at(0)! as WebXRLayerWrapper) : null);
+        // Before attaching completes, the first layer becomes the base layer once the render state with it is in effect.
+        this._xrSessionManager._updateRenderState(
+            renderStateInit,
+            this._projectionLayerInitialized ? undefined : wrappedLayers.length > 0 ? (wrappedLayers[0] as WebXRLayerWrapper) : null
+        );
+    }
+
+    /**
+     * Edits the layers of the render state through the session manager, which orders the edit after pending requests.
+     * Besides the layers `remove` selects, the edit takes out retired composition layers that are still there (a removal
+     * the session rejected) and, when a projection layer is added, the retired projection layer it replaces. Layers this
+     * feature did not create stay.
+     * @param remove selects the layers to take out
+     * @param replacesProjection whether `add` is a projection layer, which goes first and replaces a retired one
+     * @param add a layer to add, if any
+     * @param onSettled called once the session accepted or rejected the edit, see WebXRSessionManager._editRenderStateLayers
+     * @param stillAdds whether `add` is still to be added when the edit runs (it may wait for earlier requests to settle)
+     */
+    private _editRenderStateLayers(
+        remove: (layer: XRLayer) => boolean,
+        replacesProjection = false,
+        add?: XRLayer,
+        onSettled?: (accepted: boolean) => void,
+        stillAdds?: () => boolean
+    ): void {
+        const sessionManager = this._xrSessionManager;
+        const edit = (layers: readonly XRLayer[]): Nullable<XRLayer[]> => {
+            let changed = false;
+            const kept: XRLayer[] = [];
+            for (const layer of layers) {
+                const retired = sessionManager._getRetiredLayerWrapper(layer);
+                if (remove(layer) || (retired && (replacesProjection || retired.layerType !== "XRProjectionLayer"))) {
+                    changed = true;
+                } else {
+                    kept.push(layer);
+                }
+            }
+            if (add && (!stillAdds || stillAdds())) {
+                const added = replacesProjection ? [add, ...kept] : [...kept, add];
+                // Checked again against the render state the edit actually applies to: a request before it that would
+                // have freed a slot can be rejected. Throwing rejects the edit.
+                this._validateLayerCount(added.length);
+                return added;
+            }
+            return changed ? kept : null;
+        };
+        sessionManager._editRenderStateLayers(edit, onSettled, add ?? null, stillAdds);
+    }
+
+    /**
+     * The number of layers in the render state once this feature's next edit applies: the layers of the render state once
+     * every pending request and queued edit applies (including layers this feature did not create and layers added in
+     * the same turn), less the retired layers the edit takes out, and at least this feature's own layers that stay.
+     */
+    private get _renderStateLayerCount(): number {
+        const sessionManager = this._xrSessionManager;
+        let count = 0;
+        if (sessionManager.session) {
+            for (const layer of sessionManager._projectedRenderStateLayers) {
+                if (!sessionManager._getRetiredLayerWrapper(layer)) {
+                    count++;
+                }
+            }
         }
+        let own = 0;
+        for (const wrappedLayer of this._existingLayers) {
+            if (!this._pendingRemovals.has(wrappedLayer)) {
+                own++;
+            }
+        }
+        return Math.max(count, own);
     }
 
     private _validateLayerCount(layerCount: number): void {
@@ -1217,14 +1548,45 @@ export class WebXRLayers extends WebXRAbstractFeature {
         super.dispose();
     }
 
+    /**
+     * Whether a layer whose latest addition was not in effect yet is in effect in the current XR frame.
+     * Once the session accepted the latest addition in an earlier frame and the render state in effect holds the layer (see
+     * WebXRSessionManager._isLayerInEffect), the layer is rendered like any other from then on.
+     * Until then (the addition is queued, pending, or accepted in this frame, or a later edit of the layer is), an earlier
+     * addition can be in effect: a runtime that reports the layers it composes (`session.renderState` is the active render
+     * state, WebXR Device API, 4.1 "XRSession") tells for this frame. Without that report, the layer waits.
+     * @param wrappedLayer a layer whose addition was not in effect yet
+     * @returns whether the layer is in effect in this frame
+     */
+    private _takesEffectInThisFrame(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>): boolean {
+        const accepted = this._additionsNotInEffect.get(wrappedLayer);
+        const sessionManager = this._xrSessionManager;
+        // Some hosts pass the same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
+        if (accepted && (accepted.frame !== sessionManager.currentFrame || accepted.timestamp !== sessionManager.currentTimestamp)) {
+            // _isLayerInEffect already checks the layers the runtime reports, if it reports any.
+            if (!sessionManager._isLayerInEffect(wrappedLayer.layer)) {
+                return false;
+            }
+            this._additionsNotInEffect.delete(wrappedLayer);
+            return true;
+        }
+        // In effect in this frame only: a removal still unsettled can take it out from the next frame on.
+        return !!sessionManager.session?.renderState?.layers?.includes(wrappedLayer.layer);
+    }
+
     protected _onXRFrame(_xrFrame: XRFrame): void {
         for (let i = 0; i < this._fallbackLayers.length; ++i) {
             this._fallbackLayers[i].updateFromTransformNode(this._xrSessionManager.worldScalingFactor);
         }
 
         const layers = this._existingLayers;
+        const additionsNotInEffect = this._additionsNotInEffect;
         for (let i = 0; i < layers.length; ++i) {
             const layer = layers[i];
+            if (additionsNotInEffect.size && additionsNotInEffect.has(layer) && !this._takesEffectInThisFrame(layer)) {
+                // Queued, pending, or accepted but not in effect yet: no sub-image, no layer update.
+                continue;
+            }
             if (layer instanceof WebXRSpatialLayerWrapper) {
                 layer.updateFromTransformNode(this._xrSessionManager.scene.useRightHandedSystem, this._xrSessionManager.worldScalingFactor);
             }
