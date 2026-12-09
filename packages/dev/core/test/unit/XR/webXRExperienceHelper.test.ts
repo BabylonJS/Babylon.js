@@ -5,6 +5,7 @@
 import { NullEngine } from "core/Engines";
 import { Scene } from "core/scene";
 import { UniversalCamera } from "core/Cameras/universalCamera";
+import { Observable } from "core/Misc/observable";
 import { Vector3 } from "core/Maths/math.vector";
 import { WebXRExperienceHelper } from "core/XR/webXRExperienceHelper";
 import { WebGPUXREngineNotCompatibleErrorMessage, WebGPUXRNotSupportedErrorMessage } from "core/XR/webXRGraphicsBinding";
@@ -311,6 +312,73 @@ describe("WebXRExperienceHelper", () => {
             endHandlers[1]();
             expect(scene.activeCamera).toBe(nonVRCamera);
             expect(attachSpy).toHaveBeenCalledTimes(2);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+        });
+
+        it("preserves cached onXRSessionEnded replay for a public subscription installed inside onObserverAdded during mandatory registration", async () => {
+            const nonVRCamera = scene.activeCamera as UniversalCamera;
+            const endHandlers: Array<() => void> = [];
+            vi.mocked(helper.sessionManager.initializeSessionAsync).mockRestore();
+            vi.spyOn(helper.sessionManager, "runXRRenderLoop").mockImplementation(() => {});
+            vi.spyOn(helper.sessionManager, "setReferenceSpaceTypeAsync").mockResolvedValue({} as XRReferenceSpace);
+            vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
+            (helper.sessionManager as any)._xrNavigator = {
+                xr: {
+                    requestSession: vi.fn(async () => {
+                        let onEnd: (() => void) | null = null;
+                        const session: any = {
+                            addEventListener: vi.fn((event: string, cb: () => void) => {
+                                if (event === "end") {
+                                    onEnd = cb;
+                                    endHandlers.push(cb);
+                                }
+                            }),
+                            removeEventListener: vi.fn(),
+                            updateRenderState: vi.fn(),
+                            requestReferenceSpace: vi.fn(async () => ({})),
+                            requestAnimationFrame: vi.fn(() => 1),
+                            cancelAnimationFrame: vi.fn(),
+                            end: vi.fn(async () => {
+                                onEnd?.();
+                            }),
+                            renderState: {},
+                        };
+                        return session;
+                    }),
+                },
+            };
+
+            let shouldInstallNestedPublicListener = false;
+            const nestedPublicOneShot = vi.fn();
+            const customObservable = new Observable<any>(() => {
+                if (shouldInstallNestedPublicListener) {
+                    shouldInstallNestedPublicListener = false;
+                    customObservable.addOnce(nestedPublicOneShot);
+                }
+            }, true);
+            helper.sessionManager.onXRSessionEnded = customObservable;
+
+            // Session 1: enter and end so onXRSessionEnded records the triggered state.
+            await helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+            endHandlers[0]();
+            expect(scene.activeCamera).toBe(nonVRCamera);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+
+            // Session 2: while the engine registers its mandatory teardown observer, onObserverAdded
+            // synchronously installs a public one-shot listener on the same observable.
+            shouldInstallNestedPublicListener = true;
+            await helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+
+            // The nested public listener must immediately receive the cached Session 1 end,
+            // while the engine's mandatory teardown listener waits for Session 2 to end.
+            expect(nestedPublicOneShot).toHaveBeenCalledTimes(1);
+            expect(scene.activeCamera).toBe(helper.camera);
+            expect(helper.state).toBe(WebXRState.ENTERING_XR);
+
+            // Session 2 ends: engine teardown runs, and the already-replayed public one-shot does not fire again.
+            endHandlers[1]();
+            expect(nestedPublicOneShot).toHaveBeenCalledTimes(1);
+            expect(scene.activeCamera).toBe(nonVRCamera);
             expect(helper.state).toBe(WebXRState.NOT_IN_XR);
         });
     });

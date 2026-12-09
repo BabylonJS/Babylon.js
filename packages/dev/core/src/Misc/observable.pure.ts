@@ -254,6 +254,30 @@ export class Observable<T> implements IReadonlyObservable<T> {
         scope: any = null,
         unregisterOnFirstCall = false
     ): Nullable<Observer<T>> {
+        return this._addObserver(callback, mask, insertFirst, scope, unregisterOnFirstCall, true);
+    }
+
+    /**
+     * @internal
+     */
+    public _addWithoutNotifyIfTriggered(
+        callback: (eventData: T, eventState: EventState) => void,
+        mask: number = -1,
+        insertFirst = false,
+        scope: any = null,
+        unregisterOnFirstCall = false
+    ): Observer<T> {
+        return this._addObserver(callback, mask, insertFirst, scope, unregisterOnFirstCall, false)!;
+    }
+
+    private _addObserver(
+        callback?: ((eventData: T, eventState: EventState) => void) | null,
+        mask: number = -1,
+        insertFirst = false,
+        scope: any = null,
+        unregisterOnFirstCall = false,
+        replayIfTriggered = true
+    ): Nullable<Observer<T>> {
         if (!callback) {
             return null;
         }
@@ -272,7 +296,7 @@ export class Observable<T> implements IReadonlyObservable<T> {
         }
 
         // If the observable was already triggered and the observable is set to notify if triggered, notify the new observer
-        if (this._hasNotified && this.notifyIfTriggered) {
+        if (replayIfTriggered && this._hasNotified && this.notifyIfTriggered) {
             this.notifyObserver(observer, this._lastNotifiedValue as T);
         }
 

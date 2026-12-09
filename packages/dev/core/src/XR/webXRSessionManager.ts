@@ -257,15 +257,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         scope?: any,
         unregisterOnFirstCall?: boolean
     ): Observer<any> {
-        const observable = this.onXRSessionEnded;
-        const notifyIfTriggered = observable.notifyIfTriggered;
-        observable.notifyIfTriggered = false;
-        let observer: Observer<any>;
-        try {
-            observer = observable.add(callback, mask, insertFirst, scope, unregisterOnFirstCall);
-        } finally {
-            observable.notifyIfTriggered = notifyIfTriggered;
-        }
+        const observer = this.onXRSessionEnded._addWithoutNotifyIfTriggered(callback, mask, insertFirst, scope, unregisterOnFirstCall);
         this._mandatorySessionEndedObservers.add(observer);
         return observer;
     }
