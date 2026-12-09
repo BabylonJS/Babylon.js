@@ -122,6 +122,7 @@ export class _GLTFAnimation {
      * @param animationChannelTargetPath - The target animation channel.
      * @param useQuaternion - Specifies if quaternions are used.
      * @param bakeContext - The sampling interval and remaining sample budget for this export.
+     * @param morphAnimationChannels - The number of morph targets packed into each weight row.
      * @returns nullable IAnimationData
      */
     public static _CreateNodeAnimation(
@@ -129,7 +130,8 @@ export class _GLTFAnimation {
         animation: Animation,
         animationChannelTargetPath: AnimationChannelTargetPath,
         useQuaternion: boolean,
-        bakeContext: IAnimationBakeContext
+        bakeContext: IAnimationBakeContext,
+        morphAnimationChannels = 1
     ): Nullable<_IAnimationData> {
         if (this._IsTransformable(babylonTransformNode)) {
             const inputs: number[] = [];
@@ -137,7 +139,7 @@ export class _GLTFAnimation {
             const keyFrames = animation.getKeys();
             const { interpolationType, shouldBakeAnimation } = _GLTFAnimation._DeduceInterpolation(keyFrames, animationChannelTargetPath, useQuaternion);
             // Interleaved morph keys are packed weight rows, not an interpolable scalar curve.
-            const bakeAnimation = shouldBakeAnimation && animationChannelTargetPath !== AnimationChannelTargetPath.WEIGHTS;
+            const bakeAnimation = shouldBakeAnimation && morphAnimationChannels <= 1;
 
             if (bakeAnimation) {
                 _GLTFAnimation._CreateBakedAnimation(babylonTransformNode, animation, animationChannelTargetPath, bakeContext, inputs, outputs, useQuaternion);
@@ -557,7 +559,7 @@ export class _GLTFAnimation {
         convertToRightHanded: boolean,
         morphAnimationChannels?: number
     ) {
-        const animationData = _GLTFAnimation._CreateNodeAnimation(babylonTransformNode, animation, animationChannelTargetPath, useQuaternion, bakeContext);
+        const animationData = _GLTFAnimation._CreateNodeAnimation(babylonTransformNode, animation, animationChannelTargetPath, useQuaternion, bakeContext, morphAnimationChannels);
         let bufferView: IBufferView;
         let accessor: IAccessor;
         let keyframeAccessorIndex: number;
@@ -685,20 +687,15 @@ export class _GLTFAnimation {
         const fps = animation.framePerSecond;
         const frameStep = bakeContext.sampleInterval * fps;
         const quaternionCache = Quaternion.Identity();
-        const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode };
+        const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode, useIndependentKeyLookup: true };
         const keyFrames = animation.getKeys();
-        // Optimized dependents otherwise use a different animation's live playback cursor.
-        const samplingAnimation = animation._coreAnimation ? animation.clone() : animation;
-        if (samplingAnimation !== animation) {
-            samplingAnimation.setEasingFunction(animation.getEasingFunction());
-        }
 
         for (let i = 0; i < keyFrames.length; ++i) {
             const startFrame = keyFrames[i].frame;
             const endFrame = keyFrames[i + 1]?.frame ?? startFrame;
             const sampleCount = Math.max(1, Math.ceil((endFrame - startFrame) / frameStep));
             if (!(sampleCount <= bakeContext.remainingSamples)) {
-                throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate to sample less often.");
+                throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate or use shouldExportAnimation to export fewer tracks.");
             }
             bakeContext.remainingSamples -= sampleCount;
             const endTime = Tools.FloatRound(endFrame / fps);
@@ -712,7 +709,7 @@ export class _GLTFAnimation {
                 if (inputs.length && time <= inputs[inputs.length - 1]) {
                     continue;
                 }
-                const value = samplingAnimation._interpolate(frame, state);
+                const value = animation._interpolate(frame, state);
                 _GLTFAnimation._SetInterpolatedValue(babylonTransformNode, value, time, animation, animationChannelTargetPath, quaternionCache, inputs, outputs, useQuaternion);
             }
         }

@@ -202,6 +202,33 @@ describe("glTF Exporter - skins and morph targets", () => {
         expect(ReadAccessor(gltf, bin, targets[1].POSITION)).toEqual([0, 1, 0, 0, 1, 0, 0, 1, 0]);
     });
 
+    it("bakes a single morph target's spline segment even when all authored weights are zero", async () => {
+        const { scene } = testScene;
+        const mesh = new Mesh("morphed", scene);
+        mesh.setVerticesData(VertexBuffer.PositionKind, TrianglePositions);
+        mesh.setIndices([0, 1, 2]);
+        const target = new MorphTarget("up", 0, scene);
+        target.setPositions(TrianglePositions.map((value, index) => (index % 3 === 1 ? value + 1 : value)));
+        const targets = new MorphTargetManager(scene);
+        targets.addTarget(target);
+        mesh.morphTargetManager = targets;
+        const animation = new Animation("morph", "influence", 30, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys([
+            { frame: 0, value: 0, outTangent: 0.3 },
+            { frame: 15, value: 0, inTangent: 0.1 },
+            { frame: 30, value: 0 },
+        ]);
+        new AnimationGroup("weights", scene).addTargetedAnimation(animation, target);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.25 });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported morph sampler");
+        }
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.25, 0.5, 0.75, 1]);
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([0, 0.375, 0, 0, 0]);
+    });
+
     it("keeps one weight per morph target at each key when a group mixes spline and linear tracks", async () => {
         const { scene } = testScene;
         const mesh = new Mesh("morphed", scene);

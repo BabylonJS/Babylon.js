@@ -145,7 +145,7 @@ describe("glTF Exporter - animations", () => {
         ]);
         node.animations.push(animation);
 
-        await expect(ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.000001 })).rejects.toThrow(/sample budget/);
+        await expect(ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.000001 })).rejects.toThrow(/sample budget.*shouldExportAnimation/);
     });
 
     it("samples optimized Euler tracks independently of the playback cursor", async () => {
@@ -160,6 +160,7 @@ describe("glTF Exporter - animations", () => {
             { frame: 30, value: Vector3.One() },
         ]);
         const dependent = new Animation("dependent", "rotation", 30, Animation.ANIMATIONTYPE_VECTOR3);
+        dependent.vector3InterpolateFunction = (start, end, gradient) => Vector3.Lerp(start, end, gradient * gradient);
         dependent.setKeys([
             { frame: 0, value: Vector3.Zero() },
             { frame: 15, value: new Vector3(1, 2, 0), outTangent: new Vector3(0.1, 0, 0) },
@@ -170,6 +171,7 @@ describe("glTF Exporter - animations", () => {
         OptimizeAnimations(scene, { mergeRuntimeAnimations: true, mergeKeyFrames: true });
         driver.evaluate(20);
         dependentNode.animations.push(dependent);
+        const dependentPlaybackKey = dependent._key;
 
         const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.25 });
         const sampler = gltf.animations?.[0]?.samplers[0];
@@ -178,9 +180,10 @@ describe("glTF Exporter - animations", () => {
         }
         expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.25, 0.5, 0.75, 1]);
         const outputs = ReadAccessor(gltf, bin, sampler.output);
-        expect(outputs.slice(4, 8)).toEqual(Quaternion.FromEulerAngles(0.5, 1, 0).asArray().map(Math.fround));
+        expect(outputs.slice(4, 8)).toEqual(Quaternion.FromEulerAngles(0.25, 0.5, 0).asArray().map(Math.fround));
         expect(outputs.slice(12, 16)).toEqual(Quaternion.FromEulerAngles(1.6875, 2.5, 0).asArray().map(Math.fround));
         expect(driver._key).toBe(1);
+        expect(dependent._key).toBe(dependentPlaybackKey);
     });
 
     // https://forum.babylonjs.com/t/the-function-call-is-missing-parameter-shouldexportanimation/55466
