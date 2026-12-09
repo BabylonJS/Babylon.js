@@ -174,7 +174,7 @@ export class GlobalState {
         }
     }
 
-    public resetDocument() {
+    public resetDocument(pushHistoryEntry = false) {
         this.documentGeneration++;
         const url = new URL(location.href);
         url.hash = "";
@@ -186,7 +186,11 @@ export class GlobalState {
             url.searchParams.delete("revision");
         }
         if (url.href !== location.href) {
-            history.replaceState(history.state, "", url);
+            if (pushHistoryEntry) {
+                history.pushState(history.state, "", url);
+            } else {
+                history.replaceState(history.state, "", url);
+            }
         }
         this.currentSnippetToken = "";
         this.currentSnippetRevision = "";

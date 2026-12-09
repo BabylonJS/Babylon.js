@@ -171,6 +171,77 @@ test("legacy V3 file import stays blocked until a language change replaces the s
     await expect(source).not.toContainText("fromLegacy");
 });
 
+test("legacy invalid import preserves the hosted save target and New preserves Back", async ({ page }) => {
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.addInitScript(() => {
+        Object.defineProperty(window, "showOpenFilePicker", {
+            value: async () => [{ getFile: async () => new File(["not valid JSON"], "invalid.json") }],
+        });
+    });
+    const url = legacyUrl("index", "#OLDPG#7");
+    url.searchParams.set("norun", "");
+    const snippet = "https://snippet.babylonjs.com/OLDPG";
+    await page.route("https://snippet.babylonjs.com/**", async (route) => {
+        if (route.request().method() === "POST") {
+            await route.fulfill({ json: { id: "OLDPG", version: "8" } });
+        } else {
+            await route.fulfill({ json: LegacyFixture });
+        }
+    });
+    await page.goto(url.href, { waitUntil: "domcontentloaded" });
+    const source = page.locator("#monacoHost .view-lines");
+    await expect(source).toContainText("fromLegacy", { timeout: 20000 });
+    await page.getByTitle("Local file", { exact: true }).click();
+    await page.getByTitle("Load a saved playground from a local file").click();
+    await expect(page.getByText(/not valid JSON/)).toBeVisible();
+    await expect(source).toContainText("fromLegacy");
+    await expect(page).toHaveURL(url.href);
+    const [save] = await Promise.all([page.waitForRequest((request) => request.method() === "POST"), page.getByTitle(/^Save\s+Ctrl\+S$/).click()]);
+    expect(save.url()).toBe(snippet);
+    url.hash = "#OLDPG#8";
+    await expect(page).toHaveURL(url.href);
+    await page.getByTitle("Create new", { exact: true }).click();
+    await expect(source).not.toContainText("fromLegacy");
+    await Promise.all([page.waitForRequest(`${snippet}/8`), page.goBack()]);
+    await expect(page).toHaveURL(url.href);
+    await expect(source).toContainText("fromLegacy");
+});
+
+test("legacy recovery waits for a canceled scene callback to stop using window globals", async ({ page }) => {
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    const url = legacyUrl("index", "#DELAYED#1");
+    await page.route("https://snippet.babylonjs.com/**", async (route) => {
+        const v3 = new URL(route.request().url()).pathname === "/V3TEST/7";
+        const payload = v3
+            ? { formatVersion: 3 }
+            : {
+                  code: `async function createScene() {
+                      await new Promise((resolve) => { window.__releaseLegacyCallback = resolve; });
+                      window.__legacyCallbackResumed = { replacementVisible: Boolean(window.engine) };
+                      throw new Error("Canceled legacy callback");
+                  }`,
+              };
+        await route.fulfill({ json: { jsonPayload: JSON.stringify(payload) } });
+    });
+    await page.goto(url.href, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => typeof (window as unknown as Record<string, unknown>).__releaseLegacyCallback === "function");
+    await page.evaluate(() => (location.hash = "#V3TEST#7"));
+    await expect(page.getByText(UnsupportedNotice)).toBeVisible();
+    await page.getByTitle("Create new", { exact: true }).click();
+    await expect(page.getByText(UnsupportedNotice)).toHaveCount(0);
+    await page.getByTitle(/^Run\s+Alt\+Enter$/).click();
+    expect(await page.evaluate(() => Boolean(BABYLON.EngineStore.LastCreatedScene))).toBe(false);
+    const callbackResult = await page.evaluate(async () => {
+        const state = window as unknown as { __releaseLegacyCallback: () => void; __legacyCallbackResumed?: { replacementVisible: boolean } };
+        state.__releaseLegacyCallback();
+        await Promise.resolve();
+        return state.__legacyCallbackResumed;
+    });
+    expect(callbackResult).toEqual({ replacementVisible: false });
+    await page.waitForFunction(() => !!BABYLON.EngineStore.LastCreatedScene?.activeCamera);
+    await expect(page.getByText("Canceled legacy callback")).toHaveCount(0);
+});
+
 const corpusEntries: Readonly<Record<string, string | undefined>> = { "#WGZLGJ#4600": "var delayCreateScene", "#GAV8LX#1": "const createScene" };
 for (const { id, format } of compatibilityCorpus.entries) {
     const marker = corpusEntries[id];

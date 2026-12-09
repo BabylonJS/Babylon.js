@@ -9,11 +9,17 @@ import { FetchSnippet, ParseSnippetResponse, PlaygroundDocumentRequiresPreviewEr
 const HydrationObserverTimeoutMs = 10000;
 export class LoadManager {
     private _previousHash = "";
+    private _importRequest = 0;
 
     public constructor(public globalState: GlobalState) {
         // Check the url to prepopulate data
         this._checkHash();
         window.addEventListener("hashchange", () => this._checkHash());
+        window.addEventListener("popstate", () => {
+            if (!location.hash) {
+                this._checkHash();
+            }
+        });
         globalState.onDocumentResetObservable.add(() => {
             this._previousHash = "";
         });
@@ -31,21 +37,51 @@ export class LoadManager {
         });
 
         globalState.onLocalLoadRequiredObservable.add(async () => {
-            const generation = globalState.documentGeneration;
-            globalState.onDisplayWaitRingObservable.notifyObservers(true);
-            const json = await this._pickJsonFileAsync();
-            if (generation !== globalState.documentGeneration) {
-                return;
-            }
-            if (json) {
-                globalState.resetDocument();
-                globalState.loadingCodeInProgress = true;
-                globalState.onDisplayWaitRingObservable.notifyObservers(true);
-                this._processJsonPayloadFromString(json);
-            } else if (!globalState.loadingCodeInProgress) {
-                globalState.onDisplayWaitRingObservable.notifyObservers(false);
-            }
+            await this._importLocalFileAsync();
         });
+    }
+
+    private async _importLocalFileAsync() {
+        const state = this.globalState;
+        const generation = state.documentGeneration;
+        const request = ++this._importRequest;
+        const isCurrent = () => generation === state.documentGeneration && request === this._importRequest;
+        const json = await this._pickJsonFileAsync();
+        if (json === null || !isCurrent()) {
+            return;
+        }
+
+        let result;
+        try {
+            result = await this._parsePlaygroundPayloadAsync(json, "local#0");
+        } catch (error) {
+            if (isCurrent()) {
+                if (error instanceof PlaygroundDocumentRequiresPreviewError) {
+                    state.resetDocument();
+                    this._showUnsupportedDocument();
+                } else {
+                    const message = error instanceof Error ? error.message : "Failed to import the playground snippet.";
+                    Logger.Error(message);
+                    state.onErrorObservable.notifyObservers({ message });
+                }
+            }
+            return;
+        }
+        if (!isCurrent()) {
+            return;
+        }
+
+        state.resetDocument();
+        const importGeneration = state.documentGeneration;
+        state.loadingCodeInProgress = true;
+        state.onDisplayWaitRingObservable.notifyObservers(true);
+        try {
+            await this._processPlaygroundResultAsync(result, importGeneration, false);
+        } catch (error) {
+            if (importGeneration === state.documentGeneration) {
+                this._notifyLoadFailure(error instanceof Error ? error.message : "Failed to load the imported playground snippet.");
+            }
+        }
     }
 
     private _showUnsupportedDocument() {
@@ -164,9 +200,12 @@ export class LoadManager {
                 pgHash = match[1] + "#" + match[3];
                 parent.location.hash = pgHash;
             }
-            this._previousHash = pgHash;
-            this._loadPlayground(pgHash.substring(1), suppressEngineSwitchDialog);
+            if (this._previousHash !== pgHash) {
+                this._previousHash = pgHash;
+                this._loadPlayground(pgHash.substring(1), suppressEngineSwitchDialog);
+            }
         } else if (!location.hash && this._previousHash) {
+            this._importRequest++;
             if (this.globalState.loadingCodeInProgress || this.globalState.unsupportedPlaygroundDocument) {
                 this.globalState.resetDocument();
             } else {
@@ -249,18 +288,20 @@ export class LoadManager {
     }
 
     private async _processJsonPayloadFromStringAsync(data: string, generation: number, suppressEngineSwitchDialog: boolean) {
-        const response = JSON.parse(data) as ISnippetServerResponse;
         const snippetId = this.globalState.currentSnippetToken ? `${this.globalState.currentSnippetToken}#${this.globalState.currentSnippetRevision || "0"}` : "local#0";
-        const result = await ParseSnippetResponse(response, snippetId, { moduleFormat: "esm" });
-        if (generation !== this.globalState.documentGeneration) {
-            return;
+        const result = await this._parsePlaygroundPayloadAsync(data, snippetId);
+        if (generation === this.globalState.documentGeneration) {
+            await this._processPlaygroundResultAsync(result, generation, suppressEngineSwitchDialog);
         }
+    }
 
+    private async _parsePlaygroundPayloadAsync(data: string, snippetId: string) {
+        const response = JSON.parse(data) as ISnippetServerResponse;
+        const result = await ParseSnippetResponse(response, snippetId, { moduleFormat: "esm" });
         if (result.type !== "playground") {
             throw new Error(`Expected a playground snippet but got "${result.type}".`);
         }
-
-        await this._processPlaygroundResultAsync(result, generation, suppressEngineSwitchDialog);
+        return result;
     }
 
     private _loadPlayground(id: string, suppressEngineSwitchDialog = false) {

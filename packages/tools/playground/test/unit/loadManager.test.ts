@@ -307,6 +307,49 @@ describe("LoadManager", () => {
             }
         });
 
+        it("does not strand the wait ring or hide a newer load when navigation cancels an import", async () => {
+            const state = createMockGlobalState();
+            const waitRing = vi.fn();
+            state.onDisplayWaitRingObservable.add(waitRing);
+            mockFetchSnippet.mockResolvedValueOnce({});
+            mockParseSnippetResponse.mockRejectedValueOnce(new PlaygroundDocumentRequiresPreviewError());
+            const notice = new Promise((resolve) => state.onUnsupportedPlaygroundDocumentChangedObservable.addOnce(resolve));
+            location.hash = "#PREVIEW#7";
+            void new LoadManagerCtor(state);
+            await notice;
+
+            const file = Promise.withResolvers<string>();
+            const read = vi.fn(() => file.promise);
+            Object.assign(window, { showOpenFilePicker: async () => [{ getFile: async () => ({ text: read }) }] });
+            try {
+                const hashChange = vi.mocked(window.addEventListener).mock.calls.findLast(([event]) => event === "hashchange")?.[1];
+                if (typeof hashChange !== "function") {
+                    throw new Error("Expected the hashchange listener to be registered.");
+                }
+                waitRing.mockClear();
+                state.onLocalLoadRequiredObservable.notifyObservers();
+                await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+                location.hash = "";
+                hashChange(new Event("hashchange"));
+                expect(state.unsupportedPlaygroundDocument).toBeNull();
+                expect(waitRing).not.toHaveBeenCalled();
+
+                const next = Promise.withResolvers<ISnippetServerResponse>();
+                mockFetchSnippet.mockReturnValueOnce(next.promise);
+                location.hash = "#NEXT#0";
+                state.onLoadRequiredObservable.notifyObservers("#NEXT#0");
+                expect(waitRing).toHaveBeenLastCalledWith(true, expect.anything());
+
+                file.resolve("{}");
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                expect(mockParseSnippetResponse).toHaveBeenCalledOnce();
+                expect(waitRing).toHaveBeenCalledOnce();
+            } finally {
+                file.resolve("");
+                Reflect.deleteProperty(window, "showOpenFilePicker");
+            }
+        });
+
         it("fetches and processes a V2 multi-file snippet", async () => {
             const globalState = createMockGlobalState();
 
