@@ -269,25 +269,13 @@ export class Arc2 {
         this.startAngle = Angle.BetweenTwoPoints(this.centerPoint, this.startPoint);
 
         const a1 = this.startAngle.degrees();
-        let a2 = Angle.BetweenTwoPoints(this.centerPoint, this.midPoint).degrees();
-        let a3 = Angle.BetweenTwoPoints(this.centerPoint, this.endPoint).degrees();
+        const a3 = Angle.BetweenTwoPoints(this.centerPoint, this.endPoint).degrees();
 
-        // angles correction
-        if (a2 - a1 > +180.0) {
-            a2 -= 360.0;
-        }
-        if (a2 - a1 < -180.0) {
-            a2 += 360.0;
-        }
-        if (a3 - a2 > +180.0) {
-            a3 -= 360.0;
-        }
-        if (a3 - a2 < -180.0) {
-            a3 += 360.0;
-        }
-
-        this.orientation = a2 - a1 < 0 ? Orientation.CW : Orientation.CCW;
-        this.angle = Angle.FromDegrees(this.orientation === Orientation.CW ? a1 - a3 : a3 - a1);
+        // The arc goes from start to end through mid, so it turns the same way as the triangle start, mid, end.
+        // Its sweep can be anything up to 360 degrees, so it is not the shorter way around.
+        this.orientation = det < 0 ? Orientation.CW : Orientation.CCW;
+        const sweep = this.orientation === Orientation.CW ? a1 - a3 : a3 - a1;
+        this.angle = Angle.FromDegrees(((sweep % 360) + 360) % 360);
     }
 }
 
