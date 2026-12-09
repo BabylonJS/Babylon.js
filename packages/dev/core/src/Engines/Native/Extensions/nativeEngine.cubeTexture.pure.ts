@@ -79,6 +79,9 @@ export function RegisterNativeEngineCubeTexture(): void {
     }
     _Registered = true;
 
+    // Expose loaded or fallback coefficients regardless of which texture loads first.
+    RegisterBaseTexturePolynomial();
+
     ThinNativeEngine.prototype.createCubeTexture = function (
         rootUrl: string,
         scene: Nullable<Scene>,
@@ -134,7 +137,6 @@ export function RegisterNativeEngineCubeTexture(): void {
                 texture.baseWidth = info.width;
                 texture.baseHeight = info.width;
 
-                RegisterBaseTexturePolynomial();
                 UploadEnvSpherical(texture, info);
 
                 const specularInfo = info.specular;
@@ -237,7 +239,6 @@ export function RegisterNativeEngineCubeTexture(): void {
                         texture._useSRGBBuffer,
                         (sphericalPolynomial?: ArrayLike<number>) => {
                             if (createPolynomials) {
-                                RegisterBaseTexturePolynomial();
                                 ApplySphericalPolynomialFromNative(texture, sphericalPolynomial);
                             }
                             resolve();
