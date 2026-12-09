@@ -202,7 +202,11 @@ describe("glTF Exporter - skins and morph targets", () => {
         expect(ReadAccessor(gltf, bin, targets[1].POSITION)).toEqual([0, 1, 0, 0, 1, 0, 0, 1, 0]);
     });
 
-    it("bakes a single morph target's spline segment even when all authored weights are zero", async () => {
+    it.each([
+        { source: "group", custom: false, midpoint: 0.375 },
+        { source: "group", custom: true, midpoint: 0.25 },
+        { source: "target", custom: true, midpoint: 0.25 },
+    ])("bakes a single morph target's spline segment from the $source (custom interpolation: $custom)", async ({ source, custom, midpoint }) => {
         const { scene } = testScene;
         const mesh = new Mesh("morphed", scene);
         mesh.setVerticesData(VertexBuffer.PositionKind, TrianglePositions);
@@ -218,7 +222,14 @@ describe("glTF Exporter - skins and morph targets", () => {
             { frame: 15, value: 0, inTangent: 0.1 },
             { frame: 30, value: 0 },
         ]);
-        new AnimationGroup("weights", scene).addTargetedAnimation(animation, target);
+        if (custom) {
+            animation.floatInterpolateFunctionWithTangents = (start, _outTangent, end, _inTangent, gradient) => start + (end - start) * gradient + gradient * (1 - gradient);
+        }
+        if (source === "group") {
+            new AnimationGroup("weights", scene).addTargetedAnimation(animation, target);
+        } else {
+            target.animations.push(animation);
+        }
 
         const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.25 });
         const sampler = gltf.animations?.[0]?.samplers[0];
@@ -226,7 +237,7 @@ describe("glTF Exporter - skins and morph targets", () => {
             throw new Error("Expected an exported morph sampler");
         }
         expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.25, 0.5, 0.75, 1]);
-        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([0, 0.375, 0, 0, 0]);
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([0, midpoint, 0, 0, 0]);
     });
 
     it("keeps one weight per morph target at each key when a group mixes spline and linear tracks", async () => {

@@ -310,54 +310,47 @@ export class _GLTFAnimation {
                         if (shouldExportAnimation && !shouldExportAnimation(animation)) {
                             continue;
                         }
-                        const combinedAnimation = new Animation(
-                            `${animation.name}`,
-                            "influence",
-                            animation.framePerSecond,
-                            animation.dataType,
-                            animation.loopMode,
-                            animation.enableBlending
-                        );
-                        const combinedAnimationKeys: IAnimationKey[] = [];
-                        const animationKeys = animation.getKeys();
-
-                        for (let j = 0; j < animationKeys.length; ++j) {
-                            const animationKey = animationKeys[j];
-                            for (let k = 0; k < morphTargetManager.numTargets; ++k) {
-                                if (k == i) {
-                                    combinedAnimationKeys.push(animationKey);
-                                } else {
-                                    combinedAnimationKeys.push({ frame: animationKey.frame, value: 0 });
+                        let exportAnimation = animation;
+                        if (morphTargetManager.numTargets > 1) {
+                            const combinedAnimationKeys: IAnimationKey[] = [];
+                            for (const animationKey of animation.getKeys()) {
+                                for (let k = 0; k < morphTargetManager.numTargets; ++k) {
+                                    combinedAnimationKeys.push(k === i ? animationKey : { frame: animationKey.frame, value: 0 });
                                 }
                             }
-                        }
-                        combinedAnimation.setKeys(combinedAnimationKeys, true);
-                        const animationInfo = _GLTFAnimation._DeduceAnimationInfo(combinedAnimation);
-                        if (animationInfo) {
-                            glTFAnimation = {
-                                name: combinedAnimation.name,
-                                samplers: [],
-                                channels: [],
-                            };
-                            _GLTFAnimation._AddAnimation(
+                            exportAnimation = new Animation(
                                 animation.name,
-                                animation.hasRunningRuntimeAnimations ? runtimeGLTFAnimation : glTFAnimation,
-                                babylonNode,
-                                combinedAnimation,
-                                animationInfo.dataAccessorType,
-                                animationInfo.animationChannelTargetPath,
-                                nodeMap,
-                                bufferManager,
-                                bufferViews,
-                                accessors,
-                                animationInfo.useQuaternion,
-                                bakeContext,
-                                useRightHanded,
-                                morphTargetManager.numTargets
+                                "influence",
+                                animation.framePerSecond,
+                                animation.dataType,
+                                animation.loopMode,
+                                animation.enableBlending
                             );
-                            if (glTFAnimation.samplers.length && glTFAnimation.channels.length) {
-                                idleGLTFAnimations.push(glTFAnimation);
-                            }
+                            exportAnimation.setKeys(combinedAnimationKeys, true);
+                        }
+                        glTFAnimation = {
+                            name: animation.name,
+                            samplers: [],
+                            channels: [],
+                        };
+                        _GLTFAnimation._AddAnimation(
+                            animation.name,
+                            animation.hasRunningRuntimeAnimations ? runtimeGLTFAnimation : glTFAnimation,
+                            babylonNode,
+                            exportAnimation,
+                            AccessorType.SCALAR,
+                            AnimationChannelTargetPath.WEIGHTS,
+                            nodeMap,
+                            bufferManager,
+                            bufferViews,
+                            accessors,
+                            false,
+                            bakeContext,
+                            useRightHanded,
+                            morphTargetManager.numTargets
+                        );
+                        if (glTFAnimation.samplers.length && glTFAnimation.channels.length) {
+                            idleGLTFAnimations.push(glTFAnimation);
                         }
                     }
                 }
@@ -471,37 +464,28 @@ export class _GLTFAnimation {
                 }
                 morphAnimationMeshes.forEach((mesh) => {
                     const morphTargetManager = mesh.morphTargetManager!;
-                    let combinedAnimationGroup: Nullable<Animation> = null;
-                    const animationKeys: IAnimationKey[] = [];
-                    const sampleAnimation = sampleAnimations.get(mesh)!;
-                    const sampleAnimationKeys = sampleAnimation.getKeys();
-                    const numAnimationKeys = sampleAnimationKeys.length;
-                    /*
-                        Due to how glTF expects morph target animation data to be formatted, we need to rearrange the individual morph target animation tracks,
-                        such that we have a single animation, where a given keyframe input value has successive output values for each morph target belonging to the manager.
-                        See: https://github.com/KhronosGroup/glTF/tree/master/specification/2.0#animations
-
-                        We do this via constructing a new Animation track, and interleaving the frames of each morph target animation track in the current Animation Group
-                        We reuse the Babylon Animation data structure for ease of handling export of cubic spline animation keys, and to reuse the
-                        existing _GLTFAnimation.AddAnimation codepath with minimal modification, however the constructed Babylon Animation is NOT intended for use in-engine.
-                    */
-                    for (let i = 0; i < numAnimationKeys; ++i) {
-                        for (let j = 0; j < morphTargetManager.numTargets; ++j) {
-                            const morphTarget = morphTargetManager.getTarget(j);
-                            const animationsByMorphTarget = morphAnimations.get(mesh);
-                            if (animationsByMorphTarget) {
+                    const name = `${animationGroup.name}_${mesh.name}_MorphWeightAnimation`;
+                    let exportAnimation = sampleAnimations.get(mesh)!;
+                    if (morphTargetManager.numTargets > 1) {
+                        const animationsByMorphTarget = morphAnimations.get(mesh)!;
+                        const sampleAnimationKeys = exportAnimation.getKeys();
+                        const numAnimationKeys = sampleAnimationKeys.length;
+                        let combinedAnimation: Nullable<Animation> = null;
+                        const animationKeys: IAnimationKey[] = [];
+                        // glTF packs each keyframe's weights in morph target order. Reuse the key structure for spline tangents.
+                        for (let i = 0; i < numAnimationKeys; ++i) {
+                            for (let j = 0; j < morphTargetManager.numTargets; ++j) {
+                                const morphTarget = morphTargetManager.getTarget(j);
                                 const morphTargetAnimation = animationsByMorphTarget.get(morphTarget);
                                 if (morphTargetAnimation) {
-                                    if (!combinedAnimationGroup) {
-                                        combinedAnimationGroup = new Animation(
-                                            `${animationGroup.name}_${mesh.name}_MorphWeightAnimation`,
-                                            "influence",
-                                            morphTargetAnimation.framePerSecond,
-                                            Animation.ANIMATIONTYPE_FLOAT,
-                                            morphTargetAnimation.loopMode,
-                                            morphTargetAnimation.enableBlending
-                                        );
-                                    }
+                                    combinedAnimation ??= new Animation(
+                                        name,
+                                        "influence",
+                                        morphTargetAnimation.framePerSecond,
+                                        Animation.ANIMATIONTYPE_FLOAT,
+                                        morphTargetAnimation.loopMode,
+                                        morphTargetAnimation.enableBlending
+                                    );
                                     animationKeys.push(morphTargetAnimation.getKeys()[i]);
                                 } else {
                                     animationKeys.push({
@@ -513,27 +497,28 @@ export class _GLTFAnimation {
                                 }
                             }
                         }
+                        if (!combinedAnimation) {
+                            return;
+                        }
+                        combinedAnimation.setKeys(animationKeys, true);
+                        exportAnimation = combinedAnimation;
                     }
-                    combinedAnimationGroup!.setKeys(animationKeys, true);
-                    const animationInfo = _GLTFAnimation._DeduceAnimationInfo(combinedAnimationGroup!);
-                    if (animationInfo) {
-                        _GLTFAnimation._AddAnimation(
-                            `${animationGroup.name}_${mesh.name}_MorphWeightAnimation`,
-                            glTFAnimation,
-                            mesh,
-                            combinedAnimationGroup!,
-                            animationInfo.dataAccessorType,
-                            animationInfo.animationChannelTargetPath,
-                            nodeMap,
-                            bufferManager,
-                            bufferViews,
-                            accessors,
-                            animationInfo.useQuaternion,
-                            bakeContext,
-                            false,
-                            morphTargetManager?.numTargets
-                        );
-                    }
+                    _GLTFAnimation._AddAnimation(
+                        name,
+                        glTFAnimation,
+                        mesh,
+                        exportAnimation,
+                        AccessorType.SCALAR,
+                        AnimationChannelTargetPath.WEIGHTS,
+                        nodeMap,
+                        bufferManager,
+                        bufferViews,
+                        accessors,
+                        false,
+                        bakeContext,
+                        false,
+                        morphTargetManager.numTargets
+                    );
                 });
                 if (glTFAnimation.channels.length && glTFAnimation.samplers.length) {
                     animationGroupMap?.set(animationGroup, glTFAnimations.length);
@@ -557,7 +542,7 @@ export class _GLTFAnimation {
         useQuaternion: boolean,
         bakeContext: IAnimationBakeContext,
         convertToRightHanded: boolean,
-        morphAnimationChannels?: number
+        morphAnimationChannels = 1
     ) {
         const animationData = _GLTFAnimation._CreateNodeAnimation(babylonTransformNode, animation, animationChannelTargetPath, useQuaternion, bakeContext, morphAnimationChannels);
         let bufferView: IBufferView;
@@ -568,31 +553,21 @@ export class _GLTFAnimation {
         let animationChannel: IAnimationChannel;
 
         if (animationData) {
-            /*
-             * Now that we have the glTF converted morph target animation data,
-             * we can remove redundant input data so that we have n input frames,
-             * and morphAnimationChannels * n output frames
-             */
-            if (morphAnimationChannels) {
-                let index = 0;
-                let currentInput: number;
-                const newInputs: number[] = [];
-                while (animationData.inputs.length > 0) {
-                    currentInput = animationData.inputs.shift()!;
-                    if (index % morphAnimationChannels == 0) {
-                        newInputs.push(currentInput);
-                    }
-                    index++;
-                }
-                animationData.inputs = newInputs;
-            }
-
             const nodeIndex = nodeMap.get(babylonTransformNode);
 
             // Create buffer view and accessor for key frames.
-            const inputData = new Float32Array(animationData.inputs);
+            let inputData: Float32Array<ArrayBuffer>;
+            if (morphAnimationChannels > 1) {
+                // Every packed row repeats the same timestamp for each target.
+                inputData = new Float32Array(Math.ceil(animationData.inputs.length / morphAnimationChannels));
+                for (let i = 0; i < inputData.length; ++i) {
+                    inputData[i] = animationData.inputs[i * morphAnimationChannels];
+                }
+            } else {
+                inputData = new Float32Array(animationData.inputs);
+            }
             bufferView = bufferManager.createBufferView(inputData);
-            accessor = bufferManager.createAccessor(bufferView, AccessorType.SCALAR, AccessorComponentType.FLOAT, animationData.inputs.length, undefined, {
+            accessor = bufferManager.createAccessor(bufferView, AccessorType.SCALAR, AccessorComponentType.FLOAT, inputData.length, undefined, {
                 min: [animationData.inputsMin],
                 max: [animationData.inputsMax],
             });
