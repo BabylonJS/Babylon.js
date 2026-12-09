@@ -263,7 +263,7 @@ export class InputManager {
         pickResult: Nullable<PickingInfo>,
         evt: IPointerEvent,
         moveOwner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }> = null,
-        activeMoveSlot: Nullable<{ superseded: boolean }> = null
+        activeMoveSlot: Nullable<{ superseded: boolean; aborted: boolean }> = null
     ) {
         const scene = this._scene;
         const engine = scene.getEngine();
@@ -280,6 +280,9 @@ export class InputManager {
         }
 
         this._setCursorAndPointerOverMesh(pickResult, evt, scene);
+        if (activeMoveSlot?.aborted) {
+            return;
+        }
 
         for (const step of scene._pointerMoveStage) {
             // If _pointerMoveState is defined, we have an active spriteManager and can't use Lazy Picking
@@ -287,9 +290,12 @@ export class InputManager {
             pickResult = pickResult || this._pickMove(evt);
             const isMeshPicked = pickResult?.pickedMesh ? true : false;
             pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, isMeshPicked, canvas);
+            if (activeMoveSlot?.aborted) {
+                return;
+            }
         }
 
-        if (!hadInitialHit && (!activeMoveSlot || !activeMoveSlot.superseded) && (pickResult?.hit || pickResult?.pickedSprite)) {
+        if (!hadInitialHit && (!activeMoveSlot || (!activeMoveSlot.superseded && !activeMoveSlot.aborted)) && (pickResult?.hit || pickResult?.pickedSprite)) {
             this._markPointerOutSuperseded(evt.pointerId);
             if (moveOwner !== null) {
                 this._simulatedHovers.set(evt.pointerId, moveOwner);

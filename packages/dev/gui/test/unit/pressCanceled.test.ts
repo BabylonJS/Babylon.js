@@ -1584,6 +1584,16 @@ describe("GUI and a pointer up whose press was canceled", () => {
                     }
                 }
                 const customObs = new TrackingObservable();
+                customObs._usePerDepthEventState = true;
+                let stateForA: unknown = null;
+                let stateForC: unknown = null;
+                customObs.add((pointerId, state) => {
+                    if (pointerId === outerPointer.pointerId) {
+                        stateForA = state;
+                    } else if (pointerId === promisePointer.pointerId) {
+                        stateForC = state;
+                    }
+                });
                 customObs.observers.push((manager as any)._pointerOutObserver);
                 layer.onPointerOutObservable = customObs;
 
@@ -1603,7 +1613,9 @@ describe("GUI and a pointer up whose press was canceled", () => {
                 // Engine simulated out A must still be marked so GUI3D preserves A's held control.
                 expect(upA).toHaveBeenCalledTimes(2);
                 expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
-                // Manual post-flush C must see an unmarked pooled EventState and release C.
+                // Manual post-flush C must reuse A's exact pooled EventState (now unmarked) and release C.
+                expect(stateForA).not.toBeNull();
+                expect(stateForC).toBe(stateForA);
                 expect(upC).toHaveBeenCalledTimes(2);
                 expect((manager as any)._lastControlDown[promisePointer.pointerId]).toBeUndefined();
 

@@ -18,6 +18,9 @@ import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Observable } from "core/Misc/observable";
 import { Scene } from "core/scene";
+import { Sprite } from "core/Sprites/sprite";
+import { SpriteManager } from "core/Sprites/spriteManager";
+import "core/Sprites/spriteSceneComponent";
 import { WebXRControllerPointerSelection } from "core/XR/features/WebXRControllerPointerSelection";
 import { WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
 import { WebXRFeaturesManager } from "core/XR/webXRFeaturesManager";
@@ -916,5 +919,67 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
 
         end();
         far.dispose();
+    });
+
+    it("stops an aborted XR move and leaves no hover ownership record when a sprite pointer-over action detaches the controller", async () => {
+        const spriteManager = new SpriteManager("xrSprites", "", 1, 64, scene);
+        await vi.waitUntil(() => (spriteManager.spriteRenderer as any)._shadersLoaded === true);
+        (scene as any)._registerTransientComponents();
+        const sprite = new Sprite("xrSprite", spriteManager);
+        sprite.actionManager = new ActionManager(scene);
+
+        const { end } = await startSession();
+        const { input } = createInput("sprite-detach-input");
+        // Aim XR ray away from meshes so the move misses meshes and falls back to sprite picking.
+        input.getWorldPointerRayToRef = (ray: Ray) => {
+            ray.origin.set(0, 50, -5);
+            ray.direction.set(0, 1, 0);
+            ray.length = 100;
+        };
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const xrPointerId: number = (far as any)._controllers["sprite-detach-input"].id;
+
+        vi.spyOn(scene, "pickSprite").mockImplementation(() => {
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.pickedSprite = sprite;
+            return pick;
+        });
+
+        let detached = false;
+        sprite.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => {
+                if (!detached) {
+                    detached = true;
+                    far.detach();
+                }
+            })
+        );
+
+        const deliveredMoves: number[] = [];
+        const moveObserver = scene.onPointerObservable.add((pi) => {
+            deliveredMoves.push((pi.event as IPointerEvent).pointerId);
+        }, PointerEventTypes.POINTERMOVE);
+
+        frame();
+
+        expect(detached).toBe(true);
+        expect(deliveredMoves).toEqual([]);
+        expect((scene._inputManager as any)._simulatedHovers.has(xrPointerId)).toBe(false);
+        expect((sessionManager as any)._sessionPointerIds.has(xrPointerId)).toBe(false);
+
+        end();
+        expect((scene._inputManager as any)._simulatedHovers.has(xrPointerId)).toBe(false);
+        expect((sessionManager as any)._sessionPointerIds.has(xrPointerId)).toBe(false);
+
+        scene.onPointerObservable.remove(moveObserver);
+        far.dispose();
+        spriteManager.dispose();
     });
 });

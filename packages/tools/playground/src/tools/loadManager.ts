@@ -180,52 +180,20 @@ export class LoadManager {
             }
         }
 
-        if (result.isMultiFile && result.manifest) {
-            const v2 = result.manifest;
-
-            if (v2.language !== this.globalState.language) {
-                Utilities.SwitchLanguage(v2.language, this.globalState, true);
-            }
-
-            // In the case we're loading from a #local revision id,
-            // The execution flow reaches this block before MonacoManager has been instantiated
-            // And the observable attached. Instead of refactoring the instantiation flow
-            // We can handle this one-off case here
-            const hasHydrationObserver = await this._waitForHydrationObserverAsync();
-            if (!hasHydrationObserver) {
-                return;
-            }
-            this.globalState.onV2HydrateRequiredObservable.notifyObservers({
-                v: ManifestVersion,
-                files: v2.files,
-                entry: v2.entry || (v2.language === "JS" ? "index.js" : "index.ts"),
-                imports: v2.imports || {},
-                language: v2.language,
-            });
-
-            this.globalState.loadingCodeInProgress = false;
-            this.globalState.onMetadataUpdatedObservable.notifyObservers();
+        // A #local revision can be read before MonacoManager subscribes.
+        if (!(await this._waitForHydrationObserverAsync())) {
             return;
         }
 
-        // V1 legacy snippet — the snippet loader already appended export statements
-        // and normalised the code into a files map
-        const language = result.language;
-        if (language !== this.globalState.language) {
-            Utilities.SwitchLanguage(language, this.globalState, true);
-        }
-
+        const manifest = result.isMultiFile ? result.manifest : null;
+        const language = manifest?.language ?? result.language;
         const fileName = language === "TS" ? "index.ts" : "index.js";
-        const code = result.files[fileName] ?? result.code;
-
-        queueMicrotask(() => {
-            this.globalState.onV2HydrateRequiredObservable.notifyObservers({
-                v: ManifestVersion,
-                files: { [fileName]: code },
-                entry: fileName,
-                imports: {},
-                language,
-            });
+        this.globalState.onV2HydrateRequiredObservable.notifyObservers({
+            v: ManifestVersion,
+            files: manifest?.files ?? { [fileName]: result.files[fileName] ?? result.code },
+            entry: manifest?.entry || fileName,
+            imports: manifest?.imports ?? {},
+            language,
         });
 
         this.globalState.loadingCodeInProgress = false;

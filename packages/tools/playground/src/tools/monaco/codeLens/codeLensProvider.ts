@@ -8,15 +8,11 @@ const ImportLocalRe = /\bfrom\s+['"]([^'"]+@local(?:\/[^'"]*)?)['"]|^\s*import\s
 export class CodeLensService {
     constructor(private _resolveOneLocalAsync: (fullSpec: string) => Promise<void>) {}
     private _disposables: monaco.IDisposable[] = [];
-    private _langId(lang: "JS" | "TS"): "javascript" | "typescript" {
-        return lang === "JS" ? "javascript" : "typescript";
-    }
-    register(lang: "JS" | "TS") {
+    register(languages: monaco.languages.LanguageSelector) {
         this._disposables.forEach((d) => d.dispose());
-        const language = this._langId(lang);
 
         this._disposables.push(
-            monaco.languages.registerCodeLensProvider(language, {
+            monaco.languages.registerCodeLensProvider(languages, {
                 provideCodeLenses: (model) => {
                     const code = model.getValue();
                     const lenses: monaco.languages.CodeLens[] = [];
