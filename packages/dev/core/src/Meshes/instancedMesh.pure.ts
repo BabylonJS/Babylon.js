@@ -25,15 +25,15 @@ import { RegisterClass } from "../Misc/typeStore";
  */
 export class InstancedMesh extends AbstractMesh {
     private _sourceMesh: Mesh;
-    private _currentLOD: Mesh;
-    private _billboardWorldMatrix: Matrix;
+    private _currentLOD: Nullable<Mesh> = null;
+    private _billboardWorldMatrix: Nullable<Matrix> = null;
 
     /** @internal */
     public _indexInSourceMeshInstanceArray = -1;
     /** @internal */
     public _distanceToCamera: number = 0;
     /** @internal */
-    public _previousWorldMatrix: Nullable<Matrix>;
+    public _previousWorldMatrix: Nullable<Matrix> = null;
     /** @internal the previous world matrices kept by the eyes of a rig after the first (see GetEyeIndex) */
     public _previousWorldMatricesOfEyes: Nullable<Matrix[]> = null;
 
@@ -499,14 +499,16 @@ export class InstancedMesh extends AbstractMesh {
         }
 
         const sourceMeshLODLevels = this.sourceMesh.getLODLevels();
+        let lod: Mesh;
         if (!sourceMeshLODLevels || sourceMeshLODLevels.length === 0) {
-            this._currentLOD = this.sourceMesh;
+            lod = this.sourceMesh;
         } else {
             const boundingInfo = this.getBoundingInfo();
-            this._currentLOD = <Mesh>this.sourceMesh.getLOD(camera, boundingInfo.boundingSphere);
+            lod = <Mesh>this.sourceMesh.getLOD(camera, boundingInfo.boundingSphere);
         }
+        this._currentLOD = lod;
 
-        return this._currentLOD;
+        return lod;
     }
 
     /**
@@ -880,9 +882,11 @@ export function RegisterInstancedMesh(): void {
             this.instances[0].dispose();
         }
 
-        for (const kind in this.instancedBuffers) {
-            if (this._userInstancedBuffersStorage.vertexBuffers[kind]) {
-                this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
+        if (this._userInstancedBuffersStorage) {
+            for (const kind in this.instancedBuffers) {
+                if (this._userInstancedBuffersStorage.vertexBuffers[kind]) {
+                    this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
+                }
             }
         }
 

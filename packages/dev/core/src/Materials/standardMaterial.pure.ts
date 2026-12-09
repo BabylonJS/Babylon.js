@@ -4,6 +4,7 @@ import { serialize, serializeAsColor3, expandToProperty, serializeAsFresnelParam
 import { SmartArray } from "../Misc/smartArray";
 import { type IAnimatable } from "../Animations/animatable.interface";
 import { type Nullable } from "../types";
+import { type UniformBuffer } from "./uniformBuffer";
 import { Scene } from "../scene.pure";
 import { type Matrix } from "../Maths/math.vector.pure";
 import { Color3, TmpColors } from "../Maths/math.color.pure";
@@ -1393,6 +1394,14 @@ export class StandardMaterial extends StandardMaterialBase {
         this._checkScenePerformancePriority();
 
         return true;
+    }
+
+    /**
+     * @returns the managed uniform buffer of the material, which bindForSubMesh binds to the "Material" uniform block
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffer;
     }
 
     /**

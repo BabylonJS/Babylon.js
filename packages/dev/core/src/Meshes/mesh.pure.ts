@@ -144,6 +144,8 @@ class _InstanceDataStorage {
     public masterMeshPreviousWorldMatricesOfEyes: Nullable<Matrix[]> = null;
     /** @internal */
     public engine: AbstractEngine;
+    /** @internal */
+    public userInstancedBuffersStorage: any = undefined;
 }
 
 /**
@@ -202,6 +204,8 @@ class _ThinInstanceDataStorage {
     public previousMatrixFrameId = -1;
     /** @internal */
     public previousMatrixHistoryBuffer: Nullable<Buffer> = null;
+    /** @internal */
+    public userBuffersStorage: any = undefined;
 
     /** @internal resets automatic previous-matrix snapshot and upload bookkeeping */
     public resetPreviousMatrixHistory(): void {
@@ -308,6 +312,7 @@ class _InternalMeshDataInfo {
     public _onBeforeBindObservable: Nullable<Observable<Mesh>>;
     public _onAfterRenderObservable: Nullable<Observable<Mesh>>;
     public _onBeforeDrawObservable: Nullable<Observable<Mesh>>;
+    public _onBeforeDrawObserver: Nullable<Observer<Mesh>> = null;
     public _onBetweenPassObservable: Nullable<Observable<SubMesh>>;
 
     public _areNormalsFrozen: boolean = false; // Will be used by ribbons mainly
@@ -578,16 +583,14 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return this._internalMeshDataInfo._onBeforeDrawObservable;
     }
 
-    private _onBeforeDrawObserver: Nullable<Observer<Mesh>>;
-
     /**
      * Sets a callback to call before drawing the mesh. It is recommended to use onBeforeDrawObservable instead
      */
     public set onBeforeDraw(callback: () => void) {
-        if (this._onBeforeDrawObserver) {
-            this.onBeforeDrawObservable.remove(this._onBeforeDrawObserver);
+        if (this._internalMeshDataInfo._onBeforeDrawObserver) {
+            this.onBeforeDrawObservable.remove(this._internalMeshDataInfo._onBeforeDrawObserver);
         }
-        this._onBeforeDrawObserver = this.onBeforeDrawObservable.add(callback);
+        this._internalMeshDataInfo._onBeforeDrawObserver = this.onBeforeDrawObservable.add(callback);
     }
 
     /** {@inheritDoc} */
@@ -654,11 +657,104 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         this._internalMeshDataInfo._forcedInstanceCount = count;
     }
 
+    private static readonly _OptionalClonePlaceholderProperties = /*#__PURE__*/ new Set<string>([
+        "occlusionRetryCount",
+        "occlusionType",
+        "occlusionQueryAlgorithmType",
+        "isOccluded",
+        "isOcclusionQueryInProgress",
+        "forceRenderingWhenOccluded",
+        "occlusionForRenderPassId",
+        "decalMap",
+        "showBoundingBox",
+        "renderOutline",
+        "renderOverlay",
+    ]);
+
+    private static _ShouldSkipOptionalClonePlaceholder(source: Mesh, destination: Mesh, prop: string): boolean {
+        if (!Mesh._OptionalClonePlaceholderProperties.has(prop)) {
+            return false;
+        }
+        if (Object.prototype.hasOwnProperty.call(destination, prop)) {
+            return false;
+        }
+        let destIsStub = false;
+        let proto: object | null = Object.getPrototypeOf(destination);
+        while (proto) {
+            const desc = Object.getOwnPropertyDescriptor(proto, prop);
+            if (desc) {
+                destIsStub = Boolean(desc.set && !_IsSideEffectImplemented(desc.set));
+                break;
+            }
+            proto = Object.getPrototypeOf(proto);
+        }
+        if (!destIsStub) {
+            return false;
+        }
+        let sourceObj: object | null = source;
+        while (sourceObj) {
+            const desc = Object.getOwnPropertyDescriptor(sourceObj, prop);
+            if (desc) {
+                return Boolean(desc.get && !_IsSideEffectImplemented(desc.get));
+            }
+            sourceObj = Object.getPrototypeOf(sourceObj);
+        }
+        return false;
+    }
+
+    /**
+     * true to use the edge renderer for all instances of this mesh
+     */
+    declare public edgesShareWithInstances: boolean;
+
+    /**
+     * Gets or sets a boolean defining if we want picking to pick thin instances as well
+     */
+    declare public thinInstanceEnablePicking: boolean;
+
+    /**
+     * Indicates that a buffer created as static should be recreated if the buffer is updated (by calling thinInstanceSetMatrixAt or thinInstanceSetAttributeAt, for eg.)
+     * If this flag is false (the default behavior), a buffer created as "static" won't show any update done to it, and will stay the same as it was created.
+     * Note however that recreating a buffer each time there's a change will have some performance cost, that's why it is set to false by default.
+     * You should set this flag to true only if your static buffers should change infrequently. If they change frequently, you should create your buffers as "dynamic" instead.
+     */
+    declare public thinInstanceAllowAutomaticStaticBufferRecreation: boolean;
+
     /** @internal */
     public _instanceDataStorage: _InstanceDataStorage;
 
     /** @internal */
+    declare public _userInstancedBuffersStorage: {
+        /** @internal */
+        data: { [key: string]: Float32Array };
+        /** @internal */
+        sizes: { [key: string]: number };
+        /** @internal */
+        vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
+        /** @internal */
+        strides: { [key: string]: number };
+        /** @internal */
+        vertexArrayObjects?: { [key: string]: WebGLVertexArrayObject };
+        /** @internal */
+        renderPasses?: {
+            [renderPassId: number]: { [kind: string]: Nullable<VertexBuffer> };
+        };
+    };
+
+    /** @internal */
     public _thinInstanceDataStorage = new _ThinInstanceDataStorage();
+
+    /** @internal */
+    declare public _userThinInstanceBuffersStorage: {
+        /** @internal */
+        data: { [key: string]: Float32Array };
+        /** @internal */
+        sizes: { [key: string]: number };
+        /** @internal */
+        vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
+        /** @internal */
+        strides: { [key: string]: number };
+    };
 
     /** @internal */
     public _shouldGenerateFlatShading: boolean = false;
@@ -836,51 +932,53 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         // Deep copy
-        DeepCopier.DeepCopy(
-            source,
-            this,
-            [
-                "name",
-                "material",
-                "skeleton",
-                "instances",
-                "parent",
-                "uniqueId",
-                "source",
-                "metadata",
-                "morphTargetManager",
-                "hasInstances",
-                "worldMatrixInstancedBuffer",
-                "previousWorldMatrixInstancedBuffer",
-                "hasLODLevels",
-                "geometry",
-                "isBlocked",
-                "areNormalsFrozen",
-                "facetNb",
-                "isFacetDataEnabled",
-                "lightSources",
-                "useBones",
-                "isAnInstance",
-                "collider",
-                "edgesRenderer",
-                "forward",
-                "up",
-                "right",
-                "absolutePosition",
-                "absoluteScaling",
-                "absoluteRotationQuaternion",
-                "isWorldMatrixFrozen",
-                "nonUniformScaling",
-                "behaviors",
-                "worldMatrixFromCache",
-                "hasThinInstances",
-                "cloneMeshMap",
-                "hasBoundingInfo",
-                "physicsBody",
-                "physicsImpostor",
-            ],
-            ["_poseMatrix"]
-        );
+        const doNotCopyList = [
+            "name",
+            "material",
+            "skeleton",
+            "instances",
+            "parent",
+            "uniqueId",
+            "source",
+            "metadata",
+            "morphTargetManager",
+            "hasInstances",
+            "worldMatrixInstancedBuffer",
+            "previousWorldMatrixInstancedBuffer",
+            "hasLODLevels",
+            "geometry",
+            "isBlocked",
+            "areNormalsFrozen",
+            "facetNb",
+            "isFacetDataEnabled",
+            "lightSources",
+            "useBones",
+            "isAnInstance",
+            "collider",
+            "edgesRenderer",
+            "forward",
+            "up",
+            "right",
+            "absolutePosition",
+            "absoluteScaling",
+            "absoluteRotationQuaternion",
+            "isWorldMatrixFrozen",
+            "nonUniformScaling",
+            "behaviors",
+            "worldMatrixFromCache",
+            "hasThinInstances",
+            "cloneMeshMap",
+            "hasBoundingInfo",
+            "physicsBody",
+            "physicsImpostor",
+            "onBeforeDraw",
+            "thinInstanceCount",
+        ];
+        // Skip optional side-effect placeholder stubs in copy order when both source and clone still
+        // resolve to unregistered stub descriptors (without invoking any getters), so cloning does not
+        // invoke stub setters that add shadowing own properties while still copying properties whose
+        // real accessors were already installed or registered during an earlier getter in the copy.
+        DeepCopier._DeepCopy(source, this, doNotCopyList, ["_poseMatrix"], false, (prop) => Mesh._ShouldSkipOptionalClonePlaceholder(source, this, prop));
 
         // Source mesh
         this._internalMeshDataInfo._source = source;
@@ -918,7 +1016,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         } else {
             this.metadata = source.metadata;
         }
-        this._internalMetadata = source._internalMetadata;
+        if (source._internalMetadata !== undefined) {
+            this._internalMetadata = source._internalMetadata;
+        }
         this.meshBlendingTag = source.meshBlendingTag;
 
         // Tags
@@ -1098,15 +1198,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             parent = parentOrOptions as Nullable<Node>;
         }
 
-        if (source) {
-            this._copySource(source, doNotCloneChildren, clonePhysicsImpostor, cloneThinInstances);
-        }
-
-        // Parent
-        if (parent !== null) {
-            this.parent = parent;
-        }
-
         this._instanceDataStorage.hardwareInstancedRendering = this.getEngine().getCaps().instancedArrays;
 
         this._internalMeshDataInfo._onMeshReadyObserverAdded = (observer: Observer<Mesh>) => {
@@ -1129,6 +1220,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         };
 
         this.onMeshReadyObservable = new Observable(this._internalMeshDataInfo._onMeshReadyObserverAdded);
+
+        if (source) {
+            this._copySource(source, doNotCloneChildren, clonePhysicsImpostor, cloneThinInstances);
+        }
+
+        // Parent
+        if (parent !== null) {
+            this.parent = parent;
+        }
 
         if (source) {
             source.onClonedObservable.notifyObservers(this);
@@ -2234,20 +2334,21 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         // VBOs
-        if (!allowInstancedRendering || !this._userInstancedBuffersStorage || this.hasThinInstances) {
+        const userInstancedBuffersStorage = allowInstancedRendering ? this._userInstancedBuffersStorage : null;
+        if (!userInstancedBuffersStorage || this.hasThinInstances) {
             this._geometry._bind(effect, indexToBind);
         } else {
-            if (
-                !this._instanceDataStorage.useMonoDataStorageRenderPass &&
-                this._userInstancedBuffersStorage.renderPasses &&
-                this._userInstancedBuffersStorage.renderPasses[this._instanceDataStorage.engine.currentRenderPassId]
-            ) {
-                const vertexBuffers = this._userInstancedBuffersStorage.renderPasses[this._instanceDataStorage.engine.currentRenderPassId];
-                for (const kind in vertexBuffers) {
-                    this._userInstancedBuffersStorage.vertexBuffers[kind] = vertexBuffers[kind];
+            const renderPasses = userInstancedBuffersStorage.renderPasses;
+            if (!this._instanceDataStorage.useMonoDataStorageRenderPass && renderPasses) {
+                const vertexBuffers = renderPasses[this._instanceDataStorage.engine.currentRenderPassId];
+                if (vertexBuffers) {
+                    const targetVertexBuffers = userInstancedBuffersStorage.vertexBuffers;
+                    for (const kind in vertexBuffers) {
+                        targetVertexBuffers[kind] = vertexBuffers[kind];
+                    }
                 }
             }
-            this._geometry._bind(effect, indexToBind, this._userInstancedBuffersStorage.vertexBuffers, this._userInstancedBuffersStorage.vertexArrayObjects);
+            this._geometry._bind(effect, indexToBind, userInstancedBuffersStorage.vertexBuffers, userInstancedBuffersStorage.vertexArrayObjects);
         }
         return this;
     }
@@ -6568,6 +6669,61 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     }
 }
 
+if (!Object.getOwnPropertyDescriptor(Mesh.prototype, "edgesShareWithInstances")) {
+    Object.defineProperties(Mesh.prototype, {
+        edgesShareWithInstances: {
+            get(this: Mesh) {
+                return this._internalAbstractMeshDataInfo._edgesShareWithInstances;
+            },
+            set(this: Mesh, value: boolean) {
+                this._internalAbstractMeshDataInfo._edgesShareWithInstances = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+        thinInstanceEnablePicking: {
+            get(this: Mesh) {
+                return this._internalAbstractMeshDataInfo._thinInstanceEnablePicking;
+            },
+            set(this: Mesh, value: boolean) {
+                this._internalAbstractMeshDataInfo._thinInstanceEnablePicking = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+        thinInstanceAllowAutomaticStaticBufferRecreation: {
+            get(this: Mesh) {
+                return this._internalAbstractMeshDataInfo._thinInstanceAllowAutomaticStaticBufferRecreation;
+            },
+            set(this: Mesh, value: boolean) {
+                this._internalAbstractMeshDataInfo._thinInstanceAllowAutomaticStaticBufferRecreation = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+        _userInstancedBuffersStorage: {
+            get(this: Mesh) {
+                return this._instanceDataStorage.userInstancedBuffersStorage;
+            },
+            set(this: Mesh, value: Mesh["_userInstancedBuffersStorage"]) {
+                this._instanceDataStorage.userInstancedBuffersStorage = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+        _userThinInstanceBuffersStorage: {
+            get(this: Mesh) {
+                return this._thinInstanceDataStorage.userBuffersStorage;
+            },
+            set(this: Mesh, value: Mesh["_userThinInstanceBuffersStorage"]) {
+                this._thinInstanceDataStorage.userBuffersStorage = value;
+            },
+            enumerable: true,
+            configurable: true,
+        },
+    });
+}
+
 let _Registered = false;
 /**
  * Register side effects for mesh.
@@ -6598,19 +6754,6 @@ Mesh.prototype.thinInstancePartialBufferUpdate ??= _MissingSideEffect("Mesh", "t
 Mesh.prototype.thinInstanceRefreshBoundingInfo ??= _MissingSideEffect("Mesh", "thinInstanceRefreshBoundingInfo") as any;
 Mesh.prototype.getEmittedParticleSystems ??= _MissingSideEffect("Mesh", "getEmittedParticleSystems") as any;
 Mesh.prototype.getHierarchyEmittedParticleSystems ??= _MissingSideEffect("Mesh", "getHierarchyEmittedParticleSystems") as any;
-if (!Object.getOwnPropertyDescriptor(Mesh.prototype, "edgesShareWithInstances")) {
-    Object.defineProperty(Mesh.prototype, "edgesShareWithInstances", _MissingSideEffectProperty("Mesh", "edgesShareWithInstances"));
-}
-if (!Object.getOwnPropertyDescriptor(Mesh.prototype, "thinInstanceEnablePicking")) {
-    Object.defineProperty(Mesh.prototype, "thinInstanceEnablePicking", _MissingSideEffectProperty("Mesh", "thinInstanceEnablePicking"));
-}
-if (!Object.getOwnPropertyDescriptor(Mesh.prototype, "thinInstanceAllowAutomaticStaticBufferRecreation")) {
-    Object.defineProperty(
-        Mesh.prototype,
-        "thinInstanceAllowAutomaticStaticBufferRecreation",
-        _MissingSideEffectProperty("Mesh", "thinInstanceAllowAutomaticStaticBufferRecreation")
-    );
-}
 if (!Object.getOwnPropertyDescriptor(Mesh.prototype, "thinInstanceCount")) {
     Object.defineProperty(Mesh.prototype, "thinInstanceCount", _MissingSideEffectProperty("Mesh", "thinInstanceCount"));
 }

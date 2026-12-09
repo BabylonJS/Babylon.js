@@ -6,7 +6,7 @@ import { Observable } from "core/Misc/observable";
 import { type WeaklyTypedServiceDefinition, type ServiceContainer } from "shared-ui-components/modularTool/modularity/serviceContainer";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 import { MakeModularTool, type ModularToolOptions } from "shared-ui-components/modularTool/modularTool";
-import { type IShellService, ShellServiceIdentity } from "shared-ui-components/modularTool/services/shellService";
+import { type IShellService, ShellContainerName, ShellServiceIdentity } from "shared-ui-components/modularTool/services/shellService";
 
 import { type InspectorOptions, type InspectorToken } from "./inspector.common";
 
@@ -140,6 +140,8 @@ export function _ShowInspector(target: object, options: Partial<InspectorOptions
         containerElement.style.inset = "0";
         containerElement.style.display = "flex";
         containerElement.style.pointerEvents = "none";
+        containerElement.style.containerType = "size";
+        containerElement.style.containerName = ShellContainerName;
 
         if (options.layoutMode === "inline") {
             const canvasContainerDisplay = parentElement.style.display;

@@ -884,6 +884,83 @@ describe("ThinNativeEngine", () => {
             expect(cube.isReady()).toBe(true);
         });
 
+        const createEnvData = () => {
+            // smallest .env: magic bytes, JSON manifest, null terminator, one byte per face of a 1x1 cube
+            const manifest = JSON.stringify({
+                version: 2,
+                width: 1,
+                imageType: "image/png",
+                specular: { mipmaps: [0, 1, 2, 3, 4, 5].map((position) => ({ position, length: 1 })) },
+            });
+            const magic = [0x86, 0x16, 0x87, 0x96, 0xf6, 0xd6, 0x96, 0x36];
+            return new Uint8Array([...magic, ...Array.from(manifest, (c) => c.charCodeAt(0)), 0, 1, 2, 3, 4, 5, 6]).buffer;
+        };
+
+        it.each(["environment.env?v=1.2", "environment.ENV?v=1.2"])("loads the ENV of %s from that URL, not from face files", async (url) => {
+            const engine = createCubeEngine(1);
+            const loadFile = vi.fn((_url: string, onSuccess: (data: ArrayBuffer) => void) => onSuccess(createEnvData()));
+            const loadCubeTextureWithMips = vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess());
+            Object.assign(engine, { _loadFile: loadFile, updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, { loadCubeTextureWithMips });
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(loadFile).toHaveBeenCalledTimes(1);
+            expect(loadFile.mock.calls[0][0]).toBe(url);
+            expect(engine._loadFileAsync).not.toHaveBeenCalled();
+            expect(loadCubeTextureWithMips).toHaveBeenCalledTimes(1);
+            expect(loadCubeTextureWithMips.mock.calls[0][1]).toHaveLength(1);
+            expect(cube.gammaSpace).toBe(false);
+            expect(cube.isReady()).toBe(true);
+        });
+
+        it("loads environment.env?fallback=preview.basis as a linear RGBD ENV", async () => {
+            const engine = createCubeEngine(1);
+            const url = "environment.env?fallback=preview.basis";
+            const loadFile = vi.fn((_url: string, onSuccess: (data: ArrayBuffer) => void) => onSuccess(createEnvData()));
+            const loadCubeTextureWithMips = vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess());
+            Object.assign(engine, { _loadFile: loadFile, updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, { loadCubeTextureWithMips });
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(loadFile).toHaveBeenCalledTimes(1);
+            expect(loadFile.mock.calls[0][0]).toBe(url);
+            expect(loadCubeTextureWithMips).toHaveBeenCalledTimes(1);
+            expect(cube.isReady()).toBe(true);
+            expect(cube.isRGBD).toBe(true);
+            expect(cube.gammaSpace).toBe(false);
+        });
+
+        it("loads the DDS of environment.dds?v=1.2 from that URL, not from face files", async () => {
+            const engine = createCubeEngine();
+            const url = "environment.dds?v=1.2";
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(engine._loadFileAsync).toHaveBeenCalledTimes(1);
+            expect(engine._loadFileAsync).toHaveBeenCalledWith(url, undefined, true);
+            expect(engine._engine.loadCubeTexture.mock.calls[0][1]).toHaveLength(1);
+            expect(cube.isReady()).toBe(true);
+        });
+
+        it("keeps six faces for a pathname that only starts like .env (sky.environment?v=1.2)", async () => {
+            const engine = createCubeEngine();
+            const url = "sky.environment?v=1.2";
+            const cube = new CubeTexture(url, engine);
+
+            await flushAsync();
+
+            expect(engine._loadFileAsync).toHaveBeenCalledTimes(6);
+            expect(engine._loadFileAsync).toHaveBeenNthCalledWith(1, `${url}_px.jpg`, undefined, true);
+            expect(engine._engine.loadCubeTexture.mock.calls[0][1]).toHaveLength(6);
+            expect(cube.gammaSpace).toBe(true);
+            expect(cube.isReady()).toBe(true);
+        });
+
         it("preserves explicit six-face loading for a KTX root", async () => {
             const engine = createCubeEngine();
             const files = ["px.ktx", "py.ktx", "pz.ktx", "nx.ktx", "ny.ktx", "nz.ktx"];
@@ -3275,6 +3352,31 @@ describe("ThinNativeEngine", () => {
                 [2, 2, 0, 1],
                 [1, 1, 0, 2],
             ]);
+            expect(texture.isReady).toBe(true);
+        });
+
+        it.each(["texture.ktx2?v=2", "texture.ktx2?v=1.2", "getTexture.php?file=texture.ktx2"])("loads %s with the KTX loader", async (url) => {
+            const { engine, nativeEngine } = createEngine();
+            const ktx2Data = mockKtx2MipChain();
+
+            const texture = engine.createTexture(url, false, false, null, undefined, null, null, ktx2Data);
+            await flushAsync();
+
+            expect(AbstractEngine.GetCompatibleTextureLoader).toHaveBeenCalledWith(".ktx2", undefined);
+            expect(nativeEngine.loadRawTexture).toHaveBeenCalledOnce();
+            expect(texture.isReady).toBe(true);
+        });
+
+        it("keeps the KTX loader picked by the mime type when the path ends in another loader extension", async () => {
+            const { engine, nativeEngine } = createEngine();
+            const ktx2Data = mockKtx2MipChain();
+
+            const texture = engine.createTexture("lighting.ies?format=ktx2&v=1.2", false, false, null, undefined, null, null, ktx2Data, null, null, null, "image/ktx2");
+            await flushAsync();
+
+            // the .ies loader is not used for KTX2 bytes
+            expect(AbstractEngine.GetCompatibleTextureLoader).toHaveBeenCalledWith(".2", "image/ktx2");
+            expect(nativeEngine.loadRawTexture).toHaveBeenCalledOnce();
             expect(texture.isReady).toBe(true);
         });
 

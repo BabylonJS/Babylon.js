@@ -5,6 +5,7 @@ import { serialize, serializeAsColor3, expandToProperty, serializeAsTexture, ser
 import { SmartArray } from "../../Misc/smartArray";
 import { Logger } from "../../Misc/logger";
 import { type Nullable, type int, type float } from "../../types";
+import { type UniformBuffer } from "../../Materials/uniformBuffer";
 import { type Scene } from "../../scene.pure";
 import { type Matrix, TmpVectors, Vector3, Vector4 } from "../../Maths/math.vector.pure";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
@@ -897,6 +898,14 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
         this._white.subtractToRef(this._primaryColor, this._primaryHighlightColor);
         this._primaryHighlightColor.scaleToRef(this._primaryColorHighlightLevel, this._primaryHighlightColor);
         this._primaryColor.addToRef(this._primaryHighlightColor, this._primaryHighlightColor);
+    }
+
+    /**
+     * @returns the managed uniform buffer of the material, which bindForSubMesh binds to the "Material" uniform block
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffer;
     }
 
     /**

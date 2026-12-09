@@ -4,6 +4,7 @@ import { InternalTextureSource, InternalTexture } from "../../../Materials/Textu
 import { Texture } from "../../../Materials/Textures/texture.pure";
 import { CreateRadianceImageDataArrayBufferViews, GetEnvInfo, UploadEnvSpherical } from "../../../Misc/environmentTextureTools.pure";
 import { type IWebRequest } from "../../../Misc/interfaces/iWebRequest";
+import { GetExtensionFromUrl } from "../../../Misc/urlTools";
 import { type Scene } from "../../../scene.pure";
 import { type Nullable } from "../../../types";
 import { SphericalPolynomial } from "../../../Maths/sphericalPolynomial.pure";
@@ -109,7 +110,19 @@ export function RegisterNativeEngineCubeTexture(): void {
         }
 
         const lastDot = rootUrl.lastIndexOf(".");
-        const extension = forcedExtension ? forcedExtension : lastDot > -1 ? rootUrl.substring(lastDot).toLowerCase() : "";
+        let extension = forcedExtension ? forcedExtension : lastDot > -1 ? rootUrl.substring(lastDot).toLowerCase() : "";
+        // a dot in the query string (e.g. "environment.env?v=1.2") hides the extension of the path.
+        // Only when nothing below would match, use an exact .env or .dds extension of the path, like CubeTexture does.
+        if (!forcedExtension && extension !== ".env" && extension.indexOf(".dds") !== 0 && !(files && files.length === 6)) {
+            const pathExtension = GetExtensionFromUrl(rootUrl);
+            if (pathExtension === ".env" || pathExtension === ".dds") {
+                extension = pathExtension;
+                if (extension === ".env") {
+                    // CubeTexture may have kept gamma space from the query suffix (e.g. "environment.env?fallback=preview.basis"); ENV data is linear
+                    texture._gammaSpace = false;
+                }
+            }
+        }
 
         // TODO: use texture loader to load env files?
         if (extension === ".env") {

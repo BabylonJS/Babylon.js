@@ -6,6 +6,7 @@ import { Logger } from "../../Misc/logger";
 import { SmartArray } from "../../Misc/smartArray";
 import { GetEnvironmentBRDFTexture } from "../../Misc/brdfTextureTools";
 import { type Nullable } from "../../types";
+import { type UniformBuffer } from "../../Materials/uniformBuffer";
 import { Scene } from "../../scene.pure";
 import { type Matrix, Vector4 } from "../../Maths/math.vector.pure";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
@@ -1970,6 +1971,14 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             }
         };
         checkReady();
+    }
+
+    /**
+     * @returns the managed uniform buffer of the material, which bindForSubMesh binds to the "Material" uniform block
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffer;
     }
 
     /**

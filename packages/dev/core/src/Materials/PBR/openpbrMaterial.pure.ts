@@ -2766,6 +2766,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
+     * @returns the managed uniform buffer of the material, which bindForSubMesh binds to the "Material" uniform block
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffer;
+    }
+
+    /**
      * Initializes the uniform buffer layout for the shader.
      */
     public override buildUniformLayout(): void {
