@@ -160,7 +160,13 @@ export async function renderCoatCasesAsync(
                     await target.readPixels(0, 0, pixel, true, false, x, y, 1, 1);
                     casePixels.push(Array.from(pixel));
                 }
-                const specularTerm = !!plane.subMeshes[0].effect?.defines.includes("#define SPECULARTERM");
+                // Read the effect the target's render pass drew with. By now the engine is back on the main pass, whose
+                // slot this plane never rendered in.
+                const effect = plane.subMeshes[0]._getDrawWrapper(target.renderPassId)?.effect;
+                if (!effect) {
+                    throw new Error(`The "${coatCase.name}" case has no effect for the render target's pass ${target.renderPassId}`);
+                }
+                const specularTerm = effect.defines.includes("#define SPECULARTERM");
                 material.dispose();
                 results.push({ pixels: casePixels, specularTerm });
             }
@@ -193,6 +199,10 @@ export function evaluateOpenPBRCoatAreaLightTests(engineName: "webgl2" | "webgpu
         );
         const pixels = { uncoated: uncoated.pixels[0], coated: coated.pixels[0] };
 
+        // The light's white specular color enables specular lighting. This also checks that specularTerm reads the shader
+        // the target rendered with, so the diffuse-only test can rely on it.
+        expect(uncoated.specularTerm, "the light's white specular color enables specular lighting").toBe(true);
+        expect(coated.specularTerm, "the light's white specular color enables specular lighting").toBe(true);
         // The base must be lit but not saturated, so the comparison below measures the coat.
         expect(pixels.uncoated[0], JSON.stringify(pixels)).toBeGreaterThan(0);
         expect(pixels.coated[0], JSON.stringify(pixels)).toBeLessThan(255);
