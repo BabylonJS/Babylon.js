@@ -1,5 +1,5 @@
 import { toastTitleClassNames } from "@fluentui/react-components";
-import { test, expect } from "@playwright/test";
+import { test, expect, type BrowserContext } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
 
 import { fixtures } from "./compatibilityCorpus.json";
@@ -11,6 +11,14 @@ const legacyBaseUrl = process.env.PLAYGROUND_BASE_URL || getGlobalConfig().baseU
 const legacyUrl = new URL(`frame.html${snapshot}`, legacyBaseUrl.replace(/\/?$/, "/"));
 const nextUrl =
     process.env.PLAYGROUND_NEXT_URL ?? (process.env.PLAYGROUND_BASE_URL ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot : undefined);
+const snapshotOrigin = "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net";
+
+function WaitForSnapshotFrameworkRequest(context: BrowserContext) {
+    return context.waitForEvent("request", (request) => {
+        const url = new URL(request.url());
+        return url.origin === snapshotOrigin && url.pathname.endsWith("/babylon.js") && request.resourceType() === "script";
+    });
+}
 
 function RejectPreviewDraftWrites() {
     const setItem = Storage.prototype.setItem;
@@ -128,11 +136,7 @@ test("Classic fallback opens the saved V2 revision and snapshot without losing u
         })
     );
     const url = new URL(nextUrl!);
-    const snapshotParam = url.search
-        .slice(1)
-        .split("&")
-        .find((parameter) => parameter.startsWith("snapshot="));
-    const selectedSnapshot = snapshotParam?.slice("snapshot=".length);
+    const selectedSnapshot = new URLSearchParams(url.search.replaceAll("+", "%2B")).get("snapshot");
     url.search += url.search ? "&local-preview=1" : "?local-preview=1";
     url.hash = "CORPUS#7";
     await page.goto(url.href);
@@ -146,26 +150,39 @@ test("Classic fallback opens the saved V2 revision and snapshot without losing u
 
     const classic = page.getByRole("link", { name: "Classic", exact: true });
     await expect(classic).toHaveAttribute("href", /#CORPUS#7$/);
-    const snapshotFramework = selectedSnapshot && new URL(`/${selectedSnapshot}/babylon.js`, "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net");
-    const frameworkRequestPromise = snapshotFramework
-        ? context.waitForEvent("request", (request) => {
-              const requested = new URL(request.url());
-              return requested.origin === snapshotFramework.origin && requested.pathname === snapshotFramework.pathname;
-          })
-        : undefined;
+    const frameworkRequestPromise = selectedSnapshot ? WaitForSnapshotFrameworkRequest(context) : undefined;
     const [classicPage, frameworkRequest] = await Promise.all([page.waitForEvent("popup"), frameworkRequestPromise, classic.click()]);
     const legacySource = classicPage.locator("#monacoHost .view-lines");
     await expect(legacySource).toContainText("bare-esm", { timeout: 30000 });
     await expect(legacySource).not.toContainText("previewOnlyEdit");
     const destination = new URL(classicPage.url());
     expect(destination.hash).toBe("#CORPUS#7");
-    expect(destination.search).toBe(selectedSnapshot ? `?${snapshotParam}` : "");
+    expect([...new URLSearchParams(destination.search.replaceAll("+", "%2B"))]).toEqual(selectedSnapshot ? [["snapshot", selectedSnapshot]] : []);
     if (frameworkRequest) {
         expect(frameworkRequest.frame().page()).toBe(classicPage);
+        expect(decodeURIComponent(new URL(frameworkRequest.url()).pathname)).toBe(`/${selectedSnapshot}/babylon.js`);
     }
     expect(snippetLoads).toBe(2);
     await expect(page).toHaveURL(url.href);
     await expect(editor.locator(".view-lines")).toContainText("previewOnlyEdit");
+});
+
+test("Classic requests the complete snapshot ref when it contains URL and replacement characters", async ({ page, context }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
+    await context.route("https://snippet.babylonjs.com/CORPUS/7", (route) => route.fulfill({ json: { ...metadata, jsonPayload: payload } }));
+    await context.route("https://cdn.babylonjs.com/timestamp.js?*", (route) => route.fulfill({ contentType: "application/javascript", body: "" }));
+    await context.route(`${snapshotOrigin}/**`, (route) => route.abort());
+
+    const url = new URL(nextUrl!);
+    url.search = "?snapshot=refs/heads/feature-snapshot=qa$$+%26%23%raw";
+    url.hash = "CORPUS#7";
+    await page.goto(url.href);
+    const classic = page.getByRole("link", { name: "Classic", exact: true });
+    await expect(classic).toHaveAttribute("href", /#CORPUS#7$/);
+    const [classicPage, frameworkRequest] = await Promise.all([page.waitForEvent("popup"), WaitForSnapshotFrameworkRequest(context), classic.click()]);
+    expect(frameworkRequest.frame().page()).toBe(classicPage);
+    expect(new URL(frameworkRequest.url()).pathname).toBe("/refs/heads/feature-snapshot%3Dqa%24%24+%26%23%25raw/babylon.js");
 });
 
 test("Preview asks before discarding edits when local draft storage fails", async ({ page }) => {
