@@ -7,6 +7,7 @@ import { AnimationKeyInterpolation } from "core/Animations/animationKey";
 import { CubicEase, PowerEase, QuadraticEase } from "core/Animations/easing";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
+import { Logger } from "core/Misc/logger";
 import { type IAccessor, type IAnimationChannelTarget, type IAnimationSampler } from "babylonjs-gltf2interface";
 import { GLTF2Export } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
@@ -308,15 +309,29 @@ describe("glTF Exporter - animations", () => {
         ]);
         node.animations.push(animation);
         const dispose = vi.fn();
+        const cleanupError = new Error("Extension cleanup failed");
+        const logError = vi.spyOn(Logger, "Error").mockImplementation(() => {});
         const name = "TEST_animation_bake_cleanup";
         GLTFExporter.RegisterExtension(name, () => ({ name, enabled: true, required: false, wasUsed: false, dispose }));
         try {
-            await expect(GLTF2Export[exportMethod](testScene.scene, "animation", { animationSampleRate: 1e-10, exportWithoutWaitingForScene: true })).rejects.toThrow(
-                /sample budget/
-            );
+            const exportAt = (animationSampleRate: number) => GLTF2Export[exportMethod](testScene.scene, "animation", { animationSampleRate, exportWithoutWaitingForScene: true });
+            await expect(exportAt(1e-10)).rejects.toThrow(/sample budget.*Increase animationSampleRate/);
             expect(dispose).toHaveBeenCalledTimes(1);
+
+            dispose.mockImplementation(() => {
+                throw cleanupError;
+            });
+            await expect(exportAt(1e-10)).rejects.toThrow(/sample budget.*Increase animationSampleRate/);
+            expect(dispose).toHaveBeenCalledTimes(2);
+            expect(logError).toHaveBeenCalledWith([expect.stringContaining("cleanup failed"), cleanupError]);
+
+            logError.mockClear();
+            await expect(exportAt(0.5)).rejects.toBe(cleanupError);
+            expect(dispose).toHaveBeenCalledTimes(3);
+            expect(logError).not.toHaveBeenCalled();
         } finally {
             GLTFExporter.UnregisterExtension(name);
+            logError.mockRestore();
         }
     });
 
