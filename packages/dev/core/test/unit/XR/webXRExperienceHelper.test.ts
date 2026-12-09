@@ -221,5 +221,97 @@ describe("WebXRExperienceHelper", () => {
 
             expect(helper.state).toBe(WebXRState.NOT_IN_XR);
         });
+
+        it("keeps public onXRSessionEnded replay while restoring camera, controls, and deferred layer retirement in a second session", async () => {
+            const nonVRCamera = scene.activeCamera as UniversalCamera;
+            const attachSpy = vi.spyOn(nonVRCamera, "attachControl").mockImplementation(() => {});
+            const detachSpy = vi.spyOn(nonVRCamera, "detachControl").mockImplementation(() => {});
+            (nonVRCamera as any).inputs.attachedToElement = true;
+
+            const endHandlers: Array<() => void> = [];
+            vi.mocked(helper.sessionManager.initializeSessionAsync).mockRestore();
+            vi.spyOn(helper.sessionManager, "runXRRenderLoop").mockImplementation(() => {});
+            vi.spyOn(helper.sessionManager, "setReferenceSpaceTypeAsync").mockResolvedValue({} as XRReferenceSpace);
+            vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
+            (helper.sessionManager as any)._xrNavigator = {
+                xr: {
+                    requestSession: vi.fn(async () => {
+                        let onEnd: (() => void) | null = null;
+                        const session: any = {
+                            addEventListener: vi.fn((event: string, cb: () => void) => {
+                                if (event === "end") {
+                                    onEnd = cb;
+                                    endHandlers.push(cb);
+                                }
+                            }),
+                            removeEventListener: vi.fn(),
+                            updateRenderState: vi.fn(),
+                            requestReferenceSpace: vi.fn(async () => ({})),
+                            requestAnimationFrame: vi.fn(() => 1),
+                            cancelAnimationFrame: vi.fn(),
+                            end: vi.fn(async () => {
+                                onEnd?.();
+                            }),
+                            renderState: {},
+                        };
+                        return session;
+                    }),
+                },
+            };
+
+            helper.sessionManager.onXRSessionEnded.notifyIfTriggered = true;
+
+            // Session 1: enter and end via the real session end path.
+            await helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+            expect(scene.activeCamera).toBe(helper.camera);
+            expect(detachSpy).toHaveBeenCalledTimes(1);
+
+            endHandlers[0]();
+            expect(scene.activeCamera).toBe(nonVRCamera);
+            expect(attachSpy).toHaveBeenCalledTimes(1);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+
+            // Public late-subscriber replay on onXRSessionEnded must still work.
+            const publicLate = vi.fn();
+            const publicLateObserver = helper.sessionManager.onXRSessionEnded.add(publicLate);
+            expect(publicLate).toHaveBeenCalledTimes(1);
+            helper.sessionManager.onXRSessionEnded.remove(publicLateObserver);
+
+            // Session 2: entering again must not replay Session 1's end into internal teardown listeners.
+            (nonVRCamera as any).inputs.attachedToElement = true;
+            await helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+            expect(scene.activeCamera).toBe(helper.camera);
+            expect(detachSpy).toHaveBeenCalledTimes(2);
+            expect(helper.state).toBe(WebXRState.ENTERING_XR);
+
+            // Retiring a layer before the next XR frame must wait for that frame rather than firing from Session 1's end replay.
+            const activeLayer: any = { destroy: vi.fn() };
+            const retiredLayer: any = { destroy: vi.fn() };
+            (helper.sessionManager.session as any).renderState = { layers: [activeLayer, retiredLayer] };
+            const frame1 = { session: helper.sessionManager.session, getViewerPose: vi.fn(() => null) } as unknown as XRFrame;
+            helper.sessionManager.currentFrame = frame1;
+            helper.sessionManager.currentTimestamp = 100;
+            const retiredLayerWrapper: any = {
+                layer: retiredLayer,
+                dispose: vi.fn(),
+                renderTargetTextureProvider: null,
+            };
+            helper.sessionManager._retireLayerWrapper(retiredLayerWrapper);
+            expect(retiredLayerWrapper.dispose).not.toHaveBeenCalled();
+
+            // Next XR frame (with the render state no longer composing the retired layer) disposes it once.
+            (helper.sessionManager.session as any).renderState = { layers: [activeLayer] };
+            const frame2 = { session: helper.sessionManager.session, getViewerPose: vi.fn(() => null) } as unknown as XRFrame;
+            helper.sessionManager.currentFrame = frame2;
+            helper.sessionManager.currentTimestamp = 116;
+            helper.sessionManager.onXRFrameObservable.notifyObservers(frame2);
+            expect(retiredLayerWrapper.dispose).toHaveBeenCalledTimes(1);
+
+            // Ending Session 2 must still restore the non-VR camera, controls, and NOT_IN_XR state.
+            endHandlers[1]();
+            expect(scene.activeCamera).toBe(nonVRCamera);
+            expect(attachSpy).toHaveBeenCalledTimes(2);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+        });
     });
 });

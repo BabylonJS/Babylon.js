@@ -257,7 +257,15 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         scope?: any,
         unregisterOnFirstCall?: boolean
     ): Observer<any> {
-        const observer = this.onXRSessionEnded.add(callback, mask, insertFirst, scope, unregisterOnFirstCall);
+        const observable = this.onXRSessionEnded;
+        const notifyIfTriggered = observable.notifyIfTriggered;
+        observable.notifyIfTriggered = false;
+        let observer: Observer<any>;
+        try {
+            observer = observable.add(callback, mask, insertFirst, scope, unregisterOnFirstCall);
+        } finally {
+            observable.notifyIfTriggered = notifyIfTriggered;
+        }
         this._mandatorySessionEndedObservers.add(observer);
         return observer;
     }
@@ -1083,7 +1091,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 this._disposeRetiredLayers(null);
             };
             const frameObserver = this.onXRFrameObservable.add((frame) => this._onFrameStart(frame), undefined, true);
-            const sessionEndedObserver = this.onXRSessionEnded.add(disposeAll);
+            const sessionEndedObserver = this._addMandatorySessionEndedObserver(disposeAll);
             // dispose() clears the public observables before the session it ends has ended; this one survives that.
             const sessionCleanupObserver = this._onSessionCleanupObservable.add(disposeAll);
             this._removeRetirementObservers = () => {
