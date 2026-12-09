@@ -258,10 +258,12 @@ export class GLTFMaterialExporter {
     // every export of the texture shares; under "readback:" keys are the images written from texels read back instead.
     private _internalTextureToImage: { [uniqueId: number]: { [key: string]: Promise<Nullable<number>> } } = {};
 
-    // The image bytes looked up for an image not written yet, by image key (see _getImageKey), which the image writer
-    // takes, so that the bytes of a texture loaded from a URL without keeping them are loaded only once, and so that
-    // the internal textures loaded from one image source write the bytes a check looked up for any of them. The writer
-    // drops a lookup once it has it, so that the bytes are not kept for the rest of the export.
+    // The image bytes looked up for an image not written yet, by lookup key (see _getLookupKey), which the image writer
+    // and the export of cached image files share, so that the bytes of a texture loaded from a URL without keeping them
+    // are loaded only once, and so that the internal textures loaded from one image source write the bytes a check
+    // looked up for any of them. A lookup that found bytes is dropped once they are taken to write its image, so that the
+    // bytes are not kept for the rest of the export, while a lookup that found none is kept for its URL, so that neither
+    // path loads the file again.
     private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>>>();
 
     // The image a check approved for each texture (see _canWriteImageWithoutReadbackAsync): its internal texture and
@@ -1636,16 +1638,16 @@ export class GLTFMaterialExporter {
             // The file is also looked up by the URL of the source, which the engine can load another URL into, such as the original
             // URL of a texture whose selected KTX variant is missing, so a lookup that missed before that load does not hide its file
             const fileKey = `${key}|${internalTexture.url}`;
+            // The lookup is shared with the export as stored of other slots, which looks up the same file, or has found that it has
+            // none to write, and is dropped with the file once it is exported.
+            const lookupKey = this._getLookupKey(internalTexture, requestedMimeType);
             let imageFile = this._cachedImageFiles.get(fileKey);
             if (imageFile === undefined) {
-                // GetCachedImageAsync reads the source before it waits, so the file is the one of this key
-                const cachePromise = GetCachedImageAsync(babylonTexture, internalTexture);
+                // The lookup reads the source before it waits, so the file is the one of this key
+                const cachePromise = this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType);
                 imageFile = (async () => {
                     const cache = await cachePromise;
-                    if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
-                        return new Blob([cache.data], { type: cache.mimeType });
-                    }
-                    return null;
+                    return cache ? new Blob([cache.data], { type: cache.mimeType }) : null;
                 })();
                 this._cachedImageFiles.set(fileKey, imageFile);
             }
@@ -1654,6 +1656,7 @@ export class GLTFMaterialExporter {
             if (this._getTextureImageKey(babylonTexture) !== key) {
                 if (image !== null && !this._cachedFileImages.has(key)) {
                     this._cachedImageFiles.delete(fileKey);
+                    this._cachedImageLookups.delete(lookupKey);
                 }
                 return "changed";
             }
@@ -1675,6 +1678,7 @@ export class GLTFMaterialExporter {
             }
             // Once exported, the file is found from its image
             this._cachedImageFiles.delete(fileKey);
+            this._cachedImageLookups.delete(lookupKey);
         }
         return await imageIndex;
     }
@@ -1716,7 +1720,7 @@ export class GLTFMaterialExporter {
         }
         const { internalTexture, requestedMimeType } = source;
         const image = this._getEncodedImage(internalTexture, requestedMimeType);
-        const key = this._getImageKey(internalTexture, requestedMimeType).key;
+        const key = this._getLookupKey(internalTexture, requestedMimeType);
         const canWrite =
             image !== undefined
                 ? image.then(
@@ -1765,11 +1769,11 @@ export class GLTFMaterialExporter {
     /**
      * Gets the image bytes a texture was loaded from, when the exporter writes them as they are rather than reading
      * the texture back: bytes of a type glTF supports, and of the type the texture asks for, if it asks for one.
-     * The lookup is kept until the image writer takes it (see _cachedImageLookups).
+     * The lookup is kept until it is taken, or for its URL when it finds none (see _cachedImageLookups).
      * @param babylonTexture The texture
      * @param internalTexture The internal texture of the texture whose image bytes to look up
      * @param requestedMimeType The MIME type the texture asks for, or "none"
-     * @param take Whether the image writer takes the lookup, which drops it
+     * @param take Whether the caller takes the lookup, which drops it if it found bytes
      * @returns The bytes and their MIME type, or null when the exporter reads the texture back
      */
     private async _lookUpCachedImageAsync(
@@ -1778,7 +1782,7 @@ export class GLTFMaterialExporter {
         requestedMimeType: string,
         take = false
     ): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>> {
-        const { key } = this._getImageKey(internalTexture, requestedMimeType);
+        const key = this._getLookupKey(internalTexture, requestedMimeType);
         let lookup = this._cachedImageLookups.get(key);
         if (!lookup) {
             lookup = (async () => {
@@ -1790,13 +1794,31 @@ export class GLTFMaterialExporter {
             })();
             this._cachedImageLookups.set(key, lookup);
         }
+        let missed = false;
         try {
-            return await lookup;
+            const cache = await lookup;
+            missed = !cache;
+            return cache;
         } finally {
-            if (take) {
+            if (take && !missed && this._cachedImageLookups.get(key) === lookup) {
                 this._cachedImageLookups.delete(key);
             }
         }
+    }
+
+    /**
+     * Gets the key of the image bytes looked up for an internal texture (see _cachedImageLookups): the key of its image
+     * (see _getImageKey), with the URL it was loaded from, which the engine can load another URL into, such as the
+     * original URL of a texture whose selected KTX variant is missing, so that a lookup that found nothing before that
+     * load does not hide the bytes of the other URL.
+     * @param internalTexture The internal texture
+     * @param requestedMimeType The MIME type the texture asks for, or "none"
+     * @returns The key
+     */
+    private _getLookupKey(internalTexture: InternalTexture, requestedMimeType: string): string {
+        const { key, isSource } = this._getImageKey(internalTexture, requestedMimeType);
+        // The key of an image source holds its URL already
+        return isSource ? key : `${key}|${internalTexture.url}`;
     }
 
     private async _exportTextureImageAsync(babylonTexture: BaseTexture, preserveChannels = false, readbackScene?: Scene): Promise<number> {

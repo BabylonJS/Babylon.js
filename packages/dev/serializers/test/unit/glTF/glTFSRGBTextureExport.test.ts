@@ -958,13 +958,15 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
     });
 
     // A material whose emissive slot and specular weight share a DXT5 texture on WebGL, whose source alpha is nonzero. The texture
-    // was loaded from a KTX1 file, which glTF cannot store, so the emissive slot draws it into an RGBA image.
-    function createSharedDXT5Material(): { material: PBRMaterial; webGLEngine: Engine } {
+    // was loaded from the URL of a KTX1 file, which glTF cannot store and which it does not keep, so the export loads the file to
+    // look it up, and the emissive slot draws the texture into an RGBA image.
+    function createSharedDXT5Material(): { material: PBRMaterial; webGLEngine: Engine; fetch: MockInstance<LoadFile["LoadFileAsync"]> } {
         const material = createMaterial("specular", createTexture("color", linearTexels, true));
         const shared = new Texture("shared.ktx", scene, { invertY: false });
         shared.name = "shared";
         shared.gammaSpace = false;
-        shared.getInternalTexture()!._buffer = new Uint8Array(16);
+        shared.getInternalTexture()!._buffer = null;
+        const fetch = mockLoadFile(async () => new Uint8Array(16).buffer);
         let webGLEngine!: Engine;
         // Uploaded as the KTX loader uploads it, with one DXT5 block whose first alpha endpoint, which every texel uses, is 200
         uploadOnWebGL(shared, (engine, internal) => {
@@ -976,11 +978,11 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         });
         material.emissiveTexture = shared;
         material.metallicReflectanceTexture = shared;
-        return { material, webGLEngine };
+        return { material, webGLEngine, fetch };
     }
 
     it("reuses the image that the emissive slot drew from a shared DXT5 texture for the specular weight, with its alpha", async () => {
-        const { material } = createSharedDXT5Material();
+        const { material, fetch } = createSharedDXT5Material();
         // The RGBA texels the draw reads, whose alpha differs from texel to texel
         const drawn = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
         const draw = vi.mocked(GetTextureDataAsync);
@@ -990,7 +992,9 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         try {
             const { gltf, specular, imageTexelsAsync } = await exportAsync();
 
-            // The texture is drawn once, for the emissive slot, whose image the weight shares.
+            // The file is looked up once, and the texture is drawn once, for the emissive slot, whose image the weight shares.
+            expect(fetch).toHaveBeenCalledTimes(1);
+            expect(fetch).toHaveBeenCalledWith("shared.ktx");
             expect(draw).toHaveBeenCalledTimes(1);
             expect(specular(material).weight).toBe(gltf.materials![0].emissiveTexture!.index);
             expect(gltf.images).toHaveLength(2);
