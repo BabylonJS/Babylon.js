@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BezierCurve, Path2, Path3D } from "../../../src/Maths/math.path";
-import { Vector3 } from "../../../src/Maths/math.vector";
+import { Vector2, Vector3 } from "../../../src/Maths/math.vector";
 import { BezierCurveEase } from "../../../src/Animations/easing";
 
 // The y value of the curve at x = t, found by bisection on the curve parameter
@@ -136,4 +136,44 @@ describe("Path2 curves", () => {
         expect(points[2].x).toBeCloseTo(1, 10);
         expect(points[2].y).toBeCloseTo(0, 10);
     });
+});
+
+describe("Path2.isPointInside", () => {
+    // A ray from the point passes exactly through a vertex
+    it("counts a vertex on the ray once", () => {
+        const diamond = new Path2(0, -1).addLineTo(1, 0).addLineTo(0, 1).addLineTo(-1, 0).close();
+        expect(diamond.isPointInside(new Vector2(0, 0))).toBe(true);
+        expect(diamond.isPointInside(new Vector2(0.5, 0))).toBe(true);
+        expect(diamond.isPointInside(new Vector2(-0.5, 0))).toBe(true);
+        expect(diamond.isPointInside(new Vector2(2, 0))).toBe(false);
+        expect(diamond.isPointInside(new Vector2(-2, 0))).toBe(false);
+    });
+
+    it("ignores a ray that only touches a peak or a valley", () => {
+        // Zigzag top edge with peaks at y = 4 and notches down to y = 2
+        const zigzag = new Path2(0, 0).addLineTo(4, 0).addLineTo(4, 4).addLineTo(3, 2).addLineTo(2, 4).addLineTo(1, 2).addLineTo(0, 4).close();
+        expect(zigzag.isPointInside(new Vector2(0.5, 2))).toBe(true);
+        expect(zigzag.isPointInside(new Vector2(2.5, 2))).toBe(true);
+        expect(zigzag.isPointInside(new Vector2(-1, 2))).toBe(false);
+        expect(zigzag.isPointInside(new Vector2(5, 2))).toBe(false);
+        expect(zigzag.isPointInside(new Vector2(1, 3))).toBe(false);
+        // Ray from (1,4) goes left and touches the peak at (0,4): it must not toggle parity
+        expect(zigzag.isPointInside(new Vector2(1, 4))).toBe(false);
+        expect(zigzag.isPointInside(new Vector2(2, 4))).toBe(true);
+    });
+
+    it("does not misclassify a point outside a triangle with a near-horizontal edge", () => {
+        // Edge (2,0)->(0,EPSILON/2) has |edgeDy| <= Number.EPSILON.
+        // A naive half-open rule applied only to edges with |edgeDy| > EPSILON would skip
+        // the edge ending at (2,0) but let the vertical closing edge toggle once, giving the
+        // wrong answer. Applying the half-open rule to all non-horizontal edges fixes this.
+        const tri = new Path2(0, -1)
+            .addLineTo(2, 0)
+            .addLineTo(0, Number.EPSILON / 2)
+            .close();
+        expect(tri.isPointInside(new Vector2(3, 0))).toBe(false);
+        expect(tri.isPointInside(new Vector2(1, -0.5))).toBe(true);
+        expect(tri.isPointInside(new Vector2(-1, 0))).toBe(false);
+    });
+
 });

@@ -444,8 +444,8 @@ export class Path2 {
             let edgeDx = edgeHigh.x - edgeLow.x;
             let edgeDy = edgeHigh.y - edgeLow.y;
 
-            if (Math.abs(edgeDy) > Number.EPSILON) {
-                // Not parallel
+            if (edgeDy !== 0) {
+                // Not horizontal: orient so edgeDy > 0 and apply the half-open interval [low, high)
                 if (edgeDy < 0) {
                     edgeLow = this._points[q];
                     edgeDx = -edgeDx;
@@ -453,7 +453,13 @@ export class Path2 {
                     edgeDy = -edgeDy;
                 }
 
-                if (point.y < edgeLow.y || point.y > edgeHigh.y) {
+                // Half-open in y: include the low endpoint, exclude the high endpoint.
+                // A vertex on the ray is then counted exactly once: by the edge where it is the lower end.
+                // Exception: if the point is exactly on the upper vertex it is on the boundary.
+                if (point.y < edgeLow.y || point.y >= edgeHigh.y) {
+                    if (point.y === edgeHigh.y && point.x === edgeHigh.x) {
+                        return true;
+                    }
                     continue;
                 }
 
