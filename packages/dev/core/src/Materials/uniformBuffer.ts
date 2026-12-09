@@ -28,6 +28,8 @@ export class UniformBuffer {
     private _createBufferOnWrite: boolean;
     private _data: number[];
     private _bufferData: Float32Array;
+    // Word view of _bufferData: integer uniforms are staged and compared through it, so their bit patterns are kept exactly
+    private _bufferDataUInt32: Uint32Array;
     private _dynamic: boolean;
     private _uniformLocations: { [key: string]: number };
     private _uniformSizes: { [key: string]: number };
@@ -61,6 +63,8 @@ export class UniformBuffer {
     private static _TempBuffer = new Float32Array(UniformBuffer._MAX_UNIFORM_SIZE);
     private static _TempBufferInt32View = new Int32Array(UniformBuffer._TempBuffer.buffer);
     private static _TempBufferUInt32View = new Uint32Array(UniformBuffer._TempBuffer.buffer);
+    // Uint32 views of the staging data and the slots' CPU copies, created once per array, for the word compare
+    private static _WordViews = new WeakMap<Float32Array, Uint32Array>();
 
     /**
      * Lambda to Update a 3x3 Matrix in a uniform buffer.
@@ -345,6 +349,34 @@ export class UniformBuffer {
     }
 
     /**
+     * Checks that every uniform of another buffer has the same offset, size and shape in this one (an array has the same element
+     * size and length: a float[2] and a vec4[2] take the same padded size), so that this buffer can be bound to an effect compiled
+     * for the layout of the other one. The buffer does not know the scalar type of a uniform (float or int). A buffer created from
+     * packed data has no named uniforms: only its size can be checked
+     * @param other the buffer whose layout the effect was compiled for
+     * @returns true if this buffer can be bound in place of the other one
+     * @internal
+     */
+    public _hasCompatibleLayout(other: UniformBuffer): boolean {
+        if (!this._uniformNames.length) {
+            return (this._bufferData?.length ?? this._data.length) >= (other._bufferData?.length ?? other._data.length);
+        }
+        for (const name in other._uniformLocations) {
+            const arraySizes = this._uniformArraySizes[name];
+            const otherArraySizes = other._uniformArraySizes[name];
+            if (
+                this._uniformLocations[name] !== other._uniformLocations[name] ||
+                this._uniformSizes[name] !== other._uniformSizes[name] ||
+                arraySizes?.strideSize !== otherArraySizes?.strideSize ||
+                arraySizes?.arraySize !== otherArraySizes?.arraySize
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Indicates if the WebGL underlying uniform buffer is in sync
      * with the javascript cache data.
      */
@@ -586,6 +618,7 @@ export class UniformBuffer {
         // See spec, alignment must be filled as a vec4
         this._fillAlignment(4);
         this._bufferData = new Float32Array(this._data);
+        this._bufferDataUInt32 = new Uint32Array(this._bufferData.buffer, this._bufferData.byteOffset, this._bufferData.length);
         this._dataGeneration++;
 
         this._rebuild();
@@ -676,19 +709,31 @@ export class UniformBuffer {
         return this._currentEffect;
     }
 
+    // Compares the packed 32-bit words, not their float values: integer uniforms share the float storage, and as floats
+    // 0x80000000 (-0) equals 0 while words that are NaN (e.g. -1) never equal themselves.
     private _buffersEqual(buf1: Float32Array, buf2: Float32Array): boolean {
-        for (let i = 0; i < buf1.length; ++i) {
-            if (buf1[i] !== buf2[i]) {
+        const words1 = UniformBuffer._GetWordView(buf1);
+        const words2 = UniformBuffer._GetWordView(buf2);
+        for (let i = 0; i < words1.length; ++i) {
+            if (words1[i] !== words2[i]) {
                 return false;
             }
         }
         return true;
     }
 
-    private _copyBuffer(src: Float32Array, dst: Float32Array): void {
-        for (let i = 0; i < src.length; ++i) {
-            dst[i] = src[i];
+    private static _GetWordView(buf: Float32Array): Uint32Array {
+        let words = UniformBuffer._WordViews.get(buf);
+        if (!words) {
+            words = new Uint32Array(buf.buffer, buf.byteOffset, buf.length);
+            UniformBuffer._WordViews.set(buf, words);
         }
+        return words;
+    }
+
+    // Same-type TypedArray.set copies the bytes, so a NaN word (an integer such as -1) and -0 reach the CPU copy bit for bit
+    private _copyBuffer(src: Float32Array, dst: Float32Array): void {
+        dst.set(src);
     }
 
     /**
@@ -699,6 +744,19 @@ export class UniformBuffer {
     public update(): void {
         if (this._noUBO) {
             return;
+        }
+
+        // Frame rollover first, so a flush in a new frame never acts on the previous frame's buffer protection (no-op after setDataBuffer())
+        this._checkNewFrame();
+
+        if (this._createBufferOnWrite && this._needSync && !this._dynamic && this._buffer) {
+            // Values still pending from an earlier frame, while a draw encoded again from its recorded commands references the current buffer:
+            // flush them to another buffer, so the recorded draw keeps reading what it was recorded with. Not needed when the current buffer
+            // already holds these values: the comparison below then skips the upload and the buffer stays bound
+            const shadow = this._buffers.length > 1 ? this._buffers[this._bufferIndex][1] : undefined;
+            if (!shadow || !this._buffersEqual(this._bufferData, shadow)) {
+                this._createNewBuffer();
+            }
         }
 
         this.bindUniformBuffer();
@@ -713,14 +771,16 @@ export class UniformBuffer {
             return;
         }
 
-        if (this._buffers && this._buffers.length > 1 && this._buffers[this._bufferIndex][1]) {
-            if (this._buffersEqual(this._bufferData, this._buffers[this._bufferIndex][1]!)) {
+        // Keep the CPU copy of the current buffer in step with every upload, also while it is the only buffer (no comparison then):
+        // once another buffer is added, the comparisons above and below rely on it
+        const currentShadow = this._buffers && this._bufferIndex >= 0 ? this._buffers[this._bufferIndex]?.[1] : undefined;
+        if (currentShadow) {
+            if (this._buffers.length > 1 && this._buffersEqual(this._bufferData, currentShadow)) {
                 this._needSync = false;
                 this._createBufferOnWrite = this._trackUBOsInFrame;
                 return;
-            } else {
-                this._copyBuffer(this._bufferData, this._buffers[this._bufferIndex][1]!);
             }
+            this._copyBuffer(this._bufferData, currentShadow);
         }
 
         this._bufferUpdatedLastFrame = true;
@@ -947,10 +1007,13 @@ export class UniformBuffer {
             this._currentFrameId = this._engine.frameId;
             this._createBufferOnWrite = false;
             if (this._buffers && this._buffers.length > 0) {
+                // Values staged in an earlier frame and not flushed by update() yet are still pending: keep them marked for upload, or a later
+                // write of equal values would find nothing changed and the GPU buffer would keep the older values
+                const pendingSync = this._needSync;
                 if (this._buffers.length === 1) {
-                    this._needSync = !this._bufferUpdatedLastFrame;
+                    this._needSync = pendingSync || !this._bufferUpdatedLastFrame;
                 } else {
-                    this._needSync = this._bufferIndex !== 0;
+                    this._needSync = pendingSync || this._bufferIndex !== 0;
                 }
                 this._bufferIndex = 0;
                 this._buffer = this._buffers[this._bufferIndex][0];
@@ -984,6 +1047,11 @@ export class UniformBuffer {
             this.create();
         }
 
+        // The int/uint setters (and the float ones) stage their values in _TempBuffer: compare and copy those as 32-bit words.
+        // As floats, an integer can be -0 (0x80000000, equal to 0) or a NaN (never equal to itself, and a signaling NaN can be
+        // rewritten as a quiet one when read as a number, e.g. -4194305 becomes -1).
+        const words = data === UniformBuffer._TempBuffer ? UniformBuffer._TempBufferUInt32View : null;
+
         if (!this._dynamic) {
             // Cache for static uniform buffers
             let changed = false;
@@ -991,12 +1059,19 @@ export class UniformBuffer {
             for (let i = 0; i < size; i++) {
                 // We are checking the matrix cache before calling updateUniform so we do not need to check it here
                 // Hence the test for size === 16 to simply commit the matrix values
-                if ((size === 16 && !this._engine._features.uniformBufferHardCheckMatrix) || this._bufferData[location + i] !== Math.fround(data[i])) {
+                if (
+                    (size === 16 && !this._engine._features.uniformBufferHardCheckMatrix) ||
+                    (words ? this._bufferDataUInt32[location + i] !== words[i] : this._bufferData[location + i] !== Math.fround(data[i]))
+                ) {
                     changed = true;
                     if (this._createBufferOnWrite) {
                         this._createNewBuffer();
                     }
-                    this._bufferData[location + i] = data[i];
+                    if (words) {
+                        this._bufferDataUInt32[location + i] = words[i];
+                    } else {
+                        this._bufferData[location + i] = data[i];
+                    }
                 }
             }
 
@@ -1004,6 +1079,12 @@ export class UniformBuffer {
             if (changed) {
                 this._dataGeneration++;
             }
+        } else if (words) {
+            // No cache for dynamic
+            for (let i = 0; i < size; i++) {
+                this._bufferDataUInt32[location + i] = words[i];
+            }
+            this._dataGeneration++;
         } else {
             // No cache for dynamic
             for (let i = 0; i < size; i++) {
@@ -1033,6 +1114,8 @@ export class UniformBuffer {
         }
 
         const arraySizes = this._uniformArraySizes[uniformName];
+        // Integer arrays are staged in _TempBuffer: compare and copy them as words (see updateUniform)
+        const words = data === UniformBuffer._TempBuffer ? UniformBuffer._TempBufferUInt32View : null;
 
         if (!this._dynamic) {
             // Cache for static uniform buffers
@@ -1040,12 +1123,17 @@ export class UniformBuffer {
             let countToFour = 0;
             let baseStride = 0;
             for (let i = 0; i < size; i++) {
-                if (this._bufferData[location + baseStride * 4 + countToFour] !== Tools.FloatRound(data[i])) {
+                const index = location + baseStride * 4 + countToFour;
+                if (words ? this._bufferDataUInt32[index] !== words[i] : this._bufferData[index] !== Tools.FloatRound(data[i])) {
                     changed = true;
                     if (this._createBufferOnWrite) {
                         this._createNewBuffer();
                     }
-                    this._bufferData[location + baseStride * 4 + countToFour] = data[i];
+                    if (words) {
+                        this._bufferDataUInt32[index] = words[i];
+                    } else {
+                        this._bufferData[index] = data[i];
+                    }
                 }
                 countToFour++;
                 if (countToFour === arraySizes.strideSize) {
@@ -1061,6 +1149,29 @@ export class UniformBuffer {
             if (changed) {
                 this._dataGeneration++;
             }
+        } else if (words && arraySizes && size <= arraySizes.arraySize * arraySizes.strideSize) {
+            // No cache for dynamic. Packed input for a registered array: same layout as the static path, each element padded to a vec4.
+            // Flat uniforms and input that is already padded are copied word for word below
+            let countToFour = 0;
+            let baseStride = 0;
+            for (let i = 0; i < size; i++) {
+                this._bufferDataUInt32[location + baseStride * 4 + countToFour] = words[i];
+                countToFour++;
+                if (countToFour === arraySizes.strideSize) {
+                    for (; countToFour < 4; countToFour++) {
+                        this._bufferDataUInt32[location + baseStride * 4 + countToFour] = 0;
+                    }
+                    countToFour = 0;
+                    baseStride++;
+                }
+            }
+            this._dataGeneration++;
+        } else if (words) {
+            // No cache for dynamic
+            for (let i = 0; i < size; i++) {
+                this._bufferDataUInt32[location + i] = words[i];
+            }
+            this._dataGeneration++;
         } else {
             // No cache for dynamic
             for (let i = 0; i < size; i++) {
@@ -1450,7 +1561,7 @@ export class UniformBuffer {
                 this._buffer = dataBuffer;
                 this._createBufferOnWrite = false;
                 this._currentEffect = undefined as any;
-                // Note that if _buffers.length == 1, we don't copy _bufferData into _buffers[_bufferIndex][1] (see the update() method), and _bufferData already contains the right data
+                // Note that if _buffers.length == 1, _bufferData already contains the right data (it was last flushed to this only buffer)
                 if (this._buffers.length > 1 && this._buffers[b][1]) {
                     this._bufferData.set(this._buffers[b][1]!);
                     this._dataGeneration++;

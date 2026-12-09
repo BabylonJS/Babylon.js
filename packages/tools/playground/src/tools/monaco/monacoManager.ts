@@ -1,7 +1,7 @@
 /* eslint-disable no-await-in-loop */
 /* eslint-disable @typescript-eslint/no-floating-promises */
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api";
-import { type GlobalState, type IDiagnosticInfo } from "../../globalState";
+import { type GlobalState, type IDiagnosticInfo, type IGetRunnableOptions } from "../../globalState";
 import { Utilities } from "../utilities";
 import { Logger, Observable } from "@dev/core";
 import { debounce } from "../debounce";
@@ -17,7 +17,7 @@ import { TemplatesService } from "./completion/templatesService";
 import { CompletionService } from "./completion/completionService";
 import { CodeAnalysisService } from "./analysis/codeAnalysisService";
 import { DefinitionService } from "./navigation/definitionService";
-import { type V2RunnerOptions, CreateV2Runner } from "./run/runner";
+import { type V2RunnerOptions, CreateV2Runner, RunTypeScriptDiagnosticsAsync } from "./run/runner";
 import { type SnippetData, ManifestVersion, type V2Manifest } from "../snippet";
 import { CompilationError } from "../../components/errorDisplayComponent";
 import { ParseSpec } from "./typings/utils";
@@ -53,6 +53,7 @@ export class MonacoManager {
     private _lastRunConfigHash: string | null = null;
 
     private _hydrating = false;
+    private _diagnosticsGeneration = 0;
     private _initialized = false;
     private _skipOnceLocal = false;
 
@@ -109,7 +110,7 @@ export class MonacoManager {
             if (this._editorHost.editor) {
                 this._editorHost.editor.setValue(code);
                 this._files.setDirty(false);
-                this.globalState.onRunRequiredObservable.notifyObservers();
+                this.globalState.onEditorContentReadyObservable.notifyObservers();
                 this._syncBareImportStubsAsync();
             } else {
                 this.globalState.currentCode = code;
@@ -130,6 +131,9 @@ export class MonacoManager {
         });
 
         globalState.onLanguageChangedObservable.add(async () => {
+            if (this._hydrating) {
+                return;
+            }
             this._setNewContent();
             this._syncBareImportStubsAsync();
             this.invalidateRunnerCache();
@@ -161,7 +165,6 @@ export class MonacoManager {
             // Sync ATA after hydration to ensure types are loaded
             await this._syncBareImportStubsAsync();
 
-            globalState.onRunRequiredObservable.notifyObservers();
             this._hydrating = false;
             this._files.setDirty(false);
 
@@ -185,6 +188,8 @@ export class MonacoManager {
                     }
                 } catch {}
             }
+
+            globalState.onEditorContentReadyObservable.notifyObservers({ skipDiagnostics: true });
         });
 
         this.globalState.onFilesChangedObservable.add(() => {
@@ -214,8 +219,8 @@ export class MonacoManager {
             // Prevent worker restart during hydration to avoid race conditions
             if (!this._hydrating) {
                 this._tsPipeline.forceSyncModels();
+                this._tsPipeline.addWorkspaceFileDeclarations(this.globalState.files || {});
             }
-            this._tsPipeline.addWorkspaceFileDeclarations(this.globalState.files || {});
             this.invalidateRunnerCache();
         });
 
@@ -397,23 +402,44 @@ export class MonacoManager {
 
     /**
      * Get or create a V2 runner with caching based on configuration
+     * @param runOptions Optional per-run flags (skipDiagnostics, active-run guard)
      * @returns Promise that resolves to a V2Runner instance
      */
-    public async getRunnableAsync() {
+    public async getRunnableAsync(runOptions?: IGetRunnableOptions) {
         const manifest = this.manifest;
+        const skipDiagnostics = !!runOptions?.skipDiagnostics;
+
+        const onDiagnosticError: V2RunnerOptions["onDiagnosticError"] = ({ path, message, line, column }) => {
+            const err = new CompilationError();
+            err.message = `${path}:${line}:${column} ${message}`;
+            err.lineNumber = line;
+            err.columnNumber = column;
+            this.globalState.onErrorObservable.notifyObservers(err);
+        };
 
         const options: V2RunnerOptions = {
             monaco,
             createModelsIfMissing: true,
             importMapId: "pg-v2-import-map",
-            skipDiagnostics: this._hydrating, // Skip diagnostics during hydration to avoid timeouts
-            onDiagnosticError: ({ path, message, line, column }) => {
-                const err = new CompilationError();
-                err.message = `${path}:${line}:${column} ${message}`;
-                err.lineNumber = line;
-                err.columnNumber = column;
-                this.globalState.onErrorObservable.notifyObservers(err);
-            },
+            // Diagnostics are scheduled independently of the compiled runner cache below.
+            skipDiagnostics: true,
+            onDiagnosticError,
+            isRunActive: runOptions?.isRunActive,
+            signal: runOptions?.signal,
+        };
+
+        const scheduleDiagnosticsIfRequested = () => {
+            if (skipDiagnostics || (runOptions?.isRunActive && !runOptions.isRunActive())) {
+                return;
+            }
+            const diagGen = ++this._diagnosticsGeneration;
+            const isRunActive = () => this._diagnosticsGeneration === diagGen && (runOptions?.isRunActive?.() ?? true);
+            void RunTypeScriptDiagnosticsAsync(manifest, {
+                monaco,
+                createModelsIfMissing: true,
+                onDiagnosticError,
+                isRunActive,
+            });
         };
 
         const config: IRunConfig = { manifest, options };
@@ -421,6 +447,7 @@ export class MonacoManager {
 
         // Check if we can reuse the existing runner
         if (this._lastRunConfig && this._lastRunConfigHash === configHash && this.globalState.currentRunner && this._isConfigurationEquivalent(this._lastRunConfig, config)) {
+            scheduleDiagnosticsIfRequested();
             return this.globalState.currentRunner;
         }
 
@@ -435,17 +462,29 @@ export class MonacoManager {
             }
         }
 
+        if (runOptions?.signal?.aborted || (runOptions?.isRunActive && !runOptions.isRunActive())) {
+            throw new Error("Run was superseded before runner creation.");
+        }
+
         // Dispose the previous runner if it exists
         try {
             this.globalState.currentRunner?.dispose?.();
         } catch {}
+        this.globalState.currentRunner = undefined;
 
         // Create new runner and cache the configuration
-        this.globalState.currentRunner = await CreateV2Runner(manifest, options, this._tsPipeline);
+        const newRunner = await CreateV2Runner(manifest, options, this._tsPipeline);
+        if (runOptions?.signal?.aborted || (runOptions?.isRunActive && !runOptions.isRunActive())) {
+            newRunner.dispose?.();
+            throw new Error("Run was superseded after runner creation.");
+        }
+        this.globalState.currentRunner = newRunner;
         this._lastRunConfig = config;
         this._lastRunConfigHash = configHash;
 
-        return this.globalState.currentRunner;
+        scheduleDiagnosticsIfRequested();
+
+        return newRunner;
     }
 
     /**
@@ -488,6 +527,7 @@ export class MonacoManager {
     public invalidateRunnerCache(): void {
         this._lastRunConfig = null;
         this._lastRunConfigHash = null;
+        this._diagnosticsGeneration++;
     }
 
     private _createEditor() {
@@ -543,10 +583,7 @@ export class MonacoManager {
         });
         if (this.globalState.currentCode) {
             this._editorHost.editor.setValue(this.globalState.currentCode);
-        }
-
-        if (this.globalState.currentCode) {
-            this.globalState.onRunRequiredObservable.notifyObservers();
+            this.globalState.onEditorContentReadyObservable.notifyObservers();
         }
 
         this._editorHost.editor.onDidChangeModel(() => {
@@ -675,11 +712,9 @@ declare var canvas: HTMLCanvasElement;
 
         this._tsPipeline.setup(libContent);
 
-        // Register completion provider
-        this._completions.register(this.globalState.language as "JS" | "TS", this._templates.templates);
-
-        // Register code lens
-        this._codeLens.register(this.globalState.language as "JS" | "TS");
+        const playgroundLanguages = ["javascript", "typescript"];
+        this._completions.register(playgroundLanguages, this._templates.templates);
+        this._codeLens.register(playgroundLanguages);
 
         // Install definition provider
         this._definitions.installProvider();
@@ -794,7 +829,7 @@ export { Playground };`;
         this._initializeFileState(entry);
         this.globalState.onFilesChangedObservable.notifyObservers();
         this.globalState.onManifestChangedObservable.notifyObservers();
-        this.globalState.onRunRequiredObservable.notifyObservers();
+        this.globalState.onEditorContentReadyObservable.notifyObservers();
     }
 
     private _setNewContent() {
@@ -814,10 +849,6 @@ export { Playground };`;
         this.globalState.entryFilePath = undefined as any;
         this.globalState.activeFilePath = undefined as any;
 
-        // Only clear the snippet token when not loading a snippet.
-        // During loading, a language switch fires onLanguageChangedObservable which
-        // calls this method; clearing the token here would cause the next save to
-        // create a new snippet instead of incrementing the revision.
         if (!this.globalState.loadingCodeInProgress) {
             this.globalState.currentSnippetToken = "";
         }
@@ -826,8 +857,6 @@ export { Playground };`;
         this.globalState.onManifestChangedObservable.notifyObservers();
 
         this._setDefaultContent();
-
-        this.globalState.onRunRequiredObservable.notifyObservers();
 
         if (location.pathname.indexOf("pg/") !== -1) {
             (window as any).location.pathname = "";
@@ -1074,6 +1103,7 @@ export { Playground };`;
 
     public dispose() {
         Logger.Log("Disposing monaco manager");
+        this._diagnosticsGeneration++;
         this._typings?.dispose();
         this._files?.dispose();
         this._tsPipeline?.dispose();

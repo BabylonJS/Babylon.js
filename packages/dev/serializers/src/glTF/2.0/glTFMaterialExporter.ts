@@ -20,8 +20,10 @@ import { type DeepImmutable, type Nullable } from "core/types";
 import { Color3 } from "core/Maths/math.color";
 import { Scalar } from "core/Maths/math.scalar";
 import { Tools } from "core/Misc/tools";
-import { GetTextureDataAsync, TextureTools } from "core/Misc/textureTools";
-import { type BaseTexture } from "core/Materials/Textures/baseTexture";
+import { GetTextureDataAsync, TextureTools, WhenTextureReadyAsync, _IsCompressedTextureFormat } from "core/Misc/textureTools";
+import { NullEngine } from "core/Engines/nullEngine";
+import { BaseTexture } from "core/Materials/Textures/baseTexture";
+import { type InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
 
@@ -38,7 +40,7 @@ import { SpecularPowerToRoughness } from "core/Helpers/materialConversionHelper"
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput, CreateConstantInput } from "core/Materials/Textures/textureMerger";
 import { GetCachedImageAsync, GetFileExtensionFromMimeType } from "../../exportImageUtils";
-import { CopyTextureSampling, GetSampledTextureKey } from "./glTFUtilities";
+import { CopyTextureSampling, GetSampledTextureKey, GetTextureImageSource } from "./glTFUtilities";
 import { type ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
 
 const Epsilon = 1e-6;
@@ -83,6 +85,21 @@ function IsSupportedMimeType(mimeType?: string): mimeType is ImageMimeType {
         default:
             return false;
     }
+}
+
+/**
+ * Forgets an image that fails to be written, so that a later export of its texture, as for another material, tries
+ * again, while an image that is written, or being written, is kept for every export.
+ * @param images The images, by key
+ * @param key The key of the image
+ * @param image The image being written
+ */
+function ForgetOnFailure(images: { [key: string]: Promise<Nullable<number>> }, key: string, image: Promise<Nullable<number>>): void {
+    image.catch(() => {
+        if (images[key] === image) {
+            delete images[key];
+        }
+    });
 }
 
 /**
@@ -215,16 +232,118 @@ async function CreateOcclusionMetallicRoughnessTextureAsync(
  */
 export class GLTFMaterialExporter {
     // Mapping to store textures
-    // Keyed by texture uniqueId, or by a string key describing the inputs (and their sampling) of a merged texture
-    private _textureMap = new Map<number | string, ITextureInfo>();
+    // Keyed by texture uniqueId, or by the texture itself for a texture without one, as created with an engine, or by a
+    // string key describing the inputs (and their sampling) of a merged texture
+    private _textureMap = new Map<number | string | BaseTexture, ITextureInfo>();
 
-    // Mapping of internal textures to images to avoid exporting duplicate images
-    private _internalTextureToImage: { [uniqueId: number]: { [mimeType: string]: Promise<number> } } = {};
+    // The texture info an occlusion texture is bound with when a metallic-roughness texture merged with it holds it,
+    // by the occlusion texture, apart from _textureMap, which keeps the export of the texture as it is.
+    private _packedOcclusionTextureMap = new Map<BaseTexture, ITextureInfo>();
+
+    // Mapping of internal textures to images to avoid exporting duplicate images. Under the requested MIME type is the
+    // image written from the bytes the texture was loaded from, or null when it has none to write as they are, which
+    // every export of the texture shares; under "readback:" keys are the images written from texels read back instead.
+    private _internalTextureToImage: { [uniqueId: number]: { [key: string]: Promise<Nullable<number>> } } = {};
+
+    // The image bytes looked up for an image not written yet, by image key (see _getImageKey), which the image writer
+    // takes, so that the bytes of a texture loaded from a URL without keeping them are loaded only once, and so that
+    // the internal textures loaded from one image source write the bytes a check looked up for any of them. The writer
+    // drops a lookup once it has it, so that the bytes are not kept for the rest of the export.
+    private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>>>();
+
+    // The image a check approved for each texture (see _canWriteImageWithoutReadbackAsync): its internal texture and
+    // requested MIME type, which later checks and the image writer use, so that the writer writes the image the check
+    // approved even when the texture is given another image meanwhile, as with updateURL or replaceImage.
+    private _checkedImageSources = new Map<BaseTexture, { internalTexture: InternalTexture; requestedMimeType: string }>();
+
+    // The texture info of each texture exported for a KHR_interactivity graph (see _exportTextureForGraphAsync), by the
+    // texture itself, as a texture created without a scene has no uniqueId, or null for a texture left out of the graph,
+    // which the graph then resolves to nothing rather than to an export for a material.
+    private _graphTextureMap = new Map<BaseTexture, Nullable<ITextureInfo>>();
+
+    // The images written from the bytes an internal texture was loaded from (see _internalTextureToImage), by the key of
+    // the image source those bytes came from (see _getImageKey). The glTF loader loads an image once and gives the same
+    // buffer and URL to the internal texture it makes for each sampler the image is sampled with, so they share one
+    // image, while another image with the same bytes keeps its own.
+    private _imageSourceToImage = new Map<string, Promise<Nullable<number>>>();
+
+    // An id for each buffer object an internal texture keeps, for the keys of image sources (see _getImageKey).
+    private _imageSourceBufferIds = new Map<unknown, number>();
+
+    // The internal texture each glTF texture was exported for, by glTF texture index, so that only exports of the same
+    // internal texture share a glTF texture, as two internal textures share an image only when loaded from one image
+    // source, and a graph can tell the textures of an import apart even when they sample it the same way.
+    private _textureInternalTextures = new Map<number, InternalTexture>();
+
+    // The texture infos of the metallic-roughness textures merged with an occlusion texture, which holds occlusion in red.
+    private _occlusionMetallicRoughnessTextureInfos = new Set<ITextureInfo>();
 
     constructor(private readonly _exporter: GLTFExporter) {}
 
     public getTextureInfo(babylonTexture: Nullable<BaseTexture>): Nullable<ITextureInfo> {
-        return babylonTexture ? (this._textureMap.get(babylonTexture.uniqueId) ?? null) : null;
+        return babylonTexture ? (this._textureMap.get(babylonTexture.uniqueId ?? babylonTexture) ?? this._packedOcclusionTextureMap.get(babylonTexture) ?? null) : null;
+    }
+
+    /**
+     * Gets the texture info a KHR_interactivity graph resolves a texture to: the texture exported for the graph (see
+     * _exportTextureForGraphAsync), or else the texture exported for a material, unless the texture was left out of
+     * the graph.
+     * @param babylonTexture The texture
+     * @returns The texture info, or null when the texture was not exported, or left out of the graph
+     * @internal
+     */
+    public _getTextureInfoForGraph(babylonTexture: BaseTexture): Nullable<ITextureInfo> {
+        // A texture left out of the graph does not resolve to its export for a material either.
+        return this._graphTextureMap.has(babylonTexture) ? this._graphTextureMap.get(babylonTexture)! : this.getTextureInfo(babylonTexture);
+    }
+
+    /**
+     * Leaves a texture out of the KHR_interactivity graph, which then resolves it to nothing, until a later export of it
+     * for the graph succeeds.
+     * @param babylonTexture The texture
+     * @internal
+     */
+    public _leaveTextureOutOfGraph(babylonTexture: BaseTexture): void {
+        if (!this._graphTextureMap.get(babylonTexture)) {
+            this._graphTextureMap.set(babylonTexture, null);
+        }
+    }
+
+    /**
+     * Exports a texture for a KHR_interactivity graph to reference, apart from its exports for materials, which can use
+     * another sampler or read its texels with display gamma: with the given sampling mode, and its channels as stored
+     * (see _exportTextureImageAsync). It shares the glTF texture, image and sampler of another export when they are
+     * the same. When its image cannot be read or written, the texture is left out of the graph, with nothing else of
+     * it exported, and the error is returned rather than thrown; any other failure, such as one of an extension told
+     * the texture was exported, fails the export.
+     * @param babylonTexture The texture
+     * @param samplingMode The sampling mode to export
+     * @param scene The scene to read the texture back in when it has none, as a texture created with an engine
+     * @returns The error the image failed with, or undefined when the texture was exported
+     * @internal
+     */
+    public async _exportTextureForGraphAsync(babylonTexture: BaseTexture, samplingMode: number, scene: Scene): Promise<unknown> {
+        // A texture left out of the graph is exported once its image can be, as for a later material.
+        if (this._graphTextureMap.get(babylonTexture)) {
+            return undefined;
+        }
+        // The sampler is taken as the texture is sampled now, and added only once the image is written.
+        const sampler = this._getTextureSampler(babylonTexture, samplingMode);
+        const internalTexture = this._getImageSource(babylonTexture)?.internalTexture;
+        let imageIndex: number;
+        try {
+            imageIndex = await this._exportTextureImageAsync(babylonTexture, true, scene);
+        } catch (e) {
+            this._leaveTextureOutOfGraph(babylonTexture);
+            return e ?? new Error(`Failed to export the image of texture ${babylonTexture.name}.`);
+        }
+        if (!this._graphTextureMap.get(babylonTexture)) {
+            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), {
+                sampler,
+                image: { index: imageIndex, internalTexture },
+            });
+        }
+        return undefined;
     }
 
     public async exportStandardMaterialAsync(babylonStandardMaterial: StandardMaterial, hasUVs: boolean): Promise<number> {
@@ -678,6 +797,9 @@ export class GLTFMaterialExporter {
                             ).then(async (mergedTexture) => {
                                 const glTFTexture = await this.exportTextureAsync(mergedTexture, mergedId);
                                 if (glTFTexture) {
+                                    if (babylonPBRMaterial.ambientOcclusionTexture) {
+                                        this._occlusionMetallicRoughnessTextureInfos.add(glTFTexture);
+                                    }
                                     glTFPbrMetallicRoughness.metallicRoughnessTexture = glTFTexture;
                                 }
                             })
@@ -714,7 +836,7 @@ export class GLTFMaterialExporter {
         return metallicRoughness;
     }
 
-    private _getTextureSampler(texture: Nullable<BaseTexture>): ISampler {
+    private _getTextureSampler(texture: Nullable<BaseTexture>, samplingMode?: number): ISampler {
         const sampler: ISampler = {};
         if (!texture || !(texture instanceof Texture)) {
             return sampler;
@@ -730,7 +852,7 @@ export class GLTFMaterialExporter {
             sampler.wrapT = wrapT;
         }
 
-        switch (texture.samplingMode) {
+        switch (samplingMode ?? texture.samplingMode) {
             case Texture.LINEAR_LINEAR: {
                 sampler.magFilter = TextureMagFilter.LINEAR;
                 sampler.minFilter = TextureMinFilter.LINEAR;
@@ -949,20 +1071,53 @@ export class GLTFMaterialExporter {
             const ambientTexture = babylonPBRMaterial instanceof PBRBaseMaterial ? babylonPBRMaterial._ambientTexture : babylonPBRMaterial.ambientOcclusionTexture;
             if (ambientTexture) {
                 promises.push(
-                    new Promise<Nullable<ITextureInfo>>(async (resolve) => {
-                        if (babylonPBRMaterial instanceof OpenPBRMaterial && glTFPbrMetallicRoughness.metallicRoughnessTexture) {
-                            // The metallicRoughnessTexture already contains the ambient occlusion data in its red channel, we don't need to export it again
-                            // However, we still need to set the texture info on the material.
+                    // An async function rather than a promise executor, so that a failed export fails the material.
+                    (async (): Promise<Nullable<ITextureInfo>> => {
+                        const metallicRoughnessTexture = glTFPbrMetallicRoughness.metallicRoughnessTexture;
+                        if (
+                            babylonPBRMaterial instanceof OpenPBRMaterial &&
+                            metallicRoughnessTexture &&
+                            this._occlusionMetallicRoughnessTextureInfos.has(metallicRoughnessTexture)
+                        ) {
+                            // The metallicRoughnessTexture was merged with the ambient occlusion, which it holds in its red channel, we don't need to export it again
+                            // However, we still need to set the texture info on the material. A metallicRoughnessTexture exported as it is
+                            // holds occlusion only if the ambient texture is the same texture, which exporting the ambient texture finds.
                             const samplerIndex = this._exportTextureSampler(ambientTexture);
-                            const imageIndex = this._exporter._textures[glTFPbrMetallicRoughness.metallicRoughnessTexture.index].source!;
-                            const textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, ambientTexture.coordinatesIndex);
-                            this._textureMap.set(ambientTexture.uniqueId, textureInfo);
+                            const metallicRoughnessIndex = metallicRoughnessTexture.index;
+                            // An extension can hold the image of a texture instead of its source (see GetTextureImageSource).
+                            const imageIndex = GetTextureImageSource(this._exporter._textures[metallicRoughnessIndex])!;
+                            // The same image of the same internal texture, so the same glTF texture when it has the same sampler.
+                            const textureInfo = this._exportTextureInfo(
+                                imageIndex,
+                                samplerIndex,
+                                ambientTexture.coordinatesIndex,
+                                this._textureInternalTextures.get(metallicRoughnessIndex)
+                            );
+                            // Kept apart from the exports of textures as they are, which another material can make of the
+                            // ambient texture, but still what getTextureInfo gives for it until then.
+                            this._packedOcclusionTextureMap.set(ambientTexture, textureInfo);
                             this._exporter._extensionsPostExportTextures("exporter", textureInfo, ambientTexture);
-                            return resolve(textureInfo);
+                            return textureInfo;
                         } else {
-                            return resolve(await this.exportTextureAsync(ambientTexture));
+                            // An OpenPBR occlusion map that a metallic-roughness texture exported as it is does not hold
+                            // is left out on a NullEngine, which cannot read it back, when its image cannot be written as it is.
+                            // A texture already exported as it is, as the metallic-roughness texture can be, is reused
+                            // whatever image it has been given since.
+                            if (
+                                babylonPBRMaterial instanceof OpenPBRMaterial &&
+                                metallicRoughnessTexture &&
+                                babylonPBRMaterial.getScene().getEngine() instanceof NullEngine &&
+                                !this._textureMap.has(ambientTexture.uniqueId ?? ambientTexture) &&
+                                !(await this._canWriteImageWithoutReadbackAsync(ambientTexture, new AbortController().signal))
+                            ) {
+                                Tools.Warn(
+                                    `${babylonPBRMaterial.name}: the occlusion texture ${ambientTexture.name} has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported.`
+                                );
+                                return null;
+                            }
+                            return await this.exportTextureAsync(ambientTexture);
                         }
-                    }).then(async (glTFTexture) => {
+                    })().then(async (glTFTexture) => {
                         if (glTFTexture) {
                             const occlusionTexture: IMaterialOcclusionTextureInfo = {
                                 index: glTFTexture.index,
@@ -1049,42 +1204,184 @@ export class GLTFMaterialExporter {
     }
 
     public async exportTextureAsync(babylonTexture: BaseTexture, overrideId: Nullable<number | string> = null): Promise<Nullable<ITextureInfo>> {
-        let textureInfo = this._textureMap.get(overrideId ?? babylonTexture.uniqueId);
+        const textureInfo = this._textureMap.get(overrideId ?? babylonTexture.uniqueId ?? babylonTexture);
         if (textureInfo) {
             return textureInfo;
         }
 
-        const samplerIndex = this._exportTextureSampler(babylonTexture);
-        const imageIndex = await this._exportTextureImageAsync(babylonTexture);
+        return await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._textureMap.set(overrideId ?? babylonTexture.uniqueId ?? babylonTexture, textureInfo));
+    }
 
-        textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, babylonTexture.coordinatesIndex);
-        this._textureMap.set(overrideId ?? babylonTexture.uniqueId, textureInfo);
+    /**
+     * Exports the sampler and image of a texture, and the glTF texture that refers to them, which is shared with any
+     * other export of the same image and sampler for the same internal texture. The texture info is kept before the
+     * extensions are told the texture was exported, so that they can look it up.
+     * @param babylonTexture The texture
+     * @param keep Keeps the texture info where the export looks it up
+     * @param options How to export the texture: the sampler to export instead of that of the texture, and the image
+     * already exported for it, with the internal texture it was exported for, if any
+     * @returns The texture info
+     */
+    private async _exportTextureInfoAsync(
+        babylonTexture: BaseTexture,
+        keep: (textureInfo: ITextureInfo) => void,
+        options?: { sampler?: ISampler; image?: { index: number; internalTexture: InternalTexture | undefined } }
+    ): Promise<ITextureInfo> {
+        const samplerIndex = this._exportSampler(options?.sampler ?? this._getTextureSampler(babylonTexture));
+        let image = options?.image;
+        if (!image) {
+            // The image writer exports the image of this internal texture, which it gets the same way.
+            const internalTexture = this._getImageSource(babylonTexture)?.internalTexture;
+            image = { index: await this._exportTextureImageAsync(babylonTexture), internalTexture };
+        }
 
+        const textureInfo = this._exportTextureInfo(image.index, samplerIndex, babylonTexture.coordinatesIndex, image.internalTexture);
+        keep(textureInfo);
         this._exporter._extensionsPostExportTextures("exporter", textureInfo, babylonTexture);
         return textureInfo;
     }
 
-    private async _exportTextureImageAsync(babylonTexture: BaseTexture): Promise<number> {
-        const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
+    /**
+     * Gets whether the exporter can write the image of a texture without reading the texture back, as on a NullEngine,
+     * which cannot: whether it has image bytes for it that it writes as they are, or whether it has written the image
+     * already, or is writing it, which needs no new lookup (an image it fails to write fails the export). The image
+     * writer then writes the image checked here, even when the texture is given another image meanwhile.
+     * @param babylonTexture The texture
+     * @param signal Ends the check, which rejects with its reason, and drops the lookup it waits for, as when the
+     * export is disposed
+     * @returns Whether the image can be written without reading the texture back
+     * @internal
+     */
+    public async _canWriteImageWithoutReadbackAsync(babylonTexture: BaseTexture, signal: AbortSignal): Promise<boolean> {
+        signal.throwIfAborted();
+        const source = this._getImageSource(babylonTexture);
+        if (!source) {
+            return false;
+        }
+        const { internalTexture, requestedMimeType } = source;
+        const image = this._getEncodedImage(internalTexture, requestedMimeType);
+        const key = this._getImageKey(internalTexture, requestedMimeType).key;
+        const canWrite =
+            image !== undefined
+                ? image.then(
+                      (index) => index !== null,
+                      () => false
+                  )
+                : this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType).then((cache) => !!cache);
+        const lookup = this._cachedImageLookups.get(key);
+        let onAbort!: () => void;
+        const aborted = new Promise<never>((_, reject) => {
+            onAbort = () => {
+                // Keep no bytes the lookup gets once the export no longer writes them.
+                if (lookup && this._cachedImageLookups.get(key) === lookup) {
+                    this._cachedImageLookups.delete(key);
+                }
+                reject(signal.reason);
+            };
+        });
+        signal.addEventListener("abort", onAbort, { once: true });
+        let result: boolean;
+        try {
+            result = await Promise.race([canWrite, aborted]);
+        } finally {
+            signal.removeEventListener("abort", onAbort);
+        }
+        if (result && !this._checkedImageSources.has(babylonTexture)) {
+            this._checkedImageSources.set(babylonTexture, source);
+        }
+        return result;
+    }
+
+    /**
+     * Gets the image the exporter writes for a texture: the one a check approved, or else the current one.
+     * @param babylonTexture The texture
+     * @returns The internal texture and requested MIME type of the image, or null when the texture has no image
+     */
+    private _getImageSource(babylonTexture: BaseTexture): Nullable<{ internalTexture: InternalTexture; requestedMimeType: string }> {
+        const approved = this._checkedImageSources.get(babylonTexture);
+        if (approved) {
+            return approved;
+        }
+        const internalTexture = babylonTexture.getInternalTexture();
+        return internalTexture ? { internalTexture, requestedMimeType: (babylonTexture as Texture).mimeType ?? "none" } : null;
+    }
+
+    /**
+     * Gets the image bytes a texture was loaded from, when the exporter writes them as they are rather than reading
+     * the texture back: bytes of a type glTF supports, and of the type the texture asks for, if it asks for one.
+     * The lookup is kept until the image writer takes it (see _cachedImageLookups).
+     * @param babylonTexture The texture
+     * @param internalTexture The internal texture of the texture whose image bytes to look up
+     * @param requestedMimeType The MIME type the texture asks for, or "none"
+     * @param take Whether the image writer takes the lookup, which drops it
+     * @returns The bytes and their MIME type, or null when the exporter reads the texture back
+     */
+    private async _lookUpCachedImageAsync(
+        babylonTexture: BaseTexture,
+        internalTexture: InternalTexture,
+        requestedMimeType: string,
+        take = false
+    ): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>> {
+        const { key } = this._getImageKey(internalTexture, requestedMimeType);
+        let lookup = this._cachedImageLookups.get(key);
+        if (!lookup) {
+            lookup = (async () => {
+                const cache = await GetCachedImageAsync(babylonTexture, internalTexture);
+                if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
+                    return { data: cache.data, mimeType: cache.mimeType };
+                }
+                return null;
+            })();
+            this._cachedImageLookups.set(key, lookup);
+        }
+        try {
+            return await lookup;
+        } finally {
+            if (take) {
+                this._cachedImageLookups.delete(key);
+            }
+        }
+    }
+
+    private async _exportTextureImageAsync(babylonTexture: BaseTexture, preserveChannels = false, readbackScene?: Scene): Promise<number> {
         // TODO: Add an official way for users to export using a different mime type
         // than the one they loaded with (which is denoted by Texture.mimeType)
+        const { internalTexture, requestedMimeType } = this._getImageSource(babylonTexture)!;
+        const images = (this._internalTextureToImage[internalTexture.uniqueId] ||= {});
 
-        const internalTextureToImage = this._internalTextureToImage;
-        const internalTextureUniqueId = babylonTexture.getInternalTexture()!.uniqueId;
-        internalTextureToImage[internalTextureUniqueId] = internalTextureToImage[internalTextureUniqueId] || {};
-        let imageIndexPromise = internalTextureToImage[internalTextureUniqueId][requestedMimeType];
+        // Try to get the image from memory first, if applicable. The bytes are written as they are, so every export of
+        // the texture, and of any internal texture loaded from the same image source, shares that image.
+        let encoded = this._getEncodedImage(internalTexture, requestedMimeType);
+        if (encoded === undefined) {
+            encoded = (async () => {
+                const cache = await this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType, true);
+                return cache ? await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType })) : null;
+            })();
+            const { key, isSource } = this._getImageKey(internalTexture, requestedMimeType);
+            if (isSource) {
+                this._imageSourceToImage.set(key, encoded);
+                const failed = encoded;
+                failed.catch(() => this._imageSourceToImage.get(key) === failed && this._imageSourceToImage.delete(key));
+            }
+        }
+        if (images[requestedMimeType] !== encoded) {
+            images[requestedMimeType] = encoded;
+            ForgetOnFailure(images, requestedMimeType, encoded);
+        }
+        const encodedIndex = await encoded;
+        if (encodedIndex !== null) {
+            return encodedIndex;
+        }
 
-        if (imageIndexPromise === undefined) {
-            imageIndexPromise = (async () => {
-                // Try to get the image from memory first, if applicable
-                const cache = await GetCachedImageAsync(babylonTexture);
-                if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
-                    return await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType }));
-                }
-
-                // Preserve texture mime type if defined
+        // Otherwise read the texture back. Texels read with their channels kept can differ from texels read as
+        // previewed, and are written as PNG, so keep their images apart.
+        const readbackKey = preserveChannels ? "readback:channels" : `readback:${requestedMimeType}`;
+        let readback = images[readbackKey];
+        if (readback === undefined) {
+            readback = (async () => {
+                // Preserve texture mime type if defined, unless the channels are kept, which needs a lossless image
                 let mimeType = ImageMimeType.PNG;
-                if (requestedMimeType !== "none") {
+                if (requestedMimeType !== "none" && !preserveChannels) {
                     if (IsSupportedMimeType(requestedMimeType)) {
                         mimeType = requestedMimeType;
                     } else {
@@ -1094,16 +1391,102 @@ export class GLTFMaterialExporter {
                 }
 
                 const size = babylonTexture.getSize();
-                const pixels = await GetTextureDataAsync(babylonTexture);
+                const pixels = await this._readTextureAsync(babylonTexture, !preserveChannels, readbackScene);
                 const imageData = await EncodeImageAsync(pixels, size.width, size.height, mimeType);
 
                 return await this._exportImageAsync(babylonTexture.name, imageData);
             })();
-
-            internalTextureToImage[internalTextureUniqueId][requestedMimeType] = imageIndexPromise;
+            images[readbackKey] = readback;
+            ForgetOnFailure(images, readbackKey, readback);
         }
+        return (await readback)!;
+    }
 
-        return await imageIndexPromise;
+    /**
+     * Reads the texels of a texture back. A texture that must be rendered to be read, such as a compressed one, is
+     * rendered in its scene, so a texture without one, as a texture created with an engine has, is read through a
+     * texture of the given scene that shares its internal texture. Any other texture is read directly, as it is.
+     * @param babylonTexture The texture
+     * @param applyGammaCorrection Whether to read the texels as previewed rather than with their channels as stored
+     * @param scene The scene to render a texture without one in
+     * @returns The texels, as RGBA bytes
+     */
+    private async _readTextureAsync(babylonTexture: BaseTexture, applyGammaCorrection: boolean, scene?: Scene): Promise<Uint8Array> {
+        const internalTexture = babylonTexture.getInternalTexture();
+        if (babylonTexture.getScene() || !scene || !internalTexture) {
+            return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
+        }
+        // Its format is known once it is loaded. Disposing it while it loads ends the wait, but it can also be disposed,
+        // or given another internal texture, after it loads and before the read resumes.
+        if (!babylonTexture.isReady()) {
+            await WhenTextureReadyAsync(babylonTexture);
+            if (babylonTexture.getInternalTexture() !== internalTexture) {
+                throw new Error(`Texture ${babylonTexture.name} was disposed or given another internal texture while waiting for it to load.`);
+            }
+        }
+        // Decided, and the internal texture held, before anything yields, so that the read does not wait on, or read
+        // through, a texture disposed meanwhile.
+        if (!this._mustRenderToRead(babylonTexture)) {
+            return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
+        }
+        // The texture reading it holds a reference of its own, so that disposing it, here or with the scene while it
+        // reads, leaves the internal texture to the texture.
+        internalTexture.incrementReferences();
+        const readable = new BaseTexture(scene, internalTexture);
+        readable.name = babylonTexture.name;
+        try {
+            return await GetTextureDataAsync(readable, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
+        } finally {
+            readable.dispose();
+        }
+    }
+
+    /**
+     * Gets whether a loaded texture is read back by rendering it, which needs a scene, rather than read directly:
+     * whether it is compressed or 3D, as GetTextureDataAsync decides for a read of the whole texture.
+     * @param babylonTexture The texture, loaded
+     * @returns Whether the texture is read back by rendering it
+     */
+    private _mustRenderToRead(babylonTexture: BaseTexture): boolean {
+        return babylonTexture.is3D || !!babylonTexture.getInternalTexture()?.is3D || _IsCompressedTextureFormat(babylonTexture.textureFormat);
+    }
+
+    /**
+     * Gets the key of the image bytes an internal texture was loaded from, for the texture's requested MIME type. An
+     * internal texture loaded from a URL that keeps the buffer it was loaded from has the key of that image source: the
+     * buffer object, the URL and whether it was flipped, which the glTF loader gives every internal texture it makes of
+     * one image. Any other internal texture has a key of its own.
+     * @param internalTexture The internal texture
+     * @param requestedMimeType The MIME type the texture asks for, or "none"
+     * @returns The key, and whether it is the key of an image source
+     */
+    private _getImageKey(internalTexture: InternalTexture, requestedMimeType: string): { key: string; isSource: boolean } {
+        const buffer = internalTexture._buffer;
+        if (internalTexture.source !== InternalTextureSource.Url || !buffer || !internalTexture.url) {
+            return { key: `${internalTexture.uniqueId}|${requestedMimeType}`, isSource: false };
+        }
+        let bufferId = this._imageSourceBufferIds.get(buffer);
+        if (bufferId === undefined) {
+            bufferId = this._imageSourceBufferIds.size;
+            this._imageSourceBufferIds.set(buffer, bufferId);
+        }
+        return { key: `source:${bufferId}|${internalTexture.invertY}|${requestedMimeType}|${internalTexture.url}`, isSource: true };
+    }
+
+    /**
+     * Gets the image written, or being written, from the bytes an internal texture was loaded from, or from the same
+     * image source (see _getImageKey).
+     * @param internalTexture The internal texture
+     * @param requestedMimeType The MIME type the texture asks for, or "none"
+     * @returns The index of the image, or null when the bytes cannot be written as they are, or undefined when none is
+     */
+    private _getEncodedImage(internalTexture: InternalTexture, requestedMimeType: string): Promise<Nullable<number>> | undefined {
+        const image = this._internalTextureToImage[internalTexture.uniqueId]?.[requestedMimeType];
+        if (image !== undefined) {
+            return image;
+        }
+        const { key, isSource } = this._getImageKey(internalTexture, requestedMimeType);
+        return isSource ? this._imageSourceToImage.get(key) : undefined;
     }
 
     private async _exportImageAsync(name: string, imageData: Blob): Promise<number> {
@@ -1140,15 +1523,21 @@ export class GLTFMaterialExporter {
         return images.length - 1;
     }
 
-    private _exportTextureInfo(imageIndex: number, samplerIndex: number, coordinatesIndex?: number): ITextureInfo {
+    private _exportTextureInfo(imageIndex: number, samplerIndex: number, coordinatesIndex?: number, internalTexture?: InternalTexture): ITextureInfo {
         const textures = this._exporter._textures;
-        let textureIndex = textures.findIndex((t) => t.sampler == samplerIndex && t.source === imageIndex);
+        // An extension can hold the image of a texture instead of its source (see GetTextureImageSource).
+        let textureIndex = textures.findIndex(
+            (t, index) => t.sampler == samplerIndex && GetTextureImageSource(t) === imageIndex && this._textureInternalTextures.get(index) === internalTexture
+        );
         if (textureIndex === -1) {
             textureIndex = textures.length;
             textures.push({
                 source: imageIndex,
                 sampler: samplerIndex,
             });
+            if (internalTexture) {
+                this._textureInternalTextures.set(textureIndex, internalTexture);
+            }
         }
 
         const textureInfo: ITextureInfo = { index: textureIndex };
@@ -1159,8 +1548,10 @@ export class GLTFMaterialExporter {
     }
 
     private _exportTextureSampler(texture: Nullable<BaseTexture>): number {
-        const sampler = this._getTextureSampler(texture);
+        return this._exportSampler(this._getTextureSampler(texture));
+    }
 
+    private _exportSampler(sampler: ISampler): number {
         // if a pre-existing sampler with identical parameters exists, then reuse the previous sampler
         const samplers = this._exporter._samplers;
         const samplerIndex = samplers.findIndex(

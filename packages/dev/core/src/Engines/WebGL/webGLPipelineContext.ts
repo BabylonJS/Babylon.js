@@ -9,6 +9,8 @@ import { type AbstractEngine } from "../abstractEngine";
 export class WebGLPipelineContext implements IPipelineContext {
     private _valueCache: { [key: string]: any } = {};
     private _uniforms: { [key: string]: Nullable<WebGLUniformLocation> };
+    private _activeUniformBlocks: { [key: string]: boolean } = {};
+    private _uniformBlocksSetUp = false;
 
     public engine: ThinEngine;
     public program: Nullable<WebGLProgram>;
@@ -26,6 +28,29 @@ export class WebGLPipelineContext implements IPipelineContext {
 
     /** @internal */
     public _isDisposed = false;
+
+    /**
+     * @internal
+     * The sampler uniforms of the program, captured once when it is set up (by the lazy clear, see _CaptureSamplers): the texture target
+     * each reads, from its type (OpenGL ES 3.0, 2.12.6): 0 for TEXTURE_2D, 1 for TEXTURE_CUBE_MAP, 2 for TEXTURE_2D_ARRAY, 3 for
+     * TEXTURE_3D, plus 4 for an array of samplers
+     */
+    public _samplerTargets: number[] | undefined;
+
+    /**
+     * @internal
+     * The texture unit each sampler uniform of the program is set to (see _samplerTargets): 0 once the program is linked, then the
+     * value the engine last wrote (see thinEngine.lazyClear), -1 when it is unknown. It is the state of the program, which effects
+     * that share it (cached pipelines) write through locations of their own: each location of a sampler points to its entry.
+     */
+    public _samplerUnits: number[] | undefined;
+
+    /**
+     * @internal
+     * Captures the sampler uniforms of a program once it is set up (see _samplerTargets and _samplerUnits): the lazy clear sets it
+     * (see thinEngine.lazyClear)
+     */
+    public static _CaptureSamplers: Nullable<(context: WebGLPipelineContext, names: string[], locations: Nullable<WebGLUniformLocation>[]) => void> = null;
 
     // eslint-disable-next-line no-restricted-syntax
     public get isAsync() {
@@ -53,6 +78,44 @@ export class WebGLPipelineContext implements IPipelineContext {
         this.engine = engine as ThinEngine;
     }
 
+    /**
+     * Records whether a uniform block is active in the linked program, from the index the engine got for it when binding it
+     * @param blockName the name of the uniform block
+     * @param blockIndex the index returned by getUniformBlockIndex (INVALID_INDEX for a block that is not active)
+     * @internal
+     */
+    public _setUniformBlockIndex(blockName: string, blockIndex: number): void {
+        if (blockIndex !== 0xffffffff) {
+            this._activeUniformBlocks[blockName] = true;
+        } else if (!this.engine._gl?.isContextLost()) {
+            // a lost context answers INVALID_INDEX for every block: the bindings are set up again when it is restored
+            this._activeUniformBlocks[blockName] = false;
+        }
+    }
+
+    /**
+     * Gets whether the linked program has a uniform block as an active block (getUniformBlockIndex returns INVALID_INDEX otherwise):
+     * a block whose declaration is compiled out of the selected variant is not one. The blocks of the effect get the answer from their
+     * binding, when the program is linked; another name is looked up on its first query, then cached
+     * @param blockName the name of the uniform block
+     * @returns false if the linked program has no such active block, true if it has one or if it cannot be told (bindings not set up
+     * yet, no uniform buffers, context lost)
+     * @internal
+     */
+    public _isUniformBlockActive(blockName: string): boolean {
+        let active = this._activeUniformBlocks[blockName];
+        if (active === undefined) {
+            const gl = this.engine._gl as WebGL2RenderingContext | undefined;
+            // the bindings are set up once the program is linked (isReady is not asked: it can finalize a parallel-compiled program)
+            if (!this._uniformBlocksSetUp || !this.program || !gl || !this.engine.supportsUniformBuffers || gl.isContextLost()) {
+                return true;
+            }
+            active = gl.getUniformBlockIndex(this.program, blockName) !== 0xffffffff;
+            this._activeUniformBlocks[blockName] = active;
+        }
+        return active;
+    }
+
     public _fillEffectInformation(
         effect: Effect,
         uniformBuffersNames: { [key: string]: number },
@@ -64,11 +127,14 @@ export class WebGLPipelineContext implements IPipelineContext {
         attributes: number[]
     ) {
         const engine = this.engine;
+        this._activeUniformBlocks = {};
+        this._uniformBlocksSetUp = false;
         if (engine.supportsUniformBuffers) {
             for (const name in uniformBuffersNames) {
                 effect.bindUniformBlock(name, uniformBuffersNames[name]);
             }
         }
+        this._uniformBlocksSetUp = true;
 
         const effectAvailableUniforms = this.engine.getUniforms(this, uniformsNames);
         effectAvailableUniforms.forEach((uniform, index) => {

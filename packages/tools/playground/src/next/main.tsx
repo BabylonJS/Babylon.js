@@ -1,9 +1,13 @@
+import "./editor/monacoWorkerSetup";
+
 import { MakeModularTool } from "shared-ui-components/modularTool/modularTool";
 
-import { MockDocumentServiceDefinition, MockEditorServiceDefinition, MockRunServiceDefinition } from "./mocks/mockServices";
+import { EditorServiceDefinition } from "./editor/editorService";
+import { MockDocumentServiceDefinition } from "./mocks/mockServices";
 import { MakeReadyServiceDefinition } from "./readyService";
 import { ResolverServiceDefinition } from "./resolve/resolverService";
-import { WelcomeServiceDefinition } from "./shell/welcomeService";
+import { RunServiceDefinition } from "./runtime/adapters/classic/runServiceDefinition";
+import { MakeWorkspaceServiceDefinition } from "./shell/workspaceService";
 
 const RootElement = document.getElementById("root")!;
 
@@ -13,12 +17,12 @@ MakeModularTool({
     containerElement: RootElement,
     serviceDefinitions: [
         MockDocumentServiceDefinition,
-        MockEditorServiceDefinition,
+        EditorServiceDefinition,
         ResolverServiceDefinition,
-        MockRunServiceDefinition,
-        WelcomeServiceDefinition,
+        RunServiceDefinition,
+        MakeWorkspaceServiceDefinition(RootElement, { run: true, save: false }),
         MakeReadyServiceDefinition(RootElement),
     ],
-    toolbarMode: "compact",
+    toolbarMode: "full",
     showThemeSelector: true,
 });

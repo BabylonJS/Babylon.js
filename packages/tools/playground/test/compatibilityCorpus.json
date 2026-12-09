@@ -1,38 +1,79 @@
 {
-    "$comment": "Legacy compatibility corpus for the preview Playground. Every entry must keep working in the legacy Playground and must pass (or have a documented legacy route) in the preview before promotion. Streams A and I extend this list; fill every gap before the opt-in preview.",
+    "$comment": "Compatibility corpus for the preview Playground. Classic entries must keep working in the legacy Playground and must pass (or have a documented legacy route) in the preview before promotion. Lite entries have their own legacy host. Streams A and I extend this list; fill every gap before the opt-in preview.",
     "entries": [
         { "id": "#WGZLGJ#4600", "format": "v1", "language": "JS", "features": ["glTF", "Loaders"], "notes": "Sample link used by CI snapshot comments." },
-        { "id": "#BCU1XR#0", "format": "v1", "language": "JS", "features": ["Scene"], "notes": "Sample link used by CI snapshot comments." },
+        {
+            "id": "#BCU1XR#0",
+            "format": "v1",
+            "language": "JS",
+            "engine": "WebGL1",
+            "features": ["Scene", "DelayedScene"],
+            "notes": "CI snapshot sample using delayCreateScene; verified with the legacy WebGL engine selector (sessionStorage.engineVersion = WebGL) and the default WebGL2 engine."
+        },
         { "id": "#NVAEWD#364", "format": "v1", "language": "JS", "features": ["GUI"] },
         { "id": "#7QCYPB#320", "format": "v1", "language": "JS", "engine": "WebGL2", "features": ["NodeMaterial", "Layers"] },
         { "id": "#FBH4J7#281", "format": "v1", "language": "JS", "engine": "WebGPU", "features": ["PostProcesses"] },
         { "id": "#ZX8DJ3#1", "format": "v1", "language": "JS", "features": ["Sprites"] },
         { "id": "#YQUTAY#12", "format": "v1", "language": "JS", "features": ["Input"], "notes": "Interaction test: pointer events." },
         { "id": "#5NMCCT#2", "format": "v1", "language": "JS", "features": ["Input"], "notes": "Interaction test: pointer capture." },
-        { "id": "#Y4YWCD#9", "format": "v1", "language": "JS", "features": ["Input"], "notes": "Interaction test: keyboard." },
+        { "id": "#Y4YWCD#9", "format": "v1", "language": "JS", "features": ["Input", "Unicode"], "notes": "Keyboard interaction snippet saved with a Unicode payload." },
         { "id": "#GAV8LX#1", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["GaussianSplatting", "glTF"] },
-        { "id": "#ND10JJ#0", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["Physics"], "notes": "Havok runtime auto-loading." },
+        {
+            "id": "#ND10JJ#0",
+            "format": "v2",
+            "language": "JS",
+            "engine": "WebGL2",
+            "features": ["Physics", "CustomEngine", "AsyncScene"],
+            "notes": "Havok runtime auto-loading with a custom createEngine and async createScene."
+        },
         { "id": "#B1NNWI#2", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["Particles"] },
         { "id": "#ZH5HB3#3", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["PBR"] },
         { "id": "#R6MGUZ#0", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["GaussianSplatting", "Shadows"] },
-        { "id": "#GC20U3#0", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["Textures", "Rendering"] }
+        { "id": "#GC20U3#0", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["Textures", "Rendering"] },
+        { "id": "#GXAL8W#0", "format": "v2", "language": "TS", "engine": "WebGL2", "features": ["FrameGraph"], "notes": "TypeScript Playground class with static CreateScene." },
+        { "id": "#T8H6S1#0", "format": "v1", "language": "TS", "engine": "WebGL2", "features": ["Physics", "Ammo"], "notes": "Legacy Playground class with static CreateScene." },
+        { "id": "#6FZCRD#3", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["AudioV2"], "notes": "AudioV2 CreateSoundAsync example." },
+        { "id": "#X5XCVT#261", "format": "v1", "language": "JS", "features": ["Navigation", "Recast"] },
+        { "id": "#6HFBC4#1", "format": "v1", "language": "JS", "features": ["Physics", "Cannon"] },
+        { "id": "#PCY1J#0", "format": "v1", "language": "JS", "features": ["Audio"], "notes": "Legacy BABYLON.Sound music playback." },
+        { "id": "#BGUY#51", "format": "v1", "language": "JS", "features": ["Physics", "Oimo"] },
+        { "id": "#2FDQT5#1508", "format": "v1", "language": "JS", "features": ["RelativeAssets"], "notes": "Loads /textures/environment.env from the Playground origin." },
+        {
+            "id": "#PNII2N#0",
+            "format": "v1",
+            "language": "TS",
+            "engine": "WebGL2",
+            "query": "?BabylonToolkit",
+            "features": ["BabylonToolkit", "CustomEngine"],
+            "notes": "Authored createEngine opts into device pixel ratio scaling. At DPR 2, the rendered scene used a hardware scaling level of 0.5 instead of the default 1."
+        },
+        {
+            "id": "#YX6IB8#965",
+            "format": "v2",
+            "language": "TS",
+            "engine": "WebGPU",
+            "query": "?webgpu",
+            "features": ["RelativeImports", "ShaderFiles"],
+            "notes": "Ocean simulation split across TypeScript modules and WGSL sources."
+        },
+        {
+            "id": "#3QY4KP#6",
+            "format": "v1",
+            "language": "JS",
+            "engine": "WebGL2",
+            "query": "?version=8.3.1",
+            "features": ["GaussianSplatting"],
+            "notes": "The original link pins the framework to 8.3.1."
+        }
     ],
-    "gaps": [
-        "V1 TypeScript (class Playground with static CreateScene)",
-        "V2 TypeScript",
-        "V2 multi-file with relative imports",
-        "V2 with bare ESM imports (for example @babylonjs/core)",
-        "V2 hybrid: ESM imports plus BABYLON global",
-        "V2 with shader files (.wgsl/.glsl/.fx)",
-        "Custom createEngine (V1 and V2)",
-        "Async createScene / delayCreateScene",
-        "Unicode payload (unicode field)",
-        "Audio (legacy Sound and AudioV2)",
-        "WebGL1-only snippet",
-        "Ammo, Recast, Cannon, Oimo runtimes",
-        "Babylon Toolkit snippet",
-        "Relative asset paths resolved against the Playground base",
-        "Babylon Lite Playground payload (kind: babylon-lite)",
-        "Old framework version via ?version="
-    ]
+    "liteEntries": [
+        {
+            "id": "#G6TXNM#0",
+            "format": "v2",
+            "language": "TS",
+            "kind": "babylon-lite",
+            "url": "https://liteplayground.babylonjs.com/snippet/G6TXNM/v/0"
+        }
+    ],
+    "gaps": ["V2 with bare ESM imports (for example @babylonjs/core)", "V2 hybrid: ESM imports plus BABYLON global", "Snippet that specifically requires WebGL1"]
 }

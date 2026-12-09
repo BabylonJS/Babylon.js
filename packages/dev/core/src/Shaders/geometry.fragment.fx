@@ -68,6 +68,9 @@ uniform vec2 vTangentSpaceParams;
 #if defined(ALPHATEST) && defined(NEED_UV)
 uniform sampler2D diffuseSampler;
 uniform float alphaCutOff;
+#ifdef ALPHATESTFACTOR
+uniform float alphaTestFactor;
+#endif
 #endif
 
 #ifdef OBJECT_ID
@@ -124,7 +127,15 @@ void main() {
     #include<clipPlaneFragment>
 
     #ifdef ALPHATEST
-        if (texture2D(diffuseSampler, vUV).a < alphaCutOff)
+        #ifdef ALPHAFROMRED
+            float alphaTestValue = texture2D(diffuseSampler, vUV).r;
+        #else
+            float alphaTestValue = texture2D(diffuseSampler, vUV).a;
+        #endif
+        #ifdef ALPHATESTFACTOR
+            alphaTestValue *= alphaTestFactor;
+        #endif
+        if (alphaTestValue < alphaCutOff)
             discard;
     #endif
 
