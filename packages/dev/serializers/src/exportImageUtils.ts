@@ -28,10 +28,13 @@ export function GetFileExtensionFromMimeType(mimeType: ImageMimeType): string {
 /**
  * Gets cached image data from a texture's internal buffer, if available.
  * @param babylonTexture texture to check for cached image data
+ * @param internalTexture the internal texture of the texture to read the image data of, its current one by default
  * @returns image data and mime type if found; null otherwise
  */
-export async function GetCachedImageAsync(babylonTexture: BaseTexture): Promise<Nullable<{ data: ArrayBuffer; mimeType: string }>> {
-    const internalTexture = babylonTexture.getInternalTexture();
+export async function GetCachedImageAsync(
+    babylonTexture: BaseTexture,
+    internalTexture: Nullable<InternalTexture> = babylonTexture.getInternalTexture()
+): Promise<Nullable<{ data: ArrayBuffer; mimeType: string }>> {
     if (!internalTexture || internalTexture.source !== InternalTextureSource.Url) {
         return null;
     }
@@ -40,7 +43,7 @@ export async function GetCachedImageAsync(babylonTexture: BaseTexture): Promise<
         // while the glTF loader uploads with invertY=false. Falling back to GPU readback
         // produces bytes that round-trip correctly. NullEngine has no GPU readback path,
         // so the cached URL bytes are the only option.
-        const engine = babylonTexture.getScene()?.getEngine();
+        const engine = internalTexture.getEngine();
         if (!(engine instanceof NullEngine)) {
             return null;
         }

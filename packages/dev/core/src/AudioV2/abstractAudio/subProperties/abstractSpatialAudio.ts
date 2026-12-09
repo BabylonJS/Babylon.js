@@ -34,7 +34,7 @@ export interface ISpatialAudioOptions {
     spatialConeInnerAngle: number;
     /**
      * The spatial cone outer angle, in radians. Defaults to 2π.
-     * - When the listener is between the the cone inner and outer angles, the volume fades to its minimum as the listener approaches the outer angle.
+     * - When the listener is between the cone inner and outer angles, the volume fades to its minimum as the listener approaches the outer angle.
      * - When the listener is outside the cone outer angle, the volume is at its minimum.
      */
     spatialConeOuterAngle: number;
@@ -160,7 +160,7 @@ export abstract class AbstractSpatialAudio {
 
     /**
      * The spatial cone outer angle, in radians. Defaults to 2π.
-     * - When the listener is between the the cone inner and outer angles, the volume fades to its minimum as the listener approaches the outer angle.
+     * - When the listener is between the cone inner and outer angles, the volume fades to its minimum as the listener approaches the outer angle.
      * - When the listener is outside the cone outer angle, the volume is at its minimum.
      */
     public abstract coneOuterAngle: number;

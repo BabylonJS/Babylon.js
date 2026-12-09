@@ -21,7 +21,15 @@ import { ShaderStore as EngineShaderStore } from "../Engines/shaderStore";
 import { ShaderLanguage } from "./shaderLanguage";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
-import { type IPipelineGenerationOptions, _ProcessShaderCode, getCachedPipeline, createAndPreparePipelineContext, resetCachedPipeline } from "./effect.functions";
+import {
+    type IPipelineGenerationOptions,
+    _ProcessShaderCode,
+    getCachedPipeline,
+    createAndPreparePipelineContext,
+    resetCachedPipeline,
+    _RetainSharedPipeline,
+    _ReleaseSharedPipeline,
+} from "./effect.functions";
 import { _RetryWithInterval } from "core/Misc/timingTools";
 
 /**
@@ -307,7 +315,31 @@ export class Effect implements IDisposable {
      */
     public _isShaderCodeProcessingPending = false;
 
-    private static _BaseCache: { [key: number]: DataBuffer } = {};
+    /**
+     * The error of the last loading of the shader code of the effect when it failed (a shader file failed to load or its
+     * processing threw), for whenCompiledAsync callers. The effect cannot get ready from it: it is cleared when a later
+     * processing of the shader code succeeds. Typed as an object (an Error at run time): the cause of an Error is unknown,
+     * which DeepImmutable cannot map, and the effect is reachable from types that it maps.
+     * @internal
+     */
+    public _loadError: Nullable<object>;
+
+    /** Rejections of the whenCompiledAsync calls waiting when the shader code fails to load */
+    private _loadWaiters: Nullable<Array<(error: Error) => void>>;
+
+    // True when the asynchronous preparation of the current pipeline context failed and no other preparation was started since
+    private _pipelinePreparationFailed = false;
+
+    /**
+     * True when the effect has shader sources it can be compiled from (rebuilt after a context loss for instance).
+     * An effect whose initial shader file loading failed has none; one whose reprocessing failed keeps the sources it was compiled from.
+     * @internal
+     */
+    public get _hasUsableSources(): boolean {
+        return !!(this._vertexSourceCode && this._fragmentSourceCode) || !!(this._vertexSourceCodeOverride && this._fragmentSourceCodeOverride);
+    }
+
+    private static _BaseCache: { [key: number]: DataBuffer | undefined } = {};
     private _processingContext: Nullable<_IShaderProcessingContext>;
     /** @internal What the current prepared sources were prepared with, for a define fallback to prepare them again. */
     public _preparedSources?: _IPreparedSources;
@@ -358,9 +390,13 @@ export class Effect implements IDisposable {
     ) {
         this.name = baseName;
         this._key = key;
-        // split and join make a flat string: a global replace makes a rope of pieces, which the pipeline context keeps
-        const pipelineName = this._key.replace(/\r/g, "").split("\n").join("|");
+        // split and join make a flat string: a global replace makes a rope of pieces, which the pipeline context keeps.
+        // Carriage returns stay in the name: the WebGL2 pipeline cache must not give two effects with different keys the same
+        // program, as the first one released would delete the program the other one draws with.
+        const pipelineName = this._key.split("\n").join("|");
         let cachedPipeline: IPipelineContext | undefined = undefined;
+        let retainedSharedPipeline = false;
+        let sharedPipelineWasCounted = false;
 
         if ((<IEffectCreationOptions>attributesNamesOrOptions).attributes) {
             const options = <IEffectCreationOptions>attributesNamesOrOptions;
@@ -412,7 +448,14 @@ export class Effect implements IDisposable {
 
         // Use the cache if we can. For now, WebGL2 only.
         if (this._engine.shaderPlatformName === "WEBGL2") {
-            cachedPipeline = getCachedPipeline(pipelineName, (this._engine as any)._gl) ?? cachedPipeline;
+            const sharedPipeline = getCachedPipeline(pipelineName, (this._engine as any)._gl);
+            if (sharedPipeline) {
+                // Another effect can still use this pipeline context: it is deleted when the last of them releases it
+                sharedPipelineWasCounted = sharedPipeline._effectCount !== undefined;
+                _RetainSharedPipeline(sharedPipeline);
+                cachedPipeline = sharedPipeline;
+                retainedSharedPipeline = true;
+            }
         }
 
         this._attributeLocationByName = {};
@@ -431,9 +474,26 @@ export class Effect implements IDisposable {
                 this._processCompilationErrors(asyncError, null, false);
             });
         } else {
-            this._pipelineContext = cachedPipeline;
-            this._pipelineContext.setEngine(this._engine);
-            this._onRenderingStateCompiled(this._pipelineContext);
+            try {
+                this._pipelineContext = cachedPipeline;
+                this._pipelineContext.setEngine(this._engine);
+                // The retain stays during onCompiled, which can create and release effects with the same key
+                this._onRenderingStateCompiled(this._pipelineContext);
+            } catch (e) {
+                // The effect is not constructed and nothing will release it: give up its use of the shared pipeline context,
+                // unless onCompiled disposed the effect, which already gave it up
+                this._pipelineContext = null;
+                if (retainedSharedPipeline && !this._isDisposed && !_ReleaseSharedPipeline(cachedPipeline)) {
+                    if (sharedPipelineWasCounted) {
+                        // The effects that shared it were released during onCompiled: this was its last user
+                        this._engine._deletePipelineContext(cachedPipeline);
+                    } else {
+                        // A precompiled pipeline context: back to uncounted, as before this effect borrowed it
+                        cachedPipeline._effectCount = undefined;
+                    }
+                }
+                throw e;
+            }
             // rebuildRebind for spector
             if ((this._pipelineContext as any).program) {
                 (this._pipelineContext as any).program.__SPECTOR_rebuildProgram = this._rebuildProgram.bind(this);
@@ -466,9 +526,11 @@ export class Effect implements IDisposable {
             return;
         }
 
-        this._processingContext = shaderProcessingContext || this._engine._getShaderProcessingContext(this._shaderLanguage, false);
+        // The processing fills the binding metadata (WebGPU) of this context: it replaces the effect's one only with the sources it was
+        // filled for, so that a reprocessing whose shader file fails to load leaves the effect with a matching pair to rebuild from
+        const processingContext = shaderProcessingContext || this._engine._getShaderProcessingContext(this._shaderLanguage, false);
         const defines = this.defines;
-        const integerVertexInputs = this._processingContext?.vertexBufferKindToNumberOfComponents;
+        const integerVertexInputs = processingContext?.vertexBufferKindToNumberOfComponents;
         // A copy, as the WebGPU shader processors clear them from the processing context.
         const prepared: _IPreparedSources = { defines, integerVertexInputs: integerVertexInputs && { ...integerVertexInputs } };
         // Only a define fallback prepares the sources again, so record what they used only while a fallback rank remains.
@@ -490,7 +552,7 @@ export class Effect implements IDisposable {
             indexParametersUsed: prepared.indexParameters,
             version: (this._engine.version * 100).toString(),
             platformName: this._engine.shaderPlatformName,
-            processingContext: this._processingContext,
+            processingContext,
             isNDCHalfZRange: this._engine.isNDCHalfZRange,
             useReverseDepthBuffer: this._useReverseDepthBuffer,
             processCodeAfterIncludes: this._processCodeAfterIncludes,
@@ -508,14 +570,32 @@ export class Effect implements IDisposable {
 
                 this._vertexSourceCode = migratedVertexCode;
                 this._fragmentSourceCode = migratedFragmentCode;
+                this._processingContext = processingContext;
                 // Only sources whose conditionals Babylon evaluated are prepared again for a define fallback.
                 this._preparedSources = processorOptions.conditionalsEvaluated ? prepared : undefined;
                 this._isShaderCodeProcessingPending = false;
+                // Sources loaded again (a reprocessing after a failed one): the effect is no longer in the failed state
+                this._loadError = null;
                 this._prepareEffect(keepExistingPipelineContext);
             },
             this._shaderLanguage,
             this._engine,
-            this
+            this,
+            (error, text) => {
+                if (this.isDisposed) {
+                    return;
+                }
+                this._isShaderCodeProcessingPending = false;
+                // Recorded before the notification: whenCompiledAsync callers reject with it and the readiness poll stops
+                this._loadError = error;
+                // Pending whenCompiledAsync calls are settled before the public notification, which a listener can stop
+                // (a rejection runs its handlers asynchronously, so the list cannot change during the loop)
+                this._loadWaiters?.forEach((settle) => settle(error));
+                this._loadWaiters = null;
+                // Define fallbacks cannot recover a shader file that failed to load. The diagnostic gets the text already
+                // read from the error, which is not read again.
+                this._processCompilationErrors(text, null, false);
+            }
         );
     }
 
@@ -673,8 +753,26 @@ export class Effect implements IDisposable {
      * @returns a promise to wait for completion.
      */
     public async whenCompiledAsync(): Promise<Effect> {
-        return await new Promise((resolve) => {
-            this.executeWhenCompiled(resolve);
+        return await new Promise((resolve, reject) => {
+            if (this.isReady()) {
+                resolve(this);
+                return;
+            }
+            // A shader file that failed to load will not compile: reject with its error instead of waiting forever
+            if (this._loadError) {
+                reject(this._loadError as Error);
+                return;
+            }
+            // Other errors keep the wait: a define fallback can still compile the effect.
+            // The load-error path settles the waiters before the public error listeners run; a compilation clears them.
+            const observer = this.onCompileObservable.add(resolve);
+            (this._loadWaiters ??= []).push((error) => {
+                this.onCompileObservable.remove(observer);
+                reject(error);
+            });
+            if (!this._pipelineContext || this._pipelineContext.isAsync) {
+                this._checkIsReady(null);
+            }
         });
     }
 
@@ -692,7 +790,7 @@ export class Effect implements IDisposable {
             func(effect);
         });
 
-        if (!this._pipelineContext || this._pipelineContext.isAsync) {
+        if ((!this._pipelineContext || this._pipelineContext.isAsync) && !this._loadError && !this._pipelinePreparationFailed) {
             this._checkIsReady(null);
         }
     }
@@ -700,7 +798,8 @@ export class Effect implements IDisposable {
     private _checkIsReady(previousPipelineContext: Nullable<IPipelineContext>) {
         _RetryWithInterval(
             () => {
-                return this._isReadyInternal() || this._isDisposed;
+                // A shader file that failed to load or a pipeline context that failed to prepare already reported its error: the effect will not get ready
+                return this._isReadyInternal() || this._isDisposed || !!this._loadError || this._pipelinePreparationFailed;
             },
             () => {
                 // no-op - done in the _isReadyInternal call
@@ -856,6 +955,7 @@ export class Effect implements IDisposable {
         }
         this.onCompileObservable.notifyObservers(this);
         this.onCompileObservable.clear();
+        this._loadWaiters = null;
 
         // Unbind mesh reference in fallbacks
         if (this._fallbacks) {
@@ -873,8 +973,12 @@ export class Effect implements IDisposable {
      */
     public _prepareEffect(keepExistingPipelineContext = false) {
         const previousPipelineContext = this._pipelineContext;
+        // Whether the engine reported the new context compiled: an engine can find an error after that (WebGPU validates the shader
+        // modules once they compiled), when the context it replaces is already released
+        let renderingStateCompiled = false;
 
         this._isReady = false;
+        this._pipelinePreparationFailed = false;
 
         try {
             const overrides = !!(this._vertexSourceCodeOverride && this._fragmentSourceCodeOverride);
@@ -896,29 +1000,48 @@ export class Effect implements IDisposable {
                     ) => this._rebuildProgram(vertexSourceCode, fragmentSourceCode, onCompiled, onError),
                     defines,
                     transformFeedbackVaryings: this._transformFeedbackVaryings,
-                    name: this._key.replace(/\r/g, "").split("\n").join("|"),
+                    name: this._key.split("\n").join("|"),
                     createAsRaw: overrides,
                     disableParallelCompilation: this._disableParallelShaderCompilation,
                     shaderProcessingContext: this._processingContext,
                     onRenderingStateCompiled: (pipelineContext) => {
-                        if (previousPipelineContext && !keepExistingPipelineContext) {
+                        renderingStateCompiled = true;
+                        if (previousPipelineContext && !keepExistingPipelineContext && !_ReleaseSharedPipeline(previousPipelineContext)) {
                             this._engine._deletePipelineContext(previousPipelineContext);
                         }
-                        if (pipelineContext) {
+                        // An engine that prepares the context asynchronously can complete after the effect was force-disposed (releaseEffects())
+                        if (pipelineContext && !this._isDisposed) {
                             this._onRenderingStateCompiled(pipelineContext);
                         }
                     },
                 },
-                this._engine.createPipelineContext.bind(this._engine),
+                (shaderProcessingContext) => {
+                    const pipelineContext = engine.createPipelineContext(shaderProcessingContext);
+                    // Counted before preparation: a same-key effect created while the program compiles can share it from the pipeline cache
+                    pipelineContext._effectCount = 1;
+                    return pipelineContext;
+                },
                 (pipelineContext, ...args) => {
                     // Some engines (WebGPU) prepare the pipeline context asynchronously: a rejection must be handled like a synchronous failure
                     const preparation: unknown = engine._preparePipelineContextAsync(pipelineContext, ...args);
                     if (preparation instanceof Promise) {
                         // eslint-disable-next-line github/no-then
                         preparation.catch((e) => {
-                            if (this._pipelineContext === pipelineContext && !this._isDisposed) {
-                                this._processCompilationErrors(e, previousPipelineContext);
+                            if (this._pipelineContext !== pipelineContext || this._isDisposed) {
+                                return;
                             }
+                            // Set first: a fallback compiled by the error processing starts a new preparation, which clears it
+                            this._pipelinePreparationFailed = true;
+                            if (!renderingStateCompiled) {
+                                this._processCompilationErrors(e, previousPipelineContext);
+                                return;
+                            }
+                            // The effect was reported compiled with this context (WebGPU finds the errors of its shader modules once they
+                            // compiled): the context it replaced is released, and the draws of the effect may already be cached with this one
+                            // (render pipelines, bind groups, bundles). The effect keeps it, not ready, and no fallback is tried: a fallback
+                            // would replace the context of an effect that was ready, which these caches do not expect.
+                            this._isReady = false;
+                            this._processCompilationErrors(e, null, false);
                         });
                     }
                 },
@@ -1106,6 +1229,42 @@ export class Effect implements IDisposable {
         }
         Effect._BaseCache[bufferName] = buffer;
         this._engine.bindUniformBufferBase(buffer, bufferName, name);
+    }
+
+    /**
+     * Forgets the buffer bound to a uniform block of the effect, so that its next binding is not skipped by the binding cache, and
+     * _getBoundUniformBuffer returns undefined until a buffer is bound to the block again
+     * @param name Name of the uniform block
+     * @internal
+     */
+    public _forgetUniformBufferBinding(name: string): void {
+        const bufferName = this._uniformBuffersNames[name];
+        if (bufferName !== undefined) {
+            Effect._BaseCache[bufferName] = undefined;
+        }
+    }
+
+    /**
+     * Gets the buffer last bound to a uniform block of the effect
+     * @param name Name of the uniform block
+     * @returns the buffer, or undefined if none has been bound since _forgetUniformBufferBinding
+     * @internal
+     */
+    public _getBoundUniformBuffer(name: string): DataBuffer | undefined {
+        const bufferName = this._uniformBuffersNames[name];
+        return bufferName === undefined ? undefined : Effect._BaseCache[bufferName];
+    }
+
+    /**
+     * Gets whether the linked program of the effect has a uniform block: false when the block is not active in the program, its
+     * declaration being compiled out of the selected variant (WebGL2). The program is asked even for a block the effect does not
+     * list, its list being binding metadata and not the blocks of the program. True when the engine cannot tell
+     * @param name Name of the uniform block
+     * @returns false if no buffer needs to be bound to the block for a draw
+     * @internal
+     */
+    public _isUniformBlockActive(name: string): boolean {
+        return this._pipelineContext?._isUniformBlockActive?.(name) ?? true;
     }
 
     /**
@@ -1615,7 +1774,8 @@ export class Effect implements IDisposable {
             this._onReleaseEffectsObserver = null;
         }
 
-        if (this._pipelineContext) {
+        // A pipeline context shared through the WebGL2 pipeline cache is reset by the release of its last effect only
+        if (this._pipelineContext && (this._pipelineContext._effectCount ?? 0) <= 1) {
             resetCachedPipeline(this._pipelineContext);
         }
         this._engine._releaseEffect(this);

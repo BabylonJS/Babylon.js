@@ -382,7 +382,7 @@ export class Path2 {
             return res;
         };
         const startPoint = this._points[this._points.length - 1];
-        for (let i = 0; i <= numberOfSegments; i++) {
+        for (let i = 1; i <= numberOfSegments; i++) {
             const step = i / numberOfSegments;
             const x = equation(step, startPoint.x, controlX, endX);
             const y = equation(step, startPoint.y, controlY, endY);
@@ -420,7 +420,7 @@ export class Path2 {
             return res;
         };
         const startPoint = this._points[this._points.length - 1];
-        for (let i = 0; i <= numberOfSegments; i++) {
+        for (let i = 1; i <= numberOfSegments; i++) {
             const step = i / numberOfSegments;
             const x = equation(step, startPoint.x, originTangentX, destinationTangentX, endX);
             const y = equation(step, startPoint.y, originTangentY, destinationTangentY, endY);
@@ -808,7 +808,8 @@ export class Path3D {
         }
 
         slicePoints.push(...curvePoints.slice(startIndex, endIndex));
-        if (end !== 1.0 || start === 1.0) {
+        // An end at an existing vertex is already included. Keep two points for a zero-length slice.
+        if ((end !== 1.0 || start === 1.0) && (slicePoints.length < 2 || !slicePoints[slicePoints.length - 1].equals(endPoint))) {
             slicePoints.push(endPoint);
         }
         return new Path3D(slicePoints, this.getNormalAt(start), this._raw, this._alignTangentsWithPath);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { BezierCurve } from "../../../src/Maths/math.path";
+import { BezierCurve, Path2, Path3D } from "../../../src/Maths/math.path";
+import { Vector3 } from "../../../src/Maths/math.vector";
 import { BezierCurveEase } from "../../../src/Animations/easing";
 
 // The y value of the curve at x = t, found by bisection on the curve parameter
@@ -79,5 +80,60 @@ describe("BezierCurveEase", () => {
         const ease = new BezierCurveEase(0.4, 0, 1, 1);
         expect(ease.ease(1)).toBe(1);
         expect(ease.ease(0)).toBe(0);
+    });
+});
+
+describe("Path3D.slice", () => {
+    it.each([
+        { end: 0.5, x: [0, 2] },
+        { end: 0.75, x: [0, 2, 3] },
+        { end: 1, x: [0, 2, 4] },
+    ])("keeps a single endpoint at $end", ({ end, x }) => {
+        const path = new Path3D([new Vector3(0, 0, 0), new Vector3(2, 0, 0), new Vector3(4, 0, 0)]);
+        const sliced = path.slice(0, end);
+        expect(sliced.getPoints().map((point) => point.x)).toEqual(x);
+        expect(sliced.getTangentAt(1).asArray()).toEqual([1, 0, 0]);
+    });
+
+    it("keeps one endpoint when interpolation rounds back to the previous vertex", () => {
+        const path = new Path3D([new Vector3(0, 0, 0), new Vector3(7, 0, 0), new Vector3(100, 0, 0)]);
+        const sliced = path.slice(0, 0.07);
+        expect(sliced.getPoints().map((point) => point.x)).toEqual([0, 7]);
+        expect(sliced.getTangentAt(1).asArray()).toEqual([1, 0, 0]);
+    });
+
+    it("keeps a two-point path when the slice starts and ends at the same vertex", () => {
+        const path = new Path3D([new Vector3(0, 0, 0), new Vector3(2, 0, 0), new Vector3(4, 0, 0)]);
+        expect(
+            path
+                .slice(0.5, 0.5)
+                .getPoints()
+                .map((point) => point.x)
+        ).toEqual([2, 2]);
+    });
+});
+
+describe("Path2 curves", () => {
+    const hasRepeatedPoint = (path: Path2) => {
+        const points = path.getPoints();
+        return points.some((point, i) => i > 0 && point.equals(points[i - 1]));
+    };
+
+    it("does not repeat the start point of a quadratic curve", () => {
+        const path = new Path2(0, 0).addLineTo(2, 0).addQuadraticCurveTo(3, 1, 2, 2, 4);
+        const points = path.getPoints();
+        expect(points.length).toBe(6);
+        expect(hasRepeatedPoint(path)).toBe(false);
+        expect(points[5].x).toBeCloseTo(2, 10);
+        expect(points[5].y).toBeCloseTo(2, 10);
+    });
+
+    it("does not repeat the start point of a bezier curve", () => {
+        const path = new Path2(0, 0).addBezierCurveTo(0, 1, 1, 1, 1, 0, 2);
+        const points = path.getPoints();
+        expect(points.length).toBe(3);
+        expect(hasRepeatedPoint(path)).toBe(false);
+        expect(points[2].x).toBeCloseTo(1, 10);
+        expect(points[2].y).toBeCloseTo(0, 10);
     });
 });

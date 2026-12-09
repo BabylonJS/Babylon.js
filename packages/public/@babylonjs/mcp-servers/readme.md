@@ -72,4 +72,4 @@ From the Babylon.js repository, build the package with:
 npm run build -w @babylonjs/mcp-servers
 ```
 
-The build compiles the private MCP server workspaces and copies their bundled `dist/index.js` outputs into this package's `dist/` directory.
+The build uses Nx to compile the private MCP server workspaces before copying their bundled `dist/index.js` outputs into this package's `dist/` directory. Shared prerequisites are built once per task graph, so packaging does not clean outputs that another editor build may still be using.

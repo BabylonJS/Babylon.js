@@ -27,7 +27,7 @@ export const checkPerformanceOfScene = async (page: Page, baseUrl: string, numbe
             forceUseNonCompatibilityMode: true,
         });
     }
-    time.sort();
+    time.sort((a, b) => a - b);
     // remove edge cases - 1 of each end
     time.pop();
     time.shift();
@@ -210,7 +210,7 @@ export const performanceTests = async (engineType = "webgl2", testFileName = "co
             testResults["current"] = await runTestScenario(browser, currentBaseUrl, testCase.title, testCase.playgroundId, testCase.renderCount);
             for (const environment of environments) {
                 testResults[environment] = await runTestScenario(browser, environmentBaseUrls[environment], testCase.title, testCase.playgroundId, testCase.renderCount);
-                expect(testResults[environment] / testResults["current"], `Dev: ${testResults["current"]}ms, ${environment}: ${testResults[environment]}ms`).toBeLessThanOrEqual(
+                expect(testResults["current"] / testResults[environment], `Dev: ${testResults["current"]}ms, ${environment}: ${testResults[environment]}ms`).toBeLessThanOrEqual(
                     1 + acceptedThreshold
                 );
             }

@@ -118,11 +118,11 @@ export class SnapshotRenderingHelper {
             // Handles meshes
             for (const mesh of scene.meshes) {
                 if (mesh.infiniteDistance) {
-                    mesh.transferToEffect(mesh.computeWorldMatrix(true));
+                    this._transferMeshToEffectIfAllocated(mesh, true);
                 }
 
                 if (mesh.skeleton) {
-                    mesh.transferToEffect(mesh.computeWorldMatrix(true));
+                    this._transferMeshToEffectIfAllocated(mesh, true);
                 }
 
                 if (_IsGaussianSplattingMesh(mesh)) {
@@ -340,15 +340,19 @@ export class SnapshotRenderingHelper {
         if (Array.isArray(mesh)) {
             for (const m of mesh) {
                 if (!updateInstancedMeshes || !this._updateInstancedMesh(m)) {
-                    m.transferToEffect(m.computeWorldMatrix());
+                    this._transferMeshToEffectIfAllocated(m);
                 }
             }
             return;
         }
 
         if (!updateInstancedMeshes || !this._updateInstancedMesh(mesh)) {
-            mesh.transferToEffect(mesh.computeWorldMatrix());
+            this._transferMeshToEffectIfAllocated(mesh);
         }
+    }
+
+    private _transferMeshToEffectIfAllocated(mesh: AbstractMesh, forceComputeWorldMatrix = false): void {
+        mesh._transferToEffectIfAllocated(mesh.computeWorldMatrix(forceComputeWorldMatrix));
     }
 
     private _updateInstancedMesh(mesh: AbstractMesh) {
