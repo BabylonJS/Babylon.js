@@ -739,7 +739,10 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 }),
                 createPipelineLayout: vi.fn(() => ({ owner: label })),
                 createSampler: vi.fn(() => ({ owner: label })),
-                createShaderModule: vi.fn(() => ({ owner: label })),
+                createShaderModule: vi.fn(() => ({
+                    owner: label,
+                    getCompilationInfo: vi.fn(async () => ({ messages: [] })),
+                })),
                 createRenderPipeline: vi.fn((desc: any) => ({
                     owner: label,
                     desc,
@@ -912,7 +915,9 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             createBindGroupLayout: vi.fn(() => ({})),
             createPipelineLayout: vi.fn(() => ({})),
             createSampler: vi.fn(() => ({})),
-            createShaderModule: vi.fn(() => ({})),
+            createShaderModule: vi.fn(() => ({
+                getCompilationInfo: vi.fn(async () => ({ messages: [] })),
+            })),
             createRenderPipeline: vi.fn(() => ({
                 getBindGroupLayout: vi.fn(() => ({})),
             })),
@@ -1050,7 +1055,10 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 }),
                 createPipelineLayout: vi.fn(() => ({ owner: label })),
                 createSampler: vi.fn(() => ({ owner: label })),
-                createShaderModule: vi.fn(() => ({ owner: label })),
+                createShaderModule: vi.fn(() => ({
+                    owner: label,
+                    getCompilationInfo: vi.fn(async () => ({ messages: [] })),
+                })),
                 createRenderPipeline: vi.fn((desc: any) => ({
                     owner: label,
                     desc,
@@ -3107,6 +3115,9 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         });
 
         await cqLifeEngine.initAsync();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect((cqLifeEngine as any)._clearQuad._effect.isReady()).toBe(true);
+        expect((cqLifeEngine as any)._clearQuad._effect.getCompilationError()).toBe("");
         expect(Object.keys((cqLifeEngine as any)._compiledEffects)).toEqual([]);
         expect(cqLifeEngine.onReleaseEffectsObservable.observers).toHaveLength(1);
         expect((cqLifeEngine as any)._uniformBuffers).toHaveLength(1);
@@ -3127,6 +3138,10 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             undefined,
             ShaderLanguage.WGSL
         );
+        await publicClearEffect.whenCompiledAsync();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(publicClearEffect.isReady()).toBe(true);
+        expect(publicClearEffect.getCompilationError()).toBe("");
         expect(publicClearEffect).not.toBe((cqLifeEngine as any)._clearQuad._effect);
         expect((cqLifeEngine as any)._compiledEffects[publicClearEffect.key]).toBe(publicClearEffect);
         const publicClearCompileSpy = vi.spyOn(publicClearEffect, "_prepareEffect");
@@ -3136,6 +3151,11 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         // while `_clearQuad`'s private effect is recreated once without leaking observers or uniform buffers.
         resolveCqLifeALost({ reason: "destroyed", message: "lost cqLifeA" } as GPUDeviceLostInfo);
         await vi.waitFor(() => expect(cqLifeRestored).toEqual([cqLifeB]));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect((cqLifeEngine as any)._clearQuad._effect.isReady()).toBe(true);
+        expect((cqLifeEngine as any)._clearQuad._effect.getCompilationError()).toBe("");
+        expect(publicClearEffect.isReady()).toBe(true);
+        expect(publicClearEffect.getCompilationError()).toBe("");
         expect((cqLifeEngine as any)._compiledEffects[publicClearEffect.key]).toBe(publicClearEffect);
         expect(publicClearEffect).not.toBe((cqLifeEngine as any)._clearQuad._effect);
         expect(publicClearCompileSpy).toHaveBeenCalledTimes(1);
@@ -3152,6 +3172,9 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(cqLifeEngine.onReleaseEffectsObservable.hasObservers()).toBe(false);
         resolveCqLifeBLost({ reason: "destroyed", message: "lost cqLifeB" } as GPUDeviceLostInfo);
         await vi.waitFor(() => expect(cqLifeRestored).toEqual([cqLifeB, cqLifeC]));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect((cqLifeEngine as any)._clearQuad._effect.isReady()).toBe(true);
+        expect((cqLifeEngine as any)._clearQuad._effect.getCompilationError()).toBe("");
         expect(Object.keys((cqLifeEngine as any)._compiledEffects)).toEqual([]);
         expect(cqLifeEngine.onReleaseEffectsObservable.observers).toHaveLength(1);
         expect((cqLifeEngine as any)._uniformBuffers).toHaveLength(1);
