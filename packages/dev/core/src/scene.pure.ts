@@ -5083,12 +5083,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const recordsEvaluation = this._renderingManager._recordsEvaluation;
         for (let i = 0; i < len; i++) {
             const mesh = meshes.data[i];
-            let currentLOD = mesh._internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
+            const internalAbstractMeshDataInfo = mesh._internalAbstractMeshDataInfo;
+            let currentLOD = internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
             if (currentLOD) {
                 currentLOD[1] = -1;
             } else {
                 currentLOD = [mesh, -1];
-                mesh._internalAbstractMeshDataInfo._currentLOD.set(this.activeCamera, currentLOD);
+                internalAbstractMeshDataInfo._currentLOD.set(this.activeCamera, currentLOD);
             }
             if (mesh.isBlocked) {
                 continue;
@@ -5144,13 +5145,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
                 if (mesh._activate(this._renderId, false)) {
                     if (!mesh.isAnInstance) {
-                        meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
+                        const meshToRenderInfo = meshToRender === mesh ? internalAbstractMeshDataInfo : meshToRender._internalAbstractMeshDataInfo;
+                        meshToRenderInfo._onlyForInstances = false;
+                        meshToRenderInfo._isActive = true;
                     } else {
-                        if (mesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
+                        if (internalAbstractMeshDataInfo._actAsRegularMesh) {
                             meshToRender = mesh;
+                            internalAbstractMeshDataInfo._isActive = true;
+                        } else {
+                            meshToRender._internalAbstractMeshDataInfo._isActive = true;
                         }
                     }
-                    meshToRender._internalAbstractMeshDataInfo._isActive = true;
                     this._activeMesh(mesh, meshToRender);
                 }
 

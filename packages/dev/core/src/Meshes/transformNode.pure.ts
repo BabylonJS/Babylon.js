@@ -150,7 +150,7 @@ export class TransformNode extends Node {
     private _absoluteScaling = Vector3.Zero();
     private _absoluteRotationQuaternion = Quaternion.Identity();
     private _pivotMatrix = Matrix.Identity();
-    private _pivotMatrixInverse: Matrix;
+    private _pivotMatrixInverse: Nullable<Matrix> = null;
     /** @internal */
     public _postMultiplyPivotMatrix = false;
 
@@ -1172,7 +1172,7 @@ export class TransformNode extends Node {
             TmpVectors.Matrix[4].multiplyToRef(rotationMatrix, this._localMatrix);
 
             // Post multiply inverse of pivotMatrix
-            if (this._postMultiplyPivotMatrix) {
+            if (this._postMultiplyPivotMatrix && this._pivotMatrixInverse) {
                 this._localMatrix.multiplyToRef(this._pivotMatrixInverse, this._localMatrix);
             }
 
