@@ -188,4 +188,16 @@ describe("Path2.isPointInside", () => {
         expect(quad.isPointInside(new Vector2(0.5, Number.MIN_VALUE))).toBe(true);
         expect(quad.isPointInside(new Vector2(0.125, Number.MIN_VALUE))).toBe(true);
     });
+
+    it("detects a point on a subnormal-height edge as a boundary hit", () => {
+        // Quadrilateral (-1,0),(0,0),(8,4),(-1,4).
+        // The right edge (0,0)->(8,4) crosses y=MIN_VALUE at x=2*MIN_VALUE.
+        // With the divide-first crossX formula, (MIN_VALUE/4)*8 underflows to 0,
+        // causing an incorrect interior toggle and a false negative for the boundary point.
+        const m = Number.MIN_VALUE;
+        const quad = new Path2(-1, 0).addLineTo(0, 0).addLineTo(8, 4).addLineTo(-1, 4).close();
+        expect(quad.isPointInside(new Vector2(2 * m, m))).toBe(true); // exactly on right edge
+        expect(quad.isPointInside(new Vector2(m, m))).toBe(true); // just left of right edge, interior
+        expect(quad.isPointInside(new Vector2(3 * m, m))).toBe(false); // just right of right edge, outside
+    });
 });

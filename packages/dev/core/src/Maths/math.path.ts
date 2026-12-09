@@ -472,14 +472,24 @@ export class Path2 {
                     const lhs = edgeDy * (point.x - edgeLow.x);
                     const rhs = edgeDx * (point.y - edgeLow.y);
                     if (Math.abs(lhs) < MIN_NORMAL && Math.abs(rhs) < MIN_NORMAL) {
-                        // Both products are subnormal or zero, so their difference is not reliable.
-                        // Compare against the crossing x instead, taking the height ratio first.
-                        const crossX = edgeLow.x + ((point.y - edgeLow.y) / edgeDy) * edgeDx;
-                        if (point.x === crossX) {
-                            return true;
-                        }
-                        if (point.x < crossX) {
-                            continue;
+                        // Both products are subnormal/zero. Avoid divide-first crossX which can
+                        // underflow the intermediate step (e.g. (m/edgeDy)*edgeDx loses m/edgeDy).
+                        // When the products differ, the sign is exact (subnormal arithmetic is exact).
+                        // When equal, rescale the input differences by 2^52 to resolve ties without
+                        // overflow (subnormals scale into near-normal range, normals stay in range).
+                        if (lhs !== rhs) {
+                            if (lhs < rhs) {
+                                continue;
+                            }
+                        } else {
+                            const F = 1 / Number.EPSILON; // 2^52
+                            const scaledDet = edgeDy * ((point.x - edgeLow.x) * F) - edgeDx * ((point.y - edgeLow.y) * F);
+                            if (scaledDet === 0) {
+                                return true;
+                            }
+                            if (scaledDet < 0) {
+                                continue;
+                            }
                         }
                     } else {
                         const perpEdge = lhs - rhs;
