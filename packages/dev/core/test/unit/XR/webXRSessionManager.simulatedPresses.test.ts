@@ -982,4 +982,130 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         far.dispose();
         spriteManager.dispose();
     });
+
+    it("retires the previous sprite hover when a mesh pointer-over action detaches the far controller without clearing a replacement hover", async () => {
+        const spriteManager = new SpriteManager("xrTransitionSprites", "", 2, 64, scene);
+        await vi.waitUntil(() => (spriteManager.spriteRenderer as any)._shadersLoaded === true);
+        (scene as any)._registerTransientComponents();
+        const spriteA = new Sprite("spriteA", spriteManager);
+        spriteA.actionManager = new ActionManager(scene);
+        const spriteC = new Sprite("spriteC", spriteManager);
+        spriteC.actionManager = new ActionManager(scene);
+
+        let spriteAOutCount = 0;
+        spriteA.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                spriteAOutCount++;
+            })
+        );
+
+        const meshB = MeshBuilder.CreateBox("meshB", { size: 2 }, scene);
+        meshB.position.set(5, 0, 0);
+        meshB.isPickable = true;
+        meshB.computeWorldMatrix(true);
+        meshB.actionManager = new ActionManager(scene);
+
+        const { end } = await startSession();
+        const { input } = createInput("sprite-to-mesh-input");
+        let aimAtMesh = false;
+        input.getWorldPointerRayToRef = (ray: Ray) => {
+            if (aimAtMesh) {
+                ray.origin.set(5, 0, -5);
+                ray.direction.set(0, 0, 1);
+                ray.length = 100;
+            } else {
+                ray.origin.set(0, 50, -5);
+                ray.direction.set(0, 1, 0);
+                ray.length = 100;
+            }
+        };
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const xrPointerId: number = (far as any)._controllers["sprite-to-mesh-input"].id;
+
+        vi.spyOn(scene, "pickSprite").mockImplementation(() => {
+            const pick = new PickingInfo();
+            if (!aimAtMesh) {
+                pick.hit = true;
+                pick.pickedSprite = spriteA;
+            }
+            return pick;
+        });
+
+        let detached = false;
+        meshB.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => {
+                if (!detached) {
+                    detached = true;
+                    far.detach();
+                }
+            })
+        );
+
+        // Frame 1: tracked far pointer hovers sprite A.
+        frame();
+        expect(scene.getPointerOverSprite()).toBe(spriteA);
+        expect(spriteAOutCount).toBe(0);
+
+        const deliveredMoves: number[] = [];
+        const moveObserver = scene.onPointerObservable.add((pi) => {
+            deliveredMoves.push((pi.event as IPointerEvent).pointerId);
+        }, PointerEventTypes.POINTERMOVE);
+
+        // Frame 2: tracked far pointer hits mesh B, whose OnPointerOverTrigger detaches far selection.
+        aimAtMesh = true;
+        frame();
+
+        expect(detached).toBe(true);
+        expect(spriteAOutCount).toBe(1);
+        expect(scene.getPointerOverSprite()).toBeNull();
+        expect(deliveredMoves).toEqual([]);
+        expect((scene._inputManager as any)._simulatedHovers.has(xrPointerId)).toBe(false);
+        expect((sessionManager as any)._sessionPointerIds.has(xrPointerId)).toBe(false);
+
+        // Also verify a replacement sprite hover installed during mesh B's pointer-over detach is preserved.
+        const far2 = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far2.attach();
+        aimAtMesh = false;
+        detached = false;
+        spriteAOutCount = 0;
+        frame();
+        expect(scene.getPointerOverSprite()).toBe(spriteA);
+
+        meshB.actionManager = new ActionManager(scene);
+        meshB.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => {
+                if (!detached) {
+                    detached = true;
+                    far2.detach();
+                    scene.setPointerOverSprite(spriteC);
+                }
+            })
+        );
+
+        deliveredMoves.length = 0;
+        aimAtMesh = true;
+        frame();
+        expect(detached).toBe(true);
+        expect(spriteAOutCount).toBe(1);
+        expect(scene.getPointerOverSprite()).toBe(spriteC);
+        expect(deliveredMoves).toEqual([]);
+
+        end();
+        scene.onPointerObservable.remove(moveObserver);
+        far.dispose();
+        far2.dispose();
+        meshB.dispose();
+        spriteManager.dispose();
+    });
 });

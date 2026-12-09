@@ -144,6 +144,7 @@ export class InputManager {
     }> = [];
     private _activeMoveDepth = 0;
     private _hoverGeneration = 0;
+    private _spriteHoverGeneration = 0;
     /**
      * Notified with a pointer id when a simulated pointer leaves whatever it hovers without moving onto anything (see
      * _simulatePointerOut): every hover owner other than the scene (a utility layer, a GUI) forgets that pointer's hover.
@@ -279,8 +280,21 @@ export class InputManager {
             }
         }
 
+        const spriteBeforeMeshEnter = pickResult?.pickedMesh && scene.getPointerOverSprite ? scene.getPointerOverSprite() : null;
+        const spriteHoverGenerationBeforeMeshEnter = this._spriteHoverGeneration;
+
         this._setCursorAndPointerOverMesh(pickResult, evt, scene);
         if (activeMoveSlot?.aborted) {
+            // Mesh entry would have retired any prior sprite hover in _pointerMoveStage; preserve that cleanup without
+            // delivering the aborted move or clearing a replacement sprite hover installed during mesh enter.
+            if (
+                spriteBeforeMeshEnter &&
+                !activeMoveSlot.superseded &&
+                this._spriteHoverGeneration === spriteHoverGenerationBeforeMeshEnter &&
+                scene.getPointerOverSprite?.() === spriteBeforeMeshEnter
+            ) {
+                scene.setPointerOverSprite?.(null);
+            }
             return;
         }
 
@@ -290,6 +304,9 @@ export class InputManager {
             pickResult = pickResult || this._pickMove(evt);
             const isMeshPicked = pickResult?.pickedMesh ? true : false;
             pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, isMeshPicked, canvas);
+            if (pickResult?.pickedSprite) {
+                this._spriteHoverGeneration++;
+            }
             if (activeMoveSlot?.aborted) {
                 return;
             }
