@@ -122,6 +122,7 @@ export class _GLTFAnimation {
      * @param animationChannelTargetPath - The target animation channel.
      * @param useQuaternion - Specifies if quaternions are used.
      * @param bakeContext - The sampling interval and remaining sample budget for this export.
+     * @param morphAnimationChannels - The number of morph targets packed into each weight row.
      * @returns nullable IAnimationData
      */
     public static _CreateNodeAnimation(
@@ -129,13 +130,13 @@ export class _GLTFAnimation {
         animation: Animation,
         animationChannelTargetPath: AnimationChannelTargetPath,
         useQuaternion: boolean,
-        bakeContext: IAnimationBakeContext
+        bakeContext: IAnimationBakeContext,
+        morphAnimationChannels = 1
     ): Nullable<_IAnimationData> {
         if (this._IsTransformable(babylonTransformNode)) {
             const inputs: number[] = [];
             const outputs: number[][] = [];
             const keyFrames = animation.getKeys();
-            // Interleaved morph keys are packed weight rows, not an interpolable scalar curve.
             const isTransformTrack = animationChannelTargetPath !== AnimationChannelTargetPath.WEIGHTS;
             const easingFunction = animation.getEasingFunction();
             const bakeEasing =
@@ -144,7 +145,8 @@ export class _GLTFAnimation {
             const { interpolationType, shouldBakeAnimation } = bakeEasing
                 ? { interpolationType: AnimationSamplerInterpolation.LINEAR, shouldBakeAnimation: true }
                 : _GLTFAnimation._DeduceInterpolation(keyFrames, animationChannelTargetPath, useQuaternion);
-            const bakeAnimation = isTransformTrack && shouldBakeAnimation;
+            // Interleaved morph keys are packed weight rows, not an interpolable scalar curve.
+            const bakeAnimation = shouldBakeAnimation && morphAnimationChannels <= 1;
 
             if (bakeAnimation) {
                 _GLTFAnimation._CreateBakedAnimation(babylonTransformNode, animation, animationChannelTargetPath, bakeContext, inputs, outputs, useQuaternion, bakeEasing);
@@ -564,7 +566,7 @@ export class _GLTFAnimation {
         convertToRightHanded: boolean,
         morphAnimationChannels?: number
     ) {
-        const animationData = _GLTFAnimation._CreateNodeAnimation(babylonTransformNode, animation, animationChannelTargetPath, useQuaternion, bakeContext);
+        const animationData = _GLTFAnimation._CreateNodeAnimation(babylonTransformNode, animation, animationChannelTargetPath, useQuaternion, bakeContext, morphAnimationChannels);
         let bufferView: IBufferView;
         let accessor: IAccessor;
         let keyframeAccessorIndex: number;
@@ -700,41 +702,46 @@ export class _GLTFAnimation {
             animation.dataType === Animation.ANIMATIONTYPE_FLOAT
                 ? animation.floatInterpolateFunction === Animation.prototype.floatInterpolateFunction
                 : animation.dataType === Animation.ANIMATIONTYPE_VECTOR3 && animation.vector3InterpolateFunction === Animation.prototype.vector3InterpolateFunction;
-        const getSampleCount = (index: number) => {
+        const hasEasing = (index: number) =>
+            index + 1 < keyFrames.length && keyFrames[index].interpolation !== AnimationKeyInterpolation.STEP && !!(keyFrames[index].easingFunction ?? easingFunction);
+        const needsStepHold = (index: number) => bakeEasing && index + 1 < keyFrames.length && keyFrames[index].interpolation === AnimationKeyInterpolation.STEP;
+        const isLinearSpan = (index: number) => {
             const startKey = keyFrames[index];
             const endKey = keyFrames[index + 1];
-            if (bakeEasing && endKey) {
-                const isStep = startKey.interpolation === AnimationKeyInterpolation.STEP;
-                const hasTangents = startKey.outTangent !== undefined && endKey.inTangent !== undefined;
-                const isLinearVector = isVectorTrack && hasLinearInterpolation && !(startKey.easingFunction ?? easingFunction) && !hasTangents;
-                if (isStep || isLinearVector) {
-                    return 1;
-                }
-            }
-            return Math.max(1, Math.ceil(((endKey?.frame ?? startKey.frame) - startKey.frame) / frameStep));
+            return (
+                bakeEasing &&
+                isVectorTrack &&
+                hasLinearInterpolation &&
+                !!endKey &&
+                startKey.interpolation !== AnimationKeyInterpolation.STEP &&
+                !hasEasing(index) &&
+                (startKey.outTangent === undefined || endKey.inTangent === undefined) &&
+                typeof startKey.value !== "function" &&
+                typeof endKey.value !== "function"
+            );
         };
-        const needsStepHold = (index: number) => bakeEasing && index + 1 < keyFrames.length && keyFrames[index].interpolation === AnimationKeyInterpolation.STEP;
+        const mayStartWithJump = (index: number) => index > 0 && isLinearSpan(index - 1) && hasEasing(index);
+        const getSampleCount = (index: number) => {
+            if (needsStepHold(index) || isLinearSpan(index)) {
+                return 1;
+            }
+            const startFrame = keyFrames[index].frame;
+            return Math.max(1, Math.ceil(((keyFrames[index + 1]?.frame ?? startFrame) - startFrame) / frameStep));
+        };
 
         // Reserve the entire track's budget before evaluating any samples.
         let remainingSamples = bakeContext.remainingSamples;
         for (let i = 0; i < keyFrames.length; ++i) {
-            remainingSamples -= getSampleCount(i) + (needsStepHold(i) ? 1 : 0);
+            remainingSamples -= getSampleCount(i) + (needsStepHold(i) || mayStartWithJump(i) ? 1 : 0);
             if (!(remainingSamples >= 0)) {
-                throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate to sample less often.");
+                throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate or use shouldExportAnimation to export fewer tracks.");
             }
         }
         bakeContext.remainingSamples = remainingSamples;
 
-        // Optimized dependents otherwise use a different animation's live playback cursor.
-        const samplingAnimation = animation._coreAnimation ? animation.clone() : animation;
-        if (samplingAnimation !== animation) {
-            samplingAnimation.setEasingFunction(easingFunction);
-        }
-
         const quaternionCache = Quaternion.Identity();
-        const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode };
-        const addSample = (frame: number, time: number) => {
-            const value = samplingAnimation._interpolate(frame, state);
+        const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode, useIndependentKeyLookup: true };
+        const writeSample = (value: number | Vector3 | Quaternion, time: number) => {
             _GLTFAnimation._SetInterpolatedValue(
                 babylonTransformNode,
                 value,
@@ -764,13 +771,24 @@ export class _GLTFAnimation {
                 if (inputs.length && time <= inputs[inputs.length - 1]) {
                     continue;
                 }
-                addSample(frame, time);
+                const value: number | Vector3 | Quaternion = animation._interpolate(frame, state);
+                if (sample === 0 && mayStartWithJump(i)) {
+                    const keyValue: number | Vector3 = keyFrames[i].value;
+                    const startsWithJump = typeof keyValue === "number" ? value !== keyValue : !keyValue.equals(value as Vector3);
+                    const previousTime = _GLTFAnimation._PreviousFloat32(time);
+                    if (startsWithJump && previousTime > inputs[inputs.length - 1]) {
+                        // Finish the preceding linear span before writing the discontinuous boundary value.
+                        const previousFrame = previousTime * fps;
+                        writeSample(previousFrame < frame ? animation._interpolate(previousFrame, state) : keyValue, previousTime);
+                    }
+                }
+                writeSample(value, time);
             }
             if (needsStepHold(i)) {
                 // Hold until the last representable time before the jump in the LINEAR sampler.
                 const holdTime = _GLTFAnimation._PreviousFloat32(endTime);
                 if (holdTime > inputs[inputs.length - 1]) {
-                    addSample(startFrame, holdTime);
+                    writeSample(animation._interpolate(startFrame, state), holdTime);
                 }
             }
         }

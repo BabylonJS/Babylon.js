@@ -113,7 +113,8 @@ export interface IExportOptions {
 
     /**
      * The interval in seconds between samples when baking animation curves. Defaults to 1 / 60.
-     * Increase this interval if baking would exceed the sample budget for the export.
+     * If baking exceeds one million candidate samples across the export, the export rejects. Increase the interval
+     * or use {@link shouldExportAnimation} to export fewer tracks.
      */
     animationSampleRate?: number;
 
@@ -168,10 +169,11 @@ export class GLTF2Export {
         }
 
         const exporter = new GLTFExporter(scene, options);
-        const data = await exporter.generateGLTFAsync(fileName.replace(/\.[^/.]+$/, ""));
-        exporter.dispose();
-
-        return data;
+        try {
+            return await exporter.generateGLTFAsync(fileName.replace(/\.[^/.]+$/, ""));
+        } finally {
+            exporter.dispose();
+        }
     }
 
     /**
@@ -187,9 +189,10 @@ export class GLTF2Export {
         }
 
         const exporter = new GLTFExporter(scene, options);
-        const data = await exporter.generateGLBAsync(fileName.replace(/\.[^/.]+$/, ""));
-        exporter.dispose();
-
-        return data;
+        try {
+            return await exporter.generateGLBAsync(fileName.replace(/\.[^/.]+$/, ""));
+        } finally {
+            exporter.dispose();
+        }
     }
 }
