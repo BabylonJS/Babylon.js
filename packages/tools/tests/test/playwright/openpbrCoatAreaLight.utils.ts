@@ -219,4 +219,43 @@ export function evaluateOpenPBRCoatAreaLightTests(engineName: "webgl2" | "webgpu
             expect(coated.pixels[0][channel], `the base keeps its diffuse lighting: ${JSON.stringify(coated.pixels)}`).toBeGreaterThan(48);
         }
     });
+
+    test(`OpenPBR coat darkens the base for a head-on rect area light (${engineName})`, async ({ page }) => {
+        await prepareCoatAreaLightPageAsync(page, engineName);
+        const baseColor: [number, number, number] = [0.9, 0.9, 0.9];
+        const coatColor = 0.5;
+        // The center reflects the light to the camera. The side pixel faces the light at about 27 degrees, and its
+        // reflection misses the light, so the coat adds little highlight there and mostly darkens the base.
+        const center: [number, number] = [TargetSize / 2, TargetSize / 2];
+        const side: [number, number] = [TargetSize - 2, TargetSize / 2];
+        const [uncoated, coated] = await renderCoatCasesAsync(
+            page,
+            [
+                { name: "uncoated", baseColor, coatWeight: 0 },
+                { name: "coated, gray coat color", baseColor, coatWeight: 1, coatColor: [coatColor, coatColor, coatColor] },
+            ],
+            [center, side]
+        );
+        const toLinear = (pixel: number[]) => (pixel[0] / 255) ** 2.2;
+        const values = {
+            uncoatedCenter: toLinear(uncoated.pixels[0]),
+            uncoatedSide: toLinear(uncoated.pixels[1]),
+            coatedCenter: toLinear(coated.pixels[0]),
+            coatedSide: toLinear(coated.pixels[1]),
+        };
+        const darkening = values.coatedSide / values.uncoatedSide;
+        const highlight = values.coatedCenter - values.uncoatedCenter * darkening;
+        const message = JSON.stringify({ uncoated: uncoated.pixels, coated: coated.pixels, darkening, highlight });
+
+        // The base must be lit but not saturated, so the comparisons below measure the coat.
+        expect(uncoated.pixels[1][0], message).toBeGreaterThan(32);
+        expect(coated.pixels[0][0], message).toBeLessThan(255);
+        // Near normal incidence, with a coat IOR of 1.5 (F0 = 0.04), the coat passes coat_color, times the transmission
+        // (1 - F0) / (1 + F0) of its darkening, times the 1 - F0 its reflection leaves: about 0.5 * 0.92 * 0.96 = 0.44.
+        // Treating the light as grazing would give about 0.15.
+        expect(darkening, `the coat darkens the base as for a head-on light: ${message}`).toBeGreaterThan(0.36);
+        expect(darkening, `the coat darkens the base as for a head-on light: ${message}`).toBeLessThan(0.52);
+        // On top of the darkened base, the center still gets the coat's highlight.
+        expect(highlight, `the coat adds its area-light highlight: ${message}`).toBeGreaterThan(0.05);
+    });
 }

@@ -5,13 +5,15 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
 import { openpbrDirectLighting } from "core/Shaders/ShadersInclude/openpbrDirectLighting";
+import { openpbrDirectLightingInit } from "core/Shaders/ShadersInclude/openpbrDirectLightingInit";
 import { pbrDirectLightingFunctions } from "core/Shaders/ShadersInclude/pbrDirectLightingFunctions";
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
+import { openpbrDirectLightingInitWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLightingInit";
 import { pbrDirectLightingFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrDirectLightingFunctions";
 
 const Languages = [
-    ["GLSL", openpbrDirectLighting.shader, pbrDirectLightingFunctions.shader, "WEBGL2"],
-    ["WGSL", openpbrDirectLightingWGSL.shader, pbrDirectLightingFunctionsWGSL.shader, "WEBGPU"],
+    ["GLSL", openpbrDirectLighting.shader, pbrDirectLightingFunctions.shader, openpbrDirectLightingInit.shader, "WEBGL2"],
+    ["WGSL", openpbrDirectLightingWGSL.shader, pbrDirectLightingFunctionsWGSL.shader, openpbrDirectLightingInitWGSL.shader, "WEBGPU"],
 ] as const;
 
 const AreaLightDefines = ["AREALIGHT0", "AREALIGHTUSED", "AREALIGHTSUPPORTED"];
@@ -78,7 +80,7 @@ describe("OpenPBR coat under area lights", () => {
             .sort();
     }
 
-    for (const [language, source, functionsSource, platformName] of Languages) {
+    for (const [language, source, functionsSource, initSource, platformName] of Languages) {
         it(`in ${language}, attenuates the base by the LTC coat Fresnel and adds the coat specular under an area light`, () => {
             expect(coatStatements(source, [...AreaLightDefines, "SPECULARTERM"], platformName)).toEqual([
                 "coatFresnel=0.0",
@@ -117,6 +119,15 @@ describe("OpenPBR coat under area lights", () => {
                 "computeOpenPBRAreaSpecularLighting",
             ]);
             expect(specular.match(/\bcomputeOpenPBRAreaFresnel\s*\(\s*preInfoCoat0\b/g)).toHaveLength(1);
+        });
+
+        it(`in ${language}, gives the coat a light cosine under an area light`, () => {
+            // The coat darkening reads preInfoCoat0.NdotL, which area prelighting doesn't set.
+            const statements = preprocess(initSource, [...AreaLightDefines, "SPECULARTERM"], platformName)
+                .replace(/\s+/g, "")
+                .split(";")
+                .filter((statement) => /^preInfoCoat0\.NdotL=/.test(statement));
+            expect(statements).toEqual(["preInfoCoat0.NdotL=saturateEps(preInfoCoat0.NdotLUnclamped)"]);
         });
     }
 });
