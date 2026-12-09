@@ -3,6 +3,9 @@ import { Clamp, WithinEpsilon } from "./math.scalar.functions";
 import { Vector2, Vector3, Quaternion, Matrix, type Vector4 } from "./math.vector.pure";
 import { Epsilon } from "./math.constants";
 
+// Smallest positive normal double: products below it lose precision
+const MIN_NORMAL = 2.2250738585072014e-308;
+
 /**
  * Defines potential orientation for back face culling
  */
@@ -466,12 +469,26 @@ export class Path2 {
                 if (point.y === edgeLow.y && point.x === edgeLow.x) {
                     return true;
                 } else {
-                    const perpEdge = edgeDy * (point.x - edgeLow.x) - edgeDx * (point.y - edgeLow.y);
-                    if (perpEdge === 0) {
-                        return true;
-                    }
-                    if (perpEdge < 0) {
-                        continue;
+                    const lhs = edgeDy * (point.x - edgeLow.x);
+                    const rhs = edgeDx * (point.y - edgeLow.y);
+                    if (Math.abs(lhs) < MIN_NORMAL && Math.abs(rhs) < MIN_NORMAL) {
+                        // Both products are subnormal or zero, so their difference is not reliable.
+                        // Compare against the crossing x instead, taking the height ratio first.
+                        const crossX = edgeLow.x + ((point.y - edgeLow.y) / edgeDy) * edgeDx;
+                        if (point.x === crossX) {
+                            return true;
+                        }
+                        if (point.x < crossX) {
+                            continue;
+                        }
+                    } else {
+                        const perpEdge = lhs - rhs;
+                        if (perpEdge === 0) {
+                            return true;
+                        }
+                        if (perpEdge < 0) {
+                            continue;
+                        }
                     }
                     isInside = !isInside;
                 }

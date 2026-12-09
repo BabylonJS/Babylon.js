@@ -176,4 +176,16 @@ describe("Path2.isPointInside", () => {
         expect(tri.isPointInside(new Vector2(-1, 0))).toBe(false);
     });
 
+    it("does not report a boundary hit when the edge determinant underflows", () => {
+        // Left edge (0,0)->(0.25, 2*MIN_VALUE) crosses y = MIN_VALUE at x = 0.125.
+        // Both determinant products underflow to 0 for a point at x = 0.0625.
+        const quad = new Path2(0, 0)
+            .addLineTo(0.25, 2 * Number.MIN_VALUE)
+            .addLineTo(1, 1)
+            .addLineTo(1, 0)
+            .close();
+        expect(quad.isPointInside(new Vector2(0.0625, Number.MIN_VALUE))).toBe(false);
+        expect(quad.isPointInside(new Vector2(0.5, Number.MIN_VALUE))).toBe(true);
+        expect(quad.isPointInside(new Vector2(0.125, Number.MIN_VALUE))).toBe(true);
+    });
 });
