@@ -145,6 +145,8 @@ for (const view of ["frame", "full"]) {
         await expect(root).toBeVisible({ timeout: 30000 });
         await expect(waitRing).toBeHidden({ timeout: 30000 });
         await expect(body).not.toHaveAttribute("data-embed-ran", "true");
+        await page.keyboard.press("Alt+Enter");
+        await expect(body).toHaveAttribute("data-embed-ran", "true");
     });
 }
 
