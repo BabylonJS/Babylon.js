@@ -75,6 +75,9 @@ export class _DDSTextureLoader implements IInternalTextureLoader {
                 maxLevel = info.mipmapCount - 1;
             }
         }
+        if (info?.sphericalPolynomial) {
+            texture._sphericalPolynomial = info.sphericalPolynomial;
+        }
         engine._setCubeMapTextureParams(texture, loadMipmap, maxLevel);
         texture.isReady = true;
         texture.onLoadedObservable.notifyObservers(texture);

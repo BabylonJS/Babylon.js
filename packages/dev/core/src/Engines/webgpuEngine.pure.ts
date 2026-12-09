@@ -3736,7 +3736,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
         };
 
-        return this.createCubeTexture(
+        const texture = this.createCubeTexture(
             rootUrl,
             scene,
             null,
@@ -3753,6 +3753,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             false,
             buffer
         );
+
+        if (!createPolynomials) {
+            texture._sphericalPolynomial = texture._sphericalPolynomial ?? new SphericalPolynomial();
+        }
+
+        return texture;
     }
 
     /**
