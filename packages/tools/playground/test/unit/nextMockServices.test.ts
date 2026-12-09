@@ -63,10 +63,11 @@ describe("Playground next mock services", () => {
     it("copies the framework pin into the execution snapshot", async () => {
         const { documentService } = CreateDocumentAndEditor();
         const resolverService = MockResolverServiceDefinition.factory() as IResolverService;
+        const version = documentService.document.framework.version;
 
         const snapshot = await resolverService.createSnapshotAsync(documentService.document);
         snapshot.framework.version = "changed";
 
-        expect(documentService.document.framework.version).toBe("0.0.0-mock");
+        expect(documentService.document.framework.version).toBe(version);
     });
 });

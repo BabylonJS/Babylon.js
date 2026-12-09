@@ -9,13 +9,13 @@
         "source": "github",
         "subfolder": "packages/tools/nrge-mcp-server"
     },
-    "version": "9.38.0",
+    "version": "9.39.0",
     "packages": [
         {
             "registryType": "npm",
             "registryBaseUrl": "https://registry.npmjs.org",
             "identifier": "@babylonjs/nrge-mcp-server",
-            "version": "9.38.0",
+            "version": "9.39.0",
             "transport": {
                 "type": "stdio"
             }

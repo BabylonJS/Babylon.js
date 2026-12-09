@@ -10,6 +10,11 @@ import { type Effect } from "core/Materials/effect.pure";
 import { Deferred } from "core/Misc/deferred";
 import { Observable } from "core/Misc/observable.pure";
 
+// A shader module that compiles without messages
+function CreateShaderModule(): GPUShaderModule {
+    return { getCompilationInfo: async () => ({ messages: [] }) } as unknown as GPUShaderModule;
+}
+
 function MockWebGPU() {
     const device = {
         features: new Set(),
@@ -19,7 +24,7 @@ function MockWebGPU() {
         createCommandEncoder: vi.fn(),
         createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn() })),
         createSampler: vi.fn(),
-        createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => ({})),
+        createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => CreateShaderModule()),
         destroy: vi.fn(),
         queue: { writeBuffer: vi.fn() },
     };
@@ -105,7 +110,7 @@ describe("WebGPUEngine clear quad initialization", () => {
             if (label === "vertex") {
                 throw new Error("clear quad shader failed");
             }
-            return {};
+            return CreateShaderModule();
         });
 
         await expect(WebGPUEngine.CreateAsync(document.createElement("canvas"))).rejects.toThrow("clear quad shader failed");

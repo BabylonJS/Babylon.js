@@ -117,6 +117,8 @@ export class GlobalState {
 
     public onEngineChangedObservable = new Observable<string | void>();
     public onRunRequiredObservable = new Observable<IRunOptions | void>();
+    /** Notifies the renderer that loaded editor content is ready for the auto-run check. */
+    public onEditorContentReadyObservable = new Observable<IRunOptions | void>();
     public onRunExecutedObservable = new Observable<void>();
     public onSavedObservable = new Observable<void>();
     public onNewRequiredObservable = new Observable<void>();
@@ -158,6 +160,7 @@ export class GlobalState {
 
     public loadingCodeInProgress = false;
     public onCodeLoaded = new Observable<string>();
+    /** URL-requested suppression that lasts until the first explicit Run. */
     public doNotRun = false;
 
     public async showEngineSwitchDialogAsync(options: IEngineSwitchDialogOptions): Promise<boolean> {

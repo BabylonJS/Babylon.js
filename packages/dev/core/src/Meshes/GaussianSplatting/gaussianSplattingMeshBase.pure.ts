@@ -240,6 +240,8 @@ interface ICameraViewInfo {
     gpuAppliedRevision: number;
     gpuBuffersVersion: number;
     gpuLastSortFrameId: number;
+    // Worker sort only: a pass waits for this view's missing sort, until a sort result is applied to it.
+    missingSortPending: boolean;
 }
 /**
  * Representation of the types
@@ -1430,23 +1432,35 @@ export class GaussianSplattingMeshBase extends Mesh {
             return false;
         }
 
-        // Before the first successful render, require an applied index buffer. A pending refresh can
-        // use the latest completed buffer, otherwise a transform changed every frame would starve the
-        // first render. Once rendered, the render loop continuously re-sorts as the camera/world changes.
-        if (sortRequired && !this._hasRenderedOnce && !this._disableDepthSort) {
-            const cameras = this._scene.activeCameras?.length ? this._scene.activeCameras : [this._scene.activeCamera!];
-            const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameras.filter((camera) => camera !== null).length === 1;
+        // render() draws nothing for a camera without its own applied sort.
+        if (sortRequired && !this._disableDepthSort && this._hasRenderedOnce) {
+            // Once rendered, the render loop re-sorts as the cameras and the world change, so only the camera being
+            // rendered is checked. It waits for a sort when it has none: a render target's own camera before its first
+            // sort, a viewport camera added later, or any camera after a GPU sort output rebuild or a sort mode switch.
+            const camera = this._getRenderingCamera();
+            if (camera && !this._hasAppliedSort(this._cameraViewInfos.get(camera.uniqueId))) {
+                this._requestMissingSort(camera);
+                return false;
+            }
+        } else if (sortRequired && !this._disableDepthSort) {
+            // Before the first successful render, require an applied index buffer. A pending refresh can
+            // use the latest completed buffer, otherwise a transform changed every frame would starve the
+            // first render.
+            // The cameras are the scene's active cameras, then the rendering camera when it is not one of them.
+            const activeCameras = this._scene.activeCameras;
+            const listCount = activeCameras?.length ?? 0;
+            const renderingCamera = this._getRenderingCamera();
+            const extraCamera = renderingCamera && (!listCount || activeCameras!.indexOf(renderingCamera) < 0) ? renderingCamera : null;
+            const cameraCount = listCount + (extraCamera ? 1 : 0);
+            const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameraCount === 1;
             const worldMatrix = this.computeWorldMatrix(true);
             let sortBufferMissing = false;
             let sortRefreshPending = false;
             let worldMatrixDirty = false;
-            for (const camera of cameras) {
-                if (!camera) {
-                    continue;
-                }
-
+            for (let i = 0; i < cameraCount; i++) {
+                const camera = i < listCount ? activeCameras![i] : extraCamera!;
                 const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
-                if (!cameraViewInfo || !cameraViewInfo.splatIndexBufferSet || cameraViewInfo.sortAppliedId === 0) {
+                if (!cameraViewInfo || !this._hasAppliedSort(cameraViewInfo)) {
                     sortBufferMissing = true;
                     continue;
                 }
@@ -1574,6 +1588,36 @@ export class GaussianSplattingMeshBase extends Mesh {
         );
     }
 
+    // Whether a view has its own applied index buffer, i.e. whether render() draws for its camera.
+    private _hasAppliedSort(cameraViewInfo: ICameraViewInfo | undefined): boolean {
+        return !!cameraViewInfo && cameraViewInfo.splatIndexBufferSet && cameraViewInfo.sortAppliedId !== 0;
+    }
+
+    // Requests a sort for the rendering camera's view after the first render, without invalidating the sorted views.
+    private _requestMissingSort(camera: Camera): void {
+        if (!this._gpuMode) {
+            // A never-sorted view is posted before the others. The worker may be busy, or its result may be rejected:
+            // a later pass posts it then.
+            this._postToWorker(true);
+            const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
+            if (cameraViewInfo && !this._hasAppliedSort(cameraViewInfo)) {
+                cameraViewInfo.missingSortPending = true;
+            }
+            return;
+        }
+        // Not forced: a forced GPU sort would re-sort every view.
+        this._postToGpuSort(false);
+        // A screenshot or a render target can poll readiness while the scene does not render, so sort now if possible.
+        if (this._gpuMode && this._canRunGpuSortNow()) {
+            this._runGpuSort();
+        }
+    }
+
+    // Compute work can be dispatched outside the scene's mesh evaluation, with no render target bound.
+    private _canRunGpuSortNow(): boolean {
+        return !this._scene._isInRenderingMeshEvaluation() && !this._scene.getEngine()._currentRenderTarget;
+    }
+
     /** @internal */
     public _postToWorker(forced = false): void {
         if (this._gpuMode) {
@@ -1596,6 +1640,13 @@ export class GaussianSplattingMeshBase extends Mesh {
         // list view infos for active cameras, creating the missing ones
         const activeViewInfos: ICameraViewInfo[] = [];
         this._collectActiveViewInfos(frameId, false, activeViewInfos);
+        // A render target's own camera is collected only during its pass, when another camera's sort may hold the worker.
+        // A view whose missing sort a pass waits for is posted from a later pass.
+        this._cameraViewInfos.forEach((cameraViewInfos) => {
+            if (cameraViewInfos.missingSortPending && activeViewInfos.indexOf(cameraViewInfos) < 0) {
+                activeViewInfos.push(cameraViewInfos);
+            }
+        });
         // Sort view infos: cameras without a completed initial sort come first so they don't get starved
         // by a `forced` re-sort of an already-initialized camera (which would consume `_canPostToWorker`).
         // A camera can already have the shared index buffer bound when another camera's first sort resizes it,
@@ -1673,6 +1724,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                             cameraViewInfos.splatIndexBufferSet = true;
                         }
                         cameraViewInfos.sortAppliedId = cameraViewInfos.sortRequestId;
+                        cameraViewInfos.missingSortPending = false;
                         this._canPostToWorker = true;
                         this._readyToDisplay = true;
                         this._sortIsDirty = false;
@@ -1706,16 +1758,34 @@ export class GaussianSplattingMeshBase extends Mesh {
         }
     }
 
-    // Fills `out` with the view infos of the active cameras, creating the missing ones.
+    // The camera being rendered or checked for rendering, or null. A scene with active cameras renders only them and
+    // their rig cameras, but a render target's own camera is the scene's active camera during its pass (an object renderer
+    // sets _viewPassId from initRender() to finishRender()). Otherwise, the active camera of such a scene may be a parked
+    // camera that never renders.
+    private _getRenderingCamera(): Nullable<Camera> {
+        const scene = this._scene;
+        const camera = scene.activeCamera;
+        const activeCameras = scene.activeCameras;
+        if (!camera || !activeCameras?.length || scene._viewPassId !== Constants.RENDERPASS_MAIN) {
+            return camera;
+        }
+        return activeCameras.indexOf(camera) >= 0 || (camera.rigParent && activeCameras.indexOf(camera.rigParent) >= 0) ? camera : null;
+    }
+
+    // Fills `out` with the view infos of the active cameras and of the rendering camera, creating the missing ones.
     private _collectActiveViewInfos(frameId: number, stampFrame: boolean, out: ICameraViewInfo[]): void {
         out.length = 0;
         const activeCameras = this._scene.activeCameras;
+        const renderingCamera = this._getRenderingCamera();
         if (activeCameras && activeCameras.length) {
             for (let i = 0; i < activeCameras.length; i++) {
                 this._collectCameraViewInfo(activeCameras[i], frameId, stampFrame, out);
             }
+            if (renderingCamera && activeCameras.indexOf(renderingCamera) < 0) {
+                this._collectCameraViewInfo(renderingCamera, frameId, stampFrame, out);
+            }
         } else {
-            this._collectCameraViewInfo(this._scene.activeCamera, frameId, stampFrame, out);
+            this._collectCameraViewInfo(renderingCamera, frameId, stampFrame, out);
         }
     }
 
@@ -1767,6 +1837,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             gpuAppliedRevision: 0,
             gpuBuffersVersion: 0,
             gpuLastSortFrameId: 0,
+            missingSortPending: false,
         };
         out.push(newViewInfos);
         this._cameraViewInfos.set(cameraId, newViewInfos);
@@ -1921,6 +1992,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             info.splatIndexBufferSet = false;
             info.sortAppliedId = 0;
             info.sortRequestId = 0;
+            info.missingSortPending = false;
             info.mesh.forcedInstanceCount = 0;
         });
     }
@@ -1991,7 +2063,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             return;
         }
         // Readiness polling must progress without a render loop. Once rendered, coalesce mutations at scene pre-render.
-        if ((!this._readyToDisplay || !this._hasRenderedOnce) && !this._scene._isInRenderingMeshEvaluation() && !this._scene.getEngine()._currentRenderTarget) {
+        if ((!this._readyToDisplay || !this._hasRenderedOnce) && this._canRunGpuSortNow()) {
             this._runGpuSort();
         }
     }
@@ -4667,6 +4739,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                     cameraViewInfos.splatIndexBufferSet = true;
                 }
                 cameraViewInfos.sortAppliedId = sortRequestId;
+                cameraViewInfos.missingSortPending = false;
             }
             this._canPostToWorker = true;
             this._readyToDisplay = true;
