@@ -88,7 +88,7 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
      * Note that this is only supported if the "timestamp-query" extension is enabled in the options.
      */
     public get enableGPUTimingMeasurements(): boolean {
-        return this._timestampQuery.enable;
+        return this._timestampQuery?.enable ?? false;
     }
 
     public set enableGPUTimingMeasurements(enable: boolean) {
