@@ -2,6 +2,7 @@
 
 import { InternalTextureSource, InternalTexture } from "../../../Materials/Textures/internalTexture";
 import { Texture } from "../../../Materials/Textures/texture.pure";
+import { RegisterBaseTexturePolynomial } from "../../../Materials/Textures/baseTexture.polynomial.pure";
 import { CreateRadianceImageDataArrayBufferViews, GetEnvInfo, UploadEnvSpherical } from "../../../Misc/environmentTextureTools.pure";
 import { type IWebRequest } from "../../../Misc/interfaces/iWebRequest";
 import { GetExtensionFromUrl } from "../../../Misc/urlTools";
@@ -133,6 +134,7 @@ export function RegisterNativeEngineCubeTexture(): void {
                 texture.baseWidth = info.width;
                 texture.baseHeight = info.width;
 
+                RegisterBaseTexturePolynomial();
                 UploadEnvSpherical(texture, info);
 
                 const specularInfo = info.specular;
@@ -235,6 +237,7 @@ export function RegisterNativeEngineCubeTexture(): void {
                         texture._useSRGBBuffer,
                         (sphericalPolynomial?: ArrayLike<number>) => {
                             if (createPolynomials) {
+                                RegisterBaseTexturePolynomial();
                                 ApplySphericalPolynomialFromNative(texture, sphericalPolynomial);
                             }
                             resolve();
