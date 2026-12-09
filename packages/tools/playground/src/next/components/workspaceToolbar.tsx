@@ -165,9 +165,9 @@ export const CurrentPlaygroundLink: FunctionComponent<WorkspaceIdentityProps> = 
         const { origin } = documentService;
         return origin.kind === "snippet" && origin.legacyFormat ? `#${origin.id}#${origin.revision}` : "";
     }, documentService.onChanged);
-    const snapshot = new URLSearchParams(location.search).get("snapshot");
-    // The legacy bootstrap uses the raw query value as a CDN path.
-    const snapshotQuery = snapshot ? `?snapshot=${snapshot.split("/").map(encodeURIComponent).join("/")}` : "";
+    // The legacy bootstrap uses the raw query value as a CDN path, including literal plus signs.
+    const snapshot = /(?:^\?|&)snapshot=([^&]*)/.exec(location.search)?.[1];
+    const snapshotQuery = snapshot ? `?snapshot=${snapshot}` : "";
 
     return (
         <Link

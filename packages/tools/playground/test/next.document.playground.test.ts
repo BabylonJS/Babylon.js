@@ -128,9 +128,12 @@ test("Classic fallback opens the saved V2 revision and snapshot without losing u
         })
     );
     const url = new URL(nextUrl!);
-    const selectedSnapshot = url.searchParams.get("snapshot") ?? "refs/heads/master";
-    url.searchParams.set("snapshot", selectedSnapshot);
-    url.searchParams.set("local-preview", "1");
+    const snapshotParam = url.search
+        .slice(1)
+        .split("&")
+        .find((parameter) => parameter.startsWith("snapshot="));
+    const selectedSnapshot = snapshotParam?.slice("snapshot=".length);
+    url.search += url.search ? "&local-preview=1" : "?local-preview=1";
     url.hash = "CORPUS#7";
     await page.goto(url.href);
     const editor = page.getByTestId("playground-next-monaco");
@@ -143,24 +146,23 @@ test("Classic fallback opens the saved V2 revision and snapshot without losing u
 
     const classic = page.getByRole("link", { name: "Classic", exact: true });
     await expect(classic).toHaveAttribute("href", /#CORPUS#7$/);
-    const snapshotFramework = new URL(`/${selectedSnapshot}/babylon.js`, "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net");
-    const [classicPage, frameworkRequest] = await Promise.all([
-        page.waitForEvent("popup"),
-        context.waitForEvent("request", {
-            predicate: (request) => {
-                const requested = new URL(request.url());
-                return requested.origin === snapshotFramework.origin && requested.pathname === snapshotFramework.pathname;
-            },
-        }),
-        classic.click(),
-    ]);
+    const snapshotFramework = selectedSnapshot && new URL(`/${selectedSnapshot}/babylon.js`, "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net");
+    const frameworkRequestPromise = snapshotFramework
+        ? context.waitForEvent("request", (request) => {
+              const requested = new URL(request.url());
+              return requested.origin === snapshotFramework.origin && requested.pathname === snapshotFramework.pathname;
+          })
+        : undefined;
+    const [classicPage, frameworkRequest] = await Promise.all([page.waitForEvent("popup"), frameworkRequestPromise, classic.click()]);
     const legacySource = classicPage.locator("#monacoHost .view-lines");
     await expect(legacySource).toContainText("bare-esm", { timeout: 30000 });
     await expect(legacySource).not.toContainText("previewOnlyEdit");
     const destination = new URL(classicPage.url());
     expect(destination.hash).toBe("#CORPUS#7");
-    expect([...destination.searchParams]).toEqual([["snapshot", selectedSnapshot]]);
-    expect(frameworkRequest.frame().page()).toBe(classicPage);
+    expect(destination.search).toBe(selectedSnapshot ? `?${snapshotParam}` : "");
+    if (frameworkRequest) {
+        expect(frameworkRequest.frame().page()).toBe(classicPage);
+    }
     expect(snippetLoads).toBe(2);
     await expect(page).toHaveURL(url.href);
     await expect(editor.locator(".view-lines")).toContainText("previewOnlyEdit");

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { type IToastService } from "shared-ui-components/modularTool/services/toastService";
 
-import { WorkspaceCommandBar } from "../../src/next/components/workspaceToolbar";
+import { CurrentPlaygroundLink, WorkspaceCommandBar } from "../../src/next/components/workspaceToolbar";
 import { type IExecutionSnapshot } from "../../src/next/contracts/runner";
 import { type IDocumentService, type IResolverService, type IRunService } from "../../src/next/contracts/services";
 import { CreateDocumentService } from "../../src/next/document/documentService";
@@ -30,6 +30,22 @@ function CreateWorkspace(availability: WorkspaceAvailability = { run: true, save
 }
 
 describe("Playground next workspace actions", () => {
+    it("forwards only the raw snapshot ref to Classic, preserving literal plus signs", () => {
+        const documentService = MockDocumentServiceDefinition.factory() as IDocumentService;
+        window.history.replaceState(null, "", "/?not-snapshot=ignored&snapshot=refs/heads/feature+fix&local-preview=1");
+        vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+        const container = document.body.appendChild(document.createElement("div"));
+        const root = createRoot(container);
+        try {
+            act(() => root.render(createElement(CurrentPlaygroundLink, { documentService })));
+            expect(container.querySelector("a")?.getAttribute("href")).toMatch(/\?snapshot=refs\/heads\/feature\+fix$/);
+        } finally {
+            act(() => root.unmount());
+            container.remove();
+            vi.unstubAllGlobals();
+        }
+    });
+
     it("does not save or run with unavailable services, even through the shortcuts", async () => {
         const { actions, documentService, resolverService } = CreateWorkspace({ run: false, save: false });
         const save = vi.spyOn(documentService, "saveAsync");
