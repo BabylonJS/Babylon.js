@@ -113,6 +113,7 @@ export interface IExportOptions {
 
     /**
      * The interval in seconds between samples when baking animation curves. Defaults to 1 / 60.
+     * Increase this interval if baking would exceed the sample budget for the export.
      */
     animationSampleRate?: number;
 
