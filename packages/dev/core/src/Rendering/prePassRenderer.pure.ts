@@ -460,7 +460,29 @@ export class PrePassRenderer {
     // companion render pass IDs used when the scene prepass is suspended for a camera, keyed by the camera's base render pass ID,
     // so cameras sharing an output with different prepass modes keep separate draw wrappers while registering and drawing instances on one pass ID
     private readonly _suspendedRenderPassIds = new Map<number, number>();
+    private readonly _baseRenderPassIds = new Map<number, number>();
     private _releaseRenderPassObserver: Nullable<Observer<number>> = null;
+
+    /**
+     * @internal
+     * Gets the base render pass ID for a pass ID (mapping a suspended-prepass companion pass ID back to its base pass ID
+     * for material override lookups while keeping the companion pass ID as the shader-variant/draw-wrapper key).
+     * @param passId the effective render pass ID
+     * @returns the base render pass ID, or passId itself if it is not a companion pass ID
+     */
+    public _getBaseRenderPassId(passId: number): number {
+        return this._baseRenderPassIds.get(passId) ?? passId;
+    }
+
+    /**
+     * @internal
+     * Gets the suspended-prepass companion render pass ID allocated for a base render pass ID, if any.
+     * @param basePassId the camera's base render pass ID
+     * @returns the companion render pass ID, or undefined if none has been allocated
+     */
+    public _getSuspendedRenderPassId(basePassId: number): number | undefined {
+        return this._suspendedRenderPassIds.get(basePassId);
+    }
 
     /**
      * @internal
@@ -479,10 +501,12 @@ export class PrePassRenderer {
         if (suspendedPassId === undefined) {
             suspendedPassId = this._engine.createRenderPassId(`${this._engine._renderPassNames[basePassId] ?? basePassId} (prepass suspended)`);
             this._suspendedRenderPassIds.set(basePassId, suspendedPassId);
+            this._baseRenderPassIds.set(suspendedPassId, basePassId);
             this._releaseRenderPassObserver ??= (this._engine._onReleaseRenderPassObservable ??= new Observable<number>()).add((releasedId) => {
                 const companion = this._suspendedRenderPassIds.get(releasedId);
                 if (companion !== undefined) {
                     this._suspendedRenderPassIds.delete(releasedId);
+                    this._baseRenderPassIds.delete(companion);
                     this._engine.releaseRenderPassId(companion);
                 }
             });
@@ -1382,18 +1406,16 @@ export class PrePassRenderer {
     }
 
     /**
-     * Refreshes the prepass only if an update is needed, preserving the inherited camera prepared for the frame so mid-frame
-     * helpers (such as multiview post-processing) do not re-evaluate camera-inheriting scene render targets against the currently
-     * active camera.
+     * Refreshes the prepass only if dirty/stale or if the scene-camera selection changed since the frame was prepared,
+     * preserving the inherited camera prepared for the frame so mid-frame helpers (such as multiview post-processing)
+     * do not re-evaluate camera-inheriting scene render targets against the currently active camera.
      * @internal
      */
     public _updateIfNeededForFrame(): void {
-        if (this._needsUpdate) {
-            const camera = this._getCameraForUpdate();
-            const inheritedCamera =
-                this._inheritedCameraForUpdate && !this._inheritedCameraForUpdate.isDisposed() ? this._inheritedCameraForUpdate : this._scene.activeCamera || camera;
-            this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras);
-        }
+        const camera = this._getCameraForUpdate();
+        const inheritedCamera =
+            this._inheritedCameraForUpdate && !this._inheritedCameraForUpdate.isDisposed() ? this._inheritedCameraForUpdate : this._scene.activeCamera || camera;
+        this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras);
     }
 
     /**
@@ -1885,6 +1907,7 @@ export class PrePassRenderer {
             this._engine.releaseRenderPassId(suspendedPassId);
         }
         this._suspendedRenderPassIds.clear();
+        this._baseRenderPassIds.clear();
         for (let i = this.renderTargets.length - 1; i >= 0; i--) {
             this.renderTargets[i].dispose();
         }

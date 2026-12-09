@@ -22,7 +22,7 @@ import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/
 import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { type Nullable } from "core/types";
 import { Scene } from "core/scene";
-import "core/Materials/standardMaterial";
+import { StandardMaterial } from "core/Materials/standardMaterial";
 
 import "core/Engines/Extensions/engine.multiview";
 import "core/Engines/Extensions/engine.multiRender";
@@ -1208,6 +1208,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             const sourceMesh = CreateBox("instancedBox", { size: 1 }, scene) as any;
             sourceMesh.position.set(0, 0, 3);
             sourceMesh._instanceDataStorage.useMonoDataStorageRenderPass = false;
+            const baseMaterial = new StandardMaterial("baseMat", scene);
+            const overrideMaterial = new StandardMaterial("outputOverrideMat", scene);
+            sourceMesh.material = baseMaterial;
+            output.setMaterialForRendering(sourceMesh, overrideMaterial);
             const instance = sourceMesh.createInstance("boxInstance");
             instance.position.set(1, 0, 3);
 
@@ -1230,6 +1234,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
                 registerPassId: number | undefined;
                 passId: number;
                 target: unknown;
+                boundMaterial: unknown;
                 prePassDefines: boolean | undefined;
                 multiTarget: boolean | undefined;
                 prePassAttachments: boolean;
@@ -1250,6 +1255,20 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
                     currentRecord.prePassAttachments = true;
                 }
             });
+            const origOverrideBind = overrideMaterial.bindForSubMesh;
+            vi.spyOn(overrideMaterial, "bindForSubMesh").mockImplementation(function (this: any, ...args: any[]) {
+                if (currentRecord && args[1] === sourceMesh) {
+                    currentRecord.boundMaterial = overrideMaterial;
+                }
+                return origOverrideBind.apply(this, args);
+            });
+            const origBaseBind = baseMaterial.bindForSubMesh;
+            vi.spyOn(baseMaterial, "bindForSubMesh").mockImplementation(function (this: any, ...args: any[]) {
+                if (currentRecord && args[1] === sourceMesh) {
+                    currentRecord.boundMaterial = baseMaterial;
+                }
+                return origBaseBind.apply(this, args);
+            });
             const origRenderWithInstances = sourceMesh._renderWithInstances;
             vi.spyOn(sourceMesh, "_renderWithInstances").mockImplementation(function (this: any, ...args: any[]) {
                 if (currentRecord) {
@@ -1266,6 +1285,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
                     registerPassId: lastRegisterPassId.get(cam.name),
                     passId: engine.currentRenderPassId,
                     target: engine._currentRenderTarget,
+                    boundMaterial: undefined,
                     prePassDefines: undefined,
                     multiTarget: undefined,
                     prePassAttachments: false,
@@ -1294,6 +1314,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             for (const draw of withPrePassDraws) {
                 expect(draw.target).toBe(prePassSceneTarget);
                 expect(draw.registerPassId).toBe(draw.passId);
+                expect(draw.boundMaterial).toBe(overrideMaterial);
                 expect(draw.prePassDefines).toBe(true);
                 expect(draw.multiTarget).toBe(true);
                 expect(draw.prePassAttachments).toBe(true);
@@ -1302,6 +1323,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             for (const draw of bypassDraws) {
                 expect(draw.target).toBe(output.renderTarget);
                 expect(draw.registerPassId).toBe(draw.passId);
+                expect(draw.boundMaterial).toBe(overrideMaterial);
                 expect(draw.prePassDefines).toBe(false);
                 expect(draw.multiTarget).toBe(false);
                 expect(draw.prePassAttachments).toBe(false);
@@ -1369,6 +1391,68 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             scene.render();
             expect(updateSpy).not.toHaveBeenCalled();
             expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).not.toBe(-1);
+
+            inheritingRtt.dispose();
+        });
+
+        it("revalidates the prepared scene camera when onAfterRenderTargetsRenderObservable replaces activeCameras with a multiview prepass camera while preserving the frame inherited RTT camera", async () => {
+            const plainA = new FreeCamera("plainA", new Vector3(0, 0, -5), scene);
+            const multiviewB = createHead();
+            const prePassRenderer = scene.enablePrePassRenderer()!;
+            const ssaoLikePass = new PassPostProcess("ssaoNormals", 1, multiviewB);
+            ssaoLikePass._prePassEffectConfiguration = {
+                name: "ssaoLikeNormals",
+                texturesRequired: [Constants.PREPASS_DEPTH_TEXTURE_TYPE, Constants.PREPASS_NORMAL_TEXTURE_TYPE],
+                enabled: true,
+            };
+            addEyes(multiviewB);
+            renderMultiview(multiviewB);
+
+            const spectator = new FreeCamera("spectatorRttOwner", new Vector3(0, 0, -5), scene);
+            const spectatorPass = new PassPostProcess("spectatorVelocity", 1, spectator);
+            spectatorPass._prePassEffectConfiguration = {
+                name: "spectatorVelocity",
+                texturesRequired: [Constants.PREPASS_VELOCITY_TEXTURE_TYPE],
+                enabled: true,
+            };
+            const inheritingRtt = new RenderTargetTexture("lateSwitchInheritingRtt", 64, scene, false);
+            inheritingRtt.useCameraPostProcesses = true;
+            inheritingRtt.renderList = scene.meshes;
+            scene.customRenderTargets.push(inheritingRtt);
+
+            // Warm up with [plainA, multiviewB, spectator] so plainA determines the scene prepass (no normals),
+            // spectator is left active for the inheriting RTT (velocity), and _needsUpdate is false.
+            scene.activeCameras = [plainA, multiviewB, spectator];
+            await renderFrames(3);
+            expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).toBe(-1);
+            expect(prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE)).not.toBe(-1);
+
+            // On the next frame, after prepass setup completes for [plainA, multiviewB, spectator],
+            // onAfterRenderTargetsRenderObservable replaces activeCameras with [multiviewB].
+            let switched = false;
+            let normalIndexWhenBPrepared = -1;
+            let velocityIndexWhenBPrepared = -1;
+            const switchObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {
+                if (!switched && !scene._intermediateRendering) {
+                    switched = true;
+                    scene.activeCameras = [multiviewB];
+                }
+            });
+            const drawObserver = scene.onBeforeDrawPhaseObservable.add(() => {
+                if (switched && scene.activeCamera === multiviewB) {
+                    normalIndexWhenBPrepared = prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE);
+                    velocityIndexWhenBPrepared = prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE);
+                }
+            });
+
+            scene.render();
+            scene.onAfterRenderTargetsRenderObservable.remove(switchObserver);
+            scene.onBeforeDrawPhaseObservable.remove(drawObserver);
+
+            expect(switched).toBe(true);
+            // multiviewB must have its normal attachment prepared on the same frame AND preserve the frame's inherited RTT velocity attachment.
+            expect(normalIndexWhenBPrepared).not.toBe(-1);
+            expect(velocityIndexWhenBPrepared).not.toBe(-1);
 
             inheritingRtt.dispose();
         });

@@ -817,7 +817,16 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @returns material used for the render pass. If no specific material is used for this render pass, undefined is returned (meaning mesh.material is used for this pass)
      */
     public getMaterialForRenderPass(renderPassId: number): Material | undefined {
-        return this._internalAbstractMeshDataInfo._materialForRenderPass?.[renderPassId];
+        const materialForRenderPass = this._internalAbstractMeshDataInfo._materialForRenderPass;
+        if (!materialForRenderPass) {
+            return undefined;
+        }
+        const material = materialForRenderPass[renderPassId];
+        if (material !== undefined) {
+            return material;
+        }
+        const basePassId = this.getScene().prePassRenderer?._getBaseRenderPassId?.(renderPassId);
+        return basePassId !== undefined && basePassId !== renderPassId ? materialForRenderPass[basePassId] : undefined;
     }
 
     /**
@@ -827,6 +836,10 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public setMaterialForRenderPass(renderPassId: number, material?: Material): void {
         this.resetDrawCache(renderPassId);
+        const companionPassId = this.getScene().prePassRenderer?._getSuspendedRenderPassId?.(renderPassId);
+        if (companionPassId !== undefined) {
+            this.resetDrawCache(companionPassId);
+        }
         if (!this._internalAbstractMeshDataInfo._materialForRenderPass) {
             this._internalAbstractMeshDataInfo._materialForRenderPass = [];
         }
@@ -863,12 +876,16 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         const materialForRenderPass = this._internalAbstractMeshDataInfo._materialForRenderPass;
         if (materialForRenderPass) {
+            const prePassRenderer = this.getScene().prePassRenderer;
             // The array is indexed by render pass id and keeps its length when an override is removed: only the passes with a draw
-            // wrapper matter
-            const passCount = Math.min(drawWrappers.length, materialForRenderPass.length);
-            for (let passId = 0; passId < passCount; passId++) {
-                const passMaterial = materialForRenderPass[passId];
-                if (passMaterial && drawWrappers[passId] && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
+            // wrapper matter (resolving any suspended-prepass companion pass back to its base pass for override lookup).
+            for (let passId = 0; passId < drawWrappers.length; passId++) {
+                if (!drawWrappers[passId]) {
+                    continue;
+                }
+                const materialPassId = prePassRenderer?._getBaseRenderPassId?.(passId) ?? passId;
+                const passMaterial = materialForRenderPass[materialPassId];
+                if (passMaterial && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
                     return true;
                 }
             }
