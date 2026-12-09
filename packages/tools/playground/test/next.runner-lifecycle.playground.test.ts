@@ -14,6 +14,7 @@ const Snapshot: IExecutionSnapshot = {
     entry: "index.js",
     modules: {
         "index.js": `import { count } from "./nested/a.js"; import { base } from "fixture-package";
+            document.body.dataset.assetUrl = new URL("textures/test.png", document.baseURI).href;
             export const result = count() + base + (await import("./nested/lazy.js")).extra;
             export function delta() { return 2; }`,
         "nested/a.js": `import { delta } from "../index.js"; export const count = () => delta();`,
