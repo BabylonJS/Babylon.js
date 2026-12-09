@@ -20,6 +20,7 @@ export class BaseSlider extends Control {
     private _isThumbClamped = false;
     protected _displayThumb = true;
     private _step = 0;
+    private _snapDecimals = -1; // cached; -1 = unset
 
     private _lastPointerDownId = -1;
 
@@ -63,6 +64,7 @@ export class BaseSlider extends Control {
         }
 
         this._step = value;
+        this._snapDecimals = -1;
         this._markAsDirty();
     }
 
@@ -120,6 +122,7 @@ export class BaseSlider extends Control {
         }
 
         this._minimum = value;
+        this._snapDecimals = -1;
         this._markAsDirty();
 
         this.value = Math.max(Math.min(this.value, this._maximum), this._minimum);
@@ -299,26 +302,48 @@ export class BaseSlider extends Control {
     }
 
     /**
-     * Snaps a value to the step grid, which starts at minimum (minimum, minimum + step, ...),
-     * and removes the floating-point noise of the multiplication (e.g. 3 * 0.1 = 0.30000000000000004)
+     * Snaps a value to the step grid that starts at minimum (minimum, minimum + step, ...),
+     * and removes float noise from the multiplication (e.g. 3 * 0.1 = 0.30000000000000004).
+     * The endpoints minimum and maximum are always reachable regardless of step size.
      * @param value defines the value to snap
      * @returns the snapped value
      */
     private _snapToStep(value: number): number {
-        const snapped = this._minimum + Math.round((value - this._minimum) / this._step) * this._step;
-        const decimals = Math.max(BaseSlider._CountDecimals(this._step), BaseSlider._CountDecimals(this._minimum));
-        return decimals > 0 ? parseFloat(snapped.toFixed(Math.min(decimals, 100))) : snapped;
+        // Let the pointer reach both ends even when the range is not a multiple of step.
+        if (value >= this._maximum) return this._maximum;
+        if (value <= this._minimum) return this._minimum;
+
+        // Add Number.EPSILON to restore the upward tie-break that was present in the
+        // original Math.round(value / step) formula. Without it, (value - min) / step
+        // can underestimate an exact midpoint by 1 ULP and round down instead of up.
+        const index = Math.round((value - this._minimum) / this._step + Number.EPSILON);
+        const snapped = this._minimum + index * this._step;
+
+        if (this._snapDecimals === -1) {
+            const sd = BaseSlider._CountDecimals(this._step);
+            const md = BaseSlider._CountDecimals(this._minimum);
+            // -1 from _CountDecimals means precision exceeds float64 toFixed range; skip cleanup.
+            this._snapDecimals = sd < 0 || md < 0 ? -2 : Math.max(sd, md);
+        }
+        return this._snapDecimals > 0 ? parseFloat(snapped.toFixed(this._snapDecimals)) : snapped;
     }
 
+    /**
+     * Returns the number of decimal places needed to represent value exactly (0-20),
+     * or -1 when the value needs more than 20 decimal places (e.g. 1e-21).
+     */
     private static _CountDecimals(value: number): number {
-        if (!isFinite(value)) {
+        if (!isFinite(value) || value === 0) {
             return 0;
         }
         let decimals = 0;
         let scale = 1;
-        while (Math.round(value * scale) / scale !== value && decimals < 20) {
+        while (Math.round(value * scale) / scale !== value) {
             scale *= 10;
             decimals++;
+            if (decimals > 20) {
+                return -1; // precision exceeds the toFixed range
+            }
         }
         return decimals;
     }

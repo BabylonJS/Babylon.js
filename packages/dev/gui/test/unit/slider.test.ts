@@ -39,4 +39,31 @@ describe("Slider step", () => {
         expect(dragTo(slider, 12)).toBe(10);
         expect(dragTo(slider, 13)).toBe(15);
     });
+
+    it("maximum is reachable when the range is not a multiple of step", () => {
+        // Grid: 3, 8 (next would be 13, beyond maximum=10).
+        // The far end of the track should select maximum (10), not 8.
+        const slider = createSlider(3, 10, 5);
+
+        expect(dragTo(slider, 100)).toBe(10);
+        expect(dragTo(slider, 0)).toBe(3);
+    });
+
+    it("rounds midpoint upward for decimal steps (tie-break direction)", () => {
+        // x=15 on a 100px track with min=0.1, max=1.1, step=0.1 puts the pointer
+        // exactly halfway between 0.2 and 0.3. The result must be 0.3 (round-half-up).
+        const slider = createSlider(0.1, 1.1, 0.1);
+
+        expect(dragTo(slider, 15)).toBe(0.3);
+        expect(dragTo(slider, 14)).toBe(0.2);
+        expect(dragTo(slider, 16)).toBe(0.3);
+    });
+
+    it("preserves a subnormal step without collapsing to minimum", () => {
+        // With step = 1e-21 the grid needs 21 decimal places, beyond toFixed(20).
+        // The cleaned value must be 2e-21, not 0.
+        const slider = createSlider(0, 4e-21, 1e-21);
+
+        expect(dragTo(slider, 50)).toBe(2e-21);
+    });
 });
