@@ -405,6 +405,26 @@ export abstract class AbstractEngine {
     public abstract areAllEffectsReady(): boolean;
 
     /**
+     * Same as areAllEffectsReady, leaving some effects out. Engines that do not track readiness effect by effect keep them in.
+     * @internal
+     */
+    public _areAllEffectsReadyExcept(_ignoredEffects: ReadonlySet<Effect>): boolean {
+        return this.areAllEffectsReady();
+    }
+
+    /**
+     * Runs the action and returns the effects that it created.
+     * @param action the function to run
+     * @returns the effects that were not compiled before the action
+     * @internal
+     */
+    public _collectCreatedEffects(action: () => void): Effect[] {
+        const before = new Set(Object.values(this._compiledEffects));
+        action();
+        return Object.values(this._compiledEffects).filter((effect) => !before.has(effect));
+    }
+
+    /**
      * @internal
      */
     public abstract _executeWhenRenderingStateIsCompiled(pipelineContext: IPipelineContext, action: () => void): void;

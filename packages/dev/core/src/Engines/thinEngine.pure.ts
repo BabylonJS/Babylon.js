@@ -533,6 +533,13 @@ export class ThinEngine extends AbstractEngine {
     }
 
     /**
+     * @internal
+     */
+    public override _areAllEffectsReadyExcept(ignoredEffects: ReadonlySet<Effect>): boolean {
+        return this.areAllEffectsReady() || Object.values(this._compiledEffects).every((effect) => ignoredEffects.has(effect) || effect.isReady());
+    }
+
+    /**
      * Gets a boolean indicating if all created effects are ready
      * @returns true if all effects are ready
      */

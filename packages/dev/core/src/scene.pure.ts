@@ -128,6 +128,9 @@ export interface IDisposable {
 // Defining Temps for the file to avoid misuse of shared TmpVectors
 const TempVect1 = /*#__PURE__*/ new Vector4();
 const TempVect2 = /*#__PURE__*/ new Vector4();
+// Observer masks of the waiters added by executeWhenReady in onReadyObservable. The observers added directly keep the default mask
+const OrdinaryWaiterMask = 1 << 29;
+const RenderTargetsWaiterMask = 1 << 30;
 
 /** Interface defining initialization parameters for Scene class */
 // eslint-disable-next-line @typescript-eslint/naming-convention
@@ -2577,6 +2580,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * This function will check if the scene can be rendered (textures are loaded, shaders are compiled)
      * Delay loaded resources are not taking in account
      * @param checkRenderTargets true to also check that the meshes rendered as part of a render target are ready (default: true)
+     * executeWhenReady and whenReadyAsync poll this with false and probe the render targets separately, unless isReady is overridden: then a wait on the render targets calls isReady(true).
      * @returns true if all required resources are ready
      */
     public isReady(checkRenderTargets = true): boolean {
@@ -2608,7 +2612,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Meshes
-        if (checkRenderTargets) {
+        const collectRenderTargets = checkRenderTargets || this._shouldCollectMaterialRenderTargets;
+        if (collectRenderTargets) {
             this._processedMaterials.reset();
             this._materialsRenderTargets.reset();
         }
@@ -2639,7 +2644,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
             }
 
-            if (!checkRenderTargets) {
+            if (!collectRenderTargets) {
                 continue;
             }
 
@@ -2669,20 +2674,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Render targets
-        if (checkRenderTargets) {
-            for (index = 0; index < this._materialsRenderTargets.length; ++index) {
-                const rtt = this._materialsRenderTargets.data[index];
-                if (!rtt.isReadyForRendering()) {
-                    isReady = false;
-                }
-            }
-
-            for (index = 0; index < this.customRenderTargets.length; ++index) {
-                const rtt = this.customRenderTargets[index];
-                if (!rtt.isReadyForRendering()) {
-                    isReady = false;
-                }
-            }
+        if (checkRenderTargets && !this._probeRenderTargets()) {
+            isReady = false;
         }
 
         // Geometries
@@ -2749,7 +2742,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Effects
-        if (!engine.areAllEffectsReady()) {
+        // The poll of a pending wait leaves out the effects that the render target probes created
+        const ignoredEffects = this._isPollingReadiness && !checkRenderTargets && this._renderTargetEffects.size ? this._renderTargetEffects : null;
+        if (!(ignoredEffects ? engine._areAllEffectsReadyExcept(ignoredEffects) : engine.areAllEffectsReady())) {
             isReady = false;
         }
 
@@ -2846,6 +2841,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         if (wasLoading && !this.isLoading) {
             this.onDataLoadedObservable.notifyObservers(this);
+            this._restartFastReadyChecks();
         }
     }
 
@@ -2892,13 +2888,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @param checkRenderTargets true to also check that the meshes rendered as part of a render target are ready (default: false)
      */
     public executeWhenReady(func: () => void, checkRenderTargets = false): void {
-        this.onReadyObservable.addOnce(func);
+        // The waiters are kept in onReadyObservable under their own mask, so that removeCallback and clear reach them like any other observer
+        this.onReadyObservable.add(func, checkRenderTargets ? RenderTargetsWaiterMask : OrdinaryWaiterMask, undefined, undefined, true);
 
         if (this._executeWhenReadyTimeoutId !== null) {
+            // The wait that is already running polls for every waiter
             return;
         }
 
-        this._checkIsReady(checkRenderTargets);
+        this._checkIsReady();
     }
 
     /**
@@ -2925,9 +2923,68 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public onReadyTimeoutDuration = 2 * 60 * 1000; // 2 minutes by default
 
     private _timeoutChecksStartTime: number = 0;
+    private _fastReadyChecksStartTime: number = 0;
+    private _readyCheckDueTime: number = 0;
+    private _renderTargetEffects = new Set<Effect>();
+    private _shouldCollectMaterialRenderTargets = false;
+    private _isPollingReadiness = false;
+    private _isRecordingRenderTargetEffects = false;
+
+    // Probes the custom render targets and those of the materials collected by the last isReady call that looked for them
+    private _probeRenderTargets(): boolean {
+        if (!this._isRecordingRenderTargetEffects) {
+            return this._areProbedRenderTargetsReady();
+        }
+
+        let isReady = false;
+        for (const effect of this.getEngine()._collectCreatedEffects(() => (isReady = this._areProbedRenderTargetsReady()))) {
+            this._renderTargetEffects.add(effect);
+        }
+
+        return isReady;
+    }
+
+    private _areProbedRenderTargetsReady(): boolean {
+        let isReady = true;
+
+        for (let index = 0; index < this._materialsRenderTargets.length; ++index) {
+            if (!this._materialsRenderTargets.data[index].isReadyForRendering()) {
+                isReady = false;
+            }
+        }
+
+        for (let index = 0; index < this.customRenderTargets.length; ++index) {
+            if (!this.customRenderTargets[index].isReadyForRendering()) {
+                isReady = false;
+            }
+        }
+
+        return isReady;
+    }
+
+    // Runs the check of a wait on the render targets, and records the effects that its render target probes create.
+    // The ordinary check of the poll has to run first, so that the effects it creates are never recorded.
+    private _areRenderTargetsReady(check: () => boolean): boolean {
+        const engine = this.getEngine();
+        const currentRenderPassId = engine.currentRenderPassId;
+        const wasRecording = this._isRecordingRenderTargetEffects;
+        engine.currentRenderPassId = this.activeCamera?.renderPassId ?? currentRenderPassId;
+        this._isRecordingRenderTargetEffects = true;
+
+        try {
+            return check();
+        } finally {
+            this._isRecordingRenderTargetEffects = wasRecording;
+            engine.currentRenderPassId = currentRenderPassId;
+        }
+    }
 
     private _clearReadynessChecksData() {
+        if (this._executeWhenReadyTimeoutId !== null) {
+            clearTimeout(this._executeWhenReadyTimeoutId);
+        }
         this._timeoutChecksStartTime = 0;
+        this._renderTargetEffects.clear();
         this.onReadyTimeoutObservable.clear();
 
         this.onReadyObservable.clear();
@@ -2937,25 +2994,91 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /**
      * @internal
      */
-    public _checkIsReady(checkRenderTargets = false) {
+    public _checkIsReady() {
         this._registerTransientComponents();
 
         // Starts counting time from the first check for timeout purposes
         if (this._timeoutChecksStartTime === 0) {
             this._timeoutChecksStartTime = PrecisionDate.Now;
-        }
-        // Check for timeout
-        else if (this.onReadyTimeoutDuration > 0 && PrecisionDate.Now - this._timeoutChecksStartTime > this.onReadyTimeoutDuration) {
-            this.onReadyTimeoutObservable.notifyObservers(this);
-            this._clearReadynessChecksData();
-            return;
+            this._fastReadyChecksStartTime = this._timeoutChecksStartTime;
         }
 
-        // Check for readyness
-        if (this.isReady(checkRenderTargets)) {
-            this.onReadyObservable.notifyObservers(this);
-            this._clearReadynessChecksData();
-            return;
+        // Check for readyness, before the timeout so that a scene which became ready within the deadline is never reported as timed out by a late timer.
+        // The ordinary and the render targets readiness are collected in the same poll, so that a render target that only starts to initialize when it is first
+        // probed is not held back by an ordinary check that still fails. A waiter that joins while a check is running is only served by a check that starts after it joined.
+        const observers = this._getObservers(() => true);
+        const known = new Set(observers);
+        const timeoutObservers = this.onReadyTimeoutObservable.observers.slice();
+        const renderTargetsWaiting = observers.some((observer) => observer.mask === RenderTargetsWaiterMask);
+        let ordinaryReady: boolean;
+        let renderTargetsReady = false;
+        if (this.isReady !== Scene.prototype.isReady) {
+            // An isReady override decides on its own what each argument means, so a wait on the render targets keeps asking isReady(true) for it
+            this._isPollingReadiness = true;
+            try {
+                ordinaryReady = this.isReady(false);
+            } finally {
+                this._isPollingReadiness = false;
+            }
+            if (renderTargetsWaiting) {
+                renderTargetsReady = this._areRenderTargetsReady(() => this.isReady(true));
+                ordinaryReady ||= renderTargetsReady;
+            }
+        } else {
+            // The ordinary check also collects the render targets of the ready meshes when they are going to be probed
+            this._shouldCollectMaterialRenderTargets = renderTargetsWaiting;
+            this._isPollingReadiness = true;
+            try {
+                ordinaryReady = this.isReady(false);
+            } finally {
+                this._shouldCollectMaterialRenderTargets = false;
+                this._isPollingReadiness = false;
+            }
+            if (renderTargetsWaiting) {
+                // Probed even when the rest of the scene is not ready, so that the render targets can start to initialize
+                const targetsReady = this._areRenderTargetsReady(() => this._probeRenderTargets());
+                renderTargetsReady = targetsReady && ordinaryReady && this.getEngine().areAllEffectsReady();
+            }
+        }
+
+        if (ordinaryReady) {
+            // One ordered set of callbacks: the waiters follow their own check, and the observers added to onReadyObservable follow the strictest one
+            const eligible = observers.filter((observer) => {
+                if (observer.mask === RenderTargetsWaiterMask) {
+                    return renderTargetsReady;
+                }
+                return observer.mask === OrdinaryWaiterMask || !renderTargetsWaiting ? ordinaryReady : renderTargetsReady;
+            });
+            const skipper = this._notifyReadyObservers(eligible);
+
+            // If the callbacks cancelled the last wait on the render targets, the observers added directly only need the ordinary check
+            if (renderTargetsWaiting && !renderTargetsReady && !this._isDisposed) {
+                const remaining = this._getObservers((observer) => known.has(observer));
+                if (!remaining.some((observer) => observer.mask === RenderTargetsWaiterMask)) {
+                    const direct = remaining.filter((observer) => observer.mask !== OrdinaryWaiterMask);
+                    // The direct observers listed after a callback that set skipNextObservers are served without being called
+                    const end = skipper ? observers.indexOf(skipper) : observers.length;
+                    this._notifyReadyObservers(direct.filter((observer) => observers.indexOf(observer) < end));
+                    for (const observer of direct) {
+                        this.onReadyObservable.remove(observer);
+                    }
+                    eligible.push(...direct);
+                }
+            }
+
+            if (!this._isDisposed) {
+                const served = new Set(eligible);
+                const stillWaiting = this._getObservers((observer) => !served.has(observer));
+                if (!stillWaiting.some((observer) => known.has(observer))) {
+                    if (stillWaiting.length === 0) {
+                        this._clearReadynessChecksData();
+                        return;
+                    }
+                    // The callbacks started another wait while the last one was completing: it gets a deadline and checks of its own
+                    this._startReadyWaitOfNewObservers(timeoutObservers);
+                    return;
+                }
+            }
         }
 
         // Clean up if the scene was disposed in the meantime
@@ -2964,11 +3087,123 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
+        // Check for timeout
+        const elapsed = PrecisionDate.Now - this._timeoutChecksStartTime;
+        if (this.onReadyTimeoutDuration > 0 && elapsed >= this.onReadyTimeoutDuration) {
+            this._notifyTimeoutObservers(timeoutObservers);
+            // The waits that were pending are dropped, but not the ones that callbacks of this poll requested: they get a deadline and checks of their own
+            if (this._getObservers((observer) => !known.has(observer)).length > 0) {
+                for (const observer of observers) {
+                    this.onReadyObservable.remove(observer);
+                }
+                this._startReadyWaitOfNewObservers(timeoutObservers);
+                return;
+            }
+            this._clearReadynessChecksData();
+            return;
+        }
+
+        this._scheduleReadyCheck(elapsed);
+    }
+
+    // The observers that are still waiting: an observer that was removed is only taken out of the list later
+    private _getObservers(filter: (observer: Observer<Scene>) => boolean) {
+        return this.onReadyObservable.observers.filter((observer) => !observer._willBeUnregistered && filter(observer));
+    }
+
+    // Returns the observer that set skipNextObservers, if one did
+    private _notifyReadyObservers(observers: Observer<Scene>[]): Nullable<Observer<Scene>> {
+        let skipper: Nullable<Observer<Scene>> = null;
+        // The observers are called through an Observable, to keep its notification contract (mask, scope, last return value, skipNextObservers)
+        const notification = new Observable<Scene>();
+        for (const observer of observers) {
+            notification.add((scene, state) => {
+                // An observer that an earlier callback removed, or cleared, is not called any more
+                if (observer._willBeUnregistered || !this.onReadyObservable.observers.includes(observer) || this._isDisposed) {
+                    return state.lastReturnValue;
+                }
+                // Take the observer out before calling it, so that a wait registered by its callback never calls it again
+                this.onReadyObservable.remove(observer);
+                const result = observer.callback.apply(observer.scope, [scene, state]);
+                if (state.skipNextObservers) {
+                    skipper = observer;
+                }
+                return result;
+            }, observer.mask);
+        }
+        notification.notifyObservers(this);
+
+        // The observers that were served but suppressed by skipNextObservers are served too
+        for (const observer of observers) {
+            if (this.onReadyObservable.observers.includes(observer)) {
+                this.onReadyObservable.remove(observer);
+            }
+        }
+
+        return skipper;
+    }
+
+    // An observer added since the poll started belongs to the next wait, so only the given ones are called
+    private _notifyTimeoutObservers(observers: Observer<Scene>[]) {
+        const notification = new Observable<Scene>();
+        for (const observer of observers) {
+            notification.add((scene, state) => {
+                if (observer._willBeUnregistered || !this.onReadyTimeoutObservable.observers.includes(observer)) {
+                    return state.lastReturnValue;
+                }
+                if (observer.unregisterOnNextCall) {
+                    this.onReadyTimeoutObservable.remove(observer);
+                }
+                return observer.callback.apply(observer.scope, [scene, state]);
+            }, observer.mask);
+        }
+        notification.notifyObservers(this);
+    }
+
+    // Starts the wait of the observers that joined while a poll was running, with a deadline and a fast polling window of their own
+    private _startReadyWaitOfNewObservers(finishedWaitTimeoutObservers: Observer<Scene>[]) {
+        // The timeout observers of the wait that just ended are not kept for the new one, as when a wait starts after the previous one was cleared
+        for (const observer of finishedWaitTimeoutObservers) {
+            this.onReadyTimeoutObservable.remove(observer);
+        }
+        this._timeoutChecksStartTime = PrecisionDate.Now;
+        this._fastReadyChecksStartTime = this._timeoutChecksStartTime;
+        this._scheduleReadyCheck(0);
+    }
+
+    private _scheduleReadyCheck(elapsed: number, keepEarlierCheck = false) {
+        // Materials and effects are usually ready within a few checks: retry every 16 ms at first, then every 100 ms to limit the cost of isReady() on large scenes
+        let retryDelay = PrecisionDate.Now - this._fastReadyChecksStartTime < 1000 ? 16 : 100;
+        if (this.onReadyTimeoutDuration > 0) {
+            // Do not step over the deadline: the last check has to run at it
+            retryDelay = Math.max(1, Math.min(retryDelay, this.onReadyTimeoutDuration - elapsed));
+        }
+
+        const dueTime = PrecisionDate.Now + retryDelay;
+        if (this._executeWhenReadyTimeoutId !== null) {
+            if (keepEarlierCheck && this._readyCheckDueTime <= dueTime) {
+                return;
+            }
+            // Only one retry may be pending: a restart can run while the check that is delivering a timer is still going
+            clearTimeout(this._executeWhenReadyTimeoutId);
+        }
+        this._readyCheckDueTime = dueTime;
         this._executeWhenReadyTimeoutId = setTimeout(() => {
             // Ensure materials effects are checked outside render loops
             this.incrementRenderId();
-            this._checkIsReady(checkRenderTargets);
-        }, 100);
+            this._checkIsReady();
+        }, retryDelay);
+    }
+
+    // Starts a new fast polling window, without touching the timeout, when a wait that began during a load has to catch up with it
+    private _restartFastReadyChecks() {
+        if (this._executeWhenReadyTimeoutId === null) {
+            return;
+        }
+
+        this._fastReadyChecksStartTime = PrecisionDate.Now;
+        // A check that is already due sooner stays where it is: moving it back at every load would starve the wait while short loads keep finishing
+        this._scheduleReadyCheck(this._fastReadyChecksStartTime - this._timeoutChecksStartTime, true);
     }
 
     /**
@@ -6642,7 +6877,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onBeforeCameraRenderObservable.clear();
         this.onAfterCameraRenderObservable.clear();
         this.onAfterRenderCameraObservable.clear();
-        this.onReadyObservable.clear();
+        this._clearReadynessChecksData();
         this.onNewCameraAddedObservable.clear();
         this.onCameraRemovedObservable.clear();
         this.onNewLightAddedObservable.clear();
