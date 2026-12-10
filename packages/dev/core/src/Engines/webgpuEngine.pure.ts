@@ -3736,7 +3736,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
         };
 
-        return this.createCubeTexture(
+        const texture = this.createCubeTexture(
             rootUrl,
             scene,
             null,
@@ -3753,6 +3753,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             false,
             buffer
         );
+
+        texture._isPrefiltered = true;
+
+        return texture;
     }
 
     /**
