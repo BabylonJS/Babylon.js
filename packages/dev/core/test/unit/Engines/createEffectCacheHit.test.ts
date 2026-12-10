@@ -1576,6 +1576,243 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expect(secondOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
         expect(secondOnError).not.toHaveBeenCalled();
     });
+
+    // A delayed validation (WebGPU validates the shader modules once they compiled) can reject after draw readiness.
+    // The mock simulates the WebGPU preparation: onReady fires synchronously (provisional readiness), then
+    // the returned promise settles once the validation completes.
+
+    // Helper: mock _preparePipelineContextAsync to call onReady synchronously (provisional readiness),
+    // then reject with the given error after one tick
+    const failAfterProvisionalReadiness = (error: string) =>
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            throw new Error(error);
+        });
+
+    it("reports a delayed validation error to a caller that hit the cache before provisional readiness", async () => {
+        failAfterProvisionalReadiness("FRAGMENT SHADER ERROR: 4:12: unresolved call target 'mixx'");
+        const firstOnError = vi.fn();
+        const secondOnError = vi.fn();
+
+        const first = createWithOptions({ onError: firstOnError });
+        // Cache hit while the effect is still loading (before provisional readiness)
+        createWithOptions({ onError: secondOnError });
+        expect(first.isReady()).toBe(false);
+
+        await vi.waitFor(() => expect(firstOnError).toHaveBeenCalledOnce());
+
+        expect(first.getCompilationError()).toContain("unresolved call target");
+        expect(secondOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+    });
+
+    it("reports a delayed validation error to a caller that hits the cache after provisional readiness", async () => {
+        let rejectValidation!: (error: Error) => void;
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            return new Promise<void>((_resolve, reject) => {
+                rejectValidation = reject;
+            });
+        });
+        const firstOnError = vi.fn();
+        const first = createWithOptions({ onError: firstOnError });
+        // Wait for provisional readiness (effect appears ready for drawing)
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        // Cache hit after provisional readiness: the effect looks ready
+        const secondOnError = vi.fn();
+        createWithOptions({ onError: secondOnError });
+
+        // Validation fails
+        rejectValidation(new Error("WGSL compilation error"));
+        await vi.waitFor(() => expect(firstOnError).toHaveBeenCalledOnce());
+
+        expect(first.getCompilationError()).toContain("WGSL compilation error");
+        expect(secondOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+    });
+
+    it("does not call the error callback of a cache-hit caller when delayed validation succeeds (before provisional readiness)", async () => {
+        let resolveValidation!: () => void;
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            return new Promise<void>((resolve) => {
+                resolveValidation = resolve;
+            });
+        });
+        const firstOnCompiled = vi.fn();
+        const secondOnCompiled = vi.fn();
+        const secondOnError = vi.fn();
+
+        const first = createWithOptions({ onCompiled: firstOnCompiled });
+        createWithOptions({ onCompiled: secondOnCompiled, onError: secondOnError });
+        expect(first.isReady()).toBe(false);
+
+        // Provisional readiness fires both onCompiled callbacks
+        await vi.waitFor(() => expect(firstOnCompiled).toHaveBeenCalledOnce());
+        expect(secondOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+
+        // Validation succeeds
+        resolveValidation();
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+        expect(secondOnError).not.toHaveBeenCalled();
+        expect(first.isReady()).toBe(true);
+    });
+
+    it("does not call the error callback of a cache-hit caller when delayed validation succeeds (after provisional readiness)", async () => {
+        let resolveValidation!: () => void;
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            return new Promise<void>((resolve) => {
+                resolveValidation = resolve;
+            });
+        });
+        const firstOnCompiled = vi.fn();
+        const first = createWithOptions({ onCompiled: firstOnCompiled });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        // Cache hit after provisional readiness
+        const secondOnCompiled = vi.fn();
+        const secondOnError = vi.fn();
+        createWithOptions({ onCompiled: secondOnCompiled, onError: secondOnError });
+        expect(secondOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+
+        // Validation succeeds
+        resolveValidation();
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+        expect(secondOnError).not.toHaveBeenCalled();
+        expect(first.isReady()).toBe(true);
+    });
+
+    it("reports a delayed validation error to a requester that hit the cache with both callbacks before provisional readiness", async () => {
+        failAfterProvisionalReadiness("WGSL compile error");
+        const firstOnError = vi.fn();
+        const secondOnCompiled = vi.fn();
+        const secondOnError = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        const first = createWithOptions({ onError: firstOnError });
+        createWithOptions({ onCompiled: secondOnCompiled, onError: secondOnError, requester });
+        expect(first.isReady()).toBe(false);
+
+        await vi.waitFor(() => expect(firstOnError).toHaveBeenCalledOnce());
+
+        // onCompiled was called during provisional readiness, and onError after validation failed
+        expect(secondOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(secondOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+    });
+
+    it("reports a delayed validation error to a requester that hits the cache with both callbacks after provisional readiness", async () => {
+        let rejectValidation!: (error: Error) => void;
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            return new Promise<void>((_resolve, reject) => {
+                rejectValidation = reject;
+            });
+        });
+        const firstOnError = vi.fn();
+        const first = createWithOptions({ onError: firstOnError });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        const secondOnCompiled = vi.fn();
+        const secondOnError = vi.fn();
+        const requester = new DrawWrapper(engine);
+        createWithOptions({ onCompiled: secondOnCompiled, onError: secondOnError, requester });
+        expect(secondOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+
+        rejectValidation(new Error("WGSL compile error"));
+        await vi.waitFor(() => expect(firstOnError).toHaveBeenCalledOnce());
+
+        expect(secondOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+    });
+
+    it("does not report a delayed validation error to a requester that was disposed before validation failed", async () => {
+        let rejectValidation!: (error: Error) => void;
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            return new Promise<void>((_resolve, reject) => {
+                rejectValidation = reject;
+            });
+        });
+        const firstOnError = vi.fn();
+        const first = createWithOptions({ onError: firstOnError });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        const secondOnError = vi.fn();
+        const requester = new DrawWrapper(engine);
+        createWithOptions({ onError: secondOnError, requester });
+        // The requester is disposed: its _pendingEffect is cleared
+        requester.dispose();
+
+        rejectValidation(new Error("WGSL compile error"));
+        await vi.waitFor(() => expect(firstOnError).toHaveBeenCalledOnce());
+
+        expect(secondOnError).not.toHaveBeenCalled();
+    });
+
+    it("does not call the error callback of a requester that hit the cache with both callbacks when delayed validation succeeds", async () => {
+        let resolveValidation!: () => void;
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            return new Promise<void>((resolve) => {
+                resolveValidation = resolve;
+            });
+        });
+        const firstOnCompiled = vi.fn();
+        const first = createWithOptions({ onCompiled: firstOnCompiled });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        const secondOnCompiled = vi.fn();
+        const secondOnError = vi.fn();
+        const requester = new DrawWrapper(engine);
+        createWithOptions({ onCompiled: secondOnCompiled, onError: secondOnError, requester });
+        expect(secondOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+
+        resolveValidation();
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+        expect(secondOnError).not.toHaveBeenCalled();
+    });
+
+    it("clears the pending error entries from _cacheHits when delayed validation succeeds (anonymous caller)", async () => {
+        let resolveValidation!: () => void;
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            return new Promise<void>((resolve) => {
+                resolveValidation = resolve;
+            });
+        });
+        const first = createWithOptions({ onCompiled: vi.fn() });
+        createWithOptions({ onError: vi.fn() });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        resolveValidation();
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+        // The [null, onError] entries preserved for validation must be cleared so they do not retain the callbacks
+        expect(first["_cacheHits"]?.size ?? 0).toBe(0);
+    });
+
+    it("clears the pending error entries from _cacheHits when delayed validation succeeds (requester)", async () => {
+        let resolveValidation!: () => void;
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            return new Promise<void>((resolve) => {
+                resolveValidation = resolve;
+            });
+        });
+        const first = createWithOptions({ onCompiled: vi.fn() });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        const requester = new DrawWrapper(engine);
+        createWithOptions({ onError: vi.fn(), requester });
+
+        resolveValidation();
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+        expect(first["_cacheHits"]?.size ?? 0).toBe(0);
+    });
 });
 
 describe("Material.onCompiled with an effect from the engine cache", () => {
