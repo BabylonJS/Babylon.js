@@ -2,8 +2,8 @@ import "./editor/monacoWorkerSetup";
 
 import { MakeModularTool } from "shared-ui-components/modularTool/modularTool";
 
+import { DocumentServiceDefinition } from "./document/documentService";
 import { EditorServiceDefinition } from "./editor/editorService";
-import { MockDocumentServiceDefinition } from "./mocks/mockServices";
 import { MakeReadyServiceDefinition } from "./readyService";
 import { ResolverServiceDefinition } from "./resolve/resolverService";
 import { RunServiceDefinition } from "./runtime/adapters/classic/runServiceDefinition";
@@ -16,7 +16,7 @@ MakeModularTool({
     namespace: "Playground",
     containerElement: RootElement,
     serviceDefinitions: [
-        MockDocumentServiceDefinition,
+        DocumentServiceDefinition,
         EditorServiceDefinition,
         ResolverServiceDefinition,
         RunServiceDefinition,

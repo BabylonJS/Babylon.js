@@ -6,9 +6,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { type IToastService } from "shared-ui-components/modularTool/services/toastService";
 
-import { WorkspaceCommandBar } from "../../src/next/components/workspaceToolbar";
+import { CurrentPlaygroundLink, WorkspaceCommandBar } from "../../src/next/components/workspaceToolbar";
 import { type IExecutionSnapshot } from "../../src/next/contracts/runner";
 import { type IDocumentService, type IResolverService, type IRunService } from "../../src/next/contracts/services";
+import { CreateDocumentService } from "../../src/next/document/documentService";
 import { MockDocumentServiceDefinition, MockResolverServiceDefinition, MockRunServiceDefinition } from "../../src/next/mocks/mockServices";
 import { type WorkspaceAvailability, MakeWorkspaceActions } from "../../src/next/shell/workspaceActions";
 
@@ -16,10 +17,10 @@ const Disposers: (() => void)[] = [];
 
 afterEach(() => {
     Disposers.splice(0).forEach((dispose) => dispose());
+    window.history.replaceState(null, "", "/");
 });
 
-function CreateWorkspace(availability: WorkspaceAvailability = { run: true, save: true }) {
-    const documentService = MockDocumentServiceDefinition.factory() as IDocumentService;
+function CreateWorkspace(availability: WorkspaceAvailability = { run: true, save: true }, documentService = MockDocumentServiceDefinition.factory() as IDocumentService) {
     const resolverService = MockResolverServiceDefinition.factory() as IResolverService;
     const runService = MockRunServiceDefinition.factory() as IRunService;
     const toastService = { showToast: vi.fn() } satisfies IToastService;
@@ -29,6 +30,22 @@ function CreateWorkspace(availability: WorkspaceAvailability = { run: true, save
 }
 
 describe("Playground next workspace actions", () => {
+    it("forwards only the raw snapshot ref to Classic, preserving literal plus signs", () => {
+        const documentService = MockDocumentServiceDefinition.factory() as IDocumentService;
+        window.history.replaceState(null, "", "/?not-snapshot=ignored&snapshot=refs/heads/feature+fix&local-preview=1");
+        vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+        const container = document.body.appendChild(document.createElement("div"));
+        const root = createRoot(container);
+        try {
+            act(() => root.render(createElement(CurrentPlaygroundLink, { documentService })));
+            expect(container.querySelector("a")?.getAttribute("href")).toMatch(/\?snapshot=refs\/heads\/feature\+fix$/);
+        } finally {
+            act(() => root.unmount());
+            container.remove();
+            vi.unstubAllGlobals();
+        }
+    });
+
     it("does not save or run with unavailable services, even through the shortcuts", async () => {
         const { actions, documentService, resolverService } = CreateWorkspace({ run: false, save: false });
         const save = vi.spyOn(documentService, "saveAsync");
@@ -74,6 +91,25 @@ describe("Playground next workspace actions", () => {
             await vi.waitFor(() => expect(documentService.isDirty).toBe(false));
         }
         expect(save).toHaveBeenCalledTimes(2);
+    });
+
+    it("publishes only with an injected writer and keeps an edit made during Save unshareable", async () => {
+        const pending = Promise.withResolvers<{ id: string; revision: string }>();
+        const writeV3 = vi.fn(() => pending.promise);
+        const service = CreateDocumentService({ writeV3 });
+        const { actions } = CreateWorkspace({ run: false, save: true }, service);
+        Disposers.push(() => service.dispose());
+        service.setFileContent("index.js", "first edit");
+        const save = actions.saveAsync();
+        expect(writeV3).toHaveBeenCalledWith(expect.objectContaining({ files: { "index.js": "first edit" } }), expect.objectContaining({ name: "" }), undefined);
+        service.setFileContent("index.js", "later edit");
+        pending.resolve({ id: "SAVED", revision: "2" });
+        await save;
+
+        expect(window.location.hash).toBe("#SAVED#2");
+        expect(service.document.files["index.js"]).toBe("later edit");
+        expect(service.isDirty).toBe(true);
+        expect(actions.canShare).toBe(false);
     });
 
     it.each(["fulfills", "rejects"] as const)("cancels snapshot creation when the resolver later %s", async (outcome) => {

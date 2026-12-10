@@ -1,0 +1,294 @@
+import { toastTitleClassNames } from "@fluentui/react-components";
+import { test, expect, type BrowserContext } from "@playwright/test";
+import { getGlobalConfig } from "@tools/test-tools";
+
+import { fixtures } from "./compatibilityCorpus.json";
+import fixtureEnvelopes from "./fixtures/classicV2.json";
+
+const snapshot = process.env.SNAPSHOT ? "?snapshot=" + process.env.SNAPSHOT : "";
+const cdnPort = ":" + (process.env.CDN_PORT || 1337);
+const legacyBaseUrl = process.env.PLAYGROUND_BASE_URL || getGlobalConfig().baseUrl.replace(cdnPort, process.env.PLAYGROUND_PORT || ":1338");
+const legacyUrl = new URL(`frame.html${snapshot}`, legacyBaseUrl.replace(/\/?$/, "/"));
+const nextUrl =
+    process.env.PLAYGROUND_NEXT_URL ?? (process.env.PLAYGROUND_BASE_URL ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot : undefined);
+const snapshotOrigin = "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net";
+
+function WaitForSnapshotFrameworkRequest(context: BrowserContext) {
+    return context.waitForEvent("request", (request) => {
+        const url = new URL(request.url());
+        return url.origin === snapshotOrigin && url.pathname.endsWith("/babylon.js") && request.resourceType() === "script";
+    });
+}
+
+function RejectPreviewDraftWrites() {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+        if (key.startsWith("babylonjs:playground-next:v3:draft:")) {
+            throw new DOMException("Draft quota exceeded", "QuotaExceededError");
+        }
+        setItem.call(this, key, value);
+    };
+}
+
+test("Preview edits survive a reload without touching legacy revision storage", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    await page.goto(nextUrl!);
+    const ready = page.locator("#root[data-playground-next-ready='true']");
+    await expect(ready).toBeAttached({ timeout: 30000 });
+    await page.evaluate(() => localStorage.setItem("snippetRevisions", "legacy revision data"));
+
+    const editor = page.getByTestId("playground-next-monaco");
+    const source = "const draftAfterReload = true;";
+    await editor.getByRole("textbox").press("ControlOrMeta+a");
+    await page.keyboard.insertText(source);
+    await expect(editor.locator(".view-lines")).toContainText("draftAfterReload");
+
+    await page.reload();
+    await expect(ready).toBeAttached({ timeout: 30000 });
+    await expect(editor.locator(".view-lines")).toContainText("draftAfterReload");
+    expect(await page.evaluate(() => localStorage.getItem("snippetRevisions"))).toBe("legacy revision data");
+});
+
+test("Preview opens classic snippet links, protects edits and copies the loaded revision", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    const requests: string[] = [];
+    let offline = false;
+    await page.route("https://snippet.babylonjs.com/**", async (route) => {
+        const request = route.request();
+        const path = new URL(request.url()).pathname;
+        requests.push(`${request.method()} ${path}`);
+        const envelope = path === "/FIRST/0" ? fixtureEnvelopes.bareEsm : path === "/SECOND/7" ? fixtureEnvelopes.hybrid : undefined;
+        if (offline || !envelope) {
+            await route.fulfill({ status: offline ? 503 : 404 });
+            return;
+        }
+        const { payload, ...metadata } = envelope;
+        await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+    });
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, "clipboard", {
+            value: { writeText: async (value: string) => sessionStorage.setItem("copiedLink", value) },
+        });
+    });
+    const url = new URL(nextUrl!);
+    url.searchParams.set("local-preview", "1");
+    url.hash = "FIRST";
+    await page.goto(url.href);
+    await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
+    const editor = page.getByTestId("playground-next-monaco");
+    const source = editor.locator(".view-lines");
+    const share = page.getByRole("button", { name: "Share", exact: true });
+
+    await expect(source).toContainText("bare-esm");
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+    await page.evaluate(() => (location.hash = "SECOND#7"));
+    await expect(source).toContainText("hybrid");
+    await share.click();
+    url.hash = "SECOND#7";
+    const sharedUrl = new URL(url);
+    sharedUrl.search = "";
+    expect(await page.evaluate(() => sessionStorage.getItem("copiedLink"))).toBe(sharedUrl.href);
+
+    await editor.getByRole("textbox").press("ControlOrMeta+a");
+    await page.keyboard.insertText("const keepMyDraft = true;");
+    await expect(share).toBeDisabled();
+    await page.evaluate(() => (location.hash = "FIRST"));
+    await expect(page).toHaveURL(url.href);
+    await expect(source).toContainText("keepMyDraft");
+
+    await page.getByRole("button", { name: "Open", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Open a snippet" });
+    await expect(dialog.getByText("Your draft is kept in this browser.", { exact: false })).toBeVisible();
+    await dialog.getByRole("textbox", { name: "Snippet ID" }).fill("FIRST");
+    await dialog.getByRole("button", { name: "Open snippet" }).click();
+    await expect(source).toContainText("bare-esm");
+    url.hash = "FIRST";
+    await expect(page).toHaveURL(url.href);
+
+    await page.evaluate(() => (location.hash = "MISSING"));
+    await expect(page.locator(`.${toastTitleClassNames.root}`).filter({ hasText: /^Could not open the snippet:/ })).toBeVisible();
+    await expect(page).toHaveURL(url.href);
+    await expect(source).toContainText("bare-esm");
+    expect(requests).toEqual(["GET /FIRST/0", "GET /SECOND/7", "GET /FIRST/0", "GET /MISSING/0"]);
+
+    offline = true;
+    url.hash = "SECOND#7";
+    await page.goto(url.href);
+    await expect(source).toContainText("keepMyDraft");
+    await expect(page).toHaveURL(url.href);
+    await expect(share).toBeDisabled();
+});
+
+test("Classic fallback opens the saved V2 revision and snapshot without losing unstored preview edits", async ({ page, context }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    await page.addInitScript(RejectPreviewDraftWrites);
+    const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
+    let snippetLoads = 0;
+    await context.route("https://snippet.babylonjs.com/CORPUS/7", async (route) => {
+        snippetLoads++;
+        await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+    });
+    await context.route("https://example.com/classic-core.js", (route) =>
+        route.fulfill({
+            contentType: "application/javascript",
+            headers: { "Access-Control-Allow-Origin": "*" },
+            body: "export const { Scene, FreeCamera, Vector3 } = globalThis.BABYLON;",
+        })
+    );
+    const url = new URL(nextUrl!);
+    const selectedSnapshot = new URLSearchParams(url.search.replaceAll("+", "%2B")).get("snapshot");
+    url.search += url.search ? "&local-preview=1" : "?local-preview=1";
+    url.hash = "CORPUS#7";
+    await page.goto(url.href);
+    const editor = page.getByTestId("playground-next-monaco");
+    await expect(editor.locator(".view-lines")).toContainText("bare-esm");
+    await editor.getByRole("textbox").press("Control+End");
+    await page.keyboard.insertText("\nconst previewOnlyEdit = true;");
+    await expect(editor.locator(".view-lines")).toContainText("previewOnlyEdit");
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.locator(`.${toastTitleClassNames.root}`).filter({ hasText: "Local edits stay in the preview." })).toBeVisible();
+
+    const classic = page.getByRole("link", { name: "Classic", exact: true });
+    await expect(classic).toHaveAttribute("href", /#CORPUS#7$/);
+    const frameworkRequestPromise = selectedSnapshot ? WaitForSnapshotFrameworkRequest(context) : undefined;
+    const [classicPage, frameworkRequest] = await Promise.all([page.waitForEvent("popup"), frameworkRequestPromise, classic.click()]);
+    const legacySource = classicPage.locator("#monacoHost .view-lines");
+    await expect(legacySource).toContainText("bare-esm", { timeout: 30000 });
+    await expect(legacySource).not.toContainText("previewOnlyEdit");
+    const destination = new URL(classicPage.url());
+    expect(destination.hash).toBe("#CORPUS#7");
+    expect([...new URLSearchParams(destination.search.replaceAll("+", "%2B"))]).toEqual(selectedSnapshot ? [["snapshot", selectedSnapshot]] : []);
+    if (frameworkRequest) {
+        expect(frameworkRequest.frame().page()).toBe(classicPage);
+        expect(decodeURIComponent(new URL(frameworkRequest.url()).pathname)).toBe(`/${selectedSnapshot}/babylon.js`);
+    }
+    expect(snippetLoads).toBe(2);
+    await expect(page).toHaveURL(url.href);
+    await expect(editor.locator(".view-lines")).toContainText("previewOnlyEdit");
+});
+
+test("Classic requests the complete snapshot ref when it contains URL and replacement characters", async ({ page, context }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
+    await context.route("https://snippet.babylonjs.com/CORPUS/7", (route) => route.fulfill({ json: { ...metadata, jsonPayload: payload } }));
+    await context.route("https://cdn.babylonjs.com/timestamp.js?*", (route) => route.fulfill({ contentType: "application/javascript", body: "" }));
+    const frameworkPath = "/refs/heads/feature-snapshot%3Dqa%24%24+%26%23%25raw/babylon.js";
+    await context.route(
+        (url) => url.origin === snapshotOrigin && url.pathname === frameworkPath,
+        (route) => route.abort()
+    );
+
+    const url = new URL(nextUrl!);
+    url.search = "?snapshot=refs/heads/feature-snapshot=qa$$+%26%23%raw";
+    url.hash = "CORPUS#7";
+    await page.goto(url.href);
+    const classic = page.getByRole("link", { name: "Classic", exact: true });
+    await expect(classic).toHaveAttribute("href", /#CORPUS#7$/);
+    const [classicPage, frameworkRequest] = await Promise.all([page.waitForEvent("popup"), WaitForSnapshotFrameworkRequest(context), classic.click()]);
+    expect(frameworkRequest.frame().page()).toBe(classicPage);
+    expect(new URL(frameworkRequest.url()).pathname).toBe(frameworkPath);
+});
+
+test("Preview asks before discarding edits when local draft storage fails", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    await page.addInitScript(RejectPreviewDraftWrites);
+    await page.route("https://snippet.babylonjs.com/FIRST/0", async (route) => {
+        const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
+        await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+    });
+    await page.goto(nextUrl!);
+    await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
+    const editor = page.getByTestId("playground-next-monaco");
+    await editor.getByRole("textbox").press("ControlOrMeta+a");
+    await page.keyboard.insertText("const latestUnstoredEdit = true;");
+
+    const open = page.getByRole("button", { name: "Open", exact: true });
+    const dialog = page.getByRole("dialog", { name: "Open a snippet" });
+    await open.click();
+    await expect(dialog.getByText("Your latest edits could not be kept", { exact: false })).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(editor.locator(".view-lines")).toContainText("latestUnstoredEdit");
+    await open.click();
+    await dialog.getByRole("textbox", { name: "Snippet ID" }).fill("FIRST");
+    await dialog.getByRole("button", { name: "Discard edits and open" }).click();
+    await expect(editor.locator(".view-lines")).toContainText("bare-esm");
+});
+
+for (const { key, engine, sceneMarker, features } of fixtures) {
+    test(`Legacy Playground renders the ${sceneMarker} V2 corpus fixture`, async ({ page }) => {
+        const envelope = fixtureEnvelopes[key as keyof typeof fixtureEnvelopes];
+        const url = new URL(legacyUrl);
+        url.hash = "CORPUS#0";
+        const requests: string[] = [];
+        await page.addInitScript((backend) => sessionStorage.setItem("engineVersion", backend), engine === "WebGL1" ? "WebGL" : engine);
+        await page.route("https://snippet.babylonjs.com/CORPUS/0", async (route) => {
+            requests.push(route.request().method());
+            const { payload, ...metadata } = envelope;
+            await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+        });
+        let moduleLoads = 0;
+        await page.route("https://example.com/classic-core.js", async (route) => {
+            moduleLoads++;
+            await route.fulfill({
+                contentType: "application/javascript",
+                headers: { "Access-Control-Allow-Origin": "*" },
+                body: "export const { Scene, FreeCamera, Vector3 } = globalThis.BABYLON;",
+            });
+        });
+
+        await page.goto(url.href);
+        await expect
+            .poll(
+                async () =>
+                    await page.evaluate((marker) => {
+                        const engine = (
+                            window as Window & {
+                                engine?: { webGLVersion: number; scenes: { metadata?: { fixture: string }; getFrameId(): number }[] };
+                            }
+                        ).engine;
+                        const scene = engine?.scenes.find((scene) => scene.metadata?.fixture === marker);
+                        return scene && scene.getFrameId() > 0 ? engine?.webGLVersion : null;
+                    }, sceneMarker),
+                { timeout: 30000 }
+            )
+            .toBe(engine === "WebGL1" ? 1 : 2);
+        expect(requests).toEqual(["GET"]);
+        expect(moduleLoads).toBe(features.includes("BareImports") ? 1 : 0);
+    });
+
+    if (features.includes("BareImports")) {
+        test(`Preview type-checks Classic globals without inventing types for the ${sceneMarker} fixture's shim`, async ({ page }) => {
+            test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+            const { payload, ...metadata } = fixtureEnvelopes[key as keyof typeof fixtureEnvelopes];
+            await page.route("https://snippet.babylonjs.com/CORPUS/0", (route) => route.fulfill({ json: { ...metadata, jsonPayload: payload } }));
+            await page.route("**/*.d.ts", (route) =>
+                route.fulfill({
+                    contentType: "text/plain",
+                    body: new URL(route.request().url()).pathname.endsWith("/babylon.d.ts")
+                        ? `declare namespace BABYLON {
+                            class Engine {}
+                            class Scene { constructor(engine: Engine); metadata: unknown; }
+                            class Vector3 { constructor(x: number, y: number, z: number); }
+                            class FreeCamera { constructor(name: string, position: Vector3, scene: Scene); }
+                        }`
+                        : "",
+                })
+            );
+            const url = new URL(nextUrl!);
+            url.hash = "CORPUS";
+            await page.goto(url.href);
+
+            const editor = page.getByTestId("playground-next-monaco");
+            await expect(editor.locator(".view-lines")).toContainText(sceneMarker);
+            const input = editor.getByRole("textbox");
+            const errors = editor.locator(".squiggly-error");
+            await input.press("Control+End");
+            await page.keyboard.insertText('\nnew BABYLON.Vector3("wrong", 0, 0);');
+            await expect(errors).toHaveCount(2, { timeout: 15000 });
+            await input.press("Control+End");
+            await input.press("Shift+Home");
+            await input.press("Backspace");
+            await expect(errors).toHaveCount(1, { timeout: 15000 });
+        });
+    }
+}

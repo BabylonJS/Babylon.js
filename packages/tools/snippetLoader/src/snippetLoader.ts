@@ -1436,3 +1436,31 @@ export async function ParseSnippetResponse(response: ISnippetServerResponse, sni
             return ParseDataPayload(parsedPayload, contentType, snippetId, metadata);
     }
 }
+
+/**
+ * Reads authored V1/V2 source without rewriting, transpiling, or running it.
+ * Callers supporting V3 or Babylon Lite should check those formats first.
+ *
+ * @param response - The raw snippet server envelope.
+ * @param snippetId - The snippet identifier stored in the result.
+ * @returns The authored files and metadata, or `null` for a non-Playground payload.
+ */
+export function ParsePlaygroundSourceResponse(response: ISnippetServerResponse, snippetId: string): PlaygroundParseResult | null {
+    const payload: unknown = JSON.parse(response.jsonPayload ?? response.payload ?? "{}");
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return null;
+    }
+
+    const record = payload as Record<string, unknown>;
+    if (DetectContentType(record) !== "playground") {
+        return null;
+    }
+    const parsed = ParsePlaygroundPayload(record, snippetId, { name: response.name ?? "", description: response.description ?? "", tags: response.tags ?? "" });
+    if (parsed.isMultiFile) {
+        return parsed;
+    }
+
+    // V1 execution output adds exports and may strip boilerplate. The editor needs the authored text.
+    const code = typeof record.unicode === "string" && record.unicode ? DecodeBase64ToString(record.unicode) : String(record.code ?? "");
+    return { ...parsed, code, files: { [parsed.language === "TS" ? "index.ts" : "index.js"]: code } };
+}

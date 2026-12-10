@@ -31,10 +31,12 @@ export function MakeWorkspaceActions(
     availability: WorkspaceAvailability
 ) {
     const onChanged = new Observable<void>();
+    const ownerWindow = ownerDocument.defaultView;
     let activeRun: AbortController | undefined;
     let runStateOverride: Extract<RunState, "preparing" | "failed"> | undefined;
     let frameworkVersion: string | undefined;
     let isSaving = false;
+    let isLoading = false;
     let isStopping = false;
     let disposed = false;
 
@@ -59,6 +61,43 @@ export function MakeWorkspaceActions(
         }
     };
 
+    const snippetHash = () => {
+        const { origin } = documentService;
+        if (origin.kind !== "snippet") {
+            return "";
+        }
+        return origin.revision === "0" ? `#${origin.id}` : `#${origin.id}#${origin.revision}`;
+    };
+
+    const updateHash = () => {
+        if (ownerWindow) {
+            const url = new URL(ownerWindow.location.href);
+            url.hash = snippetHash();
+            if (url.href !== ownerWindow.location.href) {
+                ownerWindow.history.replaceState(ownerWindow.history.state, "", url);
+            }
+        }
+    };
+
+    const stopBeforeReplacingAsync = async (retryCommand: string) => {
+        let documentChanged = false;
+        const observer = documentService.onChanged.add(() => {
+            documentChanged = true;
+        });
+        try {
+            if (!(await actions.stopAsync()) || disposed) {
+                return false;
+            }
+            if (documentChanged) {
+                toastService.showToast(`The snippet changed while stopping the preview. Choose ${retryCommand} again to continue.`, { intent: "warning" });
+                return false;
+            }
+            return true;
+        } finally {
+            observer.remove(true);
+        }
+    };
+
     const actions = {
         onChanged,
         availability,
@@ -72,13 +111,16 @@ export function MakeWorkspaceActions(
             return isSaving;
         },
         get canChangeDocument() {
-            return !disposed && !isSaving && !isStopping;
+            return !disposed && !isSaving && !isLoading && !isStopping;
         },
         get canSave() {
             return availability.save && actions.canChangeDocument;
         },
+        get canShare() {
+            return actions.canChangeDocument && !documentService.isDirty && documentService.origin.kind === "snippet";
+        },
         get canRun() {
-            return availability.run && !disposed && !activeRun && !isStopping && runService.state !== "preparing";
+            return availability.run && !disposed && !activeRun && !isLoading && !isStopping && runService.state !== "preparing";
         },
         get canStop() {
             return (
@@ -146,7 +188,14 @@ export function MakeWorkspaceActions(
             isSaving = true;
             onChanged.notifyObservers();
             try {
-                await documentService.saveAsync();
+                if (documentService.origin.kind === "snippet" && documentService.origin.legacyFormat) {
+                    await documentService.forkAsync();
+                } else {
+                    await documentService.saveAsync();
+                }
+                if (!disposed) {
+                    updateHash();
+                }
             } catch (error) {
                 reportError("Could not save the snippet", error);
             } finally {
@@ -154,29 +203,66 @@ export function MakeWorkspaceActions(
                 onChanged.notifyObservers();
             }
         },
-        newDocumentAsync: async () => {
+        openSnippetAsync: async (reference: string, discardUnpersisted = false) => {
+            if (!actions.canChangeDocument) {
+                return;
+            }
+            isLoading = true;
+            onChanged.notifyObservers();
+            try {
+                if (actions.canStop && !(await stopBeforeReplacingAsync("Open"))) {
+                    return;
+                }
+                const generation = documentService.documentGeneration;
+                await documentService.loadSnippetAsync(reference, { discardUnsavedChanges: discardUnpersisted });
+                if (disposed) {
+                    return;
+                }
+                if (generation !== documentService.documentGeneration) {
+                    runStateOverride = undefined;
+                    frameworkVersion = undefined;
+                    updateHash();
+                } else {
+                    toastService.showToast("The snippet changed while loading. Choose Open again to continue.", { intent: "warning" });
+                }
+            } catch (error) {
+                reportError("Could not open the snippet", error);
+            } finally {
+                isLoading = false;
+                if (!disposed) {
+                    onChanged.notifyObservers();
+                }
+            }
+        },
+        shareAsync: async () => {
+            if (!actions.canShare || !ownerWindow) {
+                return;
+            }
+            try {
+                const url = new URL(ownerWindow.location.href);
+                url.search = "";
+                url.hash = snippetHash();
+                await ownerWindow.navigator.clipboard.writeText(url.href);
+                if (!disposed) {
+                    toastService.showToast("Snippet link copied.", { intent: "success" });
+                }
+            } catch (error) {
+                reportError("Could not copy the snippet link", error);
+            }
+        },
+        newDocumentAsync: async (discardUnsavedChanges = false) => {
             if (!actions.canChangeDocument) {
                 return;
             }
             try {
-                if (actions.canStop) {
-                    let documentChanged = false;
-                    const observer = documentService.onChanged.add(() => {
-                        documentChanged = true;
-                    });
-                    try {
-                        if (!(await actions.stopAsync()) || disposed) {
-                            return;
-                        }
-                        if (documentChanged) {
-                            toastService.showToast("The snippet changed while stopping the preview. Choose New again to start over.", { intent: "warning" });
-                            return;
-                        }
-                    } finally {
-                        observer.remove(true);
-                    }
+                if (actions.canStop && !(await stopBeforeReplacingAsync("New"))) {
+                    return;
                 }
-                documentService.newDocument(documentService.document.runtime);
+                documentService.newDocument(documentService.document.runtime, { discardUnsavedChanges });
+                if (documentService.origin.kind === "local") {
+                    toastService.showToast("Resumed your local workspace draft.", { intent: "success" });
+                }
+                updateHash();
                 runStateOverride = undefined;
                 frameworkVersion = undefined;
                 onChanged.notifyObservers();
@@ -187,10 +273,35 @@ export function MakeWorkspaceActions(
         dispose: () => {
             disposed = true;
             ownerDocument.removeEventListener("keydown", onKeyDown, true);
+            ownerWindow?.removeEventListener("hashchange", onHashChange);
             activeRun?.abort();
             activeRun = undefined;
             onChanged.clear();
         },
+    };
+
+    const openFromHashAsync = async (hash: string, initial = false) => {
+        await actions.openSnippetAsync(hash);
+        if (!initial && !disposed && ownerWindow?.location.hash === hash) {
+            updateHash();
+        }
+    };
+
+    const onHashChange = () => {
+        const hash = ownerWindow?.location.hash;
+        if (hash === "") {
+            updateHash();
+        } else if (hash && hash !== snippetHash()) {
+            if (!actions.canChangeDocument) {
+                toastService.showToast("Wait for the current snippet action to finish, then choose Open.", { intent: "warning" });
+                updateHash();
+            } else if (documentService.isDirty) {
+                toastService.showToast("Choose Open to replace the current unsaved edits.", { intent: "warning" });
+                updateHash();
+            } else {
+                void openFromHashAsync(hash);
+            }
+        }
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -209,6 +320,12 @@ export function MakeWorkspaceActions(
     };
     // Capture before the editor can consume the shortcut.
     ownerDocument.addEventListener("keydown", onKeyDown, true);
+    if (ownerWindow) {
+        ownerWindow.addEventListener("hashchange", onHashChange);
+        if (ownerWindow.location.hash) {
+            void openFromHashAsync(ownerWindow.location.hash, true);
+        }
+    }
 
     return actions;
 }
