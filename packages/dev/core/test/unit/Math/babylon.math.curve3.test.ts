@@ -93,4 +93,16 @@ describe("Curve3.ArcThru3Points", () => {
         expect(points[0].equalsWithEpsilon(first, 1e-12)).toBe(true);
         expect(points[101].equals(third)).toBe(true);
     });
+
+    it("returns only endpoints when a coarse step spans the short arc", () => {
+        // 90-degree arc with steps=1: dStep=1 rad < sweep≈1.571, but the first interior
+        // sample already passes the endpoint test, so no interior points should be emitted.
+        const a = new Vector3(5, 0, 0);
+        const b = new Vector3(3, 4, 0);
+        const c = new Vector3(0, 5, 0);
+        const pts = Curve3.ArcThru3Points(a, b, c, 1).getPoints();
+        expect(pts.length).toBe(2);
+        expect(pts[0].equalsWithEpsilon(a, 1e-12)).toBe(true);
+        expect(pts[1].equals(c)).toBe(true);
+    });
 });
