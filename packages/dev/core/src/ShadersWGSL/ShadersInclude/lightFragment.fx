@@ -36,9 +36,7 @@
                 #ifdef SHEEN
                     sheenOut,
                 #endif
-                #ifdef CLEARCOAT
-                    clearcoatOut,
-                #endif
+                clearcoatOut,
             );
         }
         #elif defined(PBR)
@@ -145,14 +143,22 @@
             // Specular contribution
             #ifdef SPECULARTERM
                 #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-                    info.specular = computeAreaSpecularLighting(preInfo, light{X}.vLightSpecular.rgb, clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90);
+                    #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
+                        {
+                            let dielectricAreaSpecular: vec3f = computeAreaSpecularLighting(preInfo, light{X}.vLightSpecular.rgb, clearcoatOut.dielectricEnvironmentR0, reflectivityOut.dielectricColorF90);
+                            let metalAreaSpecular: vec3f = vec3f(reflectivityOut.specularWeight) * computeOpenPBRAreaConductorSpecularLighting(preInfo, light{X}.vLightSpecular.rgb, clearcoatOut.conductorEnvironmentR0, reflectivityOut.conductorColorF90);
+                            info.specular = mix(dielectricAreaSpecular, metalAreaSpecular, reflectivityOut.metallic);
+                        }
+                    #else
+                        info.specular = computeAreaSpecularLighting(preInfo, light{X}.vLightSpecular.rgb, clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90);
+                    #endif
                 #else
                     // For OpenPBR, we use the F82 specular model for metallic materials and mix with the
                     // usual Schlick lobe.
                     #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
                         {
-                            let metalFresnel: vec3f = vec3f(reflectivityOut.specularWeight) * getF82Specular(preInfo.VdotH, clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90, reflectivityOut.roughness);
-                            let dielectricFresnel: vec3f = fresnelSchlickGGXVec3(preInfo.VdotH, reflectivityOut.dielectricColorF0, reflectivityOut.colorReflectanceF90);
+                            let metalFresnel: vec3f = vec3f(reflectivityOut.specularWeight) * getF82Specular(preInfo.VdotH, clearcoatOut.conductorEnvironmentR0, reflectivityOut.conductorColorF90, reflectivityOut.roughness);
+                            let dielectricFresnel: vec3f = fresnelSchlickGGXVec3(preInfo.VdotH, clearcoatOut.dielectricEnvironmentR0, reflectivityOut.dielectricColorF90);
                             coloredFresnel = mix(dielectricFresnel, metalFresnel, reflectivityOut.metallic);
                         }
                     #else
@@ -169,7 +175,15 @@
                         }
                     #endif
                     #ifdef ANISOTROPIC
-                        info.specular = computeAnisotropicSpecularLighting(preInfo, viewDirectionW, normalW, anisotropicOut.anisotropicTangent, anisotropicOut.anisotropicBitangent, anisotropicOut.anisotropy, clearcoatOut.specularEnvironmentR0, coloredFresnel, AARoughnessFactors.x, diffuse{X}.rgb);
+                        #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
+                            // Iridescence mixes the Fresnel toward this F0: mixing each lobe's F0, weighted like the lobe, keeps the lobes blended once.
+                            info.specular = computeAnisotropicSpecularLighting(preInfo, viewDirectionW, normalW, anisotropicOut.anisotropicTangent, anisotropicOut.anisotropicBitangent, anisotropicOut.anisotropy, mix(clearcoatOut.dielectricEnvironmentR0, reflectivityOut.specularWeight * clearcoatOut.conductorEnvironmentR0, reflectivityOut.metallic), coloredFresnel, AARoughnessFactors.x, diffuse{X}.rgb);
+                        #else
+                            info.specular = computeAnisotropicSpecularLighting(preInfo, viewDirectionW, normalW, anisotropicOut.anisotropicTangent, anisotropicOut.anisotropicBitangent, anisotropicOut.anisotropy, clearcoatOut.specularEnvironmentR0, coloredFresnel, AARoughnessFactors.x, diffuse{X}.rgb);
+                        #endif
+                    #elif (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
+                        // Iridescence mixes the Fresnel toward this F0: mixing each lobe's F0, weighted like the lobe, keeps the lobes blended once.
+                        info.specular = computeSpecularLighting(preInfo, normalW, mix(clearcoatOut.dielectricEnvironmentR0, reflectivityOut.specularWeight * clearcoatOut.conductorEnvironmentR0, reflectivityOut.metallic), coloredFresnel, AARoughnessFactors.x, diffuse{X}.rgb);
                     #else
                         info.specular = computeSpecularLighting(preInfo, normalW, clearcoatOut.specularEnvironmentR0, coloredFresnel, AARoughnessFactors.x, diffuse{X}.rgb);
                     #endif

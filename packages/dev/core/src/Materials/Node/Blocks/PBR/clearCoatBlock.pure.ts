@@ -366,6 +366,10 @@ export class ClearCoatBlock extends NodeMaterialBlock {
                 , viewDirectionW
                 , vClearCoatParams
                 , specularEnvironmentR0
+            #ifdef METALLICWORKFLOW
+                , reflectivityOut.specularWeight
+                , reflectivityOut.metallic
+            #endif
             #ifdef CLEARCOAT_TEXTURE
                 , vec2${state.fSuffix}(0.)
             #endif

@@ -5,14 +5,10 @@
     vec3 baseSpecularEnvironmentReflectance = getReflectanceFromBRDFLookup(vec3(reflectanceF0), reflectivityOut.reflectanceF90, environmentBrdf);
     
     #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
-        // For OpenPBR, we use a different specular lobe for metallic materials and then blend based on metalness. However,
-        // to do this correctly, we really need reflectivityOut to contain separate F0 and F90 values for purely dielectric
-        // and purely metal. Instead, the values are already a mix of dielectric and metallic values.
-        // So, for intermediate metallic values, the result isn't 100% correct but it seems to work well enough in practice.
-        // Because specular weight in OpenPBR removes the specular lobe entirely for metals, we do need the actual dielectric
-        // F0 value to pickup the weight from the dielectric lobe.
-        vec3 metalEnvironmentReflectance = reflectivityOut.specularWeight * getF82Specular(NdotV, clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90, reflectivityOut.roughness);
-        vec3 dielectricEnvironmentReflectance = getReflectanceFromBRDFLookup(reflectivityOut.dielectricColorF0, reflectivityOut.colorReflectanceF90, environmentBrdf);
+        // For OpenPBR, we use a different specular lobe for metallic materials and then blend based on metalness.
+        // Each lobe takes the unblended F0 and F90 of its own material, so that they are blended only once.
+        vec3 metalEnvironmentReflectance = reflectivityOut.specularWeight * getF82Specular(NdotV, clearcoatOut.conductorEnvironmentR0, reflectivityOut.conductorColorF90, reflectivityOut.roughness);
+        vec3 dielectricEnvironmentReflectance = getReflectanceFromBRDFLookup(clearcoatOut.dielectricEnvironmentR0, reflectivityOut.dielectricColorF90, environmentBrdf);
         vec3 colorSpecularEnvironmentReflectance = mix(dielectricEnvironmentReflectance, metalEnvironmentReflectance, reflectivityOut.metallic);
     #else
         vec3 colorSpecularEnvironmentReflectance = getReflectanceFromBRDFLookup(clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90, environmentBrdf);

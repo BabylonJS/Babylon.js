@@ -12,6 +12,9 @@ struct reflectivityOutParams
     metallic: f32,
     specularWeight: f32,
     dielectricColorF0: vec3f,
+    dielectricColorF90: vec3f,
+    conductorColorF0: vec3f,
+    conductorColorF90: vec3f,
 #endif
 #if defined(METALLICWORKFLOW) && defined(REFLECTIVITY)  && defined(AOSTOREINMETALMAPRED)
     ambientOcclusionColor: vec3f,
@@ -158,8 +161,8 @@ fn reflectivityBlock(
         // In glTF and OpenPBR, it is not the same thing as the percentage of light blocked from penetrating
         // down to the diffuse lobe. The non-coloured F0 will be used for this (see below).
         outParams.dielectricColorF0 = vec3f(dielectricF0 * surfaceReflectivityColor);
-        var metallicColorF0: vec3f = baseColor.rgb;
-        outParams.colorReflectanceF0 = mix(outParams.dielectricColorF0, metallicColorF0, outParams.metallic);
+        outParams.conductorColorF0 = baseColor.rgb;
+        outParams.colorReflectanceF0 = mix(outParams.dielectricColorF0, outParams.conductorColorF0, outParams.metallic);
 
         // Now, compute the coloured reflectance at glancing angles based on the specular model.
         #if (DIELECTRIC_SPECULAR_MODEL == DIELECTRIC_SPECULAR_MODEL_OPENPBR)
@@ -184,6 +187,9 @@ fn reflectivityBlock(
                 let conductorColorF90: vec3f = vec3f(1.0f);
             #endif
         #endif
+        // Keep the unblended values too: a model with a separate lobe for each must blend the lobes, not their inputs.
+        outParams.dielectricColorF90 = dielectricColorF90;
+        outParams.conductorColorF90 = conductorColorF90;
         outParams.colorReflectanceF90 = mix(dielectricColorF90, conductorColorF90, outParams.metallic);
     #else
         #ifdef REFLECTIVITY

@@ -212,6 +212,12 @@ float fresnelSchlickGGX(float VdotH, float reflectance0, float reflectance90)
             return square(t);
         #endif
     }
+
+    // The clear coat changes the IOR the base interface sees, and the specular weight scales that interface's reflection:
+    // remap the unweighted F0 and weight the result, so that a zero weight keeps the base lobe off.
+    vec3 getWeightedR0RemappedForClearCoat(vec3 f0, float weight) {
+        return weight * getR0RemappedForClearCoat(f0 / max(weight, 1e-4));
+    }
 #endif
 
 #ifdef IRIDESCENCE

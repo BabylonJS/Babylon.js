@@ -437,6 +437,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
             uniforms.vIridescenceParams
             , NdotV
             , specularEnvironmentR0
+            #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                , dielectricEnvironmentR0
+                , conductorEnvironmentR0
+            #endif
             #ifdef IRIDESCENCE_TEXTURE
                 , iridescenceMapData
             #endif
@@ -454,6 +458,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
         var iridescenceIntensity: f32 = iridescenceOut.iridescenceIntensity;
         specularEnvironmentR0 = iridescenceOut.specularEnvironmentR0;
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            dielectricEnvironmentR0 = iridescenceOut.dielectricEnvironmentR0;
+            conductorEnvironmentR0 = iridescenceOut.conductorEnvironmentR0;
+        #endif
     #endif
 
     // _____________________________ Clear Coat ____________________________
@@ -481,6 +489,14 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                 , clearCoatMapRoughnessData
             #endif
             , specularEnvironmentR0
+        #ifdef METALLICWORKFLOW
+            , reflectivityOut.specularWeight
+            , reflectivityOut.metallic
+        #endif
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            , dielectricEnvironmentR0
+            , conductorEnvironmentR0
+        #endif
         #ifdef CLEARCOAT_TEXTURE
             , clearCoatMapData
         #endif
@@ -531,6 +547,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         );
     #else
         clearcoatOut.specularEnvironmentR0 = specularEnvironmentR0;
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            clearcoatOut.dielectricEnvironmentR0 = dielectricEnvironmentR0;
+            clearcoatOut.conductorEnvironmentR0 = conductorEnvironmentR0;
+        #endif
     #endif
 
     // _________________________ Specular Environment Reflectance __________________________

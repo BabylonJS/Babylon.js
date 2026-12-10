@@ -26,14 +26,15 @@ fn computeClusteredLighting{X}(
     #ifdef SHEEN
         sheenOut: sheenOutParams,
     #endif
-    #ifdef CLEARCOAT
-        clearcoatOut: clearcoatOutParams,
-    #endif
+    clearcoatOut: clearcoatOutParams,
 ) -> lightingInfo {
     let NdotV = absEps(dot(N, V));
 #include<pbrBlockReflectance0>
-    #ifdef CLEARCOAT
-        specularEnvironmentR0 = clearcoatOut.specularEnvironmentR0;
+    // As in lightFragment, the clear coat output holds the F0 after iridescence and the clear coat remapping, with or without a clear coat.
+    specularEnvironmentR0 = clearcoatOut.specularEnvironmentR0;
+    #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+        dielectricEnvironmentR0 = clearcoatOut.dielectricEnvironmentR0;
+        conductorEnvironmentR0 = clearcoatOut.conductorEnvironmentR0;
     #endif
 
     var result: lightingInfo;
@@ -93,8 +94,8 @@ fn computeClusteredLighting{X}(
             // Specular contribution
             #ifdef SPECULARTERM
                 #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
-                    let metalFresnel = reflectivityOut.specularWeight * getF82Specular(preInfo.VdotH, specularEnvironmentR0, reflectivityOut.colorReflectanceF90, reflectivityOut.roughness);
-                    let dielectricFresnel = fresnelSchlickGGXVec3(preInfo.VdotH, reflectivityOut.dielectricColorF0, reflectivityOut.colorReflectanceF90);
+                    let metalFresnel = reflectivityOut.specularWeight * getF82Specular(preInfo.VdotH, conductorEnvironmentR0, reflectivityOut.conductorColorF90, reflectivityOut.roughness);
+                    let dielectricFresnel = fresnelSchlickGGXVec3(preInfo.VdotH, dielectricEnvironmentR0, reflectivityOut.dielectricColorF90);
                     let coloredFresnel = mix(dielectricFresnel, metalFresnel, reflectivityOut.metallic);
                 #else
                     let coloredFresnel = fresnelSchlickGGXVec3(preInfo.VdotH, specularEnvironmentR0, reflectivityOut.colorReflectanceF90);
@@ -105,7 +106,15 @@ fn computeClusteredLighting{X}(
                     info.diffuse *= (vec3(1.0) - fresnel);
                 #endif
                 #ifdef ANISOTROPIC
-                    info.specular = computeAnisotropicSpecularLighting(preInfo, V, N, anisotropicOut.anisotropicTangent, anisotropicOut.anisotropicBitangent, anisotropicOut.anisotropy, specularEnvironmentR0, coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
+                    #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                        // Iridescence mixes the Fresnel toward this F0: mixing each lobe's F0, weighted like the lobe, keeps the lobes blended once.
+                        info.specular = computeAnisotropicSpecularLighting(preInfo, V, N, anisotropicOut.anisotropicTangent, anisotropicOut.anisotropicBitangent, anisotropicOut.anisotropy, mix(dielectricEnvironmentR0, reflectivityOut.specularWeight * conductorEnvironmentR0, reflectivityOut.metallic), coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
+                    #else
+                        info.specular = computeAnisotropicSpecularLighting(preInfo, V, N, anisotropicOut.anisotropicTangent, anisotropicOut.anisotropicBitangent, anisotropicOut.anisotropy, specularEnvironmentR0, coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
+                    #endif
+                #elif CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                    // Iridescence mixes the Fresnel toward this F0: mixing each lobe's F0, weighted like the lobe, keeps the lobes blended once.
+                    info.specular = computeSpecularLighting(preInfo, N, mix(dielectricEnvironmentR0, reflectivityOut.specularWeight * conductorEnvironmentR0, reflectivityOut.metallic), coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
                 #else
                     info.specular = computeSpecularLighting(preInfo, N, specularEnvironmentR0, coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
                 #endif

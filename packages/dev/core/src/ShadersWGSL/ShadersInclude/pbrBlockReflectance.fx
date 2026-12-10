@@ -5,14 +5,10 @@
     var baseSpecularEnvironmentReflectance: vec3f = getReflectanceFromBRDFWithEnvLookup(vec3f(reflectanceF0), vec3f(reflectivityOut.reflectanceF90), environmentBrdf);
     
     #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
-        // For OpenPBR, we use a different specular lobe for metallic materials and then blend based on metalness. However,
-        // to do this correctly, we really need reflectivityOut to contain separate F0 and F90 values for purely dielectric
-        // and purely metal. Instead, the values are already a mix of dielectric and metallic values.
-        // So, for intermediate metallic values, the result isn't 100% correct but it seems to work well enough in practice.
-        // Because specular weight in OpenPBR removes the specular lobe entirely for metals, we do need the actual dielectric
-        // F0 value to pickup the weight from the dielectric lobe.
-        let metalEnvironmentReflectance: vec3f = vec3f(reflectivityOut.specularWeight) * getF82Specular(NdotV, clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90, reflectivityOut.roughness);
-        let dielectricEnvironmentReflectance = getReflectanceFromBRDFWithEnvLookup(reflectivityOut.dielectricColorF0, reflectivityOut.colorReflectanceF90, environmentBrdf);
+        // For OpenPBR, we use a different specular lobe for metallic materials and then blend based on metalness.
+        // Each lobe takes the unblended F0 and F90 of its own material, so that they are blended only once.
+        let metalEnvironmentReflectance: vec3f = vec3f(reflectivityOut.specularWeight) * getF82Specular(NdotV, clearcoatOut.conductorEnvironmentR0, reflectivityOut.conductorColorF90, reflectivityOut.roughness);
+        let dielectricEnvironmentReflectance = getReflectanceFromBRDFWithEnvLookup(clearcoatOut.dielectricEnvironmentR0, reflectivityOut.dielectricColorF90, environmentBrdf);
         var colorSpecularEnvironmentReflectance: vec3f = mix(dielectricEnvironmentReflectance, metalEnvironmentReflectance, reflectivityOut.metallic);
     #else
         var colorSpecularEnvironmentReflectance = getReflectanceFromBRDFWithEnvLookup(clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90, environmentBrdf);

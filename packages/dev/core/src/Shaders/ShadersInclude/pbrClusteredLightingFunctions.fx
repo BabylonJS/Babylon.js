@@ -27,14 +27,15 @@
         #ifdef SHEEN
             , sheenOutParams sheenOut
         #endif
-        #ifdef CLEARCOAT
-            , clearcoatOutParams clearcoatOut
-        #endif
+        , clearcoatOutParams clearcoatOut
     ) {
         float NdotV = absEps(dot(N, V));
 #include<pbrBlockReflectance0>
-        #ifdef CLEARCOAT
-            specularEnvironmentR0 = clearcoatOut.specularEnvironmentR0;
+        // As in lightFragment, the clear coat output holds the F0 after iridescence and the clear coat remapping, with or without a clear coat.
+        specularEnvironmentR0 = clearcoatOut.specularEnvironmentR0;
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            dielectricEnvironmentR0 = clearcoatOut.dielectricEnvironmentR0;
+            conductorEnvironmentR0 = clearcoatOut.conductorEnvironmentR0;
         #endif
 
         lightingInfo result;
@@ -96,8 +97,8 @@
                 // Specular contribution
                 #ifdef SPECULARTERM
                     #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
-                        vec3 metalFresnel = reflectivityOut.specularWeight * getF82Specular(preInfo.VdotH, specularEnvironmentR0, reflectivityOut.colorReflectanceF90, reflectivityOut.roughness);
-                        vec3 dielectricFresnel = fresnelSchlickGGX(preInfo.VdotH, reflectivityOut.dielectricColorF0, reflectivityOut.colorReflectanceF90);
+                        vec3 metalFresnel = reflectivityOut.specularWeight * getF82Specular(preInfo.VdotH, conductorEnvironmentR0, reflectivityOut.conductorColorF90, reflectivityOut.roughness);
+                        vec3 dielectricFresnel = fresnelSchlickGGX(preInfo.VdotH, dielectricEnvironmentR0, reflectivityOut.dielectricColorF90);
                         vec3 coloredFresnel = mix(dielectricFresnel, metalFresnel, reflectivityOut.metallic);
                     #else
                         vec3 coloredFresnel = fresnelSchlickGGX(preInfo.VdotH, specularEnvironmentR0, reflectivityOut.colorReflectanceF90);
@@ -108,7 +109,15 @@
                         info.diffuse *= (vec3(1.0) - fresnel);
                     #endif
                     #ifdef ANISOTROPIC
-                        info.specular = computeAnisotropicSpecularLighting(preInfo, V, N, anisotropicOut.anisotropicTangent, anisotropicOut.anisotropicBitangent, anisotropicOut.anisotropy, specularEnvironmentR0, coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
+                        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                            // Iridescence mixes the Fresnel toward this F0: mixing each lobe's F0, weighted like the lobe, keeps the lobes blended once.
+                            info.specular = computeAnisotropicSpecularLighting(preInfo, V, N, anisotropicOut.anisotropicTangent, anisotropicOut.anisotropicBitangent, anisotropicOut.anisotropy, mix(dielectricEnvironmentR0, reflectivityOut.specularWeight * conductorEnvironmentR0, reflectivityOut.metallic), coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
+                        #else
+                            info.specular = computeAnisotropicSpecularLighting(preInfo, V, N, anisotropicOut.anisotropicTangent, anisotropicOut.anisotropicBitangent, anisotropicOut.anisotropy, specularEnvironmentR0, coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
+                        #endif
+                    #elif CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                        // Iridescence mixes the Fresnel toward this F0: mixing each lobe's F0, weighted like the lobe, keeps the lobes blended once.
+                        info.specular = computeSpecularLighting(preInfo, N, mix(dielectricEnvironmentR0, reflectivityOut.specularWeight * conductorEnvironmentR0, reflectivityOut.metallic), coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
                     #else
                         info.specular = computeSpecularLighting(preInfo, N, specularEnvironmentR0, coloredFresnel, AARoughnessFactor, light.vLightDiffuse.rgb);
                     #endif

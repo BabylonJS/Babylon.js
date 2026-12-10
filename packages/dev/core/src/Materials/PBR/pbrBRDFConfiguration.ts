@@ -158,7 +158,8 @@ export class PBRBRDFConfiguration extends MaterialPluginBase {
 
     private _conductorSpecularModel: number = PBRBRDFConfiguration.DEFAULT_CONDUCTOR_SPECULAR_MODEL;
     /**
-     * The material model to use for specular lighting.
+     * The material model to use for specular lighting of conductors (metals).
+     * It applies to the metallic-roughness workflow: the specular-glossiness workflow always uses the glTF model.
      */
     @serialize("conductorSpecularModel")
     @expandToProperty("_markAllSubMeshesAsMiscDirty")
@@ -201,7 +202,11 @@ export class PBRBRDFConfiguration extends MaterialPluginBase {
         defines.LEGACY_SPECULAR_ENERGY_CONSERVATION = this._useLegacySpecularEnergyConservation;
         defines.BASE_DIFFUSE_MODEL = this._baseDiffuseModel;
         defines.DIELECTRIC_SPECULAR_MODEL = this._dielectricSpecularModel;
-        defines.CONDUCTOR_SPECULAR_MODEL = this._conductorSpecularModel;
+        // The OpenPBR conductor model mixes a separate F82 metal lobe in by metalness, which only the metallic workflow has.
+        // The specular-glossiness workflow keeps its single Schlick lobe.
+        defines.CONDUCTOR_SPECULAR_MODEL = (this._material as PBRBaseMaterial).isMetallicWorkflow()
+            ? this._conductorSpecularModel
+            : Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_GLTF;
     }
 
     public override getClassName(): string {
