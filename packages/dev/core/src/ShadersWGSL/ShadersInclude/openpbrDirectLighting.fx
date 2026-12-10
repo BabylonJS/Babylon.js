@@ -49,13 +49,16 @@
 
     // Specular Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_glossy = computeOpenPBRAreaSpecularLighting(
-            preInfo{X},
-            shadowedLightSpecular,
-            baseDielectricReflectance.coloredF0,
-            baseDielectricReflectance.coloredF90
-        );
-        specularFresnel = computeOpenPBRAreaFresnel(preInfo{X}, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
+        // The LTC specular helpers, and the preLightingInfo terms they read, only exist with SPECULARTERM.
+        #ifdef SPECULARTERM
+            slab_glossy = computeOpenPBRAreaSpecularLighting(
+                preInfo{X},
+                shadowedLightSpecular,
+                baseDielectricReflectance.coloredF0,
+                baseDielectricReflectance.coloredF90
+            );
+            specularFresnel = computeOpenPBRAreaFresnel(preInfo{X}, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
+        #endif
     #else
         {
             #ifdef ANISOTROPIC_BASE
@@ -237,20 +240,22 @@
 
     // Metal Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
-            slab_metal = computeOpenPBRAreaConductorSpecularLighting(
-                preInfo{X},
-                shadowedLightSpecular,
-                baseConductorReflectance.coloredF0,
-                baseConductorReflectance.coloredF90
-            );
-        #else
-            slab_metal = computeOpenPBRAreaSpecularLighting(
-                preInfo{X},
-                shadowedLightSpecular,
-                baseConductorReflectance.coloredF0,
-                baseConductorReflectance.coloredF90
-            );
+        #ifdef SPECULARTERM
+            #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                slab_metal = computeOpenPBRAreaConductorSpecularLighting(
+                    preInfo{X},
+                    shadowedLightSpecular,
+                    baseConductorReflectance.coloredF0,
+                    baseConductorReflectance.coloredF90
+                );
+            #else
+                slab_metal = computeOpenPBRAreaSpecularLighting(
+                    preInfo{X},
+                    shadowedLightSpecular,
+                    baseConductorReflectance.coloredF0,
+                    baseConductorReflectance.coloredF90
+                );
+            #endif
         #endif
     #else
         {
@@ -286,12 +291,15 @@
 
     // Coat Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_coat = computeOpenPBRAreaSpecularLighting(
-            preInfoCoat{X},
-            shadowedLightSpecular,
-            vec3f(coatReflectance.F0),
-            vec3f(coatReflectance.F90)
-        );
+        #ifdef SPECULARTERM
+            slab_coat = computeOpenPBRAreaSpecularLighting(
+                preInfoCoat{X},
+                shadowedLightSpecular,
+                vec3f(coatReflectance.F0),
+                vec3f(coatReflectance.F90)
+            );
+            coatFresnel = computeOpenPBRAreaFresnel(preInfoCoat{X}, coatReflectance.F0, coatReflectance.F90);
+        #endif
     #else
         {
             #ifdef ANISOTROPIC_COAT
@@ -364,7 +372,11 @@
         let material_dielectric_gloss: vec3f = material_dielectric_base * (1.0f - specularFresnel) + slab_glossy * specularColoredFresnel;
     #endif
     let material_base_substrate: vec3f = mix(material_dielectric_gloss, slab_metal, base_metalness);
-    let material_coated_base: vec3f = layer(material_base_substrate, slab_coat, coatFresnel, coatAbsorption, vec3f(1.0f));
+    #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
+        let material_coated_base: vec3f = material_base_substrate * coatAbsorption * (1.0f - coatFresnel) + slab_coat;
+    #else
+        let material_coated_base: vec3f = layer(material_base_substrate, slab_coat, coatFresnel, coatAbsorption, vec3f(1.0f));
+    #endif
     material_surface_direct += layer(material_coated_base, slab_fuzz, fuzzFresnel * fuzz_weight, vec3f(1.0f), fuzz_color);
 }
 #endif
