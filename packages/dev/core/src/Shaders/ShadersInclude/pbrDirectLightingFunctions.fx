@@ -120,9 +120,12 @@ vec3 computeProjectionTextureDiffuseLighting(sampler2D projectionLightSampler, m
     }
 
     #if defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        vec3 computeAreaSpecularLighting(preLightingInfo info, vec3 specularColor, vec3 reflectance0, vec3 reflectance90) {
-            vec3 fresnel = specularColor * info.areaLightFresnel.x * reflectance0 + ( vec3( 1.0 ) - specularColor ) * info.areaLightFresnel.y * reflectance90;
-	        return specularColor * fresnel * info.areaLightSpecular;
+        // The LTC Fresnel moments are the norm of the specular lobe (x) and its Schlick moment (y), so the Fresnel
+        // averaged over the lobe is F0 * x + (F90 - F0) * y. The light's specular color scales the reflection once.
+        // Not for an F82 metal, whose F90 holds the edge tint: use computeOpenPBRAreaConductorSpecularLighting for it.
+        vec3 computeAreaSpecularLighting(preLightingInfo info, vec3 lightColor, vec3 reflectance0, vec3 reflectance90) {
+            vec3 fresnel = reflectance0 * info.areaLightFresnel.x + (reflectance90 - reflectance0) * info.areaLightFresnel.y;
+            return lightColor * fresnel * info.areaLightSpecular;
         }
 
         vec3 computeOpenPBRAreaSpecularLighting(preLightingInfo info, vec3 lightColor, vec3 reflectance0, vec3 reflectance90) {
