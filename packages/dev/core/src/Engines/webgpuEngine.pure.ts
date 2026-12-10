@@ -337,6 +337,28 @@ function ToGPUIntegerCoordinate(value: number): number {
     return integer >= 0 && integer <= 0xffffffff ? integer : -1;
 }
 
+// Adds the errors of a shader module compilation to errors. getModuleCode returns the code given to the module, or null when unknown
+function CollectShaderModuleCompilationErrors(info: GPUCompilationInfo, stageName: string, getModuleCode: () => Nullable<string>, errors: string[]): void {
+    let lines: Nullable<string[]> = null;
+
+    for (const message of info.messages) {
+        if (message.type !== "error") {
+            continue;
+        }
+
+        if (message.lineNum > 0) {
+            errors.push(`${stageName.toUpperCase()} SHADER ERROR: ${message.lineNum}:${message.linePos}: ${message.message}`);
+
+            lines ??= getModuleCode()?.split("\n") ?? null;
+            if (lines && message.lineNum <= lines.length) {
+                errors.push(`Offending line [${message.lineNum}] in ${stageName} code: ${lines[message.lineNum - 1]}`);
+            }
+        } else {
+            errors.push(`${stageName.toUpperCase()} SHADER ERROR: ${message.message}`);
+        }
+    }
+}
+
 /**
  * The web GPU engine class provides support for WebGPU version of babylon.js.
  * @since 5.0.0
@@ -675,6 +697,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     private _snapshotHeldBack = false;
     // bumped when the pending creations no longer apply (device lost, engine disposed)
     private _pendingPipelinesGeneration = 0;
+    // bumped when the device is lost (see _preparePipelineContextAsync)
+    private _deviceLossCount = 0;
 
     /**
      * When true (default), the "leftover" uniform buffer of an effect (the buffer that holds the uniforms not declared in a named
@@ -1010,6 +1034,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                                 return;
                             }
                             this._contextWasLost = true;
+                            // the validations of the modules created on the lost device do not apply
+                            this._deviceLossCount++;
                             // the commands of the lost device will not be submitted: their readbacks go on, and fail as lost
                             this._notifySubmitted();
                             Logger.Warn("WebGPU context lost. " + info);
@@ -2953,6 +2979,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     ) {
         const webGpuContext = pipelineContext as WebGPUPipelineContext;
         const shaderLanguage = webGpuContext.shaderProcessingContext.shaderLanguage;
+        // a validation of modules created on a device lost since does not apply (a lost device reports no compilation message)
+        const deviceLossCount = this._deviceLossCount;
 
         if (shaderLanguage === ShaderLanguage.GLSL && !this._glslangAndTintAreFullyLoaded) {
             await this.prepareGlslangAndTintAsync();
@@ -2977,13 +3005,40 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             rawFragment: rawFragmentSourceCode,
         };
 
+        let stages: IWebGPURenderPipelineStageDescriptor;
         if (createAsRaw) {
-            webGpuContext.stages = this._compileRawPipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, shaderLanguage);
+            stages = this._compileRawPipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, shaderLanguage);
         } else {
-            webGpuContext.stages = this._compilePipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, defines, shaderLanguage);
+            stages = this._compilePipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, defines, shaderLanguage);
+        }
+        webGpuContext.stages = stages;
+        webGpuContext.compilationFailed = false;
+
+        // The context is ready now, as the draws do not wait for the modules to compile. An error of their compilation is only known once
+        // they compiled: the context is then no longer ready, and the error is reported by the rejection of this preparation
+        onReady();
+
+        const [vertexInfo, fragmentInfo] = await Promise.all([stages.vertexStage.module.getCompilationInfo(), stages.fragmentStage?.module.getCompilationInfo()]);
+
+        if (webGpuContext.isDisposed || webGpuContext.stages !== stages || this._isDisposed || this._deviceLossCount !== deviceLossCount) {
+            // released, prepared again (the preparation of the new stages validates them), or the device is gone
+            return;
         }
 
-        onReady();
+        // The code given to the modules is only known for WGSL (GLSL is converted by Tint)
+        const getModuleCode = (sourceCode: string, type: string) =>
+            shaderLanguage !== ShaderLanguage.WGSL ? null : createAsRaw ? sourceCode : this._getWGSLShader(sourceCode, type, defines);
+
+        const errors: string[] = [];
+        CollectShaderModuleCompilationErrors(vertexInfo, "vertex", () => getModuleCode(vertexSourceCode, "vertex"), errors);
+        if (fragmentInfo) {
+            CollectShaderModuleCompilationErrors(fragmentInfo, "fragment", () => getModuleCode(fragmentSourceCode, "fragment"), errors);
+        }
+
+        if (errors.length) {
+            webGpuContext.compilationFailed = true;
+            throw new Error(errors.join("\n"));
+        }
     }
 
     /**
@@ -3681,7 +3736,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
         };
 
-        return this.createCubeTexture(
+        const texture = this.createCubeTexture(
             rootUrl,
             scene,
             null,
@@ -3698,6 +3753,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             false,
             buffer
         );
+
+        texture._isPrefiltered = true;
+
+        return texture;
     }
 
     /**
@@ -3886,6 +3945,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         const data = new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength);
 
+        texture._uploadedCompressedFormat = internalFormat;
         this._textureHelper.updateTexture(data, texture, width, height, texture.depth, gpuTextureWrapper.format, faceIndex, lod, false, false, 0, 0);
     }
 
@@ -3910,6 +3970,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (!texture._hardwareTexture?.underlyingResource) {
             gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture, width, height);
+            // A WebGPU texture keeps the format it is created with
+            texture._uploadedCompressedFormat = null;
         }
 
         const data = new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength);
@@ -3932,6 +3994,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (!texture._hardwareTexture?.underlyingResource) {
             gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture);
+            // A WebGPU texture keeps the format it is created with
+            texture._uploadedCompressedFormat = null;
         }
 
         if (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement) {

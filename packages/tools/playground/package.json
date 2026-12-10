@@ -5,6 +5,8 @@
     "scripts": {
         "build": "vite build && npm run build:next",
         "build:next": "vite build -c vite.next.config.ts",
+        "build:production": "npm run clean && vite build && npm run build:next -- --mode production-release && npm run build:runner",
+        "build:runner": "vite build -c vite.runner.config.ts --mode production-release",
         "build:declaration": "build-tools -c pud --config ./config.json",
         "build:deployment": "npm run clean && vite build && npm run build:next",
         "build:esm": "node scripts/build-esm-bundles.mjs",

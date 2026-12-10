@@ -50,19 +50,19 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
     const classes = useStyles();
     const editorHostRef = useRef<HTMLDivElement>(null);
     const { isDarkMode } = useThemeMode();
-    const typingStatus = useObservableState(
-        useCallback(() => service.typingStatus, [service]),
-        service.onTypingStatusChanged
-    );
-    const activeFile = useObservableState(
-        useCallback(() => service.activeFile, [service]),
-        service.onActiveFileChanged
-    );
     const files = Object.keys(
         useObservableState(
             useCallback(() => service.documentService.document.files, [service]),
             service.documentService.onChanged
         )
+    );
+    const activeFile = useObservableState(
+        useCallback(() => service.activeFile, [service]),
+        service.onActiveFileChanged
+    );
+    const typingStatus = useObservableState(
+        useCallback(() => service.typingStatus, [service]),
+        service.onTypingStatusChanged
     );
     const panelId = useId();
     const activeTab = activeFile === undefined ? -1 : files.indexOf(activeFile);
@@ -89,8 +89,8 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
             )}
             <div
                 ref={editorHostRef}
-                id={panelId}
                 className={classes.editor}
+                id={panelId}
                 role="tabpanel"
                 aria-labelledby={activeTab >= 0 ? `${panelId}-tab-${activeTab}` : undefined}
                 data-testid="playground-next-monaco"

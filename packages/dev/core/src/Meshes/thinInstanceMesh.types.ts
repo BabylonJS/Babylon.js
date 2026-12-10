@@ -1,23 +1,10 @@
 import { type Nullable, type DeepImmutableObject } from "../types";
 import { type Matrix } from "../Maths/math.vector";
-import { type VertexBuffer, type Buffer } from "../Buffers/buffer";
+import { type Buffer } from "../Buffers/buffer";
 declare module "./mesh.pure" {
     /** @internal */
     // eslint-disable-next-line @typescript-eslint/naming-convention
     export interface Mesh {
-        /**
-         * Gets or sets a boolean defining if we want picking to pick thin instances as well
-         */
-        thinInstanceEnablePicking: boolean;
-
-        /**
-         * Indicates that a buffer created as static should be recreated if the buffer is updated (by calling thinInstanceSetMatrixAt or thinInstanceSetAttributeAt, for eg.)
-         * If this flag is false (the default behavior), a buffer created as "static" won't show any update done to it, and will stay the same as it was created.
-         * Note however that recreating a buffer each time there's a change will have some performance cost, that's why it is set to false by default.
-         * You should set this flag to true only if your static buffers should change infrequently. If they change frequently, you should create your buffers as "dynamic" instead.
-         */
-        thinInstanceAllowAutomaticStaticBufferRecreation: boolean;
-
         /**
          * Creates a new thin instance
          * @param matrix the matrix or array of matrices (position, rotation, scale) of the thin instance(s) to create
@@ -116,17 +103,5 @@ declare module "./mesh.pure" {
 
         /** @internal */
         _thinInstanceRecreateBuffer(kind: string, staticBuffer?: boolean): void;
-
-        /** @internal */
-        _userThinInstanceBuffersStorage: {
-            /** @internal */
-            data: { [key: string]: Float32Array };
-            /** @internal */
-            sizes: { [key: string]: number };
-            /** @internal */
-            vertexBuffers: { [key: string]: Nullable<VertexBuffer> };
-            /** @internal */
-            strides: { [key: string]: number };
-        };
     }
 }

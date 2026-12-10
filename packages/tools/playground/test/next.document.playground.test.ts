@@ -172,7 +172,11 @@ test("Classic requests the complete snapshot ref when it contains URL and replac
     const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
     await context.route("https://snippet.babylonjs.com/CORPUS/7", (route) => route.fulfill({ json: { ...metadata, jsonPayload: payload } }));
     await context.route("https://cdn.babylonjs.com/timestamp.js?*", (route) => route.fulfill({ contentType: "application/javascript", body: "" }));
-    await context.route(`${snapshotOrigin}/**`, (route) => route.abort());
+    const frameworkPath = "/refs/heads/feature-snapshot%3Dqa%24%24+%26%23%25raw/babylon.js";
+    await context.route(
+        (url) => url.origin === snapshotOrigin && url.pathname === frameworkPath,
+        (route) => route.abort()
+    );
 
     const url = new URL(nextUrl!);
     url.search = "?snapshot=refs/heads/feature-snapshot=qa$$+%26%23%raw";
@@ -182,7 +186,7 @@ test("Classic requests the complete snapshot ref when it contains URL and replac
     await expect(classic).toHaveAttribute("href", /#CORPUS#7$/);
     const [classicPage, frameworkRequest] = await Promise.all([page.waitForEvent("popup"), WaitForSnapshotFrameworkRequest(context), classic.click()]);
     expect(frameworkRequest.frame().page()).toBe(classicPage);
-    expect(new URL(frameworkRequest.url()).pathname).toBe("/refs/heads/feature-snapshot%3Dqa%24%24+%26%23%25raw/babylon.js");
+    expect(new URL(frameworkRequest.url()).pathname).toBe(frameworkPath);
 });
 
 test("Preview asks before discarding edits when local draft storage fails", async ({ page }) => {

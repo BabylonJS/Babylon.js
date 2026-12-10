@@ -22,6 +22,7 @@ export class MetadataComponent extends React.Component<IMetadataComponentProps, 
         this._tagsRef = React.createRef();
 
         this.props.globalState.onDisplayMetadataObservable.add((value) => {
+            this._documentGeneration = props.globalState.documentGeneration;
             this.setState({ isVisible: value });
         });
 
@@ -52,6 +53,10 @@ export class MetadataComponent extends React.Component<IMetadataComponentProps, 
     }
 
     onOk() {
+        if (this._documentGeneration !== this.props.globalState.documentGeneration) {
+            this.onCancel();
+            return;
+        }
         this.props.globalState.currentSnippetTitle = this._titleRef.current!.value;
         this.props.globalState.currentSnippetDescription = this._descriptionRef.current!.value;
         this.props.globalState.currentSnippetTags = this._tagsRef.current!.value;
@@ -64,6 +69,8 @@ export class MetadataComponent extends React.Component<IMetadataComponentProps, 
         this.setState({ isVisible: false });
         this.props.globalState.onMetadataWindowHiddenObservable.notifyObservers(false);
     }
+
+    private _documentGeneration = 0;
 
     public override render() {
         if (!this.state.isVisible) {
