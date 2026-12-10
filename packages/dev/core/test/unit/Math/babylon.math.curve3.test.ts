@@ -43,4 +43,40 @@ describe("Curve3.ArcThru3Points", () => {
             expect(path.getNormals()[0]).toBeDefined();
         }
     });
+
+    it("does not cut short an arc that ends next to where it starts", () => {
+        // Points at 0, 180 and 359 degrees: the arc is 359 degrees long, but its end is close enough to its
+        // start that the end test stopped at the very first sample and returned only first and third.
+        const onCircle = (degrees: number) => new Vector3(Math.cos((degrees * Math.PI) / 180), Math.sin((degrees * Math.PI) / 180), 0);
+        for (const [end, steps] of [
+            [359, 32],
+            [359.9, 32],
+            [350, 4],
+        ]) {
+            const points = Curve3.ArcThru3Points(onCircle(0), onCircle(180), onCircle(end), steps).getPoints();
+            const sweep = (end * Math.PI) / 180;
+
+            // One sample every 1 / steps radians up to the end point, so no segment is much longer than one step
+            // (the last one, to the end point, can be up to the end test's tolerance)
+            expect(points.length).toBeGreaterThan(sweep * steps - 1);
+            for (let i = 1; i < points.length; i++) {
+                expect(Vector3.Distance(points[i - 1], points[i])).toBeLessThan(1.6 / steps);
+            }
+            expect(points[points.length - 1].equals(onCircle(end))).toBe(true);
+            for (const point of points) {
+                expect(point.length()).toBeCloseTo(1, 10);
+            }
+            // The arc goes through the middle point
+            const nearest = Math.min(...points.map((point) => Vector3.Distance(point, onCircle(180))));
+            expect(nearest).toBeLessThan(1 / steps);
+        }
+    });
+
+    it("keeps the samples of an ordinary arc", () => {
+        const points = Curve3.ArcThru3Points(first, second, third, 32).getPoints();
+        // Half a turn: samples at 0, 1/32, ..., 100/32 radians, then the end point
+        expect(points.length).toBe(102);
+        expect(points[0].equalsWithEpsilon(first, 1e-12)).toBe(true);
+        expect(points[101].equals(third)).toBe(true);
+    });
 });

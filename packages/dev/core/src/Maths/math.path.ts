@@ -1224,13 +1224,23 @@ export class Curve3 {
             }
         } else {
             const dStep = 1 / steps;
+            // Angle from first to third around zAxis, in (0, 2 * PI]. An arc of almost a full turn ends next to
+            // where it starts, so the closeness test below only counts in the last half turn of the arc.
+            const thirdFromCenter = third.subtract(center);
+            let sweep = Math.atan2(Vector3.Dot(thirdFromCenter, yAxis), Vector3.Dot(thirdFromCenter, xAxis));
+            if (sweep <= 0) {
+                sweep += 2 * Math.PI;
+            }
+            const minEndTheta = sweep - Math.PI;
             let theta = 0;
+            let pointTheta: number;
             let point: Vector3;
             do {
+                pointTheta = theta;
                 point = center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta))));
                 arc.push(point);
                 theta += dStep;
-            } while (!point.equalsWithEpsilon(third, radius * dStep * 1.1));
+            } while (pointTheta < minEndTheta || !point.equalsWithEpsilon(third, radius * dStep * 1.1));
             arc.push(third);
             if (closed) {
                 arc.push(first);
