@@ -74,6 +74,7 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
      * Gets the GPU time spent in the main render pass for the last frame rendered (in nanoseconds).
      * You have to enable the "timestamp-query" extension in the engine constructor options and set engine.enableGPUTimingMeasurements = true.
      * It will only return time spent in the main pass, not additional render target / compute passes (if any)!
+     * Unavailable (`undefined`) when the engine was created with `gpuTimingScope: "frame"`.
      */
     public readonly gpuTimeInFrameForMainPass?: WebGPUPerfCounter;
 
@@ -95,8 +96,16 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
         if (this._timestampQuery.enable === enable) {
             return;
         }
-        (this.gpuTimeInFrameForMainPass as any) = enable ? new WebGPUPerfCounter() : undefined;
         this._timestampQuery.enable = enable;
+        (this.gpuTimeInFrameForMainPass as any) = this._timestampQuery.passTimingEnabled ? new WebGPUPerfCounter() : undefined;
+    }
+
+    /**
+     * Gets whether per-pass GPU timing measurements are active (timing is enabled and scope includes passes).
+     * @internal
+     */
+    public get _enableGPUPassTimingMeasurements(): boolean {
+        return !!this._timestampQuery?.passTimingEnabled;
     }
 
     protected _currentPassIsMainPass() {

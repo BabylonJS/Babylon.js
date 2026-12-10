@@ -1,10 +1,16 @@
 import { type QueryType } from "core/Engines/WebGPU/webgpuConstants";
+import { ComputeShader } from "core/Compute/computeShader.pure";
+import { WebGPUClearQuad } from "core/Engines/WebGPU/webgpuClearQuad";
+import { WebGPUPerfCounter } from "core/Engines/WebGPU/webgpuPerfCounter";
 import { WebGPUQuerySet } from "core/Engines/WebGPU/webgpuQuerySet";
+import { WebGPURenderTargetWrapper } from "core/Engines/WebGPU/webgpuRenderTargetWrapper";
 import { WebGPUDurationMeasure, WebGPUTimestampQuery } from "core/Engines/WebGPU/webgpuTimestampQuery";
-import { WebGPUEngine } from "core/Engines/webgpuEngine";
+import { WebGPUEngine, type WebGPUEngineOptions } from "core/Engines/webgpuEngine";
+import { RegisterEnginesWebGPUExtensionsEngineComputeShader } from "core/Engines/WebGPU/Extensions/engine.computeShader.pure";
 import { RegisterEnginesWebGPUExtensionsEngineQuery } from "core/Engines/WebGPU/Extensions/engine.query.pure";
+import { EngineStore } from "core/Engines/engineStore";
 import { Observable } from "core/Misc/observable";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // A device, buffer manager, engine and command encoder that record what is asked of them; the mapped range holds two timestamps 2500 ns apart.
 // The engine waits for submissions with WebGPUEngine's own methods; submitEncoders() is what flushFramebuffer does right after queue.submit
@@ -78,6 +84,31 @@ function frameEngine(order: string[] = []): WebGPUEngine {
 }
 
 describe("WebGPU frame timestamps", () => {
+    it("measures the whole frame without stamping or resolving intermediate passes in frame-only mode", async () => {
+        const t = setup();
+        const query = new WebGPUTimestampQuery(t.engine as any, t.device as any, t.bufferManager as any, false);
+        const e = encoder();
+        query.enable = true;
+        expect(t.device.createQuerySet).toHaveBeenCalledWith(expect.objectContaining({ count: 2 }));
+        query.startFrame(e as any);
+        for (const pass of [{ colorAttachments: [] }, {}]) {
+            const descriptor = { ...pass, timestampWrites: {} as GPUComputePassTimestampWrites };
+            query.startPass(descriptor, 40);
+            query.endPass(40, {
+                _addDuration: () => {
+                    throw new Error("unexpected pass sample");
+                },
+            } as any);
+            expect(descriptor.timestampWrites).toBeUndefined();
+        }
+        expect(e.resolveQuerySet).not.toHaveBeenCalled();
+        query.endFrame(e as any);
+        t.submitEncoders();
+        await tick();
+        expect(e.resolveQuerySet).toHaveBeenCalledOnce();
+        expect(query.gpuFrameTimeCounter.current).toBe(2500);
+    });
+
     it("timestamps the first upload encoder before begin-frame observers even when they flush", () => {
         const engine = frameEngine();
         const start = vi.fn();
@@ -773,5 +804,232 @@ describe("WebGPU query set disposed during a readback", () => {
         expect(q.buffers[1].unmap).toHaveBeenCalledTimes(3);
         expect(q.destroyed()).toEqual([]);
         expect(q.deferred).toEqual([]);
+    });
+});
+
+describe("WebGPU frame-only timing scope isolation and counter gating", () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        EngineStore.Instances.length = 0;
+    });
+
+    it("omits per-pass counters in frame-only mode and allocates them in frame-and-passes mode", () => {
+        const makeEngine = (measurePasses: boolean, createQuerySetImpl?: () => unknown) => {
+            const t = setup();
+            if (createQuerySetImpl) {
+                t.device.createQuerySet = vi.fn(createQuerySetImpl) as any;
+            }
+            const engine = Object.assign(frameEngine(), {
+                getCaps: () => ({ supportComputeShaders: true }),
+                createComputeContext: () => ({ clear: () => {}, bindGroupsToPass: () => {} }),
+                createComputeEffect: () => ({}),
+                createRenderTargetTexture: () => ({}),
+                _createInternalTexture: () => ({}),
+                _releaseRenderTargetWrapper: () => {},
+            }) as WebGPUEngine;
+            (engine as any)._timestampQuery = new WebGPUTimestampQuery(engine, t.device as any, t.bufferManager as any, measurePasses);
+            return { engine, t };
+        };
+
+        const frameOnly = makeEngine(false);
+        frameOnly.engine.enableGPUTimingMeasurements = true;
+        expect(frameOnly.engine.enableGPUTimingMeasurements).toBe(true);
+        expect(frameOnly.engine._enableGPUPassTimingMeasurements).toBe(false);
+        expect(frameOnly.engine.gpuTimeInFrameForMainPass).toBeUndefined();
+        expect(new WebGPURenderTargetWrapper(false, false, { width: 16, height: 16 }, frameOnly.engine).gpuTimeInFrame).toBeUndefined();
+        expect(new ComputeShader("frameOnlyCS", frameOnly.engine, { computeSource: "" }, { bindingsMapping: {} }).gpuTimeInFrame).toBeUndefined();
+
+        const full = makeEngine(true);
+        full.engine.enableGPUTimingMeasurements = true;
+        expect(full.engine.enableGPUTimingMeasurements).toBe(true);
+        expect(full.engine._enableGPUPassTimingMeasurements).toBe(true);
+        expect(full.engine.gpuTimeInFrameForMainPass).toBeInstanceOf(WebGPUPerfCounter);
+        expect(new WebGPURenderTargetWrapper(false, false, { width: 16, height: 16 }, full.engine).gpuTimeInFrame).toBeInstanceOf(WebGPUPerfCounter);
+        expect(new ComputeShader("fullCS", full.engine, { computeSource: "" }, { bindingsMapping: {} }).gpuTimeInFrame).toBeInstanceOf(WebGPUPerfCounter);
+
+        full.engine.enableGPUTimingMeasurements = false;
+        expect(full.engine.gpuTimeInFrameForMainPass).toBeUndefined();
+
+        // If timestamp-query creation fails, enableGPUTimingMeasurements rolls back and gpuTimeInFrameForMainPass stays undefined.
+        const unsupported = makeEngine(true, () => {
+            throw new Error("timestamp-query not enabled");
+        });
+        unsupported.engine.enableGPUTimingMeasurements = true;
+        expect(unsupported.engine.enableGPUTimingMeasurements).toBe(false);
+        expect(unsupported.engine._enableGPUPassTimingMeasurements).toBe(false);
+        expect(unsupported.engine.gpuTimeInFrameForMainPass).toBeUndefined();
+    });
+
+    it("passes undefined to beginComputePass without leaking another engine's QuerySet via shared ComputePassDescriptor", () => {
+        RegisterEnginesWebGPUExtensionsEngineComputeShader();
+
+        const makeComputeEngine = (measurePasses: boolean, tag: string) => {
+            const t = setup();
+            const querySet = { tag, destroy: vi.fn() };
+            t.device.createQuerySet = vi.fn(() => querySet) as any;
+            const recordedDescriptors: Array<GPUComputePassDescriptor | undefined> = [];
+            const renderEncoder = {
+                ...encoder(),
+                beginComputePass: vi.fn((descriptor?: GPUComputePassDescriptor) => {
+                    // Snapshot the descriptor as WebGPU reads it at call time.
+                    recordedDescriptors.push(
+                        descriptor ? { ...descriptor, timestampWrites: descriptor.timestampWrites ? { ...descriptor.timestampWrites } : undefined } : undefined
+                    );
+                    return {
+                        setPipeline: vi.fn(),
+                        dispatchWorkgroups: vi.fn(),
+                        dispatchWorkgroupsIndirect: vi.fn(),
+                        end: vi.fn(),
+                    };
+                }),
+            };
+            const engine = Object.assign(frameEngine(), {
+                _renderEncoder: renderEncoder,
+                _timestampIndex: 0,
+                _lazyClearTarget: null,
+            }) as WebGPUEngine;
+            (engine as any)._timestampQuery = new WebGPUTimestampQuery(engine, t.device as any, t.bufferManager as any, measurePasses);
+            engine.enableGPUTimingMeasurements = true;
+            return { engine, querySet, renderEncoder, recordedDescriptors };
+        };
+
+        const effect = { _pipelineContext: { computePipeline: {} } } as any;
+        const context = { bindGroupsToPass: vi.fn() } as any;
+
+        const fullEngine = makeComputeEngine(true, "full");
+        const frameOnlyEngine = makeComputeEngine(false, "frameOnly");
+        const fullCounter = new WebGPUPerfCounter();
+        const frameOnlyCounter = new WebGPUPerfCounter();
+        const addDurationSpy = vi.spyOn(frameOnlyCounter, "_addDuration");
+
+        // 1. Full-timing engine dispatches with a counter -> stamps its own querySet.
+        fullEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1, undefined, fullCounter);
+        expect(fullEngine.recordedDescriptors).toHaveLength(1);
+        expect(fullEngine.recordedDescriptors[0]?.timestampWrites?.querySet).toBe(fullEngine.querySet);
+        expect(fullEngine.engine._timestampIndex).toBe(2);
+
+        // 2. Frame-only engine dispatches WITHOUT a counter -> must pass undefined, never fullEngine's querySet.
+        frameOnlyEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1);
+        expect(frameOnlyEngine.recordedDescriptors[0]).toBeUndefined();
+        expect(frameOnlyEngine.engine._timestampIndex).toBe(0);
+
+        // 3. Frame-only engine dispatches WITH a counter -> startPass clears timestampWrites, so must pass undefined and skip endPass.
+        frameOnlyEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1, undefined, frameOnlyCounter);
+        expect(frameOnlyEngine.recordedDescriptors[1]).toBeUndefined();
+        expect(frameOnlyEngine.engine._timestampIndex).toBe(0);
+        expect(addDurationSpy).not.toHaveBeenCalled();
+
+        // 4. Even if beginComputePass throws on fullEngine, shared ComputePassDescriptor.timestampWrites is cleared in finally.
+        fullEngine.renderEncoder.beginComputePass.mockImplementationOnce(() => {
+            throw new Error("simulated pass error");
+        });
+        expect(() => fullEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1, undefined, fullCounter)).toThrow("simulated pass error");
+        frameOnlyEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1);
+        expect(frameOnlyEngine.recordedDescriptors[2]).toBeUndefined();
+    });
+
+    it("snapshots gpuTimingScope in the WebGPUEngine constructor across caller option mutation and re-initialization", async () => {
+        const createdQuerySets: GPUQuerySetDescriptor[] = [];
+        const makeMockDevice = () => {
+            const createBuffer = () => ({ mapAsync: vi.fn(async () => {}), getMappedRange: vi.fn(() => new ArrayBuffer(16)), unmap: vi.fn(), destroy: vi.fn() });
+            const createTexture = () => ({ createView: () => ({}), destroy: vi.fn() });
+            return {
+                features: new Set<string>(["timestamp-query"]),
+                limits: {
+                    maxTextureDimension2D: 8192,
+                    maxTextureArrayLayers: 256,
+                    maxBindGroups: 4,
+                    maxDynamicUniformBuffersPerPipelineLayout: 8,
+                    maxDynamicStorageBuffersPerPipelineLayout: 4,
+                    maxSampledTexturesPerShaderStage: 16,
+                    maxSamplersPerShaderStage: 16,
+                    maxStorageBuffersPerShaderStage: 8,
+                    maxStorageTexturesPerShaderStage: 4,
+                    maxUniformBuffersPerShaderStage: 12,
+                    maxUniformBufferBindingSize: 65536,
+                    maxStorageBufferBindingSize: 134217728,
+                    minUniformBufferOffsetAlignment: 256,
+                    minStorageBufferOffsetAlignment: 256,
+                    maxVertexBuffers: 8,
+                    maxVertexAttributes: 16,
+                    maxVertexBufferArrayStride: 2048,
+                    maxColorAttachments: 8,
+                    maxComputeWorkgroupStorageSize: 16384,
+                    maxComputeInvocationsPerWorkgroup: 256,
+                    maxComputeWorkgroupSizeX: 256,
+                    maxComputeWorkgroupSizeY: 256,
+                    maxComputeWorkgroupSizeZ: 64,
+                    maxComputeWorkgroupsPerDimension: 65535,
+                },
+                queue: { submit: vi.fn(), writeBuffer: vi.fn() },
+                addEventListener: vi.fn(),
+                lost: new Promise(() => {}),
+                createCommandEncoder: vi.fn(() => encoder()),
+                createBuffer: vi.fn(createBuffer),
+                createTexture: vi.fn(createTexture),
+                createSampler: vi.fn(() => ({})),
+                createBindGroupLayout: vi.fn(() => ({})),
+                createPipelineLayout: vi.fn(() => ({})),
+                createBindGroup: vi.fn(() => ({})),
+                createShaderModule: vi.fn(() => ({ getCompilationInfo: vi.fn(async () => ({ messages: [] })) })),
+                createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn(() => ({})) })),
+                createQuerySet: vi.fn((desc: GPUQuerySetDescriptor) => {
+                    createdQuerySets.push(desc);
+                    return { destroy: vi.fn() };
+                }),
+            };
+        };
+
+        vi.stubGlobal("navigator", {
+            userAgent: "",
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(["timestamp-query"]),
+                    limits: makeMockDevice().limits,
+                    info: { vendor: "", architecture: "", device: "", description: "" },
+                    requestDevice: vi.fn(async () => makeMockDevice()),
+                })),
+            },
+        });
+        vi.spyOn(WebGPUClearQuad, "LoadShadersAsync").mockResolvedValue();
+        vi.spyOn(WebGPUClearQuad.prototype, "whenReadyAsync").mockResolvedValue();
+
+        const canvas = {
+            width: 64,
+            height: 64,
+            clientWidth: 64,
+            clientHeight: 64,
+            style: {},
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            setAttribute: () => {},
+            getContext: () => ({
+                configure: vi.fn(),
+                getCurrentTexture: vi.fn(() => ({ createView: () => ({}) })),
+            }),
+        };
+
+        const options: WebGPUEngineOptions = { antialias: false, gpuTimingScope: "frame" };
+        const engine = new WebGPUEngine(canvas as unknown as HTMLCanvasElement, options);
+        // Stub main attachment / resize setup that requires full shader compilation not relevant to timestamp scope.
+        vi.spyOn(engine as any, "_initializeContextAndSwapChain").mockImplementation(() => {});
+        vi.spyOn(engine as any, "_initializeMainAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "resize").mockImplementation(() => {});
+
+        // Mutate the caller's options object before initAsync() and before a simulated restoration initAsync().
+        options.gpuTimingScope = "frame-and-passes";
+
+        await engine.initAsync();
+        engine.enableGPUTimingMeasurements = true;
+        expect(createdQuerySets.at(-1)?.count).toBe(2);
+        expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
+
+        // Simulate device restoration re-running initAsync() after context loss.
+        await engine.initAsync();
+        engine.enableGPUTimingMeasurements = true;
+        expect(createdQuerySets.at(-1)?.count).toBe(2);
+        expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
     });
 });
