@@ -1232,15 +1232,22 @@ export class Curve3 {
                 sweep += 2 * Math.PI;
             }
             const minEndTheta = sweep - Math.PI;
-            let theta = 0;
-            let pointTheta: number;
-            let point: Vector3;
-            do {
-                pointTheta = theta;
-                point = center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta))));
-                arc.push(point);
-                theta += dStep;
-            } while (pointTheta < minEndTheta || !point.equalsWithEpsilon(third, radius * dStep * 1.1));
+            // Always include the starting point.
+            arc.push(center.add(xAxis.scale(radius)));
+            // Guard: skip the interior-sampling loop when one step already spans the whole arc
+            // (dStep >= sweep), which includes steps=0 (dStep=Infinity). The arc then reduces to
+            // [first, third] with no intermediate samples.
+            if (dStep < sweep) {
+                let theta = dStep;
+                let pointTheta: number;
+                let point: Vector3;
+                do {
+                    pointTheta = theta;
+                    point = center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta))));
+                    arc.push(point);
+                    theta += dStep;
+                } while (pointTheta < minEndTheta || !point.equalsWithEpsilon(third, radius * dStep * 1.1));
+            }
             arc.push(third);
             if (closed) {
                 arc.push(first);

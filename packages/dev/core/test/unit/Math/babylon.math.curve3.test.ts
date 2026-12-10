@@ -72,6 +72,20 @@ describe("Curve3.ArcThru3Points", () => {
         }
     });
 
+    it("returns two endpoints for zero steps or a step that spans the whole arc", () => {
+        const onCircle270 = (degrees: number) => new Vector3(Math.cos((degrees * Math.PI) / 180), Math.sin((degrees * Math.PI) / 180), 0);
+        // steps=0: dStep=Infinity, no interior sample possible
+        const pts0 = Curve3.ArcThru3Points(onCircle270(0), onCircle270(90), onCircle270(270), 0).getPoints();
+        expect(pts0.length).toBe(2);
+        expect(pts0[0].equalsWithEpsilon(onCircle270(0), 1e-12)).toBe(true);
+        expect(pts0[1].equals(onCircle270(270))).toBe(true);
+        // steps=0.2: dStep=5 > sweep(270-deg)~4.71, no interior sample possible
+        const pts02 = Curve3.ArcThru3Points(onCircle270(0), onCircle270(90), onCircle270(270), 0.2).getPoints();
+        expect(pts02.length).toBe(2);
+        expect(pts02[0].equalsWithEpsilon(onCircle270(0), 1e-12)).toBe(true);
+        expect(pts02[1].equals(onCircle270(270))).toBe(true);
+    });
+
     it("keeps the samples of an ordinary arc", () => {
         const points = Curve3.ArcThru3Points(first, second, third, 32).getPoints();
         // Half a turn: samples at 0, 1/32, ..., 100/32 radians, then the end point
