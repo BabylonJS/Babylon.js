@@ -677,27 +677,32 @@ export class _GLTFAnimation {
             animation.dataType === Animation.ANIMATIONTYPE_FLOAT
                 ? animation.floatInterpolateFunction === Animation.prototype.floatInterpolateFunction
                 : animation.dataType === Animation.ANIMATIONTYPE_VECTOR3 && animation.vector3InterpolateFunction === Animation.prototype.vector3InterpolateFunction;
+        const hasSphericalInterpolation =
+            animationChannelTargetPath === AnimationChannelTargetPath.ROTATION &&
+            useQuaternion &&
+            animation.dataType === Animation.ANIMATIONTYPE_QUATERNION &&
+            animation.quaternionInterpolateFunction === Animation.prototype.quaternionInterpolateFunction;
+        const isUnitQuaternion = (value: unknown): value is Quaternion => value instanceof Quaternion && Math.abs(value.lengthSquared() - 1) <= 1e-6;
         const hasEasing = (index: number) =>
             index + 1 < keyFrames.length && keyFrames[index].interpolation !== AnimationKeyInterpolation.STEP && !!(keyFrames[index].easingFunction ?? easingFunction);
         const needsStepHold = (index: number) => bakeEasing && index + 1 < keyFrames.length && keyFrames[index].interpolation === AnimationKeyInterpolation.STEP;
-        const isLinearSpan = (index: number) => {
+        const canUseEndpoints = (index: number) => {
             const startKey = keyFrames[index];
             const endKey = keyFrames[index + 1];
             return (
                 bakeEasing &&
-                isVectorTrack &&
-                hasLinearInterpolation &&
                 !!endKey &&
                 startKey.interpolation !== AnimationKeyInterpolation.STEP &&
                 !hasEasing(index) &&
                 (startKey.outTangent === undefined || endKey.inTangent === undefined) &&
                 typeof startKey.value !== "function" &&
-                typeof endKey.value !== "function"
+                typeof endKey.value !== "function" &&
+                ((isVectorTrack && hasLinearInterpolation) || (hasSphericalInterpolation && isUnitQuaternion(startKey.value) && isUnitQuaternion(endKey.value)))
             );
         };
-        const mayStartWithJump = (index: number) => index > 0 && isLinearSpan(index - 1) && hasEasing(index);
+        const mayStartWithJump = (index: number) => bakeEasing && index > 0 && hasEasing(index) && !needsStepHold(index - 1);
         const getSampleCount = (index: number) => {
-            if (needsStepHold(index) || isLinearSpan(index)) {
+            if (needsStepHold(index) || canUseEndpoints(index)) {
                 return 1;
             }
             const startFrame = keyFrames[index].frame;
@@ -746,15 +751,27 @@ export class _GLTFAnimation {
                 if (inputs.length && time <= inputs[inputs.length - 1]) {
                     continue;
                 }
-                const value: number | Vector3 | Quaternion = animation._interpolate(frame, state);
+                let value: number | Vector3 | Quaternion = animation._interpolate(frame, state);
                 if (sample === 0 && mayStartWithJump(i)) {
-                    const keyValue: number | Vector3 = keyFrames[i].value;
-                    const startsWithJump = typeof keyValue === "number" ? value !== keyValue : !keyValue.equals(value as Vector3);
                     const previousTime = _GLTFAnimation._PreviousFloat32(time);
-                    if (startsWithJump && previousTime > inputs[inputs.length - 1]) {
-                        // Finish the preceding linear span before writing the discontinuous boundary value.
-                        const previousFrame = previousTime * fps;
-                        writeSample(previousFrame < frame ? animation._interpolate(previousFrame, state) : keyValue, previousTime);
+                    if (previousTime > inputs[inputs.length - 1]) {
+                        // Custom interpolators may reuse their result object.
+                        if (typeof value !== "number") {
+                            value = value.clone();
+                        }
+                        // Probe within double precision of the boundary so a smooth slope does not look like a jump.
+                        const leftFrame = frame - Math.max(Number.MIN_VALUE, Math.abs(frame) * Number.EPSILON);
+                        const leftValue: number | Vector3 | Quaternion = animation._interpolate(leftFrame, state);
+                        const startsWithJump =
+                            typeof value === "number"
+                                ? typeof leftValue === "number" && Math.abs(value - leftValue) > 1e-7 * Math.max(1, Math.abs(value), Math.abs(leftValue))
+                                : value instanceof Quaternion
+                                  ? leftValue instanceof Quaternion && !value.isApprox(leftValue, 1e-7)
+                                  : leftValue instanceof Vector3 && !value.equalsWithEpsilon(leftValue, 1e-7);
+                        if (startsWithJump) {
+                            // Finish the preceding span at the last representable glTF timestamp.
+                            writeSample(animation._interpolate(Math.min(previousTime * fps, leftFrame), state), previousTime);
+                        }
                     }
                 }
                 writeSample(value, time);

@@ -282,6 +282,66 @@ describe("glTF Exporter - animations", () => {
         expect(ReadAccessor(gltf, bin, sampler.output).slice(-6)).toEqual([2, 2, 2, 3, 3, 3]);
     });
 
+    it("keeps a long uneased quaternion span on its authored endpoints", async () => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        node.rotationQuaternion = Quaternion.Identity();
+        const animation = new Animation("rotate", "rotationQuaternion", 60, Animation.ANIMATIONTYPE_QUATERNION);
+        const middle = Quaternion.RotationAxis(Vector3.Up(), Math.PI / 4);
+        const end = Quaternion.RotationAxis(Vector3.Up(), Math.PI / 2);
+        animation.setKeys([
+            { frame: 0, value: Quaternion.Identity(), easingFunction: new QuadraticEase() },
+            { frame: 60, value: middle },
+            { frame: 1080060, value: end },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene);
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported rotation sampler");
+        }
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([...Array.from({ length: 61 }, (_, i) => Math.fround(i / 60)), 18001]);
+        expect(ReadAccessor(gltf, bin, sampler.output).slice(-8)).toEqual([...middle.asArray(), ...end.asArray()].map(Math.fround));
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(testScene.scene, gltf);
+        const { animation: loaded } = testScene.scene.animationGroups[0].targetedAnimations[0];
+        const midpoint = loaded.evaluate(9001 * loaded.framePerSecond) as Quaternion;
+        expect(midpoint.isApprox(Quaternion.Slerp(middle, end, 0.5), 1e-6)).toBe(true);
+    });
+
+    it.each([false, true])("round trips a quaternion hold before discontinuous easing (custom interpolation: %s)", async (custom) => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        node.rotationQuaternion = Quaternion.Identity();
+        const animation = new Animation("rotate", "rotationQuaternion", 60, Animation.ANIMATIONTYPE_QUATERNION);
+        const end = Quaternion.RotationAxis(Vector3.Up(), Math.PI / 2);
+        animation.setKeys([
+            { frame: 0, value: Quaternion.Identity() },
+            { frame: 60, value: Quaternion.Identity(), easingFunction: new PowerEase(0) },
+            { frame: 120, value: end },
+        ]);
+        if (custom) {
+            const scratchRotation = Quaternion.Identity();
+            animation.quaternionInterpolateFunction = (start, end, amount) => Quaternion.SlerpToRef(start, end, amount, scratchRotation);
+        }
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.5 });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported rotation sampler");
+        }
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(testScene.scene, gltf);
+        const { animation: loaded } = testScene.scene.animationGroups[0].targetedAnimations[0];
+        const fps = loaded.framePerSecond;
+        expect((loaded.evaluate(0.75 * fps) as Quaternion).isApprox(Quaternion.Identity(), 1e-6)).toBe(true);
+        expect((loaded.evaluate(fps) as Quaternion).isApprox(end, 1e-6)).toBe(true);
+        const times = ReadAccessor(gltf, bin, sampler.input);
+        expect(times).toEqual(custom ? [0, 0.5, 1 - 2 ** -24, 1, 1.5, 2] : [0, 1 - 2 ** -24, 1, 1.5, 2]);
+    });
+
     it.each([1e-10, 1 / 600_000])("rejects an oversized eased bake at interval %s before evaluating any samples", async (animationSampleRate) => {
         const node = new TransformNode("animated", testScene.scene);
         const animation = new Animation("move", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
