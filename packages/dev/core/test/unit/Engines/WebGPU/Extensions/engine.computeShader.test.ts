@@ -138,4 +138,39 @@ describe("WebGPUEngine.createComputeEffect cache hits", () => {
         expect(onError).toHaveBeenCalledOnce();
         expect(onCompiled).not.toHaveBeenCalled();
     });
+
+    it("releases the creating caller's callbacks once compilation succeeds", () => {
+        const { createComputeEffect, succeedCompilation } = createEngine();
+        const onCompiled = vi.fn();
+        const effect = createComputeEffect({ onCompiled, onError: vi.fn() });
+
+        succeedCompilation();
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+        expect(effect.onCompiled).toBeNull();
+        expect(effect.onError).toBeNull();
+    });
+
+    it("releases the creating caller's callbacks once compilation fails", () => {
+        const { createComputeEffect, failCompilation } = createEngine();
+        const onError = vi.fn();
+        const effect = createComputeEffect({ onCompiled: vi.fn(), onError });
+
+        failCompilation("notDefinedAnywhere is not defined");
+
+        expect(onError).toHaveBeenCalledOnce();
+        expect(effect.onCompiled).toBeNull();
+        expect(effect.onError).toBeNull();
+    });
+
+    it("keeps the creating caller's callbacks while compilation is pending", () => {
+        const { createComputeEffect } = createEngine();
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+
+        const effect = createComputeEffect({ onCompiled, onError });
+
+        expect(effect.onCompiled).toBe(onCompiled);
+        expect(effect.onError).toBe(onError);
+    });
 });

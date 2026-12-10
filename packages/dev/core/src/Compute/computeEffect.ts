@@ -414,9 +414,8 @@ export class ComputeEffect {
                 }
                 this._compilationError = "";
                 this._isReady = true;
-                if (this.onCompiled) {
-                    this.onCompiled(this);
-                }
+                const onCompiled = this._releaseCallbacks().onCompiled;
+                onCompiled?.(this);
                 this.onCompileObservable.notifyObservers(this);
                 this.onCompileObservable.clear();
 
@@ -435,6 +434,18 @@ export class ComputeEffect {
             }
             this._processCompilationErrors(err, previousPipelineContext);
         }
+    }
+
+    /**
+     * The creation callbacks belong to the caller that created the effect and only report its first compilation.
+     * Once that result is known they are dropped so a cached effect does not keep the caller's closure alive.
+     * @returns the callbacks that were set
+     */
+    private _releaseCallbacks() {
+        const { onCompiled, onError } = this;
+        this.onCompiled = null;
+        this.onError = null;
+        return { onCompiled, onError };
     }
 
     private _processCompilationErrors(e: ComputeCompilationMessages | string, previousPipelineContext: Nullable<IComputePipelineContext> = null) {
@@ -483,9 +494,8 @@ export class ComputeEffect {
             this._isReady = true;
         }
 
-        if (this.onError) {
-            this.onError(this, this._compilationError);
-        }
+        const onError = this._releaseCallbacks().onError;
+        onError?.(this, this._compilationError);
         this.onErrorObservable.notifyObservers(this);
     }
 
