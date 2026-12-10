@@ -171,7 +171,7 @@ test("legacy V3 file import stays blocked until a language change replaces the s
     await expect(source).not.toContainText("fromLegacy");
 });
 
-test("legacy invalid import preserves the hosted save target and New preserves Back", async ({ page }) => {
+test("legacy invalid import preserves the save target and traversing New restores it correctly", async ({ page }) => {
     await page.setViewportSize({ width: 1920, height: 1080 });
     await page.addInitScript(() => {
         Object.defineProperty(window, "showOpenFilePicker", {
@@ -183,7 +183,8 @@ test("legacy invalid import preserves the hosted save target and New preserves B
     const snippet = "https://snippet.babylonjs.com/OLDPG";
     await page.route("https://snippet.babylonjs.com/**", async (route) => {
         if (route.request().method() === "POST") {
-            await route.fulfill({ json: { id: "OLDPG", version: "8" } });
+            const isNew = new URL(route.request().url()).pathname === "/";
+            await route.fulfill({ json: isNew ? { id: "NEWPG", version: "0" } : { id: "OLDPG", version: "8" } });
         } else {
             await route.fulfill({ json: LegacyFixture });
         }
@@ -205,6 +206,45 @@ test("legacy invalid import preserves the hosted save target and New preserves B
     await Promise.all([page.waitForRequest(`${snippet}/8`), page.goBack()]);
     await expect(page).toHaveURL(url.href);
     await expect(source).toContainText("fromLegacy");
+
+    await page.goForward();
+    url.hash = "";
+    await expect(page).toHaveURL(url.href);
+    await expect(source).not.toContainText("fromLegacy");
+    await page.getByTitle(/^Save\s+Ctrl\+S$/).click();
+    await page.locator("#title").fill("New document after Forward");
+    await page.locator("#description").fill("Fresh save target");
+    await page.locator("#tags").fill("test");
+    const [newSave] = await Promise.all([page.waitForRequest((request) => request.method() === "POST"), page.locator("#ok").click()]);
+    expect(new URL(newSave.url()).pathname).toBe("/");
+});
+
+test("legacy reload after a stalled callback restores the unsaved editor draft", async ({ page }) => {
+    test.setTimeout(100_000);
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    const url = legacyUrl("index", "#STALLED#1");
+    await page.route("https://snippet.babylonjs.com/**", async (route) => {
+        const v3 = new URL(route.request().url()).pathname === "/V3TEST/7";
+        const payload = v3 ? { formatVersion: 3 } : { code: "async function createScene() { window.__legacyCallbackStalled = true; await new Promise(() => {}); }" };
+        await route.fulfill({ json: { jsonPayload: JSON.stringify(payload) } });
+    });
+    await page.goto(url.href, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => (window as unknown as Record<string, unknown>).__legacyCallbackStalled === true);
+    await page.evaluate(() => (location.hash = "#V3TEST#7"));
+    await expect(page.getByText(UnsupportedNotice)).toBeVisible();
+    await page.getByTitle("Create new", { exact: true }).click();
+    const reload = page.getByRole("button", { name: "Reload Playground" });
+    await expect(reload).toBeVisible({ timeout: 35_000 });
+    const source = page.locator("#monacoHost .view-lines");
+    await source.locator(".view-line").filter({ hasText: "return scene" }).click();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" // draft after timeout");
+    await expect(source).toContainText("draft after timeout");
+
+    await Promise.all([page.waitForNavigation({ waitUntil: "domcontentloaded" }), reload.click()]);
+    await expect(source).toContainText("draft after timeout", { timeout: 30_000 });
+    await expect(reload).toHaveCount(0);
+    await page.waitForFunction(() => !!BABYLON.EngineStore.LastCreatedScene?.activeCamera);
 });
 
 test("legacy recovery waits for a canceled scene callback to stop using window globals", async ({ page }) => {

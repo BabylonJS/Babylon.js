@@ -2,21 +2,44 @@
 import { Logger } from "@dev/core";
 import { type GlobalState } from "../globalState";
 import { Utilities } from "./utilities";
-import { ReadLastLocal } from "./localSession";
+import { ReadLastLocal, WriteLastLocal } from "./localSession";
 import { ManifestVersion } from "./snippet";
 import { FetchSnippet, ParseSnippetResponse, PlaygroundDocumentRequiresPreviewError, type ISnippetServerResponse, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
 
 const HydrationObserverTimeoutMs = 10000;
+
+interface IRestartDraft {
+    token: string;
+    revision: string;
+}
+
+export function ReloadWithLocalDraft(state: GlobalState) {
+    if (state.loadingCodeInProgress || state.unsupportedPlaygroundDocument) {
+        throw new Error("Open a legacy document or choose New before reloading.");
+    }
+    const saved = WriteLastLocal(state);
+    if (!saved || ReadLastLocal(state) !== saved) {
+        throw new Error("Could not save the editor draft locally. Copy your work before reloading.");
+    }
+    const draft: IRestartDraft = { token: state.currentSnippetToken, revision: state.currentSnippetRevision };
+    history.replaceState({ ...history.state, playgroundRestartDraft: draft }, "");
+    location.reload();
+}
+
 export class LoadManager {
     private _previousHash = "";
     private _importRequest = 0;
 
     public constructor(public globalState: GlobalState) {
         // Check the url to prepopulate data
-        this._checkHash();
+        if (!this._restoreRestartDraft()) {
+            this._checkHash();
+        }
         window.addEventListener("hashchange", () => this._checkHash());
-        window.addEventListener("popstate", () => {
-            if (!location.hash) {
+        window.addEventListener("popstate", (event) => {
+            if (!location.hash && event.state?.playgroundUntitled === true) {
+                globalState.onRestoreUntitledDocumentObservable.notifyObservers();
+            } else if (!location.hash) {
                 this._checkHash();
             }
         });
@@ -39,6 +62,30 @@ export class LoadManager {
         globalState.onLocalLoadRequiredObservable.add(async () => {
             await this._importLocalFileAsync();
         });
+    }
+
+    private _restoreRestartDraft() {
+        const draft = history.state?.playgroundRestartDraft as IRestartDraft | undefined;
+        if (!draft) {
+            return false;
+        }
+        const entryState = { ...history.state };
+        delete entryState.playgroundRestartDraft;
+        history.replaceState(entryState, "");
+        const state = this.globalState;
+        state.currentSnippetToken = draft.token;
+        state.currentSnippetRevision = draft.revision;
+        const json = ReadLastLocal(state);
+        if (!json) {
+            Logger.Error("The saved Playground restart draft is missing.");
+            state.currentSnippetToken = "";
+            state.currentSnippetRevision = "";
+            return false;
+        }
+        this._previousHash = draft.token ? `#${draft.token}#${draft.revision || "0"}` : "";
+        state.loadingCodeInProgress = true;
+        this._processJsonPayloadFromString(json, true);
+        return true;
     }
 
     private async _importLocalFileAsync() {

@@ -295,10 +295,10 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     }
 
     // eslint-disable-next-line @typescript-eslint/promise-function-async
-    private _withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string) {
+    private _withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutError: Error) {
         return new Promise<T>((resolve, reject) => {
             const timeoutHandle = window.setTimeout(() => {
-                reject(new Error(timeoutMessage));
+                reject(timeoutError);
             }, timeoutMs);
 
             promise.then(
@@ -316,7 +316,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     }
 
     private _preventReentrancy = false;
-    private _queuedRun: RunRequest | undefined;
+    private _queuedRun: (RunRequest & { generation: number }) | undefined;
     private _activeRunId = 0;
     private _activeRunAbortController: AbortController | null = null;
 
@@ -341,7 +341,8 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     }
 
     private _requestRun(request: RunRequest) {
-        if (this.props.globalState.unsupportedPlaygroundDocument) {
+        const state = this.props.globalState;
+        if (state.unsupportedPlaygroundDocument) {
             return;
         }
         if (request.automatic && !this._canAutoRun()) {
@@ -354,10 +355,11 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         if (this._preventReentrancy) {
             if (
                 !this._queuedRun ||
+                this._queuedRun.generation !== state.documentGeneration ||
                 (this._queuedRun.automatic && !request.automatic) ||
                 (this._queuedRun.automatic === request.automatic && this._queuedRun.skipDiagnostics && !request.skipDiagnostics)
             ) {
-                this._queuedRun = request;
+                this._queuedRun = { ...request, generation: state.documentGeneration };
             }
             return;
         }
@@ -371,12 +373,13 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
 
         const nextRun = this._queuedRun;
         this._queuedRun = undefined;
-        if (nextRun && (!nextRun.automatic || this._canAutoRun())) {
+        const state = this.props.globalState;
+        if (nextRun && nextRun.generation === state.documentGeneration && (!nextRun.automatic || this._canAutoRun())) {
             // Schedule the replay after the current stack unwinds so observers finish
             // handling the completed run before we start the queued one.
             const runId = this._activeRunId;
             queueMicrotask(() => {
-                if (runId === this._activeRunId) {
+                if (runId === this._activeRunId && nextRun.generation === state.documentGeneration) {
                     this._requestRun(nextRun);
                 }
             });
@@ -425,6 +428,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         } finally {
             if (signal.aborted && this._activeRunAbortController === runAbortController) {
                 this._activeRunAbortController = null;
+                this.props.globalState.onLegacyRuntimeStalledObservable.notifyObservers(false);
                 this._finishRun(!this.props.globalState.loadingCodeInProgress);
             }
         }
@@ -563,7 +567,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
                         signal,
                     }),
                     RunnableCreationTimeoutMs,
-                    "The playground timed out while preparing the runnable."
+                    new Error("The playground timed out while preparing the runnable.")
                 );
                 if (!isRunActive()) {
                     return;
@@ -613,13 +617,17 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
             let createdEngine: ThinEngine | null = null;
 
             const sceneRun = runner.run(createEngineAsync, canvas, signal);
+            const sceneTimeout = new Error("The playground timed out while running the scene.");
             try {
-                [sceneResult, createdEngine] = await this._withTimeout(sceneRun, SceneRunTimeoutMs, "The playground timed out while running the scene.");
+                [sceneResult, createdEngine] = await this._withTimeout(sceneRun, SceneRunTimeoutMs, sceneTimeout);
             } catch (err) {
                 if (isRunActive()) {
                     this._failRun(err, "The playground timed out while running the scene.");
                 } else {
                     // Aborting does not stop user code that can still access the shared window globals.
+                    if (this._activeRunAbortController?.signal === signal && err === sceneTimeout) {
+                        this.props.globalState.onLegacyRuntimeStalledObservable.notifyObservers(true);
+                    }
                     await Promise.allSettled([sceneRun]);
                 }
                 return;

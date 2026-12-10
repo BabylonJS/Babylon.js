@@ -205,6 +205,7 @@ export function WriteLastLocal(globalState: GlobalState, extraSnippetOptions: Ex
     const bundle = LoadBundleForToken(token);
     bundle.lastLocal = PackSnippetData(globalState, extraSnippetOptions);
     StoreBundleForToken(token, bundle);
+    return bundle.lastLocal;
 }
 
 export function RemoveFileRevisionForToken(globalState: GlobalState, token: string, index: number) {

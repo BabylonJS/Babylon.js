@@ -75,11 +75,10 @@ export class MonacoManager {
 
         globalState.onNewRequiredObservable.add(() => {
             if (Utilities.CheckSafeMode("Are you sure you want to create a new playground?")) {
-                globalState.resetDocument(true);
-                this._setNewContent();
-                this._resetEditor(true);
+                this._newDocument(true);
             }
         });
+        globalState.onRestoreUntitledDocumentObservable.add(() => this._newDocument(false));
 
         globalState.onClearRequiredObservable.add(() => {
             if (Utilities.CheckSafeMode("Are you sure you want to remove all your code?")) {
@@ -858,6 +857,12 @@ export { Playground };`;
         this.globalState.onFilesChangedObservable.notifyObservers();
         this.globalState.onManifestChangedObservable.notifyObservers();
         this.globalState.onEditorContentReadyObservable.notifyObservers();
+    }
+
+    private _newDocument(pushHistoryEntry: boolean) {
+        this.globalState.resetDocument(pushHistoryEntry);
+        this._setNewContent();
+        this._resetEditor(true);
     }
 
     private _setNewContent() {

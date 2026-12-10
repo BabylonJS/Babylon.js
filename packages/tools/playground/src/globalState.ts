@@ -163,6 +163,8 @@ export class GlobalState {
     public unsupportedPlaygroundDocument: string | null = null;
     public onUnsupportedPlaygroundDocumentChangedObservable = new Observable<string | null>();
     public onDocumentResetObservable = new Observable<void>();
+    public onRestoreUntitledDocumentObservable = new Observable<void>();
+    public onLegacyRuntimeStalledObservable = new Observable<boolean>(undefined, true);
     public onCodeLoaded = new Observable<string>();
     /** URL-requested suppression that lasts until the first explicit Run. */
     public doNotRun = false;
@@ -187,7 +189,7 @@ export class GlobalState {
         }
         if (url.href !== location.href) {
             if (pushHistoryEntry) {
-                history.pushState(history.state, "", url);
+                history.pushState({ ...history.state, playgroundUntitled: true }, "", url);
             } else {
                 history.replaceState(history.state, "", url);
             }

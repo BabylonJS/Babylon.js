@@ -1,7 +1,8 @@
 import * as React from "react";
 import { type GlobalState } from "../globalState";
-import { type Observer } from "@dev/core";
+import { Logger, type Observer } from "@dev/core";
 import { type Nullable } from "core/types";
+import { ReloadWithLocalDraft } from "../tools/loadManager";
 
 import "../scss/errorDisplay.scss";
 
@@ -19,14 +20,22 @@ export class CompilationError {
     columnNumber?: number;
 }
 
-export class ErrorDisplayComponent extends React.Component<IErrorDisplayComponentProps, { error: Nullable<CompilationError>; unsupportedDocument: string | null }> {
+interface IErrorDisplayComponentState {
+    error: Nullable<CompilationError>;
+    unsupportedDocument: string | null;
+    runtimeStalled: boolean;
+    reloadError: string | null;
+}
+
+export class ErrorDisplayComponent extends React.Component<IErrorDisplayComponentProps, IErrorDisplayComponentState> {
     private _errorObserver: Nullable<Observer<Nullable<CompilationError>>> = null;
     private _unsupportedDocumentObserver: Nullable<Observer<string | null>> = null;
+    private _runtimeStalledObserver: Nullable<Observer<boolean>> = null;
 
     public constructor(props: IErrorDisplayComponentProps) {
         super(props);
 
-        this.state = { error: null, unsupportedDocument: props.globalState.unsupportedPlaygroundDocument };
+        this.state = { error: null, unsupportedDocument: props.globalState.unsupportedPlaygroundDocument, runtimeStalled: false, reloadError: null };
     }
 
     public override componentDidMount() {
@@ -39,6 +48,7 @@ export class ErrorDisplayComponent extends React.Component<IErrorDisplayComponen
         this._unsupportedDocumentObserver = globalState.onUnsupportedPlaygroundDocumentChangedObservable.add((unsupportedDocument) => {
             this.setState({ unsupportedDocument, error: null });
         });
+        this._runtimeStalledObserver = globalState.onLegacyRuntimeStalledObservable.add((runtimeStalled) => this.setState({ runtimeStalled, reloadError: null }));
         if (this.state.unsupportedDocument !== globalState.unsupportedPlaygroundDocument) {
             this.setState({ unsupportedDocument: globalState.unsupportedPlaygroundDocument });
         }
@@ -47,7 +57,18 @@ export class ErrorDisplayComponent extends React.Component<IErrorDisplayComponen
     public override componentWillUnmount() {
         this._errorObserver?.remove(true);
         this._unsupportedDocumentObserver?.remove(true);
+        this._runtimeStalledObserver?.remove(true);
     }
+
+    private _reload = () => {
+        try {
+            ReloadWithLocalDraft(this.props.globalState);
+        } catch (error) {
+            const message = error instanceof Error ? error.message : "Could not reload the Playground. Copy your work before reloading.";
+            Logger.Error(message);
+            this.setState({ reloadError: message });
+        }
+    };
 
     private _onClick() {
         if (this.state.error && this.state.error.lineNumber && this.state.error.columnNumber) {
@@ -66,6 +87,16 @@ export class ErrorDisplayComponent extends React.Component<IErrorDisplayComponen
             return (
                 <div className="error-display" role="status">
                     {this.state.unsupportedDocument}
+                </div>
+            );
+        }
+        if (this.state.runtimeStalled) {
+            return (
+                <div className="error-display" role="status">
+                    {this.state.reloadError ?? "The previous scene has not stopped. Reload to run again without losing your code."}
+                    <button type="button" onClick={this._reload}>
+                        Reload Playground
+                    </button>
                 </div>
             );
         }
