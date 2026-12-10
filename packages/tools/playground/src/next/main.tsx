@@ -1,6 +1,7 @@
 import "./editor/monacoWorkerSetup";
 
 import { MakeModularTool } from "shared-ui-components/modularTool/modularTool";
+import { ShellContainerName } from "shared-ui-components/modularTool/services/shellService";
 
 import { DocumentServiceDefinition } from "./document/documentService";
 import { EditorServiceDefinition } from "./editor/editorService";
@@ -11,6 +12,8 @@ import { NarrowWorkspaceQuery } from "./components/workspace";
 import { MakeWorkspaceServiceDefinition } from "./shell/workspaceService";
 
 const RootElement = document.getElementById("root")!;
+RootElement.style.containerName = ShellContainerName;
+RootElement.style.containerType = "size";
 
 // Each stream replaces its mock here with the real service when it lands.
 MakeModularTool({

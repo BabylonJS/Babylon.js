@@ -5,7 +5,12 @@ import { CodeRegular, ErrorCircleRegular, WindowDevToolsRegular } from "@fluentu
 import { type IDisposable } from "core/index";
 import { Observable } from "core/Misc/observable";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
-import { type IShellService, ShellServiceIdentity } from "shared-ui-components/modularTool/services/shellService";
+import {
+    type IShellService,
+    ShellServiceIdentity,
+    ShellStackedCentralContentDisplayCssVar,
+    ShellStackedPaneMaxHeightCssVar,
+} from "shared-ui-components/modularTool/services/shellService";
 import { type IToastService, ToastServiceIdentity } from "shared-ui-components/modularTool/services/toastService";
 
 import { RuntimeOutputPane } from "../components/runtimeOutputPane";
@@ -49,6 +54,8 @@ export const MakeWorkspaceServiceDefinition = (
             if (!container) {
                 return;
             }
+            root.style.setProperty(ShellStackedPaneMaxHeightCssVar, narrowQuery?.matches && narrowView === "scene" ? "100%" : "48%");
+            root.style.setProperty(ShellStackedCentralContentDisplayCssVar, narrowQuery?.matches && narrowView === "scene" ? "none" : "flex");
             if (narrowQuery?.matches && narrowView === "code") {
                 container.collapse();
             } else {

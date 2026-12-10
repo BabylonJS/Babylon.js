@@ -384,6 +384,10 @@ export type ShellServiceOptions = {
  * on their sized host container, leaving content-sized ModularTool hosts unaffected.
  */
 export const ShellContainerName = "babylon-shell";
+/** CSS variable that controls the maximum expanded side-pane height in the stacked shell layout. */
+export const ShellStackedPaneMaxHeightCssVar = "--shell-stacked-pane-max-height";
+/** CSS variable that controls whether central content participates in the stacked shell layout. */
+export const ShellStackedCentralContentDisplayCssVar = "--shell-stacked-central-content-display";
 
 const PaneWidthCssVar = "--shell-pane-width";
 const CompactPaneMaxWidthCssVar = "--shell-compact-pane-max-width";
@@ -589,8 +593,8 @@ const useStyles = makeStyles({
         [StackedLayoutQuery]: {
             flexGrow: 1,
             flexShrink: 1,
-            flexBasis: "48%",
-            maxHeight: "48%",
+            flexBasis: `var(${ShellStackedPaneMaxHeightCssVar}, 48%)`,
+            maxHeight: `var(${ShellStackedPaneMaxHeightCssVar}, 48%)`,
         },
     },
     paneInnerContainer: {
@@ -999,6 +1003,7 @@ const SidePaneTab: FunctionComponent<
                             ref={teachingMoment.targetRef}
                             appearance="transparent"
                             className={classes.tabRadioButton}
+                            aria-label={title ?? id}
                             name="selectedTab"
                             value={id}
                             icon={{
@@ -1846,7 +1851,7 @@ export function MakeShellServiceDefinition({
                             {leftPane}
 
                             {/* Render the main/central content. */}
-                            <div className={classes.centralContent}>
+                            <div className={classes.centralContent} style={{ display: `var(${ShellStackedCentralContentDisplayCssVar}, flex)` }}>
                                 {centralContents.map((entry) => (
                                     <ErrorBoundary key={entry.key} name={entry.key}>
                                         <entry.component />

@@ -87,6 +87,7 @@ const useStyles = makeStyles({
         display: "none",
         [NarrowStylesMediaQuery]: {
             display: "flex",
+            marginRight: tokens.spacingHorizontalXXS,
             "& button[aria-pressed='true']": {
                 borderBottom: `${tokens.strokeWidthThick} solid ${tokens.colorBrandStroke1}`,
             },

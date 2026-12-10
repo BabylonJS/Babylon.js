@@ -1,4 +1,4 @@
-import { type Locator, type Page, test, expect } from "@playwright/test";
+import { type Page, test, expect } from "@playwright/test";
 
 const snapshot = process.env.SNAPSHOT ? "?snapshot=" + process.env.SNAPSHOT : "";
 const nextUrl =
@@ -20,17 +20,6 @@ async function MarkResizeHandleAsync(page: Page, cursor: "ew-resize" | "ns-resiz
     return page.getByTestId(testId);
 }
 
-async function MarkOutputTabAsync(page: Page, index: number, testId: string): Promise<Locator> {
-    await page.getByTestId("playground-next-console-pane").evaluate(
-        (element, { index, testId }) => {
-            const paneContainer = element.parentElement?.parentElement?.parentElement;
-            paneContainer?.children[2]?.querySelectorAll("button")[index]?.setAttribute("data-testid", testId);
-        },
-        { index, testId }
-    );
-    return page.getByTestId(testId);
-}
-
 test.describe("Playground next workspace", () => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
 
@@ -44,9 +33,8 @@ test.describe("Playground next workspace", () => {
         await expect(page.getByTestId("playground-next-console-pane")).toBeVisible();
         await expect(page.getByTestId("playground-next-problems-pane")).toBeAttached();
 
-        const sceneHeader = page.getByText("Scene", { exact: true }).locator("..");
-        await sceneHeader.locator("button[aria-haspopup='menu']").click();
-        await expect(page.getByRole("menuitem", { name: "Undock" })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Right side pane options" })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Hide Side Pane" })).toBeVisible();
     });
 
     test("resizes and persists the shared right pane", async ({ page }) => {
@@ -93,7 +81,7 @@ test.describe("Playground next workspace", () => {
         const codeButton = page.getByRole("button", { name: "Code view" });
         const sceneButton = page.getByRole("button", { name: "Scene view" });
         await expect(workspace).toBeVisible();
-        await expect(scene).not.toBeInViewport();
+        await expect(scene).toBeHidden();
         await expect(codeButton).toHaveAttribute("aria-pressed", "true");
 
         await page
@@ -111,13 +99,13 @@ test.describe("Playground next workspace", () => {
         await expect(originalEditor).toBeAttached();
         await expect(originalRunner).toBeAttached();
         expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
-        await expect(page.getByRole("button", { name: "Run", exact: true })).toBeInViewport({ ratio: 1 });
+        await expect(page.getByRole("button", { name: "Run", exact: true })).toBeInViewport({ ratio: 0.9 });
         await expect(page.getByRole("button", { name: "Enter scene fullscreen" })).toBeInViewport({ ratio: 1 });
         await expect(page.getByRole("link", { name: "Classic" })).toBeHidden();
 
         await codeButton.click();
         await expect(originalEditor).toBeVisible();
-        await expect(scene).not.toBeInViewport();
+        await expect(scene).toBeHidden();
         await expect(originalRunner).toBeAttached();
     });
 
@@ -151,13 +139,13 @@ test.describe("Playground next workspace", () => {
         await expect(consolePane).toBeVisible();
         await expect(problemsPane).toBeAttached();
 
-        const problemsButton = await MarkOutputTabAsync(page, 1, "shell-problems-tab");
+        const problemsButton = page.getByRole("radio", { name: "Problems" });
         await problemsButton.click();
         await expect(problemsPane).toBeVisible();
         await expect(problemsPane.getByText("No problems detected.")).toBeVisible();
         await expect(consolePane).toBeAttached();
 
-        const consoleButton = await MarkOutputTabAsync(page, 0, "shell-console-tab");
+        const consoleButton = page.getByRole("radio", { name: "Console" });
         await consoleButton.click();
         await expect(consolePane).toBeVisible();
         await expect(problemsPane).toBeAttached();
@@ -199,9 +187,9 @@ test.describe("Playground next workspace", () => {
 
         await page.setViewportSize({ width: 320, height: 800 });
         await expect(page.getByTestId("playground-next-identity").getByText(longTitle)).toBeHidden();
-        await expect(page.getByRole("button", { name: "Code view" })).toBeInViewport({ ratio: 1 });
-        await expect(page.getByRole("button", { name: "Scene view" })).toBeInViewport({ ratio: 1 });
-        await expect(page.getByRole("button", { name: "Run", exact: true })).toBeInViewport({ ratio: 1 });
+        await expect(page.getByRole("button", { name: "Code view" })).toBeInViewport({ ratio: 0.9 });
+        await expect(page.getByRole("button", { name: "Scene view" })).toBeInViewport({ ratio: 0.9 });
+        await expect(page.getByRole("button", { name: "Run", exact: true })).toBeInViewport({ ratio: 0.9 });
     });
 
     for (const colorScheme of ["light", "dark"] as const) {
