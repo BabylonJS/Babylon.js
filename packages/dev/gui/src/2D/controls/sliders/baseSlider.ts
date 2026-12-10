@@ -347,9 +347,10 @@ export class BaseSlider extends Control {
             const scaledRange = Math.round(this._maximum * scales.range) - Math.round(minimum * scales.range);
             steps = (position * scaledRange) / (length * Math.round(step * scales.range));
         } else {
-            steps = (position * (this._maximum - minimum)) / (length * step);
+            // Reorder to avoid overflow when (max - min) or step are near the exponent limit
+            steps = (position / length) * ((this._maximum - minimum) / step);
         }
-        const index = this._step > 0 ? Math.round(steps) : Math.ceil(steps - 0.5);
+        const index = this._step > 0 ? Math.round(steps) : -Math.round(-steps);
 
         let value: number;
         const scaledValue = scales.value ? Math.round(minimum * scales.value) + index * Math.round(step * scales.value) : NaN;
@@ -374,10 +375,9 @@ export class BaseSlider extends Control {
             if (!isFinite(value)) {
                 return 0;
             }
-            let decimals = 0;
             while (Math.round(value * scale) / scale !== value) {
                 scale *= 10;
-                if (++decimals > 15) {
+                if (Math.abs(value * scale) > Math.pow(2, 53)) {
                     return 0;
                 }
             }

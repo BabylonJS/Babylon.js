@@ -145,4 +145,30 @@ describe("Slider step", () => {
         expect(dragTo(slider, 60)).toBe(2e-21);
         expect(dragTo(slider, 30)).toBe(1e-21);
     });
+
+    it("does not overflow for large-exponent ranges", () => {
+        // max - min and step are near the double exponent limit; a naive
+        // position * (max - min) / (length * step) overflows to Infinity.
+        const slider = createSlider(0, 2 ** 1020, 2 ** 1018);
+        expect(dragTo(slider, 50)).toBe(2 ** 1019);
+        expect(dragTo(slider, 25)).toBe(2 ** 1018);
+        expect(dragTo(slider, 75)).toBe(3 * 2 ** 1018);
+    });
+
+    it("snaps correctly when step needs more than 15 decimal places", () => {
+        // step = 1e-16 requires 16 decimal places; the old decimals>15 guard
+        // returned 0 too early, collapsing all ticks to minimum.
+        const slider = createSlider(0, 7e-16, 1e-16);
+        expect(dragTo(slider, 100 / 7)).toBe(1e-16);
+        expect(dragTo(slider, 400 / 7)).toBe(4e-16);
+    });
+
+    it("rounds a negative-step index correctly for large exact indices", () => {
+        // Math.ceil(x - 0.5) loses precision when x is near 2^52;
+        // -Math.round(-x) gives the right result.
+        const base = 2 ** 52;
+        const slider = createSlider(base, base + 4, -1);
+        expect(dragTo(slider, 37.5)).toBe(base + 2);
+        expect(dragTo(slider, 62.5)).toBe(base + 3);
+    });
 });
