@@ -314,6 +314,7 @@ describe("glTF Exporter - animations", () => {
         const originalOnNewCacheEntry = Logger.OnNewCacheEntry;
         const logError = vi.spyOn(Logger, "Error").mockImplementation(() => {});
         const name = "TEST_animation_bake_cleanup";
+        const cleanupMessage = `glTF exporter: the ${name} extension failed to dispose: ${cleanupError.message}`;
         GLTFExporter.RegisterExtension(name, () => ({ name, enabled: true, required: false, wasUsed: false, dispose }));
         try {
             const exportAt = (animationSampleRate: number) => GLTF2Export[exportMethod](testScene.scene, "animation", { animationSampleRate, exportWithoutWaitingForScene: true });
@@ -325,7 +326,7 @@ describe("glTF Exporter - animations", () => {
             });
             await expect(exportAt(1e-10)).rejects.toThrow(/sample budget.*Increase animationSampleRate/);
             expect(dispose).toHaveBeenCalledTimes(2);
-            expect(logError).toHaveBeenCalledWith([expect.stringContaining("cleanup failed"), cleanupError]);
+            expect(logError).toHaveBeenCalledWith(cleanupMessage);
 
             const logCallback = vi.fn(() => {
                 throw new Error("Application log callback failed");
@@ -333,14 +334,14 @@ describe("glTF Exporter - animations", () => {
             Logger.OnNewCacheEntry = logCallback;
             logError.mockImplementation(originalLogError);
             await expect(exportAt(1e-10)).rejects.toThrow(/sample budget.*Increase animationSampleRate/);
-            expect(logCallback).toHaveBeenCalledWith(expect.stringContaining("cleanup failed"));
+            expect(logCallback).toHaveBeenCalledWith(expect.stringContaining(cleanupMessage));
             expect(dispose).toHaveBeenCalledTimes(3);
             Logger.OnNewCacheEntry = originalOnNewCacheEntry;
 
             logError.mockClear();
             await expect(exportAt(0.5)).rejects.toBe(cleanupError);
             expect(dispose).toHaveBeenCalledTimes(4);
-            expect(logError).not.toHaveBeenCalled();
+            expect(logError).toHaveBeenCalledWith(cleanupMessage);
         } finally {
             GLTFExporter.UnregisterExtension(name);
             Logger.OnNewCacheEntry = originalOnNewCacheEntry;

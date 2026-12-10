@@ -38,6 +38,8 @@ interface IRenderingComponentState {
     preferInspector: boolean;
 }
 
+type RunRequest = IRunOptions & { automatic: boolean };
+
 /**
  *
  */
@@ -73,7 +75,12 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         };
 
         this.props.globalState.onRunRequiredObservable.add((options) => {
-            this._requestRun(options || undefined);
+            this.props.globalState.doNotRun = false;
+            this._requestRun({ ...options, automatic: false });
+        });
+
+        this.props.globalState.onEditorContentReadyObservable.add((options) => {
+            this._requestRun({ ...options, automatic: true });
         });
 
         this._downloadManager = new DownloadManager(this.props.globalState);
@@ -299,8 +306,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     }
 
     private _preventReentrancy = false;
-    private _queuedRunRequested = false;
-    private _queuedRunOptions: IRunOptions | undefined = undefined;
+    private _queuedRun: RunRequest | undefined;
     private _activeRunId = 0;
     private _activeRunAbortController: AbortController | null = null;
 
@@ -319,32 +325,43 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         (window as any).canvas = fresh;
     };
 
-    private _requestRun(options?: IRunOptions) {
+    private _canAutoRun() {
+        const { doNotRun, runtimeMode } = this.props.globalState;
+        return !doNotRun && (runtimeMode !== RuntimeMode.Editor || Utilities.ReadBoolFromStore("auto-run", true));
+    }
+
+    private _requestRun(request: RunRequest) {
+        if (request.automatic && !this._canAutoRun()) {
+            if (!this._preventReentrancy) {
+                this.props.globalState.onDisplayWaitRingObservable.notifyObservers(false);
+            }
+            return;
+        }
+
         if (this._preventReentrancy) {
-            if (!this._queuedRunRequested) {
-                this._queuedRunRequested = true;
-                this._queuedRunOptions = options ? { ...options } : undefined;
-            } else if (!options?.skipDiagnostics && this._queuedRunOptions?.skipDiagnostics) {
-                // A manual run supersedes a queued hydration skip.
-                this._queuedRunOptions = { ...this._queuedRunOptions, skipDiagnostics: false };
+            if (
+                !this._queuedRun ||
+                (this._queuedRun.automatic && !request.automatic) ||
+                (this._queuedRun.automatic === request.automatic && this._queuedRun.skipDiagnostics && !request.skipDiagnostics)
+            ) {
+                this._queuedRun = request;
             }
             return;
         }
 
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
-        this._compileAndRunAsync(options);
+        this._compileAndRunAsync(request);
     }
 
     private _finishRun() {
         this._preventReentrancy = false;
 
-        if (this._queuedRunRequested) {
-            const nextOptions = this._queuedRunOptions;
-            this._queuedRunRequested = false;
-            this._queuedRunOptions = undefined;
+        const nextRun = this._queuedRun;
+        this._queuedRun = undefined;
+        if (nextRun && (!nextRun.automatic || this._canAutoRun())) {
             // Schedule the replay after the current stack unwinds so observers finish
             // handling the completed run before we start the queued one.
-            queueMicrotask(() => this._requestRun(nextOptions));
+            queueMicrotask(() => this._requestRun(nextRun));
             return false;
         }
 
@@ -375,16 +392,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         }
     }
 
-    private async _compileAndRunAsync(runOptions?: IRunOptions) {
-        if (this._preventReentrancy) {
-            if (!this._queuedRunRequested) {
-                this._queuedRunRequested = true;
-                this._queuedRunOptions = runOptions ? { ...runOptions } : undefined;
-            } else if (!runOptions?.skipDiagnostics && this._queuedRunOptions?.skipDiagnostics) {
-                this._queuedRunOptions = { ...this._queuedRunOptions, skipDiagnostics: false };
-            }
-            return;
-        }
+    private async _compileAndRunAsync(runOptions?: RunRequest) {
         this._preventReentrancy = true;
         const runId = ++this._activeRunId;
         this._activeRunAbortController?.abort(new Error("Superseded by a newer run."));
@@ -393,13 +401,20 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
 
         this.props.globalState.onErrorObservable.notifyObservers(null);
 
-        const displayInspector = this._inspectorV2Token || this._scene?.debugLayer.isVisible();
-
         const webgpuPromise = WebGPUEngine ? WebGPUEngine.IsSupportedAsync : Promise.resolve(false);
         const webGPUSupported = await webgpuPromise;
 
+        // Recheck after the capability probe, before tearing down the current preview.
+        if (runOptions?.automatic && !this._canAutoRun()) {
+            this._activeRunAbortController = null;
+            this._finishRun();
+            return;
+        }
+
+        const displayInspector = this._inspectorV2Token || this._scene?.debugLayer.isVisible();
         await this._inspectorV2Token?.dispose();
         this._inspectorV2Token = null;
+
         this._inspectableToken?.dispose();
         this._inspectableToken = null;
 

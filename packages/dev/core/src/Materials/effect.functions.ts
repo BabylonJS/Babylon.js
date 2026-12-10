@@ -149,7 +149,7 @@ export function _ProcessShaderCode(
     shaderLanguage?: ShaderLanguage,
     engine?: AbstractEngine,
     effectContext?: Effect,
-    onLoadError?: (message: string) => void
+    onLoadError?: (error: Error, text: string) => void
 ) {
     let vertexSource: string | HTMLElement | IShaderPath;
     let fragmentSource: string | HTMLElement | IShaderPath;
@@ -183,14 +183,14 @@ export function _ProcessShaderCode(
     // This means that the shaders must be processed in sequence and synchronously, but the loading of the shader code can be done in parallel
     // as long as we wait for both shaders to be loaded before starting the processing.
     const shaderCodes: [string | undefined, string | undefined] = [undefined, undefined];
-    // Report a failed shader file load once, even if both stages fail.
+    // Report a shader file that failed to load, or loaded shader code whose processing threw, once even if both stages fail.
     let loadFailed = false;
     const shaderLoadFailed =
         onLoadError &&
-        ((message: string) => {
+        ((error: Error, text: string) => {
             if (!loadFailed) {
                 loadFailed = true;
-                onLoadError(message);
+                onLoadError(error, text);
             }
         });
     const shadersLoaded = () => {
@@ -269,7 +269,7 @@ function LoadShader(
     callback: (data: any) => void,
     shaderLanguage?: ShaderLanguage,
     _loadFileInjection?: typeof _LoadFile,
-    onError?: (message: string) => void
+    onError?: (error: Error, text: string) => void
 ) {
     if (typeof HTMLElement !== "undefined") {
         // DOM element ?
@@ -318,20 +318,74 @@ function LoadShader(
         // we got to this point and loadFile was not injected - throw an error
         throw new Error("loadFileInjection is not defined");
     }
-    key = key.toLowerCase();
-    const url = shaderUrl + "." + key + ".fx";
+    const stage = key.toLowerCase();
+    const url = shaderUrl + "." + stage + ".fx";
+    if (!onError) {
+        _loadFileInjection(url, callback);
+        return;
+    }
+    // The loader also reports an exception thrown by the success callback as a failed request (with the status of the
+    // successful response): the processing of the loaded code is kept apart, so that its error is not blamed on this file
+    let loaded = false;
+    // Reports a thrown Error as is when the text the effect diagnostic reads from it (its stack, else its message) is a
+    // nonempty string, keeping its type and cause; that text is read once and passed along, so the diagnostic does not read
+    // it again (a getter could give another value or throw). Builds an error from a message, or from any other thrown value
+    // with its message converted to a string; a fixed message is used if that message is empty (an empty message would read
+    // as no compilation error) or if the checks throw (a revoked Proxy, an object without a prototype, a throwing getter...).
+    // It carries its message as its stack: some browsers (Firefox) give a stack without the message, and its frames would
+    // only point to this function
+    const report = (value: any) => {
+        let text: any = "";
+        let keep = false;
+        try {
+            if (value instanceof Error) {
+                text = typeof value.stack == "string" ? value.stack : value.message;
+                keep = typeof text == "string" && !!text;
+            }
+            if (!keep) {
+                text = String(value?.message ?? value);
+            }
+        } catch {
+            keep = false;
+            text = "";
+        }
+        if (keep) {
+            onError(value, text);
+            return;
+        }
+        text = text || "Shader processing failed";
+        const error = new Error(text);
+        error.stack = text;
+        onError(error, text);
+    };
     _loadFileInjection(
         url,
-        callback,
+        (data) => {
+            loaded = true;
+            try {
+                callback(data);
+            } catch (e: any) {
+                report(e);
+            }
+        },
         undefined,
         undefined,
         undefined,
-        onError &&
-            ((request, exception) => {
-                const status = request?.status ? ` (status ${request.status})` : "";
-                const reason = exception?.message ? `: ${exception.message}` : "";
-                onError(`Unable to load ${key} shader "${url}"${status}${reason}`);
-            })
+        (request) => {
+            if (loaded) {
+                return;
+            }
+            // Built from the stage, the numeric status and the path parsed by URL only (none if the URL cannot be parsed; a
+            // relative URL gets a root path): the loader text and the rest of the URL (credentials, query, fragment) are not
+            // shown or logged, as they can hold a signature (Tools.PreprocessUrl)
+            let path = "";
+            try {
+                path = ` "${new URL(url, "http://x").pathname}"`;
+            } catch {
+                // No path
+            }
+            report(`Unable to load ${stage} shader${path}${request?.status ? ` (status ${request.status})` : ""}`);
+        }
     );
 }
 

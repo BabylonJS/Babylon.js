@@ -9,6 +9,7 @@ import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Scene } from "core/scene";
 import { CreateMockWebGL2Canvas } from "./mockWebGL2Canvas";
+import { AbstractEngine } from "core/Engines/abstractEngine";
 import "core/Engines/Extensions/engine.multiRender";
 
 type RenderFrameCallback = (timestamp: number) => void;
@@ -672,5 +673,44 @@ TEXTUREFORMAT_RGBA_INTEGER    true  RGBA8UI         RGBA_INTEGER    UNSIGNED_BYT
 
             expect(() => thinEngine.clearAttachments(new Color4(1, 0, 0, 0), [1], true, false)).toThrow("integer MRT attachments require WebGL2");
         });
+    });
+});
+
+describe("createTexture loader extension", () => {
+    beforeEach(() => {
+        vi.stubGlobal("WebGL2RenderingContext", { SRGB: 0x8c40, SRGB8: 0x8c41, SRGB8_ALPHA8: 0x8c43 });
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+    });
+
+    it.each([
+        { url: "texture.ktx2", forcedExtension: null, expected: ".ktx2" },
+        { url: "texture.ktx2?v=2", forcedExtension: null, expected: ".ktx2" },
+        { url: "texture.ktx2?v=1.2", forcedExtension: null, expected: ".ktx2" },
+        { url: "https://cdn.example.com/textures/texture.KTX2?X-Goog-Credential=name%40project.iam.gserviceaccount.com", forcedExtension: null, expected: ".ktx2" },
+        { url: "getTexture?file=texture.dds", forcedExtension: null, expected: ".dds" },
+        { url: "getTexture.php?file=texture.dds", forcedExtension: null, expected: ".dds" },
+        { url: "texture.bin?v=1.2", forcedExtension: ".ktx2", expected: ".ktx2" },
+    ])("loads $url with the $expected loader", ({ url, forcedExtension, expected }) => {
+        const { canvas, context } = CreateMockWebGL2Canvas();
+        (context as unknown as { createTexture: () => object }).createTexture = () => ({});
+        const engine = new Engine(canvas, false);
+        const pendingLoader = new Promise<never>(() => {});
+        const getLoader = vi.spyOn(AbstractEngine, "GetCompatibleTextureLoader").mockImplementation((extension) => ([".ktx2", ".dds"].includes(extension) ? pendingLoader : null));
+        const loadFile = vi.spyOn(engine, "_loadFile").mockImplementation(vi.fn());
+
+        try {
+            engine.createTexture(url, true, false, null, undefined, null, null, null, null, null, forcedExtension);
+
+            expect(getLoader).toHaveLastReturnedWith(pendingLoader);
+            expect(getLoader).toHaveBeenLastCalledWith(expected, undefined);
+            expect(loadFile).toHaveBeenCalledOnce();
+            expect(loadFile.mock.calls[0][0]).toBe(url);
+        } finally {
+            engine.dispose();
+        }
     });
 });
