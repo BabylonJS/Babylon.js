@@ -191,6 +191,7 @@ fn evalFuzz(L: vec3f, NdotL: f32, NdotV: f32, T: vec3f, B: vec3f, ltcLut: vec3f)
         var BdotL: f32 = dot(B, info.L);
         var alphaG: f32 = convertRoughnessToAverageSlope(info.roughness);
         var alphaTB: vec2f = getAnisotropicRoughness(alphaG, anisotropy);
+        alphaTB = max(alphaTB, vec2f(geometricRoughnessFactor * geometricRoughnessFactor));
 
         var distribution: f32 = normalDistributionFunction_BurleyGGX_Anisotropic(NdotH, TdotH, BdotH, alphaTB);
         var smithVisibility: f32 = smithVisibility_GGXCorrelated_Anisotropic(info.NdotL, info.NdotV, TdotV, BdotV, TdotL, BdotL, alphaTB);
@@ -199,7 +200,7 @@ fn evalFuzz(L: vec3f, NdotL: f32, NdotV: f32, T: vec3f, B: vec3f, ltcLut: vec3f)
         return specTerm * info.attenuation * info.NdotL * lightColor;
     }
 #elif defined(ANISOTROPIC)
-    fn computeAnisotropicSpecularLighting(info: preLightingInfo, V: vec3f, N: vec3f, T: vec3f, B: vec3f, anisotropy: f32, reflectance0: vec3f, reflectance90: vec3f, geometricRoughnessFactor: f32, lightColor: vec3f) -> vec3f {
+    fn computeAnisotropicSpecularLighting(info: preLightingInfo, V: vec3f, N: vec3f, T: vec3f, B: vec3f, anisotropy: f32, reflectance0: vec3f, fresnel: vec3f, geometricRoughnessFactor: f32, lightColor: vec3f) -> vec3f {
         var NdotH: f32 = saturateEps(dot(N, info.H));
         var TdotH: f32 = dot(T, info.H);
         var BdotH: f32 = dot(B, info.H);
@@ -211,16 +212,15 @@ fn evalFuzz(L: vec3f, NdotL: f32, NdotV: f32, T: vec3f, B: vec3f, ltcLut: vec3f)
         var alphaTB: vec2f = getAnisotropicRoughness(alphaG, anisotropy);
         alphaTB = max(alphaTB, vec2f(geometricRoughnessFactor * geometricRoughnessFactor));
 
-        var fresnel: vec3f = fresnelSchlickGGXVec3(info.VdotH, reflectance0, reflectance90);
-
+        var modifiedFresnel: vec3f = fresnel;
         #ifdef IRIDESCENCE
-            fresnel = mix(fresnel, reflectance0, info.iridescenceIntensity);
+            modifiedFresnel = mix(fresnel, reflectance0, info.iridescenceIntensity);
         #endif
 
         var distribution: f32 = normalDistributionFunction_BurleyGGX_Anisotropic(NdotH, TdotH, BdotH, alphaTB);
         var smithVisibility: f32 = smithVisibility_GGXCorrelated_Anisotropic(info.NdotL, info.NdotV, TdotV, BdotV, TdotL, BdotL, alphaTB);
 
-        var specTerm: vec3f = fresnel * distribution * smithVisibility;
+        var specTerm: vec3f = modifiedFresnel * distribution * smithVisibility;
         return specTerm * info.attenuation * info.NdotL * lightColor;
     }
 #endif
