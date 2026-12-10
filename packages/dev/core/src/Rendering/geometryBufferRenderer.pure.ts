@@ -1903,9 +1903,13 @@ export class GeometryBufferRenderer {
         }
 
         const engine = this._scene.getEngine();
+        const activeCamera = this._scene.activeCamera;
+        const outputTarget = activeCamera?.outputRenderTarget ?? activeCamera?.rigCameras?.[0]?.outputRenderTarget;
+        const baseWidth = outputTarget ? outputTarget.getRenderWidth() : engine.getRenderWidth();
+        const baseHeight = outputTarget ? outputTarget.getRenderHeight() : engine.getRenderHeight();
         return {
-            width: Math.max(1, Math.floor(engine.getRenderWidth() * this._ratioOrDimensions)),
-            height: Math.max(1, Math.floor(engine.getRenderHeight() * this._ratioOrDimensions)),
+            width: Math.max(1, Math.floor(baseWidth * this._ratioOrDimensions)),
+            height: Math.max(1, Math.floor(baseHeight * this._ratioOrDimensions)),
         };
     }
 

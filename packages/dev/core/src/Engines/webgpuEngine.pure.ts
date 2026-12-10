@@ -4278,8 +4278,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (useMSAA) {
             const gpuMSAATexture = gpuDepthStencilWrapper?.getMSAATexture(sampleCount);
+            const baseDepthDesc = this._rttRenderPassWrapper.depthAttachmentViewDescriptor!;
+            const msaaDepthDesc = baseDepthDesc.baseArrayLayer ? { ...baseDepthDesc, baseArrayLayer: 0 } : baseDepthDesc;
 
-            depthStencilView = gpuMSAATexture ? this._cacheTextureViews.getView(gpuMSAATexture, this._rttRenderPassWrapper.depthAttachmentViewDescriptor!) : undefined;
+            depthStencilView = gpuMSAATexture ? this._cacheTextureViews.getView(gpuMSAATexture, msaaDepthDesc) : undefined;
             format = gpuMSAATexture?.format;
         }
 
@@ -4373,10 +4375,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 const layerIndex = depthSlice ?? this._rttRenderPassWrapper.colorAttachmentViewDescriptor!.baseArrayLayer;
 
                 const gpuMSAATexture = useMSAA ? gpuWrapper.getMSAATexture(sampleCount, layerIndex) : undefined;
-                const colorTextureView = this._cacheTextureViews.getView(gpuTexture, this._rttRenderPassWrapper.colorAttachmentViewDescriptor!);
-                const colorMSAATextureView = gpuMSAATexture
-                    ? this._cacheTextureViews.getView(gpuMSAATexture, this._rttRenderPassWrapper.colorAttachmentViewDescriptor!)
-                    : undefined;
+                const baseColorDesc = this._rttRenderPassWrapper.colorAttachmentViewDescriptor!;
+                const msaaColorDesc = baseColorDesc.baseArrayLayer ? { ...baseColorDesc, baseArrayLayer: 0 } : baseColorDesc;
+                const colorTextureView = this._cacheTextureViews.getView(gpuTexture, baseColorDesc);
+                const colorMSAATextureView = gpuMSAATexture ? this._cacheTextureViews.getView(gpuMSAATexture, msaaColorDesc) : undefined;
                 const isRtInteger = IsIntegerTextureFormat(internalTexture.format);
                 const isRtUnsignedInteger = IsUnsignedIntegerTextureType(internalTexture.type);
 

@@ -18,7 +18,9 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
-import { Matrix } from "core/Maths/math.vector";
+import { Matrix, Vector3 } from "core/Maths/math.vector";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type SubMesh } from "core/Meshes/subMesh";
 import { SmartArray } from "core/Misc/smartArray";
@@ -502,6 +504,36 @@ describe("GeometryBufferRenderer mesh-blending tags", () => {
             expect(renderer.getTextureIndex(GeometryBufferRenderer.MESH_BLEND_TAG_TEXTURE_TYPE)).toBe(-1);
         } finally {
             renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("sizes the G-buffer from active camera or rig camera outputRenderTarget instead of offscreen canvas", () => {
+        const engine = new NullEngine({ renderWidth: 76, renderHeight: 76, textureSize: 256, deterministicLockstep: false, lockstepMaxSteps: 1 });
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const head = new FreeCamera("head", Vector3.Zero(), scene);
+        const leftEye = new FreeCamera("leftEye", Vector3.Zero(), scene);
+        head._rigCameras.push(leftEye);
+        scene.activeCamera = head;
+
+        try {
+            // Active camera has outputRenderTarget (e.g. multiview XR projection layer)
+            head.outputRenderTarget = new RenderTargetTexture("headOutput", { width: 2000, height: 1800 }, scene);
+            const gbrHead = new GeometryBufferRenderer(scene, 0.5);
+            expect(gbrHead.getGBuffer().getRenderWidth()).toBe(1000);
+            expect(gbrHead.getGBuffer().getRenderHeight()).toBe(900);
+            gbrHead.dispose();
+
+            // Active camera has null outputRenderTarget, rig camera holds per-eye outputRenderTarget
+            head.outputRenderTarget = null;
+            leftEye.outputRenderTarget = new RenderTargetTexture("eyeOutput", { width: 1600, height: 1400 }, scene);
+            const gbrRig = new GeometryBufferRenderer(scene, 0.5);
+            expect(gbrRig.getGBuffer().getRenderWidth()).toBe(800);
+            expect(gbrRig.getGBuffer().getRenderHeight()).toBe(700);
+            gbrRig.dispose();
+        } finally {
             scene.dispose();
             engine.dispose();
         }
