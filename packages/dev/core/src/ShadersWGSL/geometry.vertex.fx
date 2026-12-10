@@ -208,7 +208,11 @@ fn main(input : VertexInputs) -> FragmentInputs {
 	vertexOutputs.vPositionW = worldPos.xyz / worldPos.w;
 	#endif
 
-	vertexOutputs.position = scene.viewProjection * finalWorld *  vec4f(positionUpdated, 1.0);
+	#ifdef PROJECT_WORLD_VIEW_PROJECTION
+		vertexOutputs.position = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
+	#else
+		vertexOutputs.position = scene.viewProjection * worldPos;
+	#endif
 
 	#include<clipPlaneVertex>
 

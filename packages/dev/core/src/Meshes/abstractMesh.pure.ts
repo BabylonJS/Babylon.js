@@ -1727,7 +1727,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @internal
      */
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    public _activate(renderId: number, intermediateRendering: boolean): boolean {
+    public _activate(renderId: number, intermediateRendering: boolean, lodMesh?: Nullable<AbstractMesh>): boolean {
         this._renderId = renderId;
         return true;
     }

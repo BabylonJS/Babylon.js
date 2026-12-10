@@ -21,9 +21,9 @@ import { GeometryBufferRenderer } from "../Rendering/geometryBufferRenderer.pure
 import { RegisterPrePassRendererSceneComponent } from "./prePassRendererSceneComponent.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
 
-function GetCameraOutput(camera: Nullable<Camera>): Nullable<RenderTargetTexture> {
+function GetCameraOutput(scene: Scene, camera: Nullable<Camera>): Nullable<RenderTargetTexture> {
     // The composition shader is single-view. A multiview attachment requires a view-aware pass.
-    const output = camera?.outputRenderTarget;
+    const output = scene._getSettledCameraOutputRenderTarget ? scene._getSettledCameraOutputRenderTarget(camera) : camera?.outputRenderTarget;
     return !camera?._multiviewTexture && output?.getViewCount() === 1 && output.renderTarget ? output : null;
 }
 
@@ -383,7 +383,11 @@ export class PrePassRenderer {
             this._currentTarget = this.defaultRT;
             // The render pass the camera draws its materials with, as set when it starts rendering: that of its output render target, if it has one.
             const camera = this._scene.activeCamera;
-            this._engine.currentRenderPassId = camera ? this._scene._getCameraRenderPassId(camera) : this._currentTarget.renderPassId;
+            this._engine.currentRenderPassId = this._scene._getColorRenderPassId
+                ? this._scene._getColorRenderPassId(camera)
+                : camera
+                  ? this._scene._getCameraRenderPassId(camera)
+                  : this._currentTarget.renderPassId;
         }
     }
 
@@ -787,7 +791,7 @@ export class PrePassRenderer {
 
         this._bindFrameBuffer();
         if (camera) {
-            const output = GetCameraOutput(camera);
+            const output = GetCameraOutput(this._scene, camera);
             const frame = this._scene.getFrameId();
             const outputId = output?.uniqueId ?? -1;
             // Consecutive overlay cameras accumulate color on one destination. Rig views
@@ -826,8 +830,11 @@ export class PrePassRenderer {
     private _renderPostProcesses(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number, layer?: number) {
         const firstPP = this._postProcessesSourceForThisPass[0];
         const camera = this._scene.activeCamera;
-        const cameraOutput = GetCameraOutput(camera);
         const rtt = prePassRenderTarget.renderTargetTexture;
+        if (!rtt && this._scene._isSettledCameraOutputDisposed?.(camera)) {
+            return;
+        }
+        const cameraOutput = GetCameraOutput(this._scene, camera);
 
         // Build post process chain for this prepass post draw
         let postProcessChain = this._currentTarget._beforeCompositionPostProcesses;
