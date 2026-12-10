@@ -301,23 +301,25 @@ describe("Playground next run service", () => {
         expect(service.errors.at(-1)).toEqual(error);
     });
 
-    it("resolves a scheme-relative cross-origin runner URL and enables the dedicated-origin sandbox", async () => {
+    it("resolves a scheme-relative cross-origin runner URL while keeping the frame opaque", async () => {
         const container = CreateContainer();
         const runnerOrigin = `${location.protocol}//runner.invalid`;
         const service = new RunService("//runner.invalid/runner.html?preview=1");
         service.attach(container);
         const start = service.runAsync(Snapshot);
         await Promise.resolve();
-        const frame = GetFrame(container, runnerOrigin);
+        const frame = GetFrame(container);
 
         expect(runnerOrigin).not.toBe(location.origin);
         expect(new URL(frame.element.src).origin).toBe(runnerOrigin);
-        expect(frame.element.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin allow-pointer-lock");
+        expect(frame.element.getAttribute("sandbox")).toBe("allow-scripts allow-pointer-lock");
         frame.send({ type: "ready" }, { origin: runnerOrigin });
-        frame.send({ type: "state", state: "running" }, { origin: runnerOrigin });
+        expect(frame.post).not.toHaveBeenCalled();
+        frame.send({ type: "ready" });
+        frame.send({ type: "state", state: "running" });
         await start;
         const stop = service.stopAsync();
-        frame.send({ type: "disposed" }, { origin: runnerOrigin });
+        frame.send({ type: "disposed" });
         await stop;
     });
 });

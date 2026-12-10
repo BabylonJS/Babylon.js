@@ -69,6 +69,18 @@ async function SetUpAsync(page: Page, runnerOrigin: string): Promise<string> {
             await route.fulfill({ contentType: "application/javascript", headers: { "access-control-allow-origin": "*" }, body: "export const base = 4;" });
         } else if (origin === LocalOrigin && pathname === "/peer.html") {
             await route.fulfill({ contentType: "text/html", body: "<title>Unrelated frame</title>" });
+        } else if (origin === HostOrigin && pathname === "/escape.html") {
+            await route.fulfill({
+                contentType: "text/html",
+                body: `<body><script>
+                    try {
+                        parent.document.body.dataset.runnerEscape = "true";
+                        document.body.dataset.parentAccessible = "true";
+                    } catch {
+                        document.body.dataset.parentAccessible = "false";
+                    }
+                </script></body>`,
+            });
         } else {
             await route.abort();
         }
@@ -133,7 +145,7 @@ async function SetUpAsync(page: Page, runnerOrigin: string): Promise<string> {
 
 for (const { name, runnerOrigin, sandbox } of [
     { name: "opaque same-origin", runnerOrigin: HostOrigin, sandbox: "allow-scripts allow-pointer-lock" },
-    { name: "dedicated cross-origin", runnerOrigin: LocalOrigin, sandbox: "allow-scripts allow-same-origin allow-pointer-lock" },
+    { name: "opaque dedicated-origin", runnerOrigin: LocalOrigin, sandbox: "allow-scripts allow-pointer-lock" },
 ]) {
     test(`Playground runner stays at steady state for 50 authenticated ${name} run-stop cycles`, async ({ page }) => {
         test.setTimeout(90_000);
@@ -211,6 +223,31 @@ for (const { name, runnerOrigin, sandbox } of [
         }
     });
 }
+
+for (const runnerOrigin of [HostOrigin, LocalOrigin]) {
+    test(`Playground runner applies an explicit asset base from ${runnerOrigin}`, async ({ page }) => {
+        await SetUpAsync(page, runnerOrigin);
+        await page.evaluate(async (snapshot) => (window as IFixtureWindow).service.runAsync(snapshot), {
+            ...Snapshot,
+            assetBase: "https://assets.example/scenes/",
+        });
+        await expect(page.frameLocator("main iframe").locator("body")).toHaveAttribute("data-asset-url", "https://assets.example/scenes/textures/test.png");
+        await page.evaluate(async () => (window as IFixtureWindow).service.stopAsync());
+    });
+}
+
+test("A dedicated-origin snippet cannot navigate to the editor origin and access its parent", async ({ page }) => {
+    await SetUpAsync(page, LocalOrigin);
+    await page.evaluate(async (snapshot) => (window as IFixtureWindow).service.runAsync(snapshot), Snapshot);
+    const frame = page.frames().find((candidate) => candidate.url().startsWith(`${LocalOrigin}/runner.html#`))!;
+    const navigation = page.waitForEvent("framenavigated", (candidate) => candidate === frame && candidate.url() === `${HostOrigin}/escape.html`);
+    await frame.evaluate((url) => {
+        location.href = url;
+    }, `${HostOrigin}/escape.html`);
+    const escapedFrame = await navigation;
+    await expect(escapedFrame.locator("body")).toHaveAttribute("data-parent-accessible", "false");
+    await expect(page.locator("body")).not.toHaveAttribute("data-runner-escape", "true");
+});
 
 test("Playground runner starts a non-rendering entry without reporting a backend", async ({ page }) => {
     await SetUpAsync(page, HostOrigin);
