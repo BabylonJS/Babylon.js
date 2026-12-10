@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BezierCurve, Path3D } from "../../../src/Maths/math.path";
+import { BezierCurve, Path2, Path3D } from "../../../src/Maths/math.path";
 import { Vector3 } from "../../../src/Maths/math.vector";
 import { BezierCurveEase } from "../../../src/Animations/easing";
 
@@ -110,5 +110,30 @@ describe("Path3D.slice", () => {
                 .getPoints()
                 .map((point) => point.x)
         ).toEqual([2, 2]);
+    });
+});
+
+describe("Path2 curves", () => {
+    const hasRepeatedPoint = (path: Path2) => {
+        const points = path.getPoints();
+        return points.some((point, i) => i > 0 && point.equals(points[i - 1]));
+    };
+
+    it("does not repeat the start point of a quadratic curve", () => {
+        const path = new Path2(0, 0).addLineTo(2, 0).addQuadraticCurveTo(3, 1, 2, 2, 4);
+        const points = path.getPoints();
+        expect(points.length).toBe(6);
+        expect(hasRepeatedPoint(path)).toBe(false);
+        expect(points[5].x).toBeCloseTo(2, 10);
+        expect(points[5].y).toBeCloseTo(2, 10);
+    });
+
+    it("does not repeat the start point of a bezier curve", () => {
+        const path = new Path2(0, 0).addBezierCurveTo(0, 1, 1, 1, 1, 0, 2);
+        const points = path.getPoints();
+        expect(points.length).toBe(3);
+        expect(hasRepeatedPoint(path)).toBe(false);
+        expect(points[2].x).toBeCloseTo(1, 10);
+        expect(points[2].y).toBeCloseTo(0, 10);
     });
 });

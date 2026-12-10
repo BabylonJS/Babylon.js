@@ -1,4 +1,4 @@
-import { LoadSnippet, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
+import { LoadSnippet, PlaygroundDocumentRequiresPreviewError, type IPlaygroundSnippetResult, type SnippetResult } from "@tools/snippet-loader";
 
 /**
  * Loads a playground snippet by ID and returns the fully-parsed result.
@@ -7,10 +7,18 @@ import { LoadSnippet, type IPlaygroundSnippetResult } from "@tools/snippet-loade
  *
  * @param playgroundId - The snippet ID (e.g. "ABC123#0").
  * @returns The parsed {@link IPlaygroundSnippetResult}.
- * @throws If the snippet is not a playground type.
+ * @throws If the snippet is a Playground V3 document or is not a playground type.
  */
 export const LoadPlaygroundAsync = async (playgroundId: string): Promise<IPlaygroundSnippetResult> => {
-    const result = await LoadSnippet(playgroundId, { moduleFormat: "esm" });
+    let result: SnippetResult;
+    try {
+        result = await LoadSnippet(playgroundId, { moduleFormat: "esm" });
+    } catch (error) {
+        if (error instanceof PlaygroundDocumentRequiresPreviewError) {
+            throw new Error(`Snippet "${playgroundId}" is a Playground V3 document. Babylon Server cannot run V3 documents.`, { cause: error });
+        }
+        throw error;
+    }
     if (result.type !== "playground") {
         throw new Error(`Snippet "${playgroundId}" is not a playground snippet (type: ${result.type})`);
     }

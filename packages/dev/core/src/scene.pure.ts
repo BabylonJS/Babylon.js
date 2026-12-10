@@ -1199,6 +1199,20 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._pointerPickingConfiguration.skipPointerUpPicking = value;
     }
 
+    /**
+     * Gets or sets whether to pick on demand for `POINTERUP` observers after a drag. Defaults to false.
+     * When enabled, the first read of `PointerInfo.pickInfo` uses the coordinates and picking camera from the release, with the scene state at the time of the read.
+     * Clicks, legacy callbacks, and releases with registered actions or pointer-up stages keep their existing picking behavior.
+     * `skipPointerUpPicking` takes precedence.
+     */
+    public get lazyPointerUpPicking(): boolean {
+        return this._pointerPickingConfiguration.lazyPointerUpPicking;
+    }
+
+    public set lazyPointerUpPicking(value: boolean) {
+        this._pointerPickingConfiguration.lazyPointerUpPicking = value;
+    }
+
     /** Callback called when a pointer move is detected */
     public onPointerMove?: (evt: IPointerEvent, pickInfo: PickingInfo, type: PointerEventTypes) => void;
     /** Callback called when a pointer down is detected  */
@@ -5069,12 +5083,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const recordsEvaluation = this._renderingManager._recordsEvaluation;
         for (let i = 0; i < len; i++) {
             const mesh = meshes.data[i];
-            let currentLOD = mesh._internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
+            const internalAbstractMeshDataInfo = mesh._internalAbstractMeshDataInfo;
+            let currentLOD = internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
             if (currentLOD) {
                 currentLOD[1] = -1;
             } else {
                 currentLOD = [mesh, -1];
-                mesh._internalAbstractMeshDataInfo._currentLOD.set(this.activeCamera, currentLOD);
+                internalAbstractMeshDataInfo._currentLOD.set(this.activeCamera, currentLOD);
             }
             if (mesh.isBlocked) {
                 continue;
@@ -5130,13 +5145,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
                 if (mesh._activate(this._renderId, false)) {
                     if (!mesh.isAnInstance) {
-                        meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
+                        const meshToRenderInfo = meshToRender === mesh ? internalAbstractMeshDataInfo : meshToRender._internalAbstractMeshDataInfo;
+                        meshToRenderInfo._onlyForInstances = false;
+                        meshToRenderInfo._isActive = true;
                     } else {
-                        if (mesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
+                        if (internalAbstractMeshDataInfo._actAsRegularMesh) {
                             meshToRender = mesh;
+                            internalAbstractMeshDataInfo._isActive = true;
+                        } else {
+                            meshToRender._internalAbstractMeshDataInfo._isActive = true;
                         }
                     }
-                    meshToRender._internalAbstractMeshDataInfo._isActive = true;
                     this._activeMesh(mesh, meshToRender);
                 }
 
@@ -6811,7 +6830,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @param y position on screen
      * @param predicate Predicate function used to determine eligible meshes. Can be set to null. In this case, a mesh must be enabled, visible and with isPickable set to true. thinInstanceIndex is -1 when the mesh is non-instanced
      * @param fastCheck defines if the first intersection will be used (and not the closest)
-     * @param camera to use for computing the picking ray. Can be set to null. In this case, the scene.activeCamera will be used
+     * @param camera to use for the picking ray and camera-dependent mesh transforms. When omitted, the scene's default cameras are used
      * @param trianglePredicate defines an optional predicate used to select faces when a mesh intersection is detected
      * @returns a PickingInfo
      */

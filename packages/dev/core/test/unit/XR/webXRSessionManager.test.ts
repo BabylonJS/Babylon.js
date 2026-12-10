@@ -638,6 +638,12 @@ describe("WebXRSessionManager", () => {
             (sessionManager as any)._xrNavigator = { xr: { requestSession } };
             const layer = { framebufferWidth: 4, framebufferHeight: 4, framebuffer: {} } as XRWebGLLayer;
             const texturesBefore = scene.textures.length;
+            // An accepted render state takes effect when an XR frame starts: the registered base layer feeds the camera until then.
+            const startFrame = () => {
+                sessionManager.currentFrame = {} as XRFrame;
+                sessionManager.currentTimestamp += 16;
+                sessionManager.onXRFrameObservable.notifyObservers(sessionManager.currentFrame);
+            };
 
             for (let session = 0; session < 3; session++) {
                 await sessionManager.initializeSessionAsync("immersive-vr", {});
@@ -648,9 +654,13 @@ describe("WebXRSessionManager", () => {
                 sessionManager.updateRenderState({ baseLayer: layer });
                 expect(sessionManager.getRenderTargetTextureForEye("right")).toBe(renderTargetTexture);
                 sessionManager.updateRenderState({ baseLayer: { ...layer } as XRWebGLLayer });
+                expect(sessionManager.getRenderTargetTextureForEye("left")).toBe(renderTargetTexture);
+                startFrame();
                 const replacement = sessionManager.getRenderTargetTextureForEye("left");
                 expect(replacement).not.toBe(renderTargetTexture);
                 sessionManager.updateRenderState({ baseLayer: layer });
+                expect(sessionManager.getRenderTargetTextureForEye("left")).toBe(replacement);
+                startFrame();
                 expect(sessionManager.getRenderTargetTextureForEye("left")).toBe(renderTargetTexture);
 
                 endHandler!();
@@ -684,7 +694,15 @@ describe("WebXRSessionManager", () => {
                 throw error;
             });
             sessionManager.updateRenderState({ baseLayer: second });
+            // The accepted render state takes effect when an XR frame starts: the second layer's target exists from then on.
+            sessionManager.currentFrame = {} as XRFrame;
+            sessionManager.currentTimestamp += 16;
+            sessionManager.onXRFrameObservable.notifyObservers(sessionManager.currentFrame);
             const secondTarget = sessionManager.getRenderTargetTextureForEye("left")!;
+            expect(secondTarget).toBeTruthy();
+            expect(secondTarget).not.toBe(firstTarget);
+            expect(scene.textures).toContain(firstTarget);
+            expect(scene.textures).toContain(secondTarget);
 
             expect(() => endHandler!()).toThrow(error);
             expect(scene.textures).not.toContain(secondTarget);

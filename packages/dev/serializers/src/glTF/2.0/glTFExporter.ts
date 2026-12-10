@@ -15,6 +15,7 @@ import {
     type ITextureInfo,
     type ISkin,
     type ICamera,
+    type IKHRMaterialsSpecular,
     AccessorComponentType,
     AccessorType,
     CameraType,
@@ -59,6 +60,7 @@ import {
     DefaultScale,
     DefaultRotation,
     ConvertToRightHandedTransformMatrix,
+    GetTextureImageSource,
 } from "./glTFUtilities";
 import { IsNoopNode } from "../../exportUtils";
 import { BufferManager } from "./bufferManager";
@@ -80,6 +82,19 @@ import { Epsilon } from "core/Maths/math.constants";
 import { DataWriter } from "./dataWriter";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { type AnimationGroup } from "core/Animations/animationGroup";
+
+// The vertex buffer kinds of the UV sets, by texCoord
+const UVKinds = [VertexBuffer.UVKind, VertexBuffer.UV2Kind, VertexBuffer.UV3Kind, VertexBuffer.UV4Kind, VertexBuffer.UV5Kind, VertexBuffer.UV6Kind];
+
+/**
+ * Gets the UV sets a texture info samples: its own, and the one KHR_texture_transform names instead, if any.
+ * @param info The texture info
+ * @returns The texCoords of the UV sets
+ */
+function GetTextureInfoTexCoords(info: ITextureInfo): number[] {
+    const transform = info.extensions?.["KHR_texture_transform"] as { texCoord?: number } | undefined;
+    return [info.texCoord ?? 0, transform?.texCoord ?? info.texCoord ?? 0];
+}
 
 class ExporterState {
     // Babylon indices array, start, count, offset, flip -> glTF accessor index
@@ -276,6 +291,25 @@ export class GLTFExporter {
     private readonly _skinMap = new Map<Skeleton, ISkin>();
     private readonly _nodesSkinMap = new Map<ISkin, INode[]>();
 
+    // The root nodes the scene is exported from
+    private _exportedRootNodes: Node[] = [];
+
+    // Babylon material -> the UV sets (vertex buffer kinds) that some, and every, primitive using it has, once collected
+    private _materialUVKinds?: Map<Material, { some: Set<string>; every: Set<string> }>;
+
+    // The materials the KHR_interactivity graph references, once read from its provider, or null when it cannot tell
+    private _khrInteractivityMaterials?: Nullable<Set<Material>>;
+
+    // The textures the KHR_interactivity graph references, once read from its provider, or null when it cannot tell
+    private _khrInteractivityTextures?: Nullable<Set<BaseTexture>>;
+
+    // glTF material index of an OpenPBR material -> copies of the material without the KHR_materials_specular textures
+    // that primitives lacking their UV sets cannot sample, by the missing UV sets
+    private readonly _openPBRSpecularMaterialCopies = new Map<number, Map<string, number>>();
+
+    // Babylon material -> the glTF materials its primitives use: the exported material, or copies of it
+    private readonly _materialPrimitiveIndices = new Map<Material, Set<number>>();
+
     // A material in this set requires UVs
     public readonly _materialNeedsUVsSet = new Set<Material>();
 
@@ -457,11 +491,36 @@ export class GLTFExporter {
         this._loadExtensions();
     }
 
+    /**
+     * Disposes the extensions, which release what they made for the export. Every extension is disposed even when
+     * another fails to, and a failure is logged rather than thrown, so that it cannot hide why an export failed.
+     */
     public dispose() {
+        this._disposeExtensions();
+    }
+
+    /**
+     * Disposes every extension, even when another fails to, and logs each failure with the name of the extension.
+     * Logging cannot change how the export settles, so a log callback that throws is ignored.
+     * @returns The extensions that failed to dispose: the name of each and the value it threw
+     * @internal
+     */
+    public _disposeExtensions(): { extension: string; error: unknown }[] {
+        const failures: { extension: string; error: unknown }[] = [];
         for (const key in this._extensions) {
             const extension = this._extensions[key];
-            extension.dispose();
+            try {
+                extension.dispose();
+            } catch (error) {
+                failures.push({ extension: key, error });
+                try {
+                    Logger.Error(`glTF exporter: the ${key} extension failed to dispose: ${error instanceof Error ? error.message : String(error)}`);
+                } catch {
+                    // An application log callback threw; the failure is still reported through the return value.
+                }
+            }
         }
+        return failures;
     }
 
     public get options() {
@@ -918,6 +977,7 @@ export class GLTFExporter {
 
         this._listAvailableCameras();
         this._listAvailableSkeletons();
+        this._exportedRootNodes = [...rootNodesLH, ...rootNodesRH, ...rootNoopNodesRH];
 
         const stateLH = new ExporterState(true, false);
         scene.nodes.push(...(await this._exportNodesAsync(rootNodesLH, stateLH)));
@@ -971,7 +1031,13 @@ export class GLTFExporter {
 
     /** @internal */
     public _getMaterialIndex(material: Material): number | undefined {
-        return this._materialMap.get(material);
+        // A material whose primitives use different glTF materials, as copies made for primitives without the UV sets
+        // of its specular maps, has no unique index.
+        const indices = this._materialPrimitiveIndices.get(material);
+        if (!indices) {
+            return this._materialMap.get(material);
+        }
+        return indices.size === 1 ? indices.values().next().value : undefined;
     }
 
     /** @internal */
@@ -990,23 +1056,16 @@ export class GLTFExporter {
                 return nodeIndex === undefined ? undefined : this._nodes[nodeIndex]?.mesh;
             }
             case "textures":
-                return this._materialExporter.getTextureInfo(entity as BaseTexture)?.index;
+                return this._materialExporter._getTextureInfoForGraph(entity as BaseTexture)?.index;
             case "images": {
-                const textureIndex = this._materialExporter.getTextureInfo(entity as BaseTexture)?.index;
+                const textureIndex = this._materialExporter._getTextureInfoForGraph(entity as BaseTexture)?.index;
                 if (textureIndex === undefined) {
                     return undefined;
                 }
-                const texture = this._textures[textureIndex];
-                for (const extensionName of ["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"]) {
-                    const source = (texture?.extensions?.[extensionName] as { source?: unknown } | undefined)?.source;
-                    if (typeof source === "number") {
-                        return source;
-                    }
-                }
-                return texture?.source;
+                return GetTextureImageSource(this._textures[textureIndex]);
             }
             case "samplers": {
-                const textureIndex = this._materialExporter.getTextureInfo(entity as BaseTexture)?.index;
+                const textureIndex = this._materialExporter._getTextureInfoForGraph(entity as BaseTexture)?.index;
                 return textureIndex === undefined ? undefined : this._textures[textureIndex]?.sampler;
             }
             case "skins": {
@@ -1027,6 +1086,128 @@ export class GLTFExporter {
         }
         node.extensions ||= {};
         node.extensions[extensionName] = value;
+    }
+
+    /**
+     * Collects the UV sets of the primitives that use each material, for the meshes of a node and its descendants that
+     * are exported, whether or not they have been exported yet. A line mesh is exported with a material of its own, so
+     * it uses none. An instance is exported with the primitives of its source mesh, which are collected once.
+     * @param babylonNode The node
+     * @param collectedMeshes The meshes collected so far
+     * @param materialUVKinds The UV sets collected so far, by material
+     */
+    private _collectMaterialUVKinds(babylonNode: Node, collectedMeshes: Set<Mesh>, materialUVKinds: Map<Material, { some: Set<string>; every: Set<string> }>): void {
+        if (this._shouldExportNode(babylonNode) && babylonNode instanceof AbstractMesh) {
+            const babylonMesh = babylonNode instanceof InstancedMesh ? babylonNode.sourceMesh : (babylonNode as Mesh);
+            const vertexBuffers = babylonMesh.geometry?.getVertexBuffers();
+            const isLinesMesh = babylonMesh instanceof LinesMesh || babylonMesh instanceof GreasedLineBaseMesh;
+            if (vertexBuffers && babylonMesh.subMeshes && !isLinesMesh && !collectedMeshes.has(babylonMesh)) {
+                collectedMeshes.add(babylonMesh);
+                for (const subMesh of babylonMesh.subMeshes) {
+                    let material = subMesh.getMaterial() || this._babylonScene.defaultMaterial;
+                    material = material instanceof MultiMaterial ? material.subMaterials[subMesh.materialIndex]! : material;
+                    const kinds = UVKinds.filter((kind) => vertexBuffers[kind]);
+                    const collected = materialUVKinds.get(material);
+                    if (!collected) {
+                        materialUVKinds.set(material, { some: new Set(kinds), every: new Set(kinds) });
+                    } else {
+                        for (const kind of kinds) {
+                            collected.some.add(kind);
+                        }
+                        for (const kind of collected.every) {
+                            if (!vertexBuffers[kind]) {
+                                collected.every.delete(kind);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (const babylonChildNode of babylonNode.getChildren()) {
+            this._collectMaterialUVKinds(babylonChildNode, collectedMeshes, materialUVKinds);
+        }
+    }
+
+    /**
+     * Gets which of the exported primitives that use a material have a UV set, and so can sample a texture of the
+     * material on it.
+     * @param material The material
+     * @param texCoord The UV set
+     * @returns Whether all, some or none of them have it, or "all" when no exported mesh uses the material
+     * @internal
+     */
+    public _getPrimitivesWithUVSet(material: Material, texCoord: number): "all" | "some" | "none" {
+        if (!this._materialUVKinds) {
+            // Collect the UV sets once, the first time they are needed.
+            this._materialUVKinds = new Map();
+            const collectedMeshes = new Set<Mesh>();
+            for (const rootNode of this._exportedRootNodes) {
+                this._collectMaterialUVKinds(rootNode, collectedMeshes, this._materialUVKinds);
+            }
+        }
+        const kinds = this._materialUVKinds.get(material);
+        const kind = UVKinds[texCoord];
+        return !kinds || kinds.every.has(kind) ? "all" : kinds.some.has(kind) ? "some" : "none";
+    }
+
+    /**
+     * Gets whether every exported primitive that uses a material can sample a texture of the material with the UV sets
+     * its texture info names.
+     * @param material The material
+     * @param info The texture info
+     * @returns Whether every primitive that uses the material has those UV sets, or true when no exported mesh uses it
+     * @internal
+     */
+    public _canEveryPrimitiveSample(material: Material, info: ITextureInfo): boolean {
+        return GetTextureInfoTexCoords(info).every((texCoord) => this._getPrimitivesWithUVSet(material, texCoord) === "all");
+    }
+
+    /**
+     * Gets whether the export writes a KHR_interactivity graph: whether the extension is registered and enabled, as it
+     * is with a graph provider.
+     * @returns Whether the export writes a KHR_interactivity graph
+     * @internal
+     */
+    public _hasInteractivityGraph(): boolean {
+        return this.isExtensionEnabled("KHR_interactivity");
+    }
+
+    /**
+     * Gets whether the KHR_interactivity graph of the export references a material, as its provider reports before the
+     * export. The provider is asked once, the first time this is called. When it cannot tell, every material counts as
+     * referenced.
+     * @param material The material
+     * @returns Whether the graph references the material, or false when the export writes no graph
+     * @internal
+     */
+    public _isReferencedByInteractivityGraph(material: Material): boolean {
+        if (!this._hasInteractivityGraph()) {
+            return false;
+        }
+        if (this._khrInteractivityMaterials === undefined) {
+            const referenced = this._options.khrInteractivity?.getReferencedMaterials?.();
+            this._khrInteractivityMaterials = referenced ? new Set(referenced) : null;
+        }
+        return this._khrInteractivityMaterials?.has(material) ?? true;
+    }
+
+    /**
+     * Gets whether the KHR_interactivity graph of the export may reference a texture, as a texture, an image or a
+     * sampler, as its provider reports before the export. The provider is asked once, the first time this is called.
+     * When it cannot tell, every texture counts as referenced.
+     * @param texture The texture
+     * @returns Whether the graph may reference the texture, or false when the export writes no graph
+     * @internal
+     */
+    public _mayInteractivityGraphReferenceTexture(texture: BaseTexture): boolean {
+        if (!this._hasInteractivityGraph()) {
+            return false;
+        }
+        if (this._khrInteractivityTextures === undefined) {
+            const referenced = this._options.khrInteractivity?.getReferencedTextures?.();
+            this._khrInteractivityTextures = referenced ? new Set(referenced) : null;
+        }
+        return this._khrInteractivityTextures?.has(texture) ?? true;
     }
 
     private _shouldExportNode(babylonNode: Node): boolean {
@@ -1573,7 +1754,53 @@ export class GLTFExporter {
             this._materialMap.set(babylonMaterial, materialIndex);
         }
 
+        if (babylonMaterial instanceof OpenPBRMaterial) {
+            materialIndex = this._getOpenPBRSpecularMaterialForPrimitive(materialIndex, vertexBuffers);
+        }
         primitive.material = materialIndex;
+        let indices = this._materialPrimitiveIndices.get(babylonMaterial);
+        if (!indices) {
+            indices = new Set();
+            this._materialPrimitiveIndices.set(babylonMaterial, indices);
+        }
+        indices.add(materialIndex);
+    }
+
+    /**
+     * Gets the glTF material of an OpenPBR material for a primitive. The material is exported once, with its
+     * KHR_materials_specular textures, but a primitive that lacks the UV set of one of them cannot sample it, so it
+     * gets a copy of the material without those textures, which keeps the specular factors.
+     * @param materialIndex The index of the exported glTF material
+     * @param vertexBuffers The vertex buffers of the primitive
+     * @returns The index of the glTF material for the primitive
+     */
+    private _getOpenPBRSpecularMaterialForPrimitive(materialIndex: number, vertexBuffers: { [kind: string]: VertexBuffer }): number {
+        const specular = this._materials[materialIndex].extensions?.["KHR_materials_specular"] as Nullable<IKHRMaterialsSpecular> | undefined;
+        if (!specular) {
+            return materialIndex;
+        }
+        const isSampled = (info: ITextureInfo | undefined) => !info || GetTextureInfoTexCoords(info).every((texCoord) => !!vertexBuffers?.[UVKinds[texCoord]]);
+        const unsampled = (["specularTexture", "specularColorTexture"] as const).filter((slot) => !isSampled(specular[slot]));
+        if (unsampled.length === 0) {
+            return materialIndex;
+        }
+        const key = unsampled.join(",");
+        let copies = this._openPBRSpecularMaterialCopies.get(materialIndex);
+        let copyIndex = copies?.get(key);
+        if (copyIndex === undefined) {
+            const copy = JSON.parse(JSON.stringify(this._materials[materialIndex])) as IMaterial;
+            for (const slot of unsampled) {
+                delete (copy.extensions!["KHR_materials_specular"] as IKHRMaterialsSpecular)[slot];
+            }
+            copyIndex = this._materials.length;
+            this._materials.push(copy);
+            if (!copies) {
+                copies = new Map();
+                this._openPBRSpecularMaterialCopies.set(materialIndex, copies);
+            }
+            copies.set(key, copyIndex);
+        }
+        return copyIndex;
     }
 
     private async _exportMeshAsync(babylonMesh: Mesh, state: ExporterState): Promise<number> {

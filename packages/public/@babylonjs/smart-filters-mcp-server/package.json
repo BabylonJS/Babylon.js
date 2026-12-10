@@ -1,6 +1,6 @@
 {
     "name": "@babylonjs/smart-filters-mcp-server",
-    "version": "9.38.0",
+    "version": "9.39.0",
     "description": "MCP server for AI-driven Smart Filters graph authoring in Babylon.js",
     "type": "module",
     "bin": {

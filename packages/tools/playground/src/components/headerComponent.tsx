@@ -56,7 +56,6 @@ export class HeaderComponent extends React.Component<IHeaderComponentProps> {
                             <div
                                 className="language-button active background-ts"
                                 onClick={() => {
-                                    this.props.globalState.loadingCodeInProgress = false;
                                     Utilities.SwitchLanguage("TS", this.props.globalState);
                                 }}
                             >
@@ -70,7 +69,6 @@ export class HeaderComponent extends React.Component<IHeaderComponentProps> {
                             <div
                                 className="language-button active background-js"
                                 onClick={() => {
-                                    this.props.globalState.loadingCodeInProgress = false;
                                     Utilities.SwitchLanguage("JS", this.props.globalState);
                                 }}
                             >

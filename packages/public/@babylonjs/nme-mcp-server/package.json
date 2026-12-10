@@ -1,6 +1,6 @@
 {
     "name": "@babylonjs/nme-mcp-server",
-    "version": "9.38.0",
+    "version": "9.39.0",
     "description": "MCP server for AI-driven Node Material Editor operations in Babylon.js",
     "type": "module",
     "bin": {
