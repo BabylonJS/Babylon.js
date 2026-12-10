@@ -440,7 +440,7 @@ export abstract class WebGPUCacheRenderPipeline {
         if (this._mrtEnabledMask !== mask) {
             this._mrtEnabledMask = mask;
             this._isDirty = true;
-            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.MRTAttachments);
+            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.RasterizationState);
         }
     }
 
@@ -851,7 +851,7 @@ export abstract class WebGPUCacheRenderPipeline {
     }
 
     private _getColorBlendState(targetIndex: number): Nullable<GPUBlendComponent> {
-        if (!this._alphaBlendEnabled) {
+        if (!this._alphaBlendEnabled[targetIndex]) {
             return null;
         }
 
@@ -876,7 +876,10 @@ export abstract class WebGPUCacheRenderPipeline {
         const cullMode = this._cullEnabled ? this._cullFace : 0;
         const clampDepth = this._clampDepth ? 1 : 0;
         const alphaToCoverage = this._alphaToCoverageEnabled && sampleCount > 1 ? 1 : 0;
-        const rasterizationState = frontFace - 1 + (cullMode << 1) + (clampDepth << 3) + (alphaToCoverage << 4) + (topology << 5) + (sampleCount << 8);
+        const writeMask = this._writeMask & 0xf;
+        const mrtEnabledMask = this._mrtAttachments > 0 ? this._mrtEnabledMask & ((1 << this._mrtFormats.length) - 1) : 0;
+        const rasterizationState =
+            frontFace - 1 + (cullMode << 1) + (clampDepth << 3) + (alphaToCoverage << 4) + (topology << 5) + (sampleCount << 8) + (writeMask << 13) + (mrtEnabledMask << 17);
 
         if (this._rasterizationState !== rasterizationState) {
             this._rasterizationState = rasterizationState;
@@ -892,11 +895,11 @@ export abstract class WebGPUCacheRenderPipeline {
         // We need 4 color states because we will be grouping 2 blend targets in each state (and WebGPU supports up to 8 targets).
         // Integers can only be represented exactly in 53 bits with a double, so we can only use 53 bits for each state.
         // We use 25 bits for each blend target (5 bits for the 2 (color/alpha) equations and 4*5 bits for the 4 factors (src/dst color and src/dst alpha)).
-        // This means that we need 25*2=50 bits to pack 2 blend targets, and we can use the remaining 3 bits for other states (write mask, depth write, color format).
+        // This means that we need 25*2=50 bits to pack 2 blend targets, and we can use the remaining 3 bits for other states (depth write, color format).
         // The color format is encoded on 6 bits, so we dispatch it over 3 bits to the last two color states.
 
-        colorStates[0] = (this._writeMask ? 1 : 0) * 2 ** 53;
-        colorStates[1] = (this._depthWriteEnabled ? 1 : 0) * 2 ** 53;
+        colorStates[0] = 0;
+        colorStates[1] = (this._depthWriteEnabled ? 1 : 0) * 2 ** 50;
         colorStates[2] = (this._colorFormat & 0x07) * 2 ** 50;
         colorStates[3] = (this._colorFormat & 0x38) * 2 ** 47;
 
@@ -913,13 +916,14 @@ export abstract class WebGPUCacheRenderPipeline {
                 const indexEq1 = i * 2 + 1;
                 const eq0 = this._alphaBlendEqParams[indexEq0] === null ? 0 : alphaBlendEquationToIndex[this._alphaBlendEqParams[indexEq0]];
                 const eq1 = this._alphaBlendEqParams[indexEq1] === null ? 0 : alphaBlendEquationToIndex[this._alphaBlendEqParams[indexEq1]];
-
-                colorStates[colorStateIndex] +=
+                const blendState =
                     ((this._alphaBlendFuncParams[index0] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index0]]) << 0) +
                     ((this._alphaBlendFuncParams[index1] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index1]]) << 5) +
                     ((this._alphaBlendFuncParams[index2] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index2]]) << 10) +
                     ((this._alphaBlendFuncParams[index3] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index3]]) << 15) +
                     (eq0 + eq1 * 5) * (1 << 20);
+
+                colorStates[colorStateIndex] += i & 1 ? blendState * 2 ** 25 : blendState;
             }
 
             if (i & 1) {
@@ -1186,8 +1190,11 @@ export abstract class WebGPUCacheRenderPipeline {
                         format,
                         writeMask: (this._mrtEnabledMask & (1 << i)) !== 0 ? this._writeMask : 0,
                     };
-                    const alphaBlend = this._getAphaBlendState(i < this._numAlphaBlendTargetsEnabled ? i : 0);
-                    const colorBlend = this._getColorBlendState(i < this._numAlphaBlendTargetsEnabled ? i : 0);
+                    // Honor explicitly enabled secondary targets even when target 0 is disabled (so _numAlphaBlendTargetsEnabled <= i),
+                    // while preserving target-0 blend inheritance for untouched trailing MRT attachments.
+                    const blendTargetIndex = i < this._numAlphaBlendTargetsEnabled || this._alphaBlendEnabled[i] ? i : 0;
+                    const alphaBlend = this._getAphaBlendState(blendTargetIndex);
+                    const colorBlend = this._getColorBlendState(blendTargetIndex);
 
                     const isIntegerFormat = format.endsWith("uint") || format.endsWith("sint");
                     if (descr.writeMask !== 0 && !isIntegerFormat && alphaBlend && colorBlend) {
