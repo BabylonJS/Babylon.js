@@ -6,6 +6,7 @@ import { ValueAndUnit } from "../../valueAndUnit";
 import { type PointerInfoBase } from "core/Events/pointerEvents";
 import { serialize } from "core/Misc/decorators";
 import { Logger } from "core/Misc/logger";
+import { type Nullable } from "core/types";
 
 /**
  * Class used to create slider controls
@@ -20,7 +21,9 @@ export class BaseSlider extends Control {
     private _isThumbClamped = false;
     protected _displayThumb = true;
     private _step = 0;
-    private _snapDecimals = -1; // cached; -1 = unset
+    // Step grid as integers over a power of ten, cached until minimum, maximum or step change.
+    // null when the grid has no exact decimal form; undefined when not computed yet.
+    private _snapGrid: Nullable<{ minimum: number; maximum: number; step: number; scale: number }> | undefined = undefined;
 
     private _lastPointerDownId = -1;
 
@@ -64,7 +67,7 @@ export class BaseSlider extends Control {
         }
 
         this._step = value;
-        this._snapDecimals = -1;
+        this._snapGrid = undefined;
         this._markAsDirty();
     }
 
@@ -122,7 +125,7 @@ export class BaseSlider extends Control {
         }
 
         this._minimum = value;
-        this._snapDecimals = -1;
+        this._snapGrid = undefined;
         this._markAsDirty();
 
         this.value = Math.max(Math.min(this.value, this._maximum), this._minimum);
@@ -140,6 +143,7 @@ export class BaseSlider extends Control {
         }
 
         this._maximum = value;
+        this._snapGrid = undefined;
         this._markAsDirty();
 
         this.value = Math.max(Math.min(this.value, this._maximum), this._minimum);
@@ -302,35 +306,72 @@ export class BaseSlider extends Control {
     }
 
     /**
-     * Snaps a value to the step grid that starts at minimum (minimum, minimum + step, ...),
-     * and removes float noise from the multiplication (e.g. 3 * 0.1 = 0.30000000000000004).
-     * The endpoints minimum and maximum are always reachable regardless of step size.
+     * Snaps a value to the nearest point of the step grid that starts at minimum (minimum, minimum + step, ...),
+     * with maximum as the last point even when the range is not a multiple of step. A value exactly halfway
+     * between two points goes to the upper one, like Math.round.
      * @param value defines the value to snap
      * @returns the snapped value
      */
     private _snapToStep(value: number): number {
-        // Let the pointer reach both ends even when the range is not a multiple of step.
-        if (value >= this._maximum) return this._maximum;
-        if (value <= this._minimum) return this._minimum;
-
-        // Add Number.EPSILON to restore the upward tie-break that was present in the
-        // original Math.round(value / step) formula. Without it, (value - min) / step
-        // can underestimate an exact midpoint by 1 ULP and round down instead of up.
-        const index = Math.round((value - this._minimum) / this._step + Number.EPSILON);
-        const snapped = this._minimum + index * this._step;
-
-        if (this._snapDecimals === -1) {
-            const sd = BaseSlider._CountDecimals(this._step);
-            const md = BaseSlider._CountDecimals(this._minimum);
-            // -1 from _CountDecimals means precision exceeds float64 toFixed range; skip cleanup.
-            this._snapDecimals = sd < 0 || md < 0 ? -2 : Math.max(sd, md);
+        const minimum = this._minimum;
+        const maximum = this._maximum;
+        if (value >= maximum) {
+            return maximum;
         }
-        return this._snapDecimals > 0 ? parseFloat(snapped.toFixed(this._snapDecimals)) : snapped;
+        if (value <= minimum) {
+            return minimum;
+        }
+        const step = Math.abs(this._step);
+        if (this._snapGrid === undefined) {
+            this._snapGrid = BaseSlider._DecimalGrid(minimum, maximum, step);
+        }
+        const grid = this._snapGrid;
+
+        // Grid point at or below the value. Float error can put this one point too low or too high
+        // next to a grid point, but the midpoint test below still picks the nearest point then.
+        let index = Math.floor((value - minimum) / step);
+        if (grid) {
+            // Exact integer arithmetic: the midpoint and the result are the doubles nearest to the decimal values
+            const lastIndex = Math.floor((grid.maximum - grid.minimum) / grid.step);
+            index = Math.min(Math.max(index, 0), lastIndex);
+            const lower = grid.minimum + index * grid.step;
+            const upper = index < lastIndex ? lower + grid.step : grid.maximum;
+            return value >= (lower + upper) / (2 * grid.scale) ? upper / grid.scale : lower / grid.scale;
+        }
+
+        const lastIndex = Math.floor((maximum - minimum) / step);
+        index = Math.min(Math.max(index, 0), lastIndex);
+        const lower = minimum + index * step;
+        const upper = index < lastIndex ? minimum + (index + 1) * step : maximum;
+        return value >= lower + (upper - lower) / 2 ? upper : lower;
     }
 
     /**
-     * Returns the number of decimal places needed to represent value exactly (0-20),
-     * or -1 when the value needs more than 20 decimal places (e.g. 1e-21).
+     * Writes minimum, maximum and step as safe integers over a common power of ten (0.1, 1.1, 0.1 -> 1, 11, 1 over 10).
+     * @returns the scaled grid, or null when a value needs more than 20 decimal places or does not fit in a safe integer
+     */
+    private static _DecimalGrid(minimum: number, maximum: number, step: number): Nullable<{ minimum: number; maximum: number; step: number; scale: number }> {
+        if (!(step > 0)) {
+            return null;
+        }
+        const decimals = Math.max(BaseSlider._CountDecimals(minimum), BaseSlider._CountDecimals(maximum), BaseSlider._CountDecimals(step));
+        if (decimals > 20) {
+            return null;
+        }
+        const scale = Math.pow(10, decimals);
+        const grid = { minimum: Math.round(minimum * scale), maximum: Math.round(maximum * scale), step: Math.round(step * scale), scale };
+        const bound = 2 * (Math.abs(grid.minimum) + Math.abs(grid.maximum) + grid.step);
+        if (!Number.isSafeInteger(bound) || grid.step === 0) {
+            return null;
+        }
+        return grid;
+    }
+
+    /**
+     * Returns the number of decimal places needed to represent value exactly,
+     * or Infinity when it needs more than 20 (e.g. 1e-21).
+     * @param value defines the value to inspect
+     * @returns the number of decimal places
      */
     private static _CountDecimals(value: number): number {
         if (!isFinite(value) || value === 0) {
@@ -342,7 +383,7 @@ export class BaseSlider extends Control {
             scale *= 10;
             decimals++;
             if (decimals > 20) {
-                return -1; // precision exceeds the toFixed range
+                return Infinity;
             }
         }
         return decimals;
