@@ -14,8 +14,47 @@ function SplitDouble(x: number): [bigint, number] {
     return [BigInt(x), exponent];
 }
 
+// TwoSum: returns (s, e) such that a + b = s + e exactly with no rounding
+function _TwoSum(a: number, b: number): [number, number] {
+    const s = a + b;
+    const v = s - a;
+    return [s, (a - (s - v)) + (b - v)];
+}
+
+// TwoProduct (Veltkamp-Dekker): returns (p, e) such that a * b = p + e exactly with no rounding
+function _TwoProduct(a: number, b: number): [number, number] {
+    const p = a * b;
+    const ca = 134217729 * a; // 2^27 + 1
+    const ah = ca - (ca - a);
+    const al = a - ah;
+    const cb = 134217729 * b;
+    const bh = cb - (cb - b);
+    const bl = b - bh;
+    return [p, ((ah * bh - p) + ah * bl + al * bh) + al * bl];
+}
+
+// Number-based fallback for ExactOrientationSign when BigInt is unavailable.
+// Uses Veltkamp-Dekker TwoProduct to compute the exact sign of the 2x2 determinant.
+function _ExactOrientationSignNumber(px: number, py: number, lx: number, ly: number, hx: number, hy: number): number {
+    const [p1, e1] = _TwoProduct(hy - ly, px - lx);
+    const [p2, e2] = _TwoProduct(hx - lx, py - ly);
+    // Exact det = (p1 + e1) - (p2 + e2). Accumulate with compensated TwoSum.
+    const [s0, r0] = _TwoSum(p1, -p2);
+    const [s1, r1] = _TwoSum(e1, -e2);
+    const [s2, r2] = _TwoSum(s0, s1);
+    if (s2 !== 0) return s2 > 0 ? 1 : -1;
+    const residual = r0 + r1 + r2;
+    return residual > 0 ? 1 : residual < 0 ? -1 : 0;
+}
+
+// Whether the runtime supports BigInt (may be absent in some embedded environments)
+const _hasBigInt = typeof BigInt !== "undefined";
+
 // Sign of (hy - ly) * (px - lx) - (hx - lx) * (py - ly) computed exactly from the original finite coordinates
 function ExactOrientationSign(px: number, py: number, lx: number, ly: number, hx: number, hy: number): number {
+    if (!_hasBigInt) {
+        return _ExactOrientationSignNumber(px, py, lx, ly, hx, hy);
+    }
     const parts = [px, py, lx, ly, hx, hy].map(SplitDouble);
     const minExponent = Math.min(...parts.map((part) => part[1]));
     // Scale every coordinate to an integer multiple of the same power of two

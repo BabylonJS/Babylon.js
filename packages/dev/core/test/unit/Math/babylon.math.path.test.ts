@@ -241,4 +241,13 @@ describe("Path2.isPointInside", () => {
         expect(quad.isPointInside(new Vector2(2 - 4 * u, 1))).toBe(false);
         expect(quad.isPointInside(new Vector2(2, 1))).toBe(true);
     });
+
+    it("resolves a near-edge query that falls below the floating-point error bound", () => {
+        // Triangle (0,0),(2,2),(2,0); (1+eps, 1) is just inside the left edge.
+        // The floating-point error bound is ~6*eps, which exceeds the determinant 2*eps,
+        // so the exact path (BigInt or Number-based TwoProduct fallback) is required.
+        const tri = new Path2(0, 0).addLineTo(2, 2).addLineTo(2, 0).close();
+        expect(tri.isPointInside(new Vector2(1 + Number.EPSILON, 1))).toBe(true);
+        expect(tri.isPointInside(new Vector2(1 - Number.EPSILON, 1))).toBe(false);
+    });
 });
