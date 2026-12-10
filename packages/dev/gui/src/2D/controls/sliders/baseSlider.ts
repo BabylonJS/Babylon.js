@@ -384,7 +384,7 @@ export class BaseSlider extends Control {
         }
         for (const value of values) {
             // Leave headroom for the sums and products of scaled values
-            if (Math.abs(Math.round(value * scale)) > 2 ** 40) {
+            if (Math.abs(Math.round(value * scale)) > Math.pow(2, 40)) {
                 return 0;
             }
         }
