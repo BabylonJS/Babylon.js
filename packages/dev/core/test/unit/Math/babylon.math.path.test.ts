@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { BezierCurve, Path2, Path3D } from "../../../src/Maths/math.path";
-import { Vector3 } from "../../../src/Maths/math.vector";
+import { Arc2, BezierCurve, Orientation, Path2, Path3D } from "../../../src/Maths/math.path";
+import { Vector2, Vector3 } from "../../../src/Maths/math.vector";
 import { BezierCurveEase } from "../../../src/Animations/easing";
 
 // The y value of the curve at x = t, found by bisection on the curve parameter
@@ -135,5 +135,60 @@ describe("Path2 curves", () => {
         expect(hasRepeatedPoint(path)).toBe(false);
         expect(points[2].x).toBeCloseTo(1, 10);
         expect(points[2].y).toBeCloseTo(0, 10);
+    });
+});
+
+describe("Arc2", () => {
+    // Point on the unit circle at the given angle in degrees
+    const onCircle = (degrees: number) => new Vector2(Math.cos((degrees * Math.PI) / 180), Math.sin((degrees * Math.PI) / 180));
+
+    it("goes through the mid point when the arc is longer than half a turn", () => {
+        const cases: [number, number, number, Orientation, number][] = [
+            [0, 90, 180, Orientation.CCW, 180],
+            [0, 100, 270, Orientation.CCW, 270],
+            [0, 200, 270, Orientation.CCW, 270],
+            [0, 190, 350, Orientation.CCW, 350],
+            [0, -100, -270, Orientation.CW, 270],
+            [0, -200, -270, Orientation.CW, 270],
+            [30, 250, 10, Orientation.CCW, 340],
+        ];
+        for (const [start, mid, end, orientation, sweep] of cases) {
+            const arc = new Arc2(onCircle(start), onCircle(mid), onCircle(end));
+            expect(arc.orientation).toBe(orientation);
+            expect(arc.angle.degrees()).toBeCloseTo(sweep, 8);
+            expect(arc.radius).toBeCloseTo(1, 10);
+        }
+    });
+
+    it("samples a long arc through its mid point in Path2.addArcTo", () => {
+        const start = onCircle(0);
+        const mid = onCircle(200);
+        const end = onCircle(270);
+        const points = new Path2(start.x, start.y).addArcTo(mid.x, mid.y, end.x, end.y, 27).getPoints();
+        // 27 segments of 10 degrees: the 20th point is the mid point, the last one the end point
+        expect(points.length).toBe(28);
+        expect(points[20].x).toBeCloseTo(mid.x, 10);
+        expect(points[20].y).toBeCloseTo(mid.y, 10);
+        expect(points[27].x).toBeCloseTo(end.x, 10);
+        expect(points[27].y).toBeCloseTo(end.y, 10);
+    });
+
+    it("samples a nearly-straight arc (subnormal sweep) without collapsing to a point", () => {
+        // Three nearly collinear points going straight up. The circumradius is huge and the sweep
+        // angle is tiny (< 1e-14 degrees). The double-modulo form ((sweep + 360) % 360) rounds
+        // 360 + epsilon to 360 in float64 and then takes 360 % 360 = 0, collapsing the arc.
+        const e = 2 ** -60;
+        const points = new Path2(0, 0).addArcTo(-e, 1, -3 * e, 2, 2).getPoints();
+        expect(points[1].y).toBeGreaterThan(0.5);
+        // The last sample is the end point, not just somewhere past the middle
+        expect(points[2].x).toBeCloseTo(-3 * e, 10);
+        expect(points[2].y).toBeCloseTo(2, 10);
+    });
+
+    it("keeps a tiny sweep that the degree conversion would round away", () => {
+        // The end angles differ by 4.4e-16 radians, but both round to the same value in degrees
+        const arc = new Arc2(new Vector2(0, 0), new Vector2(-0.23123270897015352, 0.9728984707061289), new Vector2(-0.4624654179403068, 1.9457969414122578));
+        expect(arc.angle.radians()).toBeGreaterThan(0);
+        expect(arc.angle.radians()).toBeLessThan(1e-14);
     });
 });

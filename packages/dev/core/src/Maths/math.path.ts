@@ -268,26 +268,17 @@ export class Arc2 {
 
         this.startAngle = Angle.BetweenTwoPoints(this.centerPoint, this.startPoint);
 
-        const a1 = this.startAngle.degrees();
-        let a2 = Angle.BetweenTwoPoints(this.centerPoint, this.midPoint).degrees();
-        let a3 = Angle.BetweenTwoPoints(this.centerPoint, this.endPoint).degrees();
+        // Work in radians: converting both endpoint angles to degrees first can round two distinct angles to the same value
+        const a1 = this.startAngle.radians();
+        const a3 = Angle.BetweenTwoPoints(this.centerPoint, this.endPoint).radians();
 
-        // angles correction
-        if (a2 - a1 > +180.0) {
-            a2 -= 360.0;
-        }
-        if (a2 - a1 < -180.0) {
-            a2 += 360.0;
-        }
-        if (a3 - a2 > +180.0) {
-            a3 -= 360.0;
-        }
-        if (a3 - a2 < -180.0) {
-            a3 += 360.0;
-        }
-
-        this.orientation = a2 - a1 < 0 ? Orientation.CW : Orientation.CCW;
-        this.angle = Angle.FromDegrees(this.orientation === Orientation.CW ? a1 - a3 : a3 - a1);
+        // The arc goes from start to end through mid, so it turns the same way as the triangle start, mid, end.
+        // Its sweep can be anything up to a full turn, so it is not the shorter way around.
+        this.orientation = det < 0 ? Orientation.CW : Orientation.CCW;
+        const sweep = this.orientation === Orientation.CW ? a1 - a3 : a3 - a1;
+        // A second modulo rounds a very small positive sweep to zero (2 * PI + epsilon == 2 * PI in float64).
+        // Wrap only the negative case: the Angle constructor adds one full turn to a negative value.
+        this.angle = new Angle(sweep);
     }
 }
 
