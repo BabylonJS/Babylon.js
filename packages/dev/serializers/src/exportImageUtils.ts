@@ -29,11 +29,14 @@ export function GetFileExtensionFromMimeType(mimeType: ImageMimeType): string {
  * Gets cached image data from a texture's internal buffer, if available.
  * @param babylonTexture texture to check for cached image data
  * @param internalTexture the internal texture of the texture to read the image data of, its current one by default
+ * @param rejectOnLoadError whether to reject when the image data fails to load, rather than return null, so that a failed
+ * request can be told apart from a texture without cached image data
  * @returns image data and mime type if found; null otherwise
  */
 export async function GetCachedImageAsync(
     babylonTexture: BaseTexture,
-    internalTexture: Nullable<InternalTexture> = babylonTexture.getInternalTexture()
+    internalTexture: Nullable<InternalTexture> = babylonTexture.getInternalTexture(),
+    rejectOnLoadError = false
 ): Promise<Nullable<{ data: ArrayBuffer; mimeType: string }>> {
     if (!internalTexture || internalTexture.source !== InternalTextureSource.Url) {
         return null;
@@ -72,7 +75,10 @@ export async function GetCachedImageAsync(
             data = await Tools.LoadFileAsync(buffer.src);
             mimeType = GetMimeType(buffer.src) || mimeType;
         }
-    } catch {
+    } catch (error) {
+        if (rejectOnLoadError) {
+            throw error;
+        }
         return null;
     }
 

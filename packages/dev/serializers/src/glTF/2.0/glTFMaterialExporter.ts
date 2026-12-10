@@ -263,8 +263,12 @@ export class GLTFMaterialExporter {
     // are loaded only once, and so that the internal textures loaded from one image source write the bytes a check
     // looked up for any of them. A lookup that found bytes is dropped once they are taken to write its image, so that the
     // bytes are not kept for the rest of the export, while a lookup that found none is kept for its URL, so that neither
-    // path loads the file again.
-    private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>>>();
+    // path loads the file again. A lookup whose request for the file failed found nothing it can keep, so it is dropped, and
+    // a later lookup requests the file again, once: a lookup whose request fails again is kept as one that found none.
+    private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }> | undefined>>();
+
+    // The keys of the lookups whose request for the file failed and was dropped (see _cachedImageLookups)
+    private _failedImageLookups = new Set<string>();
 
     // The image a check approved for each texture (see _canWriteImageWithoutReadbackAsync): its internal texture and
     // requested MIME type, which later checks and the image writer use, so that the writer writes the image the check
@@ -298,7 +302,8 @@ export class GLTFMaterialExporter {
 
     // Cached image files of textures, which the export as stored can write, keyed alike and by the URL of the internal texture,
     // or null for a texture that has none.
-    // A file is kept only until it is exported.
+    // A file is kept only until it is exported, and a request for it that failed is kept only once it fails again (see
+    // _cachedImageLookups).
     private _cachedImageFiles = new Map<string, Promise<Nullable<Blob>>>();
 
     // Images exported from cached image files, keyed alike, which are also kept as the images written from the bytes the
@@ -1645,10 +1650,17 @@ export class GLTFMaterialExporter {
             if (imageFile === undefined) {
                 // The lookup reads the source before it waits, so the file is the one of this key
                 const cachePromise = this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType);
-                imageFile = (async () => {
+                let file: Promise<Nullable<Blob>> | undefined = undefined;
+                file = (async () => {
                     const cache = await cachePromise;
+                    // A request that failed for the first time is not kept as a file the texture does not have, so that a later
+                    // export requests it again
+                    if (cache === undefined && this._cachedImageFiles.get(fileKey) === file) {
+                        this._cachedImageFiles.delete(fileKey);
+                    }
                     return cache ? new Blob([cache.data], { type: cache.mimeType }) : null;
                 })();
+                imageFile = file;
                 this._cachedImageFiles.set(fileKey, imageFile);
             }
             const image = await imageFile;
@@ -1769,29 +1781,47 @@ export class GLTFMaterialExporter {
     /**
      * Gets the image bytes a texture was loaded from, when the exporter writes them as they are rather than reading
      * the texture back: bytes of a type glTF supports, and of the type the texture asks for, if it asks for one.
-     * The lookup is kept until it is taken, or for its URL when it finds none (see _cachedImageLookups).
+     * The lookup is kept until it is taken, or for its URL when it finds none, unless its request for the file fails for the
+     * first time (see _cachedImageLookups).
      * @param babylonTexture The texture
      * @param internalTexture The internal texture of the texture whose image bytes to look up
      * @param requestedMimeType The MIME type the texture asks for, or "none"
      * @param take Whether the caller takes the lookup, which drops it if it found bytes
-     * @returns The bytes and their MIME type, or null when the exporter reads the texture back
+     * @returns The bytes and their MIME type, or null when the exporter reads the texture back, or undefined when the request for
+     * the file failed for the first time, which the exporter also reads the texture back for, but which a later lookup requests again
      */
     private async _lookUpCachedImageAsync(
         babylonTexture: BaseTexture,
         internalTexture: InternalTexture,
         requestedMimeType: string,
         take = false
-    ): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>> {
+    ): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }> | undefined> {
         const key = this._getLookupKey(internalTexture, requestedMimeType);
         let lookup = this._cachedImageLookups.get(key);
         if (!lookup) {
-            lookup = (async () => {
-                const cache = await GetCachedImageAsync(babylonTexture, internalTexture);
+            let created: Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }> | undefined> | undefined = undefined;
+            created = (async () => {
+                let cache;
+                try {
+                    cache = await GetCachedImageAsync(babylonTexture, internalTexture, true);
+                } catch {
+                    // A failed request does not show that the texture has no bytes to write, so a later lookup requests the file
+                    // again, once, so that a file that stays unreachable is not requested again for each slot that uses it
+                    if (this._failedImageLookups.has(key)) {
+                        return null;
+                    }
+                    this._failedImageLookups.add(key);
+                    if (this._cachedImageLookups.get(key) === created) {
+                        this._cachedImageLookups.delete(key);
+                    }
+                    return undefined;
+                }
                 if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
                     return { data: cache.data, mimeType: cache.mimeType };
                 }
                 return null;
             })();
+            lookup = created;
             this._cachedImageLookups.set(key, lookup);
         }
         let missed = false;
