@@ -40,19 +40,35 @@ describe("Slider step", () => {
         expect(dragTo(slider, 13)).toBe(15);
     });
 
-    it("maximum is reachable when the range is not a multiple of step", () => {
-        // Grid: 3, 8 (next would be 13, beyond maximum=10).
-        // The far end of the track should select maximum (10), not 8.
+    it("selects maximum at the end of the track when the range is not a multiple of step", () => {
+        // Grid: 3, 8 (next would be 13, beyond maximum=10). Interior positions round to the grid,
+        // and only the far end of the track selects maximum.
         const slider = createSlider(3, 10, 5);
 
         expect(dragTo(slider, 100)).toBe(10);
         expect(dragTo(slider, 0)).toBe(3);
-        // Positions near the end snap to whichever of 8 and 10 is nearer, with 9 as the midpoint
         expect(dragTo(slider, 80)).toBe(8);
-        expect(dragTo(slider, 86)).toBe(10);
-        expect(dragTo(slider, 99)).toBe(10);
+        expect(dragTo(slider, 99)).toBe(8);
         expect(dragTo(slider, 50)).toBe(8);
         expect(dragTo(slider, 20)).toBe(3);
+    });
+
+    it("keeps plain rounding on a range that is not a multiple of step", () => {
+        // Grid: 0, 5, and 10 clamped to maximum=9
+        const slider = createSlider(0, 9, 5);
+
+        expect(dragTo(slider, 80)).toBe(5);
+        expect(dragTo(slider, 83)).toBe(5);
+        expect(dragTo(slider, 84)).toBe(9);
+        expect(dragTo(slider, 100)).toBe(9);
+    });
+
+    it("selects maximum at the end of the track for a decimal maximum off the grid", () => {
+        const slider = createSlider(-10, 2.000000000000001, 3);
+
+        expect(dragTo(slider, 100)).toBe(2.000000000000001);
+        expect(dragTo(slider, 99)).toBe(2);
+        expect(dragTo(slider, 0)).toBe(-10);
     });
 
     it("keeps plain rounding just below the midpoint of a whole-number grid", () => {
@@ -77,6 +93,47 @@ describe("Slider step", () => {
         const wide = createSlider(0.05, 100.05, 0.1);
         expect(dragTo(wide, 95.05)).toBe(95.15);
         expect(dragTo(wide, 95.04)).toBe(95.05);
+    });
+
+    it("keeps exact ties on a signed range", () => {
+        // x=85 is exactly halfway between -0.2 and -0.1
+        const slider = createSlider(-1, 0, 0.1);
+
+        expect(dragTo(slider, 85)).toBe(-0.1);
+        expect(dragTo(slider, 84)).toBe(-0.2);
+        expect(dragTo(slider, 86)).toBe(-0.1);
+    });
+
+    it("removes floating-point noise when only maximum has many decimals", () => {
+        const slider = createSlider(0, 1.0000000000000002, 0.1);
+
+        expect(dragTo(slider, 30)).toBe(0.3);
+        expect(dragTo(slider, 70)).toBe(0.7);
+        expect(dragTo(slider, 100)).toBe(1.0000000000000002);
+    });
+
+    it("lands exactly on a tick when the grid has no exact decimal form", () => {
+        const minimum = 2 ** 52;
+        const large = createSlider(minimum, minimum + 4, 1);
+        expect(dragTo(large, 50)).toBe(minimum + 2);
+        expect(dragTo(large, 37.5)).toBe(minimum + 2);
+        expect(dragTo(large, 62.5)).toBe(minimum + 3);
+
+        const tiny = createSlider(0, 4 * Number.MIN_VALUE, Number.MIN_VALUE);
+        expect(dragTo(tiny, 50)).toBe(2 * Number.MIN_VALUE);
+        expect(dragTo(tiny, 37.5)).toBe(2 * Number.MIN_VALUE);
+        expect(dragTo(tiny, 30)).toBe(Number.MIN_VALUE);
+    });
+
+    it("keeps the tie direction of a negative step", () => {
+        // x=12.5 is exactly halfway between 0.5 and 1
+        const negative = createSlider(0.5, 2.5, -0.5);
+        expect(dragTo(negative, 12.5)).toBe(0.5);
+        expect(dragTo(negative, 13)).toBe(1);
+
+        const positive = createSlider(0.5, 2.5, 0.5);
+        expect(dragTo(positive, 12.5)).toBe(1);
+        expect(dragTo(positive, 12)).toBe(0.5);
     });
 
     it("preserves a subnormal step without collapsing to minimum", () => {
