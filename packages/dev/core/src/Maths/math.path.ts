@@ -21,7 +21,9 @@ function ExactOrientationSign(px: number, py: number, lx: number, ly: number, hx
     // Scale every coordinate to an integer multiple of the same power of two
     const [ipx, ipy, ilx, ily, ihx, ihy] = parts.map(([mantissa, exponent]) => mantissa << BigInt(exponent - minExponent));
     const det = (ihy - ily) * (ipx - ilx) - (ihx - ilx) * (ipy - ily);
-    return det > 0n ? 1 : det < 0n ? -1 : 0;
+    // BigInt(0) rather than a 0n literal: the UMD bundles are checked against ES6 syntax
+    const zero = BigInt(0);
+    return det > zero ? 1 : det < zero ? -1 : 0;
 }
 
 // Relative error bound of the floating-point orientation test below (Shewchuk's ccwerrboundA)
@@ -499,7 +501,7 @@ export class Path2 {
                         const rhs = edgeDx * (point.y - edgeLow.y);
                         const det = lhs - rhs;
                         const detSum = Math.abs(lhs) + Math.abs(rhs);
-                        if (Math.abs(det) > OrientationErrorBound * detSum && detSum > 2 ** -960 && isFinite(detSum)) {
+                        if (Math.abs(det) > OrientationErrorBound * detSum && detSum > Math.pow(2, -960) && isFinite(detSum)) {
                             // The rounding error of the differences and products cannot change the sign
                             side = det;
                         } else if (isFinite(point.x) && isFinite(point.y) && isFinite(edgeLow.x) && isFinite(edgeLow.y) && isFinite(edgeHigh.x) && isFinite(edgeHigh.y)) {
