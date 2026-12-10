@@ -168,24 +168,26 @@ struct clearcoatOutParams
         // clearCoatRoughness = mix(0.089, 0.6, clearCoatRoughness);
 
         // Remap F0 to account for the change of interface within the material.
-        #if defined(CLEARCOAT_REMAP_F0) && defined(METALLICWORKFLOW)
-            // The specular weight only scales the dielectric part of the blended F0.
-            var specularEnvironmentR0Updated: vec3f = getWeightedR0RemappedForClearCoat(specularEnvironmentR0, mix(specularWeight, 1.0, metallic));
-        #elif defined(CLEARCOAT_REMAP_F0)
+        #ifdef CLEARCOAT_REMAP_F0
             var specularEnvironmentR0Updated: vec3f = getR0RemappedForClearCoat(specularEnvironmentR0);
         #else
             var specularEnvironmentR0Updated: vec3f = specularEnvironmentR0;
         #endif
         outParams.specularEnvironmentR0 = mix(specularEnvironmentR0, specularEnvironmentR0Updated, clearCoatIntensity);
+        #ifdef METALLICWORKFLOW
+            // In the metallic workflow the F0s are unweighted: the specular weight scales the remapped interface's reflection.
+            // A zero weight keeps the base lobe off whatever the remapping gives.
+            outParams.specularEnvironmentR0 *= mix(specularWeight, 1.0, metallic);
+        #endif
         #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
             #ifdef CLEARCOAT_REMAP_F0
-                var dielectricEnvironmentR0Updated: vec3f = getWeightedR0RemappedForClearCoat(dielectricEnvironmentR0, specularWeight);
+                var dielectricEnvironmentR0Updated: vec3f = getR0RemappedForClearCoat(dielectricEnvironmentR0);
                 var conductorEnvironmentR0Updated: vec3f = getR0RemappedForClearCoat(conductorEnvironmentR0);
             #else
                 var dielectricEnvironmentR0Updated: vec3f = dielectricEnvironmentR0;
                 var conductorEnvironmentR0Updated: vec3f = conductorEnvironmentR0;
             #endif
-            outParams.dielectricEnvironmentR0 = mix(dielectricEnvironmentR0, dielectricEnvironmentR0Updated, clearCoatIntensity);
+            outParams.dielectricEnvironmentR0 = specularWeight * mix(dielectricEnvironmentR0, dielectricEnvironmentR0Updated, clearCoatIntensity);
             outParams.conductorEnvironmentR0 = mix(conductorEnvironmentR0, conductorEnvironmentR0Updated, clearCoatIntensity);
         #endif
 
