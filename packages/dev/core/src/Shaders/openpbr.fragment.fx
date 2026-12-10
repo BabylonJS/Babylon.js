@@ -188,7 +188,7 @@ void main(void) {
 
     // Base Metallic
     ReflectanceParams baseConductorReflectance;
-    baseConductorReflectance = conductorReflectance(base_color, specular_color, specular_weight);
+    baseConductorReflectance = conductorReflectance(base_color, specular_color);
 
     // Absorption for entire volume thickness
     vec3 volume_absorption = vec3(1.0);
