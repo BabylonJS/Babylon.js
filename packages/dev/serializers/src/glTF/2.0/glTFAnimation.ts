@@ -122,6 +122,7 @@ export class _GLTFAnimation {
      * @param animationChannelTargetPath - The target animation channel.
      * @param useQuaternion - Specifies if quaternions are used.
      * @param bakeContext - The sampling interval and remaining sample budget for this export.
+     * @param convertToRightHanded - Whether rotations will be converted before packing.
      * @param morphAnimationChannels - The number of morph targets packed into each weight row.
      * @returns nullable IAnimationData
      */
@@ -131,6 +132,7 @@ export class _GLTFAnimation {
         animationChannelTargetPath: AnimationChannelTargetPath,
         useQuaternion: boolean,
         bakeContext: IAnimationBakeContext,
+        convertToRightHanded: boolean,
         morphAnimationChannels = 1
     ): Nullable<_IAnimationData> {
         if (this._IsTransformable(babylonTransformNode)) {
@@ -149,7 +151,17 @@ export class _GLTFAnimation {
             const bakeAnimation = shouldBakeAnimation && morphAnimationChannels <= 1;
 
             if (bakeAnimation) {
-                _GLTFAnimation._CreateBakedAnimation(babylonTransformNode, animation, animationChannelTargetPath, bakeContext, inputs, outputs, useQuaternion, bakeEasing);
+                _GLTFAnimation._CreateBakedAnimation(
+                    babylonTransformNode,
+                    animation,
+                    animationChannelTargetPath,
+                    bakeContext,
+                    inputs,
+                    outputs,
+                    useQuaternion,
+                    bakeEasing,
+                    convertToRightHanded
+                );
             } else if (interpolationType === AnimationSamplerInterpolation.CUBICSPLINE) {
                 _GLTFAnimation._CreateCubicSplineAnimation(babylonTransformNode, animation, animationChannelTargetPath, inputs, outputs, useQuaternion);
             } else {
@@ -551,7 +563,15 @@ export class _GLTFAnimation {
         convertToRightHanded: boolean,
         morphAnimationChannels = 1
     ) {
-        const animationData = _GLTFAnimation._CreateNodeAnimation(babylonTransformNode, animation, animationChannelTargetPath, useQuaternion, bakeContext, morphAnimationChannels);
+        const animationData = _GLTFAnimation._CreateNodeAnimation(
+            babylonTransformNode,
+            animation,
+            animationChannelTargetPath,
+            useQuaternion,
+            bakeContext,
+            convertToRightHanded,
+            morphAnimationChannels
+        );
         let bufferView: IBufferView;
         let accessor: IAccessor;
         let keyframeAccessorIndex: number;
@@ -657,6 +677,7 @@ export class _GLTFAnimation {
      * @param outputs output key frame data of the animation
      * @param useQuaternion specifies if quaternions should be used
      * @param bakeEasing whether the track has an eased segment
+     * @param convertToRightHanded whether rotations will be converted before packing
      */
     private static _CreateBakedAnimation(
         babylonTransformNode: Node,
@@ -666,7 +687,8 @@ export class _GLTFAnimation {
         inputs: number[],
         outputs: number[][],
         useQuaternion: boolean,
-        bakeEasing: boolean
+        bakeEasing: boolean,
+        convertToRightHanded: boolean
     ) {
         const fps = animation.framePerSecond;
         const frameStep = bakeContext.sampleInterval * fps;
@@ -683,6 +705,13 @@ export class _GLTFAnimation {
             animation.dataType === Animation.ANIMATIONTYPE_QUATERNION &&
             animation.quaternionInterpolateFunction === Animation.prototype.quaternionInterpolateFunction;
         const isUnitQuaternion = (value: unknown): value is Quaternion => value instanceof Quaternion && Math.abs(value.lengthSquared() - 1) <= 1e-6;
+        const isCamera = babylonTransformNode instanceof Camera;
+        const getInteriorTime = (startFrame: number, endFrame: number) => {
+            const startTime = Math.fround(startFrame / fps);
+            const endTime = Math.fround(endFrame / fps);
+            const time = Math.fround(startTime + (endTime - startTime) / 2);
+            return time > startTime && time < endTime ? time : undefined;
+        };
         const hasEasing = (index: number) =>
             index + 1 < keyFrames.length && keyFrames[index].interpolation !== AnimationKeyInterpolation.STEP && !!(keyFrames[index].easingFunction ?? easingFunction);
         const needsStepHold = (index: number) => bakeEasing && index + 1 < keyFrames.length && keyFrames[index].interpolation === AnimationKeyInterpolation.STEP;
@@ -704,8 +733,10 @@ export class _GLTFAnimation {
                 return 1;
             }
             if (hasSphericalInterpolation && isUnitQuaternion(startKey.value) && isUnitQuaternion(endKey.value)) {
-                // Float32 rounding can change the sign of a near-zero dot product and select the opposite arc.
-                return Math.abs(Quaternion.Dot(startKey.value, endKey.value)) <= 1e-6 ? 2 : 1;
+                return _GLTFAnimation._PackedQuaternionChangesArc(startKey.value, endKey.value, convertToRightHanded, isCamera) &&
+                    getInteriorTime(startKey.frame, endKey.frame) !== undefined
+                    ? 2
+                    : 1;
             }
             return undefined;
         };
@@ -750,11 +781,11 @@ export class _GLTFAnimation {
             const endFrame = keyFrames[i + 1]?.frame ?? startFrame;
             const sparseSampleCount = getSparseSampleCount(i);
             const sampleCount = getSampleCount(i, sparseSampleCount);
-            const sampleStep = sparseSampleCount === 2 ? (endFrame - startFrame) / 2 : frameStep;
+            const interiorTime = sparseSampleCount === 2 ? getInteriorTime(startFrame, endFrame) : undefined;
             const endTime = Tools.FloatRound(endFrame / fps);
             for (let sample = 0; sample < sampleCount; ++sample) {
-                const frame = sample === 0 ? startFrame : startFrame + sample * sampleStep;
-                const time = Tools.FloatRound(frame / fps);
+                const frame = sample === 0 ? startFrame : interiorTime !== undefined ? interiorTime * fps : startFrame + sample * frameStep;
+                const time = sample > 0 && interiorTime !== undefined ? interiorTime : Tools.FloatRound(frame / fps);
                 // Sample the exact end frame as the start of the next segment.
                 if (sample > 0 && time >= endTime) {
                     break;
@@ -804,6 +835,40 @@ export class _GLTFAnimation {
                 }
             }
         }
+    }
+
+    private static _PackedQuaternionChangesArc(start: Quaternion, end: Quaternion, convertToRightHanded: boolean, isCamera: boolean): boolean {
+        const dot = Quaternion.Dot(start, end);
+        // Float32 component rounding can only change the choice of arc near a half-turn.
+        if (Math.abs(dot) > 1e-6) {
+            return false;
+        }
+
+        const packedStart = Quaternion.Normalize(start);
+        const packedEnd = Quaternion.Normalize(end);
+        let flip = dot < 0;
+        if (convertToRightHanded) {
+            const convert = (source: Quaternion, packed: Quaternion) => {
+                ConvertToRightHandedRotation(packed);
+                // Handedness conversion may negate the reflected quaternion to choose a canonical sign.
+                const negated = source.x * packed.x - source.y * packed.y - source.z * packed.z + source.w * packed.w < 0;
+                if (isCamera) {
+                    Rotate180Y(packed);
+                }
+                return negated;
+            };
+            const startNegated = convert(start, packedStart);
+            const endNegated = convert(end, packedEnd);
+            if (startNegated !== endNegated) {
+                flip = !flip;
+            }
+        }
+        const packedDot =
+            Math.fround(packedStart.x) * Math.fround(packedEnd.x) +
+            Math.fround(packedStart.y) * Math.fround(packedEnd.y) +
+            Math.fround(packedStart.z) * Math.fround(packedEnd.z) +
+            Math.fround(packedStart.w) * Math.fround(packedEnd.w);
+        return flip !== packedDot < 0;
     }
 
     private static _PreviousFloat32(value: number): number {

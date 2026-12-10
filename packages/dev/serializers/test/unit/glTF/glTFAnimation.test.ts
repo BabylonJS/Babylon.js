@@ -8,8 +8,9 @@ import { CubicEase, PowerEase, QuadraticEase } from "core/Animations/easing";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Logger } from "core/Misc/logger";
-import { type IAccessor, type IAnimationChannelTarget, type IAnimationSampler } from "babylonjs-gltf2interface";
+import { AnimationChannelTargetPath, type IAccessor, type IAnimationChannelTarget, type IAnimationSampler } from "babylonjs-gltf2interface";
 import { GLTF2Export } from "serializers/glTF/2.0";
+import { _GLTFAnimation } from "serializers/glTF/2.0/glTFAnimation";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import {
     CreateTestScene,
@@ -332,17 +333,37 @@ describe("glTF Exporter - animations", () => {
         expect(midpoint.isApprox(Quaternion.Slerp(middle, end, 0.5), 1e-6)).toBe(true);
     });
 
-    it.each([0.5, 2])("preserves a nearly orthogonal quaternion arc after float32 packing at a %s-second interval", async (animationSampleRate) => {
-        testScene.scene.useRightHandedSystem = true;
+    it("keeps a nearly orthogonal span within an endpoint-only budget when the packed arc is stable", () => {
         const node = new TransformNode("animated", testScene.scene);
-        node.rotationQuaternion = Quaternion.Identity();
-        const animation = new Animation("rotate", "rotationQuaternion", 60, Animation.ANIMATIONTYPE_QUATERNION);
-        const start = new Quaternion(0, 0, 0.6, 0.8);
-        const end = new Quaternion(0, 0, -0.800000001, 0.6).normalize();
+        const animation = new Animation("rotate", "rotationQuaternion", 1, Animation.ANIMATIONTYPE_QUATERNION);
+        const end = new Quaternion(0, 0, 1, 5e-7).normalize();
         animation.setKeys([
             { frame: 0, value: Quaternion.Identity(), easingFunction: new QuadraticEase() },
-            { frame: 60, value: start },
-            { frame: 120, value: end },
+            { frame: 1, value: Quaternion.Identity() },
+            { frame: 2, value: end },
+        ]);
+
+        const context = { sampleInterval: 1, remainingSamples: 3 };
+        const data = _GLTFAnimation._CreateNodeAnimation(node, animation, AnimationChannelTargetPath.ROTATION, true, context, false);
+        expect(data?.inputs).toEqual([0, 1, 2]);
+    });
+
+    it.each([
+        { label: "regular interval", animationSampleRate: 0.5, startTime: 1, endTime: 2, interiorTime: 1.5 },
+        { label: "coarse interval", animationSampleRate: 2, startTime: 1, endTime: 2, interiorTime: 1.5 },
+        { label: "handedness conversion", animationSampleRate: 2, startTime: 1, endTime: 2, interiorTime: 1.5, convertToRightHanded: true },
+        { label: "rounded midpoint", animationSampleRate: 2, startTime: 18000, endTime: 18000 + 9 * 2 ** -9, interiorTime: 18000 + 4 * 2 ** -9 },
+    ])("preserves a nearly orthogonal quaternion arc after float32 packing ($label)", async ({ animationSampleRate, startTime, endTime, interiorTime, convertToRightHanded }) => {
+        testScene.scene.useRightHandedSystem = !convertToRightHanded;
+        const node = new TransformNode("animated", testScene.scene);
+        node.rotationQuaternion = Quaternion.Identity();
+        const animation = new Animation("rotate", "rotationQuaternion", 1, Animation.ANIMATIONTYPE_QUATERNION);
+        const start = new Quaternion(0, 0, 0.6, 0.8);
+        const end = new Quaternion(0, 0, -0.800000001, 0.6).normalize().scale(convertToRightHanded ? -1 : 1);
+        animation.setKeys([
+            { frame: startTime - 1, value: Quaternion.Identity(), easingFunction: new QuadraticEase() },
+            { frame: startTime, value: start },
+            { frame: endTime, value: end },
         ]);
         node.animations.push(animation);
 
@@ -352,11 +373,17 @@ describe("glTF Exporter - animations", () => {
             throw new Error("Expected an exported rotation sampler");
         }
         gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        testScene.scene.useRightHandedSystem = true;
         await ImportGltfAsync(testScene.scene, gltf);
         const { animation: loaded } = testScene.scene.animationGroups[0].targetedAnimations[0];
-        const midpoint = loaded.evaluate(1.5 * loaded.framePerSecond) as Quaternion;
-        expect(midpoint.isApprox(Quaternion.Slerp(start, end, 0.5), 1e-6)).toBe(true);
-        expect(ReadAccessor(gltf, bin, sampler.input).slice(-3)).toEqual([1, 1.5, 2]);
+        const value = loaded.evaluate(interiorTime * loaded.framePerSecond) as Quaternion;
+        const gradient = (interiorTime - startTime) / (endTime - startTime);
+        const expected = Quaternion.Slerp(start, end, gradient);
+        if (convertToRightHanded) {
+            expected.z *= -1;
+        }
+        expect(value.isApprox(expected, 1e-6)).toBe(true);
+        expect(ReadAccessor(gltf, bin, sampler.input).slice(-3)).toEqual([startTime, interiorTime, endTime]);
     });
 
     it.each([false, true])("round trips a quaternion hold before discontinuous easing (custom interpolation: %s)", async (custom) => {
