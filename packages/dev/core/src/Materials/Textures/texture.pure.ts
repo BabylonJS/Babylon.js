@@ -99,6 +99,9 @@ function NameFrom(root: string, url: string): Nullable<string> {
     return null;
 }
 
+/** The serialized settings, other than irradianceTexture, that BaseTexture stores on its internal texture. */
+const InternalTextureSettings = ["gammaSpace", "lodGenerationOffset", "lodGenerationScale", "linearSpecularLOD", "isCube", "is3D", "is2DArray"];
+
 /**
  * This represents a texture in babylon. It can be easily loaded from a network, base64 or html input.
  * @see https://doc.babylonjs.com/features/featuresDeepDive/materials/using/materials_introduction#texture
@@ -787,6 +790,11 @@ export class Texture extends BaseTexture {
         return true;
     }
 
+    private _getDelayLoadUrl(): Nullable<string> {
+        // Serialized textures can leave url empty and store the URL in name.
+        return !this.url && (this.name.indexOf("://") > 0 || this.name.startsWith("data:")) ? this.name : this.url;
+    }
+
     /**
      * Finish the loading sequence of a texture flagged as delayed load.
      * @internal
@@ -801,14 +809,7 @@ export class Texture extends BaseTexture {
             return;
         }
 
-        let url = this.url;
-
-        if (!url && (this.name.indexOf("://") > 0 || this.name.startsWith("data:"))) {
-            // Some textures are serialized with an empty url and use name instead for storing the url.
-            // When created without delayed load, the url is set properly because it is passed to the constructor and the texture is created right away.
-            // But when created with delayed load, the url property is overwritten to "" (because it is the value in the serialized data) when the properties are parsed (see SerializationHelper.Parse).
-            url = this.name;
-        }
+        const url = this._getDelayLoadUrl();
 
         this.delayLoadState = Constants.DELAYLOADSTATE_LOADED;
         this._texture = this._getFromCache(url, this._noMipmap, this.samplingMode, this._invertY, this._useSRGBBuffer, this.isCube);
@@ -1052,27 +1053,90 @@ export class Texture extends BaseTexture {
      * @returns the cloned texture
      */
     public override clone(): Texture {
+        const loadUrl = this.delayLoadState === Constants.DELAYLOADSTATE_NOTLOADED ? this._getDelayLoadUrl() : this.url;
+        const url = this._texture?.url || loadUrl;
+        const internalTexture = url ? undefined : (this._texture ?? undefined);
+        // Taken before any observer runs: one may release this texture's image and then set this texture's gamma space,
+        // which no longer applies to the image the clone keeps.
+        const gammaSpace = this._gammaSpace;
         const options: ITextureCreationOptions = {
             noMipmap: this._noMipmap,
             invertY: this._invertY,
             samplingMode: this.samplingMode,
             onLoad: undefined,
             onError: undefined,
-            buffer: this._texture ? this._texture._buffer : undefined,
+            buffer: this._texture?._buffer ?? this._buffer,
             deleteBuffer: this._deleteBuffer,
-            format: this.textureFormat,
+            format: this._texture ? this.textureFormat : (this._format ?? undefined),
             mimeType: this.mimeType,
             loaderOptions: this._loaderOptions,
             creationFlags: this._creationFlags,
             useSRGBBuffer: this._useSRGBBuffer,
+            forcedExtension: this._forcedExtension,
+            internalTexture,
+            // An image has no gamma space until a wrapper first reads it, and then takes that wrapper's.
+            gammaSpace,
         };
 
-        return SerializationHelper.Clone(() => {
-            const texture = new Texture(this._texture ? this._texture.url : null, this.getScene(), options);
-            // the name it copies stays relative to the same root
-            texture._nameRoot = this._nameRoot;
-            return texture;
-        }, this);
+        // When no URL can recreate the image, the clone shares it. Take the clone's reference first,
+        // so an observer that disposes this texture while the clone is created cannot release the image.
+        internalTexture?.incrementReferences();
+        // Give a shared image this texture's gamma space if no wrapper has read it yet, so another wrapper reading it first,
+        // during the clone's construction or after it, cannot set its own. It stays provisional until the clone succeeds:
+        // a clone that fails takes it back, unless a wrapper read the gamma space or a wrapper or a loader set it in the meantime.
+        const setsGammaSpace = !!internalTexture && internalTexture._gammaSpace === null;
+        if (setsGammaSpace) {
+            internalTexture._setProvisionalGammaSpace(gammaSpace);
+        }
+        let texture: Nullable<Texture> = null;
+        try {
+            const clone = SerializationHelper.Clone(
+                () => {
+                    texture = new Texture(url, this.getScene() ?? this._getEngine(), options);
+                    // the name it copies stays relative to the same root
+                    texture._nameRoot = this._nameRoot;
+                    return texture;
+                },
+                this,
+                // The irradiance texture is stored on the internal texture, which the clone may share with this texture.
+                // A clone sharing the image also has the other settings stored on it already. Copying them could replace
+                // them with defaults, which this texture returns if an observer disposed it while the clone was constructed.
+                { excludedProperties: internalTexture ? ["irradianceTexture", ...InternalTextureSettings] : ["irradianceTexture"] }
+            );
+            // A clone sharing this texture's internal texture already has its irradiance texture; copying it would overwrite this texture's.
+            const irradianceTexture = clone._texture !== this._texture ? this.irradianceTexture : null;
+            if (irradianceTexture) {
+                clone.irradianceTexture = irradianceTexture.isRenderTarget ? irradianceTexture : irradianceTexture.clone();
+            }
+            // The clone wraps the image now. If no wrapper has read the gamma space and nothing has set it yet, it becomes the
+            // one this texture had when the clone started, and stays: also when it was provisional for a clone of another wrapper
+            // of the image that an observer is still constructing, so that clone failing cannot take it back. A gamma space a
+            // wrapper has read, or a wrapper or a loader has set, is kept.
+            if (internalTexture?._gammaSpaceIsProvisional) {
+                internalTexture._gammaSpace = gammaSpace;
+            }
+            return clone;
+        } catch (e) {
+            // Release the clone's reference to its image exactly once, even if disposing the clone throws.
+            const clone = texture as Nullable<Texture>;
+            const image = clone ? clone._texture : internalTexture;
+            // Only the clone that set the gamma space takes it back, not one an observer of that clone failed to construct,
+            // and only while it is still provisional: reading or setting the gamma space ends that.
+            if (setsGammaSpace && internalTexture._gammaSpaceIsProvisional) {
+                internalTexture._gammaSpace = null;
+            }
+            if (clone) {
+                clone._texture = null;
+            }
+            try {
+                clone?.dispose();
+            } catch {
+                // Report why the clone failed rather than an error from disposing it.
+            } finally {
+                image?.dispose();
+            }
+            throw e;
+        }
     }
 
     /**
