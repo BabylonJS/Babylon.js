@@ -686,33 +686,42 @@ export class _GLTFAnimation {
         const hasEasing = (index: number) =>
             index + 1 < keyFrames.length && keyFrames[index].interpolation !== AnimationKeyInterpolation.STEP && !!(keyFrames[index].easingFunction ?? easingFunction);
         const needsStepHold = (index: number) => bakeEasing && index + 1 < keyFrames.length && keyFrames[index].interpolation === AnimationKeyInterpolation.STEP;
-        const canUseEndpoints = (index: number) => {
+        const getSparseSampleCount = (index: number): number | undefined => {
             const startKey = keyFrames[index];
             const endKey = keyFrames[index + 1];
-            return (
-                bakeEasing &&
-                !!endKey &&
-                startKey.interpolation !== AnimationKeyInterpolation.STEP &&
-                !hasEasing(index) &&
-                (startKey.outTangent === undefined || endKey.inTangent === undefined) &&
-                typeof startKey.value !== "function" &&
-                typeof endKey.value !== "function" &&
-                ((isVectorTrack && hasLinearInterpolation) || (hasSphericalInterpolation && isUnitQuaternion(startKey.value) && isUnitQuaternion(endKey.value)))
-            );
+            if (
+                !bakeEasing ||
+                !endKey ||
+                startKey.interpolation === AnimationKeyInterpolation.STEP ||
+                hasEasing(index) ||
+                (startKey.outTangent !== undefined && endKey.inTangent !== undefined) ||
+                typeof startKey.value === "function" ||
+                typeof endKey.value === "function"
+            ) {
+                return undefined;
+            }
+            if (isVectorTrack && hasLinearInterpolation) {
+                return 1;
+            }
+            if (hasSphericalInterpolation && isUnitQuaternion(startKey.value) && isUnitQuaternion(endKey.value)) {
+                // Float32 rounding can change the sign of a near-zero dot product and select the opposite arc.
+                return Math.abs(Quaternion.Dot(startKey.value, endKey.value)) <= 1e-6 ? 2 : 1;
+            }
+            return undefined;
         };
         const mayStartWithJump = (index: number) => bakeEasing && index > 0 && hasEasing(index) && !needsStepHold(index - 1);
-        const getSampleCount = (index: number) => {
-            if (needsStepHold(index) || canUseEndpoints(index)) {
+        const getSampleCount = (index: number, sparseSampleCount: number | undefined) => {
+            if (needsStepHold(index)) {
                 return 1;
             }
             const startFrame = keyFrames[index].frame;
-            return Math.max(1, Math.ceil(((keyFrames[index + 1]?.frame ?? startFrame) - startFrame) / frameStep));
+            return sparseSampleCount ?? Math.max(1, Math.ceil(((keyFrames[index + 1]?.frame ?? startFrame) - startFrame) / frameStep));
         };
 
         // Reserve the entire track's budget before evaluating any samples.
         let remainingSamples = bakeContext.remainingSamples;
         for (let i = 0; i < keyFrames.length; ++i) {
-            remainingSamples -= getSampleCount(i) + (needsStepHold(i) || mayStartWithJump(i) ? 1 : 0);
+            remainingSamples -= getSampleCount(i, getSparseSampleCount(i)) + (needsStepHold(i) || mayStartWithJump(i) ? 1 : 0);
             if (!(remainingSamples >= 0)) {
                 throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate or use shouldExportAnimation to export fewer tracks.");
             }
@@ -739,10 +748,12 @@ export class _GLTFAnimation {
         for (let i = 0; i < keyFrames.length; ++i) {
             const startFrame = keyFrames[i].frame;
             const endFrame = keyFrames[i + 1]?.frame ?? startFrame;
-            const sampleCount = getSampleCount(i);
+            const sparseSampleCount = getSparseSampleCount(i);
+            const sampleCount = getSampleCount(i, sparseSampleCount);
+            const sampleStep = sparseSampleCount === 2 ? (endFrame - startFrame) / 2 : frameStep;
             const endTime = Tools.FloatRound(endFrame / fps);
             for (let sample = 0; sample < sampleCount; ++sample) {
-                const frame = sample === 0 ? startFrame : startFrame + sample * frameStep;
+                const frame = sample === 0 ? startFrame : startFrame + sample * sampleStep;
                 const time = Tools.FloatRound(frame / fps);
                 // Sample the exact end frame as the start of the next segment.
                 if (sample > 0 && time >= endTime) {
@@ -759,15 +770,24 @@ export class _GLTFAnimation {
                         if (typeof value !== "number") {
                             value = value.clone();
                         }
-                        // Probe within double precision of the boundary so a smooth slope does not look like a jump.
+                        // Linear spans have a known endpoint. For other spans, probe just before the boundary.
+                        const exactLinearEndpoint = isVectorTrack && getSparseSampleCount(i - 1) === 1;
                         const leftFrame = frame - Math.max(Number.MIN_VALUE, Math.abs(frame) * Number.EPSILON);
-                        const leftValue: number | Vector3 | Quaternion = animation._interpolate(leftFrame, state);
-                        const startsWithJump =
-                            typeof value === "number"
-                                ? typeof leftValue === "number" && Math.abs(value - leftValue) > 1e-7 * Math.max(1, Math.abs(value), Math.abs(leftValue))
-                                : value instanceof Quaternion
-                                  ? leftValue instanceof Quaternion && !value.isApprox(leftValue, 1e-7)
-                                  : leftValue instanceof Vector3 && !value.equalsWithEpsilon(leftValue, 1e-7);
+                        const leftValue: number | Vector3 | Quaternion = exactLinearEndpoint ? keyFrames[i].value : animation._interpolate(leftFrame, state);
+                        let startsWithJump = false;
+                        if (typeof value === "number" && typeof leftValue === "number") {
+                            startsWithJump = exactLinearEndpoint
+                                ? Math.fround(value) !== Math.fround(leftValue)
+                                : Math.abs(value - leftValue) > 1e-7 * Math.max(1, Math.abs(value), Math.abs(leftValue));
+                        } else if (value instanceof Quaternion && leftValue instanceof Quaternion) {
+                            startsWithJump = !value.isApprox(leftValue, 1e-7);
+                        } else if (value instanceof Vector3 && leftValue instanceof Vector3) {
+                            startsWithJump = exactLinearEndpoint
+                                ? Math.fround(value.x) !== Math.fround(leftValue.x) ||
+                                  Math.fround(value.y) !== Math.fround(leftValue.y) ||
+                                  Math.fround(value.z) !== Math.fround(leftValue.z)
+                                : !value.equalsWithEpsilon(leftValue, 1e-7);
+                        }
                         if (startsWithJump) {
                             // Finish the preceding span at the last representable glTF timestamp.
                             writeSample(animation._interpolate(Math.min(previousTime * fps, leftFrame), state), previousTime);

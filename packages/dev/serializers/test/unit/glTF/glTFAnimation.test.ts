@@ -236,6 +236,28 @@ describe("glTF Exporter - animations", () => {
         expect(loaded.animation.evaluate(fps).x).toBe(boundary);
     });
 
+    it.each(["position", "position.x"])("preserves a small float32 %s jump after a linear hold", async (property) => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        const scalar = property === "position.x";
+        const animation = new Animation("move", property, 60, scalar ? Animation.ANIMATIONTYPE_FLOAT : Animation.ANIMATIONTYPE_VECTOR3);
+        const positionValue = (x: number) => (scalar ? x : new Vector3(x, 0, 0));
+        animation.setKeys([
+            { frame: 0, value: positionValue(0) },
+            { frame: 60, value: positionValue(0), easingFunction: new PowerEase(0) },
+            { frame: 120, value: positionValue(5e-8) },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.5 });
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(testScene.scene, gltf);
+        const { animation: loaded } = testScene.scene.animationGroups[0].targetedAnimations[0];
+        const fps = loaded.framePerSecond;
+        expect(loaded.evaluate(0.75 * fps).x).toBe(0);
+        expect(loaded.evaluate(fps).x).toBe(Math.fround(5e-8));
+    });
+
     it("writes unit quaternions for eased rotation without normalizing authored keys in place", async () => {
         testScene.scene.useRightHandedSystem = true;
         const node = new TransformNode("animated", testScene.scene);
@@ -308,6 +330,33 @@ describe("glTF Exporter - animations", () => {
         const { animation: loaded } = testScene.scene.animationGroups[0].targetedAnimations[0];
         const midpoint = loaded.evaluate(9001 * loaded.framePerSecond) as Quaternion;
         expect(midpoint.isApprox(Quaternion.Slerp(middle, end, 0.5), 1e-6)).toBe(true);
+    });
+
+    it.each([0.5, 2])("preserves a nearly orthogonal quaternion arc after float32 packing at a %s-second interval", async (animationSampleRate) => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        node.rotationQuaternion = Quaternion.Identity();
+        const animation = new Animation("rotate", "rotationQuaternion", 60, Animation.ANIMATIONTYPE_QUATERNION);
+        const start = new Quaternion(0, 0, 0.6, 0.8);
+        const end = new Quaternion(0, 0, -0.800000001, 0.6).normalize();
+        animation.setKeys([
+            { frame: 0, value: Quaternion.Identity(), easingFunction: new QuadraticEase() },
+            { frame: 60, value: start },
+            { frame: 120, value: end },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported rotation sampler");
+        }
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(testScene.scene, gltf);
+        const { animation: loaded } = testScene.scene.animationGroups[0].targetedAnimations[0];
+        const midpoint = loaded.evaluate(1.5 * loaded.framePerSecond) as Quaternion;
+        expect(midpoint.isApprox(Quaternion.Slerp(start, end, 0.5), 1e-6)).toBe(true);
+        expect(ReadAccessor(gltf, bin, sampler.input).slice(-3)).toEqual([1, 1.5, 2]);
     });
 
     it.each([false, true])("round trips a quaternion hold before discontinuous easing (custom interpolation: %s)", async (custom) => {
