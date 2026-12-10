@@ -911,7 +911,8 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             }
         }
 
-        if (this.light && !this.light.areLightTexturesReady()) {
+        // The material only checks the lights in its light slots, which may not hold the light bound to this block.
+        if (this.light && (!this.light.areLightTexturesReady() || !this.light._isReady())) {
             return false;
         }
 

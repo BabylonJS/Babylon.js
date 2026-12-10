@@ -782,6 +782,31 @@ export function AreLightsTexturesReady(scene: Scene, mesh: AbstractMesh, maxSimu
 }
 
 /**
+ * Checks whether the lights in the light slots of a material's shader are ready, such as the LTC textures of area
+ * lights or the batches of clustered light containers. It considers the same lights as {@link PrepareDefinesForLights}:
+ * the lights that can affect the mesh, up to the material's `maxSimultaneousLights` cap as clamped by
+ * {@link GetSupportedSimultaneousLights}, so a light the shader leaves out can't keep the material from becoming ready.
+ * @param scene The scene the mesh belongs to
+ * @param mesh The mesh to check
+ * @param maxSimultaneousLights The material's max simultaneous lights cap
+ * @param disableLighting Whether lighting is disabled for the material
+ * @returns true if all the lights in the light slots are ready
+ */
+export function AreLightsReady(scene: Scene, mesh: AbstractMesh, maxSimultaneousLights: number, disableLighting = false): boolean {
+    if (!scene.lightsEnabled || disableLighting) {
+        return true;
+    }
+    const lights = mesh.lightSources;
+    const count = Math.min(lights.length, GetSupportedSimultaneousLights(scene, maxSimultaneousLights));
+    for (let i = 0; i < count; i++) {
+        if (!lights[i]._isReady()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * Prepares the defines related to the light information passed in parameter
  * @param scene The scene we are intending to draw
  * @param mesh The mesh the effect is compiling for

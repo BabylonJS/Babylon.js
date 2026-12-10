@@ -33,21 +33,24 @@ function CreateSceneLTCTextures(scene: Scene): void {
 
     scene.useDelayedTextureLoading = useDelayedTextureLoading;
 
+    // The textures are created on the engine, not the scene, so the scene doesn't dispose them by itself. Dispose them
+    // with the scene whether or not their data ever arrives.
+    const ltcTextures = scene._ltcTextures;
+    scene.onDisposeObservable.addOnce(() => {
+        ltcTextures.LTC1.dispose();
+        ltcTextures.LTC2.dispose();
+    });
+
     DecodeLTCTextureDataAsync()
         // eslint-disable-next-line github/no-then
         .then((textureData) => {
-            if (scene._ltcTextures) {
-                const ltc1 = scene._ltcTextures?.LTC1 as RawTexture;
-                ltc1.update(textureData[0]);
-
-                const ltc2 = scene._ltcTextures?.LTC2 as RawTexture;
-                ltc2.update(textureData[1]);
-
-                scene.onDisposeObservable.addOnce(() => {
-                    scene._ltcTextures?.LTC1.dispose();
-                    scene._ltcTextures?.LTC2.dispose();
-                });
+            // The scene may have been disposed while the data loaded, and its textures with it.
+            if (scene.isDisposed) {
+                return;
             }
+
+            (ltcTextures.LTC1 as RawTexture).update(textureData[0]);
+            (ltcTextures.LTC2 as RawTexture).update(textureData[1]);
         })
         // eslint-disable-next-line github/no-then
         .catch((error) => {

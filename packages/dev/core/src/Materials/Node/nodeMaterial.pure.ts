@@ -64,7 +64,7 @@ import { type PrePassOutputBlock } from "./Blocks/Fragment/prePassOutputBlock.pu
 import { type NodeMaterialTeleportOutBlock } from "./Blocks/Teleport/teleportOutBlock.pure";
 import { type NodeMaterialTeleportInBlock } from "./Blocks/Teleport/teleportInBlock.pure";
 import { Logger } from "core/Misc/logger";
-import { PrepareDefinesForCamera, PrepareDefinesForPrePass, AreLightsTexturesReady } from "../materialHelper.functions";
+import { PrepareDefinesForCamera, PrepareDefinesForPrePass, AreLightsTexturesReady, AreLightsReady } from "../materialHelper.functions";
 import { ImageProcessingDefinesMixin } from "../imageProcessingConfiguration.defines";
 import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { ShaderLanguage } from "../shaderLanguage";
@@ -1818,13 +1818,9 @@ export class NodeMaterial extends NodeMaterialBase {
             }
         }
 
-        // Check if lights are ready
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
+        // Check if the lights in the shader's light slots are ready. The light blocks bound to a light check it themselves.
+        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, this.maxSimultaneousLights)) {
+            return false;
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {

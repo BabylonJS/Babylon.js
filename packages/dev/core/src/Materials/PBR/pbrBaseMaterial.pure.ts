@@ -68,6 +68,7 @@ import {
     PrepareUniformsAndSamplersForIBL,
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
+    AreLightsReady,
 } from "../materialHelper.functions";
 import { _ShaderImportLoader } from "../../Misc/shaderImportLoader";
 import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrendering";
@@ -1079,6 +1080,35 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
     }
 
     /**
+     * Checks that the lights the drawing effect uses are ready, such as the LTC textures of area lights. Only the lights
+     * in its light slots are in the shader, and an unlit variant uses none. Its defines say whether any of them needs
+     * checking.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to check
+     * @param defines the prepared defines of the submesh
+     * @param keptEffect the previous effect, if shader hot swapping keeps it drawing while the effect for the defines compiles
+     * @returns true if the lights are ready
+     */
+    private _areShaderLightsReady(scene: Scene, mesh: AbstractMesh, defines: PBRMaterialDefines, keptEffect: Nullable<Effect> = null): boolean {
+        if (keptEffect) {
+            // The kept effect was built for earlier defines, which may have been lit while the prepared ones aren't.
+            const keptDefines = keptEffect.defines;
+            if (
+                keptDefines.includes("#define UNLIT\n") ||
+                !keptDefines.includes("#define LIGHT0\n") ||
+                !(keptDefines.includes("#define AREALIGHTUSED\n") || /#define CLUSTLIGHT_BATCH [1-9]/.test(keptDefines))
+            ) {
+                return true;
+            }
+            return AreLightsReady(scene, mesh, this._maxSimultaneousLights);
+        }
+        if (defines.UNLIT || !(defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"])) {
+            return true;
+        }
+        return AreLightsReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting);
+    }
+
+    /**
      * Specifies that the submesh is ready to be used.
      * @param mesh - BJS mesh.
      * @param subMesh - A submesh of the BJS mesh.  Used to check if it is ready.
@@ -1244,13 +1274,11 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             }
         }
 
-        // Check if Area Lights have LTC texture.
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
+        // Wait for the lights the shader uses, such as the LTC textures of area lights. While the defines prepared
+        // earlier still apply, check them before preparing again; fresh or changed defines are checked once prepared.
+        const definesWereProcessed = !defines.isDirty;
+        if (definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines)) {
+            return false;
         }
 
         if (!engine.getCaps().standardDerivatives && !mesh.isVerticesDataPresent(VertexBuffer.NormalKind)) {
@@ -1267,6 +1295,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         const effect = this._prepareEffect(mesh, subMesh.getRenderingMesh(), defines, this.onCompiled, this.onError, useInstances, null);
 
         let forceWasNotReadyPreviously = false;
+        let keptPreviousEffect = false;
 
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
@@ -1274,6 +1303,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             // Use previous effect while new one is compiling
             if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
                 defines.markAsUnprocessed();
+                keptPreviousEffect = true;
 
                 forceWasNotReadyPreviously = this.isFrozen;
 
@@ -1286,6 +1316,12 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                 scene.resetCachedMaterial();
                 subMesh.setEffect(effect, defines, this._materialContext);
             }
+        }
+
+        // Defines prepared just now can add lights, and an effect compiled earlier for the same defines can be ready at once.
+        // While shader hot swapping keeps the previous effect drawing, check the lights of that effect instead.
+        if (!definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines, keptPreviousEffect ? previousEffect : null)) {
+            return false;
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {
