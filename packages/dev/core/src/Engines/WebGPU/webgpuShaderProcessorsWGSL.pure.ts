@@ -39,6 +39,43 @@ const gpuTextureViewDimensionByWebGPUTextureFunction: { [key: string]: Nullable<
     texture_external: null,
 };
 
+const Adreno5xxPattern = /\badreno\b[^0-9]*5\d{2}\b/i;
+
+/**
+ * Returns whether the given WebGPU adapter is known to suffer from stale/corrupted
+ * fragment-stage reads of `vEyePosition` from uniform buffers (Qualcomm Adreno 5xx
+ * Vulkan drivers, e.g. Adreno 540 on Quest 1) and therefore benefits from forwarding
+ * the eye position from the vertex stage via a `flat` varying.
+ * @param adapterInfo the WebGPU adapter info
+ * @returns true when vertex-forwarded eye position should be enabled by default
+ * @internal
+ */
+export function ShouldUseVertexEyePosition(adapterInfo?: Partial<GPUAdapterInfo>): boolean {
+    if (!adapterInfo) {
+        return false;
+    }
+    const fields = [adapterInfo.description, adapterInfo.architecture, adapterInfo.device];
+    return fields.some((value) => typeof value === "string" && Adreno5xxPattern.test(value));
+}
+
+function StripWGSLComments(code: string): string {
+    return code.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+}
+
+function ReplaceOutsideWGSLComments(code: string, pattern: RegExp, replacement: string): string {
+    const tokenPattern = /\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
+    let out = "";
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenPattern.exec(code)) !== null) {
+        out += code.slice(lastIndex, match.index).replace(pattern, replacement);
+        out += match[0];
+        lastIndex = tokenPattern.lastIndex;
+    }
+    out += code.slice(lastIndex).replace(pattern, replacement);
+    return out;
+}
+
 /** @internal */
 export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
     protected _attributesInputWGSL: string[];
@@ -54,6 +91,12 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
     public textureRegexp = /var\s+(\w+)\s*:\s*((array<\s*)?(texture_\w+)\s*(<\s*(.+)\s*>)?\s*(,\s*\w+\s*>\s*)?);/;
     public noPrecision = true;
     public pureMode = false;
+    /**
+     * When true, forwards `scene.vEyePosition` (and `uniforms.vEyePosition`) from the vertex shader
+     * to the fragment shader via `@interpolate(flat)` varyings to work around Vulkan drivers (e.g.
+     * Qualcomm Adreno 5xx) that can return corrupted/stale eye-position UBO values in fragment stages.
+     */
+    public useVertexEyePosition = false;
 
     protected _getArraySize(name: string, uniformType: string, preProcessors: { [key: string]: string }): [string, string, number] {
         let length = 0;
@@ -380,6 +423,20 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         vertexCode = vertexCode.replace(/#define /g, "//#define ");
         vertexCode = this._processStridedUniformArrays(vertexCode);
 
+        // fragment code preprocessing needed before eye-position forwarding
+        fragmentCode = fragmentCode.replace(/#define /g, "//#define ");
+        fragmentCode = this._processStridedUniformArrays(fragmentCode);
+        if (!this.pureMode) {
+            fragmentCode = fragmentCode.replace(/dpdy/g, "(-internals.yFactor_)*dpdy"); // will also handle dpdyCoarse and dpdyFine
+        }
+
+        let vertexEyePositionInit = "";
+        if (this.useVertexEyePosition) {
+            const forwarded = this._forwardEyePositionFromVertex(vertexCode, fragmentCode);
+            fragmentCode = forwarded.fragmentCode;
+            vertexEyePositionInit = forwarded.vertexInit;
+        }
+
         let vertexInputs = "struct VertexInputs {\n  @builtin(vertex_index) vertexIndex : u32,\n  @builtin(instance_index) instanceIndex : u32,\n";
         if (this._attributesInputWGSL.length > 0) {
             vertexInputs += this._attributesInputWGSL.join("\n");
@@ -406,6 +463,9 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
             vertexMainStartingCode += this._attributesConversionCodeWGSL.join("\n");
             vertexMainStartingCode += "\n";
         }
+        if (vertexEyePositionInit) {
+            vertexMainStartingCode += vertexEyePositionInit;
+        }
         const vertexMainEndingCode = this.pureMode
             ? `  return vertexOutputs;`
             : `  vertexOutputs.position.y = vertexOutputs.position.y * internals.yFactor_;\n  return vertexOutputs;`;
@@ -417,11 +477,6 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
             InjectStartingAndEndingCode(vertexCode, "fn main", vertexMainStartingCode, vertexMainEndingCode);
 
         // fragment code
-        fragmentCode = fragmentCode.replace(/#define /g, "//#define ");
-        fragmentCode = this._processStridedUniformArrays(fragmentCode);
-        if (!this.pureMode) {
-            fragmentCode = fragmentCode.replace(/dpdy/g, "(-internals.yFactor_)*dpdy"); // will also handle dpdyCoarse and dpdyFine
-        }
 
         let fragmentInputs = "struct FragmentInputs {\n  @builtin(position) position : vec4<f32>,\n  @builtin(front_facing) frontFacing : bool,\n";
         if (this._varyingsWGSL.length > 0) {
@@ -577,6 +632,53 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         this._webgpuProcessingContext.vertexBufferKindToNumberOfComponents = {};
 
         return { vertexCode, fragmentCode };
+    }
+
+    private _forwardEyePositionFromVertex(vertexCode: string, fragmentCode: string): { fragmentCode: string; vertexInit: string } {
+        const vertexScan = StripWGSLComments(vertexCode);
+        const fragmentScan = StripWGSLComments(fragmentCode);
+        let vertexInit = "";
+
+        // 1. Scene UBO (`scene.vEyePosition` / multiview `select(scene.vEyePosition, scene.vEyePositionR, ...)`).
+        const vertexHasSceneEye =
+            /\bvar\s*<\s*uniform\s*>\s*scene\b/.test(vertexScan) && /\bvEyePosition\s*:\s*(?:vec4\s*<\s*f32\s*>|vec4f\b)/.test(vertexScan);
+        const fragmentReadsSceneEye = /\bscene\.vEyePosition(?:R)?\b/.test(fragmentScan);
+        if (vertexHasSceneEye && fragmentReadsSceneEye) {
+            const varyingName = "vEyePositionVertex_";
+            const location = this._webgpuProcessingContext.getVaryingNextLocation("vec4<f32>", 0);
+            this._webgpuProcessingContext.availableVaryings[varyingName] = location;
+            this._varyingsWGSL.push(`  @location(${location}) @interpolate(flat) ${varyingName} : vec4<f32>,`);
+            this._varyingNamesWGSL.push(varyingName);
+
+            const isMultiviewVertex = /\bvEyePositionR\b/.test(vertexScan) && /\bvertexInputs\.viewIndex\b/.test(vertexScan);
+            vertexInit += isMultiviewVertex
+                ? `  vertexOutputs.${varyingName} = select(scene.vEyePosition, scene.vEyePositionR, vertexInputs.viewIndex != 0u);\n`
+                : `  vertexOutputs.${varyingName} = scene.vEyePosition;\n`;
+
+            fragmentCode = ReplaceOutsideWGSLComments(
+                fragmentCode,
+                /\bselect\s*\(\s*scene\.vEyePosition\s*,\s*scene\.vEyePositionR\s*,\s*fragmentInputs\.vEyeLayer\s*!=\s*0u\s*\)/g,
+                `fragmentInputs.${varyingName}`
+            );
+            fragmentCode = ReplaceOutsideWGSLComments(fragmentCode, /\bscene\.vEyePosition\b/g, `fragmentInputs.${varyingName}`);
+        }
+
+        // 2. Leftover UBO (`uniforms.vEyePosition`, used by custom / materials-library WGSL shaders).
+        const vertexHasUniformEye =
+            /\bvar\s*<\s*uniform\s*>\s*uniforms\b/.test(vertexScan) && /\bvEyePosition\s*:\s*(?:vec4\s*<\s*f32\s*>|vec4f\b)/.test(vertexScan);
+        const fragmentReadsUniformEye = /\buniforms\.vEyePosition\b/.test(fragmentScan);
+        if (vertexHasUniformEye && fragmentReadsUniformEye) {
+            const varyingName = "vUniformEyePositionVertex_";
+            const location = this._webgpuProcessingContext.getVaryingNextLocation("vec4<f32>", 0);
+            this._webgpuProcessingContext.availableVaryings[varyingName] = location;
+            this._varyingsWGSL.push(`  @location(${location}) @interpolate(flat) ${varyingName} : vec4<f32>,`);
+            this._varyingNamesWGSL.push(varyingName);
+
+            vertexInit += `  vertexOutputs.${varyingName} = uniforms.vEyePosition;\n`;
+            fragmentCode = ReplaceOutsideWGSLComments(fragmentCode, /\buniforms\.vEyePosition\b/g, `fragmentInputs.${varyingName}`);
+        }
+
+        return { fragmentCode, vertexInit };
     }
 
     protected _generateLeftOverUBOCode(name: string, uniformBufferDescription: WebGPUBufferDescription): string {
