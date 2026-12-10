@@ -51,6 +51,8 @@ const result = await ParseSnippetResponse(response, "ABC123#0");
 
 The V3 codec reads and builds modern Playground documents inside the existing snippet envelope without changing the legacy V1/V2 execution API.
 
+`LoadSnippet` and `ParseSnippetResponse` reject documents explicitly marked `formatVersion: 3` with `PlaygroundDocumentRequiresPreviewError`, before transpiling or executing any source. Use the document codec to read those snippets as data.
+
 ```ts
 import { BuildPlaygroundDocumentEnvelope, ParsePlaygroundDocumentResponse } from "@tools/snippet-loader";
 

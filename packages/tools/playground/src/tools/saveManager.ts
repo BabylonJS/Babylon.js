@@ -14,6 +14,9 @@ export class SaveManager {
      */
     public constructor(public globalState: GlobalState) {
         globalState.onSaveRequiredObservable.add((options) => {
+            if (globalState.loadingCodeInProgress || globalState.unsupportedPlaygroundDocument) {
+                return;
+            }
             // If save options are provided, apply them and skip the metadata dialog.
             if (options) {
                 this.globalState.currentSnippetTitle = options.title ?? (this.globalState.currentSnippetTitle || "");
@@ -24,8 +27,9 @@ export class SaveManager {
             }
 
             if (!this.globalState.currentSnippetTitle || !this.globalState.currentSnippetDescription || !this.globalState.currentSnippetTags) {
+                const generation = globalState.documentGeneration;
                 this.globalState.onMetadataWindowHiddenObservable.addOnce((status) => {
-                    if (status) {
+                    if (status && generation === globalState.documentGeneration) {
                         this._saveSnippet();
                     }
                 });
@@ -36,9 +40,13 @@ export class SaveManager {
         });
 
         globalState.onLocalSaveRequiredObservable.add(() => {
+            if (globalState.unsupportedPlaygroundDocument) {
+                return;
+            }
             if (!this.globalState.currentSnippetTitle || !this.globalState.currentSnippetDescription || !this.globalState.currentSnippetTags) {
+                const generation = globalState.documentGeneration;
                 this.globalState.onMetadataWindowHiddenObservable.addOnce((status) => {
-                    if (status) {
+                    if (status && generation === globalState.documentGeneration) {
                         this._localSaveSnippet();
                     }
                 });
@@ -81,7 +89,9 @@ export class SaveManager {
     }
 
     private _localSaveSnippet() {
-        void this._saveJsonFileAsync(PackSnippetData(this.globalState));
+        if (!this.globalState.unsupportedPlaygroundDocument) {
+            void this._saveJsonFileAsync(PackSnippetData(this.globalState));
+        }
     }
 
     private _replaceUrlSilently(newUrl: string) {
@@ -89,14 +99,20 @@ export class SaveManager {
     }
 
     private _saveSnippet() {
+        const generation = this.globalState.documentGeneration;
         // eslint-disable-next-line github/no-then
-        void this._saveSnippetAsync().catch((error) => {
+        void this._saveSnippetAsync(generation).catch((error) => {
             Logger.Error("Failed to save snippet:", error);
-            this.globalState.onErrorObservable.notifyObservers({ message: "Unable to save your code. It may be too long." });
+            if (generation === this.globalState.documentGeneration) {
+                this.globalState.onErrorObservable.notifyObservers({ message: "Unable to save your code. It may be too long." });
+            }
         });
     }
 
-    private async _saveSnippetAsync() {
+    private async _saveSnippetAsync(generation: number) {
+        if (this.globalState.loadingCodeInProgress || this.globalState.unsupportedPlaygroundDocument) {
+            return;
+        }
         const manifest = GenerateV2Manifest(this.globalState) as IV2Manifest;
         const activeEngineVersion = Utilities.ReadStringFromStore("engineVersion", "WebGL2", true);
 
@@ -112,6 +128,10 @@ export class SaveManager {
                 },
             }
         );
+
+        if (generation !== this.globalState.documentGeneration) {
+            return;
+        }
 
         if (location.pathname && location.pathname.indexOf("pg/") !== -1) {
             let newHref: string;
