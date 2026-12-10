@@ -1,16 +1,22 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Animation } from "core/Animations/animation";
 import { AnimationGroup } from "core/Animations/animationGroup";
 import { OptimizeAnimations } from "core/Animations/animation.optimizations";
 import "core/Animations/animatable";
+import { AnimationKeyInterpolation } from "core/Animations/animationKey";
+import { CubicEase, PowerEase, QuadraticEase } from "core/Animations/easing";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
+import { Logger } from "core/Misc/logger";
 import { type IAccessor, type IAnimationChannelTarget, type IAnimationSampler } from "babylonjs-gltf2interface";
+import { GLTF2Export } from "serializers/glTF/2.0";
+import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import {
     CreateTestScene,
     CreateTriangleGltf,
     ExportGltfAsync,
     ExportGltfWithBinaryAsync,
+    ImportGltfAsync,
     ReadAccessor,
     RoundTripGltfWithBinaryAsync,
     ToDataUri,
@@ -94,6 +100,251 @@ describe("glTF Exporter - animations", () => {
             const sampler = animation.samplers[channel.sampler];
             expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.5, 1]);
             expect(ReadAccessor(gltf, bin, sampler.output)).toEqual(channel.target.path === "translation" ? [0, 0, 0, 1, 0, 0, 1, 2, 0] : [1, 1, 1, 2, 2, 2, 3, 3, 3]);
+        }
+    });
+
+    it.each([
+        { label: "animation-wide", sampleInterval: undefined, expectedTimes: Array.from({ length: 61 }, (_, i) => i / 60) },
+        { label: "per-keyframe", sampleInterval: 0.3, expectedTimes: [0, 0.3, 0.6, 0.9, 1] },
+    ])("bakes $label easing into the exported translation curve", async ({ sampleInterval, expectedTimes }) => {
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("move", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
+        const easing = new QuadraticEase();
+        animation.setKeys([
+            { frame: 0, value: Vector3.Zero(), easingFunction: sampleInterval === undefined ? undefined : easing },
+            { frame: 60, value: Vector3.One() },
+        ]);
+        if (sampleInterval === undefined) {
+            animation.setEasingFunction(easing);
+            node.animations.push(animation);
+        } else {
+            const group = new AnimationGroup("group", testScene.scene);
+            group.addTargetedAnimation(animation, node);
+        }
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: sampleInterval });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported animation sampler");
+        }
+
+        expect(sampler.interpolation).toBe("LINEAR");
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual(expectedTimes.map(Math.fround));
+        const expectedValues = expectedTimes.flatMap((time) => {
+            const value = Math.fround(time * time);
+            return [-value, value, value];
+        });
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual(expectedValues);
+    });
+
+    it("bakes an optimized eased follower independently of the playback position", async () => {
+        testScene.scene.useRightHandedSystem = true;
+        const leader = new TransformNode("leader", testScene.scene);
+        const follower = new TransformNode("follower", testScene.scene);
+        const leaderAnimation = new Animation("lead", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
+        const followerAnimation = new Animation("follow", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
+        leaderAnimation.setKeys([0, 30, 60].map((frame) => ({ frame, value: new Vector3(frame, 0, 0) })));
+        followerAnimation.setKeys([
+            { frame: 0, value: Vector3.Zero() },
+            { frame: 30, value: new Vector3(10, 0, 0), easingFunction: new CubicEase() },
+            { frame: 60, value: new Vector3(20, 0, 0) },
+        ]);
+        followerAnimation.setEasingFunction(new QuadraticEase());
+        followerAnimation.vector3InterpolateFunction = (start, end, gradient) => Vector3.Lerp(start, end, gradient * gradient);
+        const group = new AnimationGroup("optimized", testScene.scene);
+        group.addTargetedAnimation(leaderAnimation, leader);
+        group.addTargetedAnimation(followerAnimation, follower);
+        group.start();
+        OptimizeAnimations(testScene.scene, { mergeRuntimeAnimations: true, mergeKeyFrames: true });
+
+        for (const playbackFrame of [15, 45]) {
+            group.goToFrame(playbackFrame);
+            const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.25 });
+            const exported = gltf.animations?.[0];
+            const channel = exported?.channels.find(({ target }) => target.node !== undefined && gltf.nodes[target.node].name === "follower");
+            if (!exported || !channel) {
+                throw new Error("Expected an exported follower channel");
+            }
+            const sampler = exported.samplers[channel.sampler];
+            expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.25, 0.5, 0.75, 1]);
+            expect(ReadAccessor(gltf, bin, sampler.output).filter((_, index) => index % 3 === 0)).toEqual([0, 0.625, 10, 10.15625, 20]);
+        }
+    });
+
+    it("holds a step until the next eased segment starts", async () => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("move", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
+        animation.setKeys([
+            { frame: 0, value: Vector3.Zero(), interpolation: AnimationKeyInterpolation.STEP },
+            { frame: 60, value: new Vector3(10, 0, 0), easingFunction: new QuadraticEase() },
+            { frame: 120, value: new Vector3(20, 0, 0) },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.5 });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported animation sampler");
+        }
+        expect(sampler.interpolation).toBe("LINEAR");
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 1 - 2 ** -24, 1, 1.5, 2]);
+        expect(ReadAccessor(gltf, bin, sampler.output).filter((_, index) => index % 3 === 0)).toEqual([0, 0, 10, 12.5, 20]);
+
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(testScene.scene, gltf);
+        const [loaded] = testScene.scene.animationGroups[0].targetedAnimations;
+        const fps = loaded.animation.framePerSecond;
+        expect(loaded.animation.evaluate(0.75 * fps)).toEqual(Vector3.Zero());
+        expect(loaded.animation.evaluate(fps)).toEqual(new Vector3(10, 0, 0));
+        expect(loaded.animation.evaluate(1.25 * fps)).toEqual(new Vector3(11.25, 0, 0));
+    });
+
+    it.each([
+        {
+            label: "discontinuous",
+            easing: new PowerEase(0),
+            times: [0, 1 - 2 ** -24, 1, 1.5, 2],
+            values: [0, Math.fround(10 * (1 - 2 ** -24)), 20, 20, 20],
+            boundary: 20,
+        },
+        { label: "continuous", easing: new QuadraticEase(), times: [0, 1, 1.5, 2], values: [0, 10, 12.5, 20], boundary: 10 },
+    ])("preserves the preceding linear span before $label easing", async ({ easing, times, values, boundary }) => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("move", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
+        animation.setKeys([
+            { frame: 0, value: Vector3.Zero() },
+            { frame: 60, value: new Vector3(10, 0, 0), easingFunction: easing },
+            { frame: 120, value: new Vector3(20, 0, 0) },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.5 });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported animation sampler");
+        }
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual(times);
+        expect(ReadAccessor(gltf, bin, sampler.output).filter((_, index) => index % 3 === 0)).toEqual(values);
+
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(testScene.scene, gltf);
+        const [loaded] = testScene.scene.animationGroups[0].targetedAnimations;
+        const fps = loaded.animation.framePerSecond;
+        expect(loaded.animation.evaluate(0.5 * fps).x).toBeCloseTo(5, 6);
+        expect(loaded.animation.evaluate(fps).x).toBe(boundary);
+    });
+
+    it("writes unit quaternions for eased rotation without normalizing authored keys in place", async () => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("rotate", "rotationQuaternion", 60, Animation.ANIMATIONTYPE_QUATERNION);
+        const start = new Quaternion(0, 0, 0, 2);
+        const end = new Quaternion(0, 0, 2, 0);
+        animation.setKeys([
+            { frame: 0, value: start, easingFunction: new QuadraticEase() },
+            { frame: 60, value: end },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.5 });
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported animation sampler");
+        }
+        const values = ReadAccessor(gltf, bin, sampler.output);
+        expect(values).toHaveLength(12);
+        expect(values.slice(0, 4)).toEqual([0, 0, 0, 1]);
+        expect(Math.hypot(...values.slice(4, 8))).toBeCloseTo(1, 6);
+        expect(values.slice(8)).toEqual([0, 0, 1, 0]);
+        expect(start.w).toBe(2);
+        expect(end.z).toBe(2);
+    });
+
+    it.each(["position", "scaling"])("preserves the endpoints of a long linear %s span after easing", async (property) => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("move", property, 60, Animation.ANIMATIONTYPE_VECTOR3);
+        animation.setKeys([
+            { frame: 0, value: Vector3.One(), easingFunction: new QuadraticEase() },
+            { frame: 60, value: Vector3.One().scale(2) },
+            { frame: 36000, value: Vector3.One().scale(3) },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene);
+        const sampler = gltf.animations?.[0]?.samplers[0];
+        if (!sampler) {
+            throw new Error("Expected an exported animation sampler");
+        }
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([...Array.from({ length: 61 }, (_, i) => Math.fround(i / 60)), 600]);
+        expect(ReadAccessor(gltf, bin, sampler.output).slice(-6)).toEqual([2, 2, 2, 3, 3, 3]);
+    });
+
+    it.each([1e-10, 1 / 600_000])("rejects an oversized eased bake at interval %s before evaluating any samples", async (animationSampleRate) => {
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("move", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
+        const ease = vi.fn(() => {
+            throw new Error("The exporter began sampling before rejecting the interval");
+        });
+        animation.setEasingFunction({ ease });
+        animation.setKeys([
+            { frame: 0, value: Vector3.Zero() },
+            { frame: 60, value: Vector3.One() },
+            { frame: 120, value: Vector3.One().scale(2) },
+        ]);
+        node.animations.push(animation);
+
+        await expect(ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate })).rejects.toThrow(/Increase animationSampleRate/);
+        expect(ease).not.toHaveBeenCalled();
+    });
+
+    it.each(["GLTFAsync", "GLBAsync"] as const)("%s disposes exporter extensions when an eased bake exceeds the budget", async (exportMethod) => {
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("move", "position", 60, Animation.ANIMATIONTYPE_VECTOR3);
+        animation.setKeys([
+            { frame: 0, value: Vector3.Zero(), easingFunction: new QuadraticEase() },
+            { frame: 60, value: Vector3.One() },
+        ]);
+        node.animations.push(animation);
+        const dispose = vi.fn();
+        const cleanupError = new Error("Extension cleanup failed");
+        const originalLogError = Logger.Error;
+        const originalOnNewCacheEntry = Logger.OnNewCacheEntry;
+        const logError = vi.spyOn(Logger, "Error").mockImplementation(() => {});
+        const name = "TEST_animation_bake_cleanup";
+        GLTFExporter.RegisterExtension(name, () => ({ name, enabled: true, required: false, wasUsed: false, dispose }));
+        try {
+            const exportAt = (animationSampleRate: number) => GLTF2Export[exportMethod](testScene.scene, "animation", { animationSampleRate, exportWithoutWaitingForScene: true });
+            await expect(exportAt(1e-10)).rejects.toThrow(/sample budget.*Increase animationSampleRate/);
+            expect(dispose).toHaveBeenCalledTimes(1);
+
+            dispose.mockImplementation(() => {
+                throw cleanupError;
+            });
+            await expect(exportAt(1e-10)).rejects.toThrow(/sample budget.*Increase animationSampleRate/);
+            expect(dispose).toHaveBeenCalledTimes(2);
+            expect(logError).toHaveBeenCalledWith([expect.stringContaining("cleanup failed"), cleanupError]);
+
+            const logCallback = vi.fn(() => {
+                throw new Error("Application log callback failed");
+            });
+            Logger.OnNewCacheEntry = logCallback;
+            logError.mockImplementation(originalLogError);
+            await expect(exportAt(1e-10)).rejects.toThrow(/sample budget.*Increase animationSampleRate/);
+            expect(logCallback).toHaveBeenCalledWith(expect.stringContaining("cleanup failed"));
+            expect(dispose).toHaveBeenCalledTimes(3);
+            Logger.OnNewCacheEntry = originalOnNewCacheEntry;
+
+            logError.mockClear();
+            await expect(exportAt(0.5)).rejects.toBe(cleanupError);
+            expect(dispose).toHaveBeenCalledTimes(4);
+            expect(logError).not.toHaveBeenCalled();
+        } finally {
+            GLTFExporter.UnregisterExtension(name);
+            Logger.OnNewCacheEntry = originalOnNewCacheEntry;
+            logError.mockRestore();
         }
     });
 

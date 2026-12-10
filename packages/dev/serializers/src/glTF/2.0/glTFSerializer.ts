@@ -4,6 +4,7 @@ import { type Animation } from "core/Animations/animation";
 import { type AnimationGroup } from "core/Animations/animationGroup";
 import { type Camera } from "core/Cameras/camera";
 import { type Material } from "core/Materials/material";
+import { Logger } from "core/Misc/logger";
 import { type IKHRInteractivity } from "babylonjs-gltf2interface";
 import { type GLTFData } from "./glTFData";
 import { GLTFExporter } from "./glTFExporter";
@@ -164,15 +165,7 @@ export class GLTF2Export {
      * @returns Returns the exported data
      */
     public static async GLTFAsync(scene: Scene, fileName: string, options?: IExportOptions): Promise<GLTFData> {
-        if (!options || !options.exportWithoutWaitingForScene) {
-            await scene.whenReadyAsync();
-        }
-
-        const exporter = new GLTFExporter(scene, options);
-        const data = await exporter.generateGLTFAsync(fileName.replace(/\.[^/.]+$/, ""));
-        exporter.dispose();
-
-        return data;
+        return await GLTF2Export._ExportAsync(scene, fileName, options, "generateGLTFAsync");
     }
 
     /**
@@ -183,14 +176,32 @@ export class GLTF2Export {
      * @returns Returns the exported data
      */
     public static async GLBAsync(scene: Scene, fileName: string, options?: IExportOptions): Promise<GLTFData> {
-        if (!options || !options.exportWithoutWaitingForScene) {
+        return await GLTF2Export._ExportAsync(scene, fileName, options, "generateGLBAsync");
+    }
+
+    private static async _ExportAsync(scene: Scene, fileName: string, options: IExportOptions | undefined, generate: "generateGLTFAsync" | "generateGLBAsync"): Promise<GLTFData> {
+        if (!options?.exportWithoutWaitingForScene) {
             await scene.whenReadyAsync();
         }
 
         const exporter = new GLTFExporter(scene, options);
-        const data = await exporter.generateGLBAsync(fileName.replace(/\.[^/.]+$/, ""));
-        exporter.dispose();
+        let data: GLTFData;
+        try {
+            data = await exporter[generate](fileName.replace(/\.[^/.]+$/, ""));
+        } catch (error) {
+            try {
+                exporter.dispose();
+            } catch (cleanupError) {
+                try {
+                    Logger.Error(["glTF exporter cleanup failed after generation failed.", cleanupError]);
+                } catch {
+                    // Application log callbacks must not replace the original export error.
+                }
+            }
+            throw error;
+        }
 
+        exporter.dispose();
         return data;
     }
 }
