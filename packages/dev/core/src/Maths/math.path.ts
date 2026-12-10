@@ -3,8 +3,34 @@ import { Clamp, WithinEpsilon } from "./math.scalar.functions";
 import { Vector2, Vector3, Quaternion, Matrix, type Vector4 } from "./math.vector.pure";
 import { Epsilon } from "./math.constants";
 
-// Smallest positive normal double: products below it lose precision
-const MIN_NORMAL = 2.2250738585072014e-308;
+// Splits a finite double into an integer and a power of two so that x = mantissa * 2^exponent exactly
+function SplitDouble(x: number): [bigint, number] {
+    let exponent = 0;
+    while (!Number.isInteger(x)) {
+        // Multiplying by a power of two is exact here: the value stays below 2^117 before it becomes an integer
+        x *= 18446744073709551616; // 2^64
+        exponent -= 64;
+    }
+    return [BigInt(x), exponent];
+}
+
+// Sign of a * b - c * d computed exactly, for finite inputs whose float products underflow or overflow
+function ExactProductDifferenceSign(a: number, b: number, c: number, d: number): number {
+    const [ma, ea] = SplitDouble(a);
+    const [mb, eb] = SplitDouble(b);
+    const [mc, ec] = SplitDouble(c);
+    const [md, ed] = SplitDouble(d);
+    let left = ma * mb;
+    let right = mc * md;
+    const leftExponent = ea + eb;
+    const rightExponent = ec + ed;
+    if (leftExponent > rightExponent) {
+        left <<= BigInt(leftExponent - rightExponent);
+    } else {
+        right <<= BigInt(rightExponent - leftExponent);
+    }
+    return left > right ? 1 : left < right ? -1 : 0;
+}
 
 /**
  * Defines potential orientation for back face culling
@@ -469,36 +495,30 @@ export class Path2 {
                 if (point.y === edgeLow.y && point.x === edgeLow.x) {
                     return true;
                 } else {
-                    const lhs = edgeDy * (point.x - edgeLow.x);
-                    const rhs = edgeDx * (point.y - edgeLow.y);
-                    if (Math.abs(lhs) < MIN_NORMAL && Math.abs(rhs) < MIN_NORMAL) {
-                        // Both products are subnormal/zero. Avoid divide-first crossX which can
-                        // underflow the intermediate step (e.g. (m/edgeDy)*edgeDx loses m/edgeDy).
-                        // When the products differ, the sign is exact (subnormal arithmetic is exact).
-                        // When equal, rescale the input differences by 2^52 to resolve ties without
-                        // overflow (subnormals scale into near-normal range, normals stay in range).
-                        if (lhs !== rhs) {
-                            if (lhs < rhs) {
-                                continue;
-                            }
-                        } else {
-                            const F = 1 / Number.EPSILON; // 2^52
-                            const scaledDet = edgeDy * ((point.x - edgeLow.x) * F) - edgeDx * ((point.y - edgeLow.y) * F);
-                            if (scaledDet === 0) {
-                                return true;
-                            }
-                            if (scaledDet < 0) {
-                                continue;
-                            }
-                        }
+                    let side: number;
+                    if (edgeDx === 0) {
+                        // Vertical edge: compare x directly, no products that could overflow or underflow
+                        side = point.x - edgeLow.x;
                     } else {
-                        const perpEdge = lhs - rhs;
-                        if (perpEdge === 0) {
-                            return true;
+                        const pointDx = point.x - edgeLow.x;
+                        const pointDy = point.y - edgeLow.y;
+                        const lhs = edgeDy * pointDx;
+                        const rhs = edgeDx * pointDy;
+                        if (lhs !== rhs && isFinite(lhs) && isFinite(rhs)) {
+                            // Rounding is monotonic, so two different finite products keep the sign of the exact difference
+                            side = lhs - rhs;
+                        } else if (isFinite(edgeDx) && isFinite(edgeDy) && isFinite(pointDx) && isFinite(pointDy)) {
+                            // The products tie or overflow after rounding (for example both underflow to 0): compare them exactly
+                            side = ExactProductDifferenceSign(edgeDy, pointDx, edgeDx, pointDy);
+                        } else {
+                            side = lhs - rhs;
                         }
-                        if (perpEdge < 0) {
-                            continue;
-                        }
+                    }
+                    if (side === 0) {
+                        return true;
+                    }
+                    if (side < 0) {
+                        continue;
                     }
                     isInside = !isInside;
                 }

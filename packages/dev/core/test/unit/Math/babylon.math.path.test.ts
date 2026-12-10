@@ -200,4 +200,33 @@ describe("Path2.isPointInside", () => {
         expect(quad.isPointInside(new Vector2(m, m))).toBe(true); // just left of right edge, interior
         expect(quad.isPointInside(new Vector2(3 * m, m))).toBe(false); // just right of right edge, outside
     });
+
+    it("does not report a boundary hit when both determinant products underflow to zero", () => {
+        // The left edge (0,0)->(t,t) crosses y = t/2 at x = t/2, so (t/4, t/2) is outside.
+        // Both products are about t^2 and round to 0, even after scaling by 2^52.
+        const t = 2 ** -600;
+        const quad = new Path2(0, 0).addLineTo(t, t).addLineTo(1, t).addLineTo(1, 0).close();
+        expect(quad.isPointInside(new Vector2(t / 4, t / 2))).toBe(false);
+        expect(quad.isPointInside(new Vector2(t / 2, t / 2))).toBe(true); // on the left edge
+        expect(quad.isPointInside(new Vector2((3 * t) / 4, t / 2))).toBe(true);
+    });
+
+    it("detects a point on a very tall vertical edge as a boundary hit", () => {
+        // Scaling the query height here overflows to Infinity, so the vertical edge is compared on x alone
+        const h = 2 ** 1000;
+        const rect = new Path2(-1, 0).addLineTo(0, 0).addLineTo(0, h).addLineTo(-1, h).close();
+        expect(rect.isPointInside(new Vector2(0, h / 2))).toBe(true);
+        expect(rect.isPointInside(new Vector2(-0.5, h / 2))).toBe(true);
+        expect(rect.isPointInside(new Vector2(0.5, h / 2))).toBe(false);
+    });
+
+    it("compares products exactly when both overflow", () => {
+        // Left edge (0,0)->(w,h): both products are near 2^1099 and overflow to Infinity
+        const w = 2 ** 100;
+        const h = 2 ** 1000;
+        const tri = new Path2(0, 0).addLineTo(w, h).addLineTo(2 * w, 0).close();
+        expect(tri.isPointInside(new Vector2(w / 2, h / 2))).toBe(true); // on the left edge
+        expect(tri.isPointInside(new Vector2(w / 4, h / 2))).toBe(false);
+        expect(tri.isPointInside(new Vector2(w, h / 2))).toBe(true);
+    });
 });
