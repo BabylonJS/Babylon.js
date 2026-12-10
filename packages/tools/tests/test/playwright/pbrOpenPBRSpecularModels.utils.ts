@@ -475,6 +475,64 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
     });
 
     /**
+     * Iridescence and the clear coat change the interface the base F0 describes, and the specular weight scales that
+     * interface's reflection afterwards. At metalness 0, with a black base and energy conservation off, every term of
+     * the base lobe is then linear in the weight, so with iridescence and a clear coat of IOR 2 the pixel at a small
+     * weight lies on the line between the weights 0 and 1. Both conductor models, lit by a light and by an environment.
+     */
+    test(`PBR scales the base lobe linearly by the specular weight through iridescence and a clear coat (${engineName})`, async ({ page }) => {
+        await setUpPageAsync(page, engineName);
+        try {
+            const results: Record<string, Record<string, Pixel>> = await page.evaluate(async () => {
+                const BABYLON = window.BABYLON;
+                const { scene, environment, render } = (window as any).pbrSpecularTest;
+                const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
+                const create = (conductorModel: number, specularWeight: number) => {
+                    const material = new BABYLON.PBRMaterial("pbr", scene);
+                    material.albedoColor = BABYLON.Color3.Black();
+                    material.metallic = 0;
+                    material.roughness = 0.3;
+                    material.metallicF0Factor = specularWeight;
+                    material.brdf.dielectricSpecularModel = BABYLON.Constants.MATERIAL_DIELECTRIC_SPECULAR_MODEL_OPENPBR;
+                    material.brdf.conductorSpecularModel = conductorModel;
+                    material.brdf.useEnergyConservation = false;
+                    material.iridescence.isEnabled = true;
+                    material.clearCoat.isEnabled = true;
+                    material.clearCoat.roughness = 0.9;
+                    material.clearCoat.indexOfRefraction = 2;
+                    return material;
+                };
+                const results: Record<string, Record<string, Pixel>> = {};
+                for (const lit of [true, false]) {
+                    light.setEnabled(lit);
+                    scene.environmentTexture = lit ? null : environment;
+                    for (const [name, conductorModel] of [
+                        ["glTF conductor model", BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_GLTF],
+                        ["OpenPBR conductor model", BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_OPENPBR],
+                    ] as [string, number][]) {
+                        const byWeight: Record<string, Pixel> = {};
+                        for (const weight of [0, 0.01, 0.05, 1]) {
+                            byWeight[weight] = await render(create(conductorModel, weight));
+                        }
+                        results[`${name}, ${lit ? "direct" : "environment"}`] = byWeight;
+                    }
+                }
+                return results;
+            });
+            for (const [name, byWeight] of Object.entries(results)) {
+                const message = `${name}: ${JSON.stringify(byWeight)}`;
+                expect(byWeight[1][1] - byWeight[0][1], message).toBeGreaterThan(0.01);
+                for (const weight of [0.01, 0.05]) {
+                    const expected = [0, 1, 2].map((channel) => byWeight[0][channel] + weight * (byWeight[1][channel] - byWeight[0][channel]));
+                    expectClose(byWeight[weight], expected, 0.002, `weight ${weight}, ${message}`);
+                }
+            }
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
+
+    /**
      * With the OpenPBR conductor model, a specular weight of 0 turns the metal lobe off. Iridescence mixes the Fresnel
      * toward the iridescent F0, which must carry the same weight, so a fully metallic surface has no highlight with point
      * lights, clustered or not, isotropic or anisotropic.

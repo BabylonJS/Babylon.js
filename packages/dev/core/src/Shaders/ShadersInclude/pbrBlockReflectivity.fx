@@ -15,6 +15,9 @@ struct reflectivityOutParams
     vec3 dielectricColorF90;
     vec3 conductorColorF0;
     vec3 conductorColorF90;
+    vec3 dielectricInterfaceF0;
+    vec3 interfaceF0;
+    float interfaceF0Weight;
 #endif
 #if defined(METALLICWORKFLOW) && defined(REFLECTIVITY)  && defined(AOSTOREINMETALMAPRED)
     vec3 ambientOcclusionColor;
@@ -162,6 +165,13 @@ reflectivityOutParams reflectivityBlock(
         outParams.dielectricColorF0 = vec3(dielectricF0 * surfaceReflectivityColor);
         outParams.conductorColorF0 = baseColor.rgb;
         outParams.colorReflectanceF0 = mix(outParams.dielectricColorF0, outParams.conductorColorF0, outParams.metallic);
+
+        // Iridescence and the clear coat change the interface the F0 describes, and the specular weight scales that interface's
+        // reflection afterwards, so they transform these unweighted F0s. The blended F0 is interfaceF0Weight * interfaceF0,
+        // where interfaceF0 is an average of the dielectric and metal F0 weighted by their share of the blend.
+        outParams.dielectricInterfaceF0 = reflectivityColor.a * surfaceReflectivityColor;
+        outParams.interfaceF0Weight = mix(outParams.specularWeight, 1.0, outParams.metallic);
+        outParams.interfaceF0 = mix(outParams.dielectricInterfaceF0, outParams.conductorColorF0, outParams.metallic / max(outParams.interfaceF0Weight, 1e-6));
         
         // Now, compute the coloured reflectance at glancing angles based on the specular model.
         #if (DIELECTRIC_SPECULAR_MODEL == DIELECTRIC_SPECULAR_MODEL_OPENPBR)
