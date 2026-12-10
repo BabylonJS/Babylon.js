@@ -14,23 +14,18 @@ function SplitDouble(x: number): [bigint, number] {
     return [BigInt(x), exponent];
 }
 
-// Sign of a * b - c * d computed exactly, for finite inputs whose float products underflow or overflow
-function ExactProductDifferenceSign(a: number, b: number, c: number, d: number): number {
-    const [ma, ea] = SplitDouble(a);
-    const [mb, eb] = SplitDouble(b);
-    const [mc, ec] = SplitDouble(c);
-    const [md, ed] = SplitDouble(d);
-    let left = ma * mb;
-    let right = mc * md;
-    const leftExponent = ea + eb;
-    const rightExponent = ec + ed;
-    if (leftExponent > rightExponent) {
-        left <<= BigInt(leftExponent - rightExponent);
-    } else {
-        right <<= BigInt(rightExponent - leftExponent);
-    }
-    return left > right ? 1 : left < right ? -1 : 0;
+// Sign of (hy - ly) * (px - lx) - (hx - lx) * (py - ly) computed exactly from the original finite coordinates
+function ExactOrientationSign(px: number, py: number, lx: number, ly: number, hx: number, hy: number): number {
+    const parts = [px, py, lx, ly, hx, hy].map(SplitDouble);
+    const minExponent = Math.min(...parts.map((part) => part[1]));
+    // Scale every coordinate to an integer multiple of the same power of two
+    const [ipx, ipy, ilx, ily, ihx, ihy] = parts.map(([mantissa, exponent]) => mantissa << BigInt(exponent - minExponent));
+    const det = (ihy - ily) * (ipx - ilx) - (ihx - ilx) * (ipy - ily);
+    return det > 0n ? 1 : det < 0n ? -1 : 0;
 }
+
+// Relative error bound of the floating-point orientation test below (Shewchuk's ccwerrboundA)
+const OrientationErrorBound = (3 + 16 * Number.EPSILON * 0.5) * Number.EPSILON * 0.5;
 
 /**
  * Defines potential orientation for back face culling
@@ -500,18 +495,18 @@ export class Path2 {
                         // Vertical edge: compare x directly, no products that could overflow or underflow
                         side = point.x - edgeLow.x;
                     } else {
-                        const pointDx = point.x - edgeLow.x;
-                        const pointDy = point.y - edgeLow.y;
-                        const lhs = edgeDy * pointDx;
-                        const rhs = edgeDx * pointDy;
-                        if (lhs !== rhs && isFinite(lhs) && isFinite(rhs)) {
-                            // Rounding is monotonic, so two different finite products keep the sign of the exact difference
-                            side = lhs - rhs;
-                        } else if (isFinite(edgeDx) && isFinite(edgeDy) && isFinite(pointDx) && isFinite(pointDy)) {
-                            // The products tie or overflow after rounding (for example both underflow to 0): compare them exactly
-                            side = ExactProductDifferenceSign(edgeDy, pointDx, edgeDx, pointDy);
+                        const lhs = edgeDy * (point.x - edgeLow.x);
+                        const rhs = edgeDx * (point.y - edgeLow.y);
+                        const det = lhs - rhs;
+                        const detSum = Math.abs(lhs) + Math.abs(rhs);
+                        if (Math.abs(det) > OrientationErrorBound * detSum && detSum > 2 ** -960 && isFinite(detSum)) {
+                            // The rounding error of the differences and products cannot change the sign
+                            side = det;
+                        } else if (isFinite(point.x) && isFinite(point.y) && isFinite(edgeLow.x) && isFinite(edgeLow.y) && isFinite(edgeHigh.x) && isFinite(edgeHigh.y)) {
+                            // Close to the edge, or the products underflow or overflow: decide from the original coordinates exactly
+                            side = ExactOrientationSign(point.x, point.y, edgeLow.x, edgeLow.y, edgeHigh.x, edgeHigh.y);
                         } else {
-                            side = lhs - rhs;
+                            side = det;
                         }
                     }
                     if (side === 0) {

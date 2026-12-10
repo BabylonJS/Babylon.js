@@ -232,4 +232,13 @@ describe("Path2.isPointInside", () => {
         expect(tri.isPointInside(new Vector2(w / 4, h / 2))).toBe(false);
         expect(tri.isPointInside(new Vector2(w, h / 2))).toBe(true);
     });
+
+    it("detects a point exactly on an edge whose x span rounds", () => {
+        // (2 - 2u, 1) is exactly on the left edge (1 - 3u, 0)->(4, 3), but 4 - (1 - 3u) rounds to 3 + 4u
+        const u = Number.EPSILON;
+        const quad = new Path2(1 - 3 * u, 0).addLineTo(4, 3).addLineTo(5, 3).addLineTo(5, 0).close();
+        expect(quad.isPointInside(new Vector2(2 - 2 * u, 1))).toBe(true);
+        expect(quad.isPointInside(new Vector2(2 - 4 * u, 1))).toBe(false);
+        expect(quad.isPointInside(new Vector2(2, 1))).toBe(true);
+    });
 });
