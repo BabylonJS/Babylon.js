@@ -45,9 +45,31 @@ describe("Playground preview document service", () => {
         const service = CreateDocumentService();
 
         expect(() => service.addFile("../outside.js")).toThrow("project-relative");
+        expect(() => service.addFile("C:/scene.js")).toThrow("project-relative");
         expect(() => service.renameFile("index.js", "/scene.js")).toThrow("project-relative");
         expect(() => service.addFile("index.js")).toThrow("already exists");
         service.dispose();
+    });
+
+    it("keeps entry-point changes dirty when file contents return to their baseline", async () => {
+        const storage = CreateStorage();
+        const files = { "index.js": "entry", "helper.js": "helper" };
+        const response = Snippet(JSON.stringify({ v: 2, language: "JS", entry: "index.js", files, imports: {} }), { version: 2 });
+        const options = { getStorage: () => storage, fetchSnippet: async () => response };
+        const service = CreateDocumentService(options);
+        await service.loadSnippetAsync("ENTRY1");
+
+        service.removeFile("index.js");
+        service.addFile("index.js", "entry");
+
+        expect(service.document.entry).toBe("helper.js");
+        expect(service.isDirty).toBe(true);
+        expect(service.flushDraft()).toBe(true);
+
+        const restored = CreateDocumentService(options);
+        await restored.loadSnippetAsync("ENTRY1");
+        expect(restored.document.entry).toBe("helper.js");
+        expect(restored.isDirty).toBe(true);
     });
 
     it("increments the generation only when a new document is installed, including a reload of the same snippet", async () => {

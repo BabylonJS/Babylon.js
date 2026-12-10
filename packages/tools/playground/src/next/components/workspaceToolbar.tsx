@@ -64,7 +64,7 @@ const useStyles = makeStyles({
         alignItems: "baseline",
         gap: tokens.spacingHorizontalS,
         minWidth: 0,
-        [CompactIdentityMediaQuery]: {
+        [NarrowStylesMediaQuery]: {
             display: "none",
         },
     },

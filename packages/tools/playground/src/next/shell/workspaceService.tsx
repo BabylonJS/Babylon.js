@@ -8,6 +8,9 @@ import { type ServiceDefinition } from "shared-ui-components/modularTool/modular
 import {
     type IShellService,
     ShellServiceIdentity,
+    ShellCompactPaneMaxWidthOverrideCssVar,
+    ShellPaneCollapseDisplayCssVar,
+    ShellPaneWidthOverrideCssVar,
     ShellStackedCentralContentDisplayCssVar,
     ShellStackedPaneMaxHeightCssVar,
 } from "shared-ui-components/modularTool/services/shellService";
@@ -56,6 +59,9 @@ export const MakeWorkspaceServiceDefinition = (
             }
             root.style.setProperty(ShellStackedPaneMaxHeightCssVar, narrowQuery?.matches && narrowView === "scene" ? "100%" : "48%");
             root.style.setProperty(ShellStackedCentralContentDisplayCssVar, narrowQuery?.matches && narrowView === "scene" ? "none" : "flex");
+            root.style.setProperty(ShellPaneWidthOverrideCssVar, narrowQuery?.matches && narrowView === "scene" ? "100%" : "");
+            root.style.setProperty(ShellCompactPaneMaxWidthOverrideCssVar, narrowQuery?.matches && narrowView === "scene" ? "100%" : "");
+            root.style.setProperty(ShellPaneCollapseDisplayCssVar, narrowQuery?.matches ? "none" : "inline-flex");
             if (narrowQuery?.matches && narrowView === "code") {
                 container.collapse();
             } else {
@@ -86,9 +92,9 @@ export const MakeWorkspaceServiceDefinition = (
         };
 
         const workspaceContent: FunctionComponent = () => <Workspace editorService={editorService} controller={controller} />;
-        const sceneContent: FunctionComponent = () => <ScenePane actions={actions} runService={runService} />;
-        const consoleContent: FunctionComponent = () => <RuntimeOutputPane editorService={editorService} runService={runService} mode="console" />;
-        const problemsContent: FunctionComponent = () => <RuntimeOutputPane editorService={editorService} runService={runService} mode="problems" />;
+        const sceneContent: FunctionComponent = () => <ScenePane actions={actions} runService={runService} toastService={toastService} />;
+        const consoleContent: FunctionComponent = () => <RuntimeOutputPane actions={actions} editorService={editorService} runService={runService} mode="console" />;
+        const problemsContent: FunctionComponent = () => <RuntimeOutputPane actions={actions} editorService={editorService} runService={runService} mode="problems" />;
         const statusContent: FunctionComponent = () => <WorkspaceStatus actions={actions} documentService={documentService} runService={runService} />;
         const identityContent: FunctionComponent = () => <WorkspaceIdentity documentService={documentService} />;
         const currentPlaygroundContent: FunctionComponent = () => <CurrentPlaygroundLink documentService={documentService} />;
@@ -111,6 +117,7 @@ export const MakeWorkspaceServiceDefinition = (
                 teachingMoment: false,
                 keepMounted: true,
                 allowUndock: false,
+                allowDocking: false,
             }),
             shellService.addSidePane({
                 key: "PlaygroundConsole",

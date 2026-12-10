@@ -33,7 +33,13 @@ function NewMetadata(): IDocumentMetadata {
 
 function ValidateFilePath(path: string): string {
     const normalized = path.trim().replaceAll("\\", "/");
-    if (!normalized || normalized.startsWith("/") || normalized.endsWith("/") || normalized.split("/").some((segment) => !segment || segment === "." || segment === "..")) {
+    if (
+        !normalized ||
+        normalized.includes(":") ||
+        normalized.startsWith("/") ||
+        normalized.endsWith("/") ||
+        normalized.split("/").some((segment) => !segment || segment === "." || segment === "..")
+    ) {
         throw new Error("Use a non-empty project-relative file path.");
     }
     return normalized;
@@ -109,6 +115,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
     let metadata = NewMetadata();
     let origin: DocumentOrigin = { kind: "new" };
     let baselineFiles: IPlaygroundDocument["files"] | undefined = document.files;
+    let baselineEntry: string | undefined = document.entry;
     let baselineMetadata = metadata;
     const changedFiles = new Set<string>();
     let draftTimer: ReturnType<typeof setTimeout> | undefined;
@@ -144,7 +151,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         );
     };
     const sameMetadata = (left: IDocumentMetadata, right: IDocumentMetadata) => left.name === right.name && left.description === right.description && left.tags === right.tags;
-    const isDirty = () => !baselineFiles || changedFiles.size !== 0 || !sameMetadata(metadata, baselineMetadata);
+    const isDirty = () => !baselineFiles || changedFiles.size !== 0 || document.entry !== baselineEntry || !sameMetadata(metadata, baselineMetadata);
     const trackFile = (path: string) => {
         if (
             baselineFiles &&
@@ -156,8 +163,9 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             changedFiles.add(path);
         }
     };
-    const setBaseline = (files: IPlaygroundDocument["files"] | undefined, savedMetadata: IDocumentMetadata) => {
+    const setBaseline = (files: IPlaygroundDocument["files"] | undefined, entry: string | undefined, savedMetadata: IDocumentMetadata) => {
         baselineFiles = files;
+        baselineEntry = entry;
         baselineMetadata = savedMetadata;
         changedFiles.clear();
         if (files !== document.files) {
@@ -199,7 +207,8 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         if (draft) {
             ({ document, metadata } = draft);
             origin = { kind: "local", draftKey: key };
-            setBaseline(CreateDefaultDocument(document.runtime).files, NewMetadata());
+            const defaultDocument = CreateDefaultDocument(document.runtime);
+            setBaseline(defaultDocument.files, defaultDocument.entry, NewMetadata());
         }
         if (draft && !isDirty()) {
             persistedEditVersion = undefined;
@@ -245,7 +254,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                 if (draftKeyChanged) {
                     knownDraftValue = undefined;
                 }
-                setBaseline(savedDocument.files, savedMetadata);
+                setBaseline(savedDocument.files, savedDocument.entry, savedMetadata);
                 persistedEditVersion = undefined;
                 const keptEdits = flushDraft();
                 if ((!isDirty() || keptEdits) && draftKeyChanged) {
@@ -291,7 +300,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             document = CreateDefaultDocument(runtime);
             metadata = NewMetadata();
             origin = { kind: "new" };
-            setBaseline(document.files, metadata);
+            setBaseline(document.files, document.entry, metadata);
             persistedEditVersion = undefined;
             if (wasSnippet) {
                 restoreNewDraft();
@@ -340,7 +349,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             generation++;
             ({ document, metadata } = loaded);
             origin = { kind: "snippet", id, revision, legacyFormat: snippet?.legacyFormat ?? loaded.legacyFormat };
-            setBaseline(snippet?.document.files, snippet?.metadata ?? NewMetadata());
+            setBaseline(snippet?.document.files, snippet?.document.entry, snippet?.metadata ?? NewMetadata());
             knownDraftValue = draft?.value;
             if (draft && !isDirty()) {
                 persistedEditVersion = undefined;

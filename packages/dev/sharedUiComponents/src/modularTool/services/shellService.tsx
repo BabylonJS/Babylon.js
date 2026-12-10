@@ -218,6 +218,12 @@ export type SidePaneDefinition = {
      * remains docked because top and bottom panes move together.
      */
     allowUndock?: boolean;
+
+    /**
+     * Whether the pane can be moved to another shell location.
+     * Defaults to true.
+     */
+    allowDocking?: boolean;
 };
 
 type RegisteredSidePane = {
@@ -388,6 +394,12 @@ export const ShellContainerName = "babylon-shell";
 export const ShellStackedPaneMaxHeightCssVar = "--shell-stacked-pane-max-height";
 /** CSS variable that controls whether central content participates in the stacked shell layout. */
 export const ShellStackedCentralContentDisplayCssVar = "--shell-stacked-central-content-display";
+/** CSS variable that overrides a side pane's width for host-specific responsive layouts. */
+export const ShellPaneWidthOverrideCssVar = "--shell-pane-width-override";
+/** CSS variable that overrides the compact side pane maximum width. */
+export const ShellCompactPaneMaxWidthOverrideCssVar = "--shell-compact-pane-max-width-override";
+/** CSS variable that controls whether the side pane collapse control is displayed. */
+export const ShellPaneCollapseDisplayCssVar = "--shell-pane-collapse-display";
 
 const PaneWidthCssVar = "--shell-pane-width";
 const CompactPaneMaxWidthCssVar = "--shell-compact-pane-max-width";
@@ -519,6 +531,7 @@ const useStyles = makeStyles({
         flexDirection: "row",
     },
     paneCollapseButton: {
+        display: `var(${ShellPaneCollapseDisplayCssVar}, inline-flex)`,
         padding: `0 0 0 ${tokens.spacingHorizontalXS}`,
         borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
         backgroundColor: tokens.colorNeutralBackground2,
@@ -579,10 +592,10 @@ const useStyles = makeStyles({
             minHeight: 0,
         },
         [CompactHorizontalQuery]: {
-            maxWidth: `var(${CompactPaneMaxWidthCssVar})`,
+            maxWidth: `var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar}))`,
         },
         [ShortLandscapeQuery]: {
-            maxWidth: `var(${CompactPaneMaxWidthCssVar})`,
+            maxWidth: `var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar}))`,
         },
         [StackedLayoutQuery]: {
             width: "100%",
@@ -612,10 +625,10 @@ const useStyles = makeStyles({
             height: "100%",
         },
         [CompactHorizontalQuery]: {
-            width: `min(var(${PaneWidthCssVar}), var(${CompactPaneMaxWidthCssVar}))`,
+            width: `min(var(${PaneWidthCssVar}), var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar})))`,
         },
         [ShortLandscapeQuery]: {
-            width: `min(var(${PaneWidthCssVar}), var(${CompactPaneMaxWidthCssVar}))`,
+            width: `min(var(${PaneWidthCssVar}), var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar})))`,
             overflowY: "auto",
         },
         [StackedLayoutQuery]: {
@@ -883,9 +896,11 @@ const PaneHeader: FunctionComponent<{ id: string; title: string; icon?: Componen
                 </div>
             )}
             <Subtitle2Stronger className={mergeClasses(classes.paneHeaderText, !props.icon && classes.paneHeaderTextNoIcon)}>{title}</Subtitle2Stronger>
-            <DockMenu sidePaneId={id} dockOptions={dockOptions}>
-                <Button className={classes.paneHeaderButton} appearance="transparent" icon={<MoreHorizontalRegular />} />
-            </DockMenu>
+            {dockOptions.size > 0 && (
+                <DockMenu sidePaneId={id} dockOptions={dockOptions}>
+                    <Button className={classes.paneHeaderButton} appearance="transparent" icon={<MoreHorizontalRegular />} aria-label={`${title} pane options`} />
+                </DockMenu>
+            )}
         </div>
     );
 };
@@ -997,7 +1012,23 @@ const SidePaneTab: FunctionComponent<
                 description={typeof props.teachingMoment === "object" ? props.teachingMoment.description : `The "${title ?? id}" extension can be accessed here.`}
             />
             <div className={tabClass}>
-                <DockMenu openOnContext sidePaneId={id} dockOptions={dockOptions}>
+                {dockOptions.size > 0 ? (
+                    <DockMenu openOnContext sidePaneId={id} dockOptions={dockOptions}>
+                        <Tooltip content={title ?? id}>
+                            <ToolbarRadioButton
+                                ref={teachingMoment.targetRef}
+                                appearance="transparent"
+                                className={classes.tabRadioButton}
+                                aria-label={title ?? id}
+                                name="selectedTab"
+                                value={id}
+                                icon={{
+                                    children: <Icon />,
+                                }}
+                            />
+                        </Tooltip>
+                    </DockMenu>
+                ) : (
                     <Tooltip content={title ?? id}>
                         <ToolbarRadioButton
                             ref={teachingMoment.targetRef}
@@ -1011,7 +1042,7 @@ const SidePaneTab: FunctionComponent<
                             }}
                         />
                     </Tooltip>
-                </DockMenu>
+                )}
             </div>
         </>
     );
@@ -1249,7 +1280,7 @@ function usePane(
                                                     isSelected={isSelected && !collapsed}
                                                     isFirst={index === 0}
                                                     isLast={index === paneComponents.length - 1}
-                                                    dockOptions={dockOptions}
+                                                    dockOptions={entry.allowDocking === false ? new Map() : dockOptions}
                                                 />
                                             );
                                         })}
@@ -1400,7 +1431,7 @@ function usePane(
                                     id={topSelectedTab.key}
                                     title={topSelectedTab.title}
                                     icon={topPanes.length > 1 ? undefined : topSelectedTab.icon}
-                                    dockOptions={validTopDockOptions}
+                                    dockOptions={topSelectedTab.allowDocking === false ? new Map() : validTopDockOptions}
                                 />
                                 {/* Render all panes to retain their state even when they are not selected, but only display the selected pane. */}
                                 {topPanes
@@ -1445,7 +1476,7 @@ function usePane(
                                     id={bottomSelectedTab.key}
                                     title={bottomSelectedTab.title}
                                     icon={bottomPanes.length > 1 ? undefined : bottomSelectedTab.icon}
-                                    dockOptions={validBottomDockOptions}
+                                    dockOptions={bottomSelectedTab.allowDocking === false ? new Map() : validBottomDockOptions}
                                 />
                                 {/* Render all panes to retain their state even when they are not selected, but only display the selected pane. */}
                                 {bottomPanes
@@ -1506,14 +1537,14 @@ function usePane(
                                 <Collapse
                                     orientation="horizontal"
                                     visible={!collapsed}
-                                    unmountOnExit={!topPanes.some((pane) => pane.keepMounted) && !bottomPanes.some((pane) => pane.keepMounted)}
+                                    unmountOnExit={allowUndock || (!topPanes.some((pane) => pane.keepMounted) && !bottomPanes.some((pane) => pane.keepMounted))}
                                 >
                                     <div
                                         ref={composedHorizontalElementRef}
                                         className={classes.paneInnerContainer}
                                         style={
                                             {
-                                                [PaneWidthCssVar]: `clamp(${minWidth}px, calc(${defaultWidth}px + var(${paneWidthAdjustCSSVar}, 0px)), 1000px)`,
+                                                [PaneWidthCssVar]: `var(${ShellPaneWidthOverrideCssVar}, clamp(${minWidth}px, calc(${defaultWidth}px + var(${paneWidthAdjustCSSVar}, 0px)), 1000px))`,
                                             } as CSSProperties
                                         }
                                     >

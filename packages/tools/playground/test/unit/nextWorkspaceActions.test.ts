@@ -141,6 +141,33 @@ describe("Playground next workspace actions", () => {
         expect(actions.runState).toBe("running");
     });
 
+    it("publishes preparation failures and Inspector support as observable workspace state", async () => {
+        const { actions, resolverService, runService } = CreateWorkspace();
+        vi.spyOn(resolverService, "createSnapshotAsync").mockRejectedValueOnce({ phase: "resolve", message: "Dependency unavailable", file: "index.js" });
+
+        await actions.runAsync();
+
+        expect(actions.preparationErrors).toEqual([{ phase: "resolve", message: "Dependency unavailable", file: "index.js" }]);
+        expect(actions.runState).toBe("failed");
+
+        vi.spyOn(resolverService, "createSnapshotAsync").mockResolvedValueOnce({
+            runtime: "babylon-esm",
+            backend: "auto",
+            framework: { channel: "stable" },
+            entry: "index.js",
+            modules: { "index.js": "" },
+            importMap: {},
+            resolution: { policyVersion: 1, dependencies: {} },
+        });
+        await actions.runAsync();
+        expect(actions.preparationErrors).toEqual([]);
+        expect(actions.inspectorSupported).toBe(true);
+
+        await actions.stopAsync();
+        expect(actions.inspectorSupported).toBe(false);
+        expect(runService.state).toBe("stopped");
+    });
+
     it("re-enables the rendered Run button after Stop before the cancelled resolver settles", async () => {
         const { actions, documentService, resolverService, runService } = CreateWorkspace();
         const snapshot = await resolverService.createSnapshotAsync(documentService.document);

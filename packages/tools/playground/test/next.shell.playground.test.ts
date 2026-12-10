@@ -1,4 +1,4 @@
-import { type Page, test, expect } from "@playwright/test";
+import { type Locator, type Page, test, expect } from "@playwright/test";
 
 const snapshot = process.env.SNAPSHOT ? "?snapshot=" + process.env.SNAPSHOT : "";
 const nextUrl =
@@ -34,6 +34,7 @@ test.describe("Playground next workspace", () => {
         await expect(page.getByTestId("playground-next-problems-pane")).toBeAttached();
 
         await expect(page.getByRole("button", { name: "Right side pane options" })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Scene pane options" })).toHaveCount(0);
         await expect(page.getByRole("button", { name: "Hide Side Pane" })).toBeVisible();
     });
 
@@ -96,6 +97,8 @@ test.describe("Playground next workspace", () => {
         await expect(sceneButton).toHaveAttribute("aria-pressed", "true");
         await expect(workspace).toBeHidden();
         await expect(scene).toBeVisible();
+        await expect(scene).toHaveCSS("width", "320px");
+        await expect(page.getByRole("button", { name: "Hide Side Pane" })).toHaveCount(0);
         await expect(originalEditor).toBeAttached();
         await expect(originalRunner).toBeAttached();
         expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
@@ -109,26 +112,20 @@ test.describe("Playground next workspace", () => {
         await expect(originalRunner).toBeAttached();
     });
 
-    test("adds, renames, and removes document files", async ({ page }) => {
+    test("keeps Classic to one executable file and supports file actions", async ({ page }) => {
         await OpenWorkspaceAsync(page);
 
-        await page.getByRole("button", { name: "Add file" }).click();
-        const addDialog = page.getByRole("dialog", { name: "Add file" });
-        await addDialog.getByRole("textbox", { name: "File path" }).fill("helpers/math.js");
-        await addDialog.getByRole("button", { name: "Add", exact: true }).click();
-        await expect(page.getByRole("tab", { name: "helpers/math.js" })).toHaveAttribute("aria-selected", "true");
+        await expect(page.getByRole("button", { name: "Classic snippets support one executable file. Choose an ESM runtime to add modules." })).toBeDisabled();
 
         await page.getByRole("button", { name: "File actions" }).click();
         await page.getByRole("menuitem", { name: "Rename file" }).click();
         const renameDialog = page.getByRole("dialog", { name: "Rename file" });
-        await renameDialog.getByRole("textbox", { name: "File path" }).fill("helpers/vector.js");
+        await renameDialog.getByRole("textbox", { name: "File path" }).fill("scene.js");
         await renameDialog.getByRole("button", { name: "Rename" }).click();
-        await expect(page.getByRole("tab", { name: "helpers/vector.js" })).toHaveAttribute("aria-selected", "true");
+        await expect(page.getByRole("tab", { name: "scene.js" })).toHaveAttribute("aria-selected", "true");
 
         await page.getByRole("button", { name: "File actions" }).click();
-        await page.getByRole("menuitem", { name: "Remove file" }).click();
-        await expect(page.getByRole("tab", { name: "helpers/vector.js" })).toHaveCount(0);
-        await expect(page.getByRole("tab", { name: "index.js" })).toHaveAttribute("aria-selected", "true");
+        await expect(page.getByRole("menuitem", { name: "Remove file" })).toBeDisabled();
     });
 
     test("switches between Console and Problems without detaching either output", async ({ page }) => {

@@ -10,10 +10,12 @@ import { useObservableState } from "shared-ui-components/modularTool/hooks/obser
 import { type EffectiveBackend } from "../contracts/document";
 import { type IRunService } from "../contracts/services";
 import { type WorkspaceActions } from "../shell/workspaceActions";
+import { type IToastService } from "shared-ui-components/modularTool/services/toastService";
 
 type ScenePaneProps = {
     actions: WorkspaceActions;
     runService: IRunService;
+    toastService: IToastService;
 };
 
 const BackendLabels: Record<EffectiveBackend, string> = { webgl1: "WebGL 1", webgl2: "WebGL 2", webgpu: "WebGPU" };
@@ -101,7 +103,7 @@ const useStyles = makeStyles({
  * @returns The scene surface.
  */
 export const ScenePane: FunctionComponent<ScenePaneProps> = (props) => {
-    const { actions, runService } = props;
+    const { actions, runService, toastService } = props;
     const classes = useStyles();
     const rootRef = useRef<HTMLDivElement>(null);
     const runnerRef = useRef<HTMLDivElement>(null);
@@ -130,6 +132,12 @@ export const ScenePane: FunctionComponent<ScenePaneProps> = (props) => {
     }, [runService]);
 
     useEffect(() => {
+        if (runState !== "running") {
+            setInspectorVisible(false);
+        }
+    }, [runState]);
+
+    useEffect(() => {
         const ownerDocument = rootRef.current?.ownerDocument;
         if (!ownerDocument) {
             return;
@@ -144,10 +152,14 @@ export const ScenePane: FunctionComponent<ScenePaneProps> = (props) => {
         if (!root) {
             return;
         }
-        if (root.ownerDocument.fullscreenElement === root) {
-            await root.ownerDocument.exitFullscreen();
-        } else {
-            await root.requestFullscreen();
+        try {
+            if (root.ownerDocument.fullscreenElement === root) {
+                await root.ownerDocument.exitFullscreen();
+            } else {
+                await root.requestFullscreen();
+            }
+        } catch (error) {
+            toastService.showToast(`Could not change fullscreen mode: ${error instanceof Error ? error.message : String(error)}`, { intent: "error" });
         }
     };
 
@@ -182,13 +194,14 @@ export const ScenePane: FunctionComponent<ScenePaneProps> = (props) => {
                     appearance="transparent"
                     checkedIcon={WindowDevToolsRegular}
                     value={inspectorVisible}
-                    disabled={runState !== "running"}
+                    disabled={runState !== "running" || !actions.inspectorSupported}
                     onChange={(visible) => void toggleInspectorAsync(visible)}
                 />
                 <Button
                     title={fullscreen ? "Exit scene fullscreen" : "Enter scene fullscreen"}
                     appearance="transparent"
                     icon={fullscreen ? FullScreenMinimizeRegular : FullScreenMaximizeRegular}
+                    disabled={!rootRef.current?.ownerDocument.fullscreenEnabled}
                     onClick={() => void toggleFullscreenAsync()}
                 />
             </div>

@@ -54,6 +54,8 @@ const useStyles = makeStyles({
     app: {
         colorScheme: "light dark",
         flexGrow: 1,
+        minWidth: 0,
+        width: "100%",
         display: "flex",
         flexDirection: "column",
         backgroundColor: tokens.colorTransparentBackground,

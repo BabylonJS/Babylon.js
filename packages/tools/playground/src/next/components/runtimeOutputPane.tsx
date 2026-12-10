@@ -7,10 +7,12 @@ import { Button } from "shared-ui-components/fluent/primitives/button";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 
 import { type IEditorDiagnostic, type IEditorService, type IRunService } from "../contracts/services";
+import { type WorkspaceActions } from "../shell/workspaceActions";
 
 type RuntimeOutputPaneProps = {
     editorService: IEditorService;
     runService: IRunService;
+    actions: WorkspaceActions;
     mode: "console" | "problems";
 };
 
@@ -108,7 +110,7 @@ const DiagnosticIcon: FunctionComponent<{ diagnostic: IEditorDiagnostic }> = (pr
  * @returns A keep-mounted shell pane.
  */
 export const RuntimeOutputPane: FunctionComponent<RuntimeOutputPaneProps> = (props) => {
-    const { editorService, runService, mode } = props;
+    const { actions, editorService, runService, mode } = props;
     const classes = useStyles();
     const consoleEntries = useObservableState(
         useCallback(() => runService.console, [runService]),
@@ -119,7 +121,8 @@ export const RuntimeOutputPane: FunctionComponent<RuntimeOutputPaneProps> = (pro
         editorService.onDiagnosticsChanged
     );
     const runErrors = useObservableState(
-        useCallback(() => runService.errors, [runService]),
+        useCallback(() => [...actions.preparationErrors, ...runService.errors], [actions, runService]),
+        actions.onChanged,
         runService.onChanged
     );
     const problemCount = editorDiagnostics.length + runErrors.length;

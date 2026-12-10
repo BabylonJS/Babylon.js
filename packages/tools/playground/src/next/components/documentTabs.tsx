@@ -75,6 +75,7 @@ export const DocumentTabs: FunctionComponent<DocumentTabsProps> = (props) => {
     const [operation, setOperation] = useState<"add" | "rename">();
     const [fileName, setFileName] = useState("");
     const [error, setError] = useState<string>();
+    const canAddFile = documentService.document.runtime !== "classic";
 
     const openOperation = (nextOperation: "add" | "rename") => {
         setFileName(nextOperation === "rename" ? (activeFile ?? "") : documentService.document.language === "TS" ? "module.ts" : "module.js");
@@ -123,7 +124,13 @@ export const DocumentTabs: FunctionComponent<DocumentTabsProps> = (props) => {
                     );
                 })}
             </TabList>
-            <Button appearance="transparent" icon={AddRegular} title="Add file" onClick={() => openOperation("add")} />
+            <Button
+                appearance="transparent"
+                icon={AddRegular}
+                title={canAddFile ? "Add file" : "Classic snippets support one executable file. Choose an ESM runtime to add modules."}
+                disabled={!canAddFile}
+                onClick={() => openOperation("add")}
+            />
             <Menu>
                 <MenuTrigger disableButtonEnhancement>
                     <Button appearance="transparent" icon={MoreHorizontalRegular} title="File actions" />
