@@ -288,6 +288,23 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
 
     /** @internal */
     protected _gammaSpace = true;
+    private _initializeGammaSpace = true;
+
+    /**
+     * Gets the effective gamma setting without initializing shared internal texture state.
+     * @internal
+     */
+    public get _effectiveGammaSpace(): boolean {
+        // Read through the public getter so subclasses can report their own color space.
+        const initialize = this._initializeGammaSpace;
+        this._initializeGammaSpace = false;
+        try {
+            return this.gammaSpace;
+        } finally {
+            this._initializeGammaSpace = initialize;
+        }
+    }
+
     /**
      * Define if the texture contains data in gamma space (most of the png/jpg aside bump).
      * HDR texture are usually stored in linear space.
@@ -295,15 +312,10 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
      */
     @serialize()
     public get gammaSpace(): boolean {
-        if (!this._texture) {
-            return this._gammaSpace;
-        } else {
-            if (this._texture._gammaSpace === null) {
-                this._texture._gammaSpace = this._gammaSpace;
-            }
+        if (this._texture && this._texture._gammaSpace === null && this._initializeGammaSpace) {
+            this._texture._gammaSpace = this._gammaSpace;
         }
-
-        return this._texture._gammaSpace && !this._texture._useSRGBBuffer;
+        return (this._texture?._gammaSpace ?? this._gammaSpace) && !this._texture?._useSRGBBuffer;
     }
 
     public set gammaSpace(gamma: boolean) {
@@ -719,10 +731,10 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
     }
 
     /**
-     * Reads the pixels stored in the webgl texture and returns them as an ArrayBuffer.
-     * This will returns an RGBA array buffer containing either in values (0-255) or
-     * float values (0-1) depending of the underlying buffer type.
-     * Note that you can use {@link GetTextureDataAsync} instead, which will also support reading from a compressed texture (by rendering it to an intermediate RGBA texture and retrieving the bytes from it).
+     * Reads the pixels in a texture region. On WebGPU, compressed textures decode to RGBA in a Uint8Array,
+     * or a Float32Array for signed normalized and HDR formats. Sampling an sRGB texture converts its RGB channels to linear values.
+     * With noDataConversion, compressed WebGPU textures return the tightly packed bytes of every block intersecting the texel rectangle.
+     * {@link GetTextureDataAsync} also supports compressed textures by rendering them to an intermediate RGBA texture.
      * @param faceIndex defines the face of the texture to read (in case of cube texture)
      * @param level defines the LOD level of the texture to read (in case of Mip Maps)
      * @param buffer defines a user defined buffer to fill with data (can be null)
@@ -730,8 +742,8 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
      * @param noDataConversion false to convert the data to Uint8Array (if texture type is UNSIGNED_BYTE) or to Float32Array (if texture type is anything but UNSIGNED_BYTE). If true, the type of the generated buffer (if buffer==null) will depend on the type of the texture
      * @param x defines the region x coordinates to start reading from (default to 0)
      * @param y defines the region y coordinates to start reading from (default to 0)
-     * @param width defines the region width to read from (default to the texture size at level)
-     * @param height defines the region width to read from (default to the texture size at level)
+     * @param width defines the region width to read (defaults to the mip width, or the remaining width from x for compressed WebGPU textures)
+     * @param height defines the region height to read (defaults to the mip height, or the remaining height from y for compressed WebGPU textures)
      * @returns The Array buffer promise containing the pixels data.
      */
     public readPixels(
@@ -758,14 +770,19 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
         let maxWidth = size.width;
         let maxHeight = size.height;
         if (level !== 0) {
-            maxWidth = maxWidth / Math.pow(2, level);
-            maxHeight = maxHeight / Math.pow(2, level);
-            maxWidth = Math.round(maxWidth);
-            maxHeight = Math.round(maxHeight);
+            const divisor = 2 ** level;
+            maxWidth = Math.max(1, Math.floor(maxWidth / divisor));
+            maxHeight = Math.max(1, Math.floor(maxHeight / divisor));
         }
 
-        width = Math.min(maxWidth, width);
-        height = Math.min(maxHeight, height);
+        if (this._texture._hardwareTexture?.isCompressed) {
+            // Preserve explicit sizes so the backend can validate them before rounding the region to blocks.
+            width = width === Number.MAX_VALUE ? maxWidth - x : width;
+            height = height === Number.MAX_VALUE ? maxHeight - y : height;
+        } else {
+            width = Math.min(maxWidth, width);
+            height = Math.min(maxHeight, height);
+        }
 
         try {
             if (this._texture.isCube || this._texture.is2DArray) {
@@ -796,11 +813,9 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
         }
 
         if (level != 0) {
-            width = width / Math.pow(2, level);
-            height = height / Math.pow(2, level);
-
-            width = Math.round(width);
-            height = Math.round(height);
+            const divisor = 2 ** level;
+            width = Math.max(1, Math.floor(width / divisor));
+            height = Math.max(1, Math.floor(height / divisor));
         }
 
         try {

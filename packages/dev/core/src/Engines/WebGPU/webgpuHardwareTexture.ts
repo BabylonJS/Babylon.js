@@ -87,6 +87,18 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
         this.viewForWriting = null;
     }
 
+    public get isCompressed(): boolean {
+        return WebGPUTextureHelper.IsCompressedFormat(this.format);
+    }
+
+    public get mipLevelCount(): number | undefined {
+        return this._webgpuTexture?.mipLevelCount;
+    }
+
+    public get readPixelsInLinearSpace(): boolean {
+        return this.isCompressed && this.format.endsWith("-srgb");
+    }
+
     public set(hardwareTexture: GPUTexture): void {
         this._webgpuTexture = hardwareTexture;
         this._mipmapGenRenderPassDescr = [];

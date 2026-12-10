@@ -277,12 +277,13 @@ export async function CreateEnvTextureAsync(texture: BaseTexture, options: Creat
         }
     }
 
-    // sphericalPolynomial is lazy loaded so simply accessing it should trigger the computation.
-    // eslint-disable-next-line @typescript-eslint/no-unused-expressions
-    texture.sphericalPolynomial;
-
-    // Lets keep track of the polynomial promise so we can wait for it to be ready before generating the pixels.
-    const sphericalPolynomialPromise = texture.getInternalTexture()?._sphericalPolynomialPromise;
+    // Start the lazy computation before encoding the specular faces.
+    const sphericalPolynomial = texture.sphericalPolynomial;
+    const sphericalPolynomialPromise = internalTexture._sphericalPolynomialPromise;
+    if (!sphericalPolynomial && internalTexture._sphericalPolynomialComputed && sphericalPolynomialPromise) {
+        // An earlier readback already failed. Report its error before encoding any faces.
+        await sphericalPolynomialPromise;
+    }
 
     const cubeWidth = internalTexture.width;
     const hostingScene = new Scene(engine);
@@ -321,9 +322,15 @@ export async function CreateEnvTextureAsync(texture: BaseTexture, options: Creat
     // We can delete the hosting scene keeping track of all the creation objects
     hostingScene.dispose();
 
-    // Ensure completion of the polynomial creation promise.
-    if (sphericalPolynomialPromise) {
-        await sphericalPolynomialPromise;
+    // An explicitly assigned polynomial can supersede the readback during encoding.
+    if (!texture.sphericalPolynomial && internalTexture._sphericalPolynomialPromise) {
+        try {
+            await internalTexture._sphericalPolynomialPromise;
+        } catch (error) {
+            if (!internalTexture._sphericalPolynomial) {
+                throw error;
+            }
+        }
     }
 
     // Creates the json header for the env texture
@@ -442,16 +449,19 @@ async function _GetTextureEncodedDataAsync(
     imageType: string,
     imageQuality?: number
 ) {
+    const readPixelsInLinearSpace = texture.getInternalTexture()?._hardwareTexture?.readPixelsInLinearSpace;
+    const gammaSpace = texture._effectiveGammaSpace;
     let faceData = await texture.readPixels(face, i, undefined, false);
     if (faceData && faceData.byteLength === (faceData as Uint8Array).length) {
         const faceDataFloat = new Float32Array(faceData.byteLength * 4);
         for (let i = 0; i < faceData.byteLength; i++) {
             faceDataFloat[i] = (faceData as Uint8Array)[i] / 255;
-            // Gamma to linear
-            faceDataFloat[i] = Math.pow(faceDataFloat[i], 2.2);
+            if (!readPixelsInLinearSpace) {
+                faceDataFloat[i] = Math.pow(faceDataFloat[i], 2.2);
+            }
         }
         faceData = faceDataFloat;
-    } else if (faceData && texture.gammaSpace) {
+    } else if (faceData && gammaSpace && !readPixelsInLinearSpace) {
         const floatData = faceData as Float32Array;
         for (let i = 0; i < floatData.length; i++) {
             // Gamma to linear
