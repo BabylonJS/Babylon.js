@@ -180,6 +180,15 @@ describe("Arc2", () => {
         const e = 2 ** -60;
         const points = new Path2(0, 0).addArcTo(-e, 1, -3 * e, 2, 2).getPoints();
         expect(points[1].y).toBeGreaterThan(0.5);
-        expect(points[2].y).toBeGreaterThan(1.5);
+        // The last sample is the end point, not just somewhere past the middle
+        expect(points[2].x).toBeCloseTo(-3 * e, 10);
+        expect(points[2].y).toBeCloseTo(2, 10);
+    });
+
+    it("keeps a tiny sweep that the degree conversion would round away", () => {
+        // The end angles differ by 4.4e-16 radians, but both round to the same value in degrees
+        const arc = new Arc2(new Vector2(0, 0), new Vector2(-0.23123270897015352, 0.9728984707061289), new Vector2(-0.4624654179403068, 1.9457969414122578));
+        expect(arc.angle.radians()).toBeGreaterThan(0);
+        expect(arc.angle.radians()).toBeLessThan(1e-14);
     });
 });
