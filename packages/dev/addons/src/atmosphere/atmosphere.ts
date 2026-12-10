@@ -79,6 +79,7 @@ export class Atmosphere implements IDisposable {
     private _lightRadianceAtCamera = new Vector3();
     private _linearLightColor = new Color3();
     private _originHeight: number;
+    private _isWorldOriginAtPlanetCenterInFloatingOriginMode: boolean;
     private _applyApproximateTransmittance: boolean;
     private _exposure: number;
     private _atmosphereUniformBufferAsArray: UniformBuffer[] = [];
@@ -501,6 +502,18 @@ export class Atmosphere implements IDisposable {
     }
 
     /**
+     * Whether floating-origin mode interprets the world origin as the planet center.
+     * When false, the world origin is treated as being on the planet surface (+Y up).
+     */
+    public get isWorldOriginAtPlanetCenterInFloatingOriginMode(): boolean {
+        return this._isWorldOriginAtPlanetCenterInFloatingOriginMode;
+    }
+
+    public set isWorldOriginAtPlanetCenterInFloatingOriginMode(value: boolean) {
+        this._isWorldOriginAtPlanetCenterInFloatingOriginMode = value;
+    }
+
+    /**
      * When atmospheric scattering is applied to surfaces, if this value is set to true,
      * a grayscale approximation of the transmittance is used to dim surfaces.
      *
@@ -707,6 +720,7 @@ export class Atmosphere implements IDisposable {
         this._isSkyViewLutEnabled = options?.isSkyViewLutEnabled ?? true;
         this._isAerialPerspectiveLutEnabled = options?.isAerialPerspectiveLutEnabled ?? true;
         this._originHeight = options?.originHeight ?? 0;
+        this._isWorldOriginAtPlanetCenterInFloatingOriginMode = options?.isWorldOriginAtPlanetCenterInFloatingOriginMode ?? true;
         this._additionalDiffuseSkyIrradianceColor = options?.additionalDiffuseSkyIrradianceColor
             ? new Color3().copyFrom(options.additionalDiffuseSkyIrradianceColor)
             : new Color3(163 / 255.0, 199 / 255.0, 1.0);
@@ -1315,7 +1329,15 @@ export class Atmosphere implements IDisposable {
 
         const properties = this._physicalProperties;
         const cameraAtmosphereVariables = this._cameraAtmosphereVariables;
-        cameraAtmosphereVariables.update(camera, properties.planetRadius, properties.planetRadiusWithOffset, properties.atmosphereRadius, directionToLight, this.originHeight);
+        cameraAtmosphereVariables.update(
+            camera,
+            properties.planetRadius,
+            properties.planetRadiusWithOffset,
+            properties.atmosphereRadius,
+            directionToLight,
+            this.originHeight,
+            this._isWorldOriginAtPlanetCenterInFloatingOriginMode
+        );
 
         this._transmittanceLut!.updateLightParameters(light, cameraAtmosphereVariables.clampedCameraRadius, cameraAtmosphereVariables.cameraGeocentricNormal);
         this._linearLightColor.copyFrom(light.diffuse);
