@@ -224,7 +224,10 @@ describe("Path2.isPointInside", () => {
         // Left edge (0,0)->(w,h): both products are near 2^1099 and overflow to Infinity
         const w = 2 ** 100;
         const h = 2 ** 1000;
-        const tri = new Path2(0, 0).addLineTo(w, h).addLineTo(2 * w, 0).close();
+        const tri = new Path2(0, 0)
+            .addLineTo(w, h)
+            .addLineTo(2 * w, 0)
+            .close();
         expect(tri.isPointInside(new Vector2(w / 2, h / 2))).toBe(true); // on the left edge
         expect(tri.isPointInside(new Vector2(w / 4, h / 2))).toBe(false);
         expect(tri.isPointInside(new Vector2(w, h / 2))).toBe(true);
