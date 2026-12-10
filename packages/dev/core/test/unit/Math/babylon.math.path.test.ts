@@ -83,6 +83,83 @@ describe("BezierCurveEase", () => {
     });
 });
 
+describe("Path3D interpolated frames", () => {
+    it.each([0.5, 1])("uses the vertex frame at position %s", (position) => {
+        const path = new Path3D([Vector3.Zero(), new Vector3(2, 0, 0), new Vector3(2, 2, 0)]);
+        expect(Vector3.Distance(path.getTangentAt(position, true), path.getTangentAt(position))).toBeLessThan(1e-6);
+        expect(Vector3.Distance(path.getNormalAt(position, true), path.getNormalAt(position))).toBeLessThan(1e-6);
+        expect(Vector3.Distance(path.getBinormalAt(position, true), path.getBinormalAt(position))).toBeLessThan(1e-6);
+        expect(Vector3.Distance(path.getTangentAt(position - 1e-8, true), path.getTangentAt(position, true))).toBeLessThan(1e-6);
+    });
+
+    it("keeps an orthonormal frame at a repeated endpoint", () => {
+        const path = new Path3D([Vector3.Zero(), new Vector3(2, 0, 0), new Vector3(2, 0, 0)]);
+        const tangent = path.getTangentAt(1, true);
+        const normal = path.getNormalAt(1, true);
+        const binormal = path.getBinormalAt(1, true);
+
+        for (const axis of [tangent, normal, binormal]) {
+            expect(axis.length()).toBeCloseTo(1, 6);
+        }
+        expect(Vector3.Dot(tangent, normal)).toBeCloseTo(0, 6);
+        expect(Vector3.Dot(tangent, binormal)).toBeCloseTo(0, 6);
+        expect(Vector3.Dot(normal, binormal)).toBeCloseTo(0, 6);
+        expect(Vector3.Distance(tangent, path.getTangentAt(1 - 1e-8, true))).toBeLessThan(1e-6);
+        expect(Vector3.Distance(normal, path.getNormalAt(1 - 1e-8, true))).toBeLessThan(1e-6);
+        expect(Vector3.Distance(binormal, path.getBinormalAt(1 - 1e-8, true))).toBeLessThan(1e-6);
+    });
+
+    it.each([1 - 1e-8, 1])("follows a raw return leg at position %s", (position) => {
+        const path = new Path3D([Vector3.Zero(), new Vector3(2, 0, 0), Vector3.Zero()], null, true);
+        const tangent = path.getTangentAt(position, true);
+        const normal = path.getNormalAt(position, true);
+        const binormal = path.getBinormalAt(position, true);
+
+        expect(Vector3.Distance(tangent, new Vector3(-1, 0, 0))).toBeLessThan(1e-6);
+        expect(normal.length()).toBeCloseTo(1, 6);
+        expect(binormal.length()).toBeCloseTo(1, 6);
+        expect(Vector3.Distance(Vector3.Cross(tangent, normal), binormal)).toBeLessThan(1e-6);
+    });
+
+    it("refreshes a repeated endpoint's fallback when updating the curve", () => {
+        const original = [Vector3.Zero(), new Vector3(2, 0, 0), new Vector3(2, 1, 0), new Vector3(2, 1, 0), new Vector3(2, 1, 0)];
+        const path = new Path3D(original, null, false, true);
+        expect(Vector3.Distance(path.getTangentAt(1, true), Vector3.Up())).toBeLessThan(1e-6);
+
+        const changed = [Vector3.Zero(), new Vector3(2, 0, 0), new Vector3(2, 0, 0), new Vector3(2, 0, 0), new Vector3(2, 0, 0)];
+        path.update(changed, null, true);
+        expect(Vector3.Distance(path.getTangentAt(1, true), Vector3.Right())).toBeLessThan(1e-6);
+    });
+
+    it("recovers a raw frame when the initial normal parallels the tangent", () => {
+        const path = new Path3D([Vector3.Zero(), new Vector3(2, 0, 0), Vector3.Zero(), new Vector3(0, 0, 2)], null, true);
+        const tangent = path.getTangentAt(1, true);
+        const normal = path.getNormalAt(1, true);
+        const binormal = path.getBinormalAt(1, true);
+
+        expect(Vector3.Distance(tangent, Vector3.Forward())).toBeLessThan(1e-6);
+        expect(normal.length()).toBeCloseTo(1, 6);
+        expect(binormal.length()).toBeCloseTo(1, 6);
+        expect(Vector3.Distance(Vector3.Cross(tangent, normal), binormal)).toBeLessThan(1e-6);
+    });
+
+    it("uses the identity frame for the endpoint of an empty path", () => {
+        const path = new Path3D([]);
+        expect(path.getPreviousPointIndexAt(1)).toBe(-1);
+        expect(path.getPreviousPointIndexAt(1)).toBe(-1);
+        expect(path.getTangentAt(1, true).asArray()).toEqual(Vector3.Forward().asArray());
+        expect(path.getNormalAt(1, true).asArray()).toEqual(Vector3.Right().asArray());
+        expect(path.getBinormalAt(1, true).asArray()).toEqual(Vector3.Up().asArray());
+    });
+
+    it("keeps a cached endpoint's frame after its point object is replaced", () => {
+        const path = new Path3D([Vector3.Zero(), new Vector3(2, 0, 0)]);
+        const endpoint = path.getPointAt(1);
+        path.getPoints()[1] = endpoint.clone();
+        expect(Vector3.Distance(path.getTangentAt(1, true), path.getTangentAt(1))).toBeLessThan(1e-6);
+    });
+});
+
 describe("Path3D.slice", () => {
     it.each([
         { end: 0.5, x: [0, 2] },

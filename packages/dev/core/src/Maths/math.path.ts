@@ -1,6 +1,6 @@
 import { type DeepImmutable, type Nullable } from "../types";
 import { Clamp, WithinEpsilon } from "./math.scalar.functions";
-import { Vector2, Vector3, Quaternion, Matrix, type Vector4 } from "./math.vector.pure";
+import { Vector2, Vector3, Quaternion, Matrix, TmpVectors, type Vector4 } from "./math.vector.pure";
 import { Epsilon } from "./math.constants";
 
 /**
@@ -584,6 +584,7 @@ export class Path3D {
     private _tangents = new Array<Vector3>();
     private _normals = new Array<Vector3>();
     private _binormals = new Array<Vector3>();
+    private readonly _interpolationTangentIndices: number[] = [];
     private _raw: boolean;
     private _alignTangentsWithPath: boolean;
 
@@ -595,6 +596,7 @@ export class Path3D {
 
         position: 0,
         subPosition: 0,
+        isVertex: true,
 
         interpolateReady: false,
         interpolationMatrix: Matrix.Identity(),
@@ -845,6 +847,8 @@ export class Path3D {
         if (!this._raw) {
             this._tangents[0].normalize();
         }
+        let lastTangentIndex = this._tangents[0].lengthSquared() > 0 ? 0 : -1;
+        this._interpolationTangentIndices[0] = lastTangentIndex;
         this._tangents[l - 1] = this._curve[l - 1].subtract(this._curve[l - 2]);
         if (!this._raw) {
             this._tangents[l - 1].normalize();
@@ -884,6 +888,10 @@ export class Path3D {
             // normals and binormals
             // http://www.cs.cmu.edu/afs/andrew/scs/cs/15-462/web/old/asst2camera.html
             curTang = this._tangents[i];
+            if (curTang.lengthSquared() > 0) {
+                lastTangentIndex = i;
+            }
+            this._interpolationTangentIndices[i] = lastTangentIndex;
             prevBinor = this._binormals[i - 1];
             this._normals[i] = Vector3.Cross(prevBinor, curTang);
             if (!this._raw) {
@@ -967,7 +975,7 @@ export class Path3D {
     private _updatePointAtData(position: number, interpolateTNB: boolean = false) {
         // set an id for caching the result
         if (this._pointAtData.id === position) {
-            if (!this._pointAtData.interpolateReady) {
+            if (interpolateTNB && !this._pointAtData.interpolateReady) {
                 this._updateInterpolationMatrix();
             }
             return this._pointAtData;
@@ -978,9 +986,9 @@ export class Path3D {
 
         // clamp position between 0.0 and 1.0
         if (position <= 0.0) {
-            return this._setPointAtData(0.0, 0.0, curvePoints[0], 0, interpolateTNB);
+            return this._setPointAtData(0.0, 0.0, curvePoints[0], 0, true, interpolateTNB);
         } else if (position >= 1.0) {
-            return this._setPointAtData(1.0, 1.0, curvePoints[curvePoints.length - 1], curvePoints.length - 1, interpolateTNB);
+            return this._setPointAtData(1.0, 1.0, curvePoints[curvePoints.length - 1], curvePoints.length - 1, true, interpolateTNB);
         }
 
         let previousPoint: Vector3 = curvePoints[0];
@@ -993,13 +1001,13 @@ export class Path3D {
             const distance = Vector3.Distance(previousPoint, currentPoint);
             currentLength += distance;
             if (currentLength === targetLength) {
-                return this._setPointAtData(position, 1.0, currentPoint, i, interpolateTNB);
+                return this._setPointAtData(position, 1.0, currentPoint, i, true, interpolateTNB);
             } else if (currentLength > targetLength) {
                 const toLength = currentLength - targetLength;
                 const diff = toLength / distance;
                 const dir = previousPoint.subtract(currentPoint);
                 const point = currentPoint.add(dir.scaleInPlace(diff));
-                return this._setPointAtData(position, 1 - diff, point, i - 1, interpolateTNB);
+                return this._setPointAtData(position, 1 - diff, point, i - 1, false, interpolateTNB);
             }
             previousPoint = currentPoint;
         }
@@ -1012,15 +1020,17 @@ export class Path3D {
      * @param subPosition
      * @param point the interpolated point
      * @param parentIndex the index of an existing curve point that is on, or else positionally the first behind, the interpolated point
+     * @param isVertex whether the sample is at an existing curve point
      * @param interpolateTNB whether to compute the interpolated tangent, normal and binormal
      * @returns the (updated) point at data
      */
-    private _setPointAtData(position: number, subPosition: number, point: Vector3, parentIndex: number, interpolateTNB: boolean) {
+    private _setPointAtData(position: number, subPosition: number, point: Vector3, parentIndex: number, isVertex: boolean, interpolateTNB: boolean) {
         this._pointAtData.point = point;
         this._pointAtData.position = position;
         this._pointAtData.subPosition = subPosition;
         this._pointAtData.previousPointArrayIndex = parentIndex;
-        this._pointAtData.interpolateReady = interpolateTNB;
+        this._pointAtData.isVertex = isVertex;
+        this._pointAtData.interpolateReady = false;
 
         if (interpolateTNB) {
             this._updateInterpolationMatrix();
@@ -1032,26 +1042,40 @@ export class Path3D {
      * Updates the point at interpolation matrix for the tangents, normals and binormals
      */
     private _updateInterpolationMatrix() {
-        this._pointAtData.interpolationMatrix = Matrix.Identity();
-        const parentIndex = this._pointAtData.previousPointArrayIndex;
-
-        if (parentIndex !== this._tangents.length - 1) {
-            const index = parentIndex + 1;
-
-            const tangentFrom = this._tangents[parentIndex].clone();
-            const normalFrom = this._normals[parentIndex].clone();
-            const binormalFrom = this._binormals[parentIndex].clone();
-
-            const tangentTo = this._tangents[index].clone();
-            const normalTo = this._normals[index].clone();
-            const binormalTo = this._binormals[index].clone();
-
-            const quatFrom = Quaternion.RotationQuaternionFromAxis(normalFrom, binormalFrom, tangentFrom);
-            const quatTo = Quaternion.RotationQuaternionFromAxis(normalTo, binormalTo, tangentTo);
-            const quatAt = Quaternion.Slerp(quatFrom, quatTo, this._pointAtData.subPosition);
-
-            quatAt.toRotationMatrix(this._pointAtData.interpolationMatrix);
+        const { previousPointArrayIndex: index, subPosition, isVertex, interpolationMatrix } = this._pointAtData;
+        const from = TmpVectors.Quaternion[0];
+        this._getFrameRotationToRef(index, from);
+        if (!isVertex) {
+            const to = TmpVectors.Quaternion[1];
+            this._getFrameRotationToRef(index + 1, to);
+            Quaternion.SlerpToRef(from, to, subPosition, from);
         }
+        from.toRotationMatrix(interpolationMatrix);
+        this._pointAtData.interpolateReady = true;
+    }
+
+    private _getFrameRotationToRef(index: number, result: Quaternion): void {
+        const tangentIndex = this._interpolationTangentIndices[index] ?? -1;
+        if (tangentIndex === -1) {
+            result.set(0, 0, 0, 1);
+            return;
+        }
+
+        const tangent = this._tangents[tangentIndex];
+        let normal = this._normals[tangentIndex];
+        let binormal = this._binormals[tangentIndex];
+        if (normal.lengthSquared() === 0 || binormal.lengthSquared() === 0) {
+            // A raw reversal can lose both transverse axes while retaining its direction.
+            binormal = TmpVectors.Vector3[0];
+            Vector3.CrossToRef(tangent, this._normals[0], binormal);
+            if (binormal.lengthSquared() === 0) {
+                const reference = Math.abs(tangent.y) < 0.9 * tangent.length() ? Vector3.UpReadOnly : Vector3.RightReadOnly;
+                Vector3.CrossToRef(tangent, reference, binormal);
+            }
+            normal = TmpVectors.Vector3[1];
+            Vector3.CrossToRef(binormal, tangent, normal);
+        }
+        Quaternion.RotationQuaternionFromAxisToRef(normal, binormal, tangent, result);
     }
 }
 
