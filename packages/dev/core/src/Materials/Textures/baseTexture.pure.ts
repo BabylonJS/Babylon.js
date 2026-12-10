@@ -288,13 +288,21 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
 
     /** @internal */
     protected _gammaSpace = true;
+    private _initializeGammaSpace = true;
 
     /**
      * Gets the effective gamma setting without initializing shared internal texture state.
      * @internal
      */
     public get _effectiveGammaSpace(): boolean {
-        return (this._texture?._gammaSpace ?? this._gammaSpace) && !this._texture?._useSRGBBuffer;
+        // Read through the public getter so subclasses can report their own color space.
+        const initialize = this._initializeGammaSpace;
+        this._initializeGammaSpace = false;
+        try {
+            return this.gammaSpace;
+        } finally {
+            this._initializeGammaSpace = initialize;
+        }
     }
 
     /**
@@ -304,10 +312,10 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
      */
     @serialize()
     public get gammaSpace(): boolean {
-        if (this._texture && this._texture._gammaSpace === null) {
+        if (this._texture && this._texture._gammaSpace === null && this._initializeGammaSpace) {
             this._texture._gammaSpace = this._gammaSpace;
         }
-        return this._effectiveGammaSpace;
+        return (this._texture?._gammaSpace ?? this._gammaSpace) && !this._texture?._useSRGBBuffer;
     }
 
     public set gammaSpace(gamma: boolean) {

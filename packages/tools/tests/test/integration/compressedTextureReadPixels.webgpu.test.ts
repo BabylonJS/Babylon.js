@@ -407,3 +407,58 @@ test("exporting byte faces leaves shared cube gamma metadata unset", async ({ pa
     });
     expect(gamma).toEqual({ before: null, after: null, byteFace: true });
 });
+
+test("preserves a float cube's overridden gammaSpace getter during environment export", async ({ page }) => {
+    const { baseUrl } = getGlobalConfig();
+    await page.goto(baseUrl + "/empty.html");
+    await page.waitForFunction(() => window.BABYLON?.Tools);
+    const supported = await page.evaluate(async () => !!(await navigator.gpu?.requestAdapter()));
+    test.skip(!supported, "Requires WebGPU");
+    await page.evaluate(evaluateInitEngineForVisualization, {
+        engineName: "webgpu",
+        useLargeWorldRendering: false,
+        useReverseDepthBuffer: "false",
+        useNonCompatibilityMode: "false",
+        baseUrl,
+    });
+    const result = await page.evaluate(async () => {
+        const engine = window.engine as import("core/Engines/webgpuEngine").WebGPUEngine;
+        const scene = new window.BABYLON.Scene(engine);
+        const device = engine._device;
+        const gpu = device.createTexture({
+            size: [2, 2, 6],
+            mipLevelCount: 2,
+            format: "rgba32float",
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+        });
+        for (let face = 0; face < 6; face++) {
+            device.queue.writeTexture({ texture: gpu, mipLevel: 1, origin: [0, 0, face] }, new Float32Array([0.5, 0, 0, 1]), {}, [1, 1]);
+        }
+        const internal = engine.wrapWebGPUTexture(gpu);
+        internal.isCube = true;
+        internal.generateMipMaps = true;
+        class LinearTexture extends window.BABYLON.BaseTexture {
+            public override get gammaSpace() {
+                return false;
+            }
+        }
+        const texture = new LinearTexture(engine, internal);
+        texture.sphericalPolynomial = new window.BABYLON.SphericalPolynomial();
+        let url: string | undefined;
+        try {
+            const file = await window.BABYLON.EnvironmentTextureTools.CreateEnvTextureAsync(texture, { imageType: "image/png" });
+            url = URL.createObjectURL(new Blob([file]));
+            const reloaded = await new Promise<InstanceType<typeof window.BABYLON.CubeTexture>>((resolve, reject) => {
+                const cube = new window.BABYLON.CubeTexture(url!, scene, { forcedExtension: ".env", prefiltered: true, onLoad: () => resolve(cube), onError: reject });
+            });
+            return ((await reloaded.readPixels(0, 1)) as Float32Array)[0];
+        } finally {
+            texture.dispose();
+            scene.dispose();
+            if (url) {
+                URL.revokeObjectURL(url);
+            }
+        }
+    });
+    expect(result).toBeCloseTo(0.5, 2);
+});
