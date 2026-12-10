@@ -98,6 +98,29 @@ export function MakeWorkspaceActions(
         }
     };
 
+    const persistAsync = async (saveAs: boolean) => {
+        if (!actions.canSave) {
+            return;
+        }
+        isSaving = true;
+        onChanged.notifyObservers();
+        try {
+            if (saveAs || (documentService.origin.kind === "snippet" && documentService.origin.legacyFormat)) {
+                await documentService.forkAsync();
+            } else {
+                await documentService.saveAsync();
+            }
+            if (!disposed) {
+                updateHash();
+            }
+        } catch (error) {
+            reportError("Could not save the snippet", error);
+        } finally {
+            isSaving = false;
+            onChanged.notifyObservers();
+        }
+    };
+
     const actions = {
         onChanged,
         availability,
@@ -181,28 +204,8 @@ export function MakeWorkspaceActions(
                 onChanged.notifyObservers();
             }
         },
-        saveAsync: async () => {
-            if (!actions.canSave) {
-                return;
-            }
-            isSaving = true;
-            onChanged.notifyObservers();
-            try {
-                if (documentService.origin.kind === "snippet" && documentService.origin.legacyFormat) {
-                    await documentService.forkAsync();
-                } else {
-                    await documentService.saveAsync();
-                }
-                if (!disposed) {
-                    updateHash();
-                }
-            } catch (error) {
-                reportError("Could not save the snippet", error);
-            } finally {
-                isSaving = false;
-                onChanged.notifyObservers();
-            }
-        },
+        saveAsync: async () => await persistAsync(false),
+        saveAsAsync: async () => await persistAsync(true),
         openSnippetAsync: async (reference: string, discardUnpersisted = false) => {
             if (!actions.canChangeDocument) {
                 return;

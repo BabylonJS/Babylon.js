@@ -1,4 +1,12 @@
-import { FetchSnippet, ParseBabylonLiteSnippetResponse, ParsePlaygroundSourceResponse, ParsePlaygroundDocumentResponse, type ISnippetServerResponse } from "@tools/snippet-loader";
+import {
+    BuildPlaygroundDocumentEnvelope,
+    DEFAULT_SNIPPET_URL,
+    FetchSnippet,
+    ParseBabylonLiteSnippetResponse,
+    ParsePlaygroundSourceResponse,
+    ParsePlaygroundDocumentResponse,
+    type ISnippetServerResponse,
+} from "@tools/snippet-loader";
 import { type IDisposable } from "core/index";
 import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
@@ -23,8 +31,30 @@ interface IDocumentServiceOptions {
     ownerWindow?: Window;
     reportError?: (error: unknown) => void;
     fetchSnippet?: (id: string) => Promise<ISnippetServerResponse>;
-    // No writer is installed in production until V3 readers have shipped.
     writeV3?: (document: DeepReadonly<IPlaygroundDocument>, metadata: Readonly<IDocumentMetadata>, id?: string) => Promise<ISaveResult>;
+}
+
+async function WriteDocumentAsync(document: DeepReadonly<IPlaygroundDocument>, metadata: Readonly<IDocumentMetadata>, id?: string): Promise<ISaveResult> {
+    const url = id ? `${DEFAULT_SNIPPET_URL}/${encodeURIComponent(id)}` : DEFAULT_SNIPPET_URL;
+    const response = await fetch(url, {
+        method: "POST",
+        headers: new Headers([["Content-Type", "application/json"]]),
+        body: JSON.stringify(BuildPlaygroundDocumentEnvelope(document, metadata)),
+    });
+    if (!response.ok) {
+        throw new Error(`The snippet server rejected the save (HTTP ${response.status}).`);
+    }
+
+    const result: unknown = await response.json();
+    if (!result || typeof result !== "object" || !("id" in result) || typeof result.id !== "string" || !/^[A-Za-z0-9]+$/.test(result.id)) {
+        throw new Error("The snippet server did not return a valid snippet ID.");
+    }
+    const version = "version" in result ? result.version : undefined;
+    const revision = version == null && !id ? "0" : typeof version === "string" || typeof version === "number" ? String(version) : "";
+    if (!/^\d+$/.test(revision) || (id && (result.id !== id || Number(revision) === 0))) {
+        throw new Error("The snippet server did not return a valid revision.");
+    }
+    return { id: result.id, revision };
 }
 
 function NewMetadata(): IDocumentMetadata {
@@ -381,12 +411,12 @@ export const DocumentServiceDefinition: ServiceDefinition<[IDocumentService], [I
     produces: [DocumentServiceIdentity],
     consumes: [ToastServiceIdentity],
     /**
-     * Restores local drafts without installing a remote writer.
+     * Restores local drafts and installs the V3 writer for Playground Next.
      * @param toastService Reports storage failures.
      * @returns The preview document service.
      */
     factory: (toastService) => {
         const reportError = (error: unknown) => toastService.showToast(error instanceof Error ? error.message : String(error), { intent: "error" });
-        return CreateDocumentService({ getStorage: () => window.localStorage, ownerWindow: window, reportError });
+        return CreateDocumentService({ getStorage: () => window.localStorage, ownerWindow: window, reportError, writeV3: WriteDocumentAsync });
     },
 };

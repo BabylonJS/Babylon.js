@@ -80,7 +80,6 @@ test("Preview opens classic snippet links, protects edits and copies the loaded 
     const share = page.getByRole("button", { name: "Share", exact: true });
 
     await expect(source).toContainText("bare-esm");
-    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
     await page.evaluate(() => (location.hash = "SECOND#7"));
     await expect(source).toContainText("hybrid");
     await share.click();
@@ -117,6 +116,128 @@ test("Preview opens classic snippet links, protects edits and copies the loaded 
     await expect(source).toContainText("keepMyDraft");
     await expect(page).toHaveURL(url.href);
     await expect(share).toBeDisabled();
+});
+
+test("Preview saves V3 revisions, shares the saved link and saves a copy", async ({ page, context }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    const saved = new Map<string, { payload: string; name: string; description: string; tags: string }>();
+    const writes: string[] = [];
+    await context.route("https://snippet.babylonjs.com/**", async (route) => {
+        const request = route.request();
+        const path = new URL(request.url()).pathname;
+        if (request.method() === "POST") {
+            writes.push(path);
+            const body = request.postDataJSON();
+            expect(body).toMatchObject({ name: "", description: "", tags: "", payload: expect.any(String) });
+            const payload = JSON.parse(body.payload);
+            expect(payload).toMatchObject({ version: 3, unicode: expect.any(String) });
+            expect(JSON.parse(payload.code)).toMatchObject({ formatVersion: 3, runtime: "classic" });
+            const id = path === "/V3FIRST" || !saved.size ? "V3FIRST" : "V3COPY";
+            const version = path === "/V3FIRST" ? 1 : 0;
+            saved.set(`/${id}/${version}`, body);
+            await route.fulfill({ json: { id, version } });
+            return;
+        }
+        const record = saved.get(path);
+        if (request.method() !== "GET" || !record) {
+            await route.fulfill({ status: 404 });
+            return;
+        }
+        const { payload, ...metadata } = record;
+        await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+    });
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, "clipboard", {
+            value: { writeText: async (value: string) => sessionStorage.setItem("copiedLink", value) },
+        });
+    });
+    await page.goto(nextUrl!);
+    const ready = page.locator("#root[data-playground-next-ready='true']");
+    await expect(ready).toBeAttached({ timeout: 30000 });
+    const editor = page.getByTestId("playground-next-monaco");
+    const source = editor.locator(".view-lines");
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    const share = page.getByRole("button", { name: "Share", exact: true });
+    const edit = async (value: string) => {
+        await editor.getByRole("textbox").press("ControlOrMeta+a");
+        await page.keyboard.insertText(value);
+        await expect(share).toBeDisabled();
+    };
+
+    await edit("const savedSourceFirst = 'café';");
+    await save.click();
+    await expect(page).toHaveURL(/#V3FIRST$/);
+    await expect(share).toBeEnabled();
+
+    await edit("const savedSourceRevision = '✓';");
+    await editor.getByRole("textbox").press("ControlOrMeta+s");
+    await expect(page).toHaveURL(/#V3FIRST#1$/);
+    await page.reload();
+    await expect(ready).toBeAttached({ timeout: 30000 });
+    await expect(source).toContainText("const savedSourceRevision = '✓';");
+    await share.click();
+    const sharedUrl = new URL(page.url());
+    sharedUrl.search = "";
+    expect(await page.evaluate(() => sessionStorage.getItem("copiedLink"))).toBe(sharedUrl.href);
+
+    if (process.env.PLAYGROUND_BASE_URL) {
+        const classicUrl = new URL(legacyUrl);
+        classicUrl.hash = sharedUrl.hash;
+        const classic = await context.newPage();
+        await classic.goto(classicUrl.href, { waitUntil: "domcontentloaded" });
+        await expect(classic.getByText("This V3 snippet cannot run in the legacy Playground.")).toBeVisible({ timeout: 20000 });
+        await classic.close();
+    }
+
+    await page.getByRole("button", { name: "Save As", exact: true }).click();
+    await expect(page).toHaveURL(/#V3COPY$/);
+    expect(writes).toEqual(["/", "/V3FIRST", "/"]);
+
+    await page.evaluate(() => (location.hash = "V3FIRST"));
+    await expect(source).toContainText("const savedSourceFirst = 'café';");
+    await page.goBack();
+    await expect(page).toHaveURL(/#V3COPY$/);
+    await expect(source).toContainText("savedSourceRevision");
+    await page.goForward();
+    await expect(page).toHaveURL(/#V3FIRST$/);
+    await expect(source).toContainText("savedSourceFirst");
+});
+
+test("Preview Save on a legacy snippet never updates its ID, even after retrying a failed save", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    const writes: string[] = [];
+    await page.route("https://snippet.babylonjs.com/**", async (route) => {
+        const request = route.request();
+        const path = new URL(request.url()).pathname;
+        if (request.method() === "POST") {
+            writes.push(path);
+            if (writes.length === 1) {
+                await route.fulfill({ status: 503 });
+            } else {
+                await route.fulfill({ json: { id: "PREVIEWCOPY", version: "0" } });
+            }
+            return;
+        }
+        const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
+        await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+    });
+    const url = new URL(nextUrl!);
+    url.hash = "CLASSIC#7";
+    await page.goto(url.href);
+    await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
+    const editor = page.getByTestId("playground-next-monaco");
+    await expect(editor.locator(".view-lines")).toContainText("bare-esm");
+    await editor.getByRole("textbox").press("ControlOrMeta+a");
+    await page.keyboard.insertText("const retainedAfterFailure = true;");
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    await save.click();
+    await expect(page.locator(`.${toastTitleClassNames.root}`).filter({ hasText: /Could not save the snippet.*HTTP 503/ })).toBeVisible();
+    await expect(page).toHaveURL(url.href);
+    await expect(editor.locator(".view-lines")).toContainText("retainedAfterFailure");
+    await expect(page.getByRole("button", { name: "Share", exact: true })).toBeDisabled();
+    await save.click();
+    await expect(page).toHaveURL(/#PREVIEWCOPY$/);
+    expect(writes).toEqual(["/", "/"]);
 });
 
 test("Classic fallback opens the saved V2 revision and snapshot without losing unstored preview edits", async ({ page, context }) => {

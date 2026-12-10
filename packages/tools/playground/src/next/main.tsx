@@ -20,7 +20,7 @@ MakeModularTool({
         EditorServiceDefinition,
         ResolverServiceDefinition,
         RunServiceDefinition,
-        MakeWorkspaceServiceDefinition(RootElement, { run: true, save: false }),
+        MakeWorkspaceServiceDefinition(RootElement, { run: true, save: true }),
         MakeReadyServiceDefinition(RootElement),
     ],
     toolbarMode: "full",
