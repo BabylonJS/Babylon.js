@@ -721,6 +721,46 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
     });
 
     /**
+     * Without legacy specular energy conservation, a metal's diffuse is removed by the diffuse energy loss of punctual
+     * lights. Area lights have no such term, so the OpenPBR conductor model keeps only the dielectric share of their
+     * diffuse: a fully metallic surface with a specular weight of 0, lit only by a rectangular area light, is black,
+     * while a dielectric with the same color shows the light's diffuse.
+     */
+    test(`PBR area lights leave a metal no diffuse without legacy specular energy conservation (${engineName})`, async ({ page }) => {
+        await setUpPageAsync(page, engineName);
+        try {
+            const results: { dielectric: Pixel; metal: Pixel } = await page.evaluate(async () => {
+                const BABYLON = window.BABYLON;
+                const { scene, render } = (window as any).pbrSpecularTest;
+                // Area lights emit along their local -Z axis: point the light's +Z away from the plane, which faces -Z.
+                const pivot = new BABYLON.TransformNode("pivot", scene);
+                pivot.position = new BABYLON.Vector3(0, 0, -1.5);
+                pivot.lookAt(new BABYLON.Vector3(0, 0, -3));
+                const light = new BABYLON.RectAreaLight("light", BABYLON.Vector3.Zero(), 0.6, 0.6, scene);
+                light.parent = pivot;
+                const create = (metallic: number) => {
+                    const material = new BABYLON.PBRMaterial("pbr", scene);
+                    material.albedoColor = new BABYLON.Color3(0.8, 0.6, 0.4);
+                    material.metallic = metallic;
+                    material.roughness = 0.3;
+                    material.metallicF0Factor = 0;
+                    material.brdf.dielectricSpecularModel = BABYLON.Constants.MATERIAL_DIELECTRIC_SPECULAR_MODEL_OPENPBR;
+                    material.brdf.conductorSpecularModel = BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_OPENPBR;
+                    material.brdf.useLegacySpecularEnergyConservation = false;
+                    return material;
+                };
+                return { dielectric: await render(create(0)), metal: await render(create(1)) };
+            });
+            const message = JSON.stringify(results);
+            // The light's diffuse must show on the dielectric, or the check below proves nothing.
+            expect(results.dielectric[0], message).toBeGreaterThan(0.01);
+            expectClose(results.metal, [0, 0, 0], 0.0001, message);
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
+
+    /**
      * The OpenPBR conductor model mixes in a metal lobe by metalness, which the specular-glossiness workflow does not
      * have. There, the material compiles and renders as with the glTF conductor model.
      */

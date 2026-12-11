@@ -148,6 +148,11 @@
                             let dielectricAreaSpecular: vec3f = computeAreaSpecularLighting(preInfo, light{X}.vLightSpecular.rgb, clearcoatOut.dielectricEnvironmentR0, reflectivityOut.dielectricColorF90);
                             let metalAreaSpecular: vec3f = vec3f(reflectivityOut.specularWeight) * computeOpenPBRAreaConductorSpecularLighting(preInfo, light{X}.vLightSpecular.rgb, clearcoatOut.conductorEnvironmentR0, reflectivityOut.conductorColorF90);
                             info.specular = mix(dielectricAreaSpecular, metalAreaSpecular, reflectivityOut.metallic);
+                            #ifndef LEGACY_SPECULAR_ENERGY_CONSERVATION
+                                // A metal has no diffuse lobe. Other lights remove it with the diffuse energy loss, whose F0 and F90
+                                // are 1 for a metal, but area lights have no such term, so keep only the dielectric share here.
+                                info.diffuse *= (1.0 - reflectivityOut.metallic);
+                            #endif
                         }
                     #else
                         info.specular = computeAreaSpecularLighting(preInfo, light{X}.vLightSpecular.rgb, clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90);
