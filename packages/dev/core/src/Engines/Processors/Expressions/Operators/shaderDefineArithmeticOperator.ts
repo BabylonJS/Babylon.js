@@ -15,14 +15,10 @@ export class ShaderDefineArithmeticOperator extends ShaderDefineExpression {
     }
 
     public override isTrue(preprocessors: { [key: string]: string }) {
-        return this._evaluate(preprocessors) === true;
+        return this.evaluate(preprocessors) === true;
     }
 
-    public override isFalse(preprocessors: { [key: string]: string }) {
-        return this._evaluate(preprocessors) === false;
-    }
-
-    private _evaluate(preprocessors: { [key: string]: string }): boolean | undefined {
+    public override evaluate(preprocessors: { [key: string]: string }): boolean | undefined {
         let condition = false;
 
         const left = parseInt(preprocessors[this.define] != undefined ? preprocessors[this.define] : this.define);

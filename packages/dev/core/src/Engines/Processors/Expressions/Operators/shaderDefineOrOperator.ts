@@ -9,7 +9,9 @@ export class ShaderDefineOrOperator extends ShaderDefineExpression {
         return this.leftOperand.isTrue(preprocessors) || this.rightOperand.isTrue(preprocessors);
     }
 
-    public override isFalse(preprocessors: { [key: string]: string }): boolean {
-        return this.leftOperand.isFalse(preprocessors) && this.rightOperand.isFalse(preprocessors);
+    public override evaluate(preprocessors: { [key: string]: string }): boolean | undefined {
+        const left = this.leftOperand.evaluate(preprocessors),
+            right = this.rightOperand.evaluate(preprocessors);
+        return left === true || right === true ? true : left === undefined || right === undefined ? undefined : false;
     }
 }

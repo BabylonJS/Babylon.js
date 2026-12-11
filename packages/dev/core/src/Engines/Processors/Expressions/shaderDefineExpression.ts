@@ -30,12 +30,13 @@ export class ShaderDefineExpression {
     }
 
     /**
-     * Whether the expression is known to be false. One that can't be evaluated is neither true nor false, and so is its negation
+     * The value of the expression under a negation: a numeric literal by its value, and undefined when it can't be resolved, which its
+     * negation can't resolve either
      * @param preprocessors the defines
-     * @returns true if the expression is false
+     * @returns true or false when known, undefined otherwise
      */
-    public isFalse(preprocessors: { [key: string]: string }): boolean {
-        return !this.isTrue(preprocessors);
+    public evaluate(preprocessors: { [key: string]: string }): boolean | undefined {
+        return this.isTrue(preprocessors);
     }
 
     private static _OperatorPriority: { [name: string]: number } = {

@@ -116,6 +116,28 @@ describe("ShaderProcessor: #if !(...)", () => {
         expect(kept("!(0 || !(A))", ["A"])).toBe(true);
     });
 
+    it("gives a literal one value in both polarities under a negation, decimal or hexadecimal", () => {
+        // with only B defined, !(!(A || 1) || !(B || 1)) is !(false || false)
+        expect(kept("!(!(A || 1) || !(B || 1))", ["B"])).toBe(true);
+        expect(kept("!(!(A || 1) || !(B || 1))", [])).toBe(true);
+        for (const [one, zero] of [
+            ["1", "0"],
+            ["0x1", "0x0"],
+            ["0X1", "0x00"],
+            ["!0", "!1"],
+        ]) {
+            expect(kept(`!(A || ${one})`, [])).toBe(false);
+            expect(kept(`!(A || ${zero})`, [])).toBe(true);
+            expect(kept(`!(A && ${one})`, ["A"])).toBe(false);
+            expect(kept(`!(A && ${zero})`, ["A"])).toBe(true);
+            expect(kept(`!(!(A || ${one}))`, [])).toBe(true);
+            expect(kept(`!(!(A || ${zero}))`, [])).toBe(false);
+        }
+        // a literal alone under another negation is negated by its value: !(!(1)) is 1
+        expect(kept("!(!(1))", [])).toBe(true);
+        expect(kept("!(!(0x0))", [])).toBe(false);
+    });
+
     it("keeps neither a comparison that can't be evaluated nor its negation", () => {
         expect(kept("!(MODE == 0)", [])).toBe(false);
         expect(kept("!(MODE == 0)", ["MODE 0"])).toBe(false);

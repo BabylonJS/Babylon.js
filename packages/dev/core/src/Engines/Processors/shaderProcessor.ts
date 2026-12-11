@@ -232,15 +232,12 @@ function BuildSubExpression(expression: string): ShaderDefineExpression {
                 v = v.replace(RegexSeRevert, "defined($1)");
             }
 
-            const operand = typeof v === "string" ? ExtractOperation(v) : v;
-            if (operand instanceof ShaderDefineIsDefinedOperator && !RegexMacroName.test(operand.define)) {
-                // a literal alone keeps the reading it had: #if !(1), as #if !1, tests a define that never exists
-                stack[stack.length - 1] = operand;
-            } else {
-                const operator = new ShaderDefineNotOperator();
-                operator.operand = operand;
-                stack[stack.length - 1] = operator;
-            }
+            const operator = new ShaderDefineNotOperator();
+            operator.operand = typeof v === "string" ? ExtractOperation(v) : v;
+            // a literal alone keeps the reading it had as a condition: #if !(1), as #if !1, tests a define that never exists. Under another
+            // negation it is negated by its value
+            operator.literalAlone = operator.operand instanceof ShaderDefineIsDefinedOperator && !RegexMacroName.test(operator.operand.define);
+            stack[stack.length - 1] = operator;
         } else if (c !== "||" && c !== "&&") {
             stack.push(c);
         } else if (stack.length >= 2) {
