@@ -12,9 +12,54 @@ type Pixel = [number, number, number];
 type Sweep = { dielectric: Pixel; half: Pixel; metal: Pixel };
 
 /**
+ * Converts a number to the bits of the nearest-below half float. Values below the smallest normal half float become 0.
+ * @param value the number to convert
+ * @returns the half float bits
+ */
+function toHalfFloatBits(value: number): number {
+    const bits = new Uint32Array(new Float32Array([value]).buffer)[0];
+    const sign = (bits >>> 16) & 0x8000;
+    const exponent = ((bits >>> 23) & 0xff) - 127 + 15;
+    if (exponent <= 0) {
+        return sign;
+    }
+    if (exponent >= 31) {
+        return sign | 0x7c00;
+    }
+    return sign | (exponent << 10) | ((bits >>> 13) & 0x3ff);
+}
+
+/**
+ * Builds a fixed stand-in for the areaLightsLTC.bin table that RectAreaLight otherwise fetches from the asset host.
+ * The table has 64x64 texels indexed by roughness (u) and sqrt(1 - NdotV) (v), and each texel holds 8 half floats: the
+ * inverse LTC matrix terms (m11, m13, m31, m33), then the two Fresnel moments and two unused values.
+ * Each texel describes a lobe around the normal, the inverse matrix diag(1, 1, roughness^2), with Fresnel moments 1
+ * and (1 - NdotV)^5. It has none of the real table's view-dependent skew, but the highlight it gives narrows with the
+ * roughness and its Fresnel follows Schlick.
+ * @returns the table bytes
+ */
+function createLTCTable(): Buffer {
+    const size = 64;
+    const table = new Uint16Array(size * size * 8);
+    for (let v = 0; v < size; v++) {
+        const oneMinusNdotV = (v / (size - 1)) ** 2;
+        for (let u = 0; u < size; u++) {
+            const roughness = u / (size - 1);
+            const texel = (v * size + u) * 8;
+            table[texel] = toHalfFloatBits(1);
+            table[texel + 3] = toHalfFloatBits(Math.max(roughness * roughness, 0.001));
+            table[texel + 4] = toHalfFloatBits(1);
+            table[texel + 5] = toHalfFloatBits(oneMinusNdotV ** 5);
+        }
+    }
+    return Buffer.from(table.buffer);
+}
+
+/**
  * Loads Babylon.js and installs `window.pbrSpecularTest`: a scene with a camera at (0, 0, -2) looking at a 4x4 plane
  * at the origin, a uniform white environment with no irradiance (so only its specular reflection shows), and a float
- * render target whose center pixel `render` returns in linear values, without image processing.
+ * render target whose center pixel `render` returns in linear values, without image processing. Area lights get a fixed
+ * LTC table, which `render` waits for. Skips the test where float render targets are unsupported.
  * @param page the test page
  * @param engineName the engine to run the test with
  * @returns the console errors logged while the test runs
@@ -27,12 +72,21 @@ async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Prom
         }
     });
     await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
+    // Serve fixed LTC data, so area lights don't depend on the asset host.
+    const ltcTable = createLTCTable();
+    await page.route("**/areaLightsLTC.bin", async (route) => await route.fulfill({ contentType: "application/octet-stream", body: ltcTable }));
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
     await skipOnPublishedBuildsUpToAsync(page, "9.39.0");
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
     await page.evaluate(evaluateInitEngine, { engineName });
+    // The tests read linear values that exceed 1 from a float render target. A device can sample float textures without
+    // being able to render to them.
+    if (!(await page.evaluate(() => window.engine!.getCaps().textureFloatRender))) {
+        await page.evaluate(evaluateDisposeEngine);
+        test.skip(true, "These tests read linear values from a float render target, which this device cannot render to");
+    }
     await page.evaluate(() => {
         const BABYLON = window.BABYLON;
         const scene = new BABYLON.Scene(window.engine!);
@@ -49,17 +103,34 @@ async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Prom
 
         // An odd size puts the center pixel exactly on the view axis.
         const size = 15;
-        const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
+        // The target builds its own clustered light mask for its camera.
+        const target = new BABYLON.RenderTargetTexture("target", size, scene, { type: BABYLON.Constants.TEXTURETYPE_FLOAT, enableClusteredLights: true });
         target.activeCamera = camera;
         target.renderList = [plane];
         scene.customRenderTargets.push(target);
+
+        // The LTC textures of area lights report ready before their data is uploaded. The fixture's first texel is not
+        // zero, so read it back from both to know the table is in place.
+        const isLTCUploadedAsync = async () => {
+            const ltcTextures = scene._ltcTextures;
+            if (!ltcTextures) {
+                return true;
+            }
+            for (const texture of [ltcTextures.LTC1, ltcTextures.LTC2]) {
+                const texel = await texture.readPixels(0, 0, null, true, false, 0, 0, 1, 1);
+                if (!texel || !Array.from(texel as unknown as ArrayLike<number>).some((value) => value !== 0)) {
+                    return false;
+                }
+            }
+            return true;
+        };
 
         const render = async (material: InstanceType<typeof BABYLON.Material>): Promise<[number, number, number]> => {
             // Render with the shader the current inputs require, not the previous one while it compiles.
             material.allowShaderHotSwapping = false;
             plane.material = material;
             const start = performance.now();
-            while (!scene.isReady()) {
+            while (!scene.isReady() || !(await isLTCUploadedAsync())) {
                 if (performance.now() - start > 20000) {
                     throw new Error(`${material.name} did not get ready`);
                 }
@@ -69,7 +140,9 @@ async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Prom
             scene.render();
             scene.render();
             const pixel = new Float32Array(4);
-            await target.readPixels(0, 0, pixel, true, false, (size - 1) / 2, (size - 1) / 2, 1, 1);
+            if (!(await target.readPixels(0, 0, pixel, true, false, (size - 1) / 2, (size - 1) / 2, 1, 1))) {
+                throw new Error(`Could not read the center pixel of ${material.name}`);
+            }
             material.dispose();
             return [pixel[0], pixel[1], pixel[2]];
         };
@@ -248,7 +321,8 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
     });
 
     /**
-     * A rectangular area light in the mirror direction of a plane tilted 70 degrees. With the OpenPBR conductor model,
+     * A rectangular area light along the normal of a plane tilted 70 degrees, where the fixture LTC lobe is centered,
+     * so the Fresnel is evaluated at a grazing view angle. With the OpenPBR conductor model,
      * the metal lobe of PBRMaterial uses the same F82 area light Fresnel as OpenPBRMaterial, so at metalness 1 and a
      * specular weight of 1 the two match, and half metalness is still the average of the two lobes.
      */
@@ -258,11 +332,14 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
             const results: { pbr: Sweep; openpbrMetal: Pixel } = await page.evaluate(async () => {
                 const BABYLON = window.BABYLON;
                 const { scene, render, tilt } = (window as any).pbrSpecularTest;
-                const mirror = tilt(70);
+                // The mirror direction plus the direction to the camera is along the normal.
+                const normal = tilt(70)
+                    .add(new BABYLON.Vector3(0, 0, -1))
+                    .normalize();
                 // Area lights emit along their local -Z axis: point the light's +Z away from the plane.
                 const pivot = new BABYLON.TransformNode("pivot", scene);
-                pivot.position = mirror.scale(1.5);
-                pivot.lookAt(mirror.scale(3));
+                pivot.position = normal.scale(1.5);
+                pivot.lookAt(normal.scale(3));
                 const light = new BABYLON.RectAreaLight("light", BABYLON.Vector3.Zero(), 0.6, 0.6, scene);
                 light.parent = pivot;
 
@@ -306,12 +383,13 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
 
     /**
      * A point light renders the same whether it is a scene light or part of a clustered light container, including
-     * with iridescence and no clear coat, for both conductor models.
+     * with iridescence and no clear coat, for both conductor models. Skipped where clustered lighting is unsupported, as
+     * the container would leave the light an ordinary one.
      */
     test(`PBR clustered lights apply iridescence like other lights (${engineName})`, async ({ page }) => {
         await setUpPageAsync(page, engineName);
         try {
-            const results: Record<string, { direct: Pixel; clustered: Pixel }> = await page.evaluate(async () => {
+            const outcome = await page.evaluate(async () => {
                 const BABYLON = window.BABYLON;
                 const { scene, render } = (window as any).pbrSpecularTest;
                 const light = new BABYLON.PointLight("light", new BABYLON.Vector3(0, 0, -1), scene);
@@ -335,15 +413,23 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
                 for (const [, conductorModel, iridescence] of cases) {
                     direct.push(await render(create(conductorModel, iridescence)));
                 }
-                new BABYLON.ClusteredLightContainer("clustered", [light], scene);
+                const container = new BABYLON.ClusteredLightContainer("clustered", [light], scene);
+                if (!container.isSupported) {
+                    return null;
+                }
                 const results: Record<string, { direct: Pixel; clustered: Pixel }> = {};
                 for (let i = 0; i < cases.length; i++) {
                     const [name, conductorModel, iridescence] = cases[i];
                     results[name] = { direct: direct[i], clustered: await render(create(conductorModel, iridescence)) };
                 }
-                return results;
+                return { adopted: container.lights.includes(light), results };
             });
-            for (const [name, { direct, clustered }] of Object.entries(results)) {
+            if (!outcome) {
+                test.skip(true, "Clustered lights are not supported on this device");
+                return;
+            }
+            expect(outcome.adopted, "the clustered light container adopted the point light").toBe(true);
+            for (const [name, { direct, clustered }] of Object.entries(outcome.results)) {
                 const message = `${name}: ${JSON.stringify({ direct, clustered })}`;
                 expect(direct[0], message).toBeGreaterThan(0.1);
                 expectClose(clustered, direct, 0.002, message);
@@ -535,12 +621,13 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
     /**
      * With the OpenPBR conductor model, a specular weight of 0 turns the metal lobe off. Iridescence mixes the Fresnel
      * toward the iridescent F0, which must carry the same weight, so a fully metallic surface has no highlight with point
-     * lights, clustered or not, isotropic or anisotropic.
+     * lights, clustered or not, isotropic or anisotropic. The clustered cases are skipped where clustered lighting is
+     * unsupported.
      */
     test(`PBR iridescence keeps a zero-weight metal lobe off (${engineName})`, async ({ page }) => {
         await setUpPageAsync(page, engineName);
         try {
-            const results: Record<string, Pixel> = await page.evaluate(async () => {
+            const { results, clustered } = await page.evaluate(async () => {
                 const BABYLON = window.BABYLON;
                 const { scene, render } = (window as any).pbrSpecularTest;
                 const light = new BABYLON.PointLight("light", new BABYLON.Vector3(0, 0, -1), scene);
@@ -558,16 +645,23 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
                     return material;
                 };
                 const results: Record<string, Pixel> = {};
-                for (const clustered of [false, true]) {
-                    if (clustered) {
-                        new BABYLON.ClusteredLightContainer("clustered", [light], scene);
-                    }
-                    for (const anisotropic of [false, true]) {
-                        results[`${clustered ? "clustered" : "point"} light, ${anisotropic ? "anisotropic" : "isotropic"}`] = await render(create(anisotropic));
-                    }
+                for (const anisotropic of [false, true]) {
+                    results[`point light, ${anisotropic ? "anisotropic" : "isotropic"}`] = await render(create(anisotropic));
                 }
-                return results;
+                const container = new BABYLON.ClusteredLightContainer("clustered", [light], scene);
+                if (!container.isSupported) {
+                    return { results, clustered: null };
+                }
+                for (const anisotropic of [false, true]) {
+                    results[`clustered light, ${anisotropic ? "anisotropic" : "isotropic"}`] = await render(create(anisotropic));
+                }
+                return { results, clustered: { adopted: container.lights.includes(light) } };
             });
+            if (clustered) {
+                expect(clustered.adopted, "the clustered light container adopted the point light").toBe(true);
+            } else {
+                test.info().annotations.push({ type: "skip", description: "Clustered lights are not supported on this device" });
+            }
             for (const [name, pixel] of Object.entries(results)) {
                 expectClose(pixel, [0, 0, 0], 0.0001, `${name}: ${JSON.stringify(pixel)}`);
             }
