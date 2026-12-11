@@ -81,10 +81,18 @@ test.describe("MultiTexture layered ops equivalence", () => {
     ] as const) {
         test(`${scenario.name}: mutation equals direct instantiation`, async () => {
             const diag = await page.evaluate(
-                async ({ scenarioName, initial, ops, expected }) => {
-                    const B = (window as any).BABYLON;
+                async ({
+                    scenarioName,
+                    initial,
+                    ops,
+                    expected,
+                }: {
+                    scenarioName: string;
+                    initial: readonly string[];
+                    ops: readonly { op: string; layer?: number; url?: string }[];
+                    expected: readonly string[];
+                }) => {
                     const scene = (window as any).scene;
-                    const engine = (window as any).engine;
                     const TEX = 128;
                     const SRC = 1024;
 
@@ -164,7 +172,7 @@ test.describe("MultiTexture layered ops equivalence", () => {
                             {},
                             tolerant
                         );
-                        for (const op of ops as { op: string; layer?: number; url?: string }[]) {
+                        for (const op of ops) {
                             if (op.op === "insert") {
                                 await mt.insertLayerAsync(op.layer!, byName[op.url!]);
                             } else if (op.op === "remove") {
