@@ -2607,6 +2607,78 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expectNothingKeptForValidation(first);
     });
 
+    it.each([
+        ["passed", false, false],
+        ["failed", true, false],
+        ["failed, and the callback throws again for its error", true, true],
+    ])(
+        "applies the result of the restored validation when the error callback of the effect throws once a later preparation fails before the effect is ready, and the validation %s while that preparation ran",
+        async (_result, fails, throwsAgain) => {
+            const firstPreparation = prepareLikeWebGPU();
+            const creatorOnError = vi.fn();
+            const lookupOnError = vi.fn();
+            const callbackError = new Error("Error callback failed");
+            const resultCallbackError = new Error("Error callback failed again");
+            let throwing = false;
+            const first = createWithOptions({
+                onError: (effect, errors) => {
+                    creatorOnError(effect, errors);
+                    if (!throwing) {
+                        return;
+                    }
+                    if (creatorOnError.mock.calls.length > 1) {
+                        throw resultCallbackError;
+                    }
+                    throwing = throwsAgain;
+                    // A cache hit of the ready effect, kept for the pending validation, then the callback throws
+                    createWithOptions({ onError: lookupOnError });
+                    throw callbackError;
+                },
+            });
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+            // The later preparation fails before it reports the context ready. Its promise records what the handlers of the effect let out
+            // (with a plain promise, the error of the callback is an unhandled rejection)
+            const letOut: unknown[] = [];
+            class ObservedPromise extends Promise<void> {
+                public override then<TResult1 = void, TResult2 = never>(
+                    onFulfilled?: ((value: void) => TResult1 | PromiseLike<TResult1>) | null,
+                    onRejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
+                ): Promise<TResult1 | TResult2> {
+                    const handled = super.then(onFulfilled, onRejected);
+                    Promise.prototype.then.call(handled, undefined, (error: unknown) => letOut.push(error));
+                    return handled;
+                }
+            }
+            let failLaterPreparation!: (error: Error) => void;
+            vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => new ObservedPromise((_resolve, reject) => (failLaterPreparation = reject)));
+            first._prepareEffect(true);
+            // The validation of the previous context settles while the later preparation runs: its result is kept for a restoration
+            if (fails) {
+                firstPreparation.fail!(new Error("WGSL validation error"));
+            } else {
+                firstPreparation.pass!();
+            }
+            await settle();
+            expect(creatorOnError).not.toHaveBeenCalled();
+
+            throwing = true;
+            failLaterPreparation(new Error("Stage creation error"));
+            await settle();
+
+            // The first error of the callback is let out as is, an error it throws for the result is logged, and the restored validation applies
+            // its result to the callers like with no throw
+            expect(letOut).toEqual([callbackError]);
+            const reported = vi.mocked(Logger.Error).mock.calls.filter(([message]) => Array.isArray(message));
+            expect(reported.map(([message]) => (message as unknown[])[1])).toEqual(throwsAgain ? [resultCallbackError] : []);
+            const laterError = [first, expect.stringContaining("Stage creation error")];
+            const validationError = [first, expect.stringContaining("WGSL validation error")];
+            expect(creatorOnError.mock.calls).toEqual(fails ? [laterError, validationError] : [laterError]);
+            expect(lookupOnError.mock.calls).toEqual(fails ? [validationError] : []);
+            expect(first.isReady()).toBe(!fails);
+            expectNothingKeptForValidation(first);
+        }
+    );
+
     it("does not report a delayed validation error to a waiter whose requester an earlier waiter disposes while the error is reported", async () => {
         const preparation = prepareLikeWebGPU();
         const first = createWithOptions({ onError: vi.fn() });

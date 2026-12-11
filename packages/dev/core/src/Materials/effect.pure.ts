@@ -1218,10 +1218,28 @@ export class Effect implements IDisposable {
             if (restores) {
                 this._pendingValidation = previousValidation;
             }
-            this._processCompilationErrors(e, previousPipelineContext);
-            if (restores && this._pendingValidation === previousValidation) {
-                previousValidation?.settle?.();
+            const applyRestoredResult = () => {
+                if (restores && this._pendingValidation === previousValidation) {
+                    previousValidation?.settle?.();
+                }
+            };
+            try {
+                this._processCompilationErrors(e, previousPipelineContext);
+            } catch (callbackError) {
+                // A callback of the error threw: the restored validation still applies its result, and that error is let out as is. An error
+                // a callback throws for the result is reported on its own, like the ones of the callbacks of the callers (see _notifyCacheHitWaiters)
+                try {
+                    applyRestoredResult();
+                } catch (resultError) {
+                    try {
+                        Logger.Error(["A callback of the effect failed:", resultError]);
+                    } catch {
+                        // Nothing else can report it
+                    }
+                }
+                throw callbackError;
             }
+            applyRestoredResult();
         };
 
         this._isReady = false;
