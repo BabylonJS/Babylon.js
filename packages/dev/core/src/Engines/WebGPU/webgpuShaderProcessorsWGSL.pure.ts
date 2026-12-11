@@ -109,6 +109,29 @@ function SkipWGSLComment(code: string, pos: number): number {
     return pos;
 }
 
+function SkipWGSLSpaceAndComments(code: string, pos: number): number {
+    let i = pos;
+    while (i < code.length) {
+        const afterComment = SkipWGSLComment(code, i);
+        if (afterComment !== i) {
+            i = afterComment;
+        } else if (IsWGSLWhitespace(code[i])) {
+            i++;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+function ReadWGSLIdent(code: string, pos: number): { ident: string; next: number } {
+    let end = pos;
+    while (end < code.length && IsWGSLIdentChar(code[end])) {
+        end++;
+    }
+    return { ident: code.slice(pos, end), next: end };
+}
+
 function StripWGSLComments(code: string): string {
     let out = "";
     let i = 0;
@@ -146,7 +169,7 @@ function HasUniformVec4Member(wgslNoComments: string, varName: string, memberNam
 }
 
 function HasLocalOrParamShadow(wgslNoComments: string, varName: string): boolean {
-    if (new RegExp(`\\b(?:let|var)\\s+${varName}\\b`).test(wgslNoComments)) {
+    if (new RegExp(`\\b(?:let|var|const|fn)\\s+${varName}\\b`).test(wgslNoComments)) {
         return true;
     }
     if (new RegExp(`\\bvar\\s*<\\s*(?:function|private)\\s*>\\s*${varName}\\b`).test(wgslNoComments)) {
@@ -163,16 +186,143 @@ function HasLocalOrParamShadow(wgslNoComments: string, varName: string): boolean
     return false;
 }
 
+function ExtractVertexMainBody(wgslNoComments: string): Nullable<string> {
+    const mainMatch = /\bfn\s+main\s*\(/.exec(wgslNoComments);
+    if (!mainMatch) {
+        return null;
+    }
+    const openBrace = wgslNoComments.indexOf("{", mainMatch.index);
+    if (openBrace === -1) {
+        return null;
+    }
+    let depth = 1;
+    let i = openBrace + 1;
+    while (i < wgslNoComments.length && depth > 0) {
+        const ch = wgslNoComments[i];
+        if (ch === "{") {
+            depth++;
+        } else if (ch === "}") {
+            depth--;
+        }
+        i++;
+    }
+    if (depth !== 0) {
+        return null;
+    }
+    return wgslNoComments.slice(openBrace + 1, i - 1);
+}
+
+function VertexMainHasReturn(wgslNoComments: string): boolean {
+    const body = ExtractVertexMainBody(wgslNoComments);
+    return body === null || /\breturn\b/.test(body);
+}
+
+function IsDirectViewIndexEyeLayer(wgslNoComments: string): boolean {
+    const body = ExtractVertexMainBody(wgslNoComments);
+    if (body === null) {
+        return false;
+    }
+    // Verify that every assignment to `vertexOutputs.vEyeLayer` anywhere in the vertex shader
+    // assigns `vertexInputs.viewIndex` directly, and that at least one such assignment is at
+    // top-level inside `fn main` (not gated by a conditional branch).
+    const assignPattern = /(?:^|[^.\w])vertexOutputs\s*\.\s*vEyeLayer\s*=(?!=)/g;
+    let totalAssigns = 0;
+    while (assignPattern.exec(wgslNoComments) !== null) {
+        totalAssigns++;
+        const rest = wgslNoComments.slice(assignPattern.lastIndex);
+        if (!/^\s*\(*\s*vertexInputs\s*\.\s*viewIndex\s*\)*\s*;/.test(rest)) {
+            return false;
+        }
+    }
+    if (totalAssigns === 0) {
+        return false;
+    }
+    // Check that at least one assignment occurs at top-level depth 0 inside `fn main`.
+    let depth = 0;
+    for (let i = 0; i < body.length; i++) {
+        const ch = body[i];
+        if (ch === "{") {
+            depth++;
+        } else if (ch === "}") {
+            depth--;
+        } else if (depth === 0 && ch === "v" && (i === 0 || (!IsWGSLIdentChar(body[i - 1]) && body[i - 1] !== "."))) {
+            const slice = body.slice(i);
+            if (/^vertexOutputs\s*\.\s*vEyeLayer\s*=(?!=)\s*\(*\s*vertexInputs\s*\.\s*viewIndex\s*\)*\s*;/.test(slice)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function MatchStandaloneMemberChain(code: string, start: number, varName: string, memberName: string): number {
+    const first = ReadWGSLIdent(code, start);
+    if (first.ident !== varName) {
+        return -1;
+    }
+    let j = SkipWGSLSpaceAndComments(code, first.next);
+    if (j >= code.length || code[j] !== ".") {
+        return -1;
+    }
+    j = SkipWGSLSpaceAndComments(code, j + 1);
+    const second = ReadWGSLIdent(code, j);
+    if (second.ident !== memberName) {
+        return -1;
+    }
+    return second.next;
+}
+
+function HasStandaloneMemberReadOutsideComments(code: string, varName: string, memberName: string): boolean {
+    let i = 0;
+    let prevSignificantChar = "";
+
+    while (i < code.length) {
+        const afterComment = SkipWGSLComment(code, i);
+        if (afterComment !== i) {
+            i = afterComment;
+            continue;
+        }
+        const ch = code[i];
+        if (IsWGSLWhitespace(ch)) {
+            i++;
+            continue;
+        }
+        if (IsWGSLIdentChar(ch)) {
+            const { ident, next } = ReadWGSLIdent(code, i);
+            if (ident === varName && prevSignificantChar !== ".") {
+                if (MatchStandaloneMemberChain(code, i, varName, memberName) !== -1) {
+                    return true;
+                }
+            }
+            i = next;
+            prevSignificantChar = ident[ident.length - 1];
+            continue;
+        }
+        prevSignificantChar = ch;
+        i++;
+    }
+    return false;
+}
+
 /**
  * Replaces standalone `<varName>.<memberName>` reads outside comments, skipping member accesses on
  * another receiver (e.g. `state.<varName>.<memberName>` or `state . <varName>.<memberName>`).
+ * When `requiredSwizzle` is provided, only matches `<varName>.<memberName>.<requiredSwizzle>` and
+ * replaces the full swizzled expression.
  * @param code WGSL source
  * @param varName root uniform binding identifier
  * @param memberName member identifier to rewrite
  * @param replacement replacement expression
+ * @param requiredSwizzle optional exact swizzle suffix required after `<varName>.<memberName>` (e.g. "w")
  * @returns updated WGSL source and whether any standalone read was matched
  */
-function ReplaceStandaloneMemberReadOutsideComments(code: string, varName: string, memberName: string, replacement: string): { code: string; replaced: boolean } {
+function ReplaceStandaloneMemberReadOutsideComments(
+    code: string,
+    varName: string,
+    memberName: string,
+    replacement: string,
+    requiredSwizzle?: string
+): { code: string; replaced: boolean } {
     let out = "";
     let copyFrom = 0;
     let i = 0;
@@ -194,47 +344,183 @@ function ReplaceStandaloneMemberReadOutsideComments(code: string, varName: strin
 
         if (IsWGSLIdentChar(ch)) {
             const identStart = i;
-            while (i < code.length && IsWGSLIdentChar(code[i])) {
-                i++;
-            }
-            const ident = code.slice(identStart, i);
+            const { ident, next } = ReadWGSLIdent(code, i);
+            i = next;
 
             if (ident === varName && prevSignificantChar !== ".") {
-                // Look ahead across whitespace and comments for `.` then `memberName`.
-                let j = i;
-                while (j < code.length) {
-                    const nextAfterComment = SkipWGSLComment(code, j);
-                    if (nextAfterComment !== j) {
-                        j = nextAfterComment;
-                    } else if (IsWGSLWhitespace(code[j])) {
-                        j++;
-                    } else {
-                        break;
-                    }
-                }
-                if (j < code.length && code[j] === ".") {
-                    j++;
-                    while (j < code.length) {
-                        const nextAfterComment = SkipWGSLComment(code, j);
-                        if (nextAfterComment !== j) {
-                            j = nextAfterComment;
-                        } else if (IsWGSLWhitespace(code[j])) {
-                            j++;
+                const afterMember = MatchStandaloneMemberChain(code, identStart, varName, memberName);
+                if (afterMember !== -1) {
+                    let matchEnd = afterMember;
+                    let matched = true;
+                    if (requiredSwizzle !== undefined) {
+                        const dotPos = SkipWGSLSpaceAndComments(code, afterMember);
+                        if (dotPos < code.length && code[dotPos] === ".") {
+                            const swizzleStart = SkipWGSLSpaceAndComments(code, dotPos + 1);
+                            const swizzleToken = ReadWGSLIdent(code, swizzleStart);
+                            if (swizzleToken.ident === requiredSwizzle) {
+                                matchEnd = swizzleToken.next;
+                            } else {
+                                matched = false;
+                            }
                         } else {
-                            break;
+                            matched = false;
                         }
                     }
-                    const memberStart = j;
-                    while (j < code.length && IsWGSLIdentChar(code[j])) {
-                        j++;
-                    }
-                    if (code.slice(memberStart, j) === memberName) {
+                    if (matched) {
                         out += code.slice(copyFrom, identStart) + replacement;
-                        copyFrom = j;
-                        i = j;
-                        prevSignificantChar = memberName[memberName.length - 1];
+                        copyFrom = matchEnd;
+                        i = matchEnd;
+                        prevSignificantChar = code[matchEnd - 1];
                         replaced = true;
                         continue;
+                    }
+                }
+            }
+
+            prevSignificantChar = ident[ident.length - 1];
+            continue;
+        }
+
+        prevSignificantChar = ch;
+        i++;
+    }
+
+    if (!replaced) {
+        return { code, replaced: false };
+    }
+    out += code.slice(copyFrom);
+    return { code: out, replaced: true };
+}
+
+function MatchOptionalSwizzle(code: string, pos: number): { swizzle: string; next: number } {
+    const dotPos = SkipWGSLSpaceAndComments(code, pos);
+    if (dotPos < code.length && code[dotPos] === ".") {
+        const swizzleStart = SkipWGSLSpaceAndComments(code, dotPos + 1);
+        const token = ReadWGSLIdent(code, swizzleStart);
+        if (token.ident.length > 0 && /^(?:[xyzw]{1,4}|[rgba]{1,4})$/.test(token.ident)) {
+            return { swizzle: `.${token.ident}`, next: token.next };
+        }
+    }
+    return { swizzle: "", next: pos };
+}
+
+/**
+ * Replaces standalone multiview eye-selection expressions outside comments:
+ *   - `select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)`
+ *   - `select(scene.vEyePosition, scene.vEyePositionR, 0u != fragmentInputs.vEyeLayer)`
+ *   - `select(scene.vEyePositionR, scene.vEyePosition, fragmentInputs.vEyeLayer == 0u)`
+ *   - `select(scene.vEyePositionR, scene.vEyePosition, 0u == fragmentInputs.vEyeLayer)`
+ * (also supporting `0` in place of `0u`, optional parens around the condition, and identical
+ * component swizzles on both eye arguments such as `select(scene.vEyePosition.xyz, scene.vEyePositionR.xyz, ...)`).
+ * @param code WGSL fragment shader source
+ * @param replacement replacement expression (e.g. `fragmentInputs.vEyePositionVertex_`)
+ * @returns updated WGSL source and whether any multiview select was replaced
+ */
+function ReplaceMultiviewEyeSelectOutsideComments(code: string, replacement: string): { code: string; replaced: boolean } {
+    let out = "";
+    let copyFrom = 0;
+    let i = 0;
+    let prevSignificantChar = "";
+    let replaced = false;
+
+    while (i < code.length) {
+        const afterComment = SkipWGSLComment(code, i);
+        if (afterComment !== i) {
+            i = afterComment;
+            continue;
+        }
+
+        const ch = code[i];
+        if (IsWGSLWhitespace(ch)) {
+            i++;
+            continue;
+        }
+
+        if (IsWGSLIdentChar(ch)) {
+            const identStart = i;
+            const { ident, next } = ReadWGSLIdent(code, i);
+            i = next;
+
+            if (ident === "select" && prevSignificantChar !== ".") {
+                const openParen = SkipWGSLSpaceAndComments(code, i);
+                if (openParen < code.length && code[openParen] === "(") {
+                    const arg0Start = SkipWGSLSpaceAndComments(code, openParen + 1);
+                    let arg0End = MatchStandaloneMemberChain(code, arg0Start, "scene", "vEyePosition");
+                    let leftFirst = true;
+                    if (arg0End === -1) {
+                        arg0End = MatchStandaloneMemberChain(code, arg0Start, "scene", "vEyePositionR");
+                        leftFirst = false;
+                    }
+                    if (arg0End !== -1) {
+                        const swizzle0 = MatchOptionalSwizzle(code, arg0End);
+                        const comma1 = SkipWGSLSpaceAndComments(code, swizzle0.next);
+                        if (comma1 < code.length && code[comma1] === ",") {
+                            const arg1Start = SkipWGSLSpaceAndComments(code, comma1 + 1);
+                            const arg1End = MatchStandaloneMemberChain(code, arg1Start, "scene", leftFirst ? "vEyePositionR" : "vEyePosition");
+                            if (arg1End !== -1) {
+                                const swizzle1 = MatchOptionalSwizzle(code, arg1End);
+                                const comma2 = SkipWGSLSpaceAndComments(code, swizzle1.next);
+                                if (swizzle0.swizzle === swizzle1.swizzle && comma2 < code.length && code[comma2] === ",") {
+                                    let condPos = SkipWGSLSpaceAndComments(code, comma2 + 1);
+                                    let condParens = 0;
+                                    while (condPos < code.length && code[condPos] === "(") {
+                                        condParens++;
+                                        condPos = SkipWGSLSpaceAndComments(code, condPos + 1);
+                                    }
+
+                                    const expectedOp = leftFirst ? "!=" : "==";
+                                    let afterCond = -1;
+
+                                    // Form A: `fragmentInputs.vEyeLayer (!=|==) (0u|0)`
+                                    const afterLayer = MatchStandaloneMemberChain(code, condPos, "fragmentInputs", "vEyeLayer");
+                                    if (afterLayer !== -1) {
+                                        const opPos = SkipWGSLSpaceAndComments(code, afterLayer);
+                                        if (code.slice(opPos, opPos + 2) === expectedOp) {
+                                            const zeroStart = SkipWGSLSpaceAndComments(code, opPos + 2);
+                                            const zeroTok = ReadWGSLIdent(code, zeroStart);
+                                            if (zeroTok.ident === "0u" || zeroTok.ident === "0") {
+                                                afterCond = zeroTok.next;
+                                            }
+                                        }
+                                    } else {
+                                        // Form B: `(0u|0) (!=|==) fragmentInputs.vEyeLayer`
+                                        const zeroTok = ReadWGSLIdent(code, condPos);
+                                        if (zeroTok.ident === "0u" || zeroTok.ident === "0") {
+                                            const opPos = SkipWGSLSpaceAndComments(code, zeroTok.next);
+                                            if (code.slice(opPos, opPos + 2) === expectedOp) {
+                                                const layerStart = SkipWGSLSpaceAndComments(code, opPos + 2);
+                                                const layerEnd = MatchStandaloneMemberChain(code, layerStart, "fragmentInputs", "vEyeLayer");
+                                                if (layerEnd !== -1) {
+                                                    afterCond = layerEnd;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (afterCond !== -1) {
+                                        let closePos = SkipWGSLSpaceAndComments(code, afterCond);
+                                        let parensValid = true;
+                                        while (condParens > 0) {
+                                            if (closePos >= code.length || code[closePos] !== ")") {
+                                                parensValid = false;
+                                                break;
+                                            }
+                                            condParens--;
+                                            closePos = SkipWGSLSpaceAndComments(code, closePos + 1);
+                                        }
+                                        if (parensValid && closePos < code.length && code[closePos] === ")") {
+                                            const matchEnd = closePos + 1;
+                                            out += code.slice(copyFrom, identStart) + replacement + swizzle0.swizzle;
+                                            copyFrom = matchEnd;
+                                            i = matchEnd;
+                                            prevSignificantChar = swizzle0.swizzle ? swizzle0.swizzle[swizzle0.swizzle.length - 1] : replacement[replacement.length - 1];
+                                            replaced = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -613,20 +899,33 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
             fragmentCode = fragmentCode.replace(/dpdy/g, "(-internals.yFactor_)*dpdy"); // will also handle dpdyCoarse and dpdyFine
         }
 
+        const vertexScan = StripWGSLComments(vertexCode);
+        // Declare `@builtin(view_index) viewIndex : u32` only for vertex shaders reading `vertexInputs.viewIndex`
+        // (multiview / WebGPU view instancing), since the built-in is valid only in a multiview/view-instanced pass.
+        const usesViewIndex = HasStandaloneMemberReadOutsideComments(vertexCode, "vertexInputs", "viewIndex") && !HasLocalOrParamShadow(vertexScan, "vertexInputs");
+
         let vertexEyePositionInit = "";
+        let vertexEyePositionEnd = "";
         if (this.useVertexEyePosition) {
-            const forwarded = this._forwardEyePositionFromVertex(vertexCode, fragmentCode);
+            const forwarded = this._forwardEyePositionFromVertex(vertexCode, vertexScan, fragmentCode, usesViewIndex);
             fragmentCode = forwarded.fragmentCode;
             vertexEyePositionInit = forwarded.vertexInit;
+            vertexEyePositionEnd = forwarded.vertexEnd;
         }
 
         let vertexInputs = "struct VertexInputs {\n  @builtin(vertex_index) vertexIndex : u32,\n  @builtin(instance_index) instanceIndex : u32,\n";
+        if (usesViewIndex) {
+            vertexInputs += "  @builtin(view_index) viewIndex : u32,\n";
+        }
         if (this._attributesInputWGSL.length > 0) {
             vertexInputs += this._attributesInputWGSL.join("\n");
         }
         vertexInputs += "\n};\nvar<private> vertexInputs" + (this._hasNonFloatAttribute ? "_" : "") + " : VertexInputs;\n";
         if (this._hasNonFloatAttribute) {
             vertexInputs += "struct VertexInputs_ {\n  vertexIndex : u32, instanceIndex : u32,\n";
+            if (usesViewIndex) {
+                vertexInputs += "  viewIndex : u32,\n";
+            }
             vertexInputs += this._attributesWGSL.join("\n");
             vertexInputs += "\n};\nvar<private> vertexInputs : VertexInputs_;\n";
         }
@@ -643,6 +942,9 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         let vertexMainStartingCode = `\n  vertexInputs${this._hasNonFloatAttribute ? "_" : ""} = input;\n`;
         if (this._hasNonFloatAttribute) {
             vertexMainStartingCode += "vertexInputs.vertexIndex = vertexInputs_.vertexIndex;\nvertexInputs.instanceIndex = vertexInputs_.instanceIndex;\n";
+            if (usesViewIndex) {
+                vertexMainStartingCode += "vertexInputs.viewIndex = vertexInputs_.viewIndex;\n";
+            }
             vertexMainStartingCode += this._attributesConversionCodeWGSL.join("\n");
             vertexMainStartingCode += "\n";
         }
@@ -650,8 +952,8 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
             vertexMainStartingCode += vertexEyePositionInit;
         }
         const vertexMainEndingCode = this.pureMode
-            ? `  return vertexOutputs;`
-            : `  vertexOutputs.position.y = vertexOutputs.position.y * internals.yFactor_;\n  return vertexOutputs;`;
+            ? `${vertexEyePositionEnd}  return vertexOutputs;`
+            : `${vertexEyePositionEnd}  vertexOutputs.position.y = vertexOutputs.position.y * internals.yFactor_;\n  return vertexOutputs;`;
         let needDiagnosticOff = vertexCode.indexOf(Constants.DISABLEUA) !== -1;
 
         vertexCode =
@@ -834,7 +1136,10 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         if (
             !HasUniformVec4Member(vertexScan, varName, "vEyePosition") ||
             !HasUniformVec4Member(fragmentScan, varName, "vEyePosition") ||
-            HasLocalOrParamShadow(fragmentScan, varName)
+            HasLocalOrParamShadow(vertexScan, varName) ||
+            HasLocalOrParamShadow(vertexScan, "vertexOutputs") ||
+            HasLocalOrParamShadow(fragmentScan, varName) ||
+            HasLocalOrParamShadow(fragmentScan, "fragmentInputs")
         ) {
             return { fragmentCode, vertexInit: "" };
         }
@@ -855,22 +1160,110 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         };
     }
 
-    private _forwardEyePositionFromVertex(vertexCode: string, fragmentCode: string): { fragmentCode: string; vertexInit: string } {
-        const vertexScan = StripWGSLComments(vertexCode);
+    private _tryForwardMultiviewSceneEyePosition(
+        vertexScan: string,
+        fragmentScan: string,
+        fragmentCode: string,
+        usesViewIndex: boolean,
+        varyingName: string
+    ): { fragmentCode: string; vertexInit: string; vertexEnd: string } {
+        if (varyingName in this._webgpuProcessingContext.availableVaryings) {
+            return { fragmentCode, vertexInit: "", vertexEnd: "" };
+        }
+        if (this._webgpuProcessingContext.varyingNextLocation + BuiltInFragmentInterStageVariables >= this.maxInterStageShaderVariables) {
+            return { fragmentCode, vertexInit: "", vertexEnd: "" };
+        }
+        if (
+            !HasUniformVec4Member(vertexScan, "scene", "vEyePosition") ||
+            !HasUniformVec4Member(vertexScan, "scene", "vEyePositionR") ||
+            !HasUniformVec4Member(fragmentScan, "scene", "vEyePosition") ||
+            !HasUniformVec4Member(fragmentScan, "scene", "vEyePositionR") ||
+            HasLocalOrParamShadow(vertexScan, "scene") ||
+            HasLocalOrParamShadow(vertexScan, "vertexOutputs") ||
+            HasLocalOrParamShadow(fragmentScan, "scene") ||
+            HasLocalOrParamShadow(fragmentScan, "fragmentInputs") ||
+            HasLocalOrParamShadow(fragmentScan, "select")
+        ) {
+            return { fragmentCode, vertexInit: "", vertexEnd: "" };
+        }
+
+        // Require a declared `vEyeLayer : u32` varying so fragment eye selection matches vertex output.
+        const hasEyeLayerVarying = this._varyingsWGSL.some((decl) => /\bvEyeLayer\s*:\s*u32\b/.test(decl));
+        if (!hasEyeLayerVarying) {
+            return { fragmentCode, vertexInit: "", vertexEnd: "" };
+        }
+
+        let vertexInit = "";
+        let vertexEnd = "";
+        if (usesViewIndex && IsDirectViewIndexEyeLayer(vertexScan)) {
+            // Hardware multiview / WebGPU view instancing (`vertexOutputs.vEyeLayer = vertexInputs.viewIndex;`).
+            vertexInit = `  vertexOutputs.${varyingName} = select(scene.vEyePosition, scene.vEyePositionR, vertexInputs.viewIndex != 0u);\n`;
+        } else if (/(?:^|[^.\w])vertexOutputs\s*\.\s*vEyeLayer\s*=(?!=)/.test(vertexScan) && !VertexMainHasReturn(vertexScan)) {
+            // General stereo/multiview (e.g. instanced stereo setting `vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;`).
+            // Evaluate right before `return vertexOutputs;` so the forwarded eye always matches the flat `vEyeLayer`.
+            vertexEnd = `  vertexOutputs.${varyingName} = select(scene.vEyePosition, scene.vEyePositionR, vertexOutputs.vEyeLayer != 0u);\n`;
+        } else {
+            // Do NOT rewrite the fragment `select(...)` when vertex-side multiview selection cannot be verified;
+            // falling back to left-eye-only `scene.vEyePosition` would corrupt right-eye rendering.
+            return { fragmentCode, vertexInit: "", vertexEnd: "" };
+        }
+
+        const selectRewritten = ReplaceMultiviewEyeSelectOutsideComments(fragmentCode, `fragmentInputs.${varyingName}`);
+        if (!selectRewritten.replaced) {
+            return { fragmentCode, vertexInit: "", vertexEnd: "" };
+        }
+        // If any standalone `scene.vEyePositionR` remains (e.g. a custom non-select branch), leave the shader untouched.
+        if (HasStandaloneMemberReadOutsideComments(selectRewritten.code, "scene", "vEyePositionR")) {
+            return { fragmentCode, vertexInit: "", vertexEnd: "" };
+        }
+
+        // Also forward standalone `scene.vEyePosition.w` (the shared scene handedness sign used in normal blocks)
+        // so multiview shaders make zero fragment-stage `scene.vEyePosition` UBO reads, without altering any
+        // explicit standalone `scene.vEyePosition.xyz` read a custom shader may intentionally keep.
+        const handednessRewritten = ReplaceStandaloneMemberReadOutsideComments(selectRewritten.code, "scene", "vEyePosition", `fragmentInputs.${varyingName}.w`, "w");
+
+        const location = this._webgpuProcessingContext.getVaryingNextLocation("vec4<f32>", 0);
+        this._webgpuProcessingContext.availableVaryings[varyingName] = location;
+        this._varyingsWGSL.push(`  @location(${location}) @interpolate(flat) ${varyingName} : vec4<f32>,`);
+        this._varyingNamesWGSL.push(varyingName);
+
+        return {
+            fragmentCode: handednessRewritten.code,
+            vertexInit,
+            vertexEnd,
+        };
+    }
+
+    private _forwardEyePositionFromVertex(
+        _vertexCode: string,
+        vertexScan: string,
+        fragmentCode: string,
+        usesViewIndex: boolean
+    ): { fragmentCode: string; vertexInit: string; vertexEnd: string } {
         const fragmentScan = StripWGSLComments(fragmentCode);
         let vertexInit = "";
+        let vertexEnd = "";
 
-        // 1. Scene UBO (`scene.vEyePosition`).
-        const sceneForward = this._tryForwardUniformEyePosition(vertexScan, fragmentScan, fragmentCode, "scene", "vEyePositionVertex_");
-        fragmentCode = sceneForward.fragmentCode;
-        vertexInit += sceneForward.vertexInit;
+        // 1. Scene UBO: multiview (`select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)`)
+        //    or single-view (`scene.vEyePosition`). If the fragment references `scene.vEyePositionR`, NEVER fall back
+        //    to the single-view path — preserve eye selection untouched if the vertex multiview check fails.
+        if (HasStandaloneMemberReadOutsideComments(fragmentCode, "scene", "vEyePositionR")) {
+            const multiviewForward = this._tryForwardMultiviewSceneEyePosition(vertexScan, fragmentScan, fragmentCode, usesViewIndex, "vEyePositionVertex_");
+            fragmentCode = multiviewForward.fragmentCode;
+            vertexInit += multiviewForward.vertexInit;
+            vertexEnd += multiviewForward.vertexEnd;
+        } else {
+            const sceneForward = this._tryForwardUniformEyePosition(vertexScan, fragmentScan, fragmentCode, "scene", "vEyePositionVertex_");
+            fragmentCode = sceneForward.fragmentCode;
+            vertexInit += sceneForward.vertexInit;
+        }
 
         // 2. Leftover UBO (`uniforms.vEyePosition`, used by custom / materials-library WGSL shaders).
         const uniformForward = this._tryForwardUniformEyePosition(vertexScan, fragmentScan, fragmentCode, leftOverVarName, "vUniformEyePositionVertex_");
         fragmentCode = uniformForward.fragmentCode;
         vertexInit += uniformForward.vertexInit;
 
-        return { fragmentCode, vertexInit };
+        return { fragmentCode, vertexInit, vertexEnd };
     }
 
     protected _generateLeftOverUBOCode(name: string, uniformBufferDescription: WebGPUBufferDescription): string {
