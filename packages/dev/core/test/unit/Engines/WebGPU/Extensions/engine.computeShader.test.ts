@@ -1,4 +1,5 @@
 import { type ComputeEffect, type IComputeEffectCreationOptions } from "core/Compute/computeEffect";
+import { ComputeShader } from "core/Compute/computeShader.pure";
 import { type ComputeCompilationMessages } from "core/Engines/Extensions/engine.computeShader.pure";
 import { RegisterEnginesWebGPUExtensionsEngineComputeShader } from "core/Engines/WebGPU/Extensions/engine.computeShader.pure";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
@@ -23,7 +24,10 @@ const createEngine = () => {
         shaderPlatformName: "WEBGPU",
         isNDCHalfZRange: true,
         useReverseDepthBuffer: false,
-        getCaps: () => ({}),
+        getCaps: () => ({ supportComputeShaders: true }),
+        createComputeContext: () => ({}),
+        createComputeEffect: (...args: Parameters<WebGPUEngine["createComputeEffect"]>) =>
+            WebGPUEngine.prototype.createComputeEffect.apply(engine as unknown as WebGPUEngine, args),
         getHostDocument: (): null => null,
         createComputePipelineContext: () => ({
             isAsync: false,
@@ -60,7 +64,10 @@ const createEngine = () => {
         pendingCompilations.shift()!(null);
     };
 
-    return { createComputeEffect, failCompilation, succeedCompilation };
+    /** What WebGPU device recovery does: recompile every cached effect in place, without recreating it. */
+    const recoverDevice = () => WebGPUEngine.prototype._rebuildComputeEffects.call(engine as unknown as WebGPUEngine);
+
+    return { engine: engine as unknown as WebGPUEngine, createComputeEffect, failCompilation, succeedCompilation, recoverDevice };
 };
 
 describe("WebGPUEngine.createComputeEffect cache hits", () => {
@@ -137,5 +144,142 @@ describe("WebGPUEngine.createComputeEffect cache hits", () => {
 
         expect(onError).toHaveBeenCalledOnce();
         expect(onCompiled).not.toHaveBeenCalled();
+    });
+
+    it("releases the creating caller's callbacks once compilation succeeds when asked to", () => {
+        const { createComputeEffect, succeedCompilation } = createEngine();
+        const onCompiled = vi.fn();
+        const effect = createComputeEffect({ onCompiled, onError: vi.fn(), releaseCallbacksOnSettle: true });
+
+        succeedCompilation();
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+        expect(onCompiled.mock.contexts[0]).toBe(effect);
+        expect(effect.onCompiled).toBeNull();
+        expect(effect.onError).toBeNull();
+    });
+
+    it("releases the creating caller's callbacks once compilation fails when asked to", () => {
+        const { createComputeEffect, failCompilation } = createEngine();
+        const onError = vi.fn();
+        const effect = createComputeEffect({ onCompiled: vi.fn(), onError, releaseCallbacksOnSettle: true });
+
+        failCompilation("notDefinedAnywhere is not defined");
+
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onError.mock.contexts[0]).toBe(effect);
+        expect(effect.onCompiled).toBeNull();
+        expect(effect.onError).toBeNull();
+    });
+
+    it("keeps handlers assigned after creation when the creation callbacks are released", () => {
+        const { createComputeEffect, succeedCompilation, failCompilation, recoverDevice } = createEngine();
+        const creationOnError = vi.fn();
+        const effect = createComputeEffect({ onCompiled: vi.fn(), onError: creationOnError, releaseCallbacksOnSettle: true });
+
+        succeedCompilation();
+        expect(effect.onError).toBeNull();
+
+        const laterOnError = vi.fn(function (this: unknown) {});
+        const laterOnCompiled = vi.fn(function (this: unknown) {});
+        effect.onError = laterOnError;
+        effect.onCompiled = laterOnCompiled;
+
+        recoverDevice();
+        succeedCompilation();
+        expect(laterOnCompiled).toHaveBeenCalledOnce();
+        expect(laterOnCompiled.mock.contexts[0]).toBe(effect);
+        expect(effect.onError).toBe(laterOnError);
+
+        recoverDevice();
+        failCompilation("notDefinedAnywhere is not defined");
+        expect(laterOnError).toHaveBeenCalledOnce();
+        expect(laterOnError.mock.contexts[0]).toBe(effect);
+        expect(creationOnError).not.toHaveBeenCalled();
+    });
+
+    it("keeps the creating caller's callbacks while compilation is pending", () => {
+        const { createComputeEffect } = createEngine();
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+
+        const effect = createComputeEffect({ onCompiled, onError });
+
+        expect(effect.onCompiled).toBe(onCompiled);
+        expect(effect.onError).toBe(onError);
+    });
+
+    it("keeps the callbacks by default so a recompile of the settled effect reports again", () => {
+        const { createComputeEffect, succeedCompilation, failCompilation, recoverDevice } = createEngine();
+        const onCompiled = vi.fn(function (this: unknown) {});
+        const onError = vi.fn(function (this: unknown) {});
+        const effect = createComputeEffect({ onCompiled, onError });
+
+        succeedCompilation();
+        expect(onCompiled).toHaveBeenCalledOnce();
+        expect(onCompiled.mock.contexts[0]).toBe(effect);
+        expect(effect.onCompiled).toBe(onCompiled);
+        expect(effect.onError).toBe(onError);
+
+        recoverDevice();
+        succeedCompilation();
+        expect(onCompiled).toHaveBeenCalledTimes(2);
+
+        recoverDevice();
+        failCompilation("notDefinedAnywhere is not defined");
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onError.mock.contexts[0]).toBe(effect);
+    });
+});
+
+describe("ComputeShader callback release", () => {
+    beforeEach(() => {
+        RegisterEnginesWebGPUExtensionsEngineComputeShader();
+        vi.spyOn(Logger, "Error").mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    const createShader = (options: { releaseCallbacksOnSettle?: boolean }) => {
+        const harness = createEngine();
+        const shader = new ComputeShader("shader", harness.engine, { computeSource }, { bindingsMapping: {}, ...options });
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        shader.onCompiled = onCompiled;
+        shader.onError = onError;
+        shader.isReady();
+        const effect = Object.values(harness.engine._compiledComputeEffects)[0];
+        return { ...harness, shader, effect, onCompiled, onError };
+    };
+
+    it("drops the creation callbacks from the cached effect after settlement when asked to", () => {
+        const { succeedCompilation, effect, onCompiled } = createShader({ releaseCallbacksOnSettle: true });
+
+        succeedCompilation();
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+        expect(effect.onCompiled).toBeNull();
+        expect(effect.onError).toBeNull();
+    });
+
+    it("drops the creation callbacks from the cached effect after a failed compilation when asked to", () => {
+        const { failCompilation, effect, onError } = createShader({ releaseCallbacksOnSettle: true });
+
+        failCompilation("notDefinedAnywhere is not defined");
+
+        expect(onError).toHaveBeenCalledExactlyOnceWith(effect, effect.getCompilationError());
+        expect(effect.onCompiled).toBeNull();
+        expect(effect.onError).toBeNull();
+    });
+
+    it("keeps the callbacks on the cached effect by default", () => {
+        const { succeedCompilation, effect, onCompiled, onError } = createShader({});
+
+        succeedCompilation();
+
+        expect(effect.onCompiled).toBe(onCompiled);
+        expect(effect.onError).toBe(onError);
     });
 });

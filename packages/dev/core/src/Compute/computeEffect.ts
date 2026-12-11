@@ -64,6 +64,12 @@ export interface IComputeEffectCreationOptions {
      * If true, the engine should create an explicit pipeline layout for the compute effect instead of using an automatic layout.
      */
     useExplicitComputePipelineLayout?: boolean;
+    /**
+     * If true, `onCompiled` and `onError` are one-shot: they are cleared from the effect once the first compilation settles,
+     * so a cached effect does not keep the creating caller's closure alive. Defaults to false (the callbacks stay on the effect
+     * and are called again each time the effect is recompiled, for example after a WebGPU device recovery).
+     */
+    releaseCallbacksOnSettle?: boolean;
 }
 
 /**
@@ -119,6 +125,9 @@ export class ComputeEffect {
     private _engine: AbstractEngine;
     private _isReady = false;
     private _compilationError = "";
+    private _releaseCallbacksOnSettle: boolean;
+    private _creationOnCompiled: Nullable<(effect: ComputeEffect) => void> = null;
+    private _creationOnError: Nullable<(effect: ComputeEffect, errors: string) => void> = null;
     /** @internal */
     public _key: string = "";
     private _computeSourceCodeOverride: string = "";
@@ -152,6 +161,11 @@ export class ComputeEffect {
         this.defines = options.defines ?? "";
         this.onError = options.onError;
         this.onCompiled = options.onCompiled;
+        this._releaseCallbacksOnSettle = !!options.releaseCallbacksOnSettle;
+        if (this._releaseCallbacksOnSettle) {
+            this._creationOnCompiled = options.onCompiled;
+            this._creationOnError = options.onError;
+        }
         this._entryPoint = options.entryPoint ?? "main";
         this._useExplicitComputePipelineLayout = !!options.useExplicitComputePipelineLayout;
 
@@ -414,9 +428,8 @@ export class ComputeEffect {
                 }
                 this._compilationError = "";
                 this._isReady = true;
-                if (this.onCompiled) {
-                    this.onCompiled(this);
-                }
+                const onCompiled = this._releaseCallbacks().onCompiled;
+                onCompiled?.call(this, this);
                 this.onCompileObservable.notifyObservers(this);
                 this.onCompileObservable.clear();
 
@@ -435,6 +448,26 @@ export class ComputeEffect {
             }
             this._processCompilationErrors(err, previousPipelineContext);
         }
+    }
+
+    /**
+     * Returns the current callbacks. When the effect was created with `releaseCallbacksOnSettle`, the creation callbacks are cleared
+     * from the effect; handlers assigned to the public fields after creation are left in place.
+     * @returns the callbacks that were set
+     */
+    private _releaseCallbacks() {
+        const { onCompiled, onError } = this;
+        if (this._releaseCallbacksOnSettle) {
+            if (this.onCompiled === this._creationOnCompiled) {
+                this.onCompiled = null;
+            }
+            if (this.onError === this._creationOnError) {
+                this.onError = null;
+            }
+            this._creationOnCompiled = null;
+            this._creationOnError = null;
+        }
+        return { onCompiled, onError };
     }
 
     private _processCompilationErrors(e: ComputeCompilationMessages | string, previousPipelineContext: Nullable<IComputePipelineContext> = null) {
@@ -483,9 +516,8 @@ export class ComputeEffect {
             this._isReady = true;
         }
 
-        if (this.onError) {
-            this.onError(this, this._compilationError);
-        }
+        const onError = this._releaseCallbacks().onError;
+        onError?.call(this, this, this._compilationError);
         this.onErrorObservable.notifyObservers(this);
     }
 
