@@ -126,6 +126,8 @@ export class ComputeEffect {
     private _isReady = false;
     private _compilationError = "";
     private _releaseCallbacksOnSettle: boolean;
+    private _creationOnCompiled: Nullable<(effect: ComputeEffect) => void> = null;
+    private _creationOnError: Nullable<(effect: ComputeEffect, errors: string) => void> = null;
     /** @internal */
     public _key: string = "";
     private _computeSourceCodeOverride: string = "";
@@ -160,6 +162,10 @@ export class ComputeEffect {
         this.onError = options.onError;
         this.onCompiled = options.onCompiled;
         this._releaseCallbacksOnSettle = !!options.releaseCallbacksOnSettle;
+        if (this._releaseCallbacksOnSettle) {
+            this._creationOnCompiled = options.onCompiled;
+            this._creationOnError = options.onError;
+        }
         this._entryPoint = options.entryPoint ?? "main";
         this._useExplicitComputePipelineLayout = !!options.useExplicitComputePipelineLayout;
 
@@ -445,14 +451,21 @@ export class ComputeEffect {
     }
 
     /**
-     * Returns the current callbacks, clearing them from the effect only when the effect was created with `releaseCallbacksOnSettle`.
+     * Returns the current callbacks. When the effect was created with `releaseCallbacksOnSettle`, the creation callbacks are cleared
+     * from the effect; handlers assigned to the public fields after creation are left in place.
      * @returns the callbacks that were set
      */
     private _releaseCallbacks() {
         const { onCompiled, onError } = this;
         if (this._releaseCallbacksOnSettle) {
-            this.onCompiled = null;
-            this.onError = null;
+            if (this.onCompiled === this._creationOnCompiled) {
+                this.onCompiled = null;
+            }
+            if (this.onError === this._creationOnError) {
+                this.onError = null;
+            }
+            this._creationOnCompiled = null;
+            this._creationOnError = null;
         }
         return { onCompiled, onError };
     }

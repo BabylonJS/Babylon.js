@@ -54,6 +54,12 @@ export interface IComputeShaderOptions {
      * If true, the engine should create an explicit pipeline layout for this compute shader instead of using an automatic layout.
      */
     useExplicitComputePipelineLayout?: boolean;
+
+    /**
+     * If true, `onCompiled` and `onError` are one-shot on the underlying cached compute effect: they are released once the first compilation settles,
+     * so the engine's effect cache does not keep the callbacks' closures alive. Defaults to false (the callbacks stay on the effect and are called again when it is recompiled).
+     */
+    releaseCallbacksOnSettle?: boolean;
 }
 
 type ComputeBindingListInternal = { [key: string]: { type: ComputeBindingType; object: any; indexInGroupEntries?: number; buffer?: Nullable<DataBuffer> } };
@@ -374,6 +380,7 @@ export class ComputeShader {
                 onCompiled: this.onCompiled,
                 onError: this.onError,
                 useExplicitComputePipelineLayout: this._options.useExplicitComputePipelineLayout,
+                releaseCallbacksOnSettle: this._options.releaseCallbacksOnSettle,
             });
         }
 
