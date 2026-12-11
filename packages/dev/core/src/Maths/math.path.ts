@@ -1224,13 +1224,30 @@ export class Curve3 {
             }
         } else {
             const dStep = 1 / steps;
-            let theta = 0;
-            let point: Vector3;
-            do {
-                point = center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta))));
-                arc.push(point);
-                theta += dStep;
-            } while (!point.equalsWithEpsilon(third, radius * dStep * 1.1));
+            // Angle from first to third around zAxis, in (0, 2 * PI]. An arc of almost a full turn ends next to
+            // where it starts, so the closeness test below only counts in the last half turn of the arc.
+            const thirdFromCenter = third.subtract(center);
+            let sweep = Math.atan2(Vector3.Dot(thirdFromCenter, yAxis), Vector3.Dot(thirdFromCenter, xAxis));
+            if (sweep <= 0) {
+                sweep += 2 * Math.PI;
+            }
+            const minEndTheta = sweep - Math.PI;
+            if (dStep < sweep) {
+                // Sample from the start (theta = 0) until a sample in the last half turn is close to third.
+                // A short arc whose start already passes the end test reduces to [first, third].
+                let theta = 0;
+                let pointTheta: number;
+                let point: Vector3;
+                do {
+                    pointTheta = theta;
+                    point = center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta))));
+                    arc.push(point);
+                    theta += dStep;
+                } while (pointTheta < minEndTheta || !point.equalsWithEpsilon(third, radius * dStep * 1.1));
+            } else {
+                // One step spans the whole arc (this includes steps = 0, where dStep is Infinity): keep only the start
+                arc.push(center.add(xAxis.scale(radius)));
+            }
             arc.push(third);
             if (closed) {
                 arc.push(first);
