@@ -278,6 +278,10 @@
 
     // Conductor IBL Fresnel
     vec3 conductorIblFresnel = computeConductorIblFresnel(baseConductorReflectance, baseGeoInfo.environmentBrdf);
+    #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
+        // OpenPBR: F_metal = specular_weight * F82(base_color, specular_color).
+        conductorIblFresnel *= specular_weight;
+    #endif
     #ifdef THIN_FILM
         // Conductor thin film — keep using coloredF0 (no scalar IOR available for metals).
         // Normal-incidence F0 for energy-correct split-sum magnitude.

@@ -171,7 +171,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     );
 
     // Base Metallic
-    let baseConductorReflectance: ReflectanceParams = conductorReflectance(base_color, specular_color, specular_weight);
+    let baseConductorReflectance: ReflectanceParams = conductorReflectance(base_color, specular_color);
 
     // Absorption for entire volume thickness
     var volume_absorption: vec3f = vec3f(1.0f);
