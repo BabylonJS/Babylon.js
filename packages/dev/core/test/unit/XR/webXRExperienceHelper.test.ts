@@ -381,5 +381,83 @@ describe("WebXRExperienceHelper", () => {
             expect(scene.activeCamera).toBe(nonVRCamera);
             expect(helper.state).toBe(WebXRState.NOT_IN_XR);
         });
+
+        it("rolls back mandatory end-observer registration and restores NOT_IN_XR so entry can retry if a nested public replay throws", async () => {
+            const nonVRCamera = scene.activeCamera as UniversalCamera;
+            const endHandlers: Array<() => void> = [];
+            vi.mocked(helper.sessionManager.initializeSessionAsync).mockRestore();
+            vi.spyOn(helper.sessionManager, "runXRRenderLoop").mockImplementation(() => {});
+            vi.spyOn(helper.sessionManager, "setReferenceSpaceTypeAsync").mockResolvedValue({} as XRReferenceSpace);
+            vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
+            const requestSession = vi.fn(async () => {
+                let onEnd: (() => void) | null = null;
+                const session: any = {
+                    addEventListener: vi.fn((event: string, cb: () => void) => {
+                        if (event === "end") {
+                            onEnd = cb;
+                            endHandlers.push(cb);
+                        }
+                    }),
+                    removeEventListener: vi.fn(),
+                    updateRenderState: vi.fn(),
+                    requestReferenceSpace: vi.fn(async () => ({})),
+                    requestAnimationFrame: vi.fn(() => 1),
+                    cancelAnimationFrame: vi.fn(),
+                    end: vi.fn(async () => {
+                        onEnd?.();
+                    }),
+                    renderState: {},
+                };
+                return session;
+            });
+            (helper.sessionManager as any)._xrNavigator = { xr: { requestSession } };
+
+            const replayError = new Error("nested public replay failed");
+            let shouldInstallThrowingListener = false;
+            const nestedPublicOneShot = vi.fn(() => {
+                throw replayError;
+            });
+            const customObservable = new Observable<any>(() => {
+                if (shouldInstallThrowingListener) {
+                    shouldInstallThrowingListener = false;
+                    customObservable.addOnce(nestedPublicOneShot);
+                }
+            }, true);
+            helper.sessionManager.onXRSessionEnded = customObservable;
+
+            // Session 1: enter and end so onXRSessionEnded records the triggered state.
+            await helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+            endHandlers[0]();
+            expect(scene.activeCamera).toBe(nonVRCamera);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+
+            const activeObserversBeforeFailedAttempt = customObservable.observers.filter((observer) => !observer._willBeUnregistered).length;
+
+            // Failed Session 2 attempt: nested public one-shot replays synchronously and throws during mandatory registration.
+            shouldInstallThrowingListener = true;
+            await expect(helper.enterXRAsync("immersive-vr", "local-floor", {} as any)).rejects.toBe(replayError);
+
+            expect(nestedPublicOneShot).toHaveBeenCalledTimes(1);
+            expect(requestSession).toHaveBeenCalledTimes(1);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+            expect(scene.activeCamera).toBe(nonVRCamera);
+            expect(customObservable.observers.filter((observer) => !observer._willBeUnregistered)).toHaveLength(activeObserversBeforeFailedAttempt);
+
+            // Retry Session 2: must succeed cleanly with no leftover observer from the failed attempt.
+            await helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+            expect(requestSession).toHaveBeenCalledTimes(2);
+            expect(scene.activeCamera).toBe(helper.camera);
+            expect(helper.state).toBe(WebXRState.ENTERING_XR);
+            expect(customObservable.observers.filter((observer) => !observer._willBeUnregistered)).toHaveLength(activeObserversBeforeFailedAttempt + 1);
+
+            const statesOnEnd: WebXRState[] = [];
+            helper.onStateChangedObservable.add((state) => statesOnEnd.push(state));
+            endHandlers[1]();
+
+            expect(statesOnEnd).toEqual([WebXRState.EXITING_XR, WebXRState.NOT_IN_XR]);
+            expect(nestedPublicOneShot).toHaveBeenCalledTimes(1);
+            expect(scene.activeCamera).toBe(nonVRCamera);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+        });
     });
 });

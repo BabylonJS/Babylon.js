@@ -292,7 +292,12 @@ export class Observable<T> implements IReadonlyObservable<T> {
         }
 
         if (this._onObserverAdded) {
-            this._onObserverAdded(observer);
+            try {
+                this._onObserverAdded(observer);
+            } catch (error) {
+                this._remove(observer, observer._willBeUnregistered);
+                throw error;
+            }
         }
 
         // If the observable was already triggered and the observable is set to notify if triggered, notify the new observer
