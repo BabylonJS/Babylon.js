@@ -165,9 +165,10 @@ export const performanceTests = async (engineType = "webgl2", testFileName = "co
 
         await page.evaluate(evaluateInitEngineForVisualization, {
             engineName: engineType,
+            useLargeWorldRendering: false,
             useReverseDepthBuffer: "false",
             useNonCompatibilityMode: " false",
-            baseUrl: getGlobalConfig({ root: config.root }).baseUrl,
+            baseUrl: getGlobalConfig({ root: config.root, usesDevHost: false }).baseUrl,
         });
     }
 

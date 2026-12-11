@@ -4,6 +4,7 @@ import * as fs from "fs";
 import { test, expect, Page } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
 import { FetchSnippet, ParseSnippetResponse, CreateTypeScriptTranspiler, PlaygroundDocumentRequiresPreviewError, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
+import { type WebGPUEngineOptions } from "core/Engines/webgpuEngine";
 import * as ts from "typescript";
 
 // Reusable TypeScript transpiler for TS→JS conversion on the Node side
@@ -397,7 +398,7 @@ export const evaluateInitEngineForVisualization = async ({
             wasmPath: baseUrl + "/twgsl/twgsl.wasm",
         };
 
-        const options: BABYLON.WebGPUEngineOptions = {
+        const options: WebGPUEngineOptions = {
             enableAllFeatures: true,
             setMaximumLimits: true,
             antialias: false,
@@ -441,7 +442,8 @@ export const evaluateInitEngineForVisualization = async ({
         forceUseNonCompatibilityMode: window.forceUseNonCompatibilityMode,
         engineName,
         renderer: (window.engine as any)._glRenderer,
-        clipControlSupported: useNDCHalfZRange && window.engine?._gl?.getSupportedExtensions()?.includes("EXT_clip_control"),
+        // Only the WebGL engine has a GL context
+        clipControlSupported: useNDCHalfZRange && window.engine instanceof BABYLON.Engine && !!window.engine._gl?.getSupportedExtensions()?.includes("EXT_clip_control"),
         isNDCHalfZRange: window.engine?.isNDCHalfZRange,
     };
 };
@@ -632,7 +634,7 @@ export const evaluatePrepareScene = async ({
     return true;
 };
 
-export const evaluateRenderSceneForVisualization = async ({ renderCount, continueRenderingOnDone }: { renderCount: number; continueRenderingOnDone: boolean }) => {
+export const evaluateRenderSceneForVisualization = async ({ renderCount, continueRenderingOnDone }: { renderCount: number; continueRenderingOnDone?: boolean }) => {
     return new Promise((resolve) => {
         if (!window.scene || !window.engine) {
             return resolve(false);
@@ -703,13 +705,14 @@ export const evaluateDisposeSceneForVisualization = async (engineFlags: { forceU
 
 export const evaluateIsGLError = async () => {
     try {
-        const gl = window.engine!._gl,
-            glError = gl ? gl.getError() : 0;
-        if (gl && glError !== 0) {
+        const engine = window.engine;
+        // A missing engine reports an error, as reading its context did
+        if (!engine) {
             return true;
-        } else {
-            return false;
         }
+        // Only the WebGL engine has a GL context
+        const gl = engine instanceof BABYLON.Engine ? engine._gl : null;
+        return !!gl && gl.getError() !== gl.NO_ERROR;
     } catch (e) {
         return true;
     }
