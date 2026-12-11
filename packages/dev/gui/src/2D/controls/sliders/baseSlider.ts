@@ -500,7 +500,12 @@ export class BaseSlider extends Control {
         const numerator = position * range;
         const denominator = length * stepSize;
         const productsAreNormal = isFinite(numerator) && isFinite(denominator) && numerator >= BaseSlider._MinNormal && denominator >= BaseSlider._MinNormal;
-        const steps = productsAreNormal ? numerator / denominator : (position / length) * (range / stepSize);
+        // Fallback: when products are not normal we divide differently to stay finite.
+        // If range/stepSize is finite, (position/length)*(range/stepSize) is accurate (the large-exponent path).
+        // If range/stepSize overflows (subnormal step), (position*range)/(length*stepSize) stays finite
+        // because length*stepSize is then normal even when position*range is subnormal.
+        const rangePerStep = range / stepSize;
+        const steps = productsAreNormal ? numerator / denominator : isFinite(rangePerStep) ? (position / length) * rangePerStep : (position * range) / (length * stepSize);
         const tiesDown = this._step < 0;
         let index = tiesDown ? -Math.round(-steps) : Math.round(steps);
 
@@ -531,8 +536,9 @@ export class BaseSlider extends Control {
             // The double nearest to the decimal grid point, without floating-point noise
             value = scaledValue / scales.value;
         } else if (Number.isSafeInteger(index)) {
-            // The double nearest to minimum + index * step, rounded once
-            value = ExactToDouble(ExactAdd(ExactFromDouble(minimum), ExactMultiply(ExactFromInteger(index), ExactFromDouble(step)), 1));
+            // The double nearest to minimum + index * step, rounded once; for minimum = 0 this is a
+            // single multiplication with no intermediate rounding
+            value = minimum === 0 ? index * step : ExactToDouble(ExactAdd(ExactFromDouble(minimum), ExactMultiply(ExactFromInteger(index), ExactFromDouble(step)), 1));
         } else {
             value = minimum + index * step;
         }

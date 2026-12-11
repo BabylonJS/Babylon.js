@@ -231,4 +231,21 @@ describe("Slider step", () => {
         expect(dragTo(slider, 0.5 - 2 ** -54)).toBe(0);
         expect(dragTo(slider, 0.5)).toBe(2 ** -1022);
     });
+
+    it("does not produce NaN when the numerator underflows to subnormal in the step-count fallback", () => {
+        // step = 2**-1024 is subnormal, so range/step overflows to Infinity.
+        // At position = Number.MIN_VALUE the numerator (position * range) is also subnormal, and
+        // the old fallback (position/length) * (range/step) gives 0 * Inf = NaN because
+        // position/length rounds to 0. The reordered fallback (position*range)/(length*step) stays finite.
+        const slider = createSlider(0, 1, 2 ** -1024);
+        expect(dragTo(slider, Number.MIN_VALUE)).toBe(0); // step count ≈ 9e-18, rounds to index 0 = minimum
+    });
+
+    it("computes a fractional-step grid with zero minimum without exact decimal form", () => {
+        // step = 1/3 has no exact decimal form; minimum = 0 so value = index * step (single
+        // multiplication, no ExactToDouble allocation on each drag)
+        const slider = createSlider(0, 1, 1 / 3);
+        expect(dragTo(slider, 20)).toBe(1 / 3);  // index 1
+        expect(dragTo(slider, 70)).toBe(2 / 3);  // index 2
+    });
 });
