@@ -55,4 +55,6 @@ uniform Atmosphere {
     float multiScatteringAzimuthSampleCount;
     float multiScatteringInclinationSampleCount;
     float diffuseSkyIrradianceLutSampleCount;
+    mat4 inverseViewProjectionWithoutTranslationR;
+    mat4 viewProjectionWithoutTranslation;
 };

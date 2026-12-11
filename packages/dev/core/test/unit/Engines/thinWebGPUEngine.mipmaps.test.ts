@@ -66,6 +66,22 @@ describe("ThinWebGPUEngine._generateMipmaps", () => {
         }
     });
 
+    it("generates the computed mip chain for every layer of a render target texture array", () => {
+        // as a render target texture creates it, with layers (the view of each eye, one per layer, for instance)
+        texture = new InternalTexture(engine, InternalTextureSource.RenderTarget, true);
+        texture.width = 256;
+        texture.height = 128;
+        texture.depth = 2;
+        texture.is2DArray = true;
+        texture._hardwareTexture = new WebGPUHardwareTexture(engine);
+
+        engine._generateMipmaps(texture, uploadEncoder);
+
+        expect(engine._textureHelper.generateMipmaps).toHaveBeenCalledTimes(2);
+        expect(engine._textureHelper.generateMipmaps).toHaveBeenNthCalledWith(1, texture._hardwareTexture, 9, 0, uploadEncoder);
+        expect(engine._textureHelper.generateMipmaps).toHaveBeenNthCalledWith(2, texture._hardwareTexture, 9, 1, uploadEncoder);
+    });
+
     it("keeps raw 2D textures on layer zero with their configured mip count", () => {
         texture = new InternalTexture(engine, InternalTextureSource.Raw, true);
         texture.width = 256;

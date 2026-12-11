@@ -79,7 +79,12 @@
     #ifdef PREPASS_NORMAL_WORLDSPACE
         WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_NORMAL_INDEX, vec4(normalW, writeGeometryInfo));
     #else
-        WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_NORMAL_INDEX, vec4(normalize((view * vec4(normalW, 0.0)).rgb), writeGeometryInfo));
+        // with multiview, in the view of the eye of the fragment
+        #ifdef MULTIVIEW
+            WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_NORMAL_INDEX, vec4(normalize((sceneEyeData(view, viewR) * vec4(normalW, 0.0)).rgb), writeGeometryInfo));
+        #else
+            WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_NORMAL_INDEX, vec4(normalize((view * vec4(normalW, 0.0)).rgb), writeGeometryInfo));
+        #endif
     #endif
 #endif
 

@@ -8,8 +8,12 @@ import {
     type IViewportLike,
     type Nullable,
     type IStencilStateProperties,
+    type Camera,
+    type IColor4Like,
 } from "core/index";
 import { Constants } from "core/Engines/constants";
+import { Matrix } from "core/Maths/math.vector.pure";
+import { ComputeViewportClipToTargetClipToRef, EyesCoverTarget, GetCameraEyes, GetRectsOutsideEyesToRef, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphTask } from "../../frameGraphTask";
 
 /**
@@ -126,6 +130,58 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
     protected _outputHeight: number;
 
     /**
+     * The camera whose eyes (rig cameras) the post process is applied for, one at a time (see _getEyes), if the post process depends on the camera
+     * @internal
+     */
+    public _eyesCamera: Nullable<Camera> = null;
+
+    /**
+     * The eye (rig camera) the post process is applied for in the current draw, when the task applies it for each eye (see _getEyes)
+     * @internal
+     */
+    public _currentEye: Nullable<Camera> = null;
+
+    /**
+     * The transformation from the clip space of the viewport of the current eye to the clip space of the output texture (identity without eye).
+     * The projections of the eye followed by this transformation project to the coordinates of the output texture (uv, gl_FragCoord / size)
+     * @internal
+     */
+    public readonly _currentEyeClipToTarget = Matrix.Identity();
+
+    /**
+     * Whether the source texture is an image of the output: where the task does not draw, the output can take the source instead. When the
+     * task applies the post process for each eye (see _getEyes) and the viewports of the eyes do not cover the output, the pixels outside
+     * them are then copied from the source (see _copySourceOutsideEyes). False by default: the pixels outside the eyes are left as they are
+     * (the source of a task can be anything: the lighting volume the volumetric lighting blends over the scene, for e.g.)
+     * @internal
+     */
+    public _sourceIsImageOfOutput = false;
+
+    /**
+     * The value the pixels of the output outside the viewports of the eyes are cleared to, when the source is not an image of the output (see
+     * _sourceIsImageOfOutput) but what reads the output must not find older pixels there: the reflections to blur, for e.g., whose blur would
+     * otherwise pull a previous frame's reflection out of a gap between the eyes. Null by default: the pixels outside the eyes are left as they are
+     * @internal
+     */
+    public _clearColorOutsideEyes: Nullable<IColor4Like> = null;
+
+    private readonly _eyeRect: IViewportLike = { x: 0, y: 0, width: 0, height: 0 };
+    private readonly _rectsOutsideEyes: IViewportLike[] = [];
+    // what the pass being executed binds (see record): no closure is created when the pass executes, nor for each eye
+    private _executeContext: Nullable<FrameGraphRenderContext> = null;
+    private _additionalBindings: ((context: FrameGraphRenderContext) => void) | undefined = undefined;
+
+    /**
+     * Gets the eyes (rig cameras) to apply the post process for, one at a time, each one in its viewport of the output texture (the eyes of a
+     * stereo or XR camera render their views side by side in the textures of the frame graph). Returns null to apply the post process once
+     * to the whole output texture (no camera, a camera without rig, or rendering to a multiview texture).
+     * @returns the eyes, or null
+     */
+    protected _getEyes(): Nullable<Camera[]> {
+        return GetCameraEyes(this._eyesCamera);
+    }
+
+    /**
      * Constructs a new post process task.
      * @param name Name of the task.
      * @param frameGraph The frame graph this task is associated with.
@@ -149,6 +205,13 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
         return "FrameGraphPostProcessTask";
     }
 
+    /**
+     * Records the post process task into the frame graph.
+     * @param skipCreationOfDisabledPasses defines whether disabled passes should be skipped
+     * @param additionalExecute defines an optional callback executed by the pass, before the post process is applied
+     * @param additionalBindings defines an optional callback used to bind extra resources
+     * @returns the recorded render pass
+     */
     public record(
         skipCreationOfDisabledPasses = false,
         additionalExecute?: (context: FrameGraphRenderContext) => void,
@@ -189,6 +252,7 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
 
         pass.setRenderTarget(this.outputTexture);
         pass.setRenderTargetDepth(this.depthAttachmentTexture);
+        this._additionalBindings = additionalBindings;
         pass.setExecuteFunc((context) => {
             context.pushDebugGroup(`Apply post-process (${this.name})`);
             if (this.sourceTexture !== undefined) {
@@ -198,21 +262,25 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
             if (this.viewport) {
                 context.setViewport(this.viewport);
             }
-            context.applyFullScreenEffect(
-                this._postProcessDrawWrapper,
-                () => {
-                    if (this.sourceTexture !== undefined) {
-                        context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "textureSampler", this.sourceTexture);
-                    }
-                    additionalBindings?.(context);
-                    this.postProcess.bind();
-                },
-                this.stencilState,
-                this.disableColorWrite,
-                this.drawBackFace,
-                this.depthTest,
-                this.viewport !== undefined
-            );
+            this._executeContext = context;
+            const eyes = this._getEyes();
+            if (eyes) {
+                this._copySourceOutsideEyes(context, eyes);
+                // one draw per eye, with the matrices of the eye, restricted to its viewport: the texture coordinates still address the
+                // whole textures, and the matrices project to them (_currentEyeClipToTarget)
+                for (const eye of eyes) {
+                    this._currentEye = eye;
+                    ComputeViewportClipToTargetClipToRef(eye.viewport, this._outputWidth, this._outputHeight, this._currentEyeClipToTarget);
+                    context._setScissor(GetViewportRectToRef(eye.viewport, this._outputWidth, this._outputHeight, this._eyeRect));
+                    this._applyPostProcess(context);
+                }
+                context._setScissor(null);
+                this._currentEye = null;
+                Matrix.IdentityToRef(this._currentEyeClipToTarget);
+            } else {
+                this._applyPostProcess(context);
+            }
+            this._executeContext = null;
             context.restoreDefaultFramebuffer();
             context.popDebugGroup();
         });
@@ -239,6 +307,61 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
 
         return pass;
     }
+
+    /**
+     * Copies the source into the pixels of the output outside the viewports of the eyes, when the eyes do not cover the output (a gap between
+     * them, an odd width) and the source can replace the output there: the task says its source is an image of its output (see
+     * _sourceIsImageOfOutput), and it replaces every pixel it draws. A task that blends with its output, does not write the color, or tests
+     * the stencil or the depth keeps what its output holds where it does not write: outside the eyes too. Only the pixels outside the eyes
+     * are written: the eyes draw over what the output holds. A task whose source is not an image of its output can clear these pixels instead
+     * (see _clearColorOutsideEyes), under the same conditions.
+     * @param context defines the context of the pass (its scissor is left set: the caller sets or resets it for its draws)
+     * @param eyes defines the eyes the task draws for (see _getEyes)
+     */
+    protected _copySourceOutsideEyes(context: FrameGraphRenderContext, eyes: Camera[]): void {
+        const clearColor = this._sourceIsImageOfOutput ? null : this._clearColorOutsideEyes;
+        if (
+            (!clearColor && (!this._sourceIsImageOfOutput || this.sourceTexture === undefined)) ||
+            this.alphaMode !== Constants.ALPHA_DISABLE ||
+            this.disableColorWrite ||
+            this.stencilState?.enabled ||
+            (this.depthTest && this.depthAttachmentTexture !== undefined) ||
+            EyesCoverTarget(eyes, this._outputWidth, this._outputHeight)
+        ) {
+            return;
+        }
+        const rects = this._rectsOutsideEyes;
+        const count = GetRectsOutsideEyesToRef(eyes, this._outputWidth, this._outputHeight, rects);
+        for (let index = 0; index < count; index++) {
+            context._setScissor(rects[index]);
+            if (clearColor) {
+                context.clear(clearColor, true, false, false);
+            } else {
+                context.copyTexture(this.sourceTexture!, false, this.viewport !== undefined);
+            }
+        }
+    }
+
+    private _applyPostProcess(context: FrameGraphRenderContext): void {
+        context.applyFullScreenEffect(
+            this._postProcessDrawWrapper,
+            this._bindPostProcess,
+            this.stencilState,
+            this.disableColorWrite,
+            this.drawBackFace,
+            this.depthTest,
+            this.viewport !== undefined
+        );
+    }
+
+    private readonly _bindPostProcess = (): void => {
+        const context = this._executeContext!;
+        if (this.sourceTexture !== undefined) {
+            context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "textureSampler", this.sourceTexture);
+        }
+        this._additionalBindings?.(context);
+        this.postProcess.bind();
+    };
 
     public override dispose(): void {
         this.postProcess.dispose();

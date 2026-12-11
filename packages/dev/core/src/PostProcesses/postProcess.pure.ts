@@ -271,8 +271,10 @@ export class PostProcess {
     private _options: number | { width: number; height: number };
     private _reusable = false;
     private _renderId = 0;
-    private _textureType: number;
-    private _textureFormat: number;
+    /** @internal The type of the textures of the post process */
+    public _textureType: number;
+    /** @internal The format of the textures of the post process */
+    public _textureFormat: number;
     /** @internal */
     private _shaderLanguage: ShaderLanguage;
 

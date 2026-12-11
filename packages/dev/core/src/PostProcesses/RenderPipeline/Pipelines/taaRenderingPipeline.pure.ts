@@ -158,6 +158,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         this._taaThinPostProcess.disabled = !value;
 
         if (!value) {
+            // the cameras are no longer jittered: a frozen projection (the eyes of an XR camera) would keep the jitter
+            this._restoreProjections();
             if (this._cameras !== null) {
                 // the pipeline still lists its cameras, and attaches them again when it is enabled: they keep their histories
                 this._detachCamerasToAttachAgain();
@@ -197,6 +199,7 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     private _history: Nullable<ITAAHistory> = null;
     /** the cameras being detached keep their histories: they are attached again (see _detachCamerasToAttachAgain), or dispose() releases every history */
     private _detachKeepsHistories = false;
+    private _beforeCameraRenderObserver: Nullable<Observer<Camera>> = null;
 
     /**
      * Returns true if TAA is supported by the running hardware
@@ -236,6 +239,38 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
             scene.postProcessRenderPipelineManager.addPipeline(this);
 
             this._buildPipeline();
+
+            // A camera rendering both eyes at once (multiview) draws them before the post-processes of each eye run: the eyes are jittered
+            // before the draw, as a camera rendering a single view is jittered when its post-processes start (the post-processes of each
+            // eye then keep the jitter of the frame)
+            this._beforeCameraRenderObserver = scene.onBeforeCameraRenderObservable.add((camera) => this._jitterEyesOfMultiviewCamera(camera));
+        }
+    }
+
+    private _jitterEyesOfMultiviewCamera(camera: Camera): void {
+        const taaPostProcess = this._taaPostProcess;
+        // (only when the post-processes of the eyes run in this frame: until then, the eyes render without them, and without jitter)
+        if (
+            !camera._renderingMultiview ||
+            !taaPostProcess ||
+            !this._scene.postProcessesEnabled ||
+            camera._postProcesses.indexOf(taaPostProcess) === -1 ||
+            !camera._multiviewPostProcessing?.isRenderingScene
+        ) {
+            return;
+        }
+        for (const eye of camera._rigCameras) {
+            this._taaThinPostProcess.camera = eye;
+            // the jitter spans the pixels of the history of the eye (the size its post-processes run at), once it has one
+            const history = this._histories.get(eye);
+            if (history) {
+                this._taaThinPostProcess._setCameraTextureSize(history.ping.width, history.ping.height);
+            }
+            this._taaThinPostProcess._updateJitter();
+        }
+        if (!this.reprojectHistory) {
+            // the matrices of the eyes, with the jitter
+            this._scene.updateTransformMatrix();
         }
     }
 
@@ -294,6 +329,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
      * Removes the internal pipeline assets and detaches the pipeline from the scene cameras
      */
     public override dispose(): void {
+        this._scene.onBeforeCameraRenderObservable.remove(this._beforeCameraRenderObserver);
+        this._beforeCameraRenderObserver = null;
         this._disposePostProcesses();
 
         // every history is released below, in one sweep: the detach does not look for the ones of each camera first
@@ -309,6 +346,9 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         for (const camera of Array.from(this._histories.keys())) {
             this._disposeHistory(camera);
         }
+        // The thin post-process is the pipeline's for its whole life: a rebuild creates the post-processes again around it (they do not
+        // dispose it), and it goes with the pipeline. It listens to the engine, which would hold it, and its scene, after the pipeline.
+        this._taaThinPostProcess.dispose();
 
         super.dispose();
     }
@@ -485,12 +525,24 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
 
             this._taaPostProcess?.dispose(camera);
             this._passPostProcess?.dispose(camera);
-
-            camera.getProjectionMatrix(true); // recompute the projection matrix
         }
+        this._restoreProjections();
 
         this._taaPostProcess = null;
         this._passPostProcess = null;
+    }
+
+    // Recomputes the projection matrices of the cameras, without the jitter (the rig cameras of a camera render its views with their own
+    // projections). A frozen projection (the eyes of an XR camera) is not recomputed: it gets its terms without the jitter back.
+    private _restoreProjections(): void {
+        for (const camera of this._cameras) {
+            camera.getProjectionMatrix(true);
+            this._taaThinPostProcess._restoreProjection(camera);
+            for (const rigCamera of camera._rigCameras) {
+                rigCamera.getProjectionMatrix(true);
+                this._taaThinPostProcess._restoreProjection(rigCamera);
+            }
+        }
     }
 
     private _createTAAPostProcess(): void {

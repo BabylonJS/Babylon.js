@@ -817,7 +817,16 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @returns material used for the render pass. If no specific material is used for this render pass, undefined is returned (meaning mesh.material is used for this pass)
      */
     public getMaterialForRenderPass(renderPassId: number): Material | undefined {
-        return this._internalAbstractMeshDataInfo._materialForRenderPass?.[renderPassId];
+        const materialForRenderPass = this._internalAbstractMeshDataInfo._materialForRenderPass;
+        if (!materialForRenderPass) {
+            return undefined;
+        }
+        const material = materialForRenderPass[renderPassId];
+        if (material !== undefined) {
+            return material;
+        }
+        const basePassId = this.getScene().prePassRenderer?._getBaseRenderPassId?.(renderPassId);
+        return basePassId !== undefined && basePassId !== renderPassId ? materialForRenderPass[basePassId] : undefined;
     }
 
     /**
@@ -827,6 +836,10 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public setMaterialForRenderPass(renderPassId: number, material?: Material): void {
         this.resetDrawCache(renderPassId);
+        const companionPassId = this.getScene().prePassRenderer?._getSuspendedRenderPassId?.(renderPassId);
+        if (companionPassId !== undefined && this._internalAbstractMeshDataInfo._materialForRenderPass?.[companionPassId] === undefined) {
+            this.resetDrawCache(companionPassId);
+        }
         if (!this._internalAbstractMeshDataInfo._materialForRenderPass) {
             this._internalAbstractMeshDataInfo._materialForRenderPass = [];
         }
@@ -863,13 +876,39 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         const materialForRenderPass = this._internalAbstractMeshDataInfo._materialForRenderPass;
         if (materialForRenderPass) {
-            // The array is indexed by render pass id and keeps its length when an override is removed: only the passes with a draw
-            // wrapper matter
-            const passCount = Math.min(drawWrappers.length, materialForRenderPass.length);
-            for (let passId = 0; passId < passCount; passId++) {
-                const passMaterial = materialForRenderPass[passId];
-                if (passMaterial && drawWrappers[passId] && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
-                    return true;
+            const prePassRenderer = this.getScene().prePassRenderer;
+            // Both arrays are indexed by render pass id and can retain sparse trailing lengths after removals:
+            // iterate the shorter table so dirtying stays O(min(drawWrappers.length, materialForRenderPass.length))
+            // while preserving exact-pass precedence over inherited suspended-prepass companion passes.
+            if (materialForRenderPass.length < drawWrappers.length) {
+                for (let passId = 0; passId < materialForRenderPass.length; passId++) {
+                    const passMaterial = materialForRenderPass[passId];
+                    if (!passMaterial || (passMaterial !== material && (passMaterial as MultiMaterial).getSubMaterial === undefined)) {
+                        continue;
+                    }
+                    if (drawWrappers[passId]) {
+                        return true;
+                    }
+                    const companionPassId = prePassRenderer?._getSuspendedRenderPassId?.(passId);
+                    if (companionPassId !== undefined && drawWrappers[companionPassId] && materialForRenderPass[companionPassId] === undefined) {
+                        return true;
+                    }
+                }
+            } else {
+                for (let passId = 0; passId < drawWrappers.length; passId++) {
+                    if (!drawWrappers[passId]) {
+                        continue;
+                    }
+                    let passMaterial = materialForRenderPass[passId];
+                    if (passMaterial === undefined) {
+                        const basePassId = prePassRenderer?._getBaseRenderPassId?.(passId);
+                        if (basePassId !== undefined) {
+                            passMaterial = materialForRenderPass[basePassId];
+                        }
+                    }
+                    if (passMaterial && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
+                        return true;
+                    }
                 }
             }
         }

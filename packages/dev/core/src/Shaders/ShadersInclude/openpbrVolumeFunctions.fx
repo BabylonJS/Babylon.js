@@ -117,9 +117,16 @@ float samples_scale(float x, float d)
     return 1.0f - exp(-x / (3.0f * d));
 }
 
-vec3 sss_get_position(sampler2D depth_texture, vec2 tex_coord, vec2 render_resolution, mat4 inv_proj)
+// The texel of the textures of the convolution at coordinates in the view of the eye: the view of the eye covers the viewport of the
+// textures (normalized), which is the whole texture when the textures hold the view of the eye alone
+ivec2 sss_texel(vec2 tex_coord, vec2 texture_size, vec4 texture_viewport)
 {
-    vec4 P = vec4(tex_coord, texelFetch(depth_texture, ivec2(tex_coord * render_resolution), 0).x, 1.0f);
+    return ivec2((texture_viewport.xy + tex_coord * texture_viewport.zw) * texture_size);
+}
+
+vec3 sss_get_position(sampler2D depth_texture, vec2 tex_coord, vec2 texture_size, vec4 texture_viewport, mat4 inv_proj)
+{
+    vec4 P = vec4(tex_coord, texelFetch(depth_texture, sss_texel(tex_coord, texture_size, texture_viewport), 0).x, 1.0f);
     P.xy = 2.0f * P.xy - 1.0f;
     P = inv_proj * P;
     return P.xyz / P.w;
@@ -141,11 +148,16 @@ float pixels_to_projective(float pixel_dist, mat4 proj, vec2 resolution)
     return pixel_dist / (proj[1][1] * resolution.y);
 }
 
-vec3 sss_convolve(sampler2D sss_irradiance_texture, sampler2D depth_texture, vec2 render_resolution, vec3 d, mat4 proj, mat4 inv_proj, int sample_count, vec2 noise)
+// fragment_viewport: the viewport the fragment is drawn in (its eye's, in pixels); texture_viewport: where the view of the eye is in the
+// textures of size texture_size (normalized)
+vec3 sss_convolve(sampler2D sss_irradiance_texture, sampler2D depth_texture, vec2 texture_size, vec4 fragment_viewport, vec4 texture_viewport, vec3 d, mat4 proj, mat4 inv_proj, int sample_count, vec2 noise)
 {
-    vec2 tex_coord = gl_FragCoord.xy / render_resolution;
-    vec3 unconvolved_irradiance = texelFetch(sss_irradiance_texture, ivec2(gl_FragCoord.xy), 0).rgb;
-    vec3 curr_pos = sss_get_position(depth_texture, tex_coord, render_resolution, inv_proj);
+    // the coordinates of the fragment in the view of its eye, the size of the view in the textures, and the texels of the view
+    vec2 tex_coord = (gl_FragCoord.xy - fragment_viewport.xy) / fragment_viewport.zw;
+    vec2 render_resolution = texture_size * texture_viewport.zw;
+    ivec4 view_texels = ivec4(vec4(texture_viewport.xy, texture_viewport.xy + texture_viewport.zw) * texture_size.xyxy + 0.5);
+    vec3 unconvolved_irradiance = texelFetch(sss_irradiance_texture, sss_texel(tex_coord, texture_size, texture_viewport), 0).rgb;
+    vec3 curr_pos = sss_get_position(depth_texture, tex_coord, texture_size, texture_viewport, inv_proj);
 
     // Importance sample along the largest RGB component
     float dmax = max3(d);
@@ -191,10 +203,16 @@ vec3 sss_convolve(sampler2D sss_irradiance_texture, sampler2D depth_texture, vec
         r.y *= filter_samples_scale;
         float icdf = sss_samples_icdf(1.0 - r.y, dz);
         vec2 sample_uv = tex_coord + icdf * projMat2d * vec2(cos(r.x), sin(r.x));
-        vec4 sss_irradiance = texelFetch(sss_irradiance_texture, ivec2(sample_uv * render_resolution), 0);
+        ivec2 sample_texel = sss_texel(sample_uv, texture_size, texture_viewport);
+        // a sample out of the view adds nothing (it can be in the view of the other eye)
+        if (any(lessThan(sample_texel, view_texels.xy)) || any(greaterThanEqual(sample_texel, view_texels.zw)))
+        {
+            continue;
+        }
+        vec4 sss_irradiance = texelFetch(sss_irradiance_texture, sample_texel, 0);
         // Re-weight samples with the scene 3D distance and SSS profile instead of 2D importance sampling weights
         // SSS mask in alpha
-        float dist = distance(curr_pos, sss_get_position(depth_texture, sample_uv, render_resolution, inv_proj));
+        float dist = distance(curr_pos, sss_get_position(depth_texture, sample_uv, texture_size, texture_viewport, inv_proj));
         if (dist > 0.0f)
         {
             vec3 weights = sss_irradiance.a / sss_samples_pdf(icdf, dz) * sss_pdf(dist, d.rgb);

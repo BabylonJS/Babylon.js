@@ -54,6 +54,14 @@ export class IBLShadowsPluginMaterial extends MaterialPluginBase {
     @serialize()
     public shadowOpacity: number = 1.0;
 
+    /**
+     * Whether the shadows texture holds the view of the camera being rendered over its whole extent (the IBL shadows rendering pipeline renders
+     * the shadows of each camera, and of each eye of a stereo or XR camera, in a texture of its own), or the whole render target the camera
+     * renders in, including the viewports of the other cameras (the textures of a frame graph, in which the eyes render side by side).
+     * @internal
+     */
+    public _shadowsFillTexture = false;
+
     private _isEnabled = false;
     private _isColored = false;
     public get isColored(): boolean {
@@ -102,7 +110,9 @@ export class IBLShadowsPluginMaterial extends MaterialPluginBase {
     }
 
     public override prepareDefines(defines: MaterialIBLShadowsRenderDefines) {
-        defines.RENDER_WITH_IBL_SHADOWS = this._isEnabled;
+        // The shadows are computed for one view, from the geometry buffer of that view: under multiview (both eyes of an XR camera rendered at
+        // once), each eye would sample the shadows of the other view at its pixels. They need a geometry buffer and shadows per eye (eye layers).
+        defines.RENDER_WITH_IBL_SHADOWS = this._isEnabled && !(defines as MaterialIBLShadowsRenderDefines & { MULTIVIEW?: boolean }).MULTIVIEW;
         defines.COLORED_IBL_SHADOWS = this.isColored;
     }
 
@@ -112,30 +122,19 @@ export class IBLShadowsPluginMaterial extends MaterialPluginBase {
 
     public override getUniforms(_shaderLanguage: ShaderLanguage) {
         const result: any = {};
-        result.ubo = [];
-        if (this._isOpenPBRMaterial()) {
-            if (_shaderLanguage === ShaderLanguage.WGSL) {
-                result.fragment = `#ifdef RENDER_WITH_IBL_SHADOWS
+        // the viewport the material renders in (offset, size, in pixels): the shadows of the view of a camera rendering in a viewport (an
+        // eye of a stereo or XR camera rendering side by side with the other eye) cover the whole shadow texture
+        result.ubo = [{ name: "iblShadowsViewport", size: 4, type: "vec4" }];
+        if (_shaderLanguage === ShaderLanguage.WGSL) {
+            result.fragment = `#ifdef RENDER_WITH_IBL_SHADOWS
+                    var iblShadowsViewport: vec4f;
                     var shadowOpacity: f32;
                 #endif`;
-            } else {
-                result.fragment = `#ifdef RENDER_WITH_IBL_SHADOWS
-                    uniform float shadowOpacity;
-                #endif`;
-            }
         } else {
-            result.ubo.push({ name: "renderTargetSize", size: 2, type: "vec2" });
-            if (_shaderLanguage === ShaderLanguage.WGSL) {
-                result.fragment = `#ifdef RENDER_WITH_IBL_SHADOWS
-                    var renderTargetSize: vec2f;
-                    var shadowOpacity: f32;
-                #endif`;
-            } else {
-                result.fragment = `#ifdef RENDER_WITH_IBL_SHADOWS
-                    uniform vec2 renderTargetSize;
+            result.fragment = `#ifdef RENDER_WITH_IBL_SHADOWS
+                    uniform vec4 iblShadowsViewport;
                     uniform float shadowOpacity;
                 #endif`;
-            }
         }
         result.ubo.push({ name: "shadowOpacity", size: 1, type: "float" });
         return result;
@@ -148,7 +147,22 @@ export class IBLShadowsPluginMaterial extends MaterialPluginBase {
     public override bindForSubMesh(uniformBuffer: UniformBuffer) {
         if (this._isEnabled && this.iblShadowsTexture) {
             uniformBuffer.bindTexture("iblShadowsTexture", this.iblShadowsTexture);
-            uniformBuffer.updateFloat2("renderTargetSize", this._material.getScene().getEngine().getRenderWidth(), this._material.getScene().getEngine().getRenderHeight());
+            const engine = this._material.getScene().getEngine();
+            const width = engine.getRenderWidth();
+            const height = engine.getRenderHeight();
+            const viewport = engine.currentViewport;
+            if (viewport && this._shadowsFillTexture) {
+                const x = Math.floor(viewport.x * width);
+                const viewportHeight = Math.floor(viewport.height * height);
+                let y = Math.floor(viewport.y * height);
+                if (engine.isWebGPU && !engine._currentRenderTarget) {
+                    // the fragment coordinates of the WebGPU back buffer start at the top
+                    y = height - y - viewportHeight;
+                }
+                uniformBuffer.updateFloat4("iblShadowsViewport", x, y, Math.floor(viewport.width * width), viewportHeight);
+            } else {
+                uniformBuffer.updateFloat4("iblShadowsViewport", 0, 0, width, height);
+            }
             uniformBuffer.updateFloat("shadowOpacity", this.shadowOpacity);
         }
     }
@@ -166,13 +180,13 @@ export class IBLShadowsPluginMaterial extends MaterialPluginBase {
 
                     #ifdef COLORED_IBL_SHADOWS
                         fn computeIndirectShadow() -> vec3f {
-                            var uv = fragmentInputs.position.xy / uniforms.renderTargetSize;
+                            var uv = (fragmentInputs.position.xy - uniforms.iblShadowsViewport.xy) / uniforms.iblShadowsViewport.zw;
                             var shadowValue: vec3f = textureSample(iblShadowsTexture, iblShadowsTextureSampler, uv).rgb;
                             return mix(shadowValue, vec3f(1.0), 1.0 - uniforms.shadowOpacity);
                         }
                     #else
                         fn computeIndirectShadow() -> vec2f {
-                            var uv = fragmentInputs.position.xy / uniforms.renderTargetSize;
+                            var uv = (fragmentInputs.position.xy - uniforms.iblShadowsViewport.xy) / uniforms.iblShadowsViewport.zw;
                             var shadowValue: vec2f = textureSample(iblShadowsTexture, iblShadowsTextureSampler, uv).rg;
                             return mix(shadowValue, vec2f(1.0), 1.0 - uniforms.shadowOpacity);
                         }
@@ -260,13 +274,13 @@ export class IBLShadowsPluginMaterial extends MaterialPluginBase {
                     uniform sampler2D iblShadowsTexture;
                 #ifdef COLORED_IBL_SHADOWS
                     vec3 computeIndirectShadow() {
-                        vec2 uv = gl_FragCoord.xy / renderTargetSize;
+                        vec2 uv = (gl_FragCoord.xy - iblShadowsViewport.xy) / iblShadowsViewport.zw;
                         vec3 shadowValue = texture2D(iblShadowsTexture, uv).rgb;
                         return mix(shadowValue.rgb, vec3(1.0), 1.0 - shadowOpacity);
                     }
                 #else
                     vec2 computeIndirectShadow() {
-                        vec2 uv = gl_FragCoord.xy / renderTargetSize;
+                        vec2 uv = (gl_FragCoord.xy - iblShadowsViewport.xy) / iblShadowsViewport.zw;
                         vec2 shadowValue = texture2D(iblShadowsTexture, uv).rg;
                         return mix(shadowValue.rg, vec2(1.0), 1.0 - shadowOpacity);
                     }

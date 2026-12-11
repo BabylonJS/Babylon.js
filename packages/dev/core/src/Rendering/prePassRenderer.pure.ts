@@ -15,8 +15,10 @@ import { Material } from "../Materials/material.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
 import { type PrePassEffectConfiguration } from "./prePassEffectConfiguration";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
+import { type RenderTargetWrapper } from "../Engines/renderTargetWrapper";
 import { type ImageProcessingConfiguration } from "../Materials/imageProcessingConfiguration.pure";
 import { type ImageProcessingPostProcess } from "../PostProcesses/imageProcessingPostProcess";
+import { Observable, type Observer } from "../Misc/observable";
 import { GeometryBufferRenderer } from "../Rendering/geometryBufferRenderer.pure";
 import { RegisterPrePassRendererSceneComponent } from "./prePassRendererSceneComponent.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
@@ -441,10 +443,98 @@ export class PrePassRenderer {
     private readonly _postProcessesForUpdate: PostProcess[] = [];
 
     /**
-     * Indicates if the prepass is enabled
+     * Indicates if the prepass is enabled (for the target it currently renders: see _setSceneTargetSuspended)
      */
     public get enabled() {
-        return this._enabled;
+        return this._enabled && !(this._sceneTargetSuspended && this._currentTarget === this.defaultRT);
+    }
+
+    /**
+     * @internal
+     * True while a camera renders without the prepass of the scene (see _setSceneTargetSuspended)
+     */
+    public _sceneTargetSuspended = false;
+
+    // the cameras whose materials prepared their defines without the prepass of the scene (weak: an entry goes with its camera)
+    private readonly _suspendedCameras = new WeakSet<Camera>();
+    // companion render pass IDs used when the scene prepass is suspended for a camera, keyed by the camera's base render pass ID,
+    // so cameras sharing an output with different prepass modes keep separate draw wrappers while registering and drawing instances on one pass ID
+    private readonly _suspendedRenderPassIds = new Map<number, number>();
+    private readonly _baseRenderPassIds = new Map<number, number>();
+    private _releaseRenderPassObserver: Nullable<Observer<number>> = null;
+
+    /**
+     * @internal
+     * Gets the base render pass ID for a pass ID (mapping a suspended-prepass companion pass ID back to its base pass ID
+     * for material override lookups while keeping the companion pass ID as the shader-variant/draw-wrapper key).
+     * @param passId the effective render pass ID
+     * @returns the base render pass ID, or passId itself if it is not a companion pass ID
+     */
+    public _getBaseRenderPassId(passId: number): number {
+        return this._baseRenderPassIds.get(passId) ?? passId;
+    }
+
+    /**
+     * @internal
+     * Gets the suspended-prepass companion render pass ID allocated for a base render pass ID, if any.
+     * @param basePassId the camera's base render pass ID
+     * @returns the companion render pass ID, or undefined if none has been allocated
+     */
+    public _getSuspendedRenderPassId(basePassId: number): number | undefined {
+        return this._suspendedRenderPassIds.get(basePassId);
+    }
+
+    /**
+     * @internal
+     * Gets the render pass ID a camera draws with, separating cameras bypassing the scene prepass from cameras sharing the same
+     * base render pass ID (such as a shared outputRenderTarget) that render with it.
+     * @param camera the camera
+     * @param basePassId the camera's base render pass ID
+     * @returns the effective render pass ID for both instance registration and material draw wrappers
+     */
+    public _getCameraRenderPassId(camera: Camera, basePassId: number): number {
+        const suspended = (this._scene.activeCamera === camera && this._sceneTargetSuspended) || this._suspendedCameras.has(camera);
+        if (!suspended) {
+            return basePassId;
+        }
+        let suspendedPassId = this._suspendedRenderPassIds.get(basePassId);
+        if (suspendedPassId === undefined) {
+            suspendedPassId = this._engine.createRenderPassId(`${this._engine._renderPassNames[basePassId] ?? basePassId} (prepass suspended)`);
+            this._suspendedRenderPassIds.set(basePassId, suspendedPassId);
+            this._baseRenderPassIds.set(suspendedPassId, basePassId);
+            this._releaseRenderPassObserver ??= (this._engine._onReleaseRenderPassObservable ??= new Observable<number>()).add((releasedId) => {
+                const companion = this._suspendedRenderPassIds.get(releasedId);
+                if (companion !== undefined) {
+                    this._suspendedRenderPassIds.delete(releasedId);
+                    this._baseRenderPassIds.delete(companion);
+                    this._engine.releaseRenderPassId(companion);
+                }
+            });
+        }
+        return suspendedPassId;
+    }
+
+    /**
+     * @internal
+     * Suspends or resumes the prepass of the scene for the camera starting to render. A camera rendering both eyes at once (multiview) can
+     * only render the prepass through the path of its eyes (MultiviewPostProcessing), into texture arrays: a multiview draw into the
+     * single-view textures of the prepass is invalid. Until that path renders the scene (its shaders compile, or its eyes have no
+     * post-processes), the camera renders as without the prepass, in one mode: the scene binds the output of the camera, its materials
+     * draw without prepass outputs, and the prepass is neither bound, nor cleared, nor composed. Every other camera resumes it.
+     * @param suspended whether the prepass of the scene is suspended for the camera
+     * @param camera the camera starting to render, whose materials prepare their defines in its render pass
+     */
+    public _setSceneTargetSuspended(suspended: boolean, camera: Camera): void {
+        this._sceneTargetSuspended = suspended;
+        if (suspended !== this._suspendedCameras.has(camera)) {
+            if (suspended) {
+                this._suspendedCameras.add(camera);
+            } else {
+                this._suspendedCameras.delete(camera);
+            }
+            // the materials of the pass prepare their prepass defines again, in the mode of the pass
+            this._markAllMaterialsAsPrePassDirty();
+        }
     }
 
     /**
@@ -774,7 +864,7 @@ export class PrePassRenderer {
             this._update();
         }
 
-        if (!this._enabled || !this._currentTarget.enabled) {
+        if (!this.enabled || !this._currentTarget.enabled) {
             return;
         }
 
@@ -786,7 +876,12 @@ export class PrePassRenderer {
         }
 
         this._bindFrameBuffer();
-        if (camera) {
+        if (camera && this._getMultiviewPostProcessing()) {
+            // The prepass of both eyes of a camera rendering them at once: the scene cleared it before notifying the camera observers (see
+            // Scene._renderForCamera), and what they drew into it stays. Its eyes then leave the prepass of the right eye in the textures of
+            // the prepass: the next camera does not accumulate on them.
+            this._lastCameraFrame = -1;
+        } else if (camera) {
             const output = GetCameraOutput(camera);
             const frame = this._scene.getFrameId();
             const outputId = output?.uniqueId ?? -1;
@@ -823,10 +918,12 @@ export class PrePassRenderer {
         return true;
     }
 
-    private _renderPostProcesses(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number, layer?: number) {
+    // eyeTarget, eyeLayer: the texture array and the layer an eye of a camera rendering both eyes at once ends in (see _afterDrawEye)
+    private _renderPostProcesses(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number, layer?: number, eyeTarget?: RenderTargetWrapper, eyeLayer?: number): boolean {
         const firstPP = this._postProcessesSourceForThisPass[0];
         const camera = this._scene.activeCamera;
-        const cameraOutput = GetCameraOutput(camera);
+        // (an eye never writes the output of its camera, a multiview framebuffer, nor the canvas)
+        const cameraOutput = eyeTarget ? null : GetCameraOutput(camera);
         const rtt = prePassRenderTarget.renderTargetTexture;
 
         // Build post process chain for this prepass post draw
@@ -846,6 +943,10 @@ export class PrePassRenderer {
         } else if (firstPP) {
             this._scene.postProcessManager._prepareFrame();
         } else if (!postProcessChain.length) {
+            if (eyeTarget) {
+                // nothing writes the layer of the eye: it presents the color the scene rendered for it
+                return false;
+            }
             if (cameraOutput) {
                 cameraOutput._bindFrameBuffer();
             } else {
@@ -855,28 +956,71 @@ export class PrePassRenderer {
 
         if (postProcessChain.length) {
             const destination = rtt ?? cameraOutput;
-            const outputTexture = firstPP ? firstPP.inputTexture : (destination?.renderTarget ?? null);
+            const outputTexture = firstPP ? firstPP.inputTexture : (eyeTarget ?? destination?.renderTarget ?? null);
             // An intermediate does not inherit the final eye or array slice.
             const output = outputTexture && destination?.renderTarget === outputTexture ? destination : null;
             this._scene.postProcessManager._prepareFrame(this._currentTarget.renderTarget?.texture, postProcessChain);
-            this._scene.postProcessManager._directRender(
+            return this._scene.postProcessManager._directRender(
                 postProcessChain,
                 outputTexture,
                 output,
                 !rtt && !firstPP && !!cameraOutput,
                 output || outputTexture?.isCube ? faceIndex : undefined,
-                layer
+                layer,
+                false,
+                0,
+                false,
+                postProcessChain.length,
+                !firstPP && eyeTarget ? eyeLayer : undefined
             );
         }
+        return true;
+    }
+
+    /**
+     * Gets the post-processing of the eyes of the scene's camera when it renders the prepass of both eyes at once (multiview), into texture
+     * arrays from which each eye gets its prepass before its post-processes run (see MultiviewPostProcessing)
+     * @returns the post-processing of the eyes, or null
+     */
+    private _getMultiviewPostProcessing() {
+        const postProcessing = this.currentRTisSceneRT ? this._scene.activeCamera?._multiviewPostProcessing : null;
+        return postProcessing?.isRenderingScene && postProcessing.renderingPrePass ? postProcessing : null;
     }
 
     /**
      * @internal
+     * @returns false if a post-process of the prepass was not ready (its output was not written)
      */
-    public _afterDraw(faceIndex?: number, layer?: number) {
-        if (this._enabled && this._currentTarget.enabled) {
-            this._renderPostProcesses(this._currentTarget, faceIndex, layer);
+    public _afterDraw(faceIndex?: number, layer?: number): boolean {
+        if (this._getMultiviewPostProcessing()) {
+            // the eyes run the post-processes of the prepass in turn, once both are drawn
+            return true;
         }
+        if (this.enabled && this._currentTarget.enabled) {
+            return this._renderPostProcesses(this._currentTarget, faceIndex, layer);
+        }
+        return true;
+    }
+
+    /**
+     * @internal
+     * Runs the post-processes of the prepass for an eye of a camera rendering both eyes at once (see MultiviewPostProcessing), once the
+     * prepass of the eye is in the textures of the prepass. They write where the eye continues from: the input of the first post-process of
+     * the eye, or the layer of the eye when it has none. The eyes can have different post-processes (one attached to an eye), and the
+     * camera none: the prepass is set up for the chain of the eye, not for the camera's as when the scene was drawn.
+     * @param eye the eye, the active camera of the scene
+     * @param head the camera rendering both eyes, whose place among the active cameras selects the composition
+     * @param eyeTarget the texture array the eyes end in
+     * @param layer the layer of the eye in it
+     * @returns true if the input of the first post-process of the eye, or the layer of the eye when it has none, holds the view of the eye
+     * (false if a post-process of the prepass was not ready, or if the eye has no post-process and the prepass none)
+     */
+    public _afterDrawEye(eye: Camera, head: Camera, eyeTarget: RenderTargetWrapper, layer: number): boolean {
+        if (!this.enabled || !this._currentTarget.enabled) {
+            return false;
+        }
+        this._setupOutputForThisPass(this._currentTarget, eye, head);
+        return this._renderPostProcesses(this._currentTarget, undefined, undefined, eyeTarget, layer);
     }
 
     /**
@@ -888,7 +1032,13 @@ export class PrePassRenderer {
             this._update();
         }
 
-        if (this._enabled && this._currentTarget.enabled) {
+        // the prepass of the eyes of a camera rendering both eyes at once is cleared when it renders (see MultiviewPostProcessing)
+        const camera = this.currentRTisSceneRT ? this._scene.activeCamera : null;
+        if (camera?._renderingMultiview && camera._multiviewPostProcessing && !camera._multiviewPostProcessing.isRenderingScene) {
+            return;
+        }
+
+        if (this.enabled && this._currentTarget.enabled) {
             this._bindFrameBuffer();
 
             this._clearAuxiliaryAttachments();
@@ -907,6 +1057,12 @@ export class PrePassRenderer {
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     private _bindFrameBuffer() {
+        const multiviewPostProcessing = this._getMultiviewPostProcessing();
+        if (multiviewPostProcessing) {
+            // the prepass of both eyes
+            multiviewPostProcessing.bindSceneTarget();
+            return;
+        }
         if (this._enabled && this._currentTarget.enabled) {
             this._currentTarget._checkSize();
             const internalTexture = this._currentTarget.renderTarget;
@@ -1069,9 +1225,12 @@ export class PrePassRenderer {
         }
     }
 
-    private _setupOutputForThisPass(prePassRenderTarget: PrePassRenderTarget, camera?: Camera) {
+    // activeCamera: the camera of the scene that drew the pass, when the post-processes that follow are those of one of its eyes (camera).
+    // The scene is then already drawn: what the draw of the scene reads (its clear, the image processing of its materials) is left as it is.
+    private _setupOutputForThisPass(prePassRenderTarget: PrePassRenderTarget, camera?: Camera, activeCamera = camera) {
         // Order is : draw ===> prePassRenderTarget._postProcesses ==> ipp ==> camera._postProcesses
-        const secondaryCamera = camera && this._scene.activeCameras && !!this._scene.activeCameras.length && this._scene.activeCameras.indexOf(camera) !== 0;
+        const secondaryCamera = activeCamera && this._scene.activeCameras && !!this._scene.activeCameras.length && this._scene.activeCameras.indexOf(activeCamera) !== 0;
+        const beforeSceneDraw = activeCamera === camera;
         const postProcessesSource = this._getPostProcessesSource(prePassRenderTarget, camera);
         this._postProcessesSourceForThisPass.length = 0;
         for (let index = 0; index < postProcessesSource.length; index++) {
@@ -1080,7 +1239,9 @@ export class PrePassRenderer {
                 this._postProcessesSourceForThisPass.push(postProcess);
             }
         }
-        this._scene.autoClear = true;
+        if (beforeSceneDraw) {
+            this._scene.autoClear = true;
+        }
 
         const cameraHasImageProcessing = this._hasImageProcessing(this._postProcessesSourceForThisPass);
         this._needsCompositionForThisPass = !cameraHasImageProcessing && !this.disableGammaTransform && this._needsImageProcessing() && !secondaryCamera;
@@ -1090,7 +1251,9 @@ export class PrePassRenderer {
         let firstPP = null;
 
         // Setting the scene-wide post process configuration
-        this._setApplyByPostProcess(this._needsCompositionForThisPass || cameraHasImageProcessing, false);
+        if (beforeSceneDraw) {
+            this._setApplyByPostProcess(this._needsCompositionForThisPass || cameraHasImageProcessing, false);
+        }
 
         // Create composition effect if needed
         if (this._needsCompositionForThisPass && !prePassRenderTarget.imageProcessingPostProcess) {
@@ -1235,8 +1398,19 @@ export class PrePassRenderer {
      */
     public _updateIfDirty(): void {
         if (this._isDirty) {
-            this._update();
+            const camera = this._getCameraForUpdate();
+            const inheritedCamera =
+                this._inheritedCameraForUpdate && !this._inheritedCameraForUpdate.isDisposed() ? this._inheritedCameraForUpdate : this._scene.activeCamera || camera;
+            this._update(camera, inheritedCamera, this._scene.activeCameras);
         }
+    }
+
+    /**
+     * Reports whether the prepass is dirty, has stale requirements, or had a mid-frame camera override.
+     * @internal
+     */
+    public get _hasPendingFrameUpdate(): boolean {
+        return this._isDirty || this._hasStaleRequirements || this._hasCameraOverride;
     }
 
     /**
@@ -1720,6 +1894,15 @@ export class PrePassRenderer {
      */
     public dispose() {
         this._scene._setPreviousWorldMatricesRequired(this, false);
+        if (this._releaseRenderPassObserver) {
+            this._engine._onReleaseRenderPassObservable?.remove(this._releaseRenderPassObserver);
+            this._releaseRenderPassObserver = null;
+        }
+        for (const suspendedPassId of this._suspendedRenderPassIds.values()) {
+            this._engine.releaseRenderPassId(suspendedPassId);
+        }
+        this._suspendedRenderPassIds.clear();
+        this._baseRenderPassIds.clear();
         for (let i = this.renderTargets.length - 1; i >= 0; i--) {
             this.renderTargets[i].dispose();
         }

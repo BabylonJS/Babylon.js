@@ -1,4 +1,14 @@
-import { type Camera, type DrawWrapper, type FrameGraph, type FrameGraphTextureCreationOptions, type FrameGraphTextureHandle } from "core/index";
+import {
+    type Camera,
+    type DrawWrapper,
+    type FrameGraph,
+    type FrameGraphTextureCreationOptions,
+    type FrameGraphTextureHandle,
+    type FrameGraphRenderContext,
+    type IViewportLike,
+    type Nullable,
+} from "core/index";
+import { ComputeViewportClipToTargetClipToRef, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { Constants } from "core/Engines/constants";
 import { type FrameGraphIblShadowsVoxelizationTask } from "./iblShadowsVoxelizationTask";
 import { Matrix, Vector4 } from "core/Maths/math.vector.pure";
@@ -188,12 +198,6 @@ export class FrameGraphIblShadowsTracingTask extends FrameGraphTask {
             context.setTextureSamplingMode(this.icdfTexture!, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
             context.setTextureSamplingMode(this.blueNoiseTexture, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
 
-            const view = this.camera!.getViewMatrix();
-            const projection = this.camera!.getProjectionMatrix();
-            projection.invertToRef(this._cameraInvProj);
-            view.invertToRef(this._cameraInvView);
-            this.camera!.getTransformationMatrix().invertToRef(this._cameraInvViewProjection);
-
             const voxelGridSize = textureManager.getTextureAbsoluteDimensions(this.voxelGridTexture!);
             const highestMip = Math.floor(Math.log2(Math.max(1, voxelGridSize.width)));
 
@@ -213,40 +217,81 @@ export class FrameGraphIblShadowsTracingTask extends FrameGraphTask {
             this._sssParameters.set(this.ssShadowSampleCount, this.ssShadowStride, sssMaxDist, sssThickness);
             this._opacityParameters.set(this.voxelShadowOpacity, this.ssShadowOpacity, 0.0, 0.0);
 
-            context.applyFullScreenEffect(
-                this._postProcessDrawWrapper,
-                () => {
-                    const effect = this._postProcessDrawWrapper.effect!;
-
-                    context.bindTextureHandle(effect, "voxelGridSampler", this.voxelGridTexture!);
-                    context.bindTextureHandle(effect, "depthSampler", this.depthTexture!);
-                    context.bindTextureHandle(effect, "worldNormalSampler", this.normalTexture!);
-                    context.bindTextureHandle(effect, "icdfSampler", this.icdfTexture!);
-                    context.bindTextureHandle(effect, "blueNoiseSampler", this.blueNoiseTexture!);
-                    if (this.coloredShadows && this.environmentTexture !== undefined) {
-                        context.bindTextureHandle(effect, "iblSampler", this.environmentTexture);
-                    }
-
-                    effect.setMatrix("viewMtx", view);
-                    effect.setMatrix("projMtx", projection);
-                    effect.setMatrix("invProjMtx", this._cameraInvProj);
-                    effect.setMatrix("invViewMtx", this._cameraInvView);
-                    effect.setMatrix("invVPMtx", this._cameraInvViewProjection);
-                    effect.setMatrix("wsNormalizationMtx", this.worldScaleMatrix);
-                    effect.setVector4("shadowParameters", this._shadowParameters);
-                    effect.setVector4("voxelBiasParameters", this._voxelBiasParameters);
-                    effect.setVector4("sssParameters", this._sssParameters);
-                    effect.setVector4("shadowOpacity", this._opacityParameters);
-
-                    this.postProcess.bind();
-                },
-                undefined,
-                false,
-                false,
-                true
-            );
+            // the eyes of a stereo or XR camera render side by side in the textures: each one is traced in its viewport, with its view and
+            // projection (followed by the transformation from the clip space of its viewport to the clip space of the textures)
+            const eyes = GetCameraEyes(this.camera);
+            if (eyes) {
+                for (const eye of eyes) {
+                    this._trace(context, eye, size.width, size.height, true);
+                }
+                context._setScissor(null);
+            } else {
+                this._trace(context, this.camera!, size.width, size.height, false);
+            }
         });
     }
+
+    private readonly _eyeClipToTarget = Matrix.Identity();
+    private readonly _eyeProjection = Matrix.Identity();
+    private readonly _eyeRect: IViewportLike = { x: 0, y: 0, width: 0, height: 0 };
+    // what the trace being drawn binds (no closure is created for each trace)
+    private _traceContext: Nullable<FrameGraphRenderContext> = null;
+    private _traceView: Matrix;
+    private _traceProjection: Matrix;
+
+    /**
+     * Traces the shadows of the view of a camera
+     * @param context defines the context of the pass
+     * @param camera defines the camera (an eye of a stereo or XR camera, or the camera)
+     * @param width defines the width of the output texture
+     * @param height defines the height of the output texture
+     * @param isEye defines whether the camera is an eye rendering in its viewport of the textures
+     */
+    private _trace(context: FrameGraphRenderContext, camera: Camera, width: number, height: number, isEye: boolean): void {
+        const view = camera.getViewMatrix();
+        let projection = camera.getProjectionMatrix();
+        if (isEye) {
+            ComputeViewportClipToTargetClipToRef(camera.viewport, width, height, this._eyeClipToTarget);
+            projection = projection.multiplyToRef(this._eyeClipToTarget, this._eyeProjection);
+            context._setScissor(GetViewportRectToRef(camera.viewport, width, height, this._eyeRect));
+        }
+        projection.invertToRef(this._cameraInvProj);
+        view.invertToRef(this._cameraInvView);
+        view.multiplyToRef(projection, this._cameraInvViewProjection).invert();
+
+        this._traceContext = context;
+        this._traceView = view;
+        this._traceProjection = projection;
+        context.applyFullScreenEffect(this._postProcessDrawWrapper, this._bindTrace, undefined, false, false, true);
+        this._traceContext = null;
+    }
+
+    private readonly _bindTrace = (): void => {
+        const context = this._traceContext!;
+        const effect = this._postProcessDrawWrapper.effect!;
+
+        context.bindTextureHandle(effect, "voxelGridSampler", this.voxelGridTexture!);
+        context.bindTextureHandle(effect, "depthSampler", this.depthTexture!);
+        context.bindTextureHandle(effect, "worldNormalSampler", this.normalTexture!);
+        context.bindTextureHandle(effect, "icdfSampler", this.icdfTexture!);
+        context.bindTextureHandle(effect, "blueNoiseSampler", this.blueNoiseTexture!);
+        if (this.coloredShadows && this.environmentTexture !== undefined) {
+            context.bindTextureHandle(effect, "iblSampler", this.environmentTexture);
+        }
+
+        effect.setMatrix("viewMtx", this._traceView);
+        effect.setMatrix("projMtx", this._traceProjection);
+        effect.setMatrix("invProjMtx", this._cameraInvProj);
+        effect.setMatrix("invViewMtx", this._cameraInvView);
+        effect.setMatrix("invVPMtx", this._cameraInvViewProjection);
+        effect.setMatrix("wsNormalizationMtx", this.worldScaleMatrix);
+        effect.setVector4("shadowParameters", this._shadowParameters);
+        effect.setVector4("voxelBiasParameters", this._voxelBiasParameters);
+        effect.setVector4("sssParameters", this._sssParameters);
+        effect.setVector4("shadowOpacity", this._opacityParameters);
+
+        this.postProcess.bind();
+    };
 
     public override dispose(): void {
         this.postProcess.dispose();

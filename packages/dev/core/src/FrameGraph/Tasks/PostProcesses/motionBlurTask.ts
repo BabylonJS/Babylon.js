@@ -1,5 +1,6 @@
-import { type FrameGraph, type FrameGraphTextureHandle, type FrameGraphRenderPass } from "core/index";
+import { type FrameGraph, type FrameGraphTextureHandle, type FrameGraphRenderPass, type Camera, type Nullable } from "core/index";
 import { FrameGraphPostProcessTask } from "./postProcessTask";
+import { GetCameraEyes } from "core/Cameras/cameraEyes.functions";
 import { ThinMotionBlurPostProcess } from "core/PostProcesses/thinMotionBlurPostProcess";
 
 /**
@@ -18,6 +19,12 @@ export class FrameGraphMotionBlurTask extends FrameGraphPostProcessTask {
      */
     public depthTexture?: FrameGraphTextureHandle;
 
+    /**
+     * The camera rendering the scene (optional, defaults to the active camera of the scene). The screen based motion blur blurs with its
+     * matrices; when it is a stereo or XR camera whose eyes render side by side, it blurs each eye with the matrices of the eye.
+     */
+    public camera?: Camera;
+
     public override readonly postProcess: ThinMotionBlurPostProcess;
 
     /**
@@ -28,10 +35,17 @@ export class FrameGraphMotionBlurTask extends FrameGraphPostProcessTask {
      */
     constructor(name: string, frameGraph: FrameGraph, thinPostProcess?: ThinMotionBlurPostProcess) {
         super(name, frameGraph, thinPostProcess || new ThinMotionBlurPostProcess(name, frameGraph.scene));
+        // the blurred image replaces the source: outside the eyes of a stereo or XR camera, the output keeps the source
+        this._sourceIsImageOfOutput = true;
     }
 
     public override getClassName(): string {
         return "FrameGraphMotionBlurTask";
+    }
+
+    protected override _getEyes(): Nullable<Camera[]> {
+        // the object based motion blur only reads the velocities
+        return this.postProcess.isObjectBased ? null : GetCameraEyes(this.camera ?? this._frameGraph.scene.activeCamera);
     }
 
     public override record(skipCreationOfDisabledPasses = false): FrameGraphRenderPass {
@@ -40,6 +54,11 @@ export class FrameGraphMotionBlurTask extends FrameGraphPostProcessTask {
         }
 
         const pass = super.record(skipCreationOfDisabledPasses, undefined, (context) => {
+            // the eye being blurred, else the camera given to the task (a camera rendering a single view, or one eye), whose matrices may
+            // not be the active ones of the scene
+            this.postProcess._eye = this._currentEye ?? this.camera ?? null;
+            this.postProcess._clipToTarget = this._currentEye ? this._currentEyeClipToTarget : null;
+
             if (this.velocityTexture) {
                 context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "velocitySampler", this.velocityTexture);
             } else if (this.postProcess.isObjectBased) {

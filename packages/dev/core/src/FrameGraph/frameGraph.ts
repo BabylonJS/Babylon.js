@@ -44,6 +44,8 @@ export class FrameGraph implements IDisposable {
     private _whenReadyAsyncCancel: Nullable<() => void> = null;
     private _importPromise: Promise<void>;
     private _needsPreviousWorldMatrices = false;
+    private _lastExecutedEngineFrameId = -1;
+    private _lastExecutedSceneFrameId = -1;
 
     /**
      * Name of the frame graph
@@ -396,6 +398,17 @@ export class FrameGraph implements IDisposable {
     public execute(): void {
         if (this.pausedExecution) {
             return;
+        }
+
+        if (!this._scene._isRenderingFrame) {
+            const engineFrameId = this._engine.frameId;
+            const sceneFrameId = this._scene.getFrameId();
+            if (engineFrameId === this._lastExecutedEngineFrameId && sceneFrameId === this._lastExecutedSceneFrameId) {
+                this._scene._standaloneFrameGraphFrameId++;
+            } else {
+                this._lastExecutedEngineFrameId = engineFrameId;
+                this._lastExecutedSceneFrameId = sceneFrameId;
+            }
         }
 
         this._renderContext.restoreDefaultFramebuffer();

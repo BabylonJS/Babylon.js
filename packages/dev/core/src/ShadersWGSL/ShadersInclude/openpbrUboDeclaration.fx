@@ -5,6 +5,8 @@ uniform pointSize: f32;
 
 uniform vDebugMode: vec2f;
 uniform renderTargetSize: vec2f;
+uniform sssFragmentViewport: vec4f;
+uniform sssTextureViewport: vec4f;
 uniform cameraInfo: vec4f;
 uniform vTextureRepetitionHexTilingParams: vec4f;
 uniform backgroundRefractionMatrix: mat4x4f;

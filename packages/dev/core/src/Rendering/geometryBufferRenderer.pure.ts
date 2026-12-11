@@ -1,6 +1,6 @@
 /** This file must only contain pure code and pure imports */
 
-import { Matrix } from "../Maths/math.vector.pure";
+import { type Matrix } from "../Maths/math.vector.pure";
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
 import { Constants } from "../Engines/constants";
@@ -33,6 +33,7 @@ import { type OpenPBRMaterial } from "../Materials/PBR/openpbrMaterial.pure";
 import { type IblShadowsRenderPipeline } from "./IBLShadows/iblShadowsRenderPipeline.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
 import { _IsGaussianSplattingMesh } from "../Meshes/GaussianSplatting/gaussianSplatting.functions";
+import { GetEyeIndex } from "../Cameras/cameraEyes.functions";
 import { _CanBlendWithMeshBlendTag, _IsMeshBlendingSupported } from "../Meshes/meshBlendingTag";
 import {
     _GetGeometryRenderingMeshBlendTag,
@@ -45,6 +46,13 @@ import {
 interface ISavedTransformationMatrix {
     world: Matrix;
     viewProjection: Matrix;
+    // The histories of the other eyes of a rig (the first eye's is this one, as for a single view): the geometry buffer renders the view of
+    // each eye, and each eye reads and writes its own, with its own view-projection
+    eyes?: ISavedTransformationMatrix[];
+    // the bones of the mesh in an eye after the first (the first eye's are in _previousBonesTransformationMatrices)
+    bones?: Float32Array;
+    // true when another eye created this entry before eye 0 rendered the mesh for the first time
+    _eye0Uninitialized?: boolean;
 }
 
 /**
@@ -259,6 +267,8 @@ export class GeometryBufferRenderer {
     private _enablePosition: boolean = false;
     private _enableVelocity: boolean = false;
     private _enableVelocityLinear: boolean = false;
+    // the eye of a rig whose view is being rendered (see GetEyeIndex): the slot of the velocity history the meshes read and write
+    private _velocityEye = 0;
     private _enableReflectivity: boolean = false;
     private _enableScreenspaceDepth: boolean = false;
     private _enableIrradiance: boolean = false;
@@ -304,6 +314,8 @@ export class GeometryBufferRenderer {
         this._scene._setPreviousWorldMatricesRequired(this, false);
 
         if (this._multiRenderTarget) {
+            // its textures are the prepass's
+            this._multiRenderTarget._renderEyeTargetsInMultiview = false;
             // prevents clearing of the RT since it's done by prepass
             this._multiRenderTarget.onClearObservable.clear();
             this._multiRenderTarget.onClearObservable.add(() => {
@@ -1441,6 +1453,8 @@ export class GeometryBufferRenderer {
         this._multiRenderTarget.refreshRate = 1;
         this._multiRenderTarget.renderParticles = false;
         this._multiRenderTarget.renderList = null;
+        // with multiview, it holds the view of each eye, for the post-processes of each eye and the materials of both
+        this._multiRenderTarget._renderEyeTargetsInMultiview = !this._linkedWithPrePass;
 
         // Depth is always the first texture in the geometry buffer renderer!
         const layoutAttachmentsAll = [true];
@@ -1486,21 +1500,9 @@ export class GeometryBufferRenderer {
 
             effectiveMesh._internalAbstractMeshDataInfo._isActiveIntermediate = false;
 
-            // Velocity
-            if ((this._enableVelocity || this._enableVelocityLinear) && !this._previousTransformationMatrices[effectiveMesh.uniqueId]) {
-                this._previousTransformationMatrices[effectiveMesh.uniqueId] = {
-                    world: Matrix.Identity(),
-                    viewProjection: scene.getTransformMatrix(),
-                };
-
-                if (renderingMesh.skeleton) {
-                    const bonesTransformations = renderingMesh.skeleton.getTransformMatrices(renderingMesh);
-                    this._previousBonesTransformationMatrices[renderingMesh.uniqueId] = this._copyBonesTransformationMatrices(
-                        bonesTransformations,
-                        new Float32Array(bonesTransformations.length)
-                    );
-                }
-            }
+            // Velocity: the history of the eye being rendered (see _getVelocityHistory)
+            const velocity = this._enableVelocity || this._enableVelocityLinear;
+            const history = velocity ? this._getVelocityHistory(effectiveMesh, renderingMesh) : null;
 
             // Managing instances
             const batch = renderingMesh._getInstancesRenderList(subMesh._id, !!subMesh.getReplacementMesh());
@@ -1773,8 +1775,8 @@ export class GeometryBufferRenderer {
                         effect.setMatrices("mBones", renderingMesh.skeleton.getTransformMatrices(renderingMesh));
                     }
 
-                    if (this._enableVelocity || this._enableVelocityLinear) {
-                        effect.setMatrices("mPreviousBones", this._previousBonesTransformationMatrices[renderingMesh.uniqueId]);
+                    if (history) {
+                        effect.setMatrices("mPreviousBones", this._velocityEye > 0 ? history.bones! : this._previousBonesTransformationMatrices[renderingMesh.uniqueId]);
                     }
                 }
 
@@ -1785,9 +1787,9 @@ export class GeometryBufferRenderer {
                 }
 
                 // Velocity
-                if (this._enableVelocity || this._enableVelocityLinear) {
-                    effect.setMatrix("previousWorld", this._previousTransformationMatrices[effectiveMesh.uniqueId].world);
-                    effect.setMatrix("previousViewProjection", this._previousTransformationMatrices[effectiveMesh.uniqueId].viewProjection);
+                if (history) {
+                    effect.setMatrix("previousWorld", history.world);
+                    effect.setMatrix("previousViewProjection", history.viewProjection);
                 }
 
                 if (this._enableObjectId) {
@@ -1817,14 +1819,14 @@ export class GeometryBufferRenderer {
                 });
             }
 
-            // Velocity
-            if (this._enableVelocity || this._enableVelocityLinear) {
-                this._previousTransformationMatrices[effectiveMesh.uniqueId].world = world.clone();
-                this._previousTransformationMatrices[effectiveMesh.uniqueId].viewProjection = this._scene.getTransformMatrix().clone();
+            // Velocity: the eye being rendered keeps its matrices for its next frame, in place (no allocation)
+            if (history) {
+                history.world.copyFrom(world);
+                history.viewProjection.copyFrom(this._scene.getTransformMatrix());
                 if (renderingMesh.skeleton) {
                     this._copyBonesTransformationMatrices(
                         renderingMesh.skeleton.getTransformMatrices(renderingMesh),
-                        this._previousBonesTransformationMatrices[effectiveMesh.uniqueId]
+                        this._velocityEye > 0 ? history.bones! : this._previousBonesTransformationMatrices[effectiveMesh.uniqueId]
                     );
                 }
             }
@@ -1860,6 +1862,9 @@ export class GeometryBufferRenderer {
             depthOnlySubMeshes: SmartArray<SubMesh>
         ): void => {
             let index;
+
+            // the eye whose view renders (the geometry buffer renders the view of each eye of a rig): it reads and writes its own velocity history
+            this._velocityEye = this._enableVelocity || this._enableVelocityLinear ? GetEyeIndex(this._scene.activeCamera) : 0;
 
             if (this._linkedWithPrePass) {
                 if (!this._prePassRenderer.enabled) {
@@ -1907,6 +1912,56 @@ export class GeometryBufferRenderer {
             width: Math.max(1, Math.floor(engine.getRenderWidth() * this._ratioOrDimensions)),
             height: Math.max(1, Math.floor(engine.getRenderHeight() * this._ratioOrDimensions)),
         };
+    }
+
+    // Gets the velocity history of a mesh for the eye being rendered (_velocityEye), created the first time the eye renders the mesh: the
+    // matrices of the mesh and the view-projection of the eye when the eye last rendered it. The first eye (and a single view) uses the history
+    // of the mesh itself; each other eye has its own, so that no eye reads the matrices of the other eye as its previous ones.
+    private _getVelocityHistory(effectiveMesh: AbstractMesh, renderingMesh: AbstractMesh): ISavedTransformationMatrix {
+        const transformMatrix = this._scene.getTransformMatrix();
+        const worldMatrix = effectiveMesh.getWorldMatrix();
+        const eye = this._velocityEye;
+        let history = this._previousTransformationMatrices[effectiveMesh.uniqueId];
+        if (!history) {
+            history = this._previousTransformationMatrices[effectiveMesh.uniqueId] = {
+                world: worldMatrix.clone(),
+                viewProjection: transformMatrix.clone(),
+                _eye0Uninitialized: eye > 0 ? true : undefined,
+            };
+            if (eye === 0 && renderingMesh.skeleton) {
+                const bonesTransformations = renderingMesh.skeleton.getTransformMatrices(renderingMesh);
+                this._previousBonesTransformationMatrices[renderingMesh.uniqueId] = this._copyBonesTransformationMatrices(
+                    bonesTransformations,
+                    new Float32Array(bonesTransformations.length)
+                );
+            }
+        }
+        if (eye === 0) {
+            if (history._eye0Uninitialized) {
+                history.world.copyFrom(worldMatrix);
+                history.viewProjection.copyFrom(transformMatrix);
+                if (renderingMesh.skeleton) {
+                    const bonesTransformations = renderingMesh.skeleton.getTransformMatrices(renderingMesh);
+                    const previousBones = this._previousBonesTransformationMatrices[renderingMesh.uniqueId];
+                    this._previousBonesTransformationMatrices[renderingMesh.uniqueId] = this._copyBonesTransformationMatrices(
+                        bonesTransformations,
+                        previousBones && previousBones.length === bonesTransformations.length ? previousBones : new Float32Array(bonesTransformations.length)
+                    );
+                }
+                history._eye0Uninitialized = false;
+            }
+            return history;
+        }
+        const eyes = (history.eyes ??= []);
+        let eyeHistory = eyes[eye - 1];
+        if (!eyeHistory) {
+            eyeHistory = eyes[eye - 1] = { world: worldMatrix.clone(), viewProjection: transformMatrix.clone() };
+        }
+        if (renderingMesh.skeleton && !eyeHistory.bones) {
+            const bonesTransformations = renderingMesh.skeleton.getTransformMatrices(renderingMesh);
+            eyeHistory.bones = this._copyBonesTransformationMatrices(bonesTransformations, new Float32Array(bonesTransformations.length));
+        }
+        return eyeHistory;
     }
 
     // Copies the bones transformation matrices into the target array and returns the target's reference

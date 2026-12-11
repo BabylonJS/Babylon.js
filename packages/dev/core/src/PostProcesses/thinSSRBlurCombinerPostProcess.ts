@@ -1,4 +1,4 @@
-import { type Nullable, type AbstractEngine, type EffectWrapperCreationOptions, type Camera } from "core/index";
+import { type Nullable, type AbstractEngine, type EffectWrapperCreationOptions, type Camera, type Matrix } from "core/index";
 import { EffectWrapper } from "../Materials/effectRenderer.pure";
 import { EngineStore } from "../Engines/engineStore";
 import { TmpVectors } from "../Maths/math.vector.pure";
@@ -51,6 +51,12 @@ export class ThinSSRBlurCombinerPostProcess extends EffectWrapper {
     public reflectionSpecularFalloffExponent = 1;
 
     public camera: Nullable<Camera> = null;
+
+    /**
+     * The transformation from the clip space of the camera to the clip space of the textures, when the camera renders in a viewport of
+     * the textures (an eye of a stereo or XR camera rendering side by side with the other eye). Null when the camera renders to the whole textures.
+     */
+    public _clipToTarget: Nullable<Matrix> = null;
 
     private _useFresnel = false;
 
@@ -186,7 +192,11 @@ export class ThinSSRBlurCombinerPostProcess extends EffectWrapper {
         effect.setFloat("reflectivityThreshold", this.reflectivityThreshold);
 
         if (this.useFresnel && this.camera) {
-            const projectionMatrix = this.camera.getProjectionMatrix();
+            let projectionMatrix = this.camera.getProjectionMatrix();
+            if (this._clipToTarget) {
+                // reconstruct from the coordinates of the whole textures
+                projectionMatrix = projectionMatrix.multiplyToRef(this._clipToTarget, TmpVectors.Matrix[1]);
+            }
 
             projectionMatrix.invertToRef(TmpVectors.Matrix[0]);
 

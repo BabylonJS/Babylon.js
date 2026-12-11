@@ -1,6 +1,7 @@
 #define PBR_VERTEX_SHADER
 
 #include<pbrUboDeclaration>
+#include<multiviewEyeDeclaration>
 
 #define CUSTOM_VERTEX_BEGIN
 
@@ -121,6 +122,11 @@ varying vViewDepth: f32;
 
 @vertex
 fn main(input : VertexInputs) -> FragmentInputs {
+#ifdef MULTIVIEW
+    // the eye rendered, for the fragment stage, and its position (see multiviewEyeDeclaration)
+    vertexOutputs.vEyeLayer = vertexInputs.viewIndex;
+    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, vertexInputs.viewIndex != 0u).xyz;
+#endif
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN
 
@@ -231,7 +237,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #define CUSTOM_VERTEX_UPDATE_WORLDPOS
 
 #ifdef MULTIVIEW
-	if (gl_ViewID_OVR == 0u) {
+	if (vertexInputs.viewIndex == 0u) {
 		vertexOutputs.position = scene.viewProjection * worldPos;
 	} else {
 		vertexOutputs.position = scene.viewProjectionR * worldPos;
@@ -249,10 +255,22 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #endif
 
 #if defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0
-    #ifdef RIGHT_HANDED
-        vertexOutputs.vViewDepth = -(scene.view * worldPos).z;
+    // each eye finds the depth slice of a fragment from its own view (the slices of a light cover its depths in both eyes)
+    #ifdef MULTIVIEW
+        var clusteredView = scene.view;
+        if (vertexInputs.viewIndex != 0u) {
+            clusteredView = scene.viewR;
+        }
+        vertexOutputs.vViewDepth = (clusteredView * worldPos).z;
+        #ifdef RIGHT_HANDED
+            vertexOutputs.vViewDepth = -vertexOutputs.vViewDepth;
+        #endif
     #else
-        vertexOutputs.vViewDepth = (scene.view * worldPos).z;
+        #ifdef RIGHT_HANDED
+            vertexOutputs.vViewDepth = -(scene.view * worldPos).z;
+        #else
+            vertexOutputs.vViewDepth = (scene.view * worldPos).z;
+        #endif
     #endif
 #endif
 

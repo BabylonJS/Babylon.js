@@ -14,8 +14,10 @@ import {
     type UtilityLayerRenderer,
     type IStencilState,
     type IStencilStateProperties,
+    type IViewportLike,
 } from "core/index";
 import { Constants } from "../Engines/constants";
+import { RegisterThinEngineScissor } from "../Engines/thinEngine.scissor.pure";
 import { EffectRenderer } from "../Materials/effectRenderer.pure";
 import { CopyTextureToTexture } from "../Misc/copyTextureToTexture";
 import { FrameGraphContext } from "./frameGraphContext";
@@ -121,7 +123,21 @@ export class FrameGraphRenderContext extends FrameGraphContext {
      */
     public clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue = 0): void {
         this._applyRenderTarget();
+        const enableDepthWrite = this._enableDepthWriteForClear(depth);
         this._engine.clear(color, backBuffer, depth, stencil, stencilClearValue);
+        if (enableDepthWrite) {
+            this._engine.setDepthWrite(false);
+        }
+    }
+
+    // A clear of the depth clears it whatever depth write state the previous pass left: a WebGL clear applies the depth mask (OpenGL ES 3.0
+    // §4.2.3), a WebGPU clear (load operation) does not. Returns true when the depth write was enabled for the clear, to disable it again.
+    private _enableDepthWriteForClear(depth: boolean): boolean {
+        if (!depth || this._engine.getDepthWrite()) {
+            return false;
+        }
+        this._engine.setDepthWrite(true);
+        return true;
     }
 
     /**
@@ -147,7 +163,27 @@ export class FrameGraphRenderContext extends FrameGraphContext {
      */
     public clearAttachments(color: Nullable<IColor4Like>, attachments: number[], backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue = 0): void {
         this._applyRenderTarget();
+        const enableDepthWrite = this._enableDepthWriteForClear(depth);
         this._engine.clearAttachments(color, attachments, backBuffer, depth, stencil, stencilClearValue);
+        if (enableDepthWrite) {
+            this._engine.setDepthWrite(false);
+        }
+    }
+
+    /**
+     * Restricts the rendering to a rectangle of the current render target, or renders to the whole render target again
+     * @param rect The rectangle in pixels (with the origin of the viewports), or null to render to the whole render target
+     * @internal
+     */
+    public _setScissor(rect: Nullable<IViewportLike>): void {
+        // the WebGL engines implement the scissor in a side effect module
+        RegisterThinEngineScissor();
+        this._applyRenderTarget();
+        if (rect) {
+            this._engine.enableScissor(rect.x, rect.y, rect.width, rect.height);
+        } else {
+            this._engine.disableScissor();
+        }
     }
 
     /**
