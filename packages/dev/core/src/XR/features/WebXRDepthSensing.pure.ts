@@ -649,12 +649,15 @@ export class WebXRDepthSensing extends WebXRAbstractFeature {
         EnableDiscard = !options.useToleranceFactorForDepthSensing;
 
         RegisterMaterialPlugin("WebXRDepthSensingMaterialPlugin", (material) => new WebXRDepthSensingMaterialPlugin(material));
-        this._onSessionEndedObserver = this._xrSessionManager.onXRSessionEnded.add(() => {
+        const onSessionEnded = () => {
             if (this._disabledForWebGPUGPUDepth) {
                 this._disabledForWebGPUGPUDepth = false;
                 this.disableAutoAttach = this._disableAutoAttachBeforeWebGPUGPUDepth;
             }
-        });
+        };
+        this._onSessionEndedObserver = this._xrSessionManager._addMandatorySessionEndedObserver
+            ? this._xrSessionManager._addMandatorySessionEndedObserver(onSessionEnded)
+            : this._xrSessionManager.onXRSessionEnded.add(onSessionEnded);
     }
 
     /**

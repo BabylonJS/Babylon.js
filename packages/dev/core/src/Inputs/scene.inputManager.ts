@@ -1,4 +1,4 @@
-import { type EventState, type Observable, type Observer } from "../Misc/observable";
+import { EventState, Observable, type Observer } from "../Misc/observable";
 import { PointerInfoPre, PointerInfo, PointerEventTypes } from "../Events/pointerEvents";
 import { type Nullable } from "../types";
 import { AbstractActionManager } from "../Actions/abstractActionManager";
@@ -113,6 +113,67 @@ export class InputManager {
 
     private _pickedDownMesh: Nullable<AbstractMesh>;
     private _pickedUpMesh: Nullable<AbstractMesh>;
+    // What each simulated press began on, by pointer id, from its simulated pointer down until the simulated pointer up or
+    // cancel that ends it: the mesh (null when it began on none) and, for a press that began on a sprite, the sprite's pick.
+    // A canceled press notifies what its own pointer pressed, whatever the other pointers pressed before or since.
+    private _simulatedPressedMeshes = new Map<number, Nullable<AbstractMesh>>();
+    private _simulatedPressedSpritePicks = new Map<number, PickingInfo>();
+    // Every simulated press, by pointer id, from its simulated pointer down (whether or not a pre-pointer observer consumes
+    // it) until the simulated pointer up or cancel that ends it: its pointer type and its owner, the object that dispatched
+    // it, if any (see _simulatePointerDown). The record's identity tells the press apart from a later press of the same pointer.
+    private _simulatedPresses = new Map<number, { pointerType: string; owner: Nullable<object> }>();
+    // Live owned simulated hover owner and optional session for each pointer id so retiring an XR controller or ending
+    // a session only ends hover it still owns. Bounded strictly to live owned hover: unowned moves never create entries
+    // and XR owner records are cached per owner object in a WeakMap to avoid per-frame allocations.
+    private _simulatedHovers = new Map<number, { owner: Nullable<object>; session: Nullable<object> }>();
+    private _hoverOwnerRecords = new WeakMap<object, { owner: Nullable<object>; session: Nullable<object> }>();
+    // Reusable depth-indexed LIFO stack of in-flight _simulatePointerOut calls so a synchronous same-ID replacement move
+    // inside an OnPointerOutTrigger listener prevents retiring the newly established hover without per-event allocations.
+    private _activePointerOuts: Array<{ pointerId: number; superseded: boolean }> = [];
+    private _activePointerOutDepth = 0;
+    // Reusable depth-indexed LIFO stack of in-flight pointer moves so hover ownership and delivery follow the same
+    // pre-pointer acceptance rule across nested same-ID moves without per-move allocations.
+    private _activeMoves: Array<{
+        pointerId: number;
+        owner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>;
+        accepted: boolean;
+        superseded: boolean;
+        aborted: boolean;
+        sceneMeshUpdated: boolean;
+        startGeneration: number;
+    }> = [];
+    private _activeMoveDepth = 0;
+    private _activeMovePointerId: Nullable<number> = null;
+    private _activeMoveOwner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }> = null;
+    private _hoverGeneration = 0;
+    private _spriteHoverGeneration = 0;
+    private _spriteHoverPointerId: Nullable<number> = null;
+    private _spriteHoverMoveOwner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }> = null;
+
+    /**
+     * Records a change or accepted renewal of the scene's hovered sprite and captures the active pointer move that established it, if any.
+     * @param sprite defines the newly hovered sprite, or null when cleared
+     * @internal
+     */
+    public _onPointerOverSpriteChanged(sprite: Nullable<unknown>): void {
+        this._spriteHoverGeneration++;
+        if (sprite) {
+            this._spriteHoverPointerId = this._activeMovePointerId;
+            this._spriteHoverMoveOwner = this._activeMoveOwner;
+        } else {
+            this._spriteHoverPointerId = null;
+            this._spriteHoverMoveOwner = null;
+        }
+    }
+    /**
+     * Notified with a pointer id when a simulated pointer leaves whatever it hovers without moving onto anything (see
+     * _simulatePointerOut): every hover owner other than the scene (a utility layer, a GUI) forgets that pointer's hover.
+     * @internal
+     */
+    public readonly _onSimulatedPointerOutObservable = new Observable<number>();
+    // The meshes the cancels being dispatched began on, outermost first, while their pre-pointer observers run: a mesh
+    // removed from the scene meanwhile is dropped here as well (see _invalidateMesh), so its cancel does not notify it.
+    private _cancelingPressedMeshes: Array<Nullable<AbstractMesh>> = [];
 
     private _pointerX: number = 0;
     private _pointerY: number = 0;
@@ -219,10 +280,16 @@ export class InputManager {
         this._unTranslatedPointerY = this._pointerY;
     }
 
-    private _processPointerMove(pickResult: Nullable<PickingInfo>, evt: IPointerEvent) {
+    private _processPointerMove(
+        pickResult: Nullable<PickingInfo>,
+        evt: IPointerEvent,
+        moveOwner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }> = null,
+        activeMoveSlot: Nullable<{ superseded: boolean; aborted: boolean }> = null
+    ) {
         const scene = this._scene;
         const engine = scene.getEngine();
         const canvas = engine.getInputElement();
+        const hadInitialHit = !!(pickResult?.hit || pickResult?.pickedSprite);
 
         if (canvas) {
             canvas.tabIndex = engine.canvasTabIndex;
@@ -233,14 +300,54 @@ export class InputManager {
             }
         }
 
+        const spriteBeforeMeshEnter = pickResult?.pickedMesh && scene._retirePointerOverSprite ? scene.getPointerOverSprite() : null;
+        const spriteHoverGenerationBeforeMeshEnter = this._spriteHoverGeneration;
+        const spriteHoverPointerIdBeforeMeshEnter = this._spriteHoverPointerId;
+        const spriteHoverMoveOwnerBeforeMeshEnter = this._spriteHoverMoveOwner;
+
         this._setCursorAndPointerOverMesh(pickResult, evt, scene);
+        if (activeMoveSlot?.aborted) {
+            // Mesh entry would have retired any prior sprite hover in _pointerMoveStage; preserve that cleanup only when
+            // this aborting pointer and owner established the sprite hover and it was not replaced or renewed during mesh
+            // enter, clearing the hover before notifying its out action so nested moves cannot re-fire out or be clobbered.
+            if (
+                spriteBeforeMeshEnter &&
+                spriteHoverPointerIdBeforeMeshEnter !== null &&
+                spriteHoverPointerIdBeforeMeshEnter === evt.pointerId &&
+                spriteHoverMoveOwnerBeforeMeshEnter === moveOwner &&
+                this._spriteHoverGeneration === spriteHoverGenerationBeforeMeshEnter &&
+                scene.getPointerOverSprite?.() === spriteBeforeMeshEnter
+            ) {
+                scene._retirePointerOverSprite?.(spriteBeforeMeshEnter);
+            }
+            return;
+        }
 
         for (const step of scene._pointerMoveStage) {
             // If _pointerMoveState is defined, we have an active spriteManager and can't use Lazy Picking
             // Therefore, we need to force a pick to update the pickResult
             pickResult = pickResult || this._pickMove(evt);
             const isMeshPicked = pickResult?.pickedMesh ? true : false;
-            pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, isMeshPicked, canvas);
+            const previousActiveMovePointerId = this._activeMovePointerId;
+            const previousActiveMoveOwner = this._activeMoveOwner;
+            this._activeMovePointerId = evt.pointerId ?? null;
+            this._activeMoveOwner = moveOwner;
+            try {
+                pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, isMeshPicked, canvas);
+            } finally {
+                this._activeMovePointerId = previousActiveMovePointerId;
+                this._activeMoveOwner = previousActiveMoveOwner;
+            }
+            if (activeMoveSlot?.aborted) {
+                return;
+            }
+        }
+
+        if (!hadInitialHit && (!activeMoveSlot || (!activeMoveSlot.superseded && !activeMoveSlot.aborted)) && (pickResult?.hit || pickResult?.pickedSprite)) {
+            this._markPointerOutSuperseded(evt.pointerId);
+            if (moveOwner !== null) {
+                this._simulatedHovers.set(evt.pointerId, moveOwner);
+            }
         }
 
         const type = evt.inputIndex >= PointerInput.MouseWheelX && evt.inputIndex <= PointerInput.MouseWheelZ ? PointerEventTypes.POINTERWHEEL : PointerEventTypes.POINTERMOVE;
@@ -395,13 +502,375 @@ export class InputManager {
      * @param pointerEventInit - pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
      */
     public simulatePointerMove(pickResult: PickingInfo, pointerEventInit?: PointerEventInit): void {
+        this._simulatePointerMove(pickResult, pointerEventInit, null, null);
+    }
+
+    private _getHoverOwnerRecord(owner: Nullable<object>, session: Nullable<object>): Nullable<{ owner: Nullable<object>; session: Nullable<object> }> {
+        if (owner !== null) {
+            let record = this._hoverOwnerRecords.get(owner);
+            if (!record || record.session !== session) {
+                record = { owner, session };
+                this._hoverOwnerRecords.set(owner, record);
+            }
+            return record;
+        }
+        if (session !== null) {
+            let record = this._hoverOwnerRecords.get(session);
+            if (!record || record.owner !== null) {
+                record = { owner: null, session };
+                this._hoverOwnerRecords.set(session, record);
+            }
+            return record;
+        }
+        return null;
+    }
+
+    private _markPointerOutSuperseded(pointerId: number): void {
+        for (let i = 0; i < this._activePointerOutDepth; i++) {
+            if (this._activePointerOuts[i].pointerId === pointerId) {
+                this._activePointerOuts[i].superseded = true;
+            }
+        }
+    }
+
+    private _pushActiveMove(pointerId: number, owner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>): number {
+        const depth = this._activeMoveDepth++;
+        const startGeneration = this._advanceHoverGeneration();
+        let slot = this._activeMoves[depth];
+        if (!slot) {
+            slot = { pointerId, owner, accepted: false, superseded: false, aborted: false, sceneMeshUpdated: false, startGeneration };
+            this._activeMoves[depth] = slot;
+        } else {
+            slot.pointerId = pointerId;
+            slot.owner = owner;
+            slot.accepted = false;
+            slot.superseded = false;
+            slot.aborted = false;
+            slot.sceneMeshUpdated = false;
+            slot.startGeneration = startGeneration;
+        }
+        return depth;
+    }
+
+    private _popActiveMove(depth: number): void {
+        const slot = this._activeMoves[depth];
+        if (slot) {
+            slot.owner = null;
+        }
+        this._activeMoveDepth = depth;
+    }
+
+    private _markOuterActiveMovesSuperseded(pointerId: number, exclusiveEndDepth: number, sceneMeshUpdated = false, matchOwner?: object): void {
+        for (let i = 0; i < exclusiveEndDepth; i++) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                if (matchOwner !== undefined) {
+                    const slotOwner = slot.owner;
+                    if (!slotOwner || (slotOwner.owner !== matchOwner && slotOwner.session !== matchOwner)) {
+                        continue;
+                    }
+                }
+                slot.superseded = true;
+                if (sceneMeshUpdated) {
+                    slot.sceneMeshUpdated = true;
+                }
+            }
+        }
+    }
+
+    private _markOuterActiveMovesAborted(pointerId: number, exclusiveEndDepth: number, matchOwner?: object): void {
+        for (let i = 0; i < exclusiveEndDepth; i++) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                if (matchOwner !== undefined) {
+                    const slotOwner = slot.owner;
+                    if (!slotOwner || (slotOwner.owner !== matchOwner && slotOwner.session !== matchOwner)) {
+                        continue;
+                    }
+                }
+                slot.aborted = true;
+            }
+        }
+    }
+
+    private _markActiveMovesSceneMeshUpdated(pointerId: number): void {
+        for (let i = 0; i < this._activeMoveDepth; i++) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                slot.sceneMeshUpdated = true;
+            }
+        }
+    }
+
+    /**
+     * Advances and returns the monotonic hover-generation counter for this InputManager so hover consumers
+     * can distinguish hovers captured before a simulated pointer-out from hovers established by synchronous reentry.
+     * @returns the new hover generation
+     * @internal
+     */
+    public _advanceHoverGeneration(): number {
+        return ++this._hoverGeneration;
+    }
+
+    /**
+     * Reports whether the innermost in-flight move for `pointerId` has already been accepted by a pre-pointer hover consumer.
+     * @param pointerId the pointer
+     * @returns true if the current in-flight move for `pointerId` was accepted
+     * @internal
+     */
+    public _isActiveMoveAccepted(pointerId: number): boolean {
+        for (let i = this._activeMoveDepth - 1; i >= 0; i--) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                return slot.accepted;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reports whether the innermost in-flight move for `pointerId` has already been superseded by an accepted
+     * nested same-ID move, returning that move's starting hover generation (or -1 if not superseded).
+     * @param pointerId the pointer
+     * @returns the superseded move's start generation, or -1 if the current move is not superseded
+     * @internal
+     */
+    public _getSupersededActiveMoveStartGeneration(pointerId: number): number {
+        for (let i = this._activeMoveDepth - 1; i >= 0; i--) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                return slot.superseded ? slot.startGeneration : -1;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Reports whether the innermost in-flight move for `pointerId` was aborted because its owner retired
+     * without a replacement move taking over.
+     * @param pointerId the pointer
+     * @returns true if the current move was aborted
+     * @internal
+     */
+    public _isActiveMoveAborted(pointerId: number): boolean {
+        for (let i = this._activeMoveDepth - 1; i >= 0; i--) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                return slot.aborted;
+            }
+        }
+        return false;
+    }
+
+    private _isHoverOwnedByRecord(pointerId: number, record: { owner: Nullable<object>; session: Nullable<object> }): boolean {
+        const current = this._simulatedHovers.get(pointerId);
+        if (!current) {
+            return false;
+        }
+        return (record.owner !== null && current.owner === record.owner) || (record.session !== null && current.session === record.session);
+    }
+
+    private _retireSceneMeshHover(pointerId: number, evt?: IPointerEvent, checkOutEntry?: { pointerId: number; superseded: boolean }): Nullable<{ error: unknown }> {
+        const underPointerMesh = this._meshUnderPointerId[pointerId];
+        if (!underPointerMesh) {
+            return null;
+        }
+        let failure: Nullable<{ error: unknown }> = null;
+        // Detach before running OnPointerOutTrigger so a throwing action cannot leave a stale hovered mesh
+        // and a synchronous same-ID replacement move inside the action is neither redispatched nor clobbered.
+        delete this._meshUnderPointerId[pointerId];
+        if (this._pointerOverMesh === underPointerMesh) {
+            this._pointerOverMesh = null;
+        }
+        try {
+            const actionManager = underPointerMesh._getActionManagerForTrigger(Constants.ACTION_OnPointerOutTrigger);
+            if (actionManager) {
+                actionManager.processTrigger(Constants.ACTION_OnPointerOutTrigger, new ActionEvent(underPointerMesh, this._pointerX, this._pointerY, null, evt, { pointerId }));
+            }
+        } catch (error) {
+            failure = { error };
+        }
+        if ((!checkOutEntry || !checkOutEntry.superseded) && !this._meshUnderPointerId[pointerId] && this._scene.onMeshUnderPointerUpdatedObservable.hasObservers()) {
+            try {
+                this._scene.onMeshUnderPointerUpdatedObservable.notifyObservers({
+                    mesh: null,
+                    pointerId,
+                });
+            } catch (error) {
+                failure ||= { error };
+            }
+        }
+        return failure;
+    }
+
+    private _updateHoverOwnership(pointerId: number, record: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>, hasLiveHover: boolean): void {
+        if (hasLiveHover) {
+            this._markPointerOutSuperseded(pointerId);
+        }
+        if (hasLiveHover && record !== null) {
+            this._simulatedHovers.set(pointerId, record);
+        } else {
+            this._simulatedHovers.delete(pointerId);
+        }
+    }
+
+    /**
+     * Marks an in-flight pointer move as accepted by a pre-pointer hover consumer (such as a UtilityLayerRenderer or
+     * AdvancedDynamicTexture), updating simulated hover ownership and superseding any outer in-flight move on the
+     * same pointer id unless a newer nested move has already superseded the active move.
+     * @param pointerId the pointer whose move established or updated hover
+     * @internal
+     */
+    public _claimSimulatedHover(pointerId: number): void {
+        for (let i = this._activeMoveDepth - 1; i >= 0; i--) {
+            const entry = this._activeMoves[i];
+            if (entry.pointerId === pointerId) {
+                if (entry.superseded || entry.aborted) {
+                    return;
+                }
+                entry.accepted = true;
+                this._markOuterActiveMovesSuperseded(pointerId, i);
+                this._updateHoverOwnership(pointerId, entry.owner, true);
+                return;
+            }
+        }
+    }
+
+    /**
+     * Notifies this scene's `onPrePointerObservable` for a forwarded pointer move owned by `owner`, returning true
+     * if a pre-pointer hover consumer claimed the move without being superseded by an accepted nested same-ID move.
+     * @param pointerId the pointer whose move is being forwarded
+     * @param owner the forwarding UtilityLayerRenderer
+     * @param prePointerInfo the pre-pointer event to notify
+     * @returns true if a pre-pointer consumer claimed hover for this move
+     * @internal
+     */
+    public _notifyForwardedPrePointerMove(pointerId: number, owner: object, prePointerInfo: PointerInfoPre): boolean {
+        if (!this._scene.onPrePointerObservable.hasObservers()) {
+            return false;
+        }
+        const record = this._getHoverOwnerRecord(owner, null);
+        const moveDepth = this._pushActiveMove(pointerId, record);
+        let accepted: boolean;
+        let superseded: boolean;
+        let aborted: boolean;
+        try {
+            this._scene.onPrePointerObservable.notifyObservers(prePointerInfo);
+        } finally {
+            const slot = this._activeMoves[moveDepth];
+            accepted = slot.accepted;
+            superseded = slot.superseded;
+            aborted = slot.aborted;
+            this._popActiveMove(moveDepth);
+        }
+        return accepted && !superseded && !aborted;
+    }
+
+    /**
+     * Reports whether `pointerId` currently has an owned simulated hover in this InputManager.
+     * @param pointerId the pointer
+     * @returns true if `pointerId` has an owned simulated hover entry
+     * @internal
+     */
+    public _hasHoverOwner(pointerId: number): boolean {
+        return this._simulatedHovers.has(pointerId);
+    }
+
+    /**
+     * Records forwarded hover ownership in a utility layer scene so a later pickless exit from the original scene
+     * retires only utility-scene hover established by that forwarding layer.
+     * @param pointerId the pointer whose move was forwarded
+     * @param owner the forwarding UtilityLayerRenderer
+     * @internal
+     */
+    public _claimForwardedHover(pointerId: number, owner: object): void {
+        const record = this._getHoverOwnerRecord(owner, null);
+        this._updateHoverOwnership(pointerId, record, true);
+    }
+
+    /**
+     * Releases forwarded hover ownership recorded by `owner` when the pointer leaves that utility layer.
+     * @param pointerId the pointer that left the utility layer
+     * @param owner the forwarding UtilityLayerRenderer
+     * @internal
+     */
+    public _releaseForwardedHover(pointerId: number, owner: object): void {
+        const current = this._simulatedHovers.get(pointerId);
+        if (current && current.owner === owner) {
+            this._simulatedHovers.delete(pointerId);
+        }
+    }
+
+    /**
+     * Reports whether `pointerId`'s current simulated hover is still owned by `owner`.
+     * @param pointerId the pointer
+     * @param owner the hover owner or session to check
+     * @returns true if the pointer's live simulated hover belongs to `owner`
+     * @internal
+     */
+    public _isHoverOwnedBy(pointerId: number, owner: object): boolean {
+        const current = this._simulatedHovers.get(pointerId);
+        return !!current && (current.owner === owner || current.session === owner);
+    }
+
+    /**
+     * Simulates a pointer move (see simulatePointerMove) whose hover belongs to an owner and optional session so later
+     * retirement via {@link _simulatePointerOut} only retires hover still owned by that input or session.
+     * @param pickResult - pickingInfo of the object wished to simulate pointer event on
+     * @param pointerEventInit - pointer event state to be used when simulating the pointer event
+     * @param owner - the input/controller owner of this hover, or null for an application-level move
+     * @param session - optional session owner grouping multiple inputs (e.g. WebXRSessionManager)
+     * @internal
+     */
+    public _simulatePointerMove(pickResult: PickingInfo, pointerEventInit?: PointerEventInit, owner: Nullable<object> = null, session: Nullable<object> = null): void {
         const evt = new PointerEvent("pointermove", pointerEventInit);
         evt.inputIndex = PointerInput.Move;
 
-        if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERMOVE)) {
-            return;
+        const moveOwner = this._getHoverOwnerRecord(owner, session);
+        const ownedBeforePrePointer = moveOwner !== null && this._isHoverOwnedByRecord(evt.pointerId, moveOwner);
+        const moveDepth = this._pushActiveMove(evt.pointerId, moveOwner);
+        const slot = this._activeMoves[moveDepth];
+        const moveStartGeneration = slot.startGeneration;
+        let movePopped = false;
+        try {
+            const skipped = this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERMOVE);
+            const wasSuperseded = slot.superseded;
+            const wasAborted = slot.aborted;
+            const wasSupersededBySceneMesh = slot.sceneMeshUpdated;
+            const wasAccepted = slot.accepted;
+            if (wasSuperseded) {
+                this._popActiveMove(moveDepth);
+                movePopped = true;
+                // If a nested same-ID move was claimed only by a pre-pointer consumer (e.g. a utility layer overlay)
+                // without updating this scene's hovered mesh, retire the stale main-scene hover without touching the
+                // replacement consumer's hover or ownership — even when the listener also set skipOnPointerObservable
+                // on this outer event to suppress duplicate delivery. Also retire any other pre-pointer hover consumers
+                // (e.g. a lower overlay or ADT) whose hover predates this move and was skipped by skipNextObservers.
+                let failure: Nullable<{ error: unknown }> = null;
+                if (!wasSupersededBySceneMesh && (!pickResult?.hit || ownedBeforePrePointer) && this._meshUnderPointerId[evt.pointerId]) {
+                    failure = this._retireSceneMeshHover(evt.pointerId, evt);
+                }
+                try {
+                    this._retireSimulatedPointerOutObservers(evt.pointerId, moveStartGeneration);
+                } catch (error) {
+                    failure ||= { error };
+                }
+                if (failure) {
+                    throw failure.error;
+                }
+                return;
+            }
+            if (wasAborted || skipped) {
+                return;
+            }
+            this._markOuterActiveMovesSuperseded(evt.pointerId, moveDepth, true);
+            this._updateHoverOwnership(evt.pointerId, moveOwner, !!pickResult?.hit || wasAccepted);
+            this._processPointerMove(pickResult, evt, moveOwner, slot);
+        } finally {
+            if (!movePopped) {
+                this._popActiveMove(moveDepth);
+            }
         }
-        this._processPointerMove(pickResult, evt);
     }
 
     /**
@@ -411,18 +880,72 @@ export class InputManager {
      * @param pointerEventInit - pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
      */
     public simulatePointerDown(pickResult: PickingInfo, pointerEventInit?: PointerEventInit): void {
+        this._simulatePointerDown(pickResult, pointerEventInit, null);
+    }
+
+    /**
+     * Simulates a pointer down (see simulatePointerDown) whose press belongs to an owner, which can cancel it later (see
+     * _cancelSimulatedPresses). The press is recorded before the pre-pointer observers run, so it lasts until its pointer up
+     * or cancel even if one of them consumes the pointer down (e.g. a GUI control).
+     * @param pickResult the pick of the pointer down
+     * @param pointerEventInit pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
+     * @param owner the owner of the press, or null for none
+     * @param onPressCreated optional callback invoked with the recorded press token before down observers run
+     * @returns the press token recorded for this simulated down
+     * @internal
+     */
+    public _simulatePointerDown(
+        pickResult: PickingInfo,
+        pointerEventInit: PointerEventInit | undefined,
+        owner: Nullable<object>,
+        onPressCreated?: (press: object) => void
+    ): object {
         const evt = new PointerEvent("pointerdown", pointerEventInit);
         evt.inputIndex = evt.button + 2;
 
+        // A new press of this pointer replaces whatever it pressed before, even if an observer skips this pointer down.
+        this._endSimulatedPress(evt.pointerId);
+        const press = { pointerType: evt.pointerType, owner };
+        this._simulatedPresses.set(evt.pointerId, press);
+        if (owner !== null && !this._simulatedHovers.has(evt.pointerId)) {
+            const sessionRecord = this._getHoverOwnerRecord(null, owner);
+            if (sessionRecord) {
+                this._simulatedHovers.set(evt.pointerId, sessionRecord);
+            }
+        }
+        onPressCreated?.(press);
+
         if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERDOWN)) {
-            return;
+            return press;
         }
 
-        this._processPointerDown(pickResult, evt);
+        // If a pre-pointer observer ended or replaced this press for the same pointer id, do not deliver the superseded down.
+        if (this._simulatedPresses.get(evt.pointerId) !== press) {
+            return press;
+        }
+
+        this._processPointerDown(pickResult, evt, press);
+        return press;
     }
 
-    private _processPointerDown(pickResult: Nullable<PickingInfo>, evt: IPointerEvent): void {
+    /**
+     * Reports whether a press token returned by {@link _simulatePointerDown} is still the active simulated press for its pointer.
+     * @param pointerId the pointer id
+     * @param press the press token returned by {@link _simulatePointerDown}
+     * @returns true if this exact press is still active
+     * @internal
+     */
+    public _isSimulatedPressCurrent(pointerId: number, press: object): boolean {
+        return this._simulatedPresses.get(pointerId) === press;
+    }
+
+    private _processPointerDown(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, simulatedPress?: object): void {
         const scene = this._scene;
+        // What the press began on, unless a pre-pointer observer ended it or started another press of this pointer meanwhile
+        const simulated = !!simulatedPress && this._simulatedPresses.get(evt.pointerId) === simulatedPress;
+        if (simulated) {
+            this._simulatedPressedMeshes.set(evt.pointerId, pickResult?.pickedMesh ?? null);
+        }
         if (pickResult?.pickedMesh) {
             this._pickedDownMesh = pickResult.pickedMesh;
             const actionManager = pickResult.pickedMesh._getActionManagerForTrigger();
@@ -485,6 +1008,9 @@ export class InputManager {
             for (const step of scene._pointerDownStage) {
                 pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, evt, false);
             }
+            if (simulated && pickResult?.pickedSprite) {
+                this._simulatedPressedSpritePicks.set(evt.pointerId, pickResult);
+            }
         }
 
         let pointerInfo: PointerInfo;
@@ -543,11 +1069,301 @@ export class InputManager {
             clickInfo.singleClick = true;
         }
 
+        // The pointer's press ends here, even if an observer skips this pointer up.
+        this._endSimulatedPress(evt.pointerId);
+
         if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERUP)) {
             return;
         }
 
         this._processPointerUp(pickResult, evt, clickInfo);
+    }
+
+    /**
+     * Ends a simulated press without completing it, e.g. because its input went away while it was still held. Nothing is
+     * picked or clicked (no POINTERPICK, POINTERTAP, OnPickUpTrigger or OnPickTrigger), and what this pointer's press began
+     * on hears that the pointer left it (OnPickOutTrigger): the mesh, or the sprite through the pointer up stage, unless it
+     * was removed from the scene (or the sprite disposed) by then, a pre-pointer observer of this cancel included. Observers
+     * are notified of the pointer up, with the pick; its event is marked (see IPointerEvent._pressCanceled) so that they can
+     * release what the pointer held without treating the pointer up as a click.
+     * @param pickResult the last pick of the pointer, delivered with the pointer up
+     * @param pointerEventInit pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
+     * @internal
+     */
+    public _simulatePointerCancel(pickResult: PickingInfo, pointerEventInit?: PointerEventInit): void {
+        const evt: IPointerEvent = new PointerEvent("pointerup", pointerEventInit);
+        evt.inputIndex = PointerInput.Move;
+        evt._pressCanceled = true;
+
+        // The press ends here, even if an observer skips this pointer up. Only what this pointer pressed is notified.
+        let pressedMesh = this._simulatedPressedMeshes.get(evt.pointerId) ?? null;
+        const pressedSpritePick = this._simulatedPressedSpritePicks.get(evt.pointerId);
+        this._endSimulatedPress(evt.pointerId);
+
+        // A pre-pointer observer can remove the pressed mesh: that removal still drops it from this cancel. A press it starts
+        // for this pointer is a new one, recorded as such, and is left alone.
+        const depth = this._cancelingPressedMeshes.length;
+        this._cancelingPressedMeshes.push(pressedMesh);
+        let skip: boolean;
+        try {
+            skip = this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERUP);
+        } finally {
+            pressedMesh = this._cancelingPressedMeshes[depth];
+            this._cancelingPressedMeshes.length = depth;
+        }
+        if (skip) {
+            return;
+        }
+
+        const scene = this._scene;
+        if (pressedMesh) {
+            const actionManager = pressedMesh._getActionManagerForTrigger(Constants.ACTION_OnPickOutTrigger);
+            if (actionManager) {
+                actionManager.processTrigger(Constants.ACTION_OnPickOutTrigger, ActionEvent.CreateNew(pressedMesh, evt));
+            }
+        } else if (pressedSpritePick) {
+            for (const step of scene._pointerUpStage) {
+                step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pressedSpritePick, evt, false, true);
+            }
+        }
+
+        const pi = new PointerInfo(PointerEventTypes.POINTERUP, evt, pickResult);
+        this._setRayOnPointerInfo(pickResult, evt);
+        scene.onPointerObservable.notifyObservers(pi, PointerEventTypes.POINTERUP);
+
+        if (scene.onPointerUp) {
+            scene.onPointerUp(evt, pickResult, PointerEventTypes.POINTERUP);
+        }
+    }
+
+    /**
+     * Ends a simulated pointer's hover everywhere, without a pick (Pointer Events: pointerout): the mesh it is over hears that
+     * it left (OnPointerOutTrigger), and so does every other hover owner (see _onSimulatedPointerOutObservable). Used when an
+     * input stops driving a pointer that hovers something, e.g. an XR controller that pulls away, detaches, or ends its session.
+     * When `owner` is supplied, retires hover only if the pointer's current hover still belongs to that owner or session.
+     * Each owner is told even if an earlier one throws; the first error surfaces afterwards.
+     * @param pointerId the pointer
+     * @param owner optional hover owner or session; when set, skips retirement if another owner took over `pointerId`
+     * @param retireSceneMesh whether to also detach and fire `OnPointerOutTrigger` on this scene's `_meshUnderPointerId`
+     * (pass false when retiring hover forwarded through a UtilityLayerRenderer so independently driven direct mesh hover is untouched)
+     * @returns true if hover retirement ran without being skipped or superseded by a synchronous replacement move
+     * @internal
+     */
+    public _simulatePointerOut(pointerId: number, owner?: object, retireSceneMesh = true): boolean {
+        if (owner !== undefined) {
+            const currentHover = this._simulatedHovers.get(pointerId);
+            if (!currentHover || (currentHover.owner !== owner && currentHover.session !== owner)) {
+                this._markOuterActiveMovesAborted(pointerId, this._activeMoveDepth, owner);
+                return false;
+            }
+        }
+        this._simulatedHovers.delete(pointerId);
+        this._markOuterActiveMovesAborted(pointerId, this._activeMoveDepth, owner);
+        const outDepth = this._activePointerOutDepth++;
+        let outEntry = this._activePointerOuts[outDepth];
+        if (!outEntry) {
+            outEntry = { pointerId, superseded: false };
+            this._activePointerOuts[outDepth] = outEntry;
+        } else {
+            outEntry.pointerId = pointerId;
+            outEntry.superseded = false;
+        }
+        let failure: Nullable<{ error: unknown }> = null;
+        let wasSuperseded: boolean;
+        const outGeneration = this._advanceHoverGeneration();
+        try {
+            if (retireSceneMesh) {
+                failure = this._retireSceneMeshHover(pointerId, undefined, outEntry);
+            }
+            // If an OnPointerOutTrigger listener synchronously moved this pointer onto a new target, do not retire that new hover.
+            const observable = this._onSimulatedPointerOutObservable;
+            if (!outEntry.superseded && observable.hasObservers()) {
+                const state = new EventState(-1);
+                state.lastReturnValue = pointerId;
+                state.userInfo = outGeneration;
+                for (const observer of observable.observers.slice()) {
+                    if (observer._willBeUnregistered) {
+                        continue;
+                    }
+                    if (observer.unregisterOnNextCall) {
+                        observable.remove(observer);
+                    }
+                    try {
+                        if (observer.scope) {
+                            state.lastReturnValue = observer.callback.apply(observer.scope, [pointerId, state]);
+                        } else {
+                            state.lastReturnValue = observer.callback(pointerId, state);
+                        }
+                    } catch (error) {
+                        failure ||= { error };
+                    }
+                }
+            }
+        } finally {
+            wasSuperseded = outEntry.superseded;
+            this._activePointerOutDepth = outDepth;
+        }
+        if (failure) {
+            throw failure.error;
+        }
+        return !wasSuperseded;
+    }
+
+    /**
+     * Notifies every `_onSimulatedPointerOutObservable` consumer to retire hover captured before `maxHoverGeneration`
+     * without disturbing hover ownership or replacement hovers established at or after `maxHoverGeneration`.
+     * Keeps pointer-out superseding active across `beforeObservers` (e.g. GUI3D out callbacks) and the scene's
+     * simulated pointer-out observers, then invokes `onCompleted` only if no live replacement move superseded the out.
+     * @param pointerId the pointer
+     * @param maxHoverGeneration the generation captured before pointer-out callbacks ran
+     * @param beforeObservers optional callback executed while pointer-out superseding is active before scene observers
+     * @param onCompleted optional callback executed only if no synchronous replacement move superseded the out
+     * @returns true if no synchronous live replacement move occurred on this scene while retiring hover
+     * @internal
+     */
+    public _retireSimulatedPointerOutObservers(pointerId: number, maxHoverGeneration: number, beforeObservers?: () => void, onCompleted?: () => void): boolean {
+        const observable = this._onSimulatedPointerOutObservable;
+        if (!beforeObservers && !observable.hasObservers()) {
+            onCompleted?.();
+            return true;
+        }
+        const outDepth = this._activePointerOutDepth++;
+        let outEntry = this._activePointerOuts[outDepth];
+        if (!outEntry) {
+            outEntry = { pointerId, superseded: false };
+            this._activePointerOuts[outDepth] = outEntry;
+        } else {
+            outEntry.pointerId = pointerId;
+            outEntry.superseded = false;
+        }
+        let failure: Nullable<{ error: unknown }> = null;
+        let wasSuperseded: boolean;
+        try {
+            if (beforeObservers) {
+                try {
+                    beforeObservers();
+                } catch (error) {
+                    failure = { error };
+                }
+            }
+            if (observable.hasObservers()) {
+                const state = new EventState(-1);
+                state.lastReturnValue = pointerId;
+                state.userInfo = maxHoverGeneration;
+                for (const observer of observable.observers.slice()) {
+                    if (observer._willBeUnregistered) {
+                        continue;
+                    }
+                    if (observer.unregisterOnNextCall) {
+                        observable.remove(observer);
+                    }
+                    try {
+                        if (observer.scope) {
+                            state.lastReturnValue = observer.callback.apply(observer.scope, [pointerId, state]);
+                        } else {
+                            state.lastReturnValue = observer.callback(pointerId, state);
+                        }
+                    } catch (error) {
+                        failure ||= { error };
+                    }
+                }
+            }
+        } finally {
+            wasSuperseded = outEntry.superseded;
+            this._activePointerOutDepth = outDepth;
+        }
+        if (!wasSuperseded && onCompleted) {
+            try {
+                onCompleted();
+            } catch (error) {
+                failure ||= { error };
+            }
+        }
+        if (failure) {
+            throw failure.error;
+        }
+        return !wasSuperseded;
+    }
+
+    /**
+     * Forgets what a pointer's simulated press began on.
+     * @param pointerId the pointer
+     */
+    private _endSimulatedPress(pointerId: number): void {
+        this._simulatedPressedMeshes.delete(pointerId);
+        this._simulatedPressedSpritePicks.delete(pointerId);
+        this._simulatedPresses.delete(pointerId);
+        const hover = this._simulatedHovers.get(pointerId);
+        if (hover && hover.owner === null && !this._meshUnderPointerId[pointerId]) {
+            this._simulatedHovers.delete(pointerId);
+        }
+    }
+
+    /**
+     * Forgets every simulated press. Called when the scene is disposed.
+     * @internal
+     */
+    public _clearSimulatedPresses(): void {
+        this._simulatedPressedMeshes.clear();
+        this._simulatedPressedSpritePicks.clear();
+        this._simulatedPresses.clear();
+        this._simulatedHovers.clear();
+        this._onSimulatedPointerOutObservable.clear();
+    }
+
+    /**
+     * Cancels (see _simulatePointerCancel) the simulated presses of an owner that have not ended, e.g. those the inputs of an
+     * XR session that is over dispatched: a press whose input would have released it on its next frame gets no such frame.
+     * Every other press goes on, whatever its pointer id or type, including a press of another owner or of none that reuses
+     * the pointer id of one of the owner's ended presses. Each press is canceled even if an observer of an earlier one throws;
+     * the first error surfaces afterwards. A press that an observer ends or starts meanwhile is left alone.
+     * @param owner the owner whose presses are canceled
+     * @internal
+     */
+    public _cancelSimulatedPresses(owner: object): void {
+        if (!this._simulatedPresses.size) {
+            return;
+        }
+        // The owner's presses held now, and only those
+        const presses: Array<[number, { pointerType: string; owner: Nullable<object> }]> = [];
+        for (const entry of this._simulatedPresses) {
+            if (entry[1].owner === owner) {
+                presses.push(entry);
+            }
+        }
+        let failed = false;
+        let firstError: unknown;
+        for (const [pointerId, press] of presses) {
+            if (this._simulatedPresses.get(pointerId) !== press) {
+                continue;
+            }
+            try {
+                this._simulatePointerCancel(new PickingInfo(), { pointerId, pointerType: press.pointerType });
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
+        }
+        if (failed) {
+            throw firstError;
+        }
+    }
+
+    /**
+     * Finds a pointer whose simulated press began on a sprite and has not ended.
+     * @param sprite the sprite
+     * @returns the pointer id, or -1 if no simulated press holds the sprite
+     * @internal
+     */
+    public _getSimulatedPressOnSprite(sprite: PickingInfo["pickedSprite"]): number {
+        for (const [pointerId, pick] of this._simulatedPressedSpritePicks) {
+            if (pick.pickedSprite === sprite) {
+                return pointerId;
+            }
+        }
+        return -1;
     }
 
     private _processPointerUp(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, clickInfo: _ClickInfo, pickInfoFactory?: () => Nullable<PickingInfo>): void {
@@ -856,15 +1672,28 @@ export class InputManager {
                 engine._verifyPointerLock();
             }
 
-            // PreObservable support
-            if (
-                this._checkPrePointerObservable(
-                    null,
-                    evt as IPointerEvent,
-                    evt.inputIndex >= PointerInput.MouseWheelX && evt.inputIndex <= PointerInput.MouseWheelZ ? PointerEventTypes.POINTERWHEEL : PointerEventTypes.POINTERMOVE
-                )
-            ) {
+            // PreObservable support: only release prior simulated hover ownership if this DOM move is accepted
+            // (either by a pre-pointer hover consumer like GUI/utility layer, or by proceeding past pre-pointer).
+            const moveType =
+                evt.inputIndex >= PointerInput.MouseWheelX && evt.inputIndex <= PointerInput.MouseWheelZ ? PointerEventTypes.POINTERWHEEL : PointerEventTypes.POINTERMOVE;
+            const domPointerId = (evt as IPointerEvent).pointerId;
+            const moveDepth = moveType === PointerEventTypes.POINTERMOVE ? this._pushActiveMove(domPointerId, null) : -1;
+            let skipped: boolean;
+            let wasSuperseded = false;
+            try {
+                skipped = this._checkPrePointerObservable(null, evt as IPointerEvent, moveType);
+            } finally {
+                if (moveDepth !== -1) {
+                    wasSuperseded = this._activeMoves[moveDepth].superseded || this._activeMoves[moveDepth].aborted;
+                    this._popActiveMove(moveDepth);
+                }
+            }
+            if (skipped || wasSuperseded) {
                 return;
+            }
+            if (moveDepth !== -1) {
+                this._markOuterActiveMovesSuperseded(domPointerId, moveDepth);
+                this._updateHoverOwnership(domPointerId, null, false);
             }
 
             if (!scene.cameraToUseForPointers && !scene.activeCamera) {
@@ -1227,6 +2056,9 @@ export class InputManager {
      * @param evt - optional pointer event
      */
     public setPointerOverMesh(mesh: Nullable<AbstractMesh>, pointerId: number = 0, pickResult?: Nullable<PickingInfo>, evt?: IPointerEvent): void {
+        if (this._activeMoveDepth > 0) {
+            this._markActiveMovesSceneMeshUpdated(pointerId);
+        }
         if (this._meshUnderPointerId[pointerId] === mesh && (!mesh || !mesh._internalAbstractMeshDataInfo._pointerOverDisableMeshTesting)) {
             return;
         }
@@ -1283,6 +2115,19 @@ export class InputManager {
         }
         if (this._pickedUpMesh === mesh) {
             this._pickedUpMesh = null;
+        }
+        for (let index = 0; index < this._cancelingPressedMeshes.length; index++) {
+            if (this._cancelingPressedMeshes[index] === mesh) {
+                this._cancelingPressedMeshes[index] = null;
+            }
+        }
+        if (this._simulatedPressedMeshes.size) {
+            // A press on the mesh goes on, on nothing.
+            for (const [pointerId, pressedMesh] of this._simulatedPressedMeshes) {
+                if (pressedMesh === mesh) {
+                    this._simulatedPressedMeshes.set(pointerId, null);
+                }
+            }
         }
         for (const pointerId in this._meshUnderPointerId) {
             if (this._meshUnderPointerId[pointerId] === mesh) {

@@ -173,6 +173,24 @@ export class Observable<T> implements IReadonlyObservable<T> {
      */
     public _eventState: EventState;
 
+    /**
+     * Opt-in per-depth synchronous EventState reuse so nested synchronous notifications stay isolated from each other
+     * and from asynchronous Promise notifications (which continue to use `_eventState`).
+     * @internal
+     */
+    public _usePerDepthEventState = false;
+
+    /**
+     * Internal hook invoked with each synchronous EventState right before `_dispatchObservers` runs.
+     * Return a cleanup callback when claiming a matching dispatch; the cleanup runs in `finally` before
+     * the EventState is returned to the pool.
+     * @internal
+     */
+    public _onNextSyncState: Nullable<(state: EventState) => Nullable<() => void> | void> = null;
+
+    private _syncEventStates: Nullable<EventState[]> = null;
+    private _syncNotificationDepth = 0;
+
     private _onObserverAdded: Nullable<(observer: Observer<T>) => void>;
 
     /**
@@ -406,6 +424,9 @@ export class Observable<T> implements IReadonlyObservable<T> {
      * @returns false if the complete observer chain was not processed (because one observer set the skipNextObservers to true)
      */
     public notifyObservers(eventData: T, mask: number = -1, target?: any, currentTarget?: any, userInfo?: any): boolean {
+        if (this._usePerDepthEventState || this._onNextSyncState) {
+            return this._notifyObserversPerDepth(eventData, mask, target, currentTarget, userInfo);
+        }
         // this prevents potential memory leaks - if an object is disposed but the observable doesn't get cleared.
         if (this.notifyIfTriggered) {
             this._hasNotified = true;
@@ -423,6 +444,41 @@ export class Observable<T> implements IReadonlyObservable<T> {
         state.lastReturnValue = eventData;
         state.userInfo = userInfo;
 
+        return this._dispatchObservers(eventData, mask, state);
+    }
+
+    /**
+     * Notify a specific observer
+     * @param observer defines the observer to notify
+     * @param eventData defines the data to be sent to each callback
+     * @param mask is used to filter observers defaults to -1
+     */
+    public notifyObserver(observer: Observer<T>, eventData: T, mask: number = -1): void {
+        if (this._usePerDepthEventState) {
+            this._notifyObserverPerDepth(observer, eventData, mask);
+            return;
+        }
+        // this prevents potential memory leaks - if an object is disposed but the observable doesn't get cleared.
+        if (this.notifyIfTriggered) {
+            this._hasNotified = true;
+            this._lastNotifiedValue = eventData;
+        }
+        if (observer._willBeUnregistered) {
+            return;
+        }
+
+        const state = this._eventState;
+        state.mask = mask;
+        state.skipNextObservers = false;
+
+        if (observer.unregisterOnNextCall) {
+            this._deferUnregister(observer);
+        }
+
+        observer.callback(eventData, state);
+    }
+
+    private _dispatchObservers(eventData: T, mask: number, state: EventState): boolean {
         for (const obs of this._observers) {
             if (obs._willBeUnregistered) {
                 continue;
@@ -446,14 +502,51 @@ export class Observable<T> implements IReadonlyObservable<T> {
         return true;
     }
 
-    /**
-     * Notify a specific observer
-     * @param observer defines the observer to notify
-     * @param eventData defines the data to be sent to each callback
-     * @param mask is used to filter observers defaults to -1
-     */
-    public notifyObserver(observer: Observer<T>, eventData: T, mask: number = -1): void {
-        // this prevents potential memory leaks - if an object is disposed but the observable doesn't get cleared.
+    private _notifyObserversPerDepth(eventData: T, mask: number, target?: any, currentTarget?: any, userInfo?: any): boolean {
+        if (this.notifyIfTriggered) {
+            this._hasNotified = true;
+            this._lastNotifiedValue = eventData;
+        }
+        const onNextSyncState = this._onNextSyncState;
+        if (!this._observers.length) {
+            return true;
+        }
+
+        const depth = this._syncNotificationDepth++;
+        if (!this._syncEventStates) {
+            this._syncEventStates = [];
+        }
+        let state = this._syncEventStates[depth];
+        if (!state) {
+            state = new EventState(0);
+            this._syncEventStates[depth] = state;
+        }
+
+        state.mask = mask;
+        state.target = target;
+        state.currentTarget = currentTarget;
+        state.skipNextObservers = false;
+        state.lastReturnValue = eventData;
+        state.userInfo = userInfo;
+
+        let onSyncStateCleanup: Nullable<() => void> = null;
+        try {
+            if (onNextSyncState) {
+                onSyncStateCleanup = onNextSyncState(state) || null;
+            }
+            return this._dispatchObservers(eventData, mask, state);
+        } finally {
+            if (onSyncStateCleanup) {
+                onSyncStateCleanup();
+            }
+            state.initialize(0);
+            state.lastReturnValue = undefined;
+            state.userInfo = undefined;
+            this._syncNotificationDepth--;
+        }
+    }
+
+    private _notifyObserverPerDepth(observer: Observer<T>, eventData: T, mask: number): void {
         if (this.notifyIfTriggered) {
             this._hasNotified = true;
             this._lastNotifiedValue = eventData;
@@ -462,15 +555,31 @@ export class Observable<T> implements IReadonlyObservable<T> {
             return;
         }
 
-        const state = this._eventState;
-        state.mask = mask;
-        state.skipNextObservers = false;
+        const depth = this._syncNotificationDepth++;
+        if (!this._syncEventStates) {
+            this._syncEventStates = [];
+        }
+        let state = this._syncEventStates[depth];
+        if (!state) {
+            state = new EventState(0);
+            this._syncEventStates[depth] = state;
+        }
+        state.initialize(mask);
+        state.lastReturnValue = undefined;
+        state.userInfo = undefined;
 
         if (observer.unregisterOnNextCall) {
             this._deferUnregister(observer);
         }
 
-        observer.callback(eventData, state);
+        try {
+            observer.callback(eventData, state);
+        } finally {
+            state.initialize(0);
+            state.lastReturnValue = undefined;
+            state.userInfo = undefined;
+            this._syncNotificationDepth--;
+        }
     }
 
     /**
@@ -512,6 +621,7 @@ export class Observable<T> implements IReadonlyObservable<T> {
         const result = new Observable<T>();
 
         result._observers = this._observers.slice(0);
+        result._usePerDepthEventState = this._usePerDepthEventState;
 
         return result;
     }

@@ -101,9 +101,14 @@ export class WebXRManagedOutputCanvas implements WebXRRenderTarget {
             this._addCanvas();
         });
 
-        _xrSessionManager.onXRSessionEnded.add(() => {
+        const onSessionEnded = () => {
             this._removeCanvas();
-        });
+        };
+        if (_xrSessionManager._addMandatorySessionEndedObserver) {
+            _xrSessionManager._addMandatorySessionEndedObserver(onSessionEnded);
+        } else {
+            _xrSessionManager.onXRSessionEnded.add(onSessionEnded);
+        }
 
         this._makeCanvasCompatible();
     }

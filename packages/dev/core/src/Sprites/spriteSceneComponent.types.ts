@@ -98,5 +98,12 @@ declare module "../scene.pure" {
          * @returns a Sprite or null if no sprite is under the pointer
          */
         getPointerOverSprite(): Nullable<Sprite>;
+
+        /**
+         * Clears the currently hovered sprite before firing its pointer-out trigger, without overwriting any hover installed during that trigger.
+         * @param sprite defines the sprite expected to be retired
+         * @internal
+         */
+        _retirePointerOverSprite?(sprite: Sprite): void;
     }
 }

@@ -83,7 +83,7 @@ export class WebXRInput implements IDisposable {
         private readonly _options: IWebXRInputOptions = {}
     ) {
         // Remove controllers when exiting XR
-        this._sessionEndedObserver = this.xrSessionManager.onXRSessionEnded.add(() => {
+        const onSessionEnded = () => {
             this._currentXRSession?.removeEventListener("inputsourceschange", this._onInputSourcesChange);
             this._currentXRSession = null;
             this._addAndRemoveControllers(
@@ -92,7 +92,10 @@ export class WebXRInput implements IDisposable {
                     return c.inputSource;
                 })
             );
-        });
+        };
+        this._sessionEndedObserver = this.xrSessionManager._addMandatorySessionEndedObserver
+            ? this.xrSessionManager._addMandatorySessionEndedObserver(onSessionEnded)
+            : this.xrSessionManager.onXRSessionEnded.add(onSessionEnded);
 
         this._sessionInitObserver = this.xrSessionManager.onXRSessionInit.add((session) => {
             this._currentXRSession = session;

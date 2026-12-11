@@ -1063,7 +1063,11 @@ export class WebXRLayers extends WebXRAbstractFeature {
             this._layerCleanupFunctions.delete(wrapper);
         };
         this._layerCleanupFunctions.set(wrapper, cleanup);
-        this._xrSessionManager.onXRSessionEnded.addOnce(cleanup);
+        if (this._xrSessionManager._addMandatorySessionEndedObserver) {
+            this._xrSessionManager._addMandatorySessionEndedObserver(cleanup, undefined, undefined, undefined, true);
+        } else {
+            this._xrSessionManager.onXRSessionEnded.addOnce(cleanup);
+        }
         return wrapper;
     }
 
@@ -1119,9 +1123,14 @@ export class WebXRLayers extends WebXRAbstractFeature {
             this._xrSessionManager.scene.lensFlareSystems.splice(this._xrSessionManager.scene.lensFlareSystems.indexOf(flareSystem), 1);
         });
         // add it back when the session ends
-        this._xrSessionManager.onXRSessionEnded.add(() => {
+        const restoreLensFlare = () => {
             this._xrSessionManager.scene.lensFlareSystems.push(flareSystem);
-        });
+        };
+        if (this._xrSessionManager._addMandatorySessionEndedObserver) {
+            this._xrSessionManager._addMandatorySessionEndedObserver(restoreLensFlare);
+        } else {
+            this._xrSessionManager.onXRSessionEnded.add(restoreLensFlare);
+        }
 
         return wrapper;
     }
