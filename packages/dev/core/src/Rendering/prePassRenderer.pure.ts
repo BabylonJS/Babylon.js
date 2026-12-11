@@ -437,8 +437,6 @@ export class PrePassRenderer {
                 this._sceneRenderFrameId = this._scene.getFrameId();
                 this._sweepSceneTargets();
                 this._planRenderTargets();
-            } else {
-                this._reconcilePlannedRenderTargets();
             }
             this._currentTarget = this.defaultRT;
             // The render pass the camera draws its materials with, as set when it starts rendering: that of its output render target, if it has one.
@@ -545,20 +543,12 @@ export class PrePassRenderer {
         }
     }
 
-    // Reconciles camera-local customRenderTargets added or removed by onAfterRenderTargetsRenderObservable before the first camera draws,
-    // without running camera-changing imageProcessing notifications after the final framebuffer decision or rescanning steady frames.
-    private _reconcilePlannedRenderTargets(): void {
-        if (!this._hasCameraListedRenderTargetChanges()) {
-            return;
-        }
-        this._scanCameraListedRenderTargets(true);
-        if (this._plan) {
-            ReleasePrePassTextures(this._plan, this._sceneRenderId, this._sceneTextureCamera, undefined, this._cameraListScanId);
-            this._updateForPlan(false);
-        }
-    }
-
-    private _hasCameraListedRenderTargetChanges(): boolean {
+    /**
+     * Reports whether any active camera's `customRenderTargets` list differs from the last prepass scan
+     * for this frame, without allocating or mutating plan state.
+     * @internal
+     */
+    public _hasCameraListedRenderTargetChanges(): boolean {
         const scene = this._scene;
         if (scene.frameGraph) {
             return false;
@@ -621,24 +611,24 @@ export class PrePassRenderer {
 
     // (a texture rendering the post-processes of the camera drawing it takes the layout of those of every camera scheduling it: updated
     // when they change, not in steady frames)
-    private _updateForPlan(notifyImageProcessing = true): void {
+    private _updateForPlan(): void {
         if (!this._plan!.changed || this._isUpdating) {
             return;
         }
         if (this._enabled) {
-            this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true, notifyImageProcessing);
+            this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true);
         } else if (!this._isDirty) {
             // A clean disabled prepass stays as it is, without updating the materials, if no planned render target needs it and the
             // other render targets and the materials need what they needed at the last update.
             if (this._hasStaleRequirements) {
-                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true, notifyImageProcessing);
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true);
                 return;
             }
             while (this._cameraRequirements.length < this.renderTargets.length) {
                 this._cameraRequirements.push(null);
             }
             if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true)) {
-                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true, notifyImageProcessing);
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, false, true);
             } else {
                 this._usedPlanForUpdate = true;
                 this._plan!.changed = false;
@@ -713,7 +703,7 @@ export class PrePassRenderer {
             }
         } else {
             const camera = texture.activeCamera ?? scene.activeCamera;
-            if (!IsPlannedWith(plan, target, this._sceneRenderId, camera, this._sceneTextureCamera)) {
+            if (!IsPlannedWith(plan, target, this._sceneRenderId, camera, this._sceneTextureCamera, !texture._isRenderScheduled)) {
                 PlanPrePassTexture(plan, target, camera, Infinity, false, mayChangeLayout, this._sceneTextureCamera);
             }
         }
@@ -2197,15 +2187,13 @@ export class PrePassRenderer {
      * @param cameras The active cameras that draw the render targets in their custom render targets
      * @param forCreatedRenderTarget Whether the update is that of a new render target, drawn by the scene's active camera
      * @param usePlanned Whether planned multi-camera schedules apply to camera-inheriting render targets
-     * @param notifyImageProcessing Whether to notify imageProcessingConfiguration observers (false during post-bind plan reconciliation)
      */
     private _update(
         camera = this._getCameraForUpdate(),
         inheritedCamera = this._scene.activeCamera,
         cameras = this._scene.activeCameras,
         forCreatedRenderTarget = false,
-        usePlanned = true,
-        notifyImageProcessing = true
+        usePlanned = true
     ) {
         // A render target that a registration hook or an effect creates and draws during the update, which can clear a dirty prepass, does not
         // start the update again: the update in progress, or the next check, configures it.
@@ -2243,17 +2231,9 @@ export class PrePassRenderer {
             }
         }
 
-        if (notifyImageProcessing) {
-            // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and
-            // draw is configured before it draws.
-            this._setApplyByPostProcess(applyByPostProcess, true);
-        } else {
-            const configuration = this._scene.imageProcessingConfiguration;
-            if (configuration._applyByPostProcess !== applyByPostProcess) {
-                configuration._applyByPostProcess = applyByPostProcess;
-                this._updateImageProcessingDefines(configuration);
-            }
-        }
+        // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and
+        // draw is configured before it draws.
+        this._setApplyByPostProcess(applyByPostProcess, true);
     }
 
     /**

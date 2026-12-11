@@ -8,6 +8,7 @@ import { Constants } from "core/Engines/constants";
 import { FrameGraph } from "core/FrameGraph/frameGraph";
 import { Effect } from "core/Materials/effect";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { MirrorTexture } from "core/Materials/Textures/mirrorTexture";
 import { type PrePassRenderTarget } from "core/Materials/Textures/prePassRenderTarget";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
@@ -1984,8 +1985,8 @@ describe("PrePassRenderer targets of the scene", () => {
         const gather = vi.spyOn(prePass, "_gatherRenderTargets");
         const update = vi.spyOn(prePass as unknown as { _update: () => void }, "_update");
         // the arrays of the planned textures, reused from render to render
-        const plan = (prePass as unknown as { _plan: Record<"targets" | "cameras" | "last" | "gathered", unknown[]> })._plan;
-        const scheduledArrays = () => new Set([plan.targets, plan.cameras, plan.last, plan.gathered]);
+        const plan = (prePass as unknown as { _plan: Record<"targets" | "cameras" | "last" | "listedLast" | "gatheredLast", unknown[]> })._plan;
+        const scheduledArrays = () => new Set([plan.targets, plan.cameras, plan.last, plan.listedLast, plan.gatheredLast]);
         const arraysBefore = scheduledArrays();
         const capacities = () => [...scheduledArrays()].map((array) => array.length).sort();
         const capacitiesBefore = capacities();
@@ -3692,4 +3693,249 @@ describe("PrePassRenderer targets of the scene", () => {
         sceneRtt.dispose();
         manualRtt.dispose();
     });
+
+    it("rebinds the replacement camera framebuffer before clear and draw when a late-listed RTT registration hook switches cameras", async () => {
+        const offscreenCam = camera("offscreenHookCam");
+        const offscreenOutput = new RenderTargetTexture("offscreenHookOutput", { width: 64, height: 32 }, scene);
+        offscreenCam.outputRenderTarget = offscreenOutput;
+        const canvasCam = camera("canvasHookCam");
+
+        // Enable prepass renderer on the scene while keeping scene prepass disabled (no prepass effects on either camera).
+        scene.enablePrePassRenderer();
+        scene.activeCamera = offscreenCam;
+        await settle();
+        expect(scene.prePass).toBe(false);
+
+        const lateRtt = new RenderTargetTexture("lateHookRtt", { width: 32, height: 32 }, scene, false);
+        lateRtt.renderList = [];
+        const hookPass = new PassPostProcess("switchHookPass", 1, null, undefined, engine);
+        let hookRan = false;
+        const origSetPrePass = hookPass.setPrePassRenderer.bind(hookPass);
+        hookPass.setPrePassRenderer = (prePassRenderer) => {
+            if (!hookRan) {
+                hookRan = true;
+                scene.activeCamera = canvasCam;
+            }
+            return origSetPrePass(prePassRenderer);
+        };
+        lateRtt.addPostProcess(hookPass);
+
+        let clearedTarget: Nullable<RenderTargetWrapper> | undefined;
+        let drawnTarget: Nullable<RenderTargetWrapper> | undefined;
+        let drawnCamera: Nullable<Camera> = null;
+        const clearSpy = vi.spyOn(engine, "clear").mockImplementation(() => {
+            if (hookRan && clearedTarget === undefined) {
+                clearedTarget = engine._currentRenderTarget;
+            }
+        });
+        const drawObserver = scene.onBeforeDrawPhaseObservable.add(() => {
+            if (hookRan && drawnCamera === null) {
+                drawnCamera = scene.activeCamera;
+                drawnTarget = engine._currentRenderTarget;
+            }
+        });
+        const addObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {
+            if (offscreenCam.customRenderTargets.indexOf(lateRtt) === -1) {
+                offscreenCam.customRenderTargets.push(lateRtt);
+            }
+        });
+
+        frame();
+
+        scene.onAfterRenderTargetsRenderObservable.remove(addObserver);
+        scene.onBeforeDrawPhaseObservable.remove(drawObserver);
+        clearSpy.mockRestore();
+
+        expect(hookRan).toBe(true);
+        expect(scene.prePass).toBe(false);
+        expect(scene.activeCamera).toBe(canvasCam);
+        expect(drawnCamera).toBe(canvasCam);
+        // Both clear and draw must target canvasCam's framebuffer (default framebuffer = null), not offscreenCam's outputRenderTarget.
+        expect(clearedTarget).toBeNull();
+        expect(drawnTarget).toBeNull();
+
+        offscreenCam.customRenderTargets.length = 0;
+        lateRtt.dispose();
+        offscreenOutput.dispose();
+    });
+
+    it("notifies MirrorTexture.gammaSpace when a late-listed RTT with an image-processing chain flips applyByPostProcess", async () => {
+        const cam = camera("mirrorTrackCam");
+        scene.enablePrePassRenderer();
+        scene.activeCamera = cam;
+        await settle();
+
+        const mirror = new MirrorTexture("gammaTrackMirror", 64, scene, false);
+        mirror.renderList = [];
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(false);
+        expect(mirror.gammaSpace).toBe(true);
+
+        const lateIppRtt = new RenderTargetTexture("lateIppRtt", { width: 32, height: 32 }, scene, false);
+        lateIppRtt.renderList = [];
+        const ipp = new ImageProcessingPostProcess("lateRttIpp", 1, null, undefined, engine);
+        lateIppRtt.addPostProcess(ipp);
+
+        let mirrorGammaBeforeDraw: boolean | undefined;
+        let applyByPostProcessBeforeDraw: boolean | undefined;
+        const drawObserver = scene.onBeforeDrawPhaseObservable.add(() => {
+            if (mirrorGammaBeforeDraw === undefined) {
+                mirrorGammaBeforeDraw = mirror.gammaSpace;
+                applyByPostProcessBeforeDraw = scene.imageProcessingConfiguration.applyByPostProcess;
+            }
+        });
+        const addObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {
+            if (cam.customRenderTargets.indexOf(lateIppRtt) === -1) {
+                cam.customRenderTargets.push(lateIppRtt);
+            }
+        });
+
+        frame();
+
+        scene.onAfterRenderTargetsRenderObservable.remove(addObserver);
+        scene.onBeforeDrawPhaseObservable.remove(drawObserver);
+
+        expect(applyByPostProcessBeforeDraw).toBe(true);
+        expect(mirrorGammaBeforeDraw).toBe(false);
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        expect(mirror.gammaSpace).toBe(false);
+
+        cam.customRenderTargets.length = 0;
+        lateIppRtt.dispose();
+        mirror.dispose();
+    });
+
+    it("preserves a live material-gather dependency when a temporary camera-list entry is removed in onAfterRenderTargetsRenderObservable", async () => {
+        const output = new RenderTargetTexture("sharedGatherOutput", { width: 64, height: 32 }, scene);
+        const first = camera("firstGather");
+        const second = camera("secondGather");
+        first.outputRenderTarget = output;
+        second.outputRenderTarget = output;
+        scene.activeCameras = [first, second];
+        new SSAO2RenderingPipeline("ssaoGather", scene, 1, [first]);
+        new TAARenderingPipeline("taaGather", scene, [second]).reprojectHistory = true;
+        await settle();
+
+        // Schedule the RTT through a material visible to both cameras and warm one frame so second gathers it.
+        const texture = auxiliary(second);
+        const unscheduleMaterial = throughMaterial(texture);
+        await settle();
+        expect(boundSizes()).toEqual([
+            ["firstGather", ...CanvasSize],
+            ["secondGather", ...CanvasSize],
+        ]);
+
+        const prePass = scene.prePassRenderer!;
+        const clearColor = vi.spyOn(scene, "_clear");
+        const drawn: { color: Nullable<InternalTexture>; allocated: boolean; mrtCount: number; clears: number }[] = [];
+        const drawObserver = scene.onBeforeDrawPhaseObservable.add(() => {
+            const bound = engine._currentRenderTarget!;
+            drawn.push({ color: bound.texture, allocated: alive.has(bound), mrtCount: prePass.mrtCount, clears: clearColor.mock.calls.length });
+        });
+
+        // Temporarily list the already-gathered RTT on second before the pre-bind scan, then remove the list entry
+        // during onAfterRenderTargetsRenderObservable while leaving the material reference intact.
+        second.customRenderTargets.push(texture);
+        const removeListObserver = scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+            const index = second.customRenderTargets.indexOf(texture);
+            if (index !== -1) {
+                second.customRenderTargets.splice(index, 1);
+            }
+        });
+
+        frame();
+
+        scene.onBeforeDrawPhaseObservable.remove(drawObserver);
+        scene.onAfterRenderTargetsRenderObservable.remove(removeListObserver);
+        clearColor.mockRestore();
+
+        // The gathered slot survived the temporary list removal: both cameras keep the same live color attachment and layout with 1 clear.
+        expect(drawn).toHaveLength(2);
+        expect(drawn[1].color).toBe(drawn[0].color);
+        expect(drawn[1].color).toBeTruthy();
+        expect(drawn.map((draw) => draw.allocated)).toEqual([true, true]);
+        expect(drawn.map((draw) => draw.mrtCount)).toEqual([drawn[0].mrtCount, drawn[0].mrtCount]);
+        expect(drawn.map((draw) => draw.clears)).toEqual([1, 1]);
+        expect(boundSizes()).toEqual([
+            ["firstGather", ...CanvasSize],
+            ["secondGather", ...CanvasSize],
+        ]);
+
+        unscheduleMaterial();
+        texture.dispose();
+        output.dispose();
+    });
+
+    it.each([
+        { order: "remove before direct render", renderFirst: false },
+        { order: "direct render before remove", renderFirst: true },
+    ])(
+        "preserves a direct render and warmed TAA history when onAfterRenderTargetsRenderObservable transitions a listed RTT to direct rendering ($order)",
+        async ({ renderFirst }) => {
+            const offscreenCam = camera("offscreenDirectCam");
+            const offscreenOutput = new RenderTargetTexture("offscreenDirectOutput", { width: 64, height: 32 }, scene);
+            offscreenCam.outputRenderTarget = offscreenOutput;
+            scene.activeCamera = offscreenCam;
+
+            const taa = new TAARenderingPipeline("taaListToDirect", scene, [offscreenCam]);
+            taa.reprojectHistory = true;
+
+            const rtt = auxiliary(offscreenCam);
+            offscreenCam.customRenderTargets.push(rtt);
+
+            // Warm up while listed so both rtt and offscreenCam render at canvas size with a warmed TAA history.
+            await settle();
+            frames(3);
+            const warmedWatch = watchTaa();
+            frames(2);
+            const warmedHistoryTextures = new Set(warmedWatch.textures());
+            expect(warmedHistoryTextures.size).toBe(2);
+            for (const tex of warmedHistoryTextures) {
+                expect([tex!.width, tex!.height]).toEqual(CanvasSize);
+            }
+            expect(boundSizes()).toEqual([["offscreenDirectCam", ...CanvasSize]]);
+            warmedWatch.restore();
+
+            const transitionWatch = watchTaa();
+            const transitionObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {
+                const remove = () => {
+                    const index = offscreenCam.customRenderTargets.indexOf(rtt);
+                    if (index !== -1) {
+                        offscreenCam.customRenderTargets.splice(index, 1);
+                    }
+                };
+                if (renderFirst) {
+                    rtt.render();
+                    remove();
+                } else {
+                    remove();
+                    rtt.render();
+                }
+            });
+
+            // Transition frame: list entry is removed and rtt is rendered directly in the same callback.
+            frame();
+            expect(offscreenCam.customRenderTargets).toHaveLength(0);
+            expect(boundSizes()).toEqual([["offscreenDirectCam", ...CanvasSize]]);
+            expect(transitionWatch.histories.length).toBeGreaterThanOrEqual(2);
+            for (const entry of transitionWatch.histories) {
+                expect([entry.texture!.width, entry.texture!.height]).toEqual(CanvasSize);
+                expect(warmedHistoryTextures.has(entry.texture)).toBe(true);
+            }
+            expect(transitionWatch.weights().every((w) => w === taa.factor)).toBe(true);
+
+            // Following direct-render frame stays at canvas size using the same warmed history.
+            frame();
+            expect(boundSizes()).toEqual([["offscreenDirectCam", ...CanvasSize]]);
+            for (const entry of transitionWatch.histories) {
+                expect([entry.texture!.width, entry.texture!.height]).toEqual(CanvasSize);
+                expect(warmedHistoryTextures.has(entry.texture)).toBe(true);
+            }
+
+            scene.onAfterRenderTargetsRenderObservable.remove(transitionObserver);
+            transitionWatch.restore();
+            taa.dispose();
+            rtt.dispose();
+            offscreenOutput.dispose();
+        }
+    );
 });

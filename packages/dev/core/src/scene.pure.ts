@@ -6318,12 +6318,64 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     break;
                 }
             }
-            const drawsCameras = check <= 8;
+            let drawsCameras = check <= 8;
             this._activeCamera = drawCamera;
             if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(drawCamera, false);
             }
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
+
+            // Reconcile camera-local customRenderTargets added or removed during onAfterRenderTargetsRenderObservable
+            // inside a bounded camera/framebuffer recheck so setPrePassRenderer hooks and imageProcessing notifications
+            // can switch cameras or flip applyByPostProcess before the final framebuffer bind, clear, and draw.
+            if (drawsCameras && this.prePassRenderer?._hasCameraListedRenderTargetChanges()) {
+                const postRttCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                if (postRttCamera !== drawCamera) {
+                    deferredCameraSelection = null;
+                    drawCamera = postRttCamera;
+                    this._activeCamera = drawCamera;
+                    this._checkCameraRenderTarget(drawCamera);
+                    this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                }
+                let postCheck = 1;
+                for (; postCheck <= 8; postCheck++) {
+                    this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera);
+                    const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                    const isPrepared = !this.prePassRenderer?._needsUpdate && !this.prePassRenderer?._hasCameraListedRenderTargetChanges();
+                    if (selectedCamera === drawCamera) {
+                        if (isPrepared) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (postCheck >= 4 && isPrepared && this.prePassRenderer && this._isCameraInScene(drawCamera)) {
+                        const cameras = this.activeCameras?.length ? this.activeCameras : null;
+                        this._selectPreparedCamera(drawCamera);
+                        deferredCameraSelection = {
+                            camera: selectedCamera,
+                            cameras,
+                            preparedCamera: drawCamera,
+                            preparedCameras: this.activeCameras,
+                            preparedCameraList: this.activeCameras ? this.activeCameras.slice() : [],
+                        };
+                        break;
+                    }
+                    drawCamera = selectedCamera;
+                    this._activeCamera = drawCamera;
+                    if (drawCamera !== currentActiveCamera) {
+                        this._checkCameraRenderTarget(drawCamera);
+                    }
+                    this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                    if (!this.prePassRenderer) {
+                        break;
+                    }
+                }
+                drawsCameras = postCheck <= 8;
+                this._activeCamera = drawCamera;
+                if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
+                    this._bindFrameBuffer(drawCamera, false);
+                }
+            }
 
             if (drawsCameras) {
                 for (const step of this._beforeClearStage) {
