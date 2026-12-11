@@ -386,6 +386,39 @@ describe("glTF Exporter - animations", () => {
         expect(ReadAccessor(gltf, bin, sampler.input).slice(-3)).toEqual([startTime, interiorTime, endTime]);
     });
 
+    it.each(["easing", "a timestamp collision"])("preserves the quaternion arc when %s replaces a sparse span's endpoint", async (boundary) => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        node.rotationQuaternion = Quaternion.Identity();
+        const animation = new Animation("rotate", "rotationQuaternion", 1, Animation.ANIMATIONTYPE_QUATERNION);
+        const start = Quaternion.Identity();
+        const end = new Quaternion(0, 0, 1, 2.5e-8).normalize();
+        const spanStart = boundary === "easing" ? 0 : 1;
+        if (boundary === "easing") {
+            animation.setKeys([
+                { frame: 0, value: start },
+                { frame: 1, value: end, easingFunction: new PowerEase(0) },
+                { frame: 2, value: new Quaternion(0, 0, 1, -2.5e-8).normalize() },
+            ]);
+        } else {
+            const earlier = new Quaternion(0, 0, -5e-8, 1).normalize();
+            animation.setKeys([
+                { frame: 0, value: earlier, easingFunction: new QuadraticEase() },
+                { frame: 1 - 2 ** -26, value: earlier },
+                { frame: 1, value: start },
+                { frame: 2, value: end },
+            ]);
+        }
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.5 });
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(testScene.scene, gltf);
+        const { animation: loaded } = testScene.scene.animationGroups[0].targetedAnimations[0];
+        const midpoint = loaded.evaluate((spanStart + 0.5) * loaded.framePerSecond) as Quaternion;
+        expect(midpoint.isApprox(Quaternion.Slerp(start, end, 0.5), 1e-6)).toBe(true);
+    });
+
     it.each([false, true])("round trips a quaternion hold before discontinuous easing (custom interpolation: %s)", async (custom) => {
         testScene.scene.useRightHandedSystem = true;
         const node = new TransformNode("animated", testScene.scene);

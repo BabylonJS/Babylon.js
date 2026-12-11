@@ -714,6 +714,8 @@ export class _GLTFAnimation {
         };
         const hasEasing = (index: number) =>
             index + 1 < keyFrames.length && keyFrames[index].interpolation !== AnimationKeyInterpolation.STEP && !!(keyFrames[index].easingFunction ?? easingFunction);
+        const sharesPackedTime = (index: number, neighbor: number) =>
+            keyFrames[neighbor] !== undefined && Math.fround(keyFrames[index].frame / fps) === Math.fround(keyFrames[neighbor].frame / fps);
         const needsStepHold = (index: number) => bakeEasing && index + 1 < keyFrames.length && keyFrames[index].interpolation === AnimationKeyInterpolation.STEP;
         const getSparseSampleCount = (index: number): number | undefined => {
             const startKey = keyFrames[index];
@@ -733,10 +735,19 @@ export class _GLTFAnimation {
                 return 1;
             }
             if (hasSphericalInterpolation && isUnitQuaternion(startKey.value) && isUnitQuaternion(endKey.value)) {
-                return _GLTFAnimation._PackedQuaternionChangesArc(startKey.value, endKey.value, convertToRightHanded, isCamera) &&
-                    getInteriorTime(startKey.frame, endKey.frame) !== undefined
-                    ? 2
-                    : 1;
+                const dot = Quaternion.Dot(startKey.value, endKey.value);
+                // Near a half-turn, rounding or substituting an adjacent key can change the shortest arc.
+                if (Math.abs(dot) <= 1e-6 && getInteriorTime(startKey.frame, endKey.frame) !== undefined) {
+                    if (
+                        hasEasing(index + 1) ||
+                        sharesPackedTime(index, index - 1) ||
+                        sharesPackedTime(index + 1, index + 2) ||
+                        _GLTFAnimation._PackedQuaternionChangesArc(startKey.value, endKey.value, dot, convertToRightHanded, isCamera)
+                    ) {
+                        return 2;
+                    }
+                }
+                return 1;
             }
             return undefined;
         };
@@ -837,13 +848,7 @@ export class _GLTFAnimation {
         }
     }
 
-    private static _PackedQuaternionChangesArc(start: Quaternion, end: Quaternion, convertToRightHanded: boolean, isCamera: boolean): boolean {
-        const dot = Quaternion.Dot(start, end);
-        // Float32 component rounding can only change the choice of arc near a half-turn.
-        if (Math.abs(dot) > 1e-6) {
-            return false;
-        }
-
+    private static _PackedQuaternionChangesArc(start: Quaternion, end: Quaternion, dot: number, convertToRightHanded: boolean, isCamera: boolean): boolean {
         const packedStart = Quaternion.Normalize(start);
         const packedEnd = Quaternion.Normalize(end);
         let flip = dot < 0;
