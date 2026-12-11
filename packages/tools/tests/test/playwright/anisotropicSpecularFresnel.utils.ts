@@ -339,4 +339,53 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
             await page.evaluate(evaluateDisposeEngine);
         }
     });
+
+    /**
+     * OpenPBRMaterial sets IRIDESCENCE with a thin film, and applies the thin film to the Fresnel it passes to
+     * computeSpecularLighting. That function's legacy blend toward reflectance0 by iridescenceIntensity, an input only
+     * PBRMaterial sets, must be left out of the OpenPBR shader and kept in the PBRMaterial one. The pixel tests above
+     * can't see the blend, because the unset intensity reads as 0, so this checks the processed fragment shaders.
+     */
+    test(`OpenPBRMaterial thin film leaves out the legacy iridescence blend that PBRMaterial applies (${engineName})`, async ({ page }) => {
+        await loadAsync(page, engineName);
+        try {
+            const shaders = await page.evaluate(async () => {
+                const BABYLON = window.BABYLON;
+                const scene = new BABYLON.Scene(window.engine!);
+                const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -2), scene);
+                camera.setTarget(BABYLON.Vector3.Zero());
+                new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
+                const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 1 }, scene);
+
+                const compile = async (material: InstanceType<typeof BABYLON.Material>) => {
+                    plane.material = material;
+                    await scene.whenReadyAsync();
+                    // Drawing sets the effect the submesh used.
+                    scene.render();
+                    const effect = plane.subMeshes[0].effect;
+                    if (!effect) {
+                        throw new Error(`${material.name} has no effect`);
+                    }
+                    return { defines: effect.defines, fragment: effect.fragmentSourceCode };
+                };
+
+                const openpbr = new BABYLON.OpenPBRMaterial("openpbr", scene);
+                openpbr.baseMetalness = 1;
+                openpbr.thinFilmWeight = 1;
+                const pbr = new BABYLON.PBRMaterial("pbr", scene);
+                pbr.metallic = 1;
+                pbr.iridescence.isEnabled = true;
+                return { openpbr: await compile(openpbr), pbr: await compile(pbr) };
+            });
+
+            const legacyBlend = /mix\(\s*fresnel\s*,\s*reflectance0\s*,\s*info\.iridescenceIntensity\s*\)/;
+            for (const [name, { defines }] of Object.entries(shaders)) {
+                expect(defines, `${name} defines IRIDESCENCE`).toMatch(/#define IRIDESCENCE\b/);
+            }
+            expect(shaders.pbr.fragment, "the PBRMaterial shader keeps the legacy iridescence blend").toMatch(legacyBlend);
+            expect(shaders.openpbr.fragment, "the OpenPBRMaterial shader leaves out the legacy iridescence blend").not.toMatch(legacyBlend);
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
 }
