@@ -9,8 +9,9 @@ const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nG
 // test fails.
 const StepTimeoutMs = 10000;
 
-// How many readiness checks, one per frame, the material must fail after its LTC table failed to load.
-const FailedLoadChecks = 10;
+// How long the second scene may take to log a failed LTC table load and then become ready. The load is retried before it
+// fails, which takes a few seconds.
+const FailedLoadTimeoutMs = 30000;
 
 // Size of the square render target the scenes render to.
 const TargetSize = 16;
@@ -97,7 +98,9 @@ async function prepareAreaLightPageAsync(page: Page, engineName: "webgl2" | "web
 
 /**
  * Renders a first scene with a metallic plane lit only by a rect area light that the center of the plane reflects
- * straight back to the camera, with its LTC table answered at once, which compiles the shader. Then creates the same
+ * straight back to the camera, with its LTC table answered at once, which compiles the shader. The scene also has a
+ * diffuse plane, lit by the same light and rendered to a second target, to show that the light reaches the planes when
+ * the specular highlight is missing. Then creates the same
  * second scene, which creates its own LTC textures and requests its own table, held back. Checks the second scene
  * until the effect its material asks for is ready, which for a shader compiled before is at once.
  * @param page a page prepared by prepareAreaLightPageAsync
@@ -136,10 +139,29 @@ async function startCaseAsync(page: Page, materialKind: MaterialKind): Promise<{
                     plane.material = material;
                 }
 
-                const target = new BABYLON.RenderTargetTexture("target", size, scene);
-                target.activeCamera = camera;
-                target.renderList = [plane];
-                return { scene, plane, target };
+                // A white dielectric lit by the same light, whose diffuse lighting doesn't sample the LTC tables.
+                const diffusePlane = plane.clone("diffuse plane");
+                if (materialKind === "PBRMaterial") {
+                    const material = new BABYLON.PBRMaterial(`diffuse ${materialKind}`, scene);
+                    material.albedoColor = BABYLON.Color3.White();
+                    material.metallic = 0;
+                    material.roughness = 1;
+                    diffusePlane.material = material;
+                } else {
+                    const material = new BABYLON.OpenPBRMaterial(`diffuse ${materialKind}`, scene);
+                    material.baseColor = BABYLON.Color3.White();
+                    material.baseMetalness = 0;
+                    material.specularRoughness = 1;
+                    diffusePlane.material = material;
+                }
+
+                const createTarget = (name: string, mesh: typeof plane) => {
+                    const target = new BABYLON.RenderTargetTexture(name, size, scene);
+                    target.activeCamera = camera;
+                    target.renderList = [mesh];
+                    return target;
+                };
+                return { scene, plane, target: createTarget("target", plane), diffuseTarget: createTarget("diffuse target", diffusePlane) };
             };
 
             const first = createScene();
@@ -177,19 +199,21 @@ async function startCaseAsync(page: Page, materialKind: MaterialKind): Promise<{
 
 /**
  * After the LTC table of the second scene is released, waits for the second scene to become ready and reads the center
- * pixel of its first ready frame, or, if the table fails to load, waits for the error and checks the scene for a few
- * frames.
+ * pixels of its first ready frame. If the table fails to load, first waits for the error, and then also for
+ * scene.whenReadyAsync to settle.
  * @param page a page on which startCaseAsync ran
+ * @param materialKind the material the planes render with, for the failure messages
  * @param ltcLoad how the LTC table of the second scene loads
- * @returns the center pixel of the first ready frame, if any, and whether the failure was logged
+ * @returns the center pixels of the first ready frame of the metallic and the diffuse plane, and whether the failure was logged
  */
-async function finishCaseAsync(page: Page, ltcLoad: LTCLoad): Promise<{ pixel: number[] | null; errorLogged: boolean }> {
+async function finishCaseAsync(page: Page, materialKind: MaterialKind, ltcLoad: LTCLoad): Promise<{ pixel: number[]; diffusePixel: number[]; errorLogged: boolean }> {
     return await page.evaluate(
-        async ({ ltcLoad, stepTimeoutMs, failedLoadChecks, size }) => {
+        async ({ caseName, ltcLoad, timeoutMs, size }) => {
             const BABYLON = window.BABYLON;
-            const { scene, target } = (window as unknown as { ltcCase: { scene: InstanceType<typeof BABYLON.Scene>; target: InstanceType<typeof BABYLON.RenderTargetTexture> } })
+            type Target = InstanceType<typeof BABYLON.RenderTargetTexture>;
+            const { scene, target, diffuseTarget } = (window as unknown as { ltcCase: { scene: InstanceType<typeof BABYLON.Scene>; target: Target; diffuseTarget: Target } })
                 .ltcCase;
-            const renderCenterAsync = async () => {
+            const renderCenterAsync = async (target: Target) => {
                 target.render();
                 const pixel = new Uint8Array(4);
                 await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1);
@@ -198,33 +222,44 @@ async function finishCaseAsync(page: Page, ltcLoad: LTCLoad): Promise<{ pixel: n
             const nextFrameAsync = async () => await new Promise((resolve) => setTimeout(resolve, 16));
             const hasError = () => BABYLON.Logger.LogCache.includes("LTC");
 
-            let pixel: number[] | null = null;
-            const deadline = performance.now() + stepTimeoutMs;
-            if (ltcLoad === "served") {
-                while (!target.isReadyForRendering()) {
+            const deadline = performance.now() + timeoutMs;
+            if (ltcLoad === "failed") {
+                while (!hasError()) {
                     if (performance.now() > deadline) {
-                        throw new Error(`The second scene did not become ready within ${stepTimeoutMs} ms of its LTC table`);
-                    }
-                    await nextFrameAsync();
-                }
-                pixel = await renderCenterAsync();
-            } else {
-                while (!hasError() && performance.now() < deadline) {
-                    await nextFrameAsync();
-                }
-                // Render the first frame the material reports ready, if any.
-                for (let check = 0; check < failedLoadChecks && !pixel; check++) {
-                    scene.incrementRenderId();
-                    if (target.isReadyForRendering()) {
-                        pixel = await renderCenterAsync();
+                        throw new Error(`${caseName}: the failed LTC table load was not logged within ${timeoutMs} ms`);
                     }
                     await nextFrameAsync();
                 }
             }
+            while (!target.isReadyForRendering() || !diffuseTarget.isReadyForRendering()) {
+                if (performance.now() > deadline) {
+                    throw new Error(`${caseName}: the second scene did not become ready within ${timeoutMs} ms of its LTC table`);
+                }
+                await nextFrameAsync();
+            }
+            const pixel = await renderCenterAsync(target);
+            const diffusePixel = await renderCenterAsync(diffuseTarget);
+            if (ltcLoad === "failed") {
+                // The failure is terminal, so the scene settles too.
+                let timeout: ReturnType<typeof setTimeout> | undefined;
+                const remainingMs = Math.max(deadline - performance.now(), 0);
+                await Promise.race([
+                    scene.whenReadyAsync(),
+                    new Promise(
+                        (_, reject) => (timeout = setTimeout(() => reject(new Error(`${caseName}: scene.whenReadyAsync did not settle within ${timeoutMs} ms`)), remainingMs))
+                    ),
+                ]);
+                clearTimeout(timeout);
+            }
             scene.dispose();
-            return { pixel, errorLogged: hasError() };
+            return { pixel, diffusePixel, errorLogged: hasError() };
         },
-        { ltcLoad, stepTimeoutMs: StepTimeoutMs, failedLoadChecks: FailedLoadChecks, size: TargetSize }
+        {
+            caseName: `${materialKind} with a ${ltcLoad} LTC table`,
+            ltcLoad,
+            timeoutMs: ltcLoad === "failed" ? FailedLoadTimeoutMs : StepTimeoutMs,
+            size: TargetSize,
+        }
     );
 }
 
@@ -235,6 +270,18 @@ async function finishCaseAsync(page: Page, ltcLoad: LTCLoad): Promise<{ pixel: n
  */
 function expectHighlight(pixel: number[], message: string): void {
     // Without the LTC table, the LTC textures hold zeros and the highlight is black.
+    for (let channel = 0; channel < 3; channel++) {
+        expect(pixel[channel], `${message}: ${JSON.stringify(pixel)}`).toBeGreaterThan(64);
+    }
+}
+
+/**
+ * Checks that a pixel shows the diffuse plane lit by the area light.
+ * @param pixel the RGBA bytes of the pixel
+ * @param message the failure message
+ */
+function expectDiffuseLit(pixel: number[], message: string): void {
+    // The plane reads about 128 whether or not the table loaded, and black when unlit or not drawn.
     for (let channel = 0; channel < 3; channel++) {
         expect(pixel[channel], `${message}: ${JSON.stringify(pixel)}`).toBeGreaterThan(64);
     }
@@ -257,20 +304,30 @@ export function evaluateAreaLightLTCReadyTests(engineName: "webgl2" | "webgpu") 
             expect(readyBeforeTable, "the second scene is not ready while its LTC table is held back").toBe(false);
 
             releaseLTC();
-            const { pixel } = await finishCaseAsync(page, "served");
-            expectHighlight(pixel!, "the first ready frame of the second scene shows the area light highlight");
+            const { pixel, diffusePixel } = await finishCaseAsync(page, materialKind, "served");
+            expectHighlight(pixel, "the first ready frame of the second scene shows the area light highlight");
+            expectDiffuseLit(diffusePixel, "the first ready frame of the second scene shows the diffuse plane lit by the area light");
         });
 
-        test(`${materialKind} with a compiled shader is not ready when the rect area light LTC table fails to load (${engineName})`, async ({ page }) => {
+        test(`${materialKind} with a compiled shader becomes ready without area light specular when the rect area light LTC table fails to load (${engineName})`, async ({
+            page,
+        }) => {
+            // The failed load may take most of FailedLoadTimeoutMs, on top of the steps that come before it.
+            test.setTimeout(FailedLoadTimeoutMs + 4 * StepTimeoutMs);
             const releaseLTC = await prepareAreaLightPageAsync(page, engineName, "failed");
             const { warmUpPixel, readyBeforeTable } = await startCaseAsync(page, materialKind);
             expectHighlight(warmUpPixel, "the first scene shows the area light highlight");
             expect(readyBeforeTable, "the second scene is not ready while its LTC table is held back").toBe(false);
 
             releaseLTC();
-            const { pixel, errorLogged } = await finishCaseAsync(page, "failed");
+            const { pixel, diffusePixel, errorLogged } = await finishCaseAsync(page, materialKind, "failed");
             expect(errorLogged, "the failed LTC table load is logged").toBe(true);
-            expect(pixel, "the material never reports ready without the LTC table, so no frame renders it black").toBeNull();
+            // The stand-in table has zero Fresnel terms, so the area light adds no specular, and the white metal has no diffuse.
+            for (let channel = 0; channel < 3; channel++) {
+                expect(pixel[channel], `the first ready frame after the failure shows no area light highlight: ${JSON.stringify(pixel)}`).toBeLessThan(8);
+            }
+            // The diffuse term doesn't sample the table, so the area light still lights the diffuse plane.
+            expectDiffuseLit(diffusePixel, "the first ready frame after the failure shows the diffuse plane lit by the area light");
         });
     }
 }

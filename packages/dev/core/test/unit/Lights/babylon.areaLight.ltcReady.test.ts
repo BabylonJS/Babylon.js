@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { ClusteredLightContainer } from "core/Lights/Clustered/clusteredLightContainer";
+import { DirectionalLight } from "core/Lights/directionalLight";
 import { type Light } from "core/Lights/light";
 import { PointLight } from "core/Lights/pointLight";
 import { RectAreaLight } from "core/Lights/rectAreaLight";
 import { Effect } from "core/Materials/effect";
 import { type Material } from "core/Materials/material";
+import { AreLightsReady } from "core/Materials/materialHelper.functions";
 import { LightBlock } from "core/Materials/Node/Blocks/Dual/lightBlock";
 import { PBRMetallicRoughnessBlock } from "core/Materials/Node/Blocks/PBR/pbrMetallicRoughnessBlock";
 import { FragmentOutputBlock } from "core/Materials/Node/Blocks/Fragment/fragmentOutputBlock";
@@ -54,6 +56,36 @@ describe("Area light LTC textures", () => {
     const isReady = (material: Material, mesh: Mesh) => material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
 
     /**
+     * NullEngine never marks raw textures ready. Mark them ready when their data is uploaded, as the other engines do.
+     */
+    const readyRawTexturesOnUpdate = () => {
+        vi.spyOn(engine, "updateRawTexture").mockImplementation((texture, ...args) => {
+            NullEngine.prototype.updateRawTexture.call(engine, texture, ...args);
+            if (texture) {
+                texture.isReady = true;
+            }
+        });
+    };
+
+    /**
+     * Fails if a promise doesn't settle within a deadline.
+     * @param promise the promise
+     * @param description what is waited for, for the failure message
+     * @returns the promise's value
+     */
+    const withTimeoutAsync = async <T>(promise: Promise<T>, description: string): Promise<T> => {
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        try {
+            return await Promise.race([
+                promise,
+                new Promise<never>((_, reject) => (timeout = setTimeout(() => reject(new Error(`Timed out waiting until ${description}`)), 5000))),
+            ]);
+        } finally {
+            clearTimeout(timeout);
+        }
+    };
+
+    /**
      * Waits until a condition holds, failing the test after a deadline.
      * @param condition the condition to wait for
      * @param description what is waited for, for the failure message
@@ -92,7 +124,7 @@ describe("Area light LTC textures", () => {
         { name: "PBRMaterial", createMaterial: (scene: Scene): Material => new PBRMaterial("material", scene) },
         { name: "OpenPBRMaterial", createMaterial: (scene: Scene): Material => new OpenPBRMaterial("material", scene) },
     ])("$name readiness", ({ createMaterial }) => {
-        // NullEngine never marks raw textures ready, so these tests only check the material while the table is pending or failed.
+        // NullEngine never marks raw textures ready, so these tests mark them ready on upload where they need it.
         it("is not ready before the LTC table is uploaded, even when its effect is ready at once", async () => {
             const material = createMaterial(scene);
             const second = await createPlanesWithCompiledEffectAsync(material);
@@ -100,14 +132,20 @@ describe("Area light LTC textures", () => {
             expect(isReady(material, second)).toBe(false);
         });
 
-        it("stays not ready and logs an error when the LTC table fails to load", async () => {
+        it("logs an error and becomes ready with a stand-in table when the LTC table fails to load", async () => {
             const error = vi.spyOn(Logger, "Error").mockImplementation(() => {});
             const material = createMaterial(scene);
             const second = await createPlanesWithCompiledEffectAsync(material);
+            readyRawTexturesOnUpdate();
 
             rejectLTC(new Error("unreachable"));
             await waitForAsync(() => error.mock.calls.some(([message]) => String(message).includes("LTC")), "the failure is logged");
-            expect(isReady(material, second)).toBe(false);
+            await waitForAsync(() => isReady(material, second), "the material is ready");
+            // The stand-in table has identity inverse matrices and zero Fresnel terms, so area lights add no specular.
+            const [ltc1, ltc2] = [scene._ltcTextures!.LTC1, scene._ltcTextures!.LTC2].map((texture) => texture.getInternalTexture()!._bufferView as Uint16Array);
+            expect(Array.from(ltc1.subarray(0, 8))).toEqual([0x3c00, 0, 0, 0x3c00, 0x3c00, 0, 0, 0x3c00]);
+            expect(ltc2.every((value) => value === 0)).toBe(true);
+            await expect(withTimeoutAsync(scene.whenReadyAsync(), "the scene is ready")).resolves.toBeUndefined();
         });
 
         it("doesn't prepare its defines again while it waits for the LTC table", () => {
@@ -407,6 +445,33 @@ describe("Area light LTC textures", () => {
         });
     });
 
+    describe.each([
+        { name: "PBRMaterial", createMaterialAsync: async (scene: Scene): Promise<Material> => await Promise.resolve(new PBRMaterial("material", scene)) },
+        { name: "OpenPBRMaterial", createMaterialAsync: async (scene: Scene): Promise<Material> => await Promise.resolve(new OpenPBRMaterial("material", scene)) },
+        { name: "StandardMaterial", createMaterialAsync: async (scene: Scene): Promise<Material> => await Promise.resolve(new StandardMaterial("material", scene)) },
+        { name: "NodeMaterial", createMaterialAsync: async (): Promise<Material> => await createLitNodeMaterialAsync() },
+    ])("$name without area lights", ({ createMaterialAsync }) => {
+        it.each([
+            { lights: "no lights", createLights: () => {} },
+            {
+                lights: "point and directional lights",
+                createLights: () => {
+                    new PointLight("point", new Vector3(0, 1, -2), scene);
+                    new DirectionalLight("directional", new Vector3(0, 0, 1), scene);
+                },
+            },
+        ])("is ready with $lights, without requesting the LTC table", async ({ createLights }) => {
+            createLights();
+            const material = await createMaterialAsync(scene);
+            const plane = CreatePlane("plane", {}, scene);
+            plane.material = material;
+            await waitForAsync(() => isReady(material, plane), "the material is ready");
+            expect(AreLightsReady(scene, plane, 4)).toBe(true);
+            expect(scene._ltcTextures).toBeUndefined();
+            expect(Tools.LoadFileAsync).not.toHaveBeenCalled();
+        });
+    });
+
     describe("PBRMaterial unlit", () => {
         it("doesn't wait for an area light when it is unlit", async () => {
             new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
@@ -532,6 +597,43 @@ describe("Area light LTC textures", () => {
 
             scene.dispose();
             expect(textures.map((texture) => texture.getInternalTexture())).toEqual([null, null]);
+        });
+
+        it("skips the stand-in upload when the scene is disposed before their table fails to load", async () => {
+            const error = vi.spyOn(Logger, "Error").mockImplementation(() => {});
+            const textures = createLTCTextures();
+            const update = vi.spyOn(engine, "updateRawTexture");
+
+            scene.dispose();
+            rejectLTC(new Error("unreachable"));
+            await waitForAsync(() => error.mock.calls.length > 0, "the failure is logged");
+            expect(update).not.toHaveBeenCalled();
+            expect(textures.map((texture) => texture.getInternalTexture())).toEqual([null, null]);
+        });
+
+        it.each(["loads", "fails to load"] as const)("logs an upload that throws, once and without an unhandled rejection, when their table %s", async (load) => {
+            const unhandledRejections: unknown[] = [];
+            const onUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
+            process.on("unhandledRejection", onUnhandledRejection);
+            try {
+                const error = vi.spyOn(Logger, "Error").mockImplementation(() => {});
+                createLTCTextures();
+                const update = vi.spyOn(engine, "updateRawTexture").mockImplementation(() => {
+                    throw new Error("device lost");
+                });
+                if (load === "loads") {
+                    resolveLTC(ltcTable());
+                } else {
+                    rejectLTC(new Error("unreachable"));
+                }
+                await waitForAsync(() => error.mock.calls.some(([message]) => String(message).includes("upload")), "the upload failure is logged");
+                // Let an unhandled rejection, or a second upload, surface.
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                expect(update).toHaveBeenCalledTimes(1);
+                expect(unhandledRejections).toEqual([]);
+            } finally {
+                process.off("unhandledRejection", onUnhandledRejection);
+            }
         });
 
         it("disposes the LTC textures and skips the upload when the scene is disposed before their table arrives", async () => {
