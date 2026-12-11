@@ -63,6 +63,9 @@ precision highp float;
 
 #include<openpbrDielectricReflectance>
 #include<openpbrConductorReflectance>
+#ifdef PREPASS_REFLECTIVITY
+    #include<openpbrBaseReflectivity>
+#endif
 
 #include<openpbrAmbientOcclusionFunctions>
 #include<openpbrGeometryInfo>
