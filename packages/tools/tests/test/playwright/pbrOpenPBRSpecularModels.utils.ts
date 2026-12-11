@@ -671,6 +671,56 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
     });
 
     /**
+     * Without the environment BRDF lookup, the environment reflection falls back to an analytical Fresnel. With the
+     * OpenPBR conductor model, the metal lobe there must still be the weighted F82 one: a black metal with a black edge
+     * tint and a specular weight of 0 reflects nothing, even at a grazing angle, and a tinted metal reflects as it does
+     * with the lookup, whose metal lobe doesn't use the lookup either.
+     */
+    test(`PBR keeps the weighted F82 metal lobe without the environment BRDF lookup (${engineName})`, async ({ page }) => {
+        await setUpPageAsync(page, engineName);
+        try {
+            const results: Record<string, Pixel> = await page.evaluate(async () => {
+                const BABYLON = window.BABYLON;
+                const { scene, environment, render, tilt } = (window as any).pbrSpecularTest;
+                scene.environmentTexture = environment;
+                tilt(75);
+                const create = (lookup: boolean, color: number[], edgeTint: number[], specularWeight: number) => {
+                    const material = new BABYLON.PBRMaterial("pbr", scene);
+                    material.albedoColor = BABYLON.Color3.FromArray(color);
+                    material.metallic = 1;
+                    material.roughness = 0.3;
+                    material.metallicReflectanceColor = BABYLON.Color3.FromArray(edgeTint);
+                    material.metallicF0Factor = specularWeight;
+                    material.brdf.dielectricSpecularModel = BABYLON.Constants.MATERIAL_DIELECTRIC_SPECULAR_MODEL_OPENPBR;
+                    material.brdf.conductorSpecularModel = BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_OPENPBR;
+                    // The lookup's energy conservation has no analytical counterpart.
+                    material.brdf.useEnergyConservation = false;
+                    if (!lookup) {
+                        material.environmentBRDFTexture = null;
+                    }
+                    return material;
+                };
+                const black = [0, 0, 0];
+                const base = [0.95, 0.6, 0.3];
+                const tint = [0.2, 0.5, 1];
+                return {
+                    blackWithLookup: await render(create(true, black, black, 0)),
+                    blackWithoutLookup: await render(create(false, black, black, 0)),
+                    tintedWithLookup: await render(create(true, base, tint, 1)),
+                    tintedWithoutLookup: await render(create(false, base, tint, 1)),
+                };
+            });
+            const message = JSON.stringify(results);
+            expectClose(results.blackWithLookup, [0, 0, 0], 0.0001, `black metal with the lookup: ${message}`);
+            expectClose(results.blackWithoutLookup, [0, 0, 0], 0.0001, `black metal without the lookup: ${message}`);
+            expect(results.tintedWithoutLookup[0], message).toBeGreaterThan(0.05);
+            expectClose(results.tintedWithoutLookup, results.tintedWithLookup, 0.002, `tinted metal: ${message}`);
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
+
+    /**
      * The OpenPBR conductor model mixes in a metal lobe by metalness, which the specular-glossiness workflow does not
      * have. There, the material compiles and renders as with the glTF conductor model.
      */
