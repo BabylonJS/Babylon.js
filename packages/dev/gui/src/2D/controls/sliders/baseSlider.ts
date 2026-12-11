@@ -347,8 +347,15 @@ export class BaseSlider extends Control {
             const scaledRange = Math.round(this._maximum * scales.range) - Math.round(minimum * scales.range);
             steps = (position * scaledRange) / (length * Math.round(step * scales.range));
         } else {
-            // Reorder to avoid overflow when (max - min) or step are near the exponent limit
-            steps = (position / length) * ((this._maximum - minimum) / step);
+            const numerator = position * (this._maximum - minimum);
+            const denominator = length * step;
+            if (isFinite(numerator) && isFinite(denominator) && denominator >= BaseSlider._MinNormal) {
+                // One rounding per product keeps exact ties exact
+                steps = numerator / denominator;
+            } else {
+                // The products overflow or lose precision near the exponent limits, so divide first
+                steps = (position / length) * ((this._maximum - minimum) / step);
+            }
         }
         const index = this._step > 0 ? Math.round(steps) : -Math.round(-steps);
 
@@ -363,11 +370,14 @@ export class BaseSlider extends Control {
         return Math.min(value, this._maximum);
     }
 
+    // Smallest positive normal double (2^-1022); a smaller product has lost significant bits
+    private static readonly _MinNormal = Math.pow(2, -1022);
+
     /**
      * Returns the smallest power of ten that turns every given value into a safe integer, so that sums and
      * products of the scaled values are exact.
      * @param values defines the values to scale
-     * @returns the power of ten, or 0 when a value needs more than 15 decimal places or does not fit in a safe integer
+     * @returns the power of ten, or 0 when the power of ten would exceed 10^22 (no longer an exact double) or a scaled value does not fit in a safe integer
      */
     private static _DecimalScale(...values: number[]): number {
         let scale = 1;
@@ -377,7 +387,8 @@ export class BaseSlider extends Control {
             }
             while (Math.round(value * scale) / scale !== value) {
                 scale *= 10;
-                if (Math.abs(value * scale) > Math.pow(2, 53)) {
+                // Powers of ten above 10^22 are not exact doubles, so dividing by them would add rounding
+                if (scale > 1e22 || Math.abs(value * scale) > Math.pow(2, 53)) {
                     return 0;
                 }
             }

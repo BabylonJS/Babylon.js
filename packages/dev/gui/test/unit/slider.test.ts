@@ -168,7 +168,41 @@ describe("Slider step", () => {
         // -Math.round(-x) gives the right result.
         const base = 2 ** 52;
         const slider = createSlider(base, base + 4, -1);
-        expect(dragTo(slider, 37.5)).toBe(base + 2);
-        expect(dragTo(slider, 62.5)).toBe(base + 3);
+        // Exact step indices 1.5 and 2.5: a negative step breaks ties downward
+        expect(dragTo(slider, 37.5)).toBe(base + 1);
+        expect(dragTo(slider, 62.5)).toBe(base + 2);
+    });
+
+    it("selects the exact center tick of a 2^53 range with a negative step", () => {
+        // On a 128px track the center is the exact index 2^52 + 1; subtracting 0.5 first would round it to 2^52
+        const slider = createSlider(0, 2 ** 53 + 2, -1);
+        slider._currentMeasure.copyFromFloats(0, 0, 128, 20);
+        expect(dragTo(slider, 64)).toBe(2 ** 52 + 1);
+    });
+
+    it("breaks an exact tie downward for a negative step above 2^52", () => {
+        // Index 3.5 is exact in track space; dividing position by length first gives 3.5000000000000004
+        const base = 2 ** 52;
+        const slider = createSlider(base, base + 100, -1);
+        expect(dragTo(slider, 3.5)).toBe(base + 3);
+    });
+
+    it("snaps a step below the smallest normal double without overflowing the step count", () => {
+        // (max - min) / step overflows to Infinity, but position * range and length * step are both representable
+        const slider = createSlider(0, 1, 2 ** -1024);
+        expect(dragTo(slider, 50)).toBe(0.5);
+        expect(dragTo(slider, 25)).toBe(0.25);
+    });
+
+    it("keeps decimal cleanup for a 16-place grid", () => {
+        // 7 * 1e-16 is the double below 7e-16; scaling by the exact 10^16 recovers 7e-16
+        const slider = createSlider(0, 8e-16, 1e-16);
+        expect(dragTo(slider, 87.5)).toBe(7e-16);
+    });
+
+    it("does not divide by an inexact power of ten", () => {
+        // 10^23 is not an exact double; dividing by it gives the double above 1.5e-22
+        const slider = createSlider(0, 24e-23, 3e-23);
+        expect(dragTo(slider, 62.5)).toBe(1.5e-22);
     });
 });
