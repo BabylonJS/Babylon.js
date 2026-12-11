@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BezierCurve, Path2, Path3D } from "../../../src/Maths/math.path";
-import { Vector3 } from "../../../src/Maths/math.vector";
+import { Vector2, Vector3 } from "../../../src/Maths/math.vector";
 import { BezierCurveEase } from "../../../src/Animations/easing";
 
 // The y value of the curve at x = t, found by bisection on the curve parameter
@@ -135,5 +135,161 @@ describe("Path2 curves", () => {
         expect(hasRepeatedPoint(path)).toBe(false);
         expect(points[2].x).toBeCloseTo(1, 10);
         expect(points[2].y).toBeCloseTo(0, 10);
+    });
+});
+
+describe("Path2.isPointInside", () => {
+    // A ray from the point passes exactly through a vertex
+    it("counts a vertex on the ray once", () => {
+        const diamond = new Path2(0, -1).addLineTo(1, 0).addLineTo(0, 1).addLineTo(-1, 0).close();
+        expect(diamond.isPointInside(new Vector2(0, 0))).toBe(true);
+        expect(diamond.isPointInside(new Vector2(0.5, 0))).toBe(true);
+        expect(diamond.isPointInside(new Vector2(-0.5, 0))).toBe(true);
+        expect(diamond.isPointInside(new Vector2(2, 0))).toBe(false);
+        expect(diamond.isPointInside(new Vector2(-2, 0))).toBe(false);
+    });
+
+    it("ignores a ray that only touches a peak or a valley", () => {
+        // Zigzag top edge with peaks at y = 4 and notches down to y = 2
+        const zigzag = new Path2(0, 0).addLineTo(4, 0).addLineTo(4, 4).addLineTo(3, 2).addLineTo(2, 4).addLineTo(1, 2).addLineTo(0, 4).close();
+        expect(zigzag.isPointInside(new Vector2(0.5, 2))).toBe(true);
+        expect(zigzag.isPointInside(new Vector2(2.5, 2))).toBe(true);
+        expect(zigzag.isPointInside(new Vector2(-1, 2))).toBe(false);
+        expect(zigzag.isPointInside(new Vector2(5, 2))).toBe(false);
+        expect(zigzag.isPointInside(new Vector2(1, 3))).toBe(false);
+        // Ray from (1,4) goes left and touches the peak at (0,4): it must not toggle parity
+        expect(zigzag.isPointInside(new Vector2(1, 4))).toBe(false);
+        expect(zigzag.isPointInside(new Vector2(2, 4))).toBe(true);
+    });
+
+    it("does not misclassify a point outside a triangle with a near-horizontal edge", () => {
+        // Edge (2,0)->(0,EPSILON/2) has |edgeDy| <= Number.EPSILON.
+        // A naive half-open rule applied only to edges with |edgeDy| > EPSILON would skip
+        // the edge ending at (2,0) but let the vertical closing edge toggle once, giving the
+        // wrong answer. Applying the half-open rule to all non-horizontal edges fixes this.
+        const tri = new Path2(0, -1)
+            .addLineTo(2, 0)
+            .addLineTo(0, Number.EPSILON / 2)
+            .close();
+        expect(tri.isPointInside(new Vector2(3, 0))).toBe(false);
+        expect(tri.isPointInside(new Vector2(1, -0.5))).toBe(true);
+        expect(tri.isPointInside(new Vector2(-1, 0))).toBe(false);
+    });
+
+    it("does not report a boundary hit when the edge determinant underflows", () => {
+        // Left edge (0,0)->(0.25, 2*MIN_VALUE) crosses y = MIN_VALUE at x = 0.125.
+        // Both determinant products underflow to 0 for a point at x = 0.0625.
+        const quad = new Path2(0, 0)
+            .addLineTo(0.25, 2 * Number.MIN_VALUE)
+            .addLineTo(1, 1)
+            .addLineTo(1, 0)
+            .close();
+        expect(quad.isPointInside(new Vector2(0.0625, Number.MIN_VALUE))).toBe(false);
+        expect(quad.isPointInside(new Vector2(0.5, Number.MIN_VALUE))).toBe(true);
+        expect(quad.isPointInside(new Vector2(0.125, Number.MIN_VALUE))).toBe(true);
+    });
+
+    it("detects a point on a subnormal-height edge as a boundary hit", () => {
+        // Quadrilateral (-1,0),(0,0),(8,4),(-1,4).
+        // The right edge (0,0)->(8,4) crosses y=MIN_VALUE at x=2*MIN_VALUE.
+        // With the divide-first crossX formula, (MIN_VALUE/4)*8 underflows to 0,
+        // causing an incorrect interior toggle and a false negative for the boundary point.
+        const m = Number.MIN_VALUE;
+        const quad = new Path2(-1, 0).addLineTo(0, 0).addLineTo(8, 4).addLineTo(-1, 4).close();
+        expect(quad.isPointInside(new Vector2(2 * m, m))).toBe(true); // exactly on right edge
+        expect(quad.isPointInside(new Vector2(m, m))).toBe(true); // just left of right edge, interior
+        expect(quad.isPointInside(new Vector2(3 * m, m))).toBe(false); // just right of right edge, outside
+    });
+
+    it("does not report a boundary hit when both determinant products underflow to zero", () => {
+        // The left edge (0,0)->(t,t) crosses y = t/2 at x = t/2, so (t/4, t/2) is outside.
+        // Both products are about t^2 and round to 0, even after scaling by 2^52.
+        const t = 2 ** -600;
+        const quad = new Path2(0, 0).addLineTo(t, t).addLineTo(1, t).addLineTo(1, 0).close();
+        expect(quad.isPointInside(new Vector2(t / 4, t / 2))).toBe(false);
+        expect(quad.isPointInside(new Vector2(t / 2, t / 2))).toBe(true); // on the left edge
+        expect(quad.isPointInside(new Vector2((3 * t) / 4, t / 2))).toBe(true);
+    });
+
+    it("detects a point on a very tall vertical edge as a boundary hit", () => {
+        // Scaling the query height here overflows to Infinity, so the vertical edge is compared on x alone
+        const h = 2 ** 1000;
+        const rect = new Path2(-1, 0).addLineTo(0, 0).addLineTo(0, h).addLineTo(-1, h).close();
+        expect(rect.isPointInside(new Vector2(0, h / 2))).toBe(true);
+        expect(rect.isPointInside(new Vector2(-0.5, h / 2))).toBe(true);
+        expect(rect.isPointInside(new Vector2(0.5, h / 2))).toBe(false);
+    });
+
+    it("compares products exactly when both overflow", () => {
+        // Left edge (0,0)->(w,h): both products are near 2^1099 and overflow to Infinity
+        const w = 2 ** 100;
+        const h = 2 ** 1000;
+        const tri = new Path2(0, 0)
+            .addLineTo(w, h)
+            .addLineTo(2 * w, 0)
+            .close();
+        expect(tri.isPointInside(new Vector2(w / 2, h / 2))).toBe(true); // on the left edge
+        expect(tri.isPointInside(new Vector2(w / 4, h / 2))).toBe(false);
+        expect(tri.isPointInside(new Vector2(w, h / 2))).toBe(true);
+    });
+
+    it("detects a point exactly on an edge whose x span rounds", () => {
+        // (2 - 2u, 1) is exactly on the left edge (1 - 3u, 0)->(4, 3), but 4 - (1 - 3u) rounds to 3 + 4u
+        const u = Number.EPSILON;
+        const quad = new Path2(1 - 3 * u, 0).addLineTo(4, 3).addLineTo(5, 3).addLineTo(5, 0).close();
+        expect(quad.isPointInside(new Vector2(2 - 2 * u, 1))).toBe(true);
+        expect(quad.isPointInside(new Vector2(2 - 4 * u, 1))).toBe(false);
+        expect(quad.isPointInside(new Vector2(2, 1))).toBe(true);
+    });
+
+    it("resolves a near-edge query that falls below the floating-point error bound", () => {
+        // Triangle (0,0),(2,2),(2,0); (1+eps, 1) is just inside the left edge.
+        // The floating-point error bound is ~6*eps, which exceeds the determinant 2*eps,
+        // so the exact integer path is required.
+        const tri = new Path2(0, 0).addLineTo(2, 2).addLineTo(2, 0).close();
+        expect(tri.isPointInside(new Vector2(1 + Number.EPSILON, 1))).toBe(true);
+        expect(tri.isPointInside(new Vector2(1 - Number.EPSILON, 1))).toBe(false);
+    });
+    it("detects a point on a wide edge whose error terms would overflow", () => {
+        // (w/2, 1) is the midpoint of the edge (0,0)->(w,2); splitting w into halves for an error-free product overflows
+        const w = 2 ** 1000;
+        const tri = new Path2(0, 0).addLineTo(w, 2).addLineTo(w, 0).close();
+        expect(tri.isPointInside(new Vector2(w / 2, 1))).toBe(true);
+        expect(tri.isPointInside(new Vector2(w / 2 - 2 ** 948, 1))).toBe(false);
+        expect(tri.isPointInside(new Vector2(w / 2 + 2 ** 948, 1))).toBe(true);
+    });
+
+    describe("without BigInt", () => {
+        afterEach(() => {
+            vi.unstubAllGlobals();
+            vi.resetModules();
+        });
+
+        it("gives the same results when the runtime has no BigInt", async () => {
+            vi.stubGlobal("BigInt", undefined);
+            vi.resetModules();
+            const { Path2: IsolatedPath2 } = await import("../../../src/Maths/math.path");
+            const { Vector2: IsolatedVector2 } = await import("../../../src/Maths/math.vector");
+            expect(typeof BigInt).toBe("undefined");
+
+            const u = Number.EPSILON;
+            const quad = new IsolatedPath2(1 - 3 * u, 0).addLineTo(4, 3).addLineTo(5, 3).addLineTo(5, 0).close();
+            expect(quad.isPointInside(new IsolatedVector2(2 - 2 * u, 1))).toBe(true);
+            expect(quad.isPointInside(new IsolatedVector2(2 - 4 * u, 1))).toBe(false);
+            expect(quad.isPointInside(new IsolatedVector2(2, 1))).toBe(true);
+
+            const tri = new IsolatedPath2(0, 0).addLineTo(2, 2).addLineTo(2, 0).close();
+            expect(tri.isPointInside(new IsolatedVector2(1 + u, 1))).toBe(true);
+            expect(tri.isPointInside(new IsolatedVector2(1 - u, 1))).toBe(false);
+
+            const t = 2 ** -600;
+            const small = new IsolatedPath2(0, 0).addLineTo(t, t).addLineTo(1, t).addLineTo(1, 0).close();
+            expect(small.isPointInside(new IsolatedVector2(t / 4, t / 2))).toBe(false);
+            expect(small.isPointInside(new IsolatedVector2(t / 2, t / 2))).toBe(true);
+
+            const w = 2 ** 1000;
+            const wide = new IsolatedPath2(0, 0).addLineTo(w, 2).addLineTo(w, 0).close();
+            expect(wide.isPointInside(new IsolatedVector2(w / 2, 1))).toBe(true);
+        });
     });
 });

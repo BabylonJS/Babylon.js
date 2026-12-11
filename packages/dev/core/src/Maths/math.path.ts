@@ -3,6 +3,90 @@ import { Clamp, WithinEpsilon } from "./math.scalar.functions";
 import { Vector2, Vector3, Quaternion, Matrix, type Vector4 } from "./math.vector.pure";
 import { Epsilon } from "./math.constants";
 
+// Reads the bits of a double through a big-endian DataView so the result does not depend on platform byte order
+const DoubleView = new DataView(new ArrayBuffer(8));
+
+// Adds the finite double x, scaled by 2^-minExponent, into little-endian base-2^16 limbs. Every double is
+// mantissa * 2^exponent with an integer mantissa below 2^53, so the scaled value is an exact integer.
+function AddDoubleToLimbs(limbs: number[], x: number, minExponent: number): void {
+    DoubleView.setFloat64(0, x);
+    const hi = DoubleView.getUint32(0);
+    const lo = DoubleView.getUint32(4);
+    const biasedExponent = (hi >>> 20) & 0x7ff;
+    const sign = hi >>> 31 ? -1 : 1;
+    // Four 16-bit chunks of the mantissa, with the implicit leading bit for normal numbers
+    const chunks = [lo & 0xffff, lo >>> 16, hi & 0xffff, ((hi >>> 16) & 0xf) + (biasedExponent ? 16 : 0)];
+    const shift = DoubleExponent(biasedExponent) - minExponent;
+    const offset = shift >> 4;
+    const scale = Math.pow(2, shift & 15);
+    for (let i = 0; i < 4; i++) {
+        // chunk * scale < 2^32, so splitting it into two limbs is exact
+        const value = chunks[i] * scale;
+        const high = Math.floor(value / 65536);
+        limbs[offset + i] += sign * (value - high * 65536);
+        limbs[offset + i + 1] += sign * high;
+    }
+}
+
+// Power of two of the last mantissa bit for a biased IEEE exponent (subnormals share the smallest one)
+function DoubleExponent(biasedExponent: number): number {
+    return (biasedExponent || 1) - 1075;
+}
+
+// Sign of (hy - ly) * (px - lx) - (hx - lx) * (py - ly) computed exactly from the original finite coordinates.
+// The coordinates are scaled to integers sharing one power of two and the determinant is evaluated on base-2^16
+// limbs. Limbs stay signed and below 2^17 in magnitude, so every limb product and column sum is an exact double.
+function ExactOrientationSign(px: number, py: number, lx: number, ly: number, hx: number, hy: number): number {
+    const coordinates = [px, py, lx, ly, hx, hy];
+    let minExponent = Infinity;
+    let maxExponent = -Infinity;
+    for (const c of coordinates) {
+        if (c !== 0) {
+            DoubleView.setFloat64(0, c);
+            const exponent = DoubleExponent((DoubleView.getUint32(0) >>> 20) & 0x7ff);
+            minExponent = Math.min(minExponent, exponent);
+            maxExponent = Math.max(maxExponent, exponent);
+        }
+    }
+    if (minExponent === Infinity) {
+        return 0;
+    }
+    const length = ((maxExponent - minExponent + 53) >> 4) + 2;
+    const limbs = coordinates.map((c) => {
+        const result = new Array<number>(length).fill(0);
+        if (c !== 0) {
+            AddDoubleToLimbs(result, c, minExponent);
+        }
+        return result;
+    });
+    const [ipx, ipy, ilx, ily, ihx, ihy] = limbs;
+    const subtract = (a: number[], b: number[]) => a.map((value, i) => value - b[i]);
+    const a = subtract(ihy, ily);
+    const b = subtract(ipx, ilx);
+    const c = subtract(ihx, ilx);
+    const d = subtract(ipy, ily);
+    const det = new Array<number>(2 * length).fill(0);
+    for (let i = 0; i < length; i++) {
+        for (let j = 0; j < length; j++) {
+            det[i + j] += a[i] * b[j] - c[i] * d[j];
+        }
+    }
+    // Carry from the lowest limb up: every limb ends in [0, 2^16) and the final carry decides the sign
+    let carry = 0;
+    let nonZero = false;
+    for (const limb of det) {
+        const value = limb + carry;
+        carry = Math.floor(value / 65536);
+        if (value !== carry * 65536) {
+            nonZero = true;
+        }
+    }
+    return carry < 0 ? -1 : carry > 0 || nonZero ? 1 : 0;
+}
+
+// Relative error bound of the floating-point orientation test below (Shewchuk's ccwerrboundA)
+const OrientationErrorBound = (3 + 16 * Number.EPSILON * 0.5) * Number.EPSILON * 0.5;
+
 /**
  * Defines potential orientation for back face culling
  */
@@ -444,8 +528,8 @@ export class Path2 {
             let edgeDx = edgeHigh.x - edgeLow.x;
             let edgeDy = edgeHigh.y - edgeLow.y;
 
-            if (Math.abs(edgeDy) > Number.EPSILON) {
-                // Not parallel
+            if (edgeDy !== 0) {
+                // Not horizontal: orient so edgeDy > 0 and apply the half-open interval [low, high)
                 if (edgeDy < 0) {
                     edgeLow = this._points[q];
                     edgeDx = -edgeDx;
@@ -453,18 +537,42 @@ export class Path2 {
                     edgeDy = -edgeDy;
                 }
 
-                if (point.y < edgeLow.y || point.y > edgeHigh.y) {
+                // Half-open in y: include the low endpoint, exclude the high endpoint.
+                // A vertex on the ray is then counted exactly once: by the edge where it is the lower end.
+                // Exception: if the point is exactly on the upper vertex it is on the boundary.
+                if (point.y < edgeLow.y || point.y >= edgeHigh.y) {
+                    if (point.y === edgeHigh.y && point.x === edgeHigh.x) {
+                        return true;
+                    }
                     continue;
                 }
 
                 if (point.y === edgeLow.y && point.x === edgeLow.x) {
                     return true;
                 } else {
-                    const perpEdge = edgeDy * (point.x - edgeLow.x) - edgeDx * (point.y - edgeLow.y);
-                    if (perpEdge === 0) {
+                    let side: number;
+                    if (edgeDx === 0) {
+                        // Vertical edge: compare x directly, no products that could overflow or underflow
+                        side = point.x - edgeLow.x;
+                    } else {
+                        const lhs = edgeDy * (point.x - edgeLow.x);
+                        const rhs = edgeDx * (point.y - edgeLow.y);
+                        const det = lhs - rhs;
+                        const detSum = Math.abs(lhs) + Math.abs(rhs);
+                        if (Math.abs(det) > OrientationErrorBound * detSum && detSum > Math.pow(2, -960) && isFinite(detSum)) {
+                            // The rounding error of the differences and products cannot change the sign
+                            side = det;
+                        } else if (isFinite(point.x) && isFinite(point.y) && isFinite(edgeLow.x) && isFinite(edgeLow.y) && isFinite(edgeHigh.x) && isFinite(edgeHigh.y)) {
+                            // Close to the edge, or the products underflow or overflow: decide from the original coordinates exactly
+                            side = ExactOrientationSign(point.x, point.y, edgeLow.x, edgeLow.y, edgeHigh.x, edgeHigh.y);
+                        } else {
+                            side = det;
+                        }
+                    }
+                    if (side === 0) {
                         return true;
                     }
-                    if (perpEdge < 0) {
+                    if (side < 0) {
                         continue;
                     }
                     isInside = !isInside;
