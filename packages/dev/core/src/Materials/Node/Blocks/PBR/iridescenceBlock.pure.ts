@@ -136,7 +136,11 @@ export class IridescenceBlock extends NodeMaterialBlock {
             iridescenceOut = iridescenceBlock(
                 vec4(${intensityName}, ${indexOfRefraction}, 1., ${thickness})
                 , NdotV
-                , specularEnvironmentR0
+                #ifdef METALLICWORKFLOW
+                    , interfaceEnvironmentR0
+                #else
+                    , specularEnvironmentR0
+                #endif
                 #ifdef CLEARCOAT
                     , NdotVUnclamped
                     , vClearCoatParams
@@ -144,7 +148,12 @@ export class IridescenceBlock extends NodeMaterialBlock {
             );
 
             ${isWebGPU ? "let" : "float"} iridescenceIntensity = iridescenceOut.iridescenceIntensity;
-            specularEnvironmentR0 = iridescenceOut.specularEnvironmentR0;
+            #ifdef METALLICWORKFLOW
+                interfaceEnvironmentR0 = iridescenceOut.specularEnvironmentR0;
+                specularEnvironmentR0 = reflectivityOut.interfaceF0Weight * interfaceEnvironmentR0;
+            #else
+                specularEnvironmentR0 = iridescenceOut.specularEnvironmentR0;
+            #endif
         #endif\n`;
 
         return code;

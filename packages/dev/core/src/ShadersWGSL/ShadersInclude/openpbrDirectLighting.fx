@@ -49,7 +49,7 @@
 
     // Specular Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_glossy = computeOpenPBRAreaSpecularLighting(
+        slab_glossy = computeAreaSpecularLighting(
             preInfo{X},
             shadowedLightSpecular,
             baseDielectricReflectance.coloredF0,
@@ -61,7 +61,7 @@
             #ifdef ANISOTROPIC_BASE
                 slab_glossy = computeAnisotropicSpecularLighting(preInfo{X}, viewDirectionW, normalW, 
                     baseGeoInfo.anisotropicTangent, baseGeoInfo.anisotropicBitangent, baseGeoInfo.anisotropy, 
-                    0.0f, shadowedLightColor);
+                    shadowedLightColor);
             #else
                 // We're passing in vec3(1.0) for both F0 and F90 here because the actual Fresnel is computed below
                 // Also computeSpecularLighting does some iridescence work using these values that we don't want.
@@ -151,7 +151,7 @@
                 #if defined(ANISOTROPIC_BASE)
                     computeAnisotropicSpecularLighting(preInfoTrans, viewDirectionW, refractNormalW, 
                         baseGeoInfo.anisotropicTangent, baseGeoInfo.anisotropicBitangent, baseGeoInfo.anisotropy, 
-                        transmission_roughness_alpha, shadowedLightColor
+                        shadowedLightColor
                 #else
                     // We're passing in vec3(1.0) for both F0 and F90 here because the actual Fresnel is computed below
                     // Also computeSpecularLighting does some legacy iridescence work using these values that we don't want.
@@ -245,7 +245,7 @@
                 baseConductorReflectance.coloredF90
             );
         #else
-            slab_metal = computeOpenPBRAreaSpecularLighting(
+            slab_metal = computeAreaSpecularLighting(
                 preInfo{X},
                 shadowedLightSpecular,
                 baseConductorReflectance.coloredF0,
@@ -277,7 +277,7 @@
             #endif
 
             #ifdef ANISOTROPIC_BASE
-                slab_metal = computeAnisotropicSpecularLighting(preInfo{X}, viewDirectionW, normalW, baseGeoInfo.anisotropicTangent, baseGeoInfo.anisotropicBitangent, baseGeoInfo.anisotropy, 0.0, shadowedLightColor);
+                slab_metal = computeAnisotropicSpecularLighting(preInfo{X}, viewDirectionW, normalW, baseGeoInfo.anisotropicTangent, baseGeoInfo.anisotropicBitangent, baseGeoInfo.anisotropy, shadowedLightColor) * coloredFresnel;
             #else
                 slab_metal = computeSpecularLighting(preInfo{X}, normalW, vec3f(1.0f), coloredFresnel, specular_roughness, shadowedLightColor);
             #endif
@@ -286,7 +286,7 @@
 
     // Coat Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_coat = computeOpenPBRAreaSpecularLighting(
+        slab_coat = computeAreaSpecularLighting(
             preInfoCoat{X},
             shadowedLightSpecular,
             vec3f(coatReflectance.F0),
@@ -296,7 +296,7 @@
         {
             #ifdef ANISOTROPIC_COAT
                 slab_coat = computeAnisotropicSpecularLighting(preInfoCoat{X}, viewDirectionW, coatNormalW, 
-                    coatGeoInfo.anisotropicTangent, coatGeoInfo.anisotropicBitangent, coatGeoInfo.anisotropy, 0.0,
+                    coatGeoInfo.anisotropicTangent, coatGeoInfo.anisotropicBitangent, coatGeoInfo.anisotropy, 
                     shadowedLightColor);
             #else
                 slab_coat = computeSpecularLighting(preInfoCoat{X}, coatNormalW, vec3f(coatReflectance.F0), vec3f(1.0f), coat_roughness, shadowedLightColor);

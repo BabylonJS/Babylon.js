@@ -10,6 +10,8 @@ import { openpbrDirectLighting as openpbrDirectLightingGLSL } from "core/Shaders
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
 import { pbrDirectLightingFunctions as pbrDirectLightingFunctionsGLSL } from "core/Shaders/ShadersInclude/pbrDirectLightingFunctions";
 import { pbrDirectLightingFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrDirectLightingFunctions";
+import { pbrHelperFunctions as pbrHelperFunctionsGLSL } from "core/Shaders/ShadersInclude/pbrHelperFunctions";
+import { pbrHelperFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrHelperFunctions";
 import { openpbrIblFunctions as openpbrIblFunctionsGLSL } from "core/Shaders/ShadersInclude/openpbrIblFunctions";
 import { openpbrIblFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrIblFunctions";
 import { openpbrDirectLightingInit as openpbrDirectLightingInitGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLightingInit";
@@ -164,9 +166,9 @@ describe("OpenPBRMaterial", () => {
             ["GLSL", openpbrDirectLightingGLSL.shader],
             ["WGSL", openpbrDirectLightingWGSL.shader],
         ])("applies OpenPBR area-light Fresnel once in %s", (_language, shader) => {
-            expect(shader).toContain("slab_glossy=computeOpenPBRAreaSpecularLighting(");
+            expect(shader).toContain("slab_glossy=computeAreaSpecularLighting(");
             expect(shader).toContain("slab_metal=computeOpenPBRAreaConductorSpecularLighting(");
-            expect(shader).toContain("slab_coat=computeOpenPBRAreaSpecularLighting(");
+            expect(shader).toContain("slab_coat=computeAreaSpecularLighting(");
             expect(shader).toContain("baseDielectricReflectance.coloredF0");
             expect(shader).toContain("baseConductorReflectance.coloredF0");
             expect(shader).toMatch(/material_dielectric_gloss(?:: vec3f)?\s*=\s*material_dielectric_base\s*\*\s*\(1\.0f?\s*-\s*specularFresnel\)\s*\+\s*slab_glossy\s*;/);
@@ -221,6 +223,25 @@ describe("OpenPBRMaterial", () => {
             expect(openpbrDirectLightingWGSL.shader).toContain(
                 "slab_metal=computeSpecularLighting(preInfo{X},normalW,vec3f(1.0f),coloredFresnel,specular_roughness,shadowedLightColor)"
             );
+        });
+
+        it.each([
+            ["GLSL", openpbrDirectLightingGLSL.shader],
+            ["WGSL", openpbrDirectLightingWGSL.shader],
+        ])("applies the conductor Fresnel to the anisotropic metal lobe in %s", (_language, shader) => {
+            // The OpenPBR anisotropic specular has no Fresnel term, so the metal lobe must apply the one the isotropic lobe uses.
+            expect(shader).toContain(
+                "slab_metal=computeAnisotropicSpecularLighting(preInfo{X},viewDirectionW,normalW,baseGeoInfo.anisotropicTangent,baseGeoInfo.anisotropicBitangent,baseGeoInfo.anisotropy,shadowedLightColor)*coloredFresnel"
+            );
+        });
+
+        it.each([
+            ["GLSL", pbrHelperFunctionsGLSL.shader],
+            ["WGSL", pbrHelperFunctionsWGSL.shader],
+        ])("maps the anisotropic roughness from alphaG without squaring it again in %s", (_language, shader) => {
+            // alphaG is already the squared roughness, so the anisotropic alphas scale it linearly, as the IBL path does.
+            expect(shader).toMatch(/alphaT(?:: f32)?=max\(alphaG\*sqrt\(2\.0\/\(1\.0\+\(1\.0-anisotropy\)\*\(1\.0-anisotropy\)\)\),MINIMUMVARIANCE\)/);
+            expect(shader).not.toContain("alphaG*alphaG*sqrt");
         });
     });
 
