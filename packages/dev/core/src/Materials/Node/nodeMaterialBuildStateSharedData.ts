@@ -93,7 +93,7 @@ export class NodeMaterialBuildStateSharedData {
     public blockingBlocks: NodeMaterialBlock[] = [];
 
     /**
-     * List of blocks that bind lights in light slots (see NodeMaterialBlock._getBoundLights)
+     * List of blocks that bind lights in light slots (see NodeMaterialBlock._getBoundLight)
      */
     public lightBlocks: NodeMaterialBlock[] = [];
 

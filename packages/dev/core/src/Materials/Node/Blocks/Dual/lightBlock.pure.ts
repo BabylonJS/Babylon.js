@@ -24,8 +24,6 @@ import { RegisterClass } from "../../../../Misc/typeStore";
  * Block used to add light in the fragment shader
  */
 export class LightBlock extends NodeMaterialBlock {
-    // The light of the block when it was built, which its code depends on
-    private _lightAtBuild: Nullable<Light> = null;
     private _lightId: number = 0;
 
     /**
@@ -273,26 +271,19 @@ export class LightBlock extends NodeMaterialBlock {
 
     /**
      * @internal
-     * The light the block is bound to in its light slot, or the lights of the mesh up to the light cap, as bind binds them.
-     * @param boundLights the lights bound in the light slots, by slot, to add the lights of the block to
+     * The light the block is bound to, in its light slot, or else the light of the mesh in the slot, up to the light cap, as bind binds
+     * them now. A light assigned to the block since the build is bound in the slot the block was built with, whatever that slot was
+     * built for.
+     * @param slot the index of the light slot
      * @param mesh the mesh to draw
      * @param maxSimultaneousLights the light cap of the material
-     * @returns false if the light of the block changed since the build
+     * @returns the light the block binds in the slot, or undefined if it binds none there
      */
-    public override _getBoundLights(boundLights: Array<Nullable<Light>>, mesh: AbstractMesh, maxSimultaneousLights: number): boolean {
-        // The code of the block depends on its light, so its effects don't match a light assigned since the build
-        if (this.light !== this._lightAtBuild) {
-            return false;
-        }
+    public override _getBoundLight(slot: number, mesh: AbstractMesh, maxSimultaneousLights: number): Light | undefined {
         if (this.light) {
-            boundLights[this._lightId] = this.light;
-            return true;
+            return slot === this._lightId ? this.light : undefined;
         }
-        const count = Math.min(mesh.lightSources.length, maxSimultaneousLights);
-        for (let index = 0; index < count; index++) {
-            boundLights[index] = mesh.lightSources[index];
-        }
-        return true;
+        return slot < Math.min(mesh.lightSources.length, maxSimultaneousLights) ? mesh.lightSources[slot] : undefined;
     }
 
     /**
@@ -478,7 +469,6 @@ export class LightBlock extends NodeMaterialBlock {
         state.sharedData.blocksWithDefines.push(this);
         // Whether or not it has a light, as the material checks the lights of every light slot the blocks bind
         state.sharedData.lightBlocks.push(this);
-        this._lightAtBuild = this.light;
         if (this.light) {
             state.sharedData.blockingBlocks.push(this);
         }

@@ -70,8 +70,8 @@ import {
     AreLightsTexturesReady,
     AreLightsReady,
     EffectHasDefine,
-    GetEffectLightSlots,
-    AreLightsReadyForEffect,
+    _GetEffectLightSlots,
+    _AreLightsReadyForEffect,
 } from "../materialHelper.functions";
 import { _ShaderImportLoader } from "../../Misc/shaderImportLoader";
 import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrendering";
@@ -1097,7 +1097,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             // The kept effect was built for earlier defines, which may have had other lights in its slots, or been lit while the
             // prepared ones aren't. Check the lights now in its own slots, which _bindsLightSlotsOf made sure get bound, against
             // the kinds of light it was built for.
-            return EffectHasDefine(keptEffect, "UNLIT") || AreLightsReadyForEffect(keptEffect, mesh.lightSources);
+            return EffectHasDefine(keptEffect, "UNLIT") || _AreLightsReadyForEffect(keptEffect, mesh.lightSources);
         }
         if (defines.UNLIT || !(defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"])) {
             return true;
@@ -1121,7 +1121,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         // As bindForSubMesh binds them
         const boundLightCount = scene.lightsEnabled && !this._disableLighting ? Math.min(mesh.lightSources.length, this._maxSimultaneousLights) : 0;
         // Shader fallbacks can leave gaps in the light slots, so the highest slot must be bound
-        const lightSlots = GetEffectLightSlots(effect);
+        const lightSlots = _GetEffectLightSlots(effect);
         return lightSlots.length === 0 || lightSlots[lightSlots.length - 1] < boundLightCount;
     }
 

@@ -595,18 +595,18 @@ export class NodeMaterialBlock {
 
     /**
      * @internal
-     * Lists the lights the block binds in the light slots of the effects of a mesh, by slot, as its bind does. The material checks
-     * that the effect drawing the mesh can sample their resources (see IsLightReadyForEffectSlot), since shader hot swapping can keep
-     * drawing with an effect built for other lights. Called for the blocks that register in lightBlocks while building.
-     * @param boundLights the lights bound in the light slots, by slot, to add the lights of the block to
+     * Gets the light the block binds in a light slot of the effects of a mesh, as its bind does now. The material checks that the
+     * effect drawing the mesh can sample its resources (see _IsLightReadyForEffectResourceSlot): shader hot swapping can keep drawing
+     * with an effect built for other lights, and a light assigned to the block since the build changes what it binds before the
+     * material is built again. Called for the blocks that register in lightBlocks while building.
+     * @param slot the index of the light slot
      * @param mesh the mesh to draw
      * @param maxSimultaneousLights the light cap of the material
-     * @returns false if the effects of the material no longer match what bind binds, as when the light of the block changed since the
-     * build, so that the lights can't be checked against them
+     * @returns the light the block binds in the slot, or undefined if it binds none there
      */
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    public _getBoundLights(boundLights: Array<Nullable<Light>>, mesh: AbstractMesh, maxSimultaneousLights: number): boolean {
-        return true;
+    public _getBoundLight(slot: number, mesh: AbstractMesh, maxSimultaneousLights: number): Light | undefined {
+        return undefined;
     }
 
     /**

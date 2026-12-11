@@ -680,7 +680,7 @@ describe("Area light LTC textures", () => {
         );
 
         it.each(["specular", "pbr"] as const)(
-            "keeps drawing after a light is assigned to the block without building again, and checks the lights once it is built (%s output)",
+            "doesn't draw with an effect whose area light slot a light assigned to the block without building again leaves unbound, and draws once built (%s output)",
             async (lighting) => {
                 readyRawTexturesOnUpdate();
                 // The point light takes light slot 0 and the area light slot 1 of the automatic-light effect.
@@ -697,9 +697,9 @@ describe("Area light LTC textures", () => {
                 }, "the material is ready with the automatic-light effect");
                 expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT1\n");
 
-                // The block's code depends on its light, so until the material is built again its effects don't match a light assigned to
-                // it: the defines prepared for the point light keep the area light slot 1 of the automatic lights. The material doesn't
-                // check the lights against them, and keeps drawing.
+                // Until the material is built again, the block binds the light assigned to it in its slot 0 only. The defines prepared
+                // for the point light keep the area light slot 1 of the automatic lights, which samples the LTC textures that nothing
+                // binds now, so the material doesn't draw with that effect.
                 const block = material.getBlockByName("lighting") as LightBlock | PBRMetallicRoughnessBlock;
                 const pointLight = new PointLight("point", new Vector3(0, 1, 0), scene);
                 pointLight.excludedMeshes.push(plane);
@@ -714,10 +714,10 @@ describe("Area light LTC textures", () => {
                 expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT1\n");
                 for (let check = 0; check < 5; check++) {
                     scene.incrementRenderId();
-                    expect(isReady(material, plane)).toBe(true);
+                    expect(isReady(material, plane)).toBe(false);
                 }
 
-                // Once built, the effect for the point light is ready.
+                // Once built, the effect for the point light has no area light slot, and is ready.
                 const built = new Promise<void>((resolve) => material.onBuildObservable.addOnce(() => resolve()));
                 material.build();
                 await built;
@@ -725,8 +725,128 @@ describe("Area light LTC textures", () => {
                     scene.incrementRenderId();
                     return isReady(material, plane) && !!plane.subMeshes[0].effect?.defines.includes("#define POINTLIGHT0\n");
                 }, "the material is ready with the point light effect");
+                expect(plane.subMeshes[0].effect!.defines).not.toContain("#define AREALIGHT1\n");
             }
         );
+
+        it.each(["specular", "pbr"] as const)(
+            "keeps waiting for the LTC table of an area light assigned to the block without building again, while shader hot swapping keeps the lit effect that samples it (%s output)",
+            async (lighting) => {
+                readyRawTexturesOnUpdate();
+                // The area light takes light slot 0 of the automatic-light effect, which samples the table.
+                const areaLight = new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+                const material = await createLitNodeMaterialAsync({ lighting });
+                const plane = CreatePlane("plane", {}, scene);
+                plane.material = material;
+                await waitForAsync(() => {
+                    expect(isReady(material, plane)).toBe(false);
+                    return !!plane.subMeshes[0].effect?.isReady();
+                }, "the automatic-light effect is compiled");
+                const litEffect = plane.subMeshes[0].effect!;
+                expect(litEffect.defines).toContain("#define AREALIGHT0\n");
+                expect(litEffect.defines).toContain("#define SPECULARTERM\n");
+
+                // Bind the same light to the block without building again, turn off the mesh's lights, so that the material no longer
+                // checks them, and turn the PBR block unlit. The block binds the area light in slot 0, where the lit effect samples the
+                // table.
+                const block = material.getBlockByName("lighting") as LightBlock | PBRMetallicRoughnessBlock;
+                block.light = areaLight;
+                scene.lightsEnabled = false;
+                if (block instanceof PBRMetallicRoughnessBlock) {
+                    block.unlit = true;
+                }
+                scene.markAllMaterialsAsDirty(Constants.MATERIAL_AllDirtyFlag);
+
+                // Hold back the compilation of the replacement: shader hot swapping keeps the lit effect drawing.
+                const heldEffects = holdEffectsOtherThan(litEffect);
+                for (let check = 0; check < 5; check++) {
+                    scene.incrementRenderId();
+                    expect(isReady(material, plane)).toBe(false);
+                    expect(plane.subMeshes[0].effect).toBe(litEffect);
+                }
+
+                // Once the table arrives, the light bound in slot 0 is ready for the lit effect.
+                resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+                await waitForAsync(() => {
+                    scene.incrementRenderId();
+                    return isReady(material, plane);
+                }, "the material is ready with the lit effect");
+                expect(plane.subMeshes[0].effect).toBe(litEffect);
+                heldEffects.mockRestore();
+            }
+        );
+
+        it("doesn't look up the lights the blocks bind while the drawing effect samples no light resources", async () => {
+            readyRawTexturesOnUpdate();
+            const pointLight = new PointLight("point", new Vector3(0, 1, 0), scene);
+            const material = await createLitNodeMaterialAsync({ lighting: "specular" });
+            const plane = CreatePlane("plane", {}, scene);
+            plane.material = material;
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                return isReady(material, plane);
+            }, "the material is ready with the point-light effect");
+            expect(plane.subMeshes[0].effect!.defines).not.toContain("#define AREALIGHT0\n");
+
+            const getBoundLights = vi.spyOn(LightBlock.prototype, "_getBoundLight");
+            for (let check = 0; check < 5; check++) {
+                scene.incrementRenderId();
+                expect(isReady(material, plane)).toBe(true);
+            }
+            expect(getBoundLights).not.toHaveBeenCalled();
+
+            // An effect with an area light slot looks them up.
+            pointLight.dispose();
+            new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+            resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                return isReady(material, plane) && !!plane.subMeshes[0].effect?.defines.includes("#define AREALIGHT0\n");
+            }, "the material is ready with the area-light effect");
+            expect(getBoundLights).toHaveBeenCalled();
+        });
+
+        it("stays ready when checking a light's readiness checks another mesh with the same material", async () => {
+            readyRawTexturesOnUpdate();
+            // Both area lights are in the light slots of the first plane, and only the first one in those of the second plane.
+            const firstLight = new RectAreaLight("first", new Vector3(0, 0, -2), 1, 1, scene);
+            const secondLight = new RectAreaLight("second", new Vector3(0, 0, -3), 1, 1, scene);
+            const material = await createLitNodeMaterialAsync({ lighting: "specular" });
+            const first = CreatePlane("first", {}, scene);
+            const second = CreatePlane("second", {}, scene);
+            secondLight.excludedMeshes.push(second);
+            first.material = material;
+            second.material = material;
+            resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                return isReady(material, first) && isReady(material, second);
+            }, "the material is ready for both planes");
+            expect(first.subMeshes[0].effect!.defines).toContain("#define AREALIGHT1\n");
+
+            // While the first plane checks the light in its slot 0, check the second plane, as a light whose readiness depends on
+            // rendering could. The first plane must still find the light in its slot 1.
+            expect(first.lightSources.length).toBe(2);
+            expect(second.lightSources).toEqual([firstLight]);
+            const slot0Light = first.lightSources[0];
+            // Check every time, rather than once per render, as the nested check is the second of this render for the second plane.
+            material.checkReadyOnEveryCall = true;
+            const isLightReady = slot0Light._isReady.bind(slot0Light);
+            let nested = false;
+            vi.spyOn(slot0Light, "_isReady").mockImplementation(() => {
+                if (!nested) {
+                    nested = true;
+                    expect(isReady(material, second)).toBe(true);
+                    nested = false;
+                }
+                return isLightReady();
+            });
+            for (let check = 0; check < 3; check++) {
+                scene.incrementRenderId();
+                expect(isReady(material, first)).toBe(true);
+            }
+            expect(slot0Light._isReady).toHaveBeenCalled();
+        });
 
         it("doesn't wait for the batches of a clustered light container bound to an unlit PBR block, which doesn't sample them", async () => {
             // As in the test of the light cap with a clustered light container, which NullEngine supports once it reports the caps.

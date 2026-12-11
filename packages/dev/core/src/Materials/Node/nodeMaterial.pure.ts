@@ -65,7 +65,14 @@ import { type PrePassOutputBlock } from "./Blocks/Fragment/prePassOutputBlock.pu
 import { type NodeMaterialTeleportOutBlock } from "./Blocks/Teleport/teleportOutBlock.pure";
 import { type NodeMaterialTeleportInBlock } from "./Blocks/Teleport/teleportInBlock.pure";
 import { Logger } from "core/Misc/logger";
-import { PrepareDefinesForCamera, PrepareDefinesForPrePass, AreLightsTexturesReady, AreLightsReady, AreLightsReadyForEffect } from "../materialHelper.functions";
+import {
+    PrepareDefinesForCamera,
+    PrepareDefinesForPrePass,
+    AreLightsTexturesReady,
+    AreLightsReady,
+    _GetEffectLightResourceSlots,
+    _IsLightReadyForEffectResourceSlot,
+} from "../materialHelper.functions";
 import { ImageProcessingDefinesMixin } from "../imageProcessingConfiguration.defines";
 import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { ShaderLanguage } from "../shaderLanguage";
@@ -1825,26 +1832,31 @@ export class NodeMaterial extends NodeMaterialBase {
         }
 
         // Check that the effect that draws the submesh can sample the resources of the lights the blocks bind in its light slots, such
-        // as the LTC textures of area lights. While shader hot swapping keeps a previous effect drawing, they can differ from the lights
-        // it was built for, or be missing.
+        // as the LTC textures of area lights. While shader hot swapping keeps a previous effect drawing, or after a light is assigned to
+        // a block without building again, they can differ from the lights it was built for, or be missing.
         const drawingEffect = subMesh.effect;
         const lightBlocks = this._sharedData.lightBlocks;
-        if (drawingEffect && lightBlocks.length > 0) {
-            const boundLights: Array<Nullable<Light>> = [];
-            let matchesBuild = true;
+        const resourceSlots = drawingEffect && lightBlocks.length > 0 ? _GetEffectLightResourceSlots(drawingEffect) : null;
+        if (drawingEffect && resourceSlots && resourceSlots.length > 0) {
             let samplesAreaLights = false;
             let samplesClusteredLights = false;
-            for (const block of lightBlocks) {
-                // A light assigned to a block since the build leaves the effects without the code for it: build again to check its lights
-                if (!block._getBoundLights(boundLights, mesh, this.maxSimultaneousLights)) {
-                    matchesBuild = false;
-                    break;
-                }
-                samplesAreaLights ||= block._samplesAreaLightTextures(drawingEffect);
-                samplesClusteredLights ||= block._samplesClusteredLights(drawingEffect);
+            for (let blockIndex = 0; blockIndex < lightBlocks.length; blockIndex++) {
+                samplesAreaLights ||= lightBlocks[blockIndex]._samplesAreaLightTextures(drawingEffect);
+                samplesClusteredLights ||= lightBlocks[blockIndex]._samplesClusteredLights(drawingEffect);
             }
-            if (matchesBuild && !AreLightsReadyForEffect(drawingEffect, boundLights, samplesAreaLights, samplesClusteredLights)) {
-                return false;
+            for (let slotIndex = 0; slotIndex < resourceSlots.length; slotIndex++) {
+                const resourceSlot = resourceSlots[slotIndex];
+                if (!(resourceSlot.clustered ? samplesClusteredLights : samplesAreaLights)) {
+                    continue;
+                }
+                // The blocks bind in order, so the last one to bind a light in the slot wins
+                let light: Light | undefined = undefined;
+                for (let blockIndex = 0; blockIndex < lightBlocks.length; blockIndex++) {
+                    light = lightBlocks[blockIndex]._getBoundLight(resourceSlot.slot, mesh, this.maxSimultaneousLights) ?? light;
+                }
+                if (!_IsLightReadyForEffectResourceSlot(light, resourceSlot)) {
+                    return false;
+                }
             }
         }
 
