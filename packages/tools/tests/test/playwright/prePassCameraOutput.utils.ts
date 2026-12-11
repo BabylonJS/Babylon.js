@@ -740,7 +740,9 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
 
         expect(result.prePassAtTargetCameraDraw).toEqual(viewportPrePass);
         // The target camera's output render target has the post-processed image, on its new clear color.
-        expect(result.center).toEqual([255, 0, 0, 255]);
+        // With the prepass sized to the 64x64 output (32x32 SSAO2), slight ambient occlusion darkening of the red box is expected.
+        expect(result.center![0]).toBeGreaterThan(200);
+        expect(result.center!.slice(1)).toEqual([0, 0, 255]);
         expect(result.corner).toEqual([255, 0, 255, 255]);
         expect(result.replacedOutputCorner).not.toEqual([0, 255, 0, 255]);
     });
@@ -760,7 +762,9 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
 
         expect(result.prePassAtViewportDraw).toEqual(viewportPrePass);
         // The viewport's output render target has the post-processed image, on its new clear color.
-        expect(result.center).toEqual([255, 0, 0, 255]);
+        // With the prepass sized to the 64x64 output (32x32 SSAO2), slight ambient occlusion darkening of the red box is expected.
+        expect(result.center![0]).toBeGreaterThan(200);
+        expect(result.center!.slice(1)).toEqual([0, 0, 255]);
         expect(result.corner).toEqual([255, 0, 255, 255]);
     });
 
