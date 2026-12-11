@@ -4,6 +4,10 @@ struct iridescenceOutParams
     float iridescenceIOR;
     float iridescenceThickness;
     vec3 specularEnvironmentR0;
+#if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+    vec3 dielectricEnvironmentR0;
+    vec3 conductorEnvironmentR0;
+#endif
 };
 
 #ifdef IRIDESCENCE
@@ -13,6 +17,10 @@ struct iridescenceOutParams
         in vec4 vIridescenceParams
         , in float viewAngle
         , in vec3 specularEnvironmentR0
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            , in vec3 dielectricEnvironmentR0
+            , in vec3 conductorEnvironmentR0
+        #endif
         #ifdef IRIDESCENCE_TEXTURE
             , in vec2 iridescenceMapData
         #endif
@@ -63,6 +71,12 @@ struct iridescenceOutParams
         vec3 iridescenceFresnel = evalIridescence(topIor, iridescenceIOR, viewAngle, iridescenceThickness, specularEnvironmentR0);
 
         outParams.specularEnvironmentR0 = mix(specularEnvironmentR0, iridescenceFresnel, iridescenceIntensity);
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            vec3 dielectricIridescenceFresnel = evalIridescence(topIor, iridescenceIOR, viewAngle, iridescenceThickness, dielectricEnvironmentR0);
+            outParams.dielectricEnvironmentR0 = mix(dielectricEnvironmentR0, dielectricIridescenceFresnel, iridescenceIntensity);
+            vec3 conductorIridescenceFresnel = evalIridescence(topIor, iridescenceIOR, viewAngle, iridescenceThickness, conductorEnvironmentR0);
+            outParams.conductorEnvironmentR0 = mix(conductorEnvironmentR0, conductorIridescenceFresnel, iridescenceIntensity);
+        #endif
         outParams.iridescenceIntensity = iridescenceIntensity;
         outParams.iridescenceThickness = iridescenceThickness;
         outParams.iridescenceIOR = iridescenceIOR;

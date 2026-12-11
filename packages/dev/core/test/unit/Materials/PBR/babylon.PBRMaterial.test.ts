@@ -13,6 +13,12 @@ import { PrePassRenderer } from "core/Rendering";
 import "core/Rendering/prePassRendererSceneComponent";
 import "core/Rendering/subSurfaceSceneComponent";
 import { Scene } from "core/scene";
+import { lightFragment as lightFragmentGLSL } from "core/Shaders/ShadersInclude/lightFragment";
+import { lightFragmentWGSL } from "core/ShadersWGSL/ShadersInclude/lightFragment";
+import { pbrClusteredLightingFunctions as pbrClusteredLightingFunctionsGLSL } from "core/Shaders/ShadersInclude/pbrClusteredLightingFunctions";
+import { pbrClusteredLightingFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrClusteredLightingFunctions";
+import { pbrDirectLightingFunctions as pbrDirectLightingFunctionsGLSL } from "core/Shaders/ShadersInclude/pbrDirectLightingFunctions";
+import { pbrDirectLightingFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrDirectLightingFunctions";
 
 describe("PBRMaterial", () => {
     let subject: Engine;
@@ -297,6 +303,32 @@ describe("PBRMaterial", () => {
 
             expect(material.isReadyForSubMesh(mesh, mesh.subMeshes[0])).toBe(false);
             expect(bentReady).toHaveBeenCalledOnce();
+        });
+    });
+
+    describe("anisotropic direct specular", () => {
+        it.each([
+            [
+                "GLSL",
+                pbrDirectLightingFunctionsGLSL.shader,
+                lightFragmentGLSL.shader,
+                pbrClusteredLightingFunctionsGLSL.shader,
+                "computeAnisotropicSpecularLighting(preLightingInfo info,vec3 V,vec3 N,vec3 T,vec3 B,float anisotropy,vec3 reflectance0,vec3 fresnel,",
+            ],
+            [
+                "WGSL",
+                pbrDirectLightingFunctionsWGSL.shader,
+                lightFragmentWGSL.shader,
+                pbrClusteredLightingFunctionsWGSL.shader,
+                "computeAnisotropicSpecularLighting(info: preLightingInfo,V: vec3f,N: vec3f,T: vec3f,B: vec3f,anisotropy: f32,reflectance0: vec3f,fresnel: vec3f,",
+            ],
+        ])("uses the Fresnel the isotropic lobe computes in %s", (_language, functions, lightFragment, clusteredLighting, signature) => {
+            // The Fresnel carries the conductor model (OpenPBR F82) and the specular weight, so the anisotropic lobe takes it
+            // as computed instead of evaluating its own Schlick term.
+            expect(functions).toContain(signature);
+            expect(functions).not.toMatch(/fresnelSchlickGGX(?:Vec3)?\(info\.VdotH,reflectance0,reflectance90\)/);
+            expect(lightFragment).toContain("anisotropicOut.anisotropy,clearcoatOut.specularEnvironmentR0,coloredFresnel,AARoughnessFactors.x,");
+            expect(clusteredLighting).toContain("anisotropicOut.anisotropy,specularEnvironmentR0,coloredFresnel,AARoughnessFactor,");
         });
     });
 

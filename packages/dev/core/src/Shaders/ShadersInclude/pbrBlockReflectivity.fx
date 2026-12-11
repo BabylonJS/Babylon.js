@@ -11,7 +11,14 @@ struct reflectivityOutParams
     vec3 surfaceAlbedo;
     float metallic;
     float specularWeight;
+    float dielectricReflectanceF0;
     vec3 dielectricColorF0;
+    vec3 dielectricColorF90;
+    vec3 conductorColorF0;
+    vec3 conductorColorF90;
+    vec3 dielectricInterfaceF0;
+    vec3 interfaceF0;
+    float interfaceF0Weight;
 #endif
 #if defined(METALLICWORKFLOW) && defined(REFLECTIVITY)  && defined(AOSTOREINMETALMAPRED)
     vec3 ambientOcclusionColor;
@@ -127,18 +134,22 @@ reflectivityOutParams reflectivityBlock(
         // reflectanceF0 is the non-coloured reflectance used for blending between the diffuse and specular components.
         // It represents the total percentage of light reflected by the specular lobe at normal incidence.
         // In glTF's material model, the F0 value is multiplied by the maximum component of the specular colour.
+        // dielectricReflectanceF0 is its value at metalness 0, the non-coloured reflectance of the dielectric lobe alone.
         #ifdef LEGACY_SPECULAR_ENERGY_CONSERVATION
             {
-                vec3 reflectivityColor = mix(dielectricF0 * surfaceReflectivityColor, baseColor.rgb, outParams.metallic);
+                vec3 dielectricColor = dielectricF0 * surfaceReflectivityColor;
+                outParams.dielectricReflectanceF0 = max(dielectricColor.r, max(dielectricColor.g, dielectricColor.b));
+                vec3 reflectivityColor = mix(dielectricColor, baseColor.rgb, outParams.metallic);
                 outParams.reflectanceF0 = max(reflectivityColor.r, max(reflectivityColor.g, reflectivityColor.b));
             }
         #else
             #if DIELECTRIC_SPECULAR_MODEL == DIELECTRIC_SPECULAR_MODEL_GLTF
                 float maxF0 = max(surfaceReflectivityColor.r, max(surfaceReflectivityColor.g, surfaceReflectivityColor.b));
-                outParams.reflectanceF0 = mix(dielectricF0 * maxF0, 1.0, outParams.metallic);
+                outParams.dielectricReflectanceF0 = dielectricF0 * maxF0;
             #else
-                outParams.reflectanceF0 = mix(dielectricF0, 1.0, outParams.metallic);
+                outParams.dielectricReflectanceF0 = dielectricF0;
             #endif
+            outParams.reflectanceF0 = mix(outParams.dielectricReflectanceF0, 1.0, outParams.metallic);
         #endif
 
         #ifdef LEGACY_SPECULAR_ENERGY_CONSERVATION
@@ -157,8 +168,15 @@ reflectivityOutParams reflectivityBlock(
         // In glTF and OpenPBR, it is not the same thing as the percentage of light blocked from penetrating
         // down to the diffuse lobe. The non-coloured F0 will be used for this (see below).
         outParams.dielectricColorF0 = vec3(dielectricF0 * surfaceReflectivityColor);
-        vec3 metallicColorF0 = baseColor.rgb;
-        outParams.colorReflectanceF0 = mix(outParams.dielectricColorF0, metallicColorF0, outParams.metallic);
+        outParams.conductorColorF0 = baseColor.rgb;
+        outParams.colorReflectanceF0 = mix(outParams.dielectricColorF0, outParams.conductorColorF0, outParams.metallic);
+
+        // Iridescence and the clear coat change the interface the F0 describes, and the specular weight scales that interface's
+        // reflection afterwards, so they transform these unweighted F0s. The blended F0 is interfaceF0Weight * interfaceF0,
+        // where interfaceF0 is an average of the dielectric and metal F0 weighted by their share of the blend.
+        outParams.dielectricInterfaceF0 = reflectivityColor.a * surfaceReflectivityColor;
+        outParams.interfaceF0Weight = mix(outParams.specularWeight, 1.0, outParams.metallic);
+        outParams.interfaceF0 = mix(outParams.dielectricInterfaceF0, outParams.conductorColorF0, outParams.metallic / max(outParams.interfaceF0Weight, 1e-6));
         
         // Now, compute the coloured reflectance at glancing angles based on the specular model.
         #if (DIELECTRIC_SPECULAR_MODEL == DIELECTRIC_SPECULAR_MODEL_OPENPBR)
@@ -180,6 +198,9 @@ reflectivityOutParams reflectivityBlock(
                 vec3 conductorColorF90 = vec3(1.0);
             #endif
         #endif
+        // Keep the unblended values too: a model with a separate lobe for each must blend the lobes, not their inputs.
+        outParams.dielectricColorF90 = dielectricColorF90;
+        outParams.conductorColorF90 = conductorColorF90;
         outParams.colorReflectanceF90 = mix(dielectricColorF90, conductorColorF90, outParams.metallic);
     #else
         #ifdef REFLECTIVITY

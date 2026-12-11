@@ -5,14 +5,10 @@
     var baseSpecularEnvironmentReflectance: vec3f = getReflectanceFromBRDFWithEnvLookup(vec3f(reflectanceF0), vec3f(reflectivityOut.reflectanceF90), environmentBrdf);
     
     #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
-        // For OpenPBR, we use a different specular lobe for metallic materials and then blend based on metalness. However,
-        // to do this correctly, we really need reflectivityOut to contain separate F0 and F90 values for purely dielectric
-        // and purely metal. Instead, the values are already a mix of dielectric and metallic values.
-        // So, for intermediate metallic values, the result isn't 100% correct but it seems to work well enough in practice.
-        // Because specular weight in OpenPBR removes the specular lobe entirely for metals, we do need the actual dielectric
-        // F0 value to pickup the weight from the dielectric lobe.
-        let metalEnvironmentReflectance: vec3f = vec3f(reflectivityOut.specularWeight) * getF82Specular(NdotV, clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90, reflectivityOut.roughness);
-        let dielectricEnvironmentReflectance = getReflectanceFromBRDFWithEnvLookup(reflectivityOut.dielectricColorF0, reflectivityOut.colorReflectanceF90, environmentBrdf);
+        // For OpenPBR, we use a different specular lobe for metallic materials and then blend based on metalness.
+        // Each lobe takes the unblended F0 and F90 of its own material, so that they are blended only once.
+        let metalEnvironmentReflectance: vec3f = vec3f(reflectivityOut.specularWeight) * getF82Specular(NdotV, clearcoatOut.conductorEnvironmentR0, reflectivityOut.conductorColorF90, reflectivityOut.roughness);
+        let dielectricEnvironmentReflectance = getReflectanceFromBRDFWithEnvLookup(clearcoatOut.dielectricEnvironmentR0, reflectivityOut.dielectricColorF90, environmentBrdf);
         var colorSpecularEnvironmentReflectance: vec3f = mix(dielectricEnvironmentReflectance, metalEnvironmentReflectance, reflectivityOut.metallic);
     #else
         var colorSpecularEnvironmentReflectance = getReflectanceFromBRDFWithEnvLookup(clearcoatOut.specularEnvironmentR0, reflectivityOut.colorReflectanceF90, environmentBrdf);
@@ -31,7 +27,21 @@
     #endif
 #else
     // Jones implementation of a well balanced fast analytical solution.
-    var colorSpecularEnvironmentReflectance: vec3f = getReflectanceFromAnalyticalBRDFLookup_Jones(NdotV, clearcoatOut.specularEnvironmentR0, specularEnvironmentR90, sqrt(microSurface));
+    #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
+        // As with the BRDF lookup, each lobe takes its own F0 and F90, and the metal lobe is the weighted F82 one.
+        // specularEnvironmentR90 is the F90 of the diffuse energy loss, which is 1 for the metal, not its edge tint.
+        let metalEnvironmentReflectance: vec3f = vec3f(reflectivityOut.specularWeight) * getF82Specular(NdotV, clearcoatOut.conductorEnvironmentR0, reflectivityOut.conductorColorF90, reflectivityOut.roughness);
+        var dielectricEnvironmentR90: vec3f = reflectivityOut.dielectricColorF90;
+        #ifdef ALPHAFRESNEL
+            // Alpha Fresnel scales the F90 of the analytical Fresnel, as pbrBlockReflectance0 does for the blended F90, but by
+            // the dielectric lobe's own F0, so that metalness changes this lobe only through the final blend.
+            dielectricEnvironmentR90 *= fresnelGrazingReflectance(reflectivityOut.dielectricReflectanceF0);
+        #endif
+        let dielectricEnvironmentReflectance: vec3f = getReflectanceFromAnalyticalBRDFLookup_Jones(NdotV, clearcoatOut.dielectricEnvironmentR0, dielectricEnvironmentR90, sqrt(microSurface));
+        var colorSpecularEnvironmentReflectance: vec3f = mix(dielectricEnvironmentReflectance, metalEnvironmentReflectance, reflectivityOut.metallic);
+    #else
+        var colorSpecularEnvironmentReflectance: vec3f = getReflectanceFromAnalyticalBRDFLookup_Jones(NdotV, clearcoatOut.specularEnvironmentR0, specularEnvironmentR90, sqrt(microSurface));
+    #endif
     var baseSpecularEnvironmentReflectance: vec3f = getReflectanceFromAnalyticalBRDFLookup_Jones(NdotV, vec3f(reflectanceF0), vec3f(reflectivityOut.reflectanceF90), sqrt(microSurface));
 #endif
 
