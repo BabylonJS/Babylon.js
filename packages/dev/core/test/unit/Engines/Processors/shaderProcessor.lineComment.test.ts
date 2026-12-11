@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { WebGPUShaderProcessorWGSL } from "core/Engines/WebGPU/webgpuShaderProcessorsWGSL.pure";
 
 describe("ShaderProcessor: comments that hold semicolons", () => {
     let engine: NullEngine;
@@ -28,9 +29,14 @@ describe("ShaderProcessor: comments that hold semicolons", () => {
         return result;
     }
 
-    // a WGSL processor that only lowers the uniform declarations
+    // a WGSL processor that only lowers the uniform declarations, found as the production one finds them
     function createProcessor() {
-        return { shaderLanguage: ShaderLanguage.WGSL, uniformRegexp: /uniform\s+(\w+)\s*:/, uniformProcessor: vi.fn(() => "lowered") };
+        return { shaderLanguage: ShaderLanguage.WGSL, uniformRegexp: new WebGPUShaderProcessorWGSL().uniformRegexp, uniformProcessor: vi.fn(() => "lowered") };
+    }
+
+    // the code as the compiler reads it: no comments, no blanks
+    function tokens(code: string): string {
+        return code.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, " ").replace(/\s+/g, "");
     }
 
     beforeEach(() => {
@@ -56,12 +62,38 @@ describe("ShaderProcessor: comments that hold semicolons", () => {
         expect(processor.uniformProcessor).not.toHaveBeenCalled();
     });
 
-    it("splits the statements after a nested WGSL block comment that holds a //", () => {
+    it("splits the statements after a nested WGSL block comment that holds a //, on one line or more", () => {
+        for (const comment of ["/* outer /* inner */ // note; */", "/* outer /* inner */\n// note; */"]) {
+            const processor = createProcessor();
+            const result = processed("#include<test>\nfn foo() {}", processor, { test: comment + " const KEEP_VALUE = 1.0; uniform tint: f32;" });
+            expect(result).toContain("const KEEP_VALUE = 1.0;");
+            expect(result).toContain("lowered");
+            expect(processor.uniformProcessor).toHaveBeenCalledTimes(1);
+            expect(processor.uniformProcessor.mock.calls[0][0]).toBe("uniform tint: f32;");
+        }
+    });
+
+    it("reads a declaration without the comments inside it, and writes the rest out as it is", () => {
         const processor = createProcessor();
-        const result = processed("#include<test>\nfn foo() {}", processor, { test: "/* outer /* inner */ // note; */ const KEEP_VALUE = 1.0; uniform tint: f32;" });
-        expect(result).toContain("const KEEP_VALUE = 1.0;");
+        const kept = "const VALUE = 1.0 /* old syntax: uniform tint:; */ + 2.0;";
+        const result = processed("#include<test>\nfn foo() {}", processor, { test: kept + "\nuniform /* the tint; */ tint: f32;" });
+        expect(result).toContain(kept);
         expect(result).toContain("lowered");
         expect(processor.uniformProcessor).toHaveBeenCalledTimes(1);
+        expect(processor.uniformProcessor.mock.calls[0][0]).toBe("uniform   tint: f32;");
+    });
+
+    it("keeps the semicolon of an empty statement after a comment", () => {
+        for (const comment of ["/* intentionally empty */", "/* intentionally\nempty */ ", "/* one */ /* two */"]) {
+            const result = processed(`void main() {\nif (tint < 0.0)\n${comment};\ncolor = vec4(1.0);\n}`);
+            expect(tokens(result)).toContain("if(tint<0.0);color=vec4(1.0);");
+        }
+    });
+
+    it("keeps a macro whole when a line it goes on to has a comment or a semicolon", () => {
+        const macro = "#define PICK(c) \\\n    /* choose; the color */ \\\n    color = c; alpha = 1.0; \\\n    vec4(c)";
+        const result = processed(macro + "\nvoid main() { gl_FragColor = PICK(1.0); }");
+        expect(result).toContain("#define PICK(c) \\\n/* choose; the color */ \\\ncolor = c; alpha = 1.0; \\\nvec4(c)\n");
     });
 
     // the include defines OMIT_KEEP only if what is in its comment is read

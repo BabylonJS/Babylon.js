@@ -1,8 +1,8 @@
 /** @internal */
 export class ShaderCodeCursor {
     private _lines: string[] = [];
-    private _comments = new Set<number>();
-    private _directives = new Set<number>();
+    // What is read of a line that has comments: the line without them
+    private _codes = new Map<number, string>();
     /** Block comments nest in WGSL, not in GLSL. To be set before the lines */
     nestedBlockComments = false;
     lineIndex: number;
@@ -11,14 +11,9 @@ export class ShaderCodeCursor {
         return this._lines[this.lineIndex];
     }
 
-    /** The current line is all comment: text to write out, not to read */
-    get currentLineIsComment(): boolean {
-        return this._comments.has(this.lineIndex);
-    }
-
-    /** The current line has a "#" out of its comments */
-    get currentLineMayBeDirective(): boolean {
-        return this._directives.has(this.lineIndex);
+    /** What is read of the current line: its code, each comment in it as a space. Empty if the line is all comment */
+    get currentCode(): string {
+        return this._codes.get(this.lineIndex) ?? this._lines[this.lineIndex];
     }
 
     get canRead(): boolean {
@@ -27,13 +22,15 @@ export class ShaderCodeCursor {
 
     set lines(value: string[]) {
         this._lines.length = 0;
-        this._comments.clear();
-        this._directives.clear();
+        this._codes.clear();
         let blockCommentDepth = 0;
+        // The line goes on the directive before it, which ended in a backslash
+        let continued = false;
 
         for (const line of value) {
             // Skip empty lines
             if (!line || line === "\r") {
+                continued = false;
                 continue;
             }
 
@@ -45,9 +42,15 @@ export class ShaderCodeCursor {
                 blockCommentDepth = this._scanComments(line, blockCommentDepth, inComment);
             }
 
-            // Prevent removing line break in macros, and do not split single line comments
-            if (!startsInBlockComment && (line[0] === "#" || line.trim().startsWith("//"))) {
-                this._pushLine(line, line);
+            // A line break ends a macro, so a directive and the lines it goes on to are not split. Nor is a line comment
+            const isDirective = !startsInBlockComment && line[0] === "#";
+            if (continued || isDirective || (!startsInBlockComment && line.trim().startsWith("//"))) {
+                const text = continued ? line.trim() : line;
+                if (text) {
+                    // a directive or a line comment is read as before, what goes on a directive out of its comments
+                    this._pushLine(text, continued && hasComment ? ShaderCodeCursor._Code(line, inComment, 0, line.length).trim() : text);
+                }
+                continued = (continued || isDirective) && line.trimEnd().endsWith("\\");
                 continue;
             }
 
@@ -67,7 +70,7 @@ export class ShaderCodeCursor {
         }
     }
 
-    // Splits a line after each semicolon of its code
+    // Splits a line after each semicolon of its code. A comment before or after a statement goes apart from it; one inside it stays, and is not read
     private _pushStatements(line: string, inComment: boolean[]): void {
         // Parentheses are only counted in this line, so a kept semicolon always goes back on a statement of it
         let parenthesisDepth = 0;
@@ -83,7 +86,6 @@ export class ShaderCodeCursor {
                 continue;
             }
 
-            // What is only comment around the statement goes apart from it
             let first = start;
             while (first < end && (inComment[first] || line[first].trim() === "")) {
                 first++;
@@ -93,27 +95,39 @@ export class ShaderCodeCursor {
                 last--;
             }
 
-            this._pushComment(line.substring(start, first));
             if (first < last) {
-                let code = "";
-                for (let i = first; i < last; i++) {
-                    code += inComment[i] ? "" : line[i];
-                }
+                this._pushComment(line.substring(start, first));
                 lastStatement = this._lines.length;
-                this._pushLine(line.substring(first, last) + char, code);
-            } else if (char === ";" && parenthesisDepth > 0 && lastStatement !== -1) {
-                // An empty statement inside parentheses belongs to a for loop header, as in "for (;;)": keep its semicolon, or the header loses one
-                this._lines[lastStatement] += ";";
+                this._pushLine(line.substring(first, last) + char, ShaderCodeCursor._Code(line, inComment, first, last) + char);
+                this._pushComment(line.substring(last, end));
+                start = end + 1;
+                continue;
             }
-            this._pushComment(line.substring(last, end));
+
+            const text = line.substring(start, end).trim();
+            if (char === ";" && text) {
+                // An empty statement after a comment keeps its semicolon, as in "if (x) /* nothing */;"
+                lastStatement = this._lines.length;
+                this._pushLine(text + char, char);
+            } else {
+                if (char === ";" && parenthesisDepth > 0 && lastStatement !== -1) {
+                    // An empty statement inside parentheses belongs to a for loop header, as in "for (;;)": keep its semicolon, or the header loses one
+                    this._lines[lastStatement] += char;
+                    const code = this._codes.get(lastStatement);
+                    if (code !== undefined) {
+                        this._codes.set(lastStatement, code + char);
+                    }
+                }
+                this._pushComment(text);
+            }
 
             start = end + 1;
         }
     }
 
     private _pushLine(line: string, code: string): void {
-        if (code.includes("#")) {
-            this._directives.add(this._lines.length);
+        if (code !== line) {
+            this._codes.set(this._lines.length, code);
         }
         this._lines.push(line);
     }
@@ -121,9 +135,17 @@ export class ShaderCodeCursor {
     private _pushComment(text: string): void {
         text = text.trim();
         if (text) {
-            this._comments.add(this._lines.length);
-            this._lines.push(text);
+            this._pushLine(text, "");
         }
+    }
+
+    // The text of a line from "from" to "to", each comment in it as a space
+    private static _Code(line: string, inComment: boolean[], from: number, to: number): string {
+        let code = "";
+        for (let i = from; i < to; i++) {
+            code += !inComment[i] ? line[i] : i === from || !inComment[i - 1] ? " " : "";
+        }
+        return code;
     }
 
     // Tells which characters of a line are in a comment, from the depth of block comments it starts at. Returns the one it ends at

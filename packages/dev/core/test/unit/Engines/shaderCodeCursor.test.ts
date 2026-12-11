@@ -30,7 +30,7 @@ describe("ShaderCodeCursor", () => {
 
     it("ignores parentheses in comments", () => {
         expect(cursorLines("for (/* ) */;;) {")).toEqual(["for (;;", "/* ) */", ") {"]);
-        expect(cursorLines("float a = 1.0; /* ( */;; float b = 2.0;")).toEqual(["float a = 1.0;", "/* ( */", "float b = 2.0;"]);
+        expect(cursorLines("float a = 1.0; /* ( */;; float b = 2.0;")).toEqual(["float a = 1.0;", "/* ( */;", "float b = 2.0;"]);
         expect(cursorLines("float a = f(1.0); // (;;")).toEqual(["float a = f(1.0);", "// (;;"]);
     });
 
@@ -63,5 +63,35 @@ describe("ShaderCodeCursor", () => {
 
     it("does not read a line comment inside a block comment", () => {
         expect(cursorLines("/* // */ a = 1; b = 2;")).toEqual(["/* // */", "a = 1;", "b = 2;"]);
+    });
+
+    it("keeps the semicolon of an empty statement after a comment", () => {
+        expect(cursorLines("if (tint < 0.0)\n/* intentionally empty */;\ncolor = vec4(1.0);")).toEqual(["if (tint < 0.0)", "/* intentionally empty */;", "color = vec4(1.0);"]);
+        expect(cursorLines("if (tint < 0.0) /* intentionally\nempty */ ;\ncolor = vec4(1.0);")).toEqual(["if (tint < 0.0)", "/* intentionally", "empty */;", "color = vec4(1.0);"]);
+    });
+
+    it("keeps a directive and the lines it goes on to whole", () => {
+        expect(cursorLines("#define PICK(c) \\\n    /* choose; the color */ \\\n    a = c; b = c; \\\n    vec4(c)\nx = 1; y = 2;")).toEqual([
+            "#define PICK(c) \\",
+            "/* choose; the color */ \\",
+            "a = c; b = c; \\",
+            "vec4(c)",
+            "x = 1;",
+            "y = 2;",
+        ]);
+    });
+
+    it("reads a statement without the comments inside it", () => {
+        const cursor = new ShaderCodeCursor();
+        cursor.lines = ["const VALUE = 1.0 /* uniform tint:; */ + 2.0; // note", "/* #if FOO */"];
+        const read: string[][] = [];
+        for (cursor.lineIndex = 0; cursor.currentLine !== undefined; cursor.lineIndex++) {
+            read.push([cursor.currentLine, cursor.currentCode]);
+        }
+        expect(read).toEqual([
+            ["const VALUE = 1.0 /* uniform tint:; */ + 2.0;", "const VALUE = 1.0   + 2.0;"],
+            ["// note", ""],
+            ["/* #if FOO */", ""],
+        ]);
     });
 });

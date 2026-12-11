@@ -301,9 +301,10 @@ function MoveCursor(cursor: ShaderCodeCursor, rootNode: ShaderCodeNode, preProce
     while (cursor.canRead) {
         cursor.lineIndex++;
         const line = cursor.currentLine;
+        const code = cursor.currentCode;
 
-        if (cursor.currentLineMayBeDirective) {
-            const matches = MoveCursorRegex.exec(line);
+        if (code.indexOf("#") >= 0) {
+            const matches = MoveCursorRegex.exec(code);
 
             if (matches && matches.length) {
                 const keyword = matches[0];
@@ -348,12 +349,14 @@ function MoveCursor(cursor: ShaderCodeCursor, rootNode: ShaderCodeNode, preProce
 
         const newNode = new ShaderCodeNode();
         newNode.line = line;
-        newNode.isComment = cursor.currentLineIsComment;
+        if (code !== line) {
+            newNode.code = code;
+        }
         rootNode.children.push(newNode);
 
         // Detect additional defines
-        if (!newNode.isComment && line[0] === "#" && line[1] === "d") {
-            const split = line.replace(";", "").split(" ");
+        if (code[0] === "#" && code[1] === "d") {
+            const split = code.replace(";", "").split(" ");
             newNode.additionalDefineKey = split[1];
 
             if (split.length === 3) {
