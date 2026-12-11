@@ -171,7 +171,10 @@ export function evaluateOpenPBRMetalSpecularWeightTests(engineName: "webgl2" | "
                         }
                         target.render();
                         const pixel = new Float32Array(4);
-                        await target.readPixels(0, 0, pixel, true, false, targetSize / 2, targetSize / 2, 1, 1);
+                        // A failed read leaves the buffer zeroed, which would pass for a suppressed lobe.
+                        if (!(await target.readPixels(0, 0, pixel, true, false, targetSize / 2, targetSize / 2, 1, 1))) {
+                            throw new Error(`The "${name}" case could not read its pixel at specular weight ${specularWeight}`);
+                        }
                         return Array.from(pixel.slice(0, 3));
                     };
 
