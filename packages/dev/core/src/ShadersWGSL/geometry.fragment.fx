@@ -239,7 +239,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
             #ifdef ALBEDOTEXTURE
                 color = textureSample(albedoSampler, albedoSamplerSampler, input.vAlbedoUV).rgb;
                 #ifdef GAMMAALBEDO
-                    color = toLinearSpaceVec4(color);
+                    color = toLinearSpaceVec3(color);
                 #endif
             #endif
             #ifdef ALBEDOCOLOR
@@ -255,13 +255,18 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                 #ifdef GAMMAREFLECTIVITYTEXTURE
                     reflectivity = vec4f(toLinearSpaceVec3(reflectivity.rgb), reflectivity.a);
                 #endif
+                #ifdef REFLECTIVITY_ALPHA_UNUSED
+                    // The material doesn't read its glossiness from the texture's alpha.
+                    reflectivity = vec4f(reflectivity.rgb, 1.0);
+                #endif
             #else 
                 #ifdef REFLECTIVITYCOLOR
                     reflectivity = vec4f(toLinearSpaceVec3(uniforms.reflectivityColor.xyz), 1.0);
                 #endif
             #endif
-            #ifdef GLOSSINESSS
-                reflectivity = vec4f(reflectivity.rgb, reflectivity.a * glossiness); 
+            #ifdef GLOSSINESS
+                // As the materials clamp their micro-surface.
+                reflectivity = vec4f(reflectivity.rgb, clamp(reflectivity.a * uniforms.glossiness, 0.0, 1.0));
             #endif
         #endif
         fragData[REFLECTIVITY_INDEX] = reflectivity;

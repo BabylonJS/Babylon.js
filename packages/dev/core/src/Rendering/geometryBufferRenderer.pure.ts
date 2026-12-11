@@ -966,6 +966,9 @@ export class GeometryBufferRenderer {
                             if (material.reflectivityTexture.gammaSpace) {
                                 defines.push("#define GAMMAREFLECTIVITYTEXTURE");
                             }
+                            if (!material.useMicroSurfaceFromReflectivityMapAlpha) {
+                                defines.push("#define REFLECTIVITY_ALPHA_UNUSED");
+                            }
                             needUv = true;
                         } else if (material.reflectivityColor) {
                             defines.push("#define REFLECTIVITYCOLOR");

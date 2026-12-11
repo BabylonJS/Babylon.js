@@ -254,14 +254,19 @@ void main() {
                 #ifdef GAMMAREFLECTIVITYTEXTURE
                     reflectivity.rgb = toLinearSpace(reflectivity.rgb);
                 #endif
+                #ifdef REFLECTIVITY_ALPHA_UNUSED
+                    // The material doesn't read its glossiness from the texture's alpha.
+                    reflectivity.a = 1.0;
+                #endif
             #else 
                 #ifdef REFLECTIVITYCOLOR
                     reflectivity.rgb = toLinearSpace(reflectivityColor.xyz);
                     reflectivity.a = 1.0;
                 #endif
             #endif
-            #ifdef GLOSSINESSS
-                reflectivity.a *= glossiness; 
+            #ifdef GLOSSINESS
+                // As the materials clamp their micro-surface.
+                reflectivity.a = clamp(reflectivity.a * glossiness, 0.0, 1.0);
             #endif
         #endif
         WRITE_GEOMETRY_FRAGMENT_OUTPUT(REFLECTIVITY_INDEX, reflectivity);
