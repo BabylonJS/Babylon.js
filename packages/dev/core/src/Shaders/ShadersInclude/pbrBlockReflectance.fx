@@ -33,8 +33,9 @@
         vec3 metalEnvironmentReflectance = reflectivityOut.specularWeight * getF82Specular(NdotV, clearcoatOut.conductorEnvironmentR0, reflectivityOut.conductorColorF90, reflectivityOut.roughness);
         vec3 dielectricEnvironmentR90 = reflectivityOut.dielectricColorF90;
         #ifdef ALPHAFRESNEL
-            // Alpha Fresnel scales the F90 of the analytical Fresnel, as pbrBlockReflectance0 does for the blended F90.
-            dielectricEnvironmentR90 *= reflectance90;
+            // Alpha Fresnel scales the F90 of the analytical Fresnel, as pbrBlockReflectance0 does for the blended F90, but by
+            // the dielectric lobe's own F0, so that metalness changes this lobe only through the final blend.
+            dielectricEnvironmentR90 *= fresnelGrazingReflectance(reflectivityOut.dielectricReflectanceF0);
         #endif
         vec3 dielectricEnvironmentReflectance = getReflectanceFromAnalyticalBRDFLookup_Jones(NdotV, clearcoatOut.dielectricEnvironmentR0, dielectricEnvironmentR90, sqrt(microSurface));
         vec3 colorSpecularEnvironmentReflectance = mix(dielectricEnvironmentReflectance, metalEnvironmentReflectance, reflectivityOut.metallic);

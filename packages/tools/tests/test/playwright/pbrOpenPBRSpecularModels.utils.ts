@@ -125,6 +125,8 @@ async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Prom
             return true;
         };
 
+        // The defines of the effect the last render drew with
+        let lastDefines = "";
         const render = async (material: InstanceType<typeof BABYLON.Material>): Promise<[number, number, number]> => {
             // Render with the shader the current inputs require, not the previous one while it compiles.
             material.allowShaderHotSwapping = false;
@@ -143,6 +145,7 @@ async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Prom
             if (!(await target.readPixels(0, 0, pixel, true, false, (size - 1) / 2, (size - 1) / 2, 1, 1))) {
                 throw new Error(`Could not read the center pixel of ${material.name}`);
             }
+            lastDefines = plane.subMeshes[0].effect?.defines ?? "";
             material.dispose();
             return [pixel[0], pixel[1], pixel[2]];
         };
@@ -156,7 +159,7 @@ async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Prom
             return normal.scale(2 * BABYLON.Vector3.Dot(normal, toCamera)).subtract(toCamera);
         };
 
-        (window as any).pbrSpecularTest = { scene, environment, render, tilt };
+        (window as any).pbrSpecularTest = { scene, environment, render, tilt, lastDefines: () => lastDefines };
     });
     return errors;
 }
@@ -674,13 +677,15 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
      * Without the environment BRDF lookup, the environment reflection falls back to an analytical Fresnel. With the
      * OpenPBR conductor model, the metal lobe there must still be the weighted F82 one: a black metal with a black edge
      * tint and a specular weight of 0 reflects nothing, even at a grazing angle, and a tinted metal reflects as it does
-     * with the lookup, whose metal lobe doesn't use the lookup either. At metalness 0 with alpha Fresnel, which scales the
-     * F90 of the analytical Fresnel for a low F0, the dielectric lobe must reflect as with the glTF conductor model.
+     * with the lookup, whose metal lobe doesn't use the lookup either, including head-on, where NdotV exceeds 1 by an
+     * epsilon. At metalness 0 with alpha Fresnel, which scales the F90 of the analytical Fresnel for a low F0, the
+     * dielectric lobe must reflect as with the glTF conductor model, and metalness must change the reflection only by
+     * blending the two lobes, which leave the result at metalness 0.5 halfway between those at 0 and 1.
      */
     test(`PBR keeps the weighted F82 metal lobe without the environment BRDF lookup (${engineName})`, async ({ page }) => {
         await setUpPageAsync(page, engineName);
         try {
-            const results: Record<string, Pixel> = await page.evaluate(async () => {
+            const { paths, ...results }: Record<string, Pixel> & { paths: boolean[] } = await page.evaluate(async () => {
                 const BABYLON = window.BABYLON;
                 const { scene, environment, render, tilt } = (window as any).pbrSpecularTest;
                 scene.environmentTexture = environment;
@@ -704,36 +709,70 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
                 const black = [0, 0, 0];
                 const base = [0.95, 0.6, 0.3];
                 const tint = [0.2, 0.5, 1];
-                const createAlphaFresnelDielectric = (conductorModel: number) => {
+                const createAlphaFresnelDielectric = (conductorModel: number, legacy: boolean, metallic = 0) => {
                     const material = new BABYLON.PBRMaterial("pbr", scene);
+                    // A black base color leaves no diffuse, while the metal lobe still reflects at grazing angles.
                     material.albedoColor = BABYLON.Color3.Black();
-                    material.metallic = 0;
+                    material.metallic = metallic;
                     material.roughness = 0.3;
                     // A low F0, so alpha Fresnel scales the F90 down to about 0.5.
                     material.metallicF0Factor = 0.5;
                     material.useAlphaFresnel = true;
                     material.brdf.dielectricSpecularModel = BABYLON.Constants.MATERIAL_DIELECTRIC_SPECULAR_MODEL_OPENPBR;
                     material.brdf.conductorSpecularModel = conductorModel;
+                    // Legacy specular energy conservation blends the F0 with the base color rather than with 1.
+                    material.brdf.useLegacySpecularEnergyConservation = legacy;
                     material.brdf.useEnergyConservation = false;
                     material.environmentBRDFTexture = null;
                     return material;
                 };
-                return {
+                const openpbr = BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_OPENPBR;
+                const results: Record<string, Pixel> = {
                     blackWithLookup: await render(create(true, black, black, 0)),
                     blackWithoutLookup: await render(create(false, black, black, 0)),
                     tintedWithLookup: await render(create(true, base, tint, 1)),
                     tintedWithoutLookup: await render(create(false, base, tint, 1)),
-                    alphaFresnelGltf: await render(createAlphaFresnelDielectric(BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_GLTF)),
-                    alphaFresnelOpenPBR: await render(createAlphaFresnelDielectric(BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_OPENPBR)),
                 };
+                for (const legacy of [true, false]) {
+                    const suffix = legacy ? "legacy" : "nonLegacy";
+                    results[`alphaFresnelGltf_${suffix}`] = await render(createAlphaFresnelDielectric(BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_GLTF, legacy));
+                    results[`alphaFresnelOpenPBR_${suffix}`] = await render(createAlphaFresnelDielectric(openpbr, legacy));
+                    results[`alphaFresnelHalfMetal_${suffix}`] = await render(createAlphaFresnelDielectric(openpbr, legacy, 0.5));
+                    results[`alphaFresnelMetal_${suffix}`] = await render(createAlphaFresnelDielectric(openpbr, legacy, 1));
+                }
+                tilt(0);
+                // A white metal with a white edge tint reflects all the light at every angle, which gives the environment's head-on
+                // reflection: the tinted metal must reflect its F0, the base color, times that.
+                const white = [1, 1, 1];
+                results.headOnWhite = await render(create(true, white, white, 1));
+                const usesLookup = () => (window as any).pbrSpecularTest.lastDefines().includes("#define ENVIRONMENTBRDF\n");
+                results.headOnWithLookup = await render(create(true, base, tint, 1));
+                const withLookupUsesLookup = usesLookup();
+                results.headOnWithoutLookup = await render(create(false, base, tint, 1));
+                return { ...results, paths: [withLookupUsesLookup, usesLookup()] };
             });
             const message = JSON.stringify(results);
             expectClose(results.blackWithLookup, [0, 0, 0], 0.0001, `black metal with the lookup: ${message}`);
             expectClose(results.blackWithoutLookup, [0, 0, 0], 0.0001, `black metal without the lookup: ${message}`);
             expect(results.tintedWithoutLookup[0], message).toBeGreaterThan(0.05);
             expectClose(results.tintedWithoutLookup, results.tintedWithLookup, 0.002, `tinted metal: ${message}`);
-            expect(results.alphaFresnelGltf[0], message).toBeGreaterThan(0.01);
-            expectClose(results.alphaFresnelOpenPBR, results.alphaFresnelGltf, 0.002, `alpha Fresnel dielectric: ${message}`);
+            for (const suffix of ["legacy", "nonLegacy"]) {
+                const dielectric = results[`alphaFresnelOpenPBR_${suffix}`];
+                const metal = results[`alphaFresnelMetal_${suffix}`];
+                expect(results[`alphaFresnelGltf_${suffix}`][0], message).toBeGreaterThan(0.01);
+                expectClose(dielectric, results[`alphaFresnelGltf_${suffix}`], 0.002, `alpha Fresnel dielectric, ${suffix}: ${message}`);
+                // The two lobes differ, so the halfway check below can fail.
+                expect(Math.abs(metal[0] - dielectric[0]), `${suffix}: ${message}`).toBeGreaterThan(0.01);
+                const halfway = [0, 1, 2].map((channel) => (dielectric[channel] + metal[channel]) / 2);
+                expectClose(results[`alphaFresnelHalfMetal_${suffix}`], halfway, 0.002, `alpha Fresnel at metalness 0.5, ${suffix}: ${message}`);
+            }
+            // Head-on, where NdotV exceeds 1 and a negative base in the F82 power would be undefined, the metal reflects its F0 with
+            // and without the lookup, each of which the effects used.
+            expect(paths, `the effects with and without the lookup: ${message}`).toEqual([true, false]);
+            expect(results.headOnWhite[0], message).toBeGreaterThan(0.5);
+            const headOnF0 = [0.95, 0.6, 0.3].map((f0, channel) => f0 * results.headOnWhite[channel]);
+            expectClose(results.headOnWithLookup, headOnF0, 0.002, `head-on metal with the lookup: ${message}`);
+            expectClose(results.headOnWithoutLookup, headOnF0, 0.002, `head-on metal without the lookup: ${message}`);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
