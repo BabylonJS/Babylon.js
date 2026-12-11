@@ -31,7 +31,7 @@ test.describe("Playground next workspace", () => {
         await expect(page.getByTestId("playground-next-editor")).toBeVisible();
         await expect(page.getByTestId("playground-next-scene-pane")).toBeVisible();
         await expect(page.getByTestId("playground-next-console-pane")).toBeVisible();
-        await expect(page.getByTestId("playground-next-problems-pane")).toBeAttached();
+        await expect(page.getByTestId("playground-next-problems-pane")).toHaveCount(0);
 
         await expect(page.getByRole("button", { name: "Right side pane options" })).toHaveCount(0);
         await expect(page.getByRole("button", { name: "Scene pane options" })).toHaveCount(0);
@@ -73,6 +73,23 @@ test.describe("Playground next workspace", () => {
         await expect.poll(async () => (await output.boundingBox())!.height).toBeGreaterThan(initialHeight + 60);
     });
 
+    test("keeps only the opted-in Scene mounted while the side pane is collapsed", async ({ page }) => {
+        await OpenWorkspaceAsync(page);
+
+        const scene = page.getByTestId("playground-next-scene-pane");
+        await scene.evaluate((element) => element.setAttribute("data-original-scene", ""));
+        await page.getByRole("button", { name: "Hide Side Pane" }).click();
+
+        await expect(page.locator("[data-original-scene]")).toBeAttached();
+        await expect(scene).toBeHidden();
+        await expect(page.getByTestId("playground-next-console-pane")).toHaveCount(0);
+        await expect(page.getByRole("button", { name: /pane options/i })).toHaveCount(0);
+
+        await page.getByRole("button", { name: "Show Side Pane" }).click();
+        await expect(scene).toBeVisible();
+        await expect(page.getByTestId("playground-next-console-pane")).toBeVisible();
+    });
+
     test("switches Code and Scene on narrow screens without remounting either surface", async ({ page }) => {
         await page.setViewportSize({ width: 320, height: 800 });
         await OpenWorkspaceAsync(page);
@@ -89,7 +106,10 @@ test.describe("Playground next workspace", () => {
             .getByTestId("playground-next-monaco")
             .locator(".monaco-editor")
             .evaluate((editor) => editor.setAttribute("data-original-editor", ""));
-        await page.getByTestId("playground-next-preview-host").evaluate((runner) => runner.setAttribute("data-original-runner", ""));
+        await page.getByRole("button", { name: "Run", exact: true }).click();
+        const runnerFrame = page.getByTestId("playground-next-preview-host").locator("iframe");
+        await expect(runnerFrame).toBeAttached({ timeout: 30_000 });
+        await runnerFrame.evaluate((runner) => runner.setAttribute("data-original-runner", ""));
         const originalEditor = page.locator("[data-original-editor]");
         const originalRunner = page.locator("[data-original-runner]");
 
@@ -110,6 +130,14 @@ test.describe("Playground next workspace", () => {
         await expect(originalEditor).toBeVisible();
         await expect(scene).toBeHidden();
         await expect(originalRunner).toBeAttached();
+
+        await page.setViewportSize({ width: 700, height: 400 });
+        await sceneButton.click();
+        await expect(workspace).toBeHidden();
+        await expect(scene).toBeVisible();
+        await expect(scene).toHaveCSS("width", "700px");
+        await expect(originalRunner).toBeAttached();
+        expect(await page.evaluate(() => document.body.scrollWidth)).toBe(700);
     });
 
     test("keeps Classic to one executable file and supports file actions", async ({ page }) => {
@@ -126,26 +154,48 @@ test.describe("Playground next workspace", () => {
 
         await page.getByRole("button", { name: "File actions" }).click();
         await expect(page.getByRole("menuitem", { name: "Remove file" })).toBeDisabled();
+
+        await page.getByRole("button", { name: "Run", exact: true }).click();
+        await expect(page.getByTestId("playground-next-scene-pane").getByText("Running", { exact: true })).toBeVisible({ timeout: 30_000 });
     });
 
-    test("switches between Console and Problems without detaching either output", async ({ page }) => {
+    test("switches between Console and Problems while restoring service-owned output", async ({ page }) => {
         await OpenWorkspaceAsync(page);
 
         const consolePane = page.getByTestId("playground-next-console-pane");
         const problemsPane = page.getByTestId("playground-next-problems-pane");
         await expect(consolePane).toBeVisible();
-        await expect(problemsPane).toBeAttached();
+        await expect(problemsPane).toHaveCount(0);
 
         const problemsButton = page.getByRole("radio", { name: "Problems" });
         await problemsButton.click();
         await expect(problemsPane).toBeVisible();
         await expect(problemsPane.getByText("No problems detected.")).toBeVisible();
-        await expect(consolePane).toBeAttached();
+        await expect(consolePane).toHaveCount(0);
 
         const consoleButton = page.getByRole("radio", { name: "Console" });
         await consoleButton.click();
         await expect(consolePane).toBeVisible();
-        await expect(problemsPane).toBeAttached();
+        await expect(problemsPane).toHaveCount(0);
+    });
+
+    test("opens Monaco problems in Code view from the narrow Scene", async ({ page }) => {
+        await page.setViewportSize({ width: 390, height: 844 });
+        await OpenWorkspaceAsync(page);
+
+        const editor = page.getByTestId("playground-next-monaco").getByRole("textbox");
+        await editor.press("ControlOrMeta+a");
+        await page.keyboard.insertText("function (");
+        await expect(page.getByRole("tab", { name: /index\.js \(\d+\)/ })).toBeVisible({ timeout: 30_000 });
+
+        await page.getByRole("button", { name: "Scene view" }).click();
+        await page.getByRole("radio", { name: "Problems" }).click();
+        const problem = page.getByTestId("playground-next-problems-pane").locator("button").first();
+        await expect(problem).toBeVisible();
+        await problem.click();
+
+        await expect(page.getByRole("button", { name: "Code view" })).toHaveAttribute("aria-pressed", "true");
+        await expect(page.getByTestId("playground-next-editor")).toBeVisible();
     });
 
     test("keeps the existing command and unsaved-change flows", async ({ page }) => {
@@ -187,6 +237,8 @@ test.describe("Playground next workspace", () => {
         await expect(page.getByRole("button", { name: "Code view" })).toBeInViewport({ ratio: 0.9 });
         await expect(page.getByRole("button", { name: "Scene view" })).toBeInViewport({ ratio: 0.9 });
         await expect(page.getByRole("button", { name: "Run", exact: true })).toBeInViewport({ ratio: 0.9 });
+        await page.getByRole("button", { name: "More actions" }).click();
+        await expect(page.getByRole("menuitem", { name: "Open Classic Playground" })).toBeVisible();
     });
 
     for (const colorScheme of ["light", "dark"] as const) {

@@ -15,6 +15,7 @@ import { type IDocumentService } from "../../src/next/contracts/services";
 type ModelMock = {
     language: string;
     path: string;
+    uri: { path: string };
     value: string;
     change: (() => void) | undefined;
     dispose: ReturnType<typeof vi.fn>;
@@ -52,6 +53,8 @@ const createEditor = vi.fn((_host: HTMLElement, _options: { ariaLabel: string; m
     updateOptions,
 }));
 const registerLanguage = vi.fn();
+let markerChange: ((resources: Array<{ path: string }>) => void) | undefined;
+let markers: Array<{ resource: { path: string }; severity: number; startLineNumber: number; startColumn: number; message: string }> = [];
 
 vi.mock("monaco-editor/editor/editor.main", () => ({}));
 vi.mock("monaco-editor/languages/features/register.all", () => ({
@@ -88,6 +91,7 @@ vi.mock("monaco-editor/editor/editor.api", () => ({
             const model: ModelMock = {
                 language,
                 path: uri.path,
+                uri,
                 value,
                 change: undefined,
                 dispose: vi.fn(),
@@ -109,7 +113,13 @@ vi.mock("monaco-editor/editor/editor.api", () => ({
             model.language = language;
         },
         setTheme: vi.fn(),
+        getModelMarkers: ({ resource }: { resource: { path: string } }) => markers.filter((marker) => marker.resource.path === resource.path),
+        onDidChangeMarkers: (callback: (resources: Array<{ path: string }>) => void) => {
+            markerChange = callback;
+            return { dispose: vi.fn() };
+        },
     },
+    MarkerSeverity: { Error: 8, Warning: 4, Info: 2 },
 }));
 
 type DocumentServiceMock = IDocumentService & {
@@ -170,6 +180,8 @@ function createDocumentService(imports: Readonly<Record<string, string>> = {}): 
 describe("PlaygroundEditorService", () => {
     beforeEach(() => {
         models.length = 0;
+        markers = [];
+        markerChange = undefined;
         typeLibDisposables.length = 0;
         vi.clearAllMocks();
         vi.stubGlobal(
@@ -202,6 +214,27 @@ describe("PlaygroundEditorService", () => {
 
         service.dispose();
         expect(models.every((model) => model.dispose.mock.calls.length === 1)).toBe(true);
+    });
+
+    test("publishes Monaco markers as navigable editor diagnostics", () => {
+        const service = new PlaygroundEditorService(createDocumentService());
+        const observed = vi.fn();
+        service.onDiagnosticsChanged.add(observed);
+        markers = [
+            {
+                resource: models[1].uri,
+                severity: 8,
+                startLineNumber: 3,
+                startColumn: 7,
+                message: "Type mismatch",
+            },
+        ];
+
+        markerChange?.([models[1].uri]);
+
+        expect(service.diagnostics).toEqual([{ file: "helper.ts", line: 3, column: 7, message: "Type mismatch", severity: "error" }]);
+        expect(observed).toHaveBeenCalledOnce();
+        service.dispose();
     });
 
     test("replaces removed models and follows the new document entry", () => {

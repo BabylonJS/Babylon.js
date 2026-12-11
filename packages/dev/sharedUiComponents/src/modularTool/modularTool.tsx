@@ -31,6 +31,7 @@ import {
     List,
     ListItem,
     makeStyles,
+    mergeClasses,
     Spinner,
     tokens,
 } from "@fluentui/react-components";
@@ -54,11 +55,13 @@ const useStyles = makeStyles({
     app: {
         colorScheme: "light dark",
         flexGrow: 1,
-        minWidth: 0,
-        width: "100%",
         display: "flex",
         flexDirection: "column",
         backgroundColor: tokens.colorTransparentBackground,
+    },
+    fitContainer: {
+        minWidth: 0,
+        width: "100%",
     },
     spinner: {
         flexGrow: 1,
@@ -153,6 +156,13 @@ export type ModularToolOptions = {
      * When true, all teaching moments are disabled and will not be shown.
      */
     disableTeachingMoments?: boolean;
+
+    /**
+     * When true, the tool root may shrink to the exact width of its host container.
+     * Defaults to false to preserve tools whose narrow-screen behavior relies on their
+     * existing intrinsic minimum width.
+     */
+    fitContainer?: boolean;
 } & ShellServiceOptions;
 
 /**
@@ -161,7 +171,17 @@ export type ModularToolOptions = {
  * @returns A token that can be used to dispose of the tool.
  */
 export function MakeModularTool(options: ModularToolOptions) {
-    const { namespace, containerElement, serviceDefinitions, themeMode, showThemeSelector = true, extensionFeeds = [], parentContainer, disableTeachingMoments = false } = options;
+    const {
+        namespace,
+        containerElement,
+        serviceDefinitions,
+        themeMode,
+        showThemeSelector = true,
+        extensionFeeds = [],
+        parentContainer,
+        disableTeachingMoments = false,
+        fitContainer = false,
+    } = options;
 
     const teachingMomentsContextValue = { disabled: disableTeachingMoments };
 
@@ -408,7 +428,7 @@ export function MakeModularTool(options: ModularToolOptions) {
         if (!rootComponentService) {
             return (
                 <ReactContextsWrapper contexts={contexts}>
-                    <Theme className={classes.app} targetDocument={targetDocument}>
+                    <Theme className={mergeClasses(classes.app, fitContainer && classes.fitContainer)} targetDocument={targetDocument}>
                         <Spinner className={classes.spinner} />
                     </Theme>
                 </ReactContextsWrapper>
@@ -419,7 +439,7 @@ export function MakeModularTool(options: ModularToolOptions) {
 
             return (
                 <ReactContextsWrapper contexts={contexts}>
-                    <Theme className={classes.app} targetDocument={targetDocument}>
+                    <Theme className={mergeClasses(classes.app, fitContainer && classes.fitContainer)} targetDocument={targetDocument}>
                         <ToastProvider imperativeRef={setToastHandle}>
                             <Dialog open={!!requiredExtensions} modalType="alert">
                                 <DialogSurface>

@@ -558,6 +558,16 @@ const useStyles = makeStyles({
             minWidth: 0,
             minHeight: 0,
         },
+        [CompactHorizontalQuery]: {
+            "> *": {
+                width: `var(${ShellPaneWidthOverrideCssVar}, auto)`,
+            },
+        },
+        [ShortLandscapeQuery]: {
+            "> *": {
+                width: `var(${ShellPaneWidthOverrideCssVar}, auto)`,
+            },
+        },
         [StackedLayoutQuery]: {
             flexDirection: "column",
             width: "100%",
@@ -592,9 +602,11 @@ const useStyles = makeStyles({
             minHeight: 0,
         },
         [CompactHorizontalQuery]: {
+            width: `var(${ShellPaneWidthOverrideCssVar}, auto)`,
             maxWidth: `var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar}))`,
         },
         [ShortLandscapeQuery]: {
+            width: `var(${ShellPaneWidthOverrideCssVar}, auto)`,
             maxWidth: `var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar}))`,
         },
         [StackedLayoutQuery]: {
@@ -1090,6 +1102,8 @@ function usePane(
     const topPanes = useMemo(() => currentSidePanes.filter((entry) => entry.verticalLocation === "top"), [currentSidePanes]);
     const bottomPanes = useMemo(() => currentSidePanes.filter((entry) => entry.verticalLocation === "bottom"), [currentSidePanes]);
     const allowUndock = _CanUndockSidePaneContainer(currentSidePanes);
+    const allowUndockRef = useRef(allowUndock);
+    allowUndockRef.current = allowUndock;
 
     const getValidDockOperations = useCallback(
         (verticalLocation: VerticalLocation) => {
@@ -1155,7 +1169,7 @@ function usePane(
         (undocked: boolean) => {
             if (!undocked) {
                 childWindow.current?.close();
-            } else if (allowUndock) {
+            } else if (allowUndockRef.current) {
                 const paneContainer = paneContainerRef.current;
                 if (!paneContainer) {
                     // It shouldn't be possible to get here and have this ref be null, but just in case,
@@ -1180,7 +1194,7 @@ function usePane(
                 }
             }
         },
-        [allowUndock, childWindow, location]
+        [childWindow, location]
     );
 
     const expandCollapseButton = useMemo(() => {
@@ -1410,34 +1424,41 @@ function usePane(
         return (
             <>
                 {/* If toolbar mode is "compact" then the top toolbar is embedded at the top of the pane. */}
-                {toolbarMode === "compact" && (topPanes.length > 1 || topBarItems.length > 0 || (!isChildWindowOpen && (topPanes.length > 0 || bottomPanes.length > 0))) && (
-                    <>
-                        <div className={classes.barDiv}>
-                            {/* The tablist gets merged in with the toolbar. */}
-                            {!isChildWindowOpen && location === "left" && expandCollapseButton}
-                            {topPaneTabList}
-                            <Toolbar location="top" components={topBarItems} />
-                            {!isChildWindowOpen && location === "right" && expandCollapseButton}
-                        </div>
-                    </>
-                )}
+                {!collapsed &&
+                    toolbarMode === "compact" &&
+                    (topPanes.length > 1 || topBarItems.length > 0 || (!isChildWindowOpen && (topPanes.length > 0 || bottomPanes.length > 0))) && (
+                        <>
+                            <div className={classes.barDiv}>
+                                {/* The tablist gets merged in with the toolbar. */}
+                                {!isChildWindowOpen && location === "left" && expandCollapseButton}
+                                {topPaneTabList}
+                                <Toolbar location="top" components={topBarItems} />
+                                {!isChildWindowOpen && location === "right" && expandCollapseButton}
+                            </div>
+                        </>
+                    )}
 
                 {/* Render the top pane content. */}
-                {topPanes.length > 0 && (
+                {topPanes.length > 0 && (!collapsed || topPanes.some((pane) => pane.keepMounted)) && (
                     <div className={mergeClasses(classes.paneContent, bottomPanes.length > 0 && classes.splitPaneSection)}>
                         {topSelectedTab && (
                             <>
-                                <PaneHeader
-                                    id={topSelectedTab.key}
-                                    title={topSelectedTab.title}
-                                    icon={topPanes.length > 1 ? undefined : topSelectedTab.icon}
-                                    dockOptions={topSelectedTab.allowDocking === false ? new Map() : validTopDockOptions}
-                                />
+                                {!collapsed && (
+                                    <PaneHeader
+                                        id={topSelectedTab.key}
+                                        title={topSelectedTab.title}
+                                        icon={topPanes.length > 1 ? undefined : topSelectedTab.icon}
+                                        dockOptions={topSelectedTab.allowDocking === false ? new Map() : validTopDockOptions}
+                                    />
+                                )}
                                 {/* Render all panes to retain their state even when they are not selected, but only display the selected pane. */}
                                 {topPanes
-                                    .filter((pane) => pane.key === topSelectedTab.key || pane.keepMounted)
+                                    .filter((pane) => pane.keepMounted || (!collapsed && pane.key === topSelectedTab.key))
                                     .map((pane) => (
-                                        <div key={pane.key} className={mergeClasses(classes.paneContent, pane.key !== topSelectedTab.key ? classes.unselectedPane : undefined)}>
+                                        <div
+                                            key={pane.key}
+                                            className={mergeClasses(classes.paneContent, collapsed || pane.key !== topSelectedTab.key ? classes.unselectedPane : undefined)}
+                                        >
                                             <ErrorBoundary name={pane.title}>
                                                 <pane.content />
                                             </ErrorBoundary>
@@ -1449,7 +1470,7 @@ function usePane(
                 )}
 
                 {/* If we have both top and bottom panes, show a divider. This divider is also the resizer for the bottom pane. */}
-                {topPanes.length > 0 && bottomPanes.length > 0 && (
+                {!collapsed && topPanes.length > 0 && bottomPanes.length > 0 && (
                     <>
                         <Divider ref={paneVerticalResizeHandleRef} tabIndex={0} aria-label="Resize side pane height" className={classes.paneDivider} />
                         <Divider aria-hidden="true" className={classes.paneStaticDivider} />
@@ -1457,14 +1478,14 @@ function usePane(
                 )}
 
                 {/* Render the bottom pane tablist. */}
-                {bottomPanes.length > 1 && (
+                {!collapsed && bottomPanes.length > 1 && (
                     <>
                         <div className={classes.barDiv}>{bottomPaneTabList}</div>
                     </>
                 )}
 
                 {/* Render the bottom pane content. This is the element that can be resized vertically. */}
-                {bottomPanes.length > 0 && (
+                {bottomPanes.length > 0 && (!collapsed || bottomPanes.some((pane) => pane.keepMounted)) && (
                     <div
                         ref={composedVerticalElementRef}
                         className={mergeClasses(classes.paneContent, classes.bottomPaneResizable, topPanes.length > 0 && classes.splitPaneSection)}
@@ -1472,17 +1493,22 @@ function usePane(
                     >
                         {bottomSelectedTab && (
                             <>
-                                <PaneHeader
-                                    id={bottomSelectedTab.key}
-                                    title={bottomSelectedTab.title}
-                                    icon={bottomPanes.length > 1 ? undefined : bottomSelectedTab.icon}
-                                    dockOptions={bottomSelectedTab.allowDocking === false ? new Map() : validBottomDockOptions}
-                                />
+                                {!collapsed && (
+                                    <PaneHeader
+                                        id={bottomSelectedTab.key}
+                                        title={bottomSelectedTab.title}
+                                        icon={bottomPanes.length > 1 ? undefined : bottomSelectedTab.icon}
+                                        dockOptions={bottomSelectedTab.allowDocking === false ? new Map() : validBottomDockOptions}
+                                    />
+                                )}
                                 {/* Render all panes to retain their state even when they are not selected, but only display the selected pane. */}
                                 {bottomPanes
-                                    .filter((pane) => pane.key === bottomSelectedTab.key || pane.keepMounted)
+                                    .filter((pane) => pane.keepMounted || (!collapsed && pane.key === bottomSelectedTab.key))
                                     .map((pane) => (
-                                        <div key={pane.key} className={mergeClasses(classes.paneContent, pane.key !== bottomSelectedTab.key ? classes.unselectedPane : undefined)}>
+                                        <div
+                                            key={pane.key}
+                                            className={mergeClasses(classes.paneContent, collapsed || pane.key !== bottomSelectedTab.key ? classes.unselectedPane : undefined)}
+                                        >
                                             <ErrorBoundary name={pane.title}>
                                                 <pane.content />
                                             </ErrorBoundary>
@@ -1494,7 +1520,7 @@ function usePane(
                 )}
 
                 {/* If toolbar mode is "compact" then the bottom toolbar is embedded at the bottom of the pane. */}
-                {toolbarMode === "compact" && bottomBarItems.length > 0 && (
+                {!collapsed && toolbarMode === "compact" && bottomBarItems.length > 0 && (
                     <>
                         <div className={classes.barDiv}>
                             <Toolbar location="bottom" components={bottomBarItems} />

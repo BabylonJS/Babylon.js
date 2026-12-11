@@ -14,6 +14,7 @@ type RuntimeOutputPaneProps = {
     runService: IRunService;
     actions: WorkspaceActions;
     mode: "console" | "problems";
+    revealDiagnostic(file: string, line: number, column: number): void;
 };
 
 const useStyles = makeStyles({
@@ -110,11 +111,11 @@ const DiagnosticIcon: FunctionComponent<{ diagnostic: IEditorDiagnostic }> = (pr
  * @returns A keep-mounted shell pane.
  */
 export const RuntimeOutputPane: FunctionComponent<RuntimeOutputPaneProps> = (props) => {
-    const { actions, editorService, runService, mode } = props;
+    const { actions, editorService, runService, mode, revealDiagnostic } = props;
     const classes = useStyles();
     const consoleEntries = useObservableState(
         useCallback(() => runService.console, [runService]),
-        runService.onChanged
+        runService.onConsoleChanged
     );
     const editorDiagnostics = useObservableState(
         useCallback(() => editorService.diagnostics, [editorService]),
@@ -123,7 +124,7 @@ export const RuntimeOutputPane: FunctionComponent<RuntimeOutputPaneProps> = (pro
     const runErrors = useObservableState(
         useCallback(() => [...actions.preparationErrors, ...runService.errors], [actions, runService]),
         actions.onChanged,
-        runService.onChanged
+        runService.onErrorsChanged
     );
     const problemCount = editorDiagnostics.length + runErrors.length;
 
@@ -160,7 +161,7 @@ export const RuntimeOutputPane: FunctionComponent<RuntimeOutputPaneProps> = (pro
                                 key={`${diagnostic.file}:${diagnostic.line}:${diagnostic.column}:${index}`}
                                 className={classes.row}
                                 type="button"
-                                onClick={() => editorService.reveal(diagnostic.file, diagnostic.line, diagnostic.column)}
+                                onClick={() => revealDiagnostic(diagnostic.file, diagnostic.line, diagnostic.column)}
                             >
                                 <DiagnosticIcon diagnostic={diagnostic} />
                                 <div className={classes.details}>

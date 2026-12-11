@@ -48,6 +48,29 @@ const CompactActionsMediaQuery = "@media (max-width: 900px)";
 const CompactIdentityMediaQuery = "@media (max-width: 430px)";
 const CurrentPlaygroundUrl = import.meta.env.DEV ? `${location.protocol}//${location.hostname}:${import.meta.env.PLAYGROUND_LEGACY_PORT}/` : "../index.html";
 
+function useCurrentPlaygroundDestination(documentService: IDocumentService) {
+    const savedHash = useObservableState(() => {
+        const { origin } = documentService;
+        return origin.kind === "snippet" && origin.legacyFormat ? `#${origin.id}#${origin.revision}` : "";
+    }, documentService.onChanged);
+    const snapshot = /(?:^\?|&)snapshot=([^&]*)/.exec(location.search)?.[1];
+    // Classic splits the raw query and inserts the ref as a replacement string in a CDN URL.
+    const snapshotQuery = snapshot ? `?snapshot=${snapshot.replace(/%(?![\da-f]{2})|[=$&#?\\]/gi, encodeURIComponent)}` : "";
+    return {
+        url: `${CurrentPlaygroundUrl}${snapshotQuery}${savedHash}`,
+        target: savedHash ? "new" : "current",
+        title: savedHash ? "Open the saved revision in a new tab (local edits stay in the preview)" : "Open the current Playground",
+    } as const;
+}
+
+function OpenCurrentPlayground(url: string, target: "new" | "current"): void {
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = target === "new" ? "_blank" : "_self";
+    link.rel = "noopener";
+    link.click();
+}
+
 const useStyles = makeStyles({
     identity: {
         display: "flex",
@@ -151,24 +174,11 @@ export const WorkspaceIdentity: FunctionComponent<WorkspaceIdentityProps> = (pro
  */
 export const CurrentPlaygroundLink: FunctionComponent<WorkspaceIdentityProps> = (props) => {
     const { documentService } = props;
-    const savedHash = useObservableState(() => {
-        const { origin } = documentService;
-        return origin.kind === "snippet" && origin.legacyFormat ? `#${origin.id}#${origin.revision}` : "";
-    }, documentService.onChanged);
-    const snapshot = /(?:^\?|&)snapshot=([^&]*)/.exec(location.search)?.[1];
-    // Classic splits the raw query and inserts the ref as a replacement string in a CDN URL.
-    const snapshotQuery = snapshot ? `?snapshot=${snapshot.replace(/%(?![\da-f]{2})|[=$&#?\\]/gi, encodeURIComponent)}` : "";
-
+    const destination = useCurrentPlaygroundDestination(documentService);
     const classes = useStyles();
     return (
         <div className={classes.classicLink}>
-            <Link
-                url={`${CurrentPlaygroundUrl}${snapshotQuery}${savedHash}`}
-                target={savedHash ? "new" : "current"}
-                size="small"
-                value="Classic"
-                title={savedHash ? "Open the saved revision in a new tab (local edits stay in the preview)" : "Open the current Playground"}
-            />
+            <Link url={destination.url} target={destination.target} size="small" value="Classic" title={destination.title} />
         </div>
     );
 };
@@ -204,6 +214,7 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
     const [confirmNew, setConfirmNew] = useState(false);
     const [opening, setOpening] = useState<"clean" | "kept" | "unpersisted">();
     const [reference, setReference] = useState("");
+    const classicDestination = useCurrentPlaygroundDestination(documentService);
 
     const requestOpen = () => {
         setReference("");
@@ -268,6 +279,9 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                             </MenuItem>
                             <MenuItem icon={<ShareRegular />} disabled={!canShare} onClick={actions.shareAsync}>
                                 Share
+                            </MenuItem>
+                            <MenuItem icon={<OpenRegular />} onClick={() => OpenCurrentPlayground(classicDestination.url, classicDestination.target)}>
+                                Open Classic Playground
                             </MenuItem>
                         </MenuList>
                     </MenuPopover>

@@ -261,6 +261,8 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
     produces: [RunServiceIdentity],
     factory: () => {
         const onChanged = new Observable<void>();
+        const onConsoleChanged = new Observable<void>();
+        const onErrorsChanged = new Observable<void>();
         let state: RunState = "idle";
         let errors: IRunError[] = [];
         let console: IConsoleEntry[] = [];
@@ -292,6 +294,8 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
                 return backend;
             },
             onChanged,
+            onConsoleChanged,
+            onErrorsChanged,
             attach: (container) => {
                 const placeholder = container.ownerDocument.createElement("div");
                 placeholder.dataset.testid = "playground-next-mock-runner";
@@ -300,8 +304,10 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
             },
             runAsync: async (snapshot) => {
                 errors = [];
+                onErrorsChanged.notifyObservers();
                 // Console history covers the latest run only.
                 console = [{ id: nextConsoleId++, level: "info", text: `Mock run of ${snapshot.entry}`, timestamp: Date.now() }];
+                onConsoleChanged.notifyObservers();
                 setState("preparing");
                 // Generic ESM entries own rendering, so no backend is reported for them.
                 setState("running", snapshot.runtime === "esm-module" ? undefined : snapshot.backend === "auto" ? "webgl2" : snapshot.backend);
@@ -309,10 +315,14 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
             stopAsync: async () => setState("stopped"),
             clearConsole: () => {
                 console = [];
-                onChanged.notifyObservers();
+                onConsoleChanged.notifyObservers();
             },
             setInspectorVisibleAsync: async () => {},
-            dispose: () => onChanged.clear(),
+            dispose: () => {
+                onChanged.clear();
+                onConsoleChanged.clear();
+                onErrorsChanged.clear();
+            },
         } satisfies IRunService & IDisposable;
     },
 };

@@ -93,8 +93,16 @@ export const MakeWorkspaceServiceDefinition = (
 
         const workspaceContent: FunctionComponent = () => <Workspace editorService={editorService} controller={controller} />;
         const sceneContent: FunctionComponent = () => <ScenePane actions={actions} runService={runService} toastService={toastService} />;
-        const consoleContent: FunctionComponent = () => <RuntimeOutputPane actions={actions} editorService={editorService} runService={runService} mode="console" />;
-        const problemsContent: FunctionComponent = () => <RuntimeOutputPane actions={actions} editorService={editorService} runService={runService} mode="problems" />;
+        const revealDiagnostic = (file: string, line: number, column: number) => {
+            controller.setNarrowView("code");
+            editorService.reveal(file, line, column);
+        };
+        const consoleContent: FunctionComponent = () => (
+            <RuntimeOutputPane actions={actions} editorService={editorService} runService={runService} mode="console" revealDiagnostic={revealDiagnostic} />
+        );
+        const problemsContent: FunctionComponent = () => (
+            <RuntimeOutputPane actions={actions} editorService={editorService} runService={runService} mode="problems" revealDiagnostic={revealDiagnostic} />
+        );
         const statusContent: FunctionComponent = () => <WorkspaceStatus actions={actions} documentService={documentService} runService={runService} />;
         const identityContent: FunctionComponent = () => <WorkspaceIdentity documentService={documentService} />;
         const currentPlaygroundContent: FunctionComponent = () => <CurrentPlaygroundLink documentService={documentService} />;
@@ -128,7 +136,6 @@ export const MakeWorkspaceServiceDefinition = (
                 verticalLocation: "bottom",
                 order: -100,
                 teachingMoment: false,
-                keepMounted: true,
             }),
             shellService.addSidePane({
                 key: "PlaygroundProblems",
@@ -139,7 +146,6 @@ export const MakeWorkspaceServiceDefinition = (
                 verticalLocation: "bottom",
                 order: -90,
                 teachingMoment: false,
-                keepMounted: true,
             }),
             shellService.addToolbarItem({
                 key: "CurrentPlayground",

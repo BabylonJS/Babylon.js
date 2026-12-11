@@ -19,6 +19,7 @@ RootElement.style.containerType = "size";
 MakeModularTool({
     namespace: "Playground",
     containerElement: RootElement,
+    fitContainer: true,
     serviceDefinitions: [
         DocumentServiceDefinition,
         EditorServiceDefinition,

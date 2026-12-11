@@ -174,7 +174,7 @@ export const ScenePane: FunctionComponent<ScenePaneProps> = (props) => {
                 <div className={classes.status}>
                     <div className={classes.state}>
                         <div className={mergeClasses(classes.stateDot, runState === "running" && classes.runningDot, runState === "failed" && classes.failedDot)} aria-hidden />
-                        <Caption1 aria-live="polite">
+                        <Caption1>
                             {runState === "preparing"
                                 ? "Preparing"
                                 : runState === "running"

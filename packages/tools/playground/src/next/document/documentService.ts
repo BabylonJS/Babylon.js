@@ -45,6 +45,22 @@ function ValidateFilePath(path: string): string {
     return normalized;
 }
 
+function IsExecutableFile(path: string): boolean {
+    const lower = path.toLowerCase();
+    return !/\.d\.[cm]?ts$/.test(lower) && /\.(?:[cm]?[jt]s|[jt]sx)$/.test(lower);
+}
+
+function SelectEntry(files: Readonly<Record<string, string>>, preferred?: string): string {
+    if (preferred && Object.prototype.hasOwnProperty.call(files, preferred) && IsExecutableFile(preferred)) {
+        return preferred;
+    }
+    const entry = Object.keys(files).find(IsExecutableFile);
+    if (!entry) {
+        throw new Error("A Playground document must contain at least one executable JavaScript or TypeScript file.");
+    }
+    return entry;
+}
+
 function LegacyBackend(engine: string | undefined): BackendPreference {
     switch (engine) {
         case "WebGL":
@@ -391,7 +407,9 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                 throw new Error(`The file "${normalized}" already exists.`);
             }
             const files = Object.fromEntries(Object.entries(document.files).map(([file, content]) => [file === path ? normalized : file, content]));
-            document = { ...document, entry: document.entry === path ? normalized : document.entry, files };
+            const renamedEntry = document.entry === path ? normalized : document.entry;
+            const entry = SelectEntry(files, renamedEntry);
+            document = { ...document, entry, files };
             trackFile(path);
             trackFile(normalized);
             markEdited();
@@ -404,7 +422,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                 throw new Error("A Playground document must contain at least one file.");
             }
             const files = Object.fromEntries(Object.entries(document.files).filter(([file]) => file !== path));
-            const entry = document.entry === path ? Object.keys(files)[0]! : document.entry;
+            const entry = SelectEntry(files, document.entry === path ? undefined : document.entry);
             document = { ...document, entry, files };
             trackFile(path);
             markEdited();

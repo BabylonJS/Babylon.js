@@ -29,6 +29,7 @@ describe("Playground preview document service", () => {
         const service = CreateDocumentService();
 
         service.addFile("helpers/math.js", "export const value = 1;");
+        service.addFile("types.d.ts", "export declare const value: number;");
         service.renameFile("index.js", "scene.js");
 
         expect(service.document.entry).toBe("scene.js");
@@ -36,8 +37,22 @@ describe("Playground preview document service", () => {
 
         service.removeFile("scene.js");
         expect(service.document.entry).toBe("helpers/math.js");
-        expect(service.document.files).toEqual({ "helpers/math.js": "export const value = 1;" });
-        expect(() => service.removeFile("helpers/math.js")).toThrow("at least one file");
+        expect(service.document.files).toEqual({ "helpers/math.js": "export const value = 1;", "types.d.ts": "export declare const value: number;" });
+        expect(() => service.removeFile("helpers/math.js")).toThrow("executable");
+        service.dispose();
+    });
+
+    it("never replaces the entry with a declaration file", () => {
+        const service = CreateDocumentService();
+        service.addFile("types.d.ts", "export declare const value: number;");
+        service.addFile("scene.ts", "export const value = 1;");
+
+        service.removeFile("index.js");
+        expect(service.document.entry).toBe("scene.ts");
+
+        expect(() => service.renameFile("scene.ts", "renamed.d.ts")).toThrow("executable");
+        expect(service.document.entry).toBe("scene.ts");
+        expect(service.document.files).toHaveProperty("scene.ts");
         service.dispose();
     });
 
