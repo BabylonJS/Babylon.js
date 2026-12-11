@@ -50,6 +50,12 @@ type ControllerData = {
     hoverInteraction: boolean;
     grabInteraction: boolean;
     downTriggered: boolean;
+    // the exact simulated press token currently held by this controller, so a later pointer-id reuse is not canceled
+    activePress?: Nullable<object>;
+    // true while this near controller has disabled matching far pointer selection
+    disabledFarSelection?: boolean;
+    // set while the pointer's last move was over something (see _moveOffEverything)
+    hovering?: boolean;
     // event support
     eventListeners?: { [event in XREventType]?: (event: XRInputSourceEvent) => void };
     pickedPointVisualCue: AbstractMesh;
@@ -150,8 +156,6 @@ const LocalTempVectors = [new Vector3(), new Vector3(), new Vector3(), new Vecto
  * A module that will enable near interaction near interaction for hands and motion controllers of XR Input Sources
  */
 export class WebXRNearInteraction extends WebXRAbstractFeature {
-    private static _IdCounter = 200;
-
     private _tmpRay: Ray = new Ray(new Vector3(), new Vector3());
 
     private _attachController = (xrController: WebXRInputSource) => {
@@ -178,7 +182,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             nearInteraction: false,
             grabInteraction: false,
             downTriggered: false,
-            id: WebXRNearInteraction._IdCounter++,
+            id: this._xrSessionManager._allocatePointerId(),
             pickedPointVisualCue: selectionMesh,
         };
 
@@ -223,6 +227,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
     private _controllers: {
         [controllerUniqueId: string]: ControllerData;
     } = {};
+    private _retiringControllersByPointerId = new Map<number, WebXRInputSource>();
     private _scene: Scene;
 
     private _attachedController: string;
@@ -291,7 +296,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         this._addNewAttachObserver(this._options.xrInput.onControllerAddedObservable, this._attachController);
         this._addNewAttachObserver(this._options.xrInput.onControllerRemovedObservable, (controller) => {
             // REMOVE the controller
-            this._detachController(controller.uniqueId);
+            this._detachControllers([controller.uniqueId]);
         });
 
         this._scene.constantlyUpdateMeshUnderPointer = true;
@@ -309,10 +314,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             return false;
         }
 
-        const keys = Object.keys(this._controllers);
-        for (const controllerId of keys) {
-            this._detachController(controllerId);
-        }
+        this._detachControllers(Object.keys(this._controllers));
 
         return true;
     }
@@ -345,7 +347,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 return this._controllers[keys[i]].xrController || null;
             }
         }
-        return null;
+        return this._retiringControllersByPointerId.get(id) || null;
     }
 
     /**
@@ -473,6 +475,10 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         for (const id of keys) {
             // only do this for the selected pointer
             const controllerData = this._controllers[id];
+            if (!controllerData) {
+                // Detached during this frame, by an observer of a far press that an earlier controller's handoff ended
+                continue;
+            }
             const handData = controllerData.xrController?.inputSource.hand;
             // If near interaction is not enabled/available for this controller, skip it
             if (
@@ -606,14 +612,20 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                     controllerData.pickedPointVisualCue.isVisible = !this.alwaysHideSelectionMesh;
 
                     if (this._farInteractionFeature && this._farInteractionFeature.attached) {
-                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, true);
+                        controllerData.disabledFarSelection = true;
+                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, true, controllerData.xrController);
+                        if (this._controllers[id] !== controllerData) {
+                            // An observer of the far press this ended detached the controller (or this feature)
+                            continue;
+                        }
                     }
                 } else {
                     controllerData.meshUnderPointer = null;
                     controllerData.pickedPointVisualCue.isVisible = false;
 
                     if (this._farInteractionFeature && this._farInteractionFeature.attached) {
-                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, false);
+                        controllerData.disabledFarSelection = false;
+                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, false, controllerData.xrController);
                     }
                 }
             }
@@ -675,27 +687,36 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 !controllerData.xrController ||
                 (!controllerData.xrController.inputSource.hand && (!this._options.nearInteractionControllerMode || !controllerData.xrController.inputSource.gamepad))
             ) {
+                this._moveOffEverything(controllerData);
                 return;
             }
             if (controllerData.pick) {
                 controllerData.pick.ray = controllerData.grabRay;
             }
 
+            let moved = false;
             if (controllerData.pick && this._isControllerReadyForNearInteraction(controllerData.id)) {
+                moved = true;
+                controllerData.hovering = !!controllerData.pick.hit;
                 this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
             }
 
             // Near pick pointer event
             if (controllerData.nearInteraction && controllerData.pick && controllerData.pick.hit) {
                 if (!controllerData.nearInteractionTargetMesh) {
-                    this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                    controllerData.activePress = this._pointerDown(controllerData.pick, pointerEventInit);
                     controllerData.nearInteractionTargetMesh = controllerData.meshUnderPointer;
                     controllerData.downTriggered = true;
                 }
             } else if (controllerData.nearInteractionTargetMesh && controllerData.stalePick) {
+                controllerData.activePress = null;
                 this._scene.simulatePointerUp(controllerData.stalePick, pointerEventInit);
                 controllerData.downTriggered = false;
                 controllerData.nearInteractionTargetMesh = null;
+            }
+            if (!moved) {
+                // No longer near anything, or far selection has the pointer again
+                this._moveOffEverything(controllerData);
             }
         });
 
@@ -710,9 +731,10 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 if (pressed && controllerData.pick && controllerData.meshUnderPointer && this._nearGrabPredicate(controllerData.meshUnderPointer)) {
                     controllerData.grabInteraction = true;
                     controllerData.pickedPointVisualCue.isVisible = false;
-                    this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                    controllerData.activePress = this._pointerDown(controllerData.pick, pointerEventInit);
                     controllerData.downTriggered = true;
                 } else if (!pressed && controllerData.pick && controllerData.grabInteraction) {
+                    controllerData.activePress = null;
                     this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
                     controllerData.downTriggered = false;
                     controllerData.grabInteraction = false;
@@ -763,7 +785,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 ) {
                     controllerData.grabInteraction = true;
                     controllerData.pickedPointVisualCue.isVisible = false;
-                    this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                    controllerData.activePress = this._pointerDown(controllerData.pick, pointerEventInit);
                     controllerData.downTriggered = true;
                 }
             };
@@ -775,6 +797,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                     controllerData.pick &&
                     this._isControllerReadyForNearInteraction(controllerData.id)
                 ) {
+                    controllerData.activePress = null;
                     this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
                     controllerData.grabInteraction = false;
                     controllerData.pickedPointVisualCue.isVisible = !this.alwaysHideSelectionMesh;
@@ -792,10 +815,78 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         }
     }
 
-    private _detachController(xrControllerUniqueId: string) {
+    /**
+     * Delivers a pointer down that belongs to the session (see InputManager._simulatePointerDown): if the session ends while
+     * the press is held, its cleanup cancels the press, even if a pre-pointer observer (e.g. a GUI control) consumed the down.
+     * @param pick the pick of the pointer down
+     * @param pointerEventInit the pointer's id and type
+     * @returns the press token for this simulated down
+     */
+    private _pointerDown(pick: PickingInfo, pointerEventInit: PointerEventInit): object {
+        return this._scene._inputManager._simulatePointerDown(pick, pointerEventInit, this._xrSessionManager);
+    }
+
+    /**
+     * Ends the hover of a pointer whose last move was over something, when this feature stops moving it: far selection or
+     * another controller has the input, or the fingertip left. Every hover owner (the scene, utility layers, GUI) hears that
+     * the pointer left (Pointer Events: pointerout) directly, with no pick (see InputManager._simulatePointerOut).
+     * @param controllerData the controller
+     */
+    private _moveOffEverything(controllerData: ControllerData) {
+        if (!controllerData.hovering) {
+            return;
+        }
+        controllerData.hovering = false;
+        this._scene._inputManager._simulatePointerOut(controllerData.id);
+    }
+
+    /**
+     * Detaches controllers. First every controller's bookkeeping (observers, listeners, map entry) is retired, with no
+     * application code running. Then each controller's meshes are disposed and its held press is released, each step even if
+     * a listener of an earlier one throws (e.g. a scene onMeshRemovedObservable listener, or an observer of a pointer up). The
+     * first error surfaces once all are done.
+     * @param xrControllerUniqueIds the controllers' ids
+     */
+    private _detachControllers(xrControllerUniqueIds: string[]) {
+        const detached: ControllerData[] = [];
+        for (const xrControllerUniqueId of xrControllerUniqueIds) {
+            const controllerData = this._tearDownController(xrControllerUniqueId);
+            if (controllerData) {
+                detached.push(controllerData);
+            }
+        }
+        let failure: Nullable<{ error: unknown }> = null;
+        for (const controllerData of detached) {
+            try {
+                controllerData.touchCollisionMesh.dispose();
+            } catch (error) {
+                failure ||= { error };
+            }
+            try {
+                controllerData.pickedPointVisualCue.dispose();
+            } catch (error) {
+                failure ||= { error };
+            }
+            try {
+                this._releaseDetachedPress(controllerData);
+            } catch (error) {
+                failure ||= { error };
+            }
+        }
+        if (failure) {
+            throw failure.error;
+        }
+    }
+
+    /**
+     * Retires a controller's bookkeeping: its observers, listeners and map entry. Runs no application code.
+     * @param xrControllerUniqueId the controller's id
+     * @returns the controller, if there was one
+     */
+    private _tearDownController(xrControllerUniqueId: string): Nullable<ControllerData> {
         const controllerData = this._controllers[xrControllerUniqueId];
         if (!controllerData) {
-            return;
+            return null;
         }
         if (controllerData.squeezeComponent) {
             if (controllerData.onSqueezeButtonChangedObserver) {
@@ -819,24 +910,15 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 }
             }
         }
-        controllerData.touchCollisionMesh.dispose();
-        controllerData.pickedPointVisualCue.dispose();
-
-        this._xrSessionManager.runInXRFrame(() => {
-            if (!controllerData.downTriggered) {
-                return;
-            }
-            // Fire a pointerup in case controller was detached before a pointerup event was fired
-            const pointerEventInit: PointerEventInit = {
-                pointerId: controllerData.id,
-                pointerType: "xr-near",
-            };
-            this._scene.simulatePointerUp(new PickingInfo(), pointerEventInit);
-        });
 
         // remove world scale observer
         if (controllerData._worldScaleObserver) {
             this._xrSessionManager.onWorldScaleFactorChangedObservable.remove(controllerData._worldScaleObserver);
+        }
+
+        if (controllerData.disabledFarSelection) {
+            controllerData.disabledFarSelection = false;
+            this._farInteractionFeature?._setPointerSelectionDisabledByPointerId(controllerData.id, false, controllerData.xrController);
         }
 
         // remove from the map
@@ -850,6 +932,47 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 this._attachedController = "";
             }
         }
+        return controllerData;
+    }
+
+    /**
+     * Ends the press of a detached controller, if it is still held, once, on no target: nothing is picked or clicked. In a
+     * frame it ends now; otherwise on the next frame of the session. If the session ends first, its cleanup cancels the
+     * press, which belongs to it (see _pointerDown), and drops the frame callback.
+     * @param controllerData the detached controller
+     */
+    private _releaseDetachedPress(controllerData: ControllerData) {
+        if (!controllerData.downTriggered) {
+            return;
+        }
+        this._xrSessionManager.runInXRFrame(() => {
+            if (!controllerData.downTriggered) {
+                return;
+            }
+            const press = controllerData.activePress;
+            controllerData.activePress = null;
+            controllerData.downTriggered = false;
+            controllerData.nearInteractionTargetMesh = null;
+            controllerData.grabInteraction = false;
+            if (press && !this._scene._inputManager._isSimulatedPressCurrent(controllerData.id, press)) {
+                return;
+            }
+            const xrController = controllerData.xrController;
+            if (xrController) {
+                this._retiringControllersByPointerId.set(controllerData.id, xrController);
+            }
+            try {
+                // Fire a pointerup in case controller was detached before a pointerup event was fired
+                this._scene._inputManager._simulatePointerCancel(new PickingInfo(), {
+                    pointerId: controllerData.id,
+                    pointerType: "xr-near",
+                });
+            } finally {
+                if (xrController && this._retiringControllersByPointerId.get(controllerData.id) === xrController) {
+                    this._retiringControllersByPointerId.delete(controllerData.id);
+                }
+            }
+        });
     }
 
     private _generateNewTouchPointMesh() {

@@ -17,6 +17,9 @@ import { type IPointerEvent } from "../Events/deviceInputEvents";
 export class UtilityLayerRenderer implements IDisposable {
     private _pointerCaptures: { [pointerId: number]: boolean } = {};
     private _lastPointerEvents: { [pointerId: number]: boolean } = {};
+    // The pointers whose press began with a pointer down this layer received as an overlay (see pickUtilitySceneFirst), until
+    // their pointer up: only presses that are on
+    private _overlayPresses = new Set<number>();
     /** @internal */
     public static _DefaultUtilityLayer: Nullable<UtilityLayerRenderer> = null;
     /** @internal */
@@ -146,7 +149,8 @@ export class UtilityLayerRenderer implements IDisposable {
     public pickingEnabled = true;
 
     /**
-     * Observable raised when the pointer moves from the utility layer scene to the main scene
+     * Observable raised when the pointer moves from the utility layer scene to the main scene.
+     * The event state's userInfo is the pointer info (PointerInfoPre) of the pointer move or pointer up that moved it out.
      */
     public onPointerOutObservable = new Observable<number>();
 
@@ -156,6 +160,7 @@ export class UtilityLayerRenderer implements IDisposable {
     private _afterRenderObserver: Nullable<Observer<Camera>>;
     private _sceneDisposeObserver: Nullable<Observer<Scene>>;
     private _originalPointerObserver: Nullable<Observer<PointerInfoPre>>;
+    private _simulatedPointerOutObserver: Nullable<Observer<number>> = null;
     /**
      * Instantiates a UtilityLayerRenderer
      * @param originalScene the original scene that will be rendered on top of
@@ -180,6 +185,12 @@ export class UtilityLayerRenderer implements IDisposable {
         this.utilityLayerScene.detachControl();
 
         if (handleEvents) {
+            // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) is no longer over this
+            // layer; its consumer (e.g. GUI3DManager) retires the hover it tracks itself.
+            this._simulatedPointerOutObserver = originalScene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
+                delete this._lastPointerEvents[pointerId];
+                this.utilityLayerScene._inputManager._simulatePointerOut(pointerId);
+            });
             this._originalPointerObserver = originalScene.onPrePointerObservable.add((prePointerInfo) => {
                 if (!this.utilityLayerScene.activeCamera) {
                     return;
@@ -202,7 +213,7 @@ export class UtilityLayerRenderer implements IDisposable {
                 this.utilityLayerScene.pointerY = originalScene.pointerY;
                 const pointerEvent = <IPointerEvent>prePointerInfo.event;
                 if (originalScene.isPointerCaptured(pointerEvent.pointerId)) {
-                    this._pointerCaptures[pointerEvent.pointerId] = false;
+                    delete this._pointerCaptures[pointerEvent.pointerId];
                     return;
                 }
 
@@ -217,6 +228,10 @@ export class UtilityLayerRenderer implements IDisposable {
                         }
                     } else if (scene !== this.utilityLayerScene && prePointerInfo.originalPickingInfo) {
                         scenePick = prePointerInfo.originalPickingInfo;
+                    } else if (pointerEvent._pressCanceled && !prePointerInfo.ray) {
+                        // A pointer up that picks nothing (a canceled press, or a release with no target) and has no ray of its
+                        // own: nothing is picked for it at the scene's shared screen coordinates either.
+                        scenePick = new PickingInfo();
                     } else {
                         let previousActiveCamera: Nullable<Camera> = null;
                         // If a camera is set for rendering with this layer
@@ -255,80 +270,121 @@ export class UtilityLayerRenderer implements IDisposable {
 
                 // allow every non pointer down event to flow to the utility layer
                 if (this.onlyCheckPointerDownEvents && prePointerInfo.type != PointerEventTypes.POINTERDOWN) {
+                    if (prePointerInfo.type === PointerEventTypes.POINTERUP) {
+                        this._overlayPresses.delete(pointerEvent.pointerId);
+                        delete this._pointerCaptures[pointerEvent.pointerId];
+                    }
                     if (!prePointerInfo.skipOnPointerObservable) {
                         this.utilityLayerScene.onPointerObservable.notifyObservers(
                             new PointerInfo(prePointerInfo.type, prePointerInfo.event, utilityScenePick),
                             prePointerInfo.type
                         );
                     }
-                    if (prePointerInfo.type === PointerEventTypes.POINTERUP && this._pointerCaptures[pointerEvent.pointerId]) {
-                        this._pointerCaptures[pointerEvent.pointerId] = false;
-                    }
                     return;
                 }
 
                 if (this.utilityLayerScene.autoClearDepthAndStencil || this.pickUtilitySceneFirst) {
                     // If this layer is an overlay, check if this layer was hit and if so, skip pointer events for the main scene
-                    if (utilityScenePick && utilityScenePick.hit) {
-                        if (!prePointerInfo.skipOnPointerObservable) {
+                    const forwarded = !!utilityScenePick && utilityScenePick.hit;
+                    // A canceled pointer up (or one with no target) picks nothing: it ends the press of the layer that received
+                    // that press's pointer down, there and only there, so that its control is released.
+                    const endsLayerPress = !forwarded && !!pointerEvent._pressCanceled && this._overlayPresses.has(pointerEvent.pointerId);
+                    // Whether this layer receives the event: an earlier pre-pointer observer may have consumed it.
+                    const delivered = (forwarded || endsLayerPress) && !prePointerInfo.skipOnPointerObservable;
+                    // The layer holds a press from a pointer down it receives until that pointer's next up or down, whoever
+                    // receives that one. Settled before the layer's observers run, so that a press one of them starts is its own.
+                    if (prePointerInfo.type === PointerEventTypes.POINTERDOWN && delivered) {
+                        this._overlayPresses.add(pointerEvent.pointerId);
+                    } else if (prePointerInfo.type === PointerEventTypes.POINTERDOWN || prePointerInfo.type === PointerEventTypes.POINTERUP) {
+                        this._overlayPresses.delete(pointerEvent.pointerId);
+                    }
+                    if (forwarded || endsLayerPress) {
+                        prePointerInfo.skipOnPointerObservable = true;
+                        if (delivered) {
                             this.utilityLayerScene.onPointerObservable.notifyObservers(
                                 new PointerInfo(prePointerInfo.type, prePointerInfo.event, utilityScenePick),
                                 prePointerInfo.type
                             );
                         }
-                        prePointerInfo.skipOnPointerObservable = true;
                     }
                 } else {
                     const originalScenePick = getNearPickDataForScene(originalScene);
                     const pointerEvent = <IPointerEvent>prePointerInfo.event;
+                    // The pointer of a canceled press leaves the layer with it (Pointer Events: pointercancel, then pointerout):
+                    // its hover is retired before the pointer up is delivered, and the layer's consumer hears that it left after.
+                    const leavesLayer = prePointerInfo.type === PointerEventTypes.POINTERUP && !!pointerEvent._pressCanceled && !!this._lastPointerEvents[pointerEvent.pointerId];
+                    if (leavesLayer) {
+                        delete this._lastPointerEvents[pointerEvent.pointerId];
+                    }
 
                     // If the layer can be occluded by the original scene, only fire pointer events to the first layer that hit they ray
                     if (originalScenePick && utilityScenePick) {
-                        // No pick in utility scene
-                        if (utilityScenePick.distance === 0 && originalScenePick.pickedMesh) {
-                            if (this.mainSceneTrackerPredicate && this.mainSceneTrackerPredicate(originalScenePick.pickedMesh)) {
-                                // We touched an utility mesh present in the main scene
-                                this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent);
-                                prePointerInfo.skipOnPointerObservable = true;
-                            } else if (prePointerInfo.type === PointerEventTypes.POINTERDOWN) {
-                                this._pointerCaptures[pointerEvent.pointerId] = true;
-                                this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent);
-                            } else if (prePointerInfo.type === PointerEventTypes.POINTERMOVE || prePointerInfo.type === PointerEventTypes.POINTERUP) {
-                                if (this._lastPointerEvents[pointerEvent.pointerId]) {
-                                    // We need to send a last pointerup to the utilityLayerScene to make sure animations can complete
-                                    this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId);
-                                    delete this._lastPointerEvents[pointerEvent.pointerId];
-                                }
-                                this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent);
-                            }
-                        } else if (!this._pointerCaptures[pointerEvent.pointerId] && (utilityScenePick.distance < originalScenePick.distance || originalScenePick.distance === 0)) {
-                            // We pick something in utility scene or the pick in utility is closer than the one in main scene
-                            this._notifyObservers(prePointerInfo, utilityScenePick, pointerEvent);
-                            // If a previous utility layer set this, do not unset this
-                            if (!prePointerInfo.skipOnPointerObservable) {
-                                prePointerInfo.skipOnPointerObservable = utilityScenePick.distance > 0;
-                            }
-                        } else if (!this._pointerCaptures[pointerEvent.pointerId] && utilityScenePick.distance >= originalScenePick.distance) {
-                            // We have a pick in both scenes but main is closer than utility
-
-                            // We touched an utility mesh present in the main scene
-                            if (this.mainSceneTrackerPredicate && this.mainSceneTrackerPredicate(originalScenePick.pickedMesh)) {
-                                this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent);
-                                prePointerInfo.skipOnPointerObservable = true;
-                            } else {
-                                if (prePointerInfo.type === PointerEventTypes.POINTERMOVE || prePointerInfo.type === PointerEventTypes.POINTERUP) {
+                        // The pointer up of a canceled press still releases the layer's hold on the pointer if forwarding it
+                        // throws (e.g. an observer of the utility scene): the pointer leaves, and the first error surfaces after.
+                        let failure: Nullable<{ error: unknown }> = null;
+                        try {
+                            // No pick in utility scene
+                            if (utilityScenePick.distance === 0 && originalScenePick.pickedMesh) {
+                                if (this.mainSceneTrackerPredicate && this.mainSceneTrackerPredicate(originalScenePick.pickedMesh)) {
+                                    // We touched an utility mesh present in the main scene
+                                    this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent);
+                                    prePointerInfo.skipOnPointerObservable = true;
+                                } else if (prePointerInfo.type === PointerEventTypes.POINTERDOWN) {
+                                    this._pointerCaptures[pointerEvent.pointerId] = true;
+                                    this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent);
+                                } else if (prePointerInfo.type === PointerEventTypes.POINTERMOVE || prePointerInfo.type === PointerEventTypes.POINTERUP) {
                                     if (this._lastPointerEvents[pointerEvent.pointerId]) {
                                         // We need to send a last pointerup to the utilityLayerScene to make sure animations can complete
-                                        this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId);
                                         delete this._lastPointerEvents[pointerEvent.pointerId];
+                                        this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId, -1, undefined, undefined, prePointerInfo);
                                     }
+                                    this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent);
                                 }
+                            } else if (
+                                !this._pointerCaptures[pointerEvent.pointerId] &&
+                                (utilityScenePick.distance < originalScenePick.distance || originalScenePick.distance === 0)
+                            ) {
+                                // We pick something in utility scene or the pick in utility is closer than the one in main scene
                                 this._notifyObservers(prePointerInfo, utilityScenePick, pointerEvent);
+                                // If a previous utility layer set this, do not unset this
+                                if (!prePointerInfo.skipOnPointerObservable) {
+                                    prePointerInfo.skipOnPointerObservable = utilityScenePick.distance > 0;
+                                }
+                            } else if (!this._pointerCaptures[pointerEvent.pointerId] && utilityScenePick.distance >= originalScenePick.distance) {
+                                // We have a pick in both scenes but main is closer than utility
+
+                                // We touched an utility mesh present in the main scene
+                                if (this.mainSceneTrackerPredicate && this.mainSceneTrackerPredicate(originalScenePick.pickedMesh)) {
+                                    this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent);
+                                    prePointerInfo.skipOnPointerObservable = true;
+                                } else {
+                                    if (prePointerInfo.type === PointerEventTypes.POINTERMOVE || prePointerInfo.type === PointerEventTypes.POINTERUP) {
+                                        if (this._lastPointerEvents[pointerEvent.pointerId]) {
+                                            // We need to send a last pointerup to the utilityLayerScene to make sure animations can complete
+                                            delete this._lastPointerEvents[pointerEvent.pointerId];
+                                            this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId, -1, undefined, undefined, prePointerInfo);
+                                        }
+                                    }
+                                    this._notifyObservers(prePointerInfo, utilityScenePick, pointerEvent);
+                                }
+                            }
+                        } catch (error) {
+                            failure = { error };
+                        }
+                        if (prePointerInfo.type === PointerEventTypes.POINTERUP) {
+                            delete this._pointerCaptures[pointerEvent.pointerId];
+                            // Unless an observer of the pointer up moved the pointer onto the layer again: that hover is a new one.
+                            // A pointer that is still there enters again with its next move.
+                            if (leavesLayer && !this._lastPointerEvents[pointerEvent.pointerId]) {
+                                try {
+                                    this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId, -1, undefined, undefined, prePointerInfo);
+                                } catch (error) {
+                                    failure ||= { error };
+                                }
                             }
                         }
-
-                        if (prePointerInfo.type === PointerEventTypes.POINTERUP && this._pointerCaptures[pointerEvent.pointerId]) {
-                            this._pointerCaptures[pointerEvent.pointerId] = false;
+                        if (failure) {
+                            throw failure.error;
                         }
                     }
                 }
@@ -361,8 +417,11 @@ export class UtilityLayerRenderer implements IDisposable {
 
     private _notifyObservers(prePointerInfo: PointerInfoPre, pickInfo: PickingInfo, pointerEvent: IPointerEvent) {
         if (!prePointerInfo.skipOnPointerObservable) {
+            // The pointer up of a canceled press does not mark the pointer as over the layer: the pointer leaves with its press
+            if (prePointerInfo.type !== PointerEventTypes.POINTERUP || !pointerEvent._pressCanceled) {
+                this._lastPointerEvents[pointerEvent.pointerId] = true;
+            }
             this.utilityLayerScene.onPointerObservable.notifyObservers(new PointerInfo(prePointerInfo.type, prePointerInfo.event, pickInfo), prePointerInfo.type);
-            this._lastPointerEvents[pointerEvent.pointerId] = true;
         }
     }
 
@@ -411,6 +470,7 @@ export class UtilityLayerRenderer implements IDisposable {
         if (this._originalPointerObserver) {
             this.originalScene.onPrePointerObservable.remove(this._originalPointerObserver);
         }
+        this.originalScene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
         this.utilityLayerScene.dispose();
     }
 

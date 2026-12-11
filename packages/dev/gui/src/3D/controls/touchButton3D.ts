@@ -9,6 +9,7 @@ import { type Scene } from "core/scene";
 import { Observable } from "core/Misc/observable";
 
 import { Button3D } from "./button3D";
+import { type Control3D } from "./control3D";
 
 /**
  * Class used to create a touchable button in 3D
@@ -19,12 +20,17 @@ export class TouchButton3D extends Button3D {
     // 'front' direction. If Vector3.Zero, there is no front and all directions of interaction are accepted
     private _collidableFrontDirection: Vector3;
     private _isNearPressed = false;
+    private readonly _nearPointerIds = new Set<number>();
     private _interactionSurfaceHeight = 0;
 
     private _isToggleButton = false;
     private _toggleState = false;
+    // false while a pointer up that is not a click (its press was canceled) is notified: that release does not toggle
+    private _pointerUpToggles = true;
     private _toggleButtonCallback = () => {
-        this._onToggle(!this._toggleState);
+        if (this._pointerUpToggles) {
+            this._onToggle(!this._toggleState);
+        }
     };
 
     /**
@@ -197,26 +203,60 @@ export class TouchButton3D extends Button3D {
     /**
      * @internal
      */
-    public _generatePointerEventType(providedType: number, nearMeshPosition: Vector3, activeInteractionCount: number): number {
+    public _generatePointerEventType(providedType: number, nearMeshPosition: Vector3, activeInteractionCount: number, pointerId?: number): number {
         if (providedType === PointerEventTypes.POINTERDOWN || providedType === PointerEventTypes.POINTERMOVE) {
             if (!this._isInteractionInFrontOfButton(nearMeshPosition)) {
                 // Near interaction mesh is behind the button, don't send a pointer down
                 return PointerEventTypes.POINTERMOVE;
             } else {
                 this._isNearPressed = true;
+                if (pointerId !== undefined) {
+                    this._nearPointerIds.add(pointerId);
+                }
                 this._interactionSurfaceHeight = this._getInteractionHeight(nearMeshPosition, this._collisionMesh.getAbsolutePosition());
             }
         }
         if (providedType === PointerEventTypes.POINTERUP) {
+            if (pointerId !== undefined) {
+                if (this._nearPointerIds.delete(pointerId) && this._nearPointerIds.size === 0) {
+                    this._isNearPressed = false;
+                }
+            }
             if (activeInteractionCount == 0) {
                 // We get the release for the down we swallowed earlier, swallow as well
                 return PointerEventTypes.POINTERMOVE;
-            } else {
+            } else if (pointerId === undefined) {
                 this._isNearPressed = false;
+                this._nearPointerIds.clear();
             }
         }
 
         return providedType;
+    }
+
+    /**
+     * @internal
+     */
+    public override _onPointerOut(target: Control3D, pointerId?: number): void {
+        if (pointerId !== undefined && this._nearPointerIds.delete(pointerId) && this._nearPointerIds.size === 0) {
+            this._isNearPressed = false;
+        }
+        super._onPointerOut(target, pointerId);
+    }
+
+    /**
+     * @internal
+     */
+    public override _onPointerUp(target: Control3D, coordinates: Vector3, pointerId: number, buttonIndex: number, notifyClick: boolean): void {
+        if (this._nearPointerIds.delete(pointerId) && this._nearPointerIds.size === 0) {
+            this._isNearPressed = false;
+        }
+        this._pointerUpToggles = notifyClick;
+        try {
+            super._onPointerUp(target, coordinates, pointerId, buttonIndex, notifyClick);
+        } finally {
+            this._pointerUpToggles = true;
+        }
     }
 
     protected override _getTypeName(): string {
@@ -237,6 +277,7 @@ export class TouchButton3D extends Button3D {
         // Clean up toggle observables
         this.onPointerUpObservable.removeCallback(this._toggleButtonCallback);
         this.onToggleObservable.clear();
+        this._nearPointerIds.clear();
 
         if (this._collisionMesh) {
             this._collisionMesh.dispose();

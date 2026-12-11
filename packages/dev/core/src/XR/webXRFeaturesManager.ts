@@ -373,23 +373,43 @@ export class WebXRFeaturesManager implements IDisposable {
             const features = this.getEnabledFeatures();
             for (const featureName of features) {
                 const feature = this._features[featureName];
-                if (feature.enabled && !feature.featureImplementation.attached && !feature.featureImplementation.disableAutoAttach) {
+                if (feature && feature.enabled && !feature.featureImplementation.attached && !feature.featureImplementation.disableAutoAttach) {
                     this.attachFeature(featureName);
                 }
             }
         });
 
         // when session ends - detach
-        this._xrSessionManager.onXRSessionEnded.add(() => {
+        const onSessionEnded = () => {
+            // Every feature is detached even if an earlier one's detach throws (e.g. an application observer of a pointer up
+            // the detach delivers): each releases what it holds for the session. The first error surfaces once all are.
+            let failed = false;
+            let firstError: unknown;
             const features = this.getEnabledFeatures();
             for (const featureName of features) {
+                // An earlier feature's detach (an application observer of it) may have disabled this one, which removes it.
                 const feature = this._features[featureName];
-                if (feature.enabled && feature.featureImplementation.attached) {
-                    // detach, but don't disable!
-                    this.detachFeature(featureName);
+                if (feature && feature.enabled && feature.featureImplementation.attached) {
+                    try {
+                        // detach, but don't disable!
+                        this.detachFeature(featureName);
+                    } catch (error) {
+                        if (!failed) {
+                            failed = true;
+                            firstError = error;
+                        }
+                    }
                 }
             }
-        });
+            if (failed) {
+                throw firstError;
+            }
+        };
+        if (this._xrSessionManager._addMandatorySessionEndedObserver) {
+            this._xrSessionManager._addMandatorySessionEndedObserver(onSessionEnded);
+        } else {
+            this._xrSessionManager.onXRSessionEnded.add(onSessionEnded);
+        }
     }
 
     /**
@@ -524,9 +544,32 @@ export class WebXRFeaturesManager implements IDisposable {
         const feature = this._features[name];
         if (feature && feature.enabled) {
             feature.enabled = false;
-            this.detachFeature(name);
-            feature.featureImplementation.dispose();
-            delete this._features[name];
+            // The feature is disposed and removed even if its detach throws (an application observer of what the detach
+            // delivers); the first error surfaces afterwards.
+            let failed = false;
+            let firstError: unknown;
+            try {
+                this.detachFeature(name);
+            } catch (error) {
+                failed = true;
+                firstError = error;
+            }
+            try {
+                feature.featureImplementation.dispose();
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
+            // The detach or the dispose (an application callback of either) may have enabled the feature again: that entry is
+            // a new one and stays.
+            if (this._features[name] === feature) {
+                delete this._features[name];
+            }
+            if (failed) {
+                throw firstError;
+            }
             return true;
         }
         return false;
@@ -536,9 +579,22 @@ export class WebXRFeaturesManager implements IDisposable {
      * dispose this features manager
      */
     public dispose(): void {
+        // Every feature is disabled even if an earlier one's detach or dispose throws; the first error surfaces once all are.
+        let failed = false;
+        let firstError: unknown;
         const features = this.getEnabledFeatures();
         for (const featureName of features) {
-            this.disableFeature(featureName);
+            try {
+                this.disableFeature(featureName);
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
+        }
+        if (failed) {
+            throw firstError;
         }
     }
 

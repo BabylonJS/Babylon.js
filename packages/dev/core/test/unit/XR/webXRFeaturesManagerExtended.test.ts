@@ -100,6 +100,37 @@ describe("WebXRFeaturesManager – extended", () => {
         (WebXRFeaturesManager as any)._AvailableFeatures = Object.assign(Object.create(null), savedAvailableFeatures);
     });
 
+    /** Three attached features; each detach may throw, and the first one's may first disable the second feature. */
+    function enableThreeFeatures(throws: boolean[], firstDisablesSecond: boolean) {
+        const errors = throws.map((_, index) => new Error(`detach ${index} failed`));
+        const names: any[] = [];
+        const features = throws.map((throwing, index) => {
+            const name = uniqueFeatureName() as any;
+            names.push(name);
+            const feature = createMockFeature();
+            feature.detach = vi.fn(() => {
+                if (!feature.attached) {
+                    return false;
+                }
+                feature.attached = false;
+                if (index === 0 && firstDisablesSecond) {
+                    // e.g. an application observer of what the detach delivers disables another feature
+                    featuresManager.disableFeature(names[1]);
+                }
+                if (throwing) {
+                    // e.g. an application observer of a pointer up that the detach delivers
+                    throw errors[index];
+                }
+                return true;
+            });
+            WebXRFeaturesManager.AddWebXRFeature(name, createMockFeatureConstructor(feature), 1, true);
+            featuresManager.enableFeature(name, 1);
+            feature.attached = true;
+            return feature;
+        });
+        return { errors, features, names };
+    }
+
     describe("static feature registration", () => {
         it("AddWebXRFeature registers a feature that can be retrieved", () => {
             const name = uniqueFeatureName() as any;
@@ -355,6 +386,94 @@ describe("WebXRFeaturesManager – extended", () => {
             const result = featuresManager.disableFeature({ Name: name });
             expect(result).toBe(true);
         });
+
+        // [the teardown callback of the old feature that enables the same name again, whether it throws afterwards, how the
+        // old feature is disabled]
+        const replacements = (["detach", "dispose"] as const).flatMap((callback) =>
+            [false, true].flatMap((throws) => (["disableFeature", "dispose"] as const).map((entry) => [callback, throws, entry] as const))
+        );
+
+        it.each(replacements)(
+            "removes only the entry it disabled when the old feature's %s enables the same name again (then throws: %s), through %s()",
+            (callback, throws, entry) => {
+                const name = uniqueFeatureName() as any;
+                const error = new Error("teardown callback failed");
+                const old = createMockFeature();
+                const replacement = createMockFeature();
+                let next = old;
+                WebXRFeaturesManager.AddWebXRFeature(name, () => () => next, 1, true);
+                featuresManager.enableFeature(name, 1);
+                old.attached = true;
+                next = replacement;
+                // e.g. an application observer of what the teardown delivers enables the feature again, with new options
+                const enableAgain = () => {
+                    expect(featuresManager.enableFeature(name, 1)).toBe(replacement);
+                    replacement.attached = true;
+                    if (throws) {
+                        throw error;
+                    }
+                };
+                old.detach = vi.fn(() => {
+                    old.attached = false;
+                    if (callback === "detach") {
+                        enableAgain();
+                    }
+                    return true;
+                });
+                old.dispose = vi.fn(() => {
+                    if (callback === "dispose") {
+                        enableAgain();
+                    }
+                });
+
+                let surfaced: unknown;
+                try {
+                    if (entry === "disableFeature") {
+                        featuresManager.disableFeature(name);
+                    } else {
+                        featuresManager.dispose();
+                    }
+                } catch (caught) {
+                    surfaced = caught;
+                }
+
+                expect(surfaced).toBe(throws ? error : undefined);
+                // The old feature is torn down once; the replacement is untouched and is the registered one.
+                expect(old.detach).toHaveBeenCalledTimes(1);
+                expect(old.dispose).toHaveBeenCalledTimes(1);
+                expect(replacement.detach).not.toHaveBeenCalled();
+                expect(replacement.dispose).not.toHaveBeenCalled();
+                expect(featuresManager.getEnabledFeatures()).toEqual([name]);
+                expect(featuresManager.getEnabledFeature(name)).toBe(replacement);
+                // So the session's end still detaches it, and disabling it disposes it.
+                sessionManager.onXRSessionEnded.notifyObservers(null);
+                expect(replacement.detach).toHaveBeenCalledTimes(1);
+                expect(featuresManager.disableFeature(name)).toBe(true);
+                expect(replacement.dispose).toHaveBeenCalledTimes(1);
+                expect(featuresManager.getEnabledFeatures()).toEqual([]);
+            }
+        );
+
+        it("does nothing when a feature's own detach disables it again", () => {
+            const name = uniqueFeatureName() as any;
+            const feature = createMockFeature();
+            WebXRFeaturesManager.AddWebXRFeature(name, createMockFeatureConstructor(feature), 1, true);
+            featuresManager.enableFeature(name, 1);
+            feature.attached = true;
+            const nested: boolean[] = [];
+            feature.detach = vi.fn(() => {
+                feature.attached = false;
+                nested.push(featuresManager.disableFeature(name));
+                return true;
+            });
+
+            expect(featuresManager.disableFeature(name)).toBe(true);
+
+            expect(nested).toEqual([false]);
+            expect(feature.detach).toHaveBeenCalledTimes(1);
+            expect(feature.dispose).toHaveBeenCalledTimes(1);
+            expect(featuresManager.getEnabledFeatures()).toEqual([]);
+        });
     });
 
     describe("getEnabledFeature", () => {
@@ -460,6 +579,55 @@ describe("WebXRFeaturesManager – extended", () => {
             // Should not throw
             featuresManager.detachFeature("nonexistent-feature");
         });
+
+        const detachOrders: Array<[string, boolean[], boolean]> = [
+            ["no feature's detach throws", [false, false, false], false],
+            ["the first feature's detach throws", [true, false, false], false],
+            ["the second feature's detach throws", [false, true, false], false],
+            ["every feature's detach throws", [true, true, true], false],
+            ["the first feature's detach disables the second feature", [false, false, false], true],
+            ["the first feature's detach disables the second feature and then throws", [true, false, false], true],
+        ];
+
+        it.each(detachOrders)("detaches every attached feature when the session ends and %s, then surfaces the first error", (_, throws, firstDisablesSecond) => {
+            const { errors, features, names } = enableThreeFeatures(throws, firstDisablesSecond);
+
+            let surfaced: unknown;
+            try {
+                sessionManager.onXRSessionEnded.notifyObservers(null);
+            } catch (error) {
+                surfaced = error;
+            }
+
+            for (const feature of features) {
+                expect(feature.detach).toHaveBeenCalledTimes(1);
+                expect(feature.attached).toBe(false);
+            }
+            const firstThrowing = throws.indexOf(true);
+            expect(surfaced).toBe(firstThrowing === -1 ? undefined : errors[firstThrowing]);
+            // A feature disabled along the way is disposed and gone; the others stay enabled for the next session.
+            expect(features[1].dispose).toHaveBeenCalledTimes(firstDisablesSecond ? 1 : 0);
+            expect(featuresManager.getEnabledFeatures()).toEqual(firstDisablesSecond ? [names[0], names[2]] : names);
+        });
+
+        it("attaches the features that remain when the session starts and an earlier feature's attach disables a later one", () => {
+            const { features, names } = enableThreeFeatures([false, false, false], false);
+            for (const feature of features) {
+                feature.attached = false;
+            }
+            features[0].attach = vi.fn(() => {
+                features[0].attached = true;
+                featuresManager.disableFeature(names[1]);
+                return true;
+            });
+
+            sessionManager.onXRSessionInit.notifyObservers({} as XRSession);
+
+            expect(features[0].attached).toBe(true);
+            expect(features[1].attach).not.toHaveBeenCalled();
+            expect(features[2].attach).toHaveBeenCalledTimes(1);
+            expect(features[2].attached).toBe(true);
+        });
     });
 
     describe("dispose", () => {
@@ -478,6 +646,38 @@ describe("WebXRFeaturesManager – extended", () => {
 
             expect(featuresManager.getEnabledFeatures()).toEqual([]);
         });
+
+        // [detach throws per feature, the first feature's detach disables the second, the error expected to surface]
+        const disposeOrders: Array<[boolean[], boolean, number]> = [
+            [[true, false, false], false, 0],
+            [[false, true, false], false, 1],
+            [[true, true, true], false, 0],
+            [[false, false, false], true, -1],
+            [[true, false, false], true, 0],
+            [[false, false, true], true, 2],
+        ];
+
+        it.each(disposeOrders)(
+            "disables and disposes every feature when detaches throw (%j) and the first disables the second (%s), then surfaces the first error",
+            (throws, firstDisablesSecond, surfacedIndex) => {
+                const { errors, features } = enableThreeFeatures(throws, firstDisablesSecond);
+
+                let surfaced: unknown;
+                try {
+                    featuresManager.dispose();
+                } catch (error) {
+                    surfaced = error;
+                }
+
+                for (const feature of features) {
+                    expect(feature.detach).toHaveBeenCalledTimes(1);
+                    expect(feature.attached).toBe(false);
+                    expect(feature.dispose).toHaveBeenCalledTimes(1);
+                }
+                expect(featuresManager.getEnabledFeatures()).toEqual([]);
+                expect(surfaced).toBe(surfacedIndex === -1 ? undefined : errors[surfacedIndex]);
+            }
+        );
     });
 
     describe("_extendXRSessionInitObject", () => {
