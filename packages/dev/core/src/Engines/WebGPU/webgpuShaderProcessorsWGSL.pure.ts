@@ -39,13 +39,22 @@ const gpuTextureViewDimensionByWebGPUTextureFunction: { [key: string]: Nullable<
     texture_external: null,
 };
 
-const Adreno5xxPattern = /\badreno\b[^0-9]*5\d{2}\b/i;
+// Matches both numeric Adreno 5xx SKUs (e.g. "Adreno (TM) 540", "adreno-530") and sanitized
+// family identifiers (e.g. Chromium's privacy-sanitized GPUAdapterInfo.architecture "adreno-5xx").
+const Adreno5xxPattern = /(?:^|[^a-z0-9])adreno(?:[^a-z0-9]+|\s*\(tm\)\s*)(?:5\d{2}|5xx)(?![a-z0-9])/i;
+
+// WebGPU guarantees at least 16 inter-stage shader variables; FragmentInputs always includes
+// `@builtin(front_facing)`, which consumes 1 inter-stage slot under WebGPU pipeline validation.
+const DefaultMaxInterStageShaderVariables = 16;
+const BuiltInFragmentInterStageVariables = 1;
 
 /**
  * Returns whether the given WebGPU adapter is known to suffer from stale/corrupted
  * fragment-stage reads of `vEyePosition` from uniform buffers (Qualcomm Adreno 5xx
- * Vulkan drivers, e.g. Adreno 540 on Quest 1) and therefore benefits from forwarding
- * the eye position from the vertex stage via a `flat` varying.
+ * Vulkan drivers, e.g. Quest 1 / Adreno 540, which reports `architecture: "adreno-5xx"`
+ * with empty `description`/`device` in sanitized Chromium WebGPU or `description: "Adreno (TM) 540"`
+ * in unredacted/native builds) and therefore benefits from forwarding the eye position
+ * from the vertex stage via a `flat` varying.
  * @param adapterInfo the WebGPU adapter info
  * @returns true when vertex-forwarded eye position should be enabled by default
  * @internal
@@ -58,22 +67,191 @@ export function ShouldUseVertexEyePosition(adapterInfo?: Partial<GPUAdapterInfo>
     return fields.some((value) => typeof value === "string" && Adreno5xxPattern.test(value));
 }
 
-function StripWGSLComments(code: string): string {
-    return code.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+function IsWGSLIdentChar(ch: string): boolean {
+    const code = ch.charCodeAt(0);
+    return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
 }
 
-function ReplaceOutsideWGSLComments(code: string, pattern: RegExp, replacement: string): string {
-    const tokenPattern = /\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
-    let out = "";
-    let lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = tokenPattern.exec(code)) !== null) {
-        out += code.slice(lastIndex, match.index).replace(pattern, replacement);
-        out += match[0];
-        lastIndex = tokenPattern.lastIndex;
+function IsWGSLWhitespace(ch: string): boolean {
+    return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+function SkipWGSLComment(code: string, pos: number): number {
+    if (code.charCodeAt(pos) !== 47) {
+        return pos;
     }
-    out += code.slice(lastIndex).replace(pattern, replacement);
+    const next = code.charCodeAt(pos + 1);
+    if (next === 47) {
+        // Line comment `// ...`
+        let i = pos + 2;
+        while (i < code.length && code.charCodeAt(i) !== 10) {
+            i++;
+        }
+        return i;
+    }
+    if (next === 42) {
+        // WGSL supports nested `/* ... */` block comments.
+        let i = pos + 2;
+        let depth = 1;
+        while (i < code.length && depth > 0) {
+            if (code.charCodeAt(i) === 47 && code.charCodeAt(i + 1) === 42) {
+                depth++;
+                i += 2;
+            } else if (code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47) {
+                depth--;
+                i += 2;
+            } else {
+                i++;
+            }
+        }
+        return i;
+    }
+    return pos;
+}
+
+function StripWGSLComments(code: string): string {
+    let out = "";
+    let i = 0;
+    while (i < code.length) {
+        const afterComment = SkipWGSLComment(code, i);
+        if (afterComment !== i) {
+            out += " ";
+            i = afterComment;
+        } else {
+            out += code[i++];
+        }
+    }
     return out;
+}
+
+/**
+ * Verifies that `var<uniform> <varName> : <StructType>;` is declared and that `<StructType>` itself
+ * defines `<memberName>` as a `vec4<f32>` / `vec4f` member (ignoring members of unrelated structs).
+ * @param wgslNoComments comment-stripped WGSL source
+ * @param varName uniform variable name (e.g. "scene" or "uniforms")
+ * @param memberName struct member name (e.g. "vEyePosition")
+ * @returns true when the declared uniform binding's struct contains the expected vec4 member
+ */
+function HasUniformVec4Member(wgslNoComments: string, varName: string, memberName: string): boolean {
+    const varDecl = new RegExp(`\\bvar\\s*<\\s*uniform\\s*>\\s*${varName}\\s*:\\s*([A-Za-z_]\\w*)\\s*;`).exec(wgslNoComments);
+    if (!varDecl) {
+        return false;
+    }
+    const structName = varDecl[1];
+    const structDecl = new RegExp(`\\bstruct\\s+${structName}\\s*\\{([^}]*)\\}`).exec(wgslNoComments);
+    if (!structDecl) {
+        return false;
+    }
+    return new RegExp(`(?:^|[,;\\s])${memberName}\\s*:\\s*(?:vec4\\s*<\\s*f32\\s*>|vec4f\\b)`).test(structDecl[1]);
+}
+
+function HasLocalOrParamShadow(wgslNoComments: string, varName: string): boolean {
+    if (new RegExp(`\\b(?:let|var)\\s+${varName}\\b`).test(wgslNoComments)) {
+        return true;
+    }
+    if (new RegExp(`\\bvar\\s*<\\s*(?:function|private)\\s*>\\s*${varName}\\b`).test(wgslNoComments)) {
+        return true;
+    }
+    const fnParamPattern = /\bfn\s+[A-Za-z_]\w*\s*\(([^)]*)\)/g;
+    const paramNamePattern = new RegExp(`(?:^|,)\\s*(?:@[A-Za-z_][^(,]*\\([^)]*\\)\\s*)*${varName}\\s*:`);
+    let match: RegExpExecArray | null;
+    while ((match = fnParamPattern.exec(wgslNoComments)) !== null) {
+        if (paramNamePattern.test(match[1])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Replaces standalone `<varName>.<memberName>` reads outside comments, skipping member accesses on
+ * another receiver (e.g. `state.<varName>.<memberName>` or `state . <varName>.<memberName>`).
+ * @param code WGSL source
+ * @param varName root uniform binding identifier
+ * @param memberName member identifier to rewrite
+ * @param replacement replacement expression
+ * @returns updated WGSL source and whether any standalone read was matched
+ */
+function ReplaceStandaloneMemberReadOutsideComments(code: string, varName: string, memberName: string, replacement: string): { code: string; replaced: boolean } {
+    let out = "";
+    let copyFrom = 0;
+    let i = 0;
+    let prevSignificantChar = "";
+    let replaced = false;
+
+    while (i < code.length) {
+        const afterComment = SkipWGSLComment(code, i);
+        if (afterComment !== i) {
+            i = afterComment;
+            continue;
+        }
+
+        const ch = code[i];
+        if (IsWGSLWhitespace(ch)) {
+            i++;
+            continue;
+        }
+
+        if (IsWGSLIdentChar(ch)) {
+            const identStart = i;
+            while (i < code.length && IsWGSLIdentChar(code[i])) {
+                i++;
+            }
+            const ident = code.slice(identStart, i);
+
+            if (ident === varName && prevSignificantChar !== ".") {
+                // Look ahead across whitespace and comments for `.` then `memberName`.
+                let j = i;
+                while (j < code.length) {
+                    const nextAfterComment = SkipWGSLComment(code, j);
+                    if (nextAfterComment !== j) {
+                        j = nextAfterComment;
+                    } else if (IsWGSLWhitespace(code[j])) {
+                        j++;
+                    } else {
+                        break;
+                    }
+                }
+                if (j < code.length && code[j] === ".") {
+                    j++;
+                    while (j < code.length) {
+                        const nextAfterComment = SkipWGSLComment(code, j);
+                        if (nextAfterComment !== j) {
+                            j = nextAfterComment;
+                        } else if (IsWGSLWhitespace(code[j])) {
+                            j++;
+                        } else {
+                            break;
+                        }
+                    }
+                    const memberStart = j;
+                    while (j < code.length && IsWGSLIdentChar(code[j])) {
+                        j++;
+                    }
+                    if (code.slice(memberStart, j) === memberName) {
+                        out += code.slice(copyFrom, identStart) + replacement;
+                        copyFrom = j;
+                        i = j;
+                        prevSignificantChar = memberName[memberName.length - 1];
+                        replaced = true;
+                        continue;
+                    }
+                }
+            }
+
+            prevSignificantChar = ident[ident.length - 1];
+            continue;
+        }
+
+        prevSignificantChar = ch;
+        i++;
+    }
+
+    if (!replaced) {
+        return { code, replaced: false };
+    }
+    out += code.slice(copyFrom);
+    return { code: out, replaced: true };
 }
 
 /** @internal */
@@ -97,6 +275,11 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
      * Qualcomm Adreno 5xx) that can return corrupted/stale eye-position UBO values in fragment stages.
      */
     public useVertexEyePosition = false;
+    /**
+     * Maximum number of inter-stage shader variables supported by the active WebGPU device.
+     * Used to ensure injected flat varyings never exceed the device's inter-stage budget.
+     */
+    public maxInterStageShaderVariables = DefaultMaxInterStageShaderVariables;
 
     protected _getArraySize(name: string, uniformType: string, preProcessors: { [key: string]: string }): [string, string, number] {
         let length = 0;
@@ -634,49 +817,58 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         return { vertexCode, fragmentCode };
     }
 
+    private _tryForwardUniformEyePosition(
+        vertexScan: string,
+        fragmentScan: string,
+        fragmentCode: string,
+        varName: string,
+        varyingName: string
+    ): { fragmentCode: string; vertexInit: string } {
+        if (varyingName in this._webgpuProcessingContext.availableVaryings) {
+            return { fragmentCode, vertexInit: "" };
+        }
+        // Respect the device's inter-stage variable budget (accounting for `@builtin(front_facing)` in FragmentInputs).
+        if (this._webgpuProcessingContext.varyingNextLocation + BuiltInFragmentInterStageVariables >= this.maxInterStageShaderVariables) {
+            return { fragmentCode, vertexInit: "" };
+        }
+        if (
+            !HasUniformVec4Member(vertexScan, varName, "vEyePosition") ||
+            !HasUniformVec4Member(fragmentScan, varName, "vEyePosition") ||
+            HasLocalOrParamShadow(fragmentScan, varName)
+        ) {
+            return { fragmentCode, vertexInit: "" };
+        }
+
+        const rewritten = ReplaceStandaloneMemberReadOutsideComments(fragmentCode, varName, "vEyePosition", `fragmentInputs.${varyingName}`);
+        if (!rewritten.replaced) {
+            return { fragmentCode, vertexInit: "" };
+        }
+
+        const location = this._webgpuProcessingContext.getVaryingNextLocation("vec4<f32>", 0);
+        this._webgpuProcessingContext.availableVaryings[varyingName] = location;
+        this._varyingsWGSL.push(`  @location(${location}) @interpolate(flat) ${varyingName} : vec4<f32>,`);
+        this._varyingNamesWGSL.push(varyingName);
+
+        return {
+            fragmentCode: rewritten.code,
+            vertexInit: `  vertexOutputs.${varyingName} = ${varName}.vEyePosition;\n`,
+        };
+    }
+
     private _forwardEyePositionFromVertex(vertexCode: string, fragmentCode: string): { fragmentCode: string; vertexInit: string } {
         const vertexScan = StripWGSLComments(vertexCode);
         const fragmentScan = StripWGSLComments(fragmentCode);
         let vertexInit = "";
 
-        // 1. Scene UBO (`scene.vEyePosition` / multiview `select(scene.vEyePosition, scene.vEyePositionR, ...)`).
-        const vertexHasSceneEye =
-            /\bvar\s*<\s*uniform\s*>\s*scene\b/.test(vertexScan) && /\bvEyePosition\s*:\s*(?:vec4\s*<\s*f32\s*>|vec4f\b)/.test(vertexScan);
-        const fragmentReadsSceneEye = /\bscene\.vEyePosition(?:R)?\b/.test(fragmentScan);
-        if (vertexHasSceneEye && fragmentReadsSceneEye) {
-            const varyingName = "vEyePositionVertex_";
-            const location = this._webgpuProcessingContext.getVaryingNextLocation("vec4<f32>", 0);
-            this._webgpuProcessingContext.availableVaryings[varyingName] = location;
-            this._varyingsWGSL.push(`  @location(${location}) @interpolate(flat) ${varyingName} : vec4<f32>,`);
-            this._varyingNamesWGSL.push(varyingName);
-
-            const isMultiviewVertex = /\bvEyePositionR\b/.test(vertexScan) && /\bvertexInputs\.viewIndex\b/.test(vertexScan);
-            vertexInit += isMultiviewVertex
-                ? `  vertexOutputs.${varyingName} = select(scene.vEyePosition, scene.vEyePositionR, vertexInputs.viewIndex != 0u);\n`
-                : `  vertexOutputs.${varyingName} = scene.vEyePosition;\n`;
-
-            fragmentCode = ReplaceOutsideWGSLComments(
-                fragmentCode,
-                /\bselect\s*\(\s*scene\.vEyePosition\s*,\s*scene\.vEyePositionR\s*,\s*fragmentInputs\.vEyeLayer\s*!=\s*0u\s*\)/g,
-                `fragmentInputs.${varyingName}`
-            );
-            fragmentCode = ReplaceOutsideWGSLComments(fragmentCode, /\bscene\.vEyePosition\b/g, `fragmentInputs.${varyingName}`);
-        }
+        // 1. Scene UBO (`scene.vEyePosition`).
+        const sceneForward = this._tryForwardUniformEyePosition(vertexScan, fragmentScan, fragmentCode, "scene", "vEyePositionVertex_");
+        fragmentCode = sceneForward.fragmentCode;
+        vertexInit += sceneForward.vertexInit;
 
         // 2. Leftover UBO (`uniforms.vEyePosition`, used by custom / materials-library WGSL shaders).
-        const vertexHasUniformEye =
-            /\bvar\s*<\s*uniform\s*>\s*uniforms\b/.test(vertexScan) && /\bvEyePosition\s*:\s*(?:vec4\s*<\s*f32\s*>|vec4f\b)/.test(vertexScan);
-        const fragmentReadsUniformEye = /\buniforms\.vEyePosition\b/.test(fragmentScan);
-        if (vertexHasUniformEye && fragmentReadsUniformEye) {
-            const varyingName = "vUniformEyePositionVertex_";
-            const location = this._webgpuProcessingContext.getVaryingNextLocation("vec4<f32>", 0);
-            this._webgpuProcessingContext.availableVaryings[varyingName] = location;
-            this._varyingsWGSL.push(`  @location(${location}) @interpolate(flat) ${varyingName} : vec4<f32>,`);
-            this._varyingNamesWGSL.push(varyingName);
-
-            vertexInit += `  vertexOutputs.${varyingName} = uniforms.vEyePosition;\n`;
-            fragmentCode = ReplaceOutsideWGSLComments(fragmentCode, /\buniforms\.vEyePosition\b/g, `fragmentInputs.${varyingName}`);
-        }
+        const uniformForward = this._tryForwardUniformEyePosition(vertexScan, fragmentScan, fragmentCode, leftOverVarName, "vUniformEyePositionVertex_");
+        fragmentCode = uniformForward.fragmentCode;
+        vertexInit += uniformForward.vertexInit;
 
         return { fragmentCode, vertexInit };
     }

@@ -845,15 +845,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     /**
-     * Gets or sets whether WGSL shaders forward `vEyePosition` from the vertex stage via a `flat` varying
+     * Gets whether WGSL shaders forward `vEyePosition` from the vertex stage via a `flat` varying
      * instead of reading it from uniform buffers in the fragment stage.
+     * Configured at creation time via `WebGPUEngineOptions.useVertexEyePosition` (or auto-detected from `adapter.info`).
      */
     public get useVertexEyePosition(): boolean {
         return (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition;
-    }
-
-    public set useVertexEyePosition(value: boolean) {
-        (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition = value;
     }
 
     /**
@@ -933,7 +930,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._sharedInit(this._renderingCanvas);
 
         this._shaderProcessor = new WebGPUShaderProcessorGLSL();
-        this._shaderProcessorWGSL = new WebGPUShaderProcessorWGSL();
+        const shaderProcessorWGSL = new WebGPUShaderProcessorWGSL();
+        if (options.useVertexEyePosition !== undefined) {
+            shaderProcessorWGSL.useVertexEyePosition = options.useVertexEyePosition;
+        }
+        this._shaderProcessorWGSL = shaderProcessorWGSL;
     }
 
     //------------------------------------------------------------------------------
@@ -1035,6 +1036,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         this._deviceEnabledExtensions.push(feature as GPUFeatureName);
                     });
                     this._deviceLimits = device.limits;
+                    if (this._deviceLimits?.maxInterStageShaderVariables !== undefined) {
+                        (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).maxInterStageShaderVariables = this._deviceLimits.maxInterStageShaderVariables;
+                    }
 
                     let numUncapturedErrors = -1;
                     this._device.addEventListener("uncapturederror", (event) => {

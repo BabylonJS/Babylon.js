@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { readFileSync } from "fs";
-import { ShouldUseVertexEyePosition, WebGPUShaderProcessorWGSL } from "core/Engines/WebGPU/webgpuShaderProcessorsWGSL";
+import { ShouldUseVertexEyePosition, WebGPUShaderProcessorWGSL } from "core/Engines/WebGPU/webgpuShaderProcessorsWGSL.pure";
 import { WebGPUShaderProcessingContext } from "core/Engines/WebGPU/webgpuShaderProcessingContext";
+import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 
 describe("WebGPUShaderProcessorWGSL", () => {
@@ -311,11 +312,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
         const sceneUbo =
             "struct Scene {\n  viewProjection : mat4x4<f32>,\n  view : mat4x4<f32>,\n  projection : mat4x4<f32>,\n  vEyePosition : vec4<f32>,\n};\n" +
             "var<uniform> scene : Scene;\n";
-        const sceneVtx =
-            sceneUbo +
-            "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
-            "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" +
-            "}\n";
+        const sceneVtx = sceneUbo + "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" + "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" + "}\n";
         const sceneFrag =
             sceneUbo +
             "fn computeReflection(pos : vec3f) -> vec3f {\n" +
@@ -346,37 +343,67 @@ describe("WebGPUShaderProcessorWGSL", () => {
             expect(fragmentCode).not.toMatch(/scene\.vEyePosition\b/);
         });
 
-        it("forwards multiview eye selection from vertex viewIndex when MULTIVIEW is active", () => {
+        it("forwards real UBO reads while leaving member accesses on unrelated receivers intact", () => {
             processor.useVertexEyePosition = true;
-            const mvUbo =
-                "struct Scene {\n  vEyePosition : vec4<f32>,\n  vEyePositionR : vec4<f32>,\n};\n" +
-                "var<uniform> scene : Scene;\n";
-            const mvVtx =
-                mvUbo +
-                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
-                "  let eyeIdx = vertexInputs.viewIndex;\n" +
-                "  vertexOutputs.position = vec4<f32>(f32(eyeIdx), 0.0, 0.0, 1.0);\n" +
-                "}\n";
-            const mvFrag =
-                mvUbo +
+            processor.uniformProcessor("uniform vEyePosition: vec4f;", true, {});
+            const customFrag =
+                sceneUbo +
+                "struct InnerScene { vEyePosition : vec4<f32>, };\n" +
+                "struct CustomState { scene : InnerScene, uniforms : InnerScene, };\n" +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
-                "  let eyePos = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
-                "  fragmentOutputs.color = vec4<f32>(eyePos, scene.vEyePosition.w);\n" +
+                "  var state : CustomState;\n" +
+                "  let a = scene.vEyePosition;\n" +
+                "  let b = state.scene.vEyePosition;\n" +
+                "  let c = state . /* comment */ scene.vEyePosition;\n" +
+                "  let d = uniforms.vEyePosition;\n" +
+                "  let e = state.uniforms.vEyePosition;\n" +
+                "  fragmentOutputs.color = a + b + c + d + e;\n" +
                 "}\n";
-            const { vertexCode, fragmentCode } = processor.finalizeShaders(mvVtx, mvFrag);
-            expect(vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = select(scene.vEyePosition, scene.vEyePositionR, vertexInputs.viewIndex != 0u);");
-            expect(fragmentCode).toContain("let eyePos = fragmentInputs.vEyePositionVertex_.xyz;");
-            expect(fragmentCode).toContain("vec4<f32>(eyePos, fragmentInputs.vEyePositionVertex_.w)");
-            expect(fragmentCode).not.toMatch(/scene\.vEyePosition/);
+            const { vertexCode, fragmentCode } = processor.finalizeShaders(sceneVtx, customFrag);
+            expect(vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;");
+            expect(vertexCode).toContain("vertexOutputs.vUniformEyePositionVertex_ = uniforms.vEyePosition;");
+            expect(fragmentCode).toContain("let a = fragmentInputs.vEyePositionVertex_;");
+            expect(fragmentCode).toContain("let b = state.scene.vEyePosition;");
+            expect(fragmentCode).toContain("let c = state . /* comment */ scene.vEyePosition;");
+            expect(fragmentCode).toContain("let d = fragmentInputs.vUniformEyePositionVertex_;");
+            expect(fragmentCode).toContain("let e = state.uniforms.vEyePosition;");
+            expect(fragmentCode).not.toContain("state.fragmentInputs");
+        });
+
+        it("does not forward when vEyePosition belongs to a different struct or is shadowed locally", () => {
+            processor.useVertexEyePosition = true;
+            const mismatchedVtx =
+                "struct Other { vEyePosition : vec4<f32>, };\n" +
+                "struct Scene { viewProjection : mat4x4<f32>, };\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
+                "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" +
+                "}\n";
+            const resMismatch = processor.finalizeShaders(mismatchedVtx, sceneFrag);
+            expect(resMismatch.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resMismatch.vertexCode).not.toContain("scene.vEyePosition");
+            expect(resMismatch.fragmentCode).toContain("scene.vEyePosition.xyz");
+
+            const processor2 = new WebGPUShaderProcessorWGSL();
+            const context2 = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL, true);
+            processor2.pureMode = true;
+            processor2.useVertexEyePosition = true;
+            processor2.initializeShaders(context2);
+            const shadowedFrag =
+                sceneUbo +
+                "fn helper(scene : Scene) -> vec4<f32> { return scene.vEyePosition; }\n" +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
+                "  fragmentOutputs.color = helper(scene);\n" +
+                "}\n";
+            const resShadow = processor2.finalizeShaders(sceneVtx, shadowedFrag);
+            expect(resShadow.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resShadow.fragmentCode).toContain("return scene.vEyePosition;");
         });
 
         it("forwards uniforms.vEyePosition for leftover-UBO material shaders", () => {
             processor.useVertexEyePosition = true;
             processor.uniformProcessor("uniform vEyePosition: vec4f;", true, {});
-            const matVtx =
-                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
-                "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" +
-                "}\n";
+            const matVtx = "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" + "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" + "}\n";
             const matFrag =
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
                 "  let dir = normalize(uniforms.vEyePosition.xyz);\n" +
@@ -389,12 +416,62 @@ describe("WebGPUShaderProcessorWGSL", () => {
             expect(fragmentCode).not.toMatch(/uniforms\.vEyePosition\b/);
         });
 
+        it("preserves original UBO reads when inter-stage variable budget is exhausted", () => {
+            // Default WebGPU limit is 16 inter-stage variables; FragmentInputs already includes @builtin(front_facing) (1 slot).
+            // With 15 user varyings (locations 0..14), 15 + 1 = 16 slots are used, leaving 0 slots.
+            processor.useVertexEyePosition = true;
+            processor.uniformProcessor("uniform vEyePosition: vec4f;", true, {});
+            for (let i = 0; i < 15; i++) {
+                processor.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {}, undefined);
+            }
+            const bothFrag =
+                sceneUbo + "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" + "  fragmentOutputs.color = scene.vEyePosition + uniforms.vEyePosition;\n" + "}\n";
+            const atLimit = processor.finalizeShaders(sceneVtx, bothFrag);
+            expect(atLimit.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(atLimit.vertexCode).not.toContain("vUniformEyePositionVertex_");
+            expect(atLimit.fragmentCode).toContain("scene.vEyePosition");
+            expect(atLimit.fragmentCode).toContain("uniforms.vEyePosition");
+
+            // With 14 user varyings (14 + 1 front_facing = 15), only 1 slot remains: scene.vEyePosition fits at location 14,
+            // while uniforms.vEyePosition stays on the UBO rather than exceeding maxInterStageShaderVariables.
+            const processorOneSlot = new WebGPUShaderProcessorWGSL();
+            const contextOneSlot = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL, true);
+            processorOneSlot.pureMode = true;
+            processorOneSlot.useVertexEyePosition = true;
+            processorOneSlot.initializeShaders(contextOneSlot);
+            processorOneSlot.uniformProcessor("uniform vEyePosition: vec4f;", true, {});
+            for (let i = 0; i < 14; i++) {
+                processorOneSlot.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {}, undefined);
+            }
+            const oneSlot = processorOneSlot.finalizeShaders(sceneVtx, bothFrag);
+            expect(oneSlot.vertexCode).toContain("@location(14) @interpolate(flat) vEyePositionVertex_ : vec4<f32>,");
+            expect(oneSlot.vertexCode).not.toContain("vUniformEyePositionVertex_");
+            expect(oneSlot.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_ + uniforms.vEyePosition");
+
+            // With a higher device limit (e.g. 32), both varyings fit after 15 user varyings.
+            const processorHighLimit = new WebGPUShaderProcessorWGSL();
+            const contextHighLimit = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL, true);
+            processorHighLimit.pureMode = true;
+            processorHighLimit.useVertexEyePosition = true;
+            processorHighLimit.maxInterStageShaderVariables = 32;
+            processorHighLimit.initializeShaders(contextHighLimit);
+            processorHighLimit.uniformProcessor("uniform vEyePosition: vec4f;", true, {});
+            for (let i = 0; i < 15; i++) {
+                processorHighLimit.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {}, undefined);
+            }
+            const highLimit = processorHighLimit.finalizeShaders(sceneVtx, bothFrag);
+            expect(highLimit.vertexCode).toContain("@location(15) @interpolate(flat) vEyePositionVertex_ : vec4<f32>,");
+            expect(highLimit.vertexCode).toContain("@location(16) @interpolate(flat) vUniformEyePositionVertex_ : vec4<f32>,");
+            expect(highLimit.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_ + fragmentInputs.vUniformEyePositionVertex_");
+        });
+
         it("skips forwarding when vEyePosition only appears in comments or when vertex lacks Scene UBO", () => {
             processor.useVertexEyePosition = true;
             const commentFrag =
                 sceneUbo +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
                 "  // scene.vEyePosition.xyz is only in a comment\n" +
+                "  /* /* nested */ scene.vEyePosition.w */\n" +
                 "  fragmentOutputs.color = vec4<f32>(1.0);\n" +
                 "}\n";
             const res1 = processor.finalizeShaders(sceneVtx, commentFrag);
@@ -405,24 +482,35 @@ describe("WebGPUShaderProcessorWGSL", () => {
             processor2.pureMode = true;
             processor2.useVertexEyePosition = true;
             processor2.initializeShaders(context2);
-            const noSceneVtx =
-                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
-                "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" +
-                "}\n";
+            const noSceneVtx = "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" + "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" + "}\n";
             const res2 = processor2.finalizeShaders(noSceneVtx, sceneFrag);
             expect(res2.vertexCode).not.toContain("vEyePositionVertex_");
             expect(res2.fragmentCode).toContain("scene.vEyePosition.xyz");
         });
 
-        it("detects Qualcomm Adreno 5xx adapters without matching newer Adreno or other vendors", () => {
-            expect(ShouldUseVertexEyePosition({ vendor: "qualcomm", description: "Adreno (TM) 540" })).toBe(true);
+        it("detects Qualcomm Adreno 5xx numeric SKUs and family identifiers without matching newer Adreno or other vendors", () => {
+            // Privacy-sanitized Chromium WebGPU adapter.info on Quest 1 (Adreno 540): architecture only, blank description/device.
+            expect(ShouldUseVertexEyePosition({ vendor: "qualcomm", architecture: "adreno-5xx", description: "", device: "" })).toBe(true);
+            expect(ShouldUseVertexEyePosition({ architecture: "adreno 5xx" })).toBe(true);
+            // Unredacted / native adapter.info with numeric SKU.
+            expect(ShouldUseVertexEyePosition({ vendor: "qualcomm", description: "Adreno (TM) 540", architecture: "", device: "" })).toBe(true);
             expect(ShouldUseVertexEyePosition({ architecture: "adreno-530" })).toBe(true);
             expect(ShouldUseVertexEyePosition({ device: "Adreno 512" })).toBe(true);
+            // Non-5xx / other vendors must not match.
+            expect(ShouldUseVertexEyePosition({ vendor: "qualcomm", architecture: "adreno-6xx", description: "", device: "" })).toBe(false);
             expect(ShouldUseVertexEyePosition({ vendor: "qualcomm", description: "Adreno (TM) 740" })).toBe(false);
             expect(ShouldUseVertexEyePosition({ vendor: "qualcomm", description: "Adreno (TM) 650" })).toBe(false);
+            expect(ShouldUseVertexEyePosition({ vendor: "qualcomm", description: "Adreno 1540" })).toBe(false);
+            expect(ShouldUseVertexEyePosition({ vendor: "qualcomm", description: "Adreno 5400" })).toBe(false);
             expect(ShouldUseVertexEyePosition({ vendor: "apple", architecture: "metal-3" })).toBe(false);
             expect(ShouldUseVertexEyePosition({ vendor: "arm", description: "Mali-G52 MC2" })).toBe(false);
             expect(ShouldUseVertexEyePosition(undefined)).toBe(false);
+        });
+
+        it("exposes useVertexEyePosition on WebGPUEngine as a read-only creation-time setting", () => {
+            const descriptor = Object.getOwnPropertyDescriptor(WebGPUEngine.prototype, "useVertexEyePosition");
+            expect(descriptor?.get).toBeTypeOf("function");
+            expect(descriptor?.set).toBeUndefined();
         });
     });
 });
