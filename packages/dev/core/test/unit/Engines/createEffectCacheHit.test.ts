@@ -3306,6 +3306,348 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expect(firstAttempt.settle).toBeUndefined();
         expectNothingKeptForValidation(first);
     });
+
+    // Holds an object weakly, to see whether something else still holds it once the garbage is collected. Node has WeakRef, which the
+    // libraries of the test configuration do not declare
+    const holdWeakly = <T extends object>(target: T) => new (globalThis as unknown as { WeakRef: new (target: T) => { deref(): T | undefined } }).WeakRef(target);
+
+    it.each([
+        ["validates", "validates"],
+        ["fails its validation once the effect is ready", "rejected"],
+        ["gets ready and validates once its readiness poll timed out", "late"],
+        ["is still pending when the effect is disposed", "disposed"],
+    ] as const)("holds neither the context nor the validation a later preparation replaced once that preparation %s", async (_outcome, outcome) => {
+        const firstPreparation = prepareLikeWebGPU();
+        const first = createWithOptions();
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        const replacedContext = holdWeakly(first.getPipelineContext()!);
+        const replacedValidation = holdWeakly(first["_pendingValidation"]!);
+        // The later preparation replaces the context of the effect while its validation is pending, like a shader rebuild
+        const stuck = outcome === "late" ? prepareStuck() : undefined;
+        const laterPreparation = stuck ? undefined : prepareLikeWebGPU();
+        if (stuck) {
+            timeOut(() => first._prepareEffect());
+        } else {
+            first._prepareEffect();
+        }
+        firstPreparation.pass!();
+        await settle();
+        if (stuck) {
+            stuck.ready!();
+            stuck.settle!();
+            // The test no longer holds the arguments of the stuck preparation
+            stuck.ready = stuck.settle = undefined;
+        } else if (outcome === "rejected") {
+            laterPreparation!.fail!(new Error("WGSL validation error"));
+        } else {
+            if (outcome === "disposed") {
+                first.dispose(true);
+            }
+            laterPreparation!.pass!();
+        }
+        await settle();
+        expect(first.getCompilationError()).toMatch(outcome === "rejected" ? /WGSL validation error/ : /^$/);
+        expectNothingKeptForValidation(first);
+        // The mocked engine records the contexts it prepared, and their callbacks
+        vi.mocked(engine._preparePipelineContextAsync).mockClear();
+        // A WeakRef keeps its target alive until the end of the current job
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        collectGarbage();
+
+        expect(replacedContext.deref()).toBeUndefined();
+        expect(replacedValidation.deref()).toBeUndefined();
+    });
+
+    it.each([
+        ["in the call that prepares it", false],
+        ["once that call returned", true],
+    ])(
+        "keeps no failure handler, nor the validation it replaced, for a later preparation that the engine reports ready %s while its validation is pending",
+        async (_when, gateReadiness) => {
+            const firstPreparation = prepareLikeWebGPU();
+            const first = createWithOptions();
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+            const replacedValidation = holdWeakly(first["_pendingValidation"]!);
+            const laterPreparation = prepareLikeWebGPU({ gateReadiness });
+            first._prepareEffect();
+            firstPreparation.pass!();
+            await settle();
+            laterPreparation.readiness?.();
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+            // Ready: a failure no longer restores the replaced context, and only the validation of this preparation is pending
+            expect(first["_pendingValidation"]).toEqual({});
+            vi.mocked(engine._preparePipelineContextAsync).mockClear();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            collectGarbage();
+            expect(replacedValidation.deref()).toBeUndefined();
+            laterPreparation.pass!();
+            await settle();
+            expectNothingKeptForValidation(first);
+        }
+    );
+
+    it.each([
+        ["synchronously", false],
+        ["in parallel", true],
+    ])("gives no failure handler to a WebGL preparation, which no validation follows, when it compiles %s", async (_mode, parallel) => {
+        const compilation = parallel ? useParallelCompilation() : undefined;
+        try {
+            const prepare = engine._preparePipelineContextAsync;
+            // The compilation starts once the test awaits
+            const first = createWithOptions();
+            let attempt: object | null | undefined;
+            vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(function (this: NullEngine, ...args: Parameters<typeof prepare>) {
+                attempt = first["_pendingValidation"];
+                return prepare.apply(this, args);
+            });
+            await vi.waitFor(() => expect(compilation ? getContext(first)?.onCompiled : attempt).toBeTruthy());
+            if (compilation) {
+                compilation.completed = true;
+            }
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+            expect(attempt).toEqual({});
+            expectNothingKeptForValidation(first);
+        } finally {
+            compilation?.restore();
+        }
+    });
+
+    // Counts the entries read from the map of the requests that wait for an effect, by a copy of the map or by an iteration
+    const countReads = (effect: Effect) => {
+        const requests = effect["_cacheHits"]!;
+        const reads = { count: 0 };
+        Object.defineProperty(requests, Symbol.iterator, {
+            value: () => {
+                const iterator = Map.prototype.entries.call(requests);
+                return {
+                    next: () => {
+                        reads.count++;
+                        return iterator.next();
+                    },
+                    [Symbol.iterator]() {
+                        return this;
+                    },
+                };
+            },
+        });
+        return reads;
+    };
+
+    it.each([
+        ["a synchronous WebGL compilation completes", "synchronous"],
+        ["a parallel WebGL compilation completes in a readiness check", "parallel"],
+        ["a WebGL compilation fails", "failed"],
+        ["WebGPU reports the effect ready while its validation is pending", "provisional"],
+        ["a later WebGPU preparation fails before the effect is ready and restores the context", "restored"],
+    ] as const)("calls each waiting request before it reads the next one, with no copy of the requests, when %s", async (_case, path) => {
+        const compilation = path === "parallel" ? useParallelCompilation() : undefined;
+        try {
+            const webGPU = path === "provisional" || path === "restored";
+            const firstPreparation = webGPU ? prepareLikeWebGPU() : undefined;
+            if (path === "failed") {
+                vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+                    throw new Error("Compilation error");
+                });
+            }
+            const first = createWithOptions();
+            if (path === "restored") {
+                // Once WebGPU reported the effect ready, the requests keep their error callback for the pending validation
+                await vi.waitFor(() => {
+                    if (!first.isReady()) {
+                        throw new Error("The effect is not ready");
+                    }
+                });
+            }
+            const readsAtCalls: number[] = [];
+            let reads = { count: 0 };
+            const call = () => readsAtCalls.push(reads.count);
+            const errors = path === "failed" || path === "restored";
+            for (const requester of [new DrawWrapper(engine), undefined, new DrawWrapper(engine)]) {
+                createWithOptions({ onCompiled: errors ? null : call, onError: errors ? call : null, requester });
+            }
+            reads = countReads(first);
+            if (path === "restored") {
+                vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async () => {
+                    throw new Error("Preparation error");
+                });
+                first._prepareEffect(true);
+            }
+            // A parallel compilation completes in the readiness check of the render loop
+            await vi.waitFor(() => expect(!compilation || getContext(first)?.onCompiled).toBeTruthy());
+            if (compilation) {
+                compilation.completed = true;
+                first.isReady();
+            }
+            await vi.waitFor(() => expect(readsAtCalls).toHaveLength(3));
+
+            expect(readsAtCalls).toEqual([1, 2, 3]);
+            firstPreparation?.pass?.();
+            await settle();
+            expect(readsAtCalls).toHaveLength(3);
+            expectNothingKeptForValidation(first);
+        } finally {
+            compilation?.restore();
+        }
+    });
+
+    it.each([
+        ["passes", false],
+        ["fails", true],
+    ])(
+        "releases the context of a later preparation that gets ready once its readiness poll timed out and the effect was disposed, keeps nothing, and releases the restored context once, when its validation %s",
+        async (_result, fails) => {
+            const firstPreparation = prepareLikeWebGPU();
+            const first = createWithOptions();
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+            firstPreparation.pass!();
+            await settle();
+            const restored = first.getPipelineContext();
+            const stuck = prepareStuck();
+            timeOut(() => first._prepareEffect());
+            expect(first.getPipelineContext()).toBe(restored);
+            const late = vi.mocked(engine._preparePipelineContextAsync).mock.calls.at(-1)![0];
+            const deleted = vi.spyOn(engine, "_deletePipelineContext");
+            first.dispose(true);
+            stuck.ready!();
+            expect(first["_pendingValidation"]).toBeFalsy();
+            stuck.settle!(fails ? new Error("WGSL validation error") : undefined);
+            await settle();
+
+            expectNothingKeptForValidation(first);
+            expect(deleted.mock.calls.filter(([context]) => context === restored)).toHaveLength(1);
+            expect(deleted.mock.calls.filter(([context]) => context === late)).toHaveLength(1);
+        }
+    );
+
+    it.each([["the effect was disposed"], ["a later preparation replaced it"], ["its error callback prepared the effect again"]])(
+        "releases once the context that an effect without fallback kept when the readiness poll of its first preparation timed out, once %s and that preparation gets ready",
+        async (when) => {
+            const stuck = prepareStuck();
+            let laterPreparation: ReturnType<typeof prepareLikeWebGPU> | undefined;
+            const prepareAgain = (effect: Effect) => {
+                laterPreparation = prepareLikeWebGPU();
+                effect._prepareEffect();
+            };
+            const deleted = vi.spyOn(engine, "_deletePipelineContext");
+            vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+            let effect!: Effect;
+            try {
+                effect = createWithOptions({ onError: when === "its error callback prepared the effect again" ? prepareAgain : null });
+                for (let i = 0; i < 20 && !stuck.settle; i++) {
+                    await settle();
+                }
+                // A second readiness poll, which times out
+                effect.executeWhenCompiled(() => {});
+                vi.advanceTimersByTime(121000);
+            } finally {
+                vi.useRealTimers();
+            }
+            const kept = vi.mocked(engine._preparePipelineContextAsync).mock.calls[0][0];
+            if (when === "the effect was disposed") {
+                effect.dispose(true);
+            } else if (when === "a later preparation replaced it") {
+                prepareAgain(effect);
+            }
+            stuck.ready!();
+            stuck.settle!();
+            laterPreparation?.pass?.();
+            await settle();
+            stuck.ready = stuck.settle = undefined;
+
+            expect(effect.getPipelineContext() === kept).toBe(when === "the effect was disposed");
+            expect(deleted.mock.calls.filter(([context]) => context === kept)).toHaveLength(1);
+            expectNothingKeptForValidation(effect);
+        }
+    );
+
+    it.each([
+        ["passes", false],
+        ["fails", true],
+    ])(
+        "ends an error notification once a callback prepared the effect again, so the requests it did not reach wait for that preparation, whose validation %s",
+        async (_result, fails) => {
+            const firstPreparation = prepareLikeWebGPU();
+            const first = createWithOptions();
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+            let laterPreparation: ReturnType<typeof prepareLikeWebGPU> | undefined;
+            const prepareAgain = vi.fn(() => {
+                laterPreparation = prepareLikeWebGPU();
+                first._prepareEffect();
+            });
+            const later = { onCompiled: vi.fn(), onError: vi.fn() };
+            createWithOptions({ onError: prepareAgain, requester: new DrawWrapper(engine) });
+            createWithOptions({ ...later, requester: new DrawWrapper(engine) });
+            expect(later.onCompiled).toHaveBeenCalledOnce();
+            firstPreparation.fail!(new Error("WGSL validation error"));
+            await settle();
+
+            expect(prepareAgain).toHaveBeenCalledOnce();
+            expect(first.isReady()).toBe(true);
+            expect(later.onError).not.toHaveBeenCalled();
+            if (fails) {
+                laterPreparation!.fail!(new Error("Later WGSL validation error"));
+            } else {
+                laterPreparation!.pass!();
+            }
+            await settle();
+            expect(later.onError.mock.calls).toEqual(fails ? [[first, first.getCompilationError()]] : []);
+            expect(first.getCompilationError()).toMatch(fails ? /Later WGSL validation error/ : /^$/);
+            expectNothingKeptForValidation(first);
+        }
+    );
+
+    it("still reports to its callbacks and to the engine the error of an effect disposed before its asynchronous shader preparation failed", async () => {
+        let failPreparation = (_error: Error) => {};
+        const onError = vi.fn();
+        const engineObserver = vi.fn();
+        engine.onEffectErrorObservable.add(engineObserver);
+        const first = createWithOptions({ onError, extraInitializationsAsync: async () => await new Promise<void>((_resolve, reject) => (failPreparation = reject)) });
+        first.dispose();
+        failPreparation(new Error("Preparation error"));
+        await vi.waitFor(() => expect(engineObserver).toHaveBeenCalledOnce());
+
+        expect(onError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+        expect(first.getCompilationError()).toMatch(/Preparation error/);
+    });
+
+    it("makes a request that a callback of the readiness notification makes once it prepared the effect again wait for that preparation", async () => {
+        const compilation = useParallelCompilation();
+        try {
+            const first = createWithOptions();
+            const nestedOnCompiled = vi.fn();
+            const laterOnCompiled = vi.fn();
+            const prepare = engine._preparePipelineContextAsync;
+            let prepareLater = () => {};
+            createWithOptions({
+                requester: new DrawWrapper(engine),
+                onCompiled: () => {
+                    // Prepared again, like for a shader rebuild, by an engine that compiles once the test lets it
+                    vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(function (this: NullEngine, ...args: Parameters<typeof prepare>) {
+                        prepareLater = () => prepare.apply(this, args);
+                    });
+                    first._prepareEffect();
+                    createWithOptions({ onCompiled: nestedOnCompiled });
+                },
+            });
+            createWithOptions({ onCompiled: laterOnCompiled, requester: new DrawWrapper(engine) });
+            // The compilation completes in the readiness check of the render loop
+            await vi.waitFor(() => expect(getContext(first)?.onCompiled).toBeTruthy());
+            compilation.completed = true;
+            first.isReady();
+
+            expect(laterOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+            expect(first.isReady()).toBe(false);
+            expect(nestedOnCompiled).not.toHaveBeenCalled();
+            prepareLater();
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+            expect(nestedOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+            expect(laterOnCompiled).toHaveBeenCalledOnce();
+        } finally {
+            compilation.restore();
+        }
+    });
 });
 
 describe("Material.onCompiled with an effect from the engine cache", () => {
