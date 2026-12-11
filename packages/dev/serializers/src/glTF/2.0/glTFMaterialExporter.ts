@@ -281,6 +281,11 @@ export class GLTFMaterialExporter {
     // The URLs of the image files whose request failed once (see _imageFileRequests)
     private _failedImageFiles = new Set<string>();
 
+    // The images that were to be written from the bytes a texture was loaded from (see _internalTextureToImage), but whose
+    // request for the file failed for the first time. The exports waiting for one read the texture back, while a later export
+    // ignores it and requests the file again (see _getEncodedImage).
+    private _retryableEncodedImages = new WeakSet<Promise<Nullable<number>>>();
+
     // The image a check approved for each texture (see _canWriteImageWithoutReadbackAsync): its internal texture and
     // requested MIME type, which later checks and the image writer use, so that the writer writes the image the check
     // approved even when the texture is given another image meanwhile, as with updateURL or replaceImage.
@@ -1906,10 +1911,18 @@ export class GLTFMaterialExporter {
         // the texture, and of any internal texture loaded from the same image source, shares that image.
         let encoded = this._getEncodedImage(internalTexture, requestedMimeType);
         if (encoded === undefined) {
-            encoded = (async () => {
+            let created: Promise<Nullable<number>> | undefined = undefined;
+            created = (async () => {
                 const cache = await this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType, true);
+                if (cache === undefined) {
+                    // A request for the file that failed for the first time does not show that the texture has no bytes to write,
+                    // so a later export requests it again
+                    this._retryableEncodedImages.add(created!);
+                    return null;
+                }
                 return cache ? await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType })) : null;
             })();
+            encoded = created;
             const { key, isSource } = this._getImageKey(internalTexture, requestedMimeType);
             if (isSource) {
                 this._imageSourceToImage.set(key, encoded);
@@ -2045,15 +2058,17 @@ export class GLTFMaterialExporter {
      * image source (see _getImageKey).
      * @param internalTexture The internal texture
      * @param requestedMimeType The MIME type the texture asks for, or "none"
-     * @returns The index of the image, or null when the bytes cannot be written as they are, or undefined when none is
+     * @returns The index of the image, or null when the bytes cannot be written as they are, or undefined when none is, or
+     * when the request for the file failed for the first time (see _retryableEncodedImages)
      */
     private _getEncodedImage(internalTexture: InternalTexture, requestedMimeType: string): Promise<Nullable<number>> | undefined {
         const image = this._internalTextureToImage[internalTexture.uniqueId]?.[requestedMimeType];
-        if (image !== undefined) {
+        if (image !== undefined && !this._retryableEncodedImages.has(image)) {
             return image;
         }
         const { key, isSource } = this._getImageKey(internalTexture, requestedMimeType);
-        return isSource ? this._imageSourceToImage.get(key) : undefined;
+        const sourceImage = isSource ? this._imageSourceToImage.get(key) : undefined;
+        return sourceImage && !this._retryableEncodedImages.has(sourceImage) ? sourceImage : undefined;
     }
 
     private async _exportImageAsync(name: string, imageData: Blob): Promise<number> {

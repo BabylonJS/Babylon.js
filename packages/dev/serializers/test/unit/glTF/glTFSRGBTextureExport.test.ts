@@ -1048,9 +1048,9 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         return { texture, ktx2, fetch };
     }
 
-    async function ktx2ImageBytesAsync({ gltf, files }: Awaited<ReturnType<typeof exportAsync>>, textureIndex: number) {
+    async function ktx2ImageBytesAsync({ gltf, files }: Awaited<ReturnType<typeof exportAsync>>, textureIndex: number, name = "shared") {
         const image = gltf.images![(gltf.textures![textureIndex].extensions?.KHR_texture_basisu as { source: number }).source];
-        expect(image.uri).toBe("shared.ktx2");
+        expect(image.uri).toBe(`${name}.ktx2`);
         return Array.from(new Uint8Array(await (files[image.uri!] as Blob).arrayBuffer()));
     }
 
@@ -1096,6 +1096,27 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         }
         return wrapper;
     }
+
+    it("requests the KTX2 file of a compressed texture again for the export as stored of another texture of it when the request for it failed", async () => {
+        const { texture, ktx2, fetch } = createKTX2TextureWithFailedRequest();
+        const first = new PBRMaterial("first", scene);
+        first.emissiveTexture = texture;
+        CreateBox("first", { size: 1 }, scene).material = first;
+        const second = new PBRMaterial("second", scene);
+        second.emissiveTexture = shareInternalTexture(texture, "other");
+        CreateBox("second", { size: 1 }, scene).material = second;
+        // The first export as stored draws the texture instead.
+        const draw = vi.mocked(GetTextureDataAsync);
+        draw.mockClear();
+        draw.mockImplementationOnce(async () => new Uint8Array(64));
+        const exported = await exportAsync();
+
+        expect(draw).toHaveBeenCalledTimes(1);
+        expect(exported.gltf.materials![0].emissiveTexture).toBeDefined();
+        // The second requests the file again, and exports it.
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(await ktx2ImageBytesAsync(exported, exported.gltf.materials![1].emissiveTexture!.index, "other")).toEqual(Array.from(ktx2));
+    });
 
     it("requests the KTX2 file of a compressed texture that materials share only twice when every request for it fails", async () => {
         const { texture, fetch } = createKTX2TextureWithFailedRequest();
