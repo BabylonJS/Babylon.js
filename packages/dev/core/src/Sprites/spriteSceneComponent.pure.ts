@@ -420,6 +420,9 @@ export function RegisterSpriteSceneComponent(): void {
 
     Scene.prototype.setPointerOverSprite = function (sprite: Nullable<Sprite>): void {
         if (this._pointerOverSprite === sprite) {
+            if (sprite) {
+                this._inputManager?._onPointerOverSpriteChanged(sprite);
+            }
             return;
         }
 

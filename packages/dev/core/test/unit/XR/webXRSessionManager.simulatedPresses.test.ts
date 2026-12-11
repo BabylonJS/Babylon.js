@@ -1292,7 +1292,10 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         spriteManager.dispose();
     });
 
-    it("leaves a mouse-established sprite hover intact when an XR controller's first move hits a mesh and detaches", async () => {
+    it.each([
+        { label: "different pointerId (mouse)", useControllerPointerId: false },
+        { label: "same numeric pointerId (application move)", useControllerPointerId: true },
+    ])("leaves an application-established sprite hover intact ($label) when an XR controller's first move hits a mesh and detaches", async ({ useControllerPointerId }) => {
         const spriteManager = new SpriteManager("xrMixedInputSprites", "", 1, 64, scene);
         await vi.waitUntil(() => (spriteManager.spriteRenderer as any)._shadersLoaded === true);
         (scene as any)._registerTransientComponents();
@@ -1326,6 +1329,7 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
             disableScenePointerVectorUpdate: true,
         });
         far.attach();
+        const xrPointerId: number = (far as any)._controllers["mixed-input-xr"].id;
 
         vi.spyOn(scene, "pickSprite").mockImplementation(() => {
             const pick = new PickingInfo();
@@ -1334,8 +1338,9 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
             return pick;
         });
 
-        // Mouse (pointerId 1) establishes hover on sprite A.
-        scene.simulatePointerMove(new PickingInfo(), { pointerId: 1, pointerType: "mouse" });
+        // Application move establishes hover on sprite A before the controller's first frame.
+        const appPointerId = useControllerPointerId ? xrPointerId : 1;
+        scene.simulatePointerMove(new PickingInfo(), { pointerId: appPointerId, pointerType: "mouse" });
         expect(scene.getPointerOverSprite()).toBe(spriteA);
         expect(spriteAOutCount).toBe(0);
 
@@ -1355,13 +1360,108 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         }, PointerEventTypes.POINTERMOVE);
 
         // Far controller's first move hits mesh B and detaches during mesh pointer-over:
-        // the aborted XR move must not retire the mouse's hover on sprite A.
+        // the aborted XR move must not retire the application's hover on sprite A.
         frame();
 
         expect(detached).toBe(true);
         expect(spriteAOutCount).toBe(0);
         expect(scene.getPointerOverSprite()).toBe(spriteA);
         expect(deliveredMoves).toEqual([]);
+
+        scene.onPointerObservable.remove(moveObserver);
+        end();
+        far.dispose();
+        meshB.dispose();
+        spriteManager.dispose();
+    });
+
+    it("preserves sprite hover without firing out or duplicate over when a detach callback moves another pointer onto the already-hovered sprite", async () => {
+        const spriteManager = new SpriteManager("xrRenewSameSprite", "", 1, 64, scene);
+        await vi.waitUntil(() => (spriteManager.spriteRenderer as any)._shadersLoaded === true);
+        (scene as any)._registerTransientComponents();
+        const spriteA = new Sprite("spriteA", spriteManager);
+        spriteA.actionManager = new ActionManager(scene);
+
+        let spriteAOverCount = 0;
+        let spriteAOutCount = 0;
+        spriteA.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => {
+                spriteAOverCount++;
+            })
+        );
+        spriteA.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                spriteAOutCount++;
+            })
+        );
+
+        const meshB = MeshBuilder.CreateBox("meshBRenewSame", { size: 2 }, scene);
+        meshB.position.set(5, 0, 0);
+        meshB.isPickable = true;
+        meshB.computeWorldMatrix(true);
+        meshB.actionManager = new ActionManager(scene);
+
+        const { end } = await startSession();
+        const { input } = createInput("renew-same-sprite-xr");
+        let aimAtMesh = false;
+        input.getWorldPointerRayToRef = (ray: Ray) => {
+            if (aimAtMesh) {
+                ray.origin.set(5, 0, -5);
+                ray.direction.set(0, 0, 1);
+                ray.length = 100;
+            } else {
+                ray.origin.set(0, 50, -5);
+                ray.direction.set(0, 1, 0);
+                ray.length = 100;
+            }
+        };
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+
+        vi.spyOn(scene, "pickSprite").mockImplementation(() => {
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.pickedSprite = spriteA;
+            return pick;
+        });
+
+        // Frame 1: tracked far controller establishes hover on sprite A.
+        frame();
+        expect(scene.getPointerOverSprite()).toBe(spriteA);
+        expect(spriteAOverCount).toBe(1);
+        expect(spriteAOutCount).toBe(0);
+
+        let detached = false;
+        meshB.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => {
+                if (!detached) {
+                    detached = true;
+                    far.detach();
+                    // A mouse move synchronously picks the already-hovered sprite A.
+                    scene.simulatePointerMove(new PickingInfo(), { pointerId: 1, pointerType: "mouse" });
+                }
+            })
+        );
+
+        const deliveredMoves: number[] = [];
+        const moveObserver = scene.onPointerObservable.add((pi) => {
+            deliveredMoves.push((pi.event as IPointerEvent).pointerId);
+        }, PointerEventTypes.POINTERMOVE);
+
+        // Frame 2: tracked far controller hits mesh B, detaches, and mouse move picks already-hovered sprite A.
+        aimAtMesh = true;
+        frame();
+
+        expect(detached).toBe(true);
+        expect(scene.getPointerOverSprite()).toBe(spriteA);
+        expect(spriteAOutCount).toBe(0);
+        expect(spriteAOverCount).toBe(1);
+        expect(deliveredMoves).toEqual([1]);
 
         scene.onPointerObservable.remove(moveObserver);
         end();
