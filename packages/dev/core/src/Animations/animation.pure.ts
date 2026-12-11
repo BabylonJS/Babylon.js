@@ -82,6 +82,8 @@ export interface IMakeAnimationAdditiveOptions {
 export interface _IAnimationState {
     key: number;
     repeatCount: number;
+    /** Use the state-local key cursor without reading or updating playback cursors. */
+    useIndependentKeyLookup?: boolean;
     workValue?: any;
     loopMode?: number;
     offsetValue?: any;
@@ -599,7 +601,7 @@ export class Animation {
         const keys = this._keys;
         let key: number;
 
-        if (!this._coreAnimation) {
+        if (state.useIndependentKeyLookup || !this._coreAnimation) {
             const keysLength = keys.length;
 
             key = state.key;
@@ -620,7 +622,9 @@ export class Animation {
                 return searchClosestKeyOnly ? undefined : this._getKeyValue(keys[keysLength - 1].value);
             }
 
-            this._key = key;
+            if (!state.useIndependentKeyLookup) {
+                this._key = key;
+            }
         } else {
             key = this._coreAnimation._key;
         }

@@ -134,7 +134,9 @@ export interface IExportOptions {
     metadataSelector?(metadata: any): any;
 
     /**
-     * The sample rate to bake animation curves. Defaults to 1 / 60.
+     * The interval in seconds between samples when baking animation curves. Defaults to 1 / 60.
+     * If baking exceeds one million candidate samples across the export, the export rejects. Increase the interval
+     * or use {@link shouldExportAnimation} to export fewer tracks.
      */
     animationSampleRate?: number;
 
