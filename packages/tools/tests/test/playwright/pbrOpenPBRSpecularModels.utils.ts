@@ -685,7 +685,7 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
     test(`PBR keeps the weighted F82 metal lobe without the environment BRDF lookup (${engineName})`, async ({ page }) => {
         await setUpPageAsync(page, engineName);
         try {
-            const { paths, ...results }: Record<string, Pixel> & { paths: boolean[] } = await page.evaluate(async () => {
+            const { results, paths }: { results: Record<string, Pixel>; paths: boolean[] } = await page.evaluate(async () => {
                 const BABYLON = window.BABYLON;
                 const { scene, environment, render, tilt } = (window as any).pbrSpecularTest;
                 scene.environmentTexture = environment;
@@ -749,7 +749,7 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
                 results.headOnWithLookup = await render(create(true, base, tint, 1));
                 const withLookupUsesLookup = usesLookup();
                 results.headOnWithoutLookup = await render(create(false, base, tint, 1));
-                return { ...results, paths: [withLookupUsesLookup, usesLookup()] };
+                return { results, paths: [withLookupUsesLookup, usesLookup()] };
             });
             const message = JSON.stringify(results);
             expectClose(results.blackWithLookup, [0, 0, 0], 0.0001, `black metal with the lookup: ${message}`);
