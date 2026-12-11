@@ -442,7 +442,8 @@ export const evaluateInitEngineForVisualization = async ({
         forceUseNonCompatibilityMode: window.forceUseNonCompatibilityMode,
         engineName,
         renderer: (window.engine as any)._glRenderer,
-        clipControlSupported: useNDCHalfZRange && (window.engine as any)?._gl?.getSupportedExtensions()?.includes("EXT_clip_control"),
+        // Only the WebGL engine has a GL context
+        clipControlSupported: useNDCHalfZRange && window.engine instanceof BABYLON.Engine && !!window.engine._gl?.getSupportedExtensions()?.includes("EXT_clip_control"),
         isNDCHalfZRange: window.engine?.isNDCHalfZRange,
     };
 };
@@ -704,13 +705,14 @@ export const evaluateDisposeSceneForVisualization = async (engineFlags: { forceU
 
 export const evaluateIsGLError = async () => {
     try {
-        const gl = (window.engine as any)._gl,
-            glError = gl ? gl.getError() : 0;
-        if (gl && glError !== 0) {
+        const engine = window.engine;
+        // A missing engine reports an error, as reading its context did
+        if (!engine) {
             return true;
-        } else {
-            return false;
         }
+        // Only the WebGL engine has a GL context
+        const gl = engine instanceof BABYLON.Engine ? engine._gl : null;
+        return !!gl && gl.getError() !== gl.NO_ERROR;
     } catch (e) {
         return true;
     }

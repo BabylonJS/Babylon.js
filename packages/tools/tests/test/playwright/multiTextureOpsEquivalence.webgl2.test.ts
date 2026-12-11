@@ -3,6 +3,17 @@ import { getGlobalConfig, evaluateInitEngine, evaluateCreateScene, evaluateDispo
 
 let page: Page;
 
+/** A layer operation of a scenario, with the fields that operation needs */
+type LayerOperation = { op: "insert"; layer: number; url: string } | { op: "remove"; layer: number } | { op: "add"; url: string } | { op: "addBad" };
+
+/** A scenario: the layers to start from, the operations to apply, and the layers they must produce */
+interface ILayerScenario {
+    name: string;
+    initial: readonly string[];
+    ops: readonly LayerOperation[];
+    expected: readonly string[];
+}
+
 /**
  * Equivalence integration test (runs under BOTH the webgl2 and webgpu Playwright projects):
  * mutating a MultiTexture via insertLayerAsync / removeLayerAsync / addLayerAsync must produce
@@ -78,7 +89,7 @@ test.describe("MultiTexture layered ops equivalence", () => {
             ops: [{ op: "addBad" }, { op: "remove", layer: 1 }],
             expected: ["rock", "bad"],
         },
-    ] as const) {
+    ] as const satisfies readonly ILayerScenario[]) {
         test(`${scenario.name}: mutation equals direct instantiation`, async () => {
             const diag = await page.evaluate(
                 async ({
@@ -89,7 +100,7 @@ test.describe("MultiTexture layered ops equivalence", () => {
                 }: {
                     scenarioName: string;
                     initial: readonly string[];
-                    ops: readonly { op: string; layer?: number; url?: string }[];
+                    ops: readonly LayerOperation[];
                     expected: readonly string[];
                 }) => {
                     const scene = (window as any).scene;
@@ -173,19 +184,28 @@ test.describe("MultiTexture layered ops equivalence", () => {
                             tolerant
                         );
                         for (const op of ops) {
-                            if (op.op === "insert") {
-                                await mt.insertLayerAsync(op.layer!, byName[op.url!]);
-                            } else if (op.op === "remove") {
-                                await mt.removeLayerAsync(op.layer!);
-                            } else if (op.op === "add") {
-                                await mt.addLayerAsync(byName[op.url!]);
-                            } else if (op.op === "addBad") {
-                                // The layer load fails by design (invalid source); the entry is
-                                // appended as transparent and the rejection is the expected outcome.
-                                try {
-                                    await mt.addLayerAsync(byName.bad);
-                                } catch {
-                                    /* failed load is the scenario under test */
+                            switch (op.op) {
+                                case "insert":
+                                    await mt.insertLayerAsync(op.layer, byName[op.url]);
+                                    break;
+                                case "remove":
+                                    await mt.removeLayerAsync(op.layer);
+                                    break;
+                                case "add":
+                                    await mt.addLayerAsync(byName[op.url]);
+                                    break;
+                                case "addBad":
+                                    // The layer load fails by design (invalid source); the entry is
+                                    // appended as transparent and the rejection is the expected outcome.
+                                    try {
+                                        await mt.addLayerAsync(byName.bad);
+                                    } catch {
+                                        /* failed load is the scenario under test */
+                                    }
+                                    break;
+                                default: {
+                                    const unknownOperation: never = op;
+                                    throw new Error(`Unknown layer operation ${JSON.stringify(unknownOperation)}`);
                                 }
                             }
                         }
