@@ -103,7 +103,8 @@ vec3 computeProjectionTextureDiffuseLighting(sampler2D projectionLightSampler, m
         float roughness = max(info.roughness, geometricRoughnessFactor);
         float alphaG = convertRoughnessToAverageSlope(roughness);
 
-        #ifdef IRIDESCENCE
+        // OpenPBR passes a Fresnel that already includes its thin film, and doesn't set iridescenceIntensity.
+        #if defined(IRIDESCENCE) && !defined(OPENPBR_FRAGMENT_SHADER)
             fresnel = mix(fresnel, reflectance0, info.iridescenceIntensity);
         #endif
 
@@ -182,7 +183,7 @@ float evalFuzz(vec3 L, float NdotL, float NdotV, vec3 T, vec3 B, vec3 ltcLut)
 
 #if defined(ANISOTROPIC) && defined(ANISOTROPIC_OPENPBR)
     // Version used in OpenPBR differs only in that it does not include the Fresnel term.
-    vec3 computeAnisotropicSpecularLighting(preLightingInfo info, vec3 V, vec3 N, vec3 T, vec3 B, float anisotropy, float geometricRoughnessFactor, vec3 lightColor) {
+    vec3 computeAnisotropicSpecularLighting(preLightingInfo info, vec3 V, vec3 N, vec3 T, vec3 B, float anisotropy, vec3 lightColor) {
         float NdotH = saturateEps(dot(N, info.H));
         float TdotH = dot(T, info.H);
         float BdotH = dot(B, info.H);
@@ -192,7 +193,6 @@ float evalFuzz(vec3 L, float NdotL, float NdotV, vec3 T, vec3 B, vec3 ltcLut)
         float BdotL = dot(B, info.L);
         float alphaG = convertRoughnessToAverageSlope(info.roughness);
         vec2 alphaTB = getAnisotropicRoughness(alphaG, anisotropy);
-        alphaTB = max(alphaTB, square(geometricRoughnessFactor));
 
         float distribution = normalDistributionFunction_BurleyGGX_Anisotropic(NdotH, TdotH, BdotH, alphaTB);
         float smithVisibility = smithVisibility_GGXCorrelated_Anisotropic(info.NdotL, info.NdotV, TdotV, BdotV, TdotL, BdotL, alphaTB);

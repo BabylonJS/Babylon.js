@@ -67,7 +67,7 @@ const EdgeTint = [0.2, 0.5, 0.9];
  * Renders a gold metal plane lit only by a light at the mirror angle of the camera, with and without anisotropy, and checks
  * that the anisotropic direct specular uses the same Fresnel as the isotropic one: the conductor Fresnel model with its edge
  * tint, the specular weight and the base color. For OpenPBRMaterial, a near-zero anisotropy must also give the isotropic
- * lobe's magnitude.
+ * lobe's magnitude, with and without a thin film.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "webgpu") {
@@ -263,7 +263,7 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
                     target.activeCamera = camera;
                     target.renderList = [plane];
 
-                    const render = async (roughness: number, anisotropy: number, specularWeight: number, pixelOffset: number[]) => {
+                    const render = async (roughness: number, anisotropy: number, thinFilm: boolean, specularWeight: number, pixelOffset: number[]) => {
                         const material = new BABYLON.OpenPBRMaterial("material", scene);
                         material.allowShaderHotSwapping = false;
                         material.baseColor = new BABYLON.Color3(1, 0.766, 0.336);
@@ -273,6 +273,12 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
                         material.specularRoughness = roughness;
                         material.specularWeight = specularWeight;
                         material.specularRoughnessAnisotropy = anisotropy;
+                        if (thinFilm) {
+                            // The metal lobe's Fresnel then includes the thin film, and the IRIDESCENCE define is set too.
+                            material.thinFilmWeight = 1;
+                            material.thinFilmThickness = 0.5;
+                            material.thinFilmIor = 1.5;
+                        }
                         plane.material = material;
                         await scene.whenReadyAsync();
                         // Each render is a new frame, so the material prepares its defines again.
@@ -297,14 +303,16 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
                         // At normal incidence, read off the center of the highlight, where neither lobe saturates.
                         const pixelOffset = view === "normal" ? [3, 2] : [0, 0];
                         // Anisotropy must be above 0 to take the anisotropic shader path.
-                        for (const [name, anisotropy] of [
-                            ["isotropic", 0],
-                            ["anisotropy 0.001", 0.001],
-                            ["anisotropy 0.5", 0.5],
+                        for (const [name, anisotropy, thinFilm] of [
+                            ["isotropic", 0, false],
+                            ["anisotropy 0.001", 0.001, false],
+                            ["anisotropy 0.5", 0.5, false],
+                            ["thin film, isotropic", 0, true],
+                            ["thin film, anisotropy 0.001", 0.001, true],
                         ] as const) {
                             const sweep: { [specularWeight: string]: number[] } = {};
                             for (const specularWeight of specularWeights) {
-                                sweep[specularWeight] = await render(roughness, anisotropy, specularWeight, pixelOffset);
+                                sweep[specularWeight] = await render(roughness, anisotropy, thinFilm, specularWeight, pixelOffset);
                             }
                             results[`${view} view, ${name}`] = sweep;
                         }
@@ -319,6 +327,13 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
                 // With almost no anisotropy, the anisotropic lobe has the isotropic lobe's roughness, so the highlights match.
                 expectSameFresnel(results[`${view} view, anisotropy 0.001`], isotropic, `${view} view, anisotropy 0.001`, true);
                 expectSameFresnel(results[`${view} view, anisotropy 0.5`], isotropic, `${view} view, anisotropy 0.5`);
+                // With a thin film, both lobes must use the thin film Fresnel the metal lobe computes, unchanged.
+                expectSameFresnel(
+                    results[`${view} view, thin film, anisotropy 0.001`],
+                    results[`${view} view, thin film, isotropic`],
+                    `${view} view, thin film, anisotropy 0.001`,
+                    true
+                );
             }
         } finally {
             await page.evaluate(evaluateDisposeEngine);

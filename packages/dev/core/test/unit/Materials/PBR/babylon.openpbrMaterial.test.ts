@@ -231,7 +231,7 @@ describe("OpenPBRMaterial", () => {
         ])("applies the conductor Fresnel to the anisotropic metal lobe in %s", (_language, shader) => {
             // The OpenPBR anisotropic specular has no Fresnel term, so the metal lobe must apply the one the isotropic lobe uses.
             expect(shader).toContain(
-                "slab_metal=computeAnisotropicSpecularLighting(preInfo{X},viewDirectionW,normalW,baseGeoInfo.anisotropicTangent,baseGeoInfo.anisotropicBitangent,baseGeoInfo.anisotropy,0.0,shadowedLightColor)*coloredFresnel"
+                "slab_metal=computeAnisotropicSpecularLighting(preInfo{X},viewDirectionW,normalW,baseGeoInfo.anisotropicTangent,baseGeoInfo.anisotropicBitangent,baseGeoInfo.anisotropy,shadowedLightColor)*coloredFresnel"
             );
         });
 
@@ -242,17 +242,6 @@ describe("OpenPBRMaterial", () => {
             // alphaG is already the squared roughness, so the anisotropic alphas scale it linearly, as the IBL path does.
             expect(shader).toMatch(/alphaT(?:: f32)?=max\(alphaG\*sqrt\(2\.0\/\(1\.0\+\(1\.0-anisotropy\)\*\(1\.0-anisotropy\)\)\),MINIMUMVARIANCE\)/);
             expect(shader).not.toContain("alphaG*alphaG*sqrt");
-        });
-
-        it.each([
-            ["GLSL", pbrDirectLightingFunctionsGLSL.shader, "alphaTB=max(alphaTB,square(geometricRoughnessFactor));"],
-            ["WGSL", pbrDirectLightingFunctionsWGSL.shader, "alphaTB=max(alphaTB,vec2f(geometricRoughnessFactor*geometricRoughnessFactor));"],
-        ])("clamps the OpenPBR anisotropic roughness to the geometric roughness factor in %s", (_language, shader, clamp) => {
-            const start = shader.indexOf("#if defined(ANISOTROPIC) && defined(ANISOTROPIC_OPENPBR)");
-            const end = shader.indexOf("#elif defined(ANISOTROPIC)", start);
-            expect(start).toBeGreaterThanOrEqual(0);
-            expect(end).toBeGreaterThan(start);
-            expect(shader.slice(start, end)).toContain(clamp);
         });
     });
 
