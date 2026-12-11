@@ -60,7 +60,10 @@ const createEngine = () => {
         pendingCompilations.shift()!(null);
     };
 
-    return { createComputeEffect, failCompilation, succeedCompilation };
+    /** What WebGPU device recovery does: recompile every cached effect in place, without recreating it. */
+    const recoverDevice = () => WebGPUEngine.prototype._rebuildComputeEffects.call(engine as unknown as WebGPUEngine);
+
+    return { createComputeEffect, failCompilation, succeedCompilation, recoverDevice };
 };
 
 describe("WebGPUEngine.createComputeEffect cache hits", () => {
@@ -139,26 +142,28 @@ describe("WebGPUEngine.createComputeEffect cache hits", () => {
         expect(onCompiled).not.toHaveBeenCalled();
     });
 
-    it("releases the creating caller's callbacks once compilation succeeds", () => {
+    it("releases the creating caller's callbacks once compilation succeeds when asked to", () => {
         const { createComputeEffect, succeedCompilation } = createEngine();
         const onCompiled = vi.fn();
-        const effect = createComputeEffect({ onCompiled, onError: vi.fn() });
+        const effect = createComputeEffect({ onCompiled, onError: vi.fn(), releaseCallbacksOnSettle: true });
 
         succeedCompilation();
 
         expect(onCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+        expect(onCompiled.mock.contexts[0]).toBe(effect);
         expect(effect.onCompiled).toBeNull();
         expect(effect.onError).toBeNull();
     });
 
-    it("releases the creating caller's callbacks once compilation fails", () => {
+    it("releases the creating caller's callbacks once compilation fails when asked to", () => {
         const { createComputeEffect, failCompilation } = createEngine();
         const onError = vi.fn();
-        const effect = createComputeEffect({ onCompiled: vi.fn(), onError });
+        const effect = createComputeEffect({ onCompiled: vi.fn(), onError, releaseCallbacksOnSettle: true });
 
         failCompilation("notDefinedAnywhere is not defined");
 
         expect(onError).toHaveBeenCalledOnce();
+        expect(onError.mock.contexts[0]).toBe(effect);
         expect(effect.onCompiled).toBeNull();
         expect(effect.onError).toBeNull();
     });
@@ -172,5 +177,27 @@ describe("WebGPUEngine.createComputeEffect cache hits", () => {
 
         expect(effect.onCompiled).toBe(onCompiled);
         expect(effect.onError).toBe(onError);
+    });
+
+    it("keeps the callbacks by default so a recompile of the settled effect reports again", () => {
+        const { createComputeEffect, succeedCompilation, failCompilation, recoverDevice } = createEngine();
+        const onCompiled = vi.fn(function (this: unknown) {});
+        const onError = vi.fn(function (this: unknown) {});
+        const effect = createComputeEffect({ onCompiled, onError });
+
+        succeedCompilation();
+        expect(onCompiled).toHaveBeenCalledOnce();
+        expect(onCompiled.mock.contexts[0]).toBe(effect);
+        expect(effect.onCompiled).toBe(onCompiled);
+        expect(effect.onError).toBe(onError);
+
+        recoverDevice();
+        succeedCompilation();
+        expect(onCompiled).toHaveBeenCalledTimes(2);
+
+        recoverDevice();
+        failCompilation("notDefinedAnywhere is not defined");
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onError.mock.contexts[0]).toBe(effect);
     });
 });

@@ -64,6 +64,12 @@ export interface IComputeEffectCreationOptions {
      * If true, the engine should create an explicit pipeline layout for the compute effect instead of using an automatic layout.
      */
     useExplicitComputePipelineLayout?: boolean;
+    /**
+     * If true, `onCompiled` and `onError` are one-shot: they are cleared from the effect once the first compilation settles,
+     * so a cached effect does not keep the creating caller's closure alive. Defaults to false (the callbacks stay on the effect
+     * and are called again each time the effect is recompiled, for example after a WebGPU device recovery).
+     */
+    releaseCallbacksOnSettle?: boolean;
 }
 
 /**
@@ -119,6 +125,7 @@ export class ComputeEffect {
     private _engine: AbstractEngine;
     private _isReady = false;
     private _compilationError = "";
+    private _releaseCallbacksOnSettle: boolean;
     /** @internal */
     public _key: string = "";
     private _computeSourceCodeOverride: string = "";
@@ -152,6 +159,7 @@ export class ComputeEffect {
         this.defines = options.defines ?? "";
         this.onError = options.onError;
         this.onCompiled = options.onCompiled;
+        this._releaseCallbacksOnSettle = !!options.releaseCallbacksOnSettle;
         this._entryPoint = options.entryPoint ?? "main";
         this._useExplicitComputePipelineLayout = !!options.useExplicitComputePipelineLayout;
 
@@ -415,7 +423,7 @@ export class ComputeEffect {
                 this._compilationError = "";
                 this._isReady = true;
                 const onCompiled = this._releaseCallbacks().onCompiled;
-                onCompiled?.(this);
+                onCompiled?.call(this, this);
                 this.onCompileObservable.notifyObservers(this);
                 this.onCompileObservable.clear();
 
@@ -437,14 +445,15 @@ export class ComputeEffect {
     }
 
     /**
-     * The creation callbacks belong to the caller that created the effect and only report its first compilation.
-     * Once that result is known they are dropped so a cached effect does not keep the caller's closure alive.
+     * Returns the current callbacks, clearing them from the effect only when the effect was created with `releaseCallbacksOnSettle`.
      * @returns the callbacks that were set
      */
     private _releaseCallbacks() {
         const { onCompiled, onError } = this;
-        this.onCompiled = null;
-        this.onError = null;
+        if (this._releaseCallbacksOnSettle) {
+            this.onCompiled = null;
+            this.onError = null;
+        }
         return { onCompiled, onError };
     }
 
@@ -495,7 +504,7 @@ export class ComputeEffect {
         }
 
         const onError = this._releaseCallbacks().onError;
-        onError?.(this, this._compilationError);
+        onError?.call(this, this, this._compilationError);
         this.onErrorObservable.notifyObservers(this);
     }
 
