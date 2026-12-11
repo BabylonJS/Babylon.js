@@ -674,7 +674,8 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
      * Without the environment BRDF lookup, the environment reflection falls back to an analytical Fresnel. With the
      * OpenPBR conductor model, the metal lobe there must still be the weighted F82 one: a black metal with a black edge
      * tint and a specular weight of 0 reflects nothing, even at a grazing angle, and a tinted metal reflects as it does
-     * with the lookup, whose metal lobe doesn't use the lookup either.
+     * with the lookup, whose metal lobe doesn't use the lookup either. At metalness 0 with alpha Fresnel, which scales the
+     * F90 of the analytical Fresnel for a low F0, the dielectric lobe must reflect as with the glTF conductor model.
      */
     test(`PBR keeps the weighted F82 metal lobe without the environment BRDF lookup (${engineName})`, async ({ page }) => {
         await setUpPageAsync(page, engineName);
@@ -703,11 +704,27 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
                 const black = [0, 0, 0];
                 const base = [0.95, 0.6, 0.3];
                 const tint = [0.2, 0.5, 1];
+                const createAlphaFresnelDielectric = (conductorModel: number) => {
+                    const material = new BABYLON.PBRMaterial("pbr", scene);
+                    material.albedoColor = BABYLON.Color3.Black();
+                    material.metallic = 0;
+                    material.roughness = 0.3;
+                    // A low F0, so alpha Fresnel scales the F90 down to about 0.5.
+                    material.metallicF0Factor = 0.5;
+                    material.useAlphaFresnel = true;
+                    material.brdf.dielectricSpecularModel = BABYLON.Constants.MATERIAL_DIELECTRIC_SPECULAR_MODEL_OPENPBR;
+                    material.brdf.conductorSpecularModel = conductorModel;
+                    material.brdf.useEnergyConservation = false;
+                    material.environmentBRDFTexture = null;
+                    return material;
+                };
                 return {
                     blackWithLookup: await render(create(true, black, black, 0)),
                     blackWithoutLookup: await render(create(false, black, black, 0)),
                     tintedWithLookup: await render(create(true, base, tint, 1)),
                     tintedWithoutLookup: await render(create(false, base, tint, 1)),
+                    alphaFresnelGltf: await render(createAlphaFresnelDielectric(BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_GLTF)),
+                    alphaFresnelOpenPBR: await render(createAlphaFresnelDielectric(BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_OPENPBR)),
                 };
             });
             const message = JSON.stringify(results);
@@ -715,6 +732,8 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
             expectClose(results.blackWithoutLookup, [0, 0, 0], 0.0001, `black metal without the lookup: ${message}`);
             expect(results.tintedWithoutLookup[0], message).toBeGreaterThan(0.05);
             expectClose(results.tintedWithoutLookup, results.tintedWithLookup, 0.002, `tinted metal: ${message}`);
+            expect(results.alphaFresnelGltf[0], message).toBeGreaterThan(0.01);
+            expectClose(results.alphaFresnelOpenPBR, results.alphaFresnelGltf, 0.002, `alpha Fresnel dielectric: ${message}`);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
@@ -724,12 +743,13 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
      * Without legacy specular energy conservation, a metal's diffuse is removed by the diffuse energy loss of punctual
      * lights. Area lights have no such term, so the OpenPBR conductor model keeps only the dielectric share of their
      * diffuse: a fully metallic surface with a specular weight of 0, lit only by a rectangular area light, is black,
-     * while a dielectric with the same color shows the light's diffuse.
+     * while a dielectric with the same color shows the light's diffuse. A light with a black specular color leaves out the
+     * specular code entirely, and must give the same.
      */
     test(`PBR area lights leave a metal no diffuse without legacy specular energy conservation (${engineName})`, async ({ page }) => {
         await setUpPageAsync(page, engineName);
         try {
-            const results: { dielectric: Pixel; metal: Pixel } = await page.evaluate(async () => {
+            const results: Record<string, Pixel> = await page.evaluate(async () => {
                 const BABYLON = window.BABYLON;
                 const { scene, render } = (window as any).pbrSpecularTest;
                 // Area lights emit along their local -Z axis: point the light's +Z away from the plane, which faces -Z.
@@ -749,12 +769,22 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
                     material.brdf.useLegacySpecularEnergyConservation = false;
                     return material;
                 };
-                return { dielectric: await render(create(0)), metal: await render(create(1)) };
+                const results: Record<string, Pixel> = {
+                    dielectric: await render(create(0)),
+                    metal: await render(create(1)),
+                };
+                // Without a specular color, the material has no SPECULARTERM.
+                light.specular = BABYLON.Color3.Black();
+                results["dielectric, black light specular"] = await render(create(0));
+                results["metal, black light specular"] = await render(create(1));
+                return results;
             });
             const message = JSON.stringify(results);
-            // The light's diffuse must show on the dielectric, or the check below proves nothing.
+            // The light's diffuse must show on the dielectric, or the checks below prove nothing.
             expect(results.dielectric[0], message).toBeGreaterThan(0.01);
-            expectClose(results.metal, [0, 0, 0], 0.0001, message);
+            expect(results["dielectric, black light specular"][0], message).toBeGreaterThan(0.01);
+            expectClose(results.metal, [0, 0, 0], 0.0001, `metal: ${message}`);
+            expectClose(results["metal, black light specular"], [0, 0, 0], 0.0001, `metal, black light specular: ${message}`);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
