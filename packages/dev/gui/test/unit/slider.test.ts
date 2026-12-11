@@ -89,10 +89,12 @@ describe("Slider step", () => {
         expect(dragTo(slider, 15.01)).toBe(0.3);
         expect(dragTo(slider, 14)).toBe(0.2);
         expect(dragTo(slider, 16)).toBe(0.3);
-        // The same tie far from minimum, where the index is large: 95.1 is halfway between 95.05 and 95.15
+        // The same tie far from minimum, where the index is large: x = 95.25 is exactly index 952.5, halfway between
+        // 95.25 and 95.35. (x = 95.05 is not a tie: the double nearest to 95.05 is just below the midpoint.)
         const wide = createSlider(0.05, 100.05, 0.1);
-        expect(dragTo(wide, 95.05)).toBe(95.15);
-        expect(dragTo(wide, 95.04)).toBe(95.05);
+        expect(dragTo(wide, 95.25)).toBe(95.35);
+        expect(dragTo(wide, 95.24)).toBe(95.25);
+        expect(dragTo(wide, 95.05)).toBe(95.05);
     });
 
     it("keeps exact ties on a signed range", () => {
@@ -204,5 +206,29 @@ describe("Slider step", () => {
         // 10^23 is not an exact double; dividing by it gives the double above 1.5e-22
         const slider = createSlider(0, 24e-23, 3e-23);
         expect(dragTo(slider, 62.5)).toBe(1.5e-22);
+    });
+
+    it("reconstructs a signed grid point without an intermediate rounding", () => {
+        // minimum + 3 * step rounds twice in floating point and lands on the double above 3e-23
+        const slider = createSlider(-6e-23, 6e-23, 3e-23);
+        expect(dragTo(slider, 75)).toBe(3e-23);
+        expect(dragTo(slider, 25)).toBe(-3e-23);
+        expect(dragTo(slider, 50)).toBe(0);
+    });
+
+    it("rounds an exact midpoint up when the track-space products both round", () => {
+        // x = 50 is exactly index 1.5, but 50 * (3 * step) and 100 * step round to a quotient just below 1.5
+        const step = 1 - 2 ** -47;
+        const slider = createSlider(0, 3 * step, step);
+        expect(dragTo(slider, 50)).toBe(2 * step);
+        expect(dragTo(slider, 50 - 2 ** -40)).toBe(step);
+    });
+
+    it("stays below a midpoint when the track-space numerator is subnormal", () => {
+        // On a 1px track, x just below 0.5 is just below the midpoint between minimum and maximum
+        const slider = createSlider(0, 2 ** -1022, 2 ** -1022);
+        slider._currentMeasure.copyFromFloats(0, 0, 1, 20);
+        expect(dragTo(slider, 0.5 - 2 ** -54)).toBe(0);
+        expect(dragTo(slider, 0.5)).toBe(2 ** -1022);
     });
 });
