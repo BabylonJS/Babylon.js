@@ -71,7 +71,7 @@ import {
     AreLightsReady,
     EffectHasDefine,
     GetEffectLightSlots,
-    AreLightSlotsReady,
+    AreLightsReadyForEffect,
 } from "../materialHelper.functions";
 import { _ShaderImportLoader } from "../../Misc/shaderImportLoader";
 import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrendering";
@@ -1094,17 +1094,10 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
      */
     private _areShaderLightsReady(scene: Scene, mesh: AbstractMesh, defines: PBRMaterialDefines, keptEffect: Nullable<Effect> = null): boolean {
         if (keptEffect) {
-            // The kept effect was built for earlier defines, which may have had other light slots, or been lit while the prepared
-            // ones aren't. Check the lights in its own slots, which _bindsLightSlotsOf made sure get bound.
-            const lightSlots = GetEffectLightSlots(keptEffect);
-            if (
-                EffectHasDefine(keptEffect, "UNLIT") ||
-                lightSlots.length === 0 ||
-                !(EffectHasDefine(keptEffect, "AREALIGHTUSED") || /#define CLUSTLIGHT_BATCH [1-9]/.test(keptEffect.defines))
-            ) {
-                return true;
-            }
-            return AreLightSlotsReady(mesh, lightSlots);
+            // The kept effect was built for earlier defines, which may have had other lights in its slots, or been lit while the
+            // prepared ones aren't. Check the lights now in its own slots, which _bindsLightSlotsOf made sure get bound, against
+            // the kinds of light it was built for.
+            return EffectHasDefine(keptEffect, "UNLIT") || AreLightsReadyForEffect(keptEffect, mesh.lightSources);
         }
         if (defines.UNLIT || !(defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"])) {
             return true;

@@ -1487,15 +1487,46 @@ export function GetEffectLightSlots(effect: Effect): readonly number[] {
 
 /**
  * @internal
- * Checks whether the lights of a mesh in some of its light slots are ready, such as the LTC textures of area lights.
- * @param mesh the mesh
- * @param slots the indices of the light slots, such as those of an effect (see GetEffectLightSlots)
- * @returns true if the lights in the slots are ready
+ * Checks whether an effect can draw with a light in one of its light slots, as far as the resources of the light go. In a slot the
+ * effect was built for an area light (AREALIGHTn), it samples the LTC textures, and in a slot built for a clustered light container
+ * (CLUSTLIGHTn) with batches, the batches. Only a light of that kind binds them, once ready. While shader hot swapping keeps a
+ * previous effect drawing, the light in the slot can differ from the one the effect was built for.
+ * @param effect the effect
+ * @param slot the index of the light slot
+ * @param light the light in the slot, if any
+ * @param samplesAreaLights whether the shader of the effect samples the LTC textures of area lights
+ * @param samplesClusteredLights whether the shader of the effect samples the batches of clustered light containers
+ * @returns true if the effect can draw with the light in the slot
  */
-export function AreLightSlotsReady(mesh: AbstractMesh, slots: readonly number[]): boolean {
-    const lights = mesh.lightSources;
-    for (const slot of slots) {
-        if (slot < lights.length && !lights[slot]._isReady()) {
+export function IsLightReadyForEffectSlot(effect: Effect, slot: number, light: Nullable<Light> | undefined, samplesAreaLights = true, samplesClusteredLights = true): boolean {
+    let define = "AREALIGHT" + slot;
+    if (!samplesAreaLights || !EffectHasDefine(effect, define)) {
+        define = "CLUSTLIGHT" + slot;
+        if (!samplesClusteredLights || !EffectHasDefine(effect, define) || !/#define CLUSTLIGHT_BATCH [1-9]/.test(effect.defines)) {
+            return true;
+        }
+    }
+    if (!light) {
+        return false;
+    }
+    const lightDefines: { [define: string]: unknown } = {};
+    light.prepareLightSpecificDefines(lightDefines, slot);
+    return !!lightDefines[define] && light._isReady();
+}
+
+/**
+ * @internal
+ * Checks whether an effect can draw with the lights bound in its light slots, as far as their resources go (see
+ * IsLightReadyForEffectSlot), such as the LTC textures of area lights.
+ * @param effect the effect, which may have been built for other lights while shader hot swapping keeps it drawing
+ * @param lights the lights bound in the light slots, by slot, such as the light sources of a mesh
+ * @param samplesAreaLights whether the shader of the effect samples the LTC textures of area lights
+ * @param samplesClusteredLights whether the shader of the effect samples the batches of clustered light containers
+ * @returns true if the lights in the light slots of the effect are ready for it
+ */
+export function AreLightsReadyForEffect(effect: Effect, lights: ArrayLike<Nullable<Light> | undefined>, samplesAreaLights = true, samplesClusteredLights = true): boolean {
+    for (const slot of GetEffectLightSlots(effect)) {
+        if (!IsLightReadyForEffectSlot(effect, slot, lights[slot], samplesAreaLights, samplesClusteredLights)) {
             return false;
         }
     }

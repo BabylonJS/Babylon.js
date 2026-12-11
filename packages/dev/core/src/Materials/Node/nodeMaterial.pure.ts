@@ -18,6 +18,7 @@ import { type SubMesh } from "../../Meshes/subMesh.pure";
 import { MaterialDefines } from "../../Materials/materialDefines";
 import { type NodeMaterialOptimizer } from "./Optimizers/nodeMaterialOptimizer";
 import { type Nullable } from "../../types";
+import { type Light } from "../../Lights/light";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
 import { Tools } from "../../Misc/tools.pure";
 import { SfeModeDefine } from "./Blocks/Fragment/smartFilterFragmentOutputBlock.pure";
@@ -64,7 +65,7 @@ import { type PrePassOutputBlock } from "./Blocks/Fragment/prePassOutputBlock.pu
 import { type NodeMaterialTeleportOutBlock } from "./Blocks/Teleport/teleportOutBlock.pure";
 import { type NodeMaterialTeleportInBlock } from "./Blocks/Teleport/teleportInBlock.pure";
 import { Logger } from "core/Misc/logger";
-import { PrepareDefinesForCamera, PrepareDefinesForPrePass, AreLightsTexturesReady, AreLightsReady } from "../materialHelper.functions";
+import { PrepareDefinesForCamera, PrepareDefinesForPrePass, AreLightsTexturesReady, AreLightsReady, AreLightsReadyForEffect } from "../materialHelper.functions";
 import { ImageProcessingDefinesMixin } from "../imageProcessingConfiguration.defines";
 import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { ShaderLanguage } from "../shaderLanguage";
@@ -1823,13 +1824,27 @@ export class NodeMaterial extends NodeMaterialBase {
             return false;
         }
 
-        // Check if the blocks are ready to draw with the selected effect, the previous one while shader hot swapping keeps it
+        // Check that the effect that draws the submesh can sample the resources of the lights the blocks bind in its light slots, such
+        // as the LTC textures of area lights. While shader hot swapping keeps a previous effect drawing, they can differ from the lights
+        // it was built for, or be missing.
         const drawingEffect = subMesh.effect;
-        if (drawingEffect) {
-            for (const block of this._sharedData.blockingBlocks) {
-                if (!block._isReadyToDrawWith(drawingEffect)) {
-                    return false;
+        const lightBlocks = this._sharedData.lightBlocks;
+        if (drawingEffect && lightBlocks.length > 0) {
+            const boundLights: Array<Nullable<Light>> = [];
+            let matchesBuild = true;
+            let samplesAreaLights = false;
+            let samplesClusteredLights = false;
+            for (const block of lightBlocks) {
+                // A light assigned to a block since the build leaves the effects without the code for it: build again to check its lights
+                if (!block._getBoundLights(boundLights, mesh, this.maxSimultaneousLights)) {
+                    matchesBuild = false;
+                    break;
                 }
+                samplesAreaLights ||= block._samplesAreaLightTextures(drawingEffect);
+                samplesClusteredLights ||= block._samplesClusteredLights(drawingEffect);
+            }
+            if (matchesBuild && !AreLightsReadyForEffect(drawingEffect, boundLights, samplesAreaLights, samplesClusteredLights)) {
+                return false;
             }
         }
 

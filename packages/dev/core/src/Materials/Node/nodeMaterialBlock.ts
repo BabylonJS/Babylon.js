@@ -5,6 +5,7 @@ import { NodeMaterialConnectionPoint, NodeMaterialConnectionPointDirection } fro
 import { NodeMaterialBlockTargets } from "./Enums/nodeMaterialBlockTargets";
 import { type Effect } from "../effect";
 import { type AbstractMesh } from "../../Meshes/abstractMesh";
+import { type Light } from "../../Lights/light";
 import { type Mesh } from "../../Meshes/mesh";
 import { type SubMesh } from "../../Meshes/subMesh";
 import { type NodeMaterial, type NodeMaterialDefines } from "./nodeMaterial";
@@ -594,14 +595,40 @@ export class NodeMaterialBlock {
 
     /**
      * @internal
-     * Checks if the block is ready to draw with the effect its material selected for a submesh: the previous effect while shader hot
-     * swapping keeps it drawing, the current one otherwise. Called for the blocking blocks once isReady passed and the effect is selected.
-     * @param effect the effect that draws the submesh
-     * @returns true if the block is ready to draw with the effect
+     * Lists the lights the block binds in the light slots of the effects of a mesh, by slot, as its bind does. The material checks
+     * that the effect drawing the mesh can sample their resources (see IsLightReadyForEffectSlot), since shader hot swapping can keep
+     * drawing with an effect built for other lights. Called for the blocks that register in lightBlocks while building.
+     * @param boundLights the lights bound in the light slots, by slot, to add the lights of the block to
+     * @param mesh the mesh to draw
+     * @param maxSimultaneousLights the light cap of the material
+     * @returns false if the effects of the material no longer match what bind binds, as when the light of the block changed since the
+     * build, so that the lights can't be checked against them
      */
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    public _isReadyToDrawWith(effect: Effect): boolean {
+    public _getBoundLights(boundLights: Array<Nullable<Light>>, mesh: AbstractMesh, maxSimultaneousLights: number): boolean {
         return true;
+    }
+
+    /**
+     * @internal
+     * Tells whether the code of the block samples the LTC textures of the area lights in its light slots with an effect.
+     * @param effect the effect that draws the mesh
+     * @returns true if the block samples the LTC textures with the effect
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _samplesAreaLightTextures(effect: Effect): boolean {
+        return false;
+    }
+
+    /**
+     * @internal
+     * Tells whether the code of the block samples the batches of the clustered light containers in its light slots with an effect.
+     * @param effect the effect that draws the mesh
+     * @returns true if the block samples the batches with the effect
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _samplesClusteredLights(effect: Effect): boolean {
+        return false;
     }
 
     protected _linkConnectionTypes(inputIndex0: number, inputIndex1: number, looseCoupling = false) {

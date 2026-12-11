@@ -52,7 +52,7 @@ import {
     AreLightsTexturesReady,
     AreLightsReady,
     GetEffectLightSlots,
-    AreLightSlotsReady,
+    AreLightsReadyForEffect,
 } from "../materialHelper.functions";
 import { Constants } from "../../Engines/constants";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
@@ -2512,13 +2512,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      */
     private _areShaderLightsReady(scene: Scene, mesh: AbstractMesh, defines: OpenPBRMaterialDefines, keptEffect: Nullable<Effect> = null): boolean {
         if (keptEffect) {
-            // The kept effect was built for earlier defines, which may have had other light slots. Check the lights in its own
-            // slots, which _bindsLightSlotsOf made sure get bound.
-            const lightSlots = GetEffectLightSlots(keptEffect);
-            if (lightSlots.length === 0 || !EffectHasDefine(keptEffect, "AREALIGHTUSED")) {
-                return true;
-            }
-            return AreLightSlotsReady(mesh, lightSlots);
+            // The kept effect was built for earlier defines, which may have had other lights in its slots. Check the lights now
+            // in its own slots, which _bindsLightSlotsOf made sure get bound, against the kinds of light it was built for. The
+            // OpenPBR direct lighting doesn't sample the batches of clustered light containers.
+            return AreLightsReadyForEffect(keptEffect, mesh.lightSources, true, false);
         }
         if (!defines["AREALIGHTUSED"]) {
             return true;

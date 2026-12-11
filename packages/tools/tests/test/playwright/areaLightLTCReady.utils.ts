@@ -155,13 +155,19 @@ async function startCaseAsync(page: Page, materialKind: MaterialKind): Promise<{
                     diffusePlane.material = material;
                 }
 
-                const createTarget = (name: string, mesh: typeof plane) => {
+                const createTarget = (name: string, mesh: typeof plane, clearColor?: InstanceType<typeof BABYLON.Color4>) => {
                     const target = new BABYLON.RenderTargetTexture(name, size, scene);
                     target.activeCamera = camera;
                     target.renderList = [mesh];
+                    if (clearColor) {
+                        target.clearColor = clearColor;
+                    }
                     return target;
                 };
-                return { scene, plane, target: createTarget("target", plane), diffuseTarget: createTarget("diffuse target", diffusePlane) };
+                // Clear the metallic target to blue, so that a plane that isn't drawn fails both the highlight check and the check for no
+                // highlight, which a black metal passes. The diffuse plane is lit either way, so its target keeps the black clear color.
+                const metalTarget = createTarget("target", plane, new BABYLON.Color4(0, 0, 1, 1));
+                return { scene, plane, target: metalTarget, diffuseTarget: createTarget("diffuse target", diffusePlane) };
             };
 
             const first = createScene();

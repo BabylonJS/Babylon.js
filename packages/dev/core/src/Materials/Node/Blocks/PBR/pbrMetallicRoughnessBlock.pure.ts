@@ -34,6 +34,7 @@ import { Logger } from "core/Misc/logger";
 import {
     BindLight,
     BindLights,
+    EffectHasDefine,
     PrepareDefinesForLight,
     PrepareDefinesForLights,
     PrepareDefinesForMultiview,
@@ -88,6 +89,8 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
         this.getInputByName("worldNormal")!.target = this.generateOnlyFragmentCode ? NodeMaterialBlockTargets.Fragment : NodeMaterialBlockTargets.Vertex;
     }
 
+    // The light of the block when it was built, which its code depends on
+    private _lightAtBuild: Nullable<Light> = null;
     private _lightId: number;
     private _scene: Scene;
     private _environmentBRDFTexture: Nullable<BaseTexture> = null;
@@ -920,16 +923,47 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
 
     /**
      * @internal
-     * The material only checks the lights in its light slots, which may not hold the light bound to this block. Only the specular term
-     * of a lit shader samples the LTC textures of an area light, and the shader of a bound light never defines SPECULARTERM by itself
-     * (only PrepareDefinesForLights does, for the automatic lights). But shader hot swapping can keep drawing with an effect built for
-     * the automatic lights, which defines it, while the shader for the bound light compiles.
-     * @param effect the effect that draws the submesh
-     * @returns true if the bound light is ready for the effect
+     * The light the block is bound to in its light slot, or the lights of the mesh up to the light cap, as bind binds them.
+     * @param boundLights the lights bound in the light slots, by slot, to add the lights of the block to
+     * @param mesh the mesh to draw
+     * @param maxSimultaneousLights the light cap of the material
+     * @returns false if the light of the block changed since the build
      */
-    public override _isReadyToDrawWith(effect: Effect): boolean {
-        const defines = effect.defines;
-        return !this.light || !defines.includes("#define SPECULARTERM\n") || defines.includes("#define UNLIT\n") || this.light._isReady();
+    public override _getBoundLights(boundLights: Array<Nullable<Light>>, mesh: AbstractMesh, maxSimultaneousLights: number): boolean {
+        // The code of the block depends on its light, so its effects don't match a light assigned since the build
+        if (this.light !== this._lightAtBuild) {
+            return false;
+        }
+        if (this.light) {
+            boundLights[this._lightId] = this.light;
+            return true;
+        }
+        const count = Math.min(mesh.lightSources.length, maxSimultaneousLights);
+        for (let index = 0; index < count; index++) {
+            boundLights[index] = mesh.lightSources[index];
+        }
+        return true;
+    }
+
+    /**
+     * @internal
+     * Only the specular term of a lit effect samples the LTC textures of area lights. The shader of a bound light never defines
+     * SPECULARTERM by itself (only PrepareDefinesForLights does, for the automatic lights), but shader hot swapping can keep drawing
+     * with an effect built for the automatic lights while the shader for the bound light compiles.
+     * @param effect the effect that draws the mesh
+     * @returns true if the block samples the LTC textures with the effect
+     */
+    public override _samplesAreaLightTextures(effect: Effect): boolean {
+        return EffectHasDefine(effect, "SPECULARTERM") && !EffectHasDefine(effect, "UNLIT");
+    }
+
+    /**
+     * @internal
+     * @param effect the effect that draws the mesh
+     * @returns true if the block samples the batches of clustered light containers with the effect
+     */
+    public override _samplesClusteredLights(effect: Effect): boolean {
+        return !EffectHasDefine(effect, "UNLIT");
     }
 
     /**
@@ -1194,6 +1228,9 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
         state.sharedData.forcedBindableBlocks.push(this);
         state.sharedData.blocksWithDefines.push(this);
         state.sharedData.blockingBlocks.push(this);
+        // Whether or not it has a light, as the material checks the lights of every light slot the blocks bind
+        state.sharedData.lightBlocks.push(this);
+        this._lightAtBuild = this.light;
         if (this.generateOnlyFragmentCode) {
             state.sharedData.dynamicUniformBlocks.push(this);
         }
