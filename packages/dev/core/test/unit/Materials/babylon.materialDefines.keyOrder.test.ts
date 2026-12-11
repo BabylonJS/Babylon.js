@@ -53,6 +53,20 @@ describe("MaterialDefines key order", () => {
         expect(text.indexOf("#define A_PLUGIN_CONFIG")).toBeLessThan(text.indexOf("#define LIGHT9"));
     });
 
+    it("never moves a light's define across text of its own that reads it", () => {
+        const defines = new MaterialDefines();
+        defines.LIGHT1 = true;
+        defines.PLUGIN_TEXT = "1\n#ifndef LIGHT0\n#define PLUGIN_HELPER\n#endif";
+        defines.SHADOWS = true;
+        defines.SPOTLIGHT2 = true;
+        defines.LIGHT0 = true;
+        defines.rebuild();
+        // LIGHT0 stays after the text; there the lights' defines still go first, in one order
+        expect(defines.toString()).toBe(
+            "#define LIGHT1\n#define PLUGIN_TEXT 1\n#ifndef LIGHT0\n#define PLUGIN_HELPER\n#endif\n#define LIGHT0\n#define SPOTLIGHT2\n#define SHADOWS\n"
+        );
+    });
+
     it("gives a node material the same text when a light came after what its blocks added", () => {
         const late = new NodeMaterialDefines();
         (late as any).LIGHT0 = true;
@@ -123,9 +137,16 @@ describe("MaterialDefines key order", () => {
             expect(early.subMeshes[0].effect).toBe(late.subMeshes[0].effect);
         });
 
-        it("keeps two materials with the same plugins in a different order apart", async () => {
+        it("keeps two materials with the same plugins in a different order, and so another uniform buffer layout, apart", async () => {
+            const uniforms: { [name: string]: { name: string; size: number; type: string } } = {
+                PluginA: { name: "pluginA", size: 1, type: "float" },
+                PluginB: { name: "pluginB", size: 4, type: "vec4" },
+            };
             const createPlugins = (box: Mesh, names: string[]) =>
-                names.forEach((name) => new MaterialPluginBase(box.material!, name, 200, { [name.toUpperCase()]: true }, true, true));
+                names.forEach((name) => {
+                    const plugin = new MaterialPluginBase(box.material!, name, 200, { [name.toUpperCase()]: true }, true, true);
+                    plugin.getUniforms = () => ({ ubo: [uniforms[name]] });
+                });
             const first = createBox("first");
             createPlugins(first, ["PluginA", "PluginB"]);
             const second = createBox("second");
@@ -133,9 +154,38 @@ describe("MaterialDefines key order", () => {
             expect(await compile(first)).toBe(true);
             expect(await compile(second)).toBe(true);
 
+            const layout = (box: Mesh) => box.material!._uniformBuffer.getUniformNames().filter((name) => name.startsWith("plugin"));
+            expect(layout(first)).toEqual(["pluginA", "pluginB"]);
+            expect(layout(second)).toEqual(["pluginB", "pluginA"]);
             const text = first.subMeshes[0].materialDefines!.toString();
             expect(text).toContain("#define PLUGINA");
             expect(text).not.toBe(second.subMeshes[0].materialDefines!.toString());
+            expect(first.subMeshes[0].effect).not.toBe(second.subMeshes[0].effect);
+        });
+
+        it("keeps a plugin's text before the light's define it reads, and still reuses one effect for a light gained later", async () => {
+            const helper = "1\n#ifndef LIGHT0\n#define PLUGIN_HELPER\n#endif";
+            const createLit = (name: string) => {
+                const box = createBox(name);
+                new MaterialPluginBase(box.material!, "Helper", 200, { PLUGIN_CONFIG: helper }, true, true);
+                return box;
+            };
+            const early = createLit("early");
+            expect(await compile(early)).toBe(true);
+            const text = early.subMeshes[0].materialDefines!.toString();
+            expect(text).toContain("#define LIGHT0");
+            expect(text.indexOf("#ifndef LIGHT0")).toBeLessThan(text.indexOf("#define LIGHT0"));
+
+            new DirectionalLight("moon", new Vector3(0, -1, -1), scene);
+            expect(await compile(early)).toBe(true);
+            const late = createLit("late");
+            expect(await compile(late)).toBe(true);
+
+            const earlyText = early.subMeshes[0].materialDefines!.toString();
+            expect(earlyText).toContain("#define LIGHT2");
+            expect(earlyText.indexOf("#ifndef LIGHT0")).toBeLessThan(earlyText.indexOf("#define LIGHT0"));
+            expect(earlyText).toBe(late.subMeshes[0].materialDefines!.toString());
+            expect(early.subMeshes[0].effect).toBe(late.subMeshes[0].effect);
         });
     });
 });

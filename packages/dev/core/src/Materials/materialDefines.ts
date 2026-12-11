@@ -1,6 +1,11 @@
+import { type Nullable } from "../types";
+
 // The defines a light adds for itself, with its index at the end (PrepareDefinesForLight and the shadow generators)
 const RegexLightDefine =
     /^((AREA|CLUST|DIR|HEMI|POINT|SPOT)?LIGHT|LIGHTMAP(EXCLUDED|NOSPECULAR)|LIGHT_FALLOFF_(GLTF|PHYSICAL|STANDARD)|(IES|PROJECTED)LIGHTTEXTURE|RECTAREALIGHTEMISSIONTEXTURE|SHADOW[A-Z_]*)\d+$/;
+
+// A string value with a line break brings text of its own into the defines
+const IsOwnText = (value: any) => typeof value === "string" && value.indexOf("\n") !== -1;
 
 /**
  * Manages the defines for the Material
@@ -185,12 +190,44 @@ export class MaterialDefines {
             }
         }
 
-        // The lights' defines go first, in one order whenever each light came: a material that gains a light later would otherwise
-        // compile a second effect for the same shader. The others keep theirs: it can matter to what a plugin adds
-        const isLightDefine = (key: string) => RegexLightDefine.test(key) && this._externalProperties?.[key] === undefined;
-        const lightKeys = this._keys.filter(isLightDefine);
-        if (lightKeys.length) {
-            this._keys = lightKeys.sort().concat(this._keys.filter((key) => !isLightDefine(key)));
+        this._putLightsFirst();
+    }
+
+    // The lights' defines go first, in one order whenever each light came: a material that gains a light later would otherwise compile a second
+    // effect for the same shader. The others keep theirs. A string with a line break is text of its own, whose directives read the defines
+    // before it, as a plugin's can: no light's define crosses it. In place, each key read once
+    private _putLightsFirst(): void {
+        const keys = this._keys;
+        let lights: Nullable<string[]> = null;
+        // where the defines after the last text of its own begin, and where the next one that is not a light's goes
+        let start = 0;
+        let to = 0;
+
+        for (let from = 0; from <= keys.length; from++) {
+            const key = keys[from];
+            const end = from === keys.length;
+            if (!end && !IsOwnText((<any>this)[key])) {
+                if (RegexLightDefine.test(key) && this._externalProperties?.[key] === undefined) {
+                    (lights ??= []).push(key);
+                } else {
+                    keys[to++] = key;
+                }
+                continue;
+            }
+
+            if (lights?.length) {
+                keys.copyWithin(start + lights.length, start, to);
+                lights.sort();
+                for (let index = 0; index < lights.length; index++) {
+                    keys[start + index] = lights[index];
+                }
+                to += lights.length;
+                lights.length = 0;
+            }
+            if (!end) {
+                keys[to++] = key;
+                start = to;
+            }
         }
     }
 
