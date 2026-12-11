@@ -743,12 +743,13 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
      * Without legacy specular energy conservation, a metal's diffuse is removed by the diffuse energy loss of punctual
      * lights. Area lights have no such term, so the OpenPBR conductor model keeps only the dielectric share of their
      * diffuse: a fully metallic surface with a specular weight of 0, lit only by a rectangular area light, is black,
-     * while a dielectric with the same color shows the light's diffuse.
+     * while a dielectric with the same color shows the light's diffuse. A light with a black specular color leaves out the
+     * specular code entirely, and must give the same.
      */
     test(`PBR area lights leave a metal no diffuse without legacy specular energy conservation (${engineName})`, async ({ page }) => {
         await setUpPageAsync(page, engineName);
         try {
-            const results: { dielectric: Pixel; metal: Pixel } = await page.evaluate(async () => {
+            const results: Record<string, Pixel> = await page.evaluate(async () => {
                 const BABYLON = window.BABYLON;
                 const { scene, render } = (window as any).pbrSpecularTest;
                 // Area lights emit along their local -Z axis: point the light's +Z away from the plane, which faces -Z.
@@ -768,12 +769,22 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
                     material.brdf.useLegacySpecularEnergyConservation = false;
                     return material;
                 };
-                return { dielectric: await render(create(0)), metal: await render(create(1)) };
+                const results: Record<string, Pixel> = {
+                    dielectric: await render(create(0)),
+                    metal: await render(create(1)),
+                };
+                // Without a specular color, the material has no SPECULARTERM.
+                light.specular = BABYLON.Color3.Black();
+                results["dielectric, black light specular"] = await render(create(0));
+                results["metal, black light specular"] = await render(create(1));
+                return results;
             });
             const message = JSON.stringify(results);
-            // The light's diffuse must show on the dielectric, or the check below proves nothing.
+            // The light's diffuse must show on the dielectric, or the checks below prove nothing.
             expect(results.dielectric[0], message).toBeGreaterThan(0.01);
-            expectClose(results.metal, [0, 0, 0], 0.0001, message);
+            expect(results["dielectric, black light specular"][0], message).toBeGreaterThan(0.01);
+            expectClose(results.metal, [0, 0, 0], 0.0001, `metal: ${message}`);
+            expectClose(results["metal, black light specular"], [0, 0, 0], 0.0001, `metal, black light specular: ${message}`);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
