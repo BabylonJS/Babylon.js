@@ -2435,12 +2435,9 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         }
     );
 
-    it("keeps nothing for a validation once a preparation throws before it returned its promise", async () => {
-        const firstPreparation = prepareLikeWebGPU();
+    it("keeps nothing for a validation once a synchronous preparation of a ready effect throws", async () => {
         const first = createWithOptions({ onError: vi.fn() });
         await vi.waitFor(() => expect(first.isReady()).toBe(true));
-        firstPreparation.pass!();
-        await settle();
         vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
             throw new Error("Stage creation error");
         });
@@ -2488,6 +2485,125 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expect(onCompiled).not.toHaveBeenCalled();
         expect(anonymousOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
         expect(requesterOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+        expectNothingKeptForValidation(first);
+    });
+
+    it.each([
+        ["fails", true],
+        ["passes", false],
+    ])(
+        "reports the error of a later preparation that fails before the effect is ready, then the result of the restored validation, which %s, to the callers that hit the cache for it or in the error callbacks, like to the creator",
+        async (_result, fails) => {
+            const firstPreparation = prepareLikeWebGPU();
+            const creatorOnError = vi.fn();
+            const nested = { onCompiled: vi.fn(), onError: vi.fn(), requesterOnCompiled: vi.fn(), requesterOnError: vi.fn() };
+            let lookedUp = false;
+            const first = createWithOptions({
+                onError: (effect, errors) => {
+                    creatorOnError(effect, errors);
+                    if (!lookedUp) {
+                        lookedUp = true;
+                        createWithOptions({ onCompiled: nested.onCompiled, onError: nested.onError });
+                        createWithOptions({ onCompiled: nested.requesterOnCompiled, onError: nested.requesterOnError, requester: new DrawWrapper(engine) });
+                    }
+                },
+            });
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+            const anonymousOnError = vi.fn();
+            const requesterOnError = vi.fn();
+            createWithOptions({ onError: anonymousOnError });
+            createWithOptions({ onError: requesterOnError, requester: new DrawWrapper(engine) });
+            // The later preparation fails before it reports the context ready: the effect keeps the previous context and its pending validation
+            vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async () => {
+                throw new Error("Stage creation error");
+            });
+            first._prepareEffect(true);
+            await settle();
+            const laterError = first.getCompilationError();
+            expect(laterError).toContain("Stage creation error");
+            expect(first.isReady()).toBe(true);
+
+            if (fails) {
+                firstPreparation.fail!(new Error("WGSL validation error"));
+            } else {
+                firstPreparation.pass!();
+            }
+            await settle();
+
+            const errors = fails
+                ? [
+                      [first, laterError],
+                      [first, first.getCompilationError()],
+                  ]
+                : [[first, laterError]];
+            expect(first.getCompilationError()).toMatch(fails ? /WGSL validation error/ : /Stage creation error/);
+            for (const onError of [creatorOnError, anonymousOnError, requesterOnError]) {
+                expect(onError.mock.calls).toEqual(errors);
+            }
+            expect(nested.onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+            expect(nested.requesterOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+            expect(nested.onError.mock.calls).toEqual(errors.slice(1));
+            expect(nested.requesterOnError.mock.calls).toEqual(errors.slice(1));
+            expect(first.isReady()).toBe(!fails);
+            expectNothingKeptForValidation(first);
+        }
+    );
+
+    it("keeps nothing for the validation of the previous context when a later preparation that fails before the effect is ready falls back", async () => {
+        const firstPreparation = prepareLikeWebGPU();
+        const fallbacks = new EffectFallbacks();
+        fallbacks.addFallback(0, "OPTIONAL");
+        const creatorOnError = vi.fn();
+        const first = createWithOptions({ defines: "#define OPTIONAL", fallbacks, onError: creatorOnError });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        const onError = vi.fn();
+        createWithOptions({ defines: "#define OPTIONAL", fallbacks, onError });
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async () => {
+            throw new Error("Stage creation error");
+        });
+
+        first._prepareEffect(true);
+        await vi.waitFor(() => expect(creatorOnError).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        firstPreparation.fail!(new Error("WGSL validation error"));
+        await settle();
+
+        expect(creatorOnError).toHaveBeenCalledOnce();
+        expect(onError).toHaveBeenCalledExactlyOnceWith(first, expect.stringContaining("Stage creation error"));
+        expect(first.isReady()).toBe(true);
+        expectNothingKeptForValidation(first);
+    });
+
+    it("reports the error of the restored preparation after the one of a later preparation that fails before the effect is ready, and not the result of a superseded one, when three preparations overlap", async () => {
+        const firstPreparation = prepareLikeWebGPU();
+        const creatorOnError = vi.fn();
+        const first = createWithOptions({ onError: creatorOnError });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        const onError = vi.fn();
+        createWithOptions({ onError });
+        // A second preparation of the same context is ready with its own pending validation
+        const secondPreparation = prepareLikeWebGPU();
+        first._prepareEffect(true);
+        expect(first.isReady()).toBe(true);
+        // A third one fails before it is ready, once both validations failed
+        let failThirdPreparation!: () => void;
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async () => {
+            await new Promise<void>((resolve) => (failThirdPreparation = resolve));
+            throw new Error("Stage creation error");
+        });
+        first._prepareEffect(true);
+        firstPreparation.fail!(new Error("Superseded validation error"));
+        secondPreparation.fail!(new Error("WGSL validation error"));
+        await settle();
+        expect(creatorOnError).not.toHaveBeenCalled();
+
+        failThirdPreparation();
+        await settle();
+
+        const errors = creatorOnError.mock.calls.map(([, errors]) => errors);
+        expect(errors).toEqual([expect.stringContaining("Stage creation error"), expect.stringContaining("WGSL validation error")]);
+        expect(onError.mock.calls).toEqual(creatorOnError.mock.calls);
+        expect(first.isReady()).toBe(false);
         expectNothingKeptForValidation(first);
     });
 

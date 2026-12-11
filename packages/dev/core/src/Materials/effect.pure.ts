@@ -946,16 +946,17 @@ export class Effect implements IDisposable {
         return this;
     }
 
-    private _notifyCacheHitWaiters(compiled: boolean) {
+    private _notifyCacheHitWaiters(compiled: boolean, ready = compiled) {
         const requests = this._cacheHits;
         if (!requests) {
             return;
         }
         for (const [requester, request] of requests) {
             const onCompiled = request[0];
-            // Ready for drawing while a validation is pending (WebGPU), a request keeps its error callback for its result, in its own record:
-            // a lookup made by a callback for the requester updates it (see _getFromCache)
-            const keep = compiled && this._pendingValidation && this._engine.isWebGPU && request[1];
+            // Ready for drawing while a validation is pending (WebGPU), also after an error that restored the previous context, a request keeps
+            // its error callback for the result of the validation, in its own record: a lookup made by a callback for the requester updates it
+            // (see _getFromCache)
+            const keep = ready && this._pendingValidation && this._engine.isWebGPU && request[1];
             if (keep) {
                 request[0] = null;
             } else {
@@ -1210,12 +1211,16 @@ export class Effect implements IDisposable {
             }
         };
         // A failure before the effect is ready restores the previous context when the effect has no fallback (see _processCompilationErrors),
-        // and with it its validation
+        // and with it its validation, before the error is reported: the requests kept for it, and the lookups made by the callbacks of the
+        // error, keep their error callback for its result, like the effect
         const fail = (e: unknown) => {
-            this._processCompilationErrors(e, previousPipelineContext);
-            if (previousValidation && !this._pendingValidation && previousPipelineContext && this._pipelineContext === previousPipelineContext) {
+            const restores = previousPipelineContext && !this._fallbacks;
+            if (restores) {
                 this._pendingValidation = previousValidation;
-                previousValidation.settle?.();
+            }
+            this._processCompilationErrors(e, previousPipelineContext);
+            if (restores && this._pendingValidation === previousValidation) {
+                previousValidation?.settle?.();
             }
         };
 
@@ -1375,9 +1380,10 @@ export class Effect implements IDisposable {
         }
         Logger.Error("Error: " + this._compilationError);
 
-        const notifyErrors = () => {
+        // The effect stays ready for drawing when the previous context is restored
+        const notifyErrors = (ready = false) => {
             // Not through onErrorObservable, which its users can clear, nor after the callbacks of the effect, which can throw
-            this._notifyCacheHitWaiters(false);
+            this._notifyCacheHitWaiters(false, ready);
             if (this.onError) {
                 this.onError(this, this._compilationError);
             }
@@ -1389,7 +1395,7 @@ export class Effect implements IDisposable {
         if (previousPipelineContext) {
             this._pipelineContext = previousPipelineContext;
             this._isReady = true;
-            notifyErrors();
+            notifyErrors(true);
         }
 
         // Lets try to compile fallbacks as long as we have some.
