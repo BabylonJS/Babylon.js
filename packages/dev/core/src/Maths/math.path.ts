@@ -3,66 +3,85 @@ import { Clamp, WithinEpsilon } from "./math.scalar.functions";
 import { Vector2, Vector3, Quaternion, Matrix, type Vector4 } from "./math.vector.pure";
 import { Epsilon } from "./math.constants";
 
-// Splits a finite double into an integer and a power of two so that x = mantissa * 2^exponent exactly
-function SplitDouble(x: number): [bigint, number] {
-    let exponent = 0;
-    while (!Number.isInteger(x)) {
-        // Multiplying by a power of two is exact here: the value stays below 2^117 before it becomes an integer
-        x *= 18446744073709551616; // 2^64
-        exponent -= 64;
+// Reads the bits of a double through a big-endian DataView so the result does not depend on platform byte order
+const DoubleView = new DataView(new ArrayBuffer(8));
+
+// Adds the finite double x, scaled by 2^-minExponent, into little-endian base-2^16 limbs. Every double is
+// mantissa * 2^exponent with an integer mantissa below 2^53, so the scaled value is an exact integer.
+function AddDoubleToLimbs(limbs: number[], x: number, minExponent: number): void {
+    DoubleView.setFloat64(0, x);
+    const hi = DoubleView.getUint32(0);
+    const lo = DoubleView.getUint32(4);
+    const biasedExponent = (hi >>> 20) & 0x7ff;
+    const sign = hi >>> 31 ? -1 : 1;
+    // Four 16-bit chunks of the mantissa, with the implicit leading bit for normal numbers
+    const chunks = [lo & 0xffff, lo >>> 16, hi & 0xffff, ((hi >>> 16) & 0xf) + (biasedExponent ? 16 : 0)];
+    const shift = DoubleExponent(biasedExponent) - minExponent;
+    const offset = shift >> 4;
+    const scale = Math.pow(2, shift & 15);
+    for (let i = 0; i < 4; i++) {
+        // chunk * scale < 2^32, so splitting it into two limbs is exact
+        const value = chunks[i] * scale;
+        const high = Math.floor(value / 65536);
+        limbs[offset + i] += sign * (value - high * 65536);
+        limbs[offset + i + 1] += sign * high;
     }
-    return [BigInt(x), exponent];
 }
 
-// TwoSum: returns (s, e) such that a + b = s + e exactly with no rounding
-function _TwoSum(a: number, b: number): [number, number] {
-    const s = a + b;
-    const v = s - a;
-    return [s, (a - (s - v)) + (b - v)];
+// Power of two of the last mantissa bit for a biased IEEE exponent (subnormals share the smallest one)
+function DoubleExponent(biasedExponent: number): number {
+    return (biasedExponent || 1) - 1075;
 }
 
-// TwoProduct (Veltkamp-Dekker): returns (p, e) such that a * b = p + e exactly with no rounding
-function _TwoProduct(a: number, b: number): [number, number] {
-    const p = a * b;
-    const ca = 134217729 * a; // 2^27 + 1
-    const ah = ca - (ca - a);
-    const al = a - ah;
-    const cb = 134217729 * b;
-    const bh = cb - (cb - b);
-    const bl = b - bh;
-    return [p, ((ah * bh - p) + ah * bl + al * bh) + al * bl];
-}
-
-// Number-based fallback for ExactOrientationSign when BigInt is unavailable.
-// Uses Veltkamp-Dekker TwoProduct to compute the exact sign of the 2x2 determinant.
-function _ExactOrientationSignNumber(px: number, py: number, lx: number, ly: number, hx: number, hy: number): number {
-    const [p1, e1] = _TwoProduct(hy - ly, px - lx);
-    const [p2, e2] = _TwoProduct(hx - lx, py - ly);
-    // Exact det = (p1 + e1) - (p2 + e2). Accumulate with compensated TwoSum.
-    const [s0, r0] = _TwoSum(p1, -p2);
-    const [s1, r1] = _TwoSum(e1, -e2);
-    const [s2, r2] = _TwoSum(s0, s1);
-    if (s2 !== 0) return s2 > 0 ? 1 : -1;
-    const residual = r0 + r1 + r2;
-    return residual > 0 ? 1 : residual < 0 ? -1 : 0;
-}
-
-// Whether the runtime supports BigInt (may be absent in some embedded environments)
-const _hasBigInt = typeof BigInt !== "undefined";
-
-// Sign of (hy - ly) * (px - lx) - (hx - lx) * (py - ly) computed exactly from the original finite coordinates
+// Sign of (hy - ly) * (px - lx) - (hx - lx) * (py - ly) computed exactly from the original finite coordinates.
+// The coordinates are scaled to integers sharing one power of two and the determinant is evaluated on base-2^16
+// limbs. Limbs stay signed and below 2^17 in magnitude, so every limb product and column sum is an exact double.
 function ExactOrientationSign(px: number, py: number, lx: number, ly: number, hx: number, hy: number): number {
-    if (!_hasBigInt) {
-        return _ExactOrientationSignNumber(px, py, lx, ly, hx, hy);
+    const coordinates = [px, py, lx, ly, hx, hy];
+    let minExponent = Infinity;
+    let maxExponent = -Infinity;
+    for (const c of coordinates) {
+        if (c !== 0) {
+            DoubleView.setFloat64(0, c);
+            const exponent = DoubleExponent((DoubleView.getUint32(0) >>> 20) & 0x7ff);
+            minExponent = Math.min(minExponent, exponent);
+            maxExponent = Math.max(maxExponent, exponent);
+        }
     }
-    const parts = [px, py, lx, ly, hx, hy].map(SplitDouble);
-    const minExponent = Math.min(...parts.map((part) => part[1]));
-    // Scale every coordinate to an integer multiple of the same power of two
-    const [ipx, ipy, ilx, ily, ihx, ihy] = parts.map(([mantissa, exponent]) => mantissa << BigInt(exponent - minExponent));
-    const det = (ihy - ily) * (ipx - ilx) - (ihx - ilx) * (ipy - ily);
-    // BigInt(0) rather than a 0n literal: the UMD bundles are checked against ES6 syntax
-    const zero = BigInt(0);
-    return det > zero ? 1 : det < zero ? -1 : 0;
+    if (minExponent === Infinity) {
+        return 0;
+    }
+    const length = ((maxExponent - minExponent + 53) >> 4) + 2;
+    const limbs = coordinates.map((c) => {
+        const result = new Array<number>(length).fill(0);
+        if (c !== 0) {
+            AddDoubleToLimbs(result, c, minExponent);
+        }
+        return result;
+    });
+    const [ipx, ipy, ilx, ily, ihx, ihy] = limbs;
+    const subtract = (a: number[], b: number[]) => a.map((value, i) => value - b[i]);
+    const a = subtract(ihy, ily);
+    const b = subtract(ipx, ilx);
+    const c = subtract(ihx, ilx);
+    const d = subtract(ipy, ily);
+    const det = new Array<number>(2 * length).fill(0);
+    for (let i = 0; i < length; i++) {
+        for (let j = 0; j < length; j++) {
+            det[i + j] += a[i] * b[j] - c[i] * d[j];
+        }
+    }
+    // Carry from the lowest limb up: every limb ends in [0, 2^16) and the final carry decides the sign
+    let carry = 0;
+    let nonZero = false;
+    for (const limb of det) {
+        const value = limb + carry;
+        carry = Math.floor(value / 65536);
+        if (value !== carry * 65536) {
+            nonZero = true;
+        }
+    }
+    return carry < 0 ? -1 : carry > 0 || nonZero ? 1 : 0;
 }
 
 // Relative error bound of the floating-point orientation test below (Shewchuk's ccwerrboundA)

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BezierCurve, Path2, Path3D } from "../../../src/Maths/math.path";
 import { Vector2, Vector3 } from "../../../src/Maths/math.vector";
 import { BezierCurveEase } from "../../../src/Animations/easing";
@@ -245,9 +245,50 @@ describe("Path2.isPointInside", () => {
     it("resolves a near-edge query that falls below the floating-point error bound", () => {
         // Triangle (0,0),(2,2),(2,0); (1+eps, 1) is just inside the left edge.
         // The floating-point error bound is ~6*eps, which exceeds the determinant 2*eps,
-        // so the exact path (BigInt or Number-based TwoProduct fallback) is required.
+        // so the exact integer path is required.
         const tri = new Path2(0, 0).addLineTo(2, 2).addLineTo(2, 0).close();
         expect(tri.isPointInside(new Vector2(1 + Number.EPSILON, 1))).toBe(true);
         expect(tri.isPointInside(new Vector2(1 - Number.EPSILON, 1))).toBe(false);
+    });
+    it("detects a point on a wide edge whose error terms would overflow", () => {
+        // (w/2, 1) is the midpoint of the edge (0,0)->(w,2); splitting w into halves for an error-free product overflows
+        const w = 2 ** 1000;
+        const tri = new Path2(0, 0).addLineTo(w, 2).addLineTo(w, 0).close();
+        expect(tri.isPointInside(new Vector2(w / 2, 1))).toBe(true);
+        expect(tri.isPointInside(new Vector2(w / 2 - 2 ** 948, 1))).toBe(false);
+        expect(tri.isPointInside(new Vector2(w / 2 + 2 ** 948, 1))).toBe(true);
+    });
+
+    describe("without BigInt", () => {
+        afterEach(() => {
+            vi.unstubAllGlobals();
+            vi.resetModules();
+        });
+
+        it("gives the same results when the runtime has no BigInt", async () => {
+            vi.stubGlobal("BigInt", undefined);
+            vi.resetModules();
+            const { Path2: IsolatedPath2 } = await import("../../../src/Maths/math.path");
+            const { Vector2: IsolatedVector2 } = await import("../../../src/Maths/math.vector");
+            expect(typeof BigInt).toBe("undefined");
+
+            const u = Number.EPSILON;
+            const quad = new IsolatedPath2(1 - 3 * u, 0).addLineTo(4, 3).addLineTo(5, 3).addLineTo(5, 0).close();
+            expect(quad.isPointInside(new IsolatedVector2(2 - 2 * u, 1))).toBe(true);
+            expect(quad.isPointInside(new IsolatedVector2(2 - 4 * u, 1))).toBe(false);
+
+            const tri = new IsolatedPath2(0, 0).addLineTo(2, 2).addLineTo(2, 0).close();
+            expect(tri.isPointInside(new IsolatedVector2(1 + u, 1))).toBe(true);
+            expect(tri.isPointInside(new IsolatedVector2(1 - u, 1))).toBe(false);
+
+            const t = 2 ** -600;
+            const small = new IsolatedPath2(0, 0).addLineTo(t, t).addLineTo(1, t).addLineTo(1, 0).close();
+            expect(small.isPointInside(new IsolatedVector2(t / 4, t / 2))).toBe(false);
+            expect(small.isPointInside(new IsolatedVector2(t / 2, t / 2))).toBe(true);
+
+            const w = 2 ** 1000;
+            const wide = new IsolatedPath2(0, 0).addLineTo(w, 2).addLineTo(w, 0).close();
+            expect(wide.isPointInside(new IsolatedVector2(w / 2, 1))).toBe(true);
+        });
     });
 });
