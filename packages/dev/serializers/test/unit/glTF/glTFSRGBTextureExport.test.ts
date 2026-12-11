@@ -1174,6 +1174,63 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(await imageTexelsAsync(specular(materials[1]).color)).toEqual(Array.from(OnePixelRedPng));
     });
 
+    // The materials' specular colors use internal textures of the same KTX2 file: four distinct ones, or two that alternate.
+    it.each([
+        ["distinct internal textures", [0, 1, 2, 3]],
+        ["internal textures that alternate", [0, 1, 0, 0]],
+    ])("requests an image file again after a failure that follows a successful retry, for %s", async (_, uses) => {
+        const textures = [0, 1, 2, 3].map(() => createKTX2TextureWithFailedRequest());
+        const { ktx2, fetch } = textures[0];
+        // The requests for the file fail and succeed in turn.
+        fetch.mockImplementation(async () => {
+            if (fetch.mock.calls.length % 2 === 1) {
+                throw new Error("request failed");
+            }
+            return ktx2.slice().buffer;
+        });
+        const materials = uses.map((use, index) => createMaterial(`material${index}`, textures[use].texture));
+        const exported = await exportAsync();
+
+        // The failures count by URL, which a success clears, so the third request failing is a first failure, which the fourth retries.
+        expect(fetch).toHaveBeenCalledTimes(4);
+        for (const material of [materials[1], materials[3]]) {
+            const textureIndex = exported.specular(material).color!;
+            const image = exported.gltf.images![(exported.gltf.textures![textureIndex].extensions?.KHR_texture_basisu as { source: number }).source];
+            expect(Array.from(new Uint8Array(await (exported.files[image.uri!] as Blob).arrayBuffer()))).toEqual(Array.from(ktx2));
+        }
+    });
+
+    it("reads the cached image file of a texture again after a failure that follows a successful retry", async () => {
+        const texture = new Texture("blob.png", scene, { invertY: false });
+        const blob = new Blob([OnePixelRedPng.slice()], { type: "image/png" });
+        const arrayBuffer = blob.arrayBuffer;
+        // The reads of the file fail and succeed in turn.
+        const read = vi.spyOn(blob, "arrayBuffer").mockImplementation(async () => {
+            if (read.mock.calls.length % 2 === 1) {
+                throw new Error("read failed");
+            }
+            return await arrayBuffer.call(blob);
+        });
+        texture.getInternalTexture()!._buffer = blob;
+        const exporter = new GLTFExporter(scene);
+        try {
+            const materialExporter = exporter._materialExporter as unknown as {
+                _lookUpCachedImageAsync(texture: Texture, internalTexture: InternalTexture, requestedMimeType: string, take: boolean): Promise<unknown>;
+            };
+            const results = [];
+            // Each lookup is taken, so the next one reads the file again.
+            for (let i = 0; i < 4; i++) {
+                results.push(await materialExporter._lookUpCachedImageAsync(texture, texture.getInternalTexture()!, "none", true));
+            }
+
+            // A failure after a successful retry is a first failure again, which the exporter reads back for, and the next lookup retries.
+            expect(read).toHaveBeenCalledTimes(4);
+            expect(results.map((result) => (result === undefined ? "failed" : result === null ? "none" : "bytes"))).toEqual(["failed", "bytes", "failed", "bytes"]);
+        } finally {
+            exporter.dispose();
+        }
+    });
+
     it("keeps no request for an image file that stays unreachable", async () => {
         const { texture, fetch } = createKTX2TextureWithFailedRequest();
         fetch.mockImplementation(async () => {

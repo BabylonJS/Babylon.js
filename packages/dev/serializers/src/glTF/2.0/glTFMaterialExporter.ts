@@ -272,17 +272,19 @@ export class GLTFMaterialExporter {
     // is dropped, and a later lookup tries again, once, unless the file stays unreachable (see _imageFileRequests).
     private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }> | undefined>>();
 
-    // The keys of the lookups that failed to get the bytes and were dropped (see _cachedImageLookups)
+    // The keys of the lookups that failed to read the bytes, other than by requesting a file, whose failures count by URL (see
+    // _imageFileRequests), and were dropped, until a lookup of the key gets them (see _cachedImageLookups)
     private _failedImageLookups = new Set<string>();
 
     // The pending requests for image files that lookups make, by URL, which the lookups of every requested MIME type share,
     // each checking the bytes against its own type. A request that fails for the first time is dropped, so that a later
     // lookup requests the file again, once. A file whose request fails again is marked as unreachable, so that it is not
-    // requested again for each texture that uses it, and the failed request, which holds the response, is not kept.
+    // requested again for each texture that uses it, and the failed request, which holds the response, is not kept. A request
+    // that succeeds clears the failure, so that only consecutive failures make a file unreachable.
     private _imageFileRequests = new Map<string, Promise<ArrayBuffer>>();
 
-    // The URLs of the image files whose request failed once, by whether it failed again, which makes them unreachable
-    // (see _imageFileRequests)
+    // The URLs of the image files whose last request failed, by whether the one before it failed too, which makes them
+    // unreachable (see _imageFileRequests)
     private _failedImageFiles = new Map<string, boolean>();
 
     // The images that were to be written from the bytes a texture was loaded from (see _internalTextureToImage), but whose
@@ -1822,20 +1824,32 @@ export class GLTFMaterialExporter {
             let created: Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }> | undefined> | undefined = undefined;
             created = (async () => {
                 let cache;
+                let requestFailed = false;
                 try {
-                    cache = await GetCachedImageAsync(babylonTexture, internalTexture, true, async (url) => await this._requestImageFileAsync(url));
+                    cache = await GetCachedImageAsync(babylonTexture, internalTexture, true, async (url) => {
+                        try {
+                            return await this._requestImageFileAsync(url);
+                        } catch (error) {
+                            requestFailed = true;
+                            throw error;
+                        }
+                    });
                 } catch (error) {
                     // A failure to get the bytes does not show that the texture has none to write, so a later lookup tries
-                    // again, once, unless the file stays unreachable (see _imageFileRequests)
-                    if (error instanceof UnreachableImageFileError || this._failedImageLookups.has(key)) {
+                    // again, once, unless the file stays unreachable. The requests for a file count their failures by URL,
+                    // for every texture that uses it (see _imageFileRequests), and the other reads by lookup key.
+                    if (error instanceof UnreachableImageFileError || (!requestFailed && this._failedImageLookups.has(key))) {
                         return null;
                     }
-                    this._failedImageLookups.add(key);
+                    if (!requestFailed) {
+                        this._failedImageLookups.add(key);
+                    }
                     if (this._cachedImageLookups.get(key) === created) {
                         this._cachedImageLookups.delete(key);
                     }
                     return undefined;
                 }
+                this._failedImageLookups.delete(key);
                 if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
                     return { data: cache.data, mimeType: cache.mimeType };
                 }
@@ -1874,6 +1888,7 @@ export class GLTFMaterialExporter {
                     if (this._imageFileRequests.get(url) === created) {
                         this._imageFileRequests.delete(url);
                     }
+                    this._failedImageFiles.delete(url);
                     return data;
                 },
                 (error) => {
