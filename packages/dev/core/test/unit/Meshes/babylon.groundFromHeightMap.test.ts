@@ -2,6 +2,7 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { Scene } from "core/scene";
 import { CreateGroundFromHeightMap } from "core/Meshes/Builders/groundBuilder";
 import { Tools } from "core/Misc/tools";
+import { VertexBuffer } from "core/Buffers/buffer";
 
 describe("CreateGroundFromHeightMap scene readiness", () => {
     let engine: NullEngine;
@@ -70,5 +71,40 @@ describe("CreateGroundFromHeightMap scene readiness", () => {
         CreateGroundFromHeightMap("ground", { data, width: 1, height: 1 }, {}, scene);
 
         expect(scene.getWaitingItemsCount()).toBe(0);
+    });
+});
+
+describe("CreateGroundFromHeightMap height range", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    const getMaxY = (options: { minHeight?: number; maxHeight?: number }): number => {
+        // 2x2 RGBA buffer of white pixels, so every vertex sits at maxHeight.
+        const data = new Uint8Array(16).fill(255);
+        const ground = CreateGroundFromHeightMap("ground", { data, width: 2, height: 2 }, { ...options, subdivisions: 1 }, scene);
+        const positions = ground.getVerticesData(VertexBuffer.PositionKind)!;
+        let maxY = -Infinity;
+        for (let i = 1; i < positions.length; i += 3) {
+            maxY = Math.max(maxY, positions[i]);
+        }
+        return maxY;
+    };
+
+    it("honors an explicit maxHeight of 0", () => {
+        expect(getMaxY({ minHeight: -10, maxHeight: 0 })).toBeCloseTo(0);
+    });
+
+    it("defaults maxHeight to 1 when it is not set", () => {
+        expect(getMaxY({ minHeight: -10 })).toBeCloseTo(1);
     });
 });

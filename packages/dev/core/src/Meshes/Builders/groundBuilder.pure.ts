@@ -417,10 +417,10 @@ export function CreateGroundFromHeightMap(
     const width = options.width || 10.0;
     const height = options.height || 10.0;
     const subdivisions = options.subdivisions || 1 | 0;
-    const minHeight = options.minHeight || 0.0;
-    const maxHeight = options.maxHeight || 1.0;
+    const minHeight = options.minHeight ?? 0.0;
+    const maxHeight = options.maxHeight ?? 1.0;
     const filter = options.colorFilter || new Color3(0.3, 0.59, 0.11);
-    const alphaFilter = options.alphaFilter || 0.0;
+    const alphaFilter = options.alphaFilter ?? 0.0;
     const updatable = options.updatable;
     const onReady = options.onReady;
 
