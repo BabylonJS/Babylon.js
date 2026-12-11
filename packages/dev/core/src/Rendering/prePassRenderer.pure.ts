@@ -1406,16 +1406,11 @@ export class PrePassRenderer {
     }
 
     /**
-     * Refreshes the prepass only if dirty/stale or if the scene-camera selection changed since the frame was prepared,
-     * preserving the inherited camera prepared for the frame so mid-frame helpers (such as multiview post-processing)
-     * do not re-evaluate camera-inheriting scene render targets against the currently active camera.
+     * Reports whether the prepass is dirty, has stale requirements, or had a mid-frame camera override.
      * @internal
      */
-    public _updateIfNeededForFrame(): void {
-        const camera = this._getCameraForUpdate();
-        const inheritedCamera =
-            this._inheritedCameraForUpdate && !this._inheritedCameraForUpdate.isDisposed() ? this._inheritedCameraForUpdate : this._scene.activeCamera || camera;
-        this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras);
+    public get _hasPendingFrameUpdate(): boolean {
+        return this._isDirty || this._hasStaleRequirements || this._hasCameraOverride;
     }
 
     /**

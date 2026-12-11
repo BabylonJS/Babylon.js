@@ -294,6 +294,33 @@ describe("Material._markAllSubMeshesAsDirty", function () {
         expect(marked(c)).toEqual([]);
     });
 
+    it("bounds dirty-filter scans by the override table when a high draw-wrapper pass exists without a prepass renderer", () => {
+        const a = new StandardMaterial("a", scene);
+        const b = new StandardMaterial("b", scene);
+        const c = new StandardMaterial("c", scene);
+        const mesh = box("mesh", a);
+        mesh.setMaterialForRenderPass(passes.p1, b);
+        const high = passes.p2 + 100000;
+        prepare(mesh);
+        prepare(mesh, high);
+        const subMesh = mesh.subMeshes[0];
+        expect(subMesh._drawWrappers.length).toBe(high + 1);
+        const info = mesh._internalAbstractMeshDataInfo;
+        expect(info._materialForRenderPass.length).toBe(passes.p1 + 1);
+
+        let wrapperReads = 0;
+        subMesh._drawWrappers = new Proxy(subMesh._drawWrappers, {
+            get(target, key, receiver) {
+                if (typeof key === "string" && /^\d+$/.test(key)) {
+                    wrapperReads++;
+                }
+                return Reflect.get(target, key, receiver);
+            },
+        });
+        expect(marked(c)).toEqual([]);
+        expect(wrapperReads).toBeLessThanOrEqual(passes.p1 + 1);
+    });
+
     it("does not resolve the passes of submeshes whose rendering mesh cannot use the material", () => {
         const a = new StandardMaterial("a", scene);
         const b = new StandardMaterial("b", scene);

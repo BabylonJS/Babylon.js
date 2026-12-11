@@ -373,8 +373,7 @@ export class SubMesh implements ICullable {
             passId = this._engine.currentRenderPassId;
         }
 
-        const materialPassId = this._mesh.getScene().prePassRenderer?._getBaseRenderPassId?.(passId) ?? passId;
-        const rootMaterial = this._renderingMesh.getMaterialForRenderPass(materialPassId) ?? this._renderingMesh.material;
+        const rootMaterial = this._renderingMesh.getMaterialForRenderPass(passId) ?? this._renderingMesh.material;
 
         if (!rootMaterial) {
             return getDefaultMaterial && this._mesh.getScene()._hasDefaultMaterial ? this._mesh.getScene().defaultMaterial : null;

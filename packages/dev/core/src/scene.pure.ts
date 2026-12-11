@@ -6410,12 +6410,81 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     break;
                 }
             }
-            const drawsCameras = check <= 8;
+            let drawsCameras = check <= 8;
             this._activeCamera = drawCamera;
             if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(drawCamera, false);
             }
+            const prePassBeforeAfterRtt = this.prePassRenderer;
+            const camerasBeforeAfterRtt = this.activeCameras?.length ? this.activeCameras.slice() : null;
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
+
+            // Revalidate camera selection and prepass setup before drawing if onAfterRenderTargetsRenderObservable
+            // switched cameras or invalidated the prepass, keeping the original RTT inherited camera (`defaultCamera`).
+            if (drawsCameras) {
+                const postRttCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                const postRttCameras = this.activeCameras?.length ? this.activeCameras : null;
+                let activeCamerasChanged = (postRttCameras?.length ?? 0) !== (camerasBeforeAfterRtt?.length ?? 0);
+                if (!activeCamerasChanged && postRttCameras && camerasBeforeAfterRtt) {
+                    for (let i = 0; i < postRttCameras.length; i++) {
+                        if (postRttCameras[i] !== camerasBeforeAfterRtt[i]) {
+                            activeCamerasChanged = true;
+                            break;
+                        }
+                    }
+                }
+                const needsPostRttRecheck =
+                    postRttCamera !== drawCamera || activeCamerasChanged || this.prePassRenderer !== prePassBeforeAfterRtt || !!this.prePassRenderer?._hasPendingFrameUpdate;
+                if (needsPostRttRecheck) {
+                    const boundCamera = drawCamera;
+                    const boundPrePass = this.prePass;
+                    deferredCameraSelection = null;
+                    drawCamera = postRttCamera;
+                    this._activeCamera = drawCamera;
+                    if (drawCamera !== boundCamera) {
+                        this._checkCameraRenderTarget(drawCamera);
+                        this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                    }
+                    let postCheck = 1;
+                    for (; postCheck <= 8; postCheck++) {
+                        this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera);
+                        const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                        const isPrepared = !this.prePassRenderer?._needsUpdate;
+                        if (selectedCamera === drawCamera && (!drawCamera || this._isCameraInScene(drawCamera))) {
+                            if (isPrepared) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if (postCheck >= 4 && isPrepared && this.prePassRenderer && this._isCameraInScene(drawCamera)) {
+                            const cameras = this.activeCameras?.length ? this.activeCameras : null;
+                            this._selectPreparedCamera(drawCamera);
+                            deferredCameraSelection = {
+                                camera: selectedCamera,
+                                cameras,
+                                preparedCamera: drawCamera,
+                                preparedCameras: this.activeCameras,
+                                preparedCameraList: this.activeCameras ? this.activeCameras.slice() : [],
+                            };
+                            break;
+                        }
+                        drawCamera = selectedCamera;
+                        this._activeCamera = drawCamera;
+                        if (drawCamera !== currentActiveCamera) {
+                            this._checkCameraRenderTarget(drawCamera);
+                        }
+                        this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                        if (!this.prePassRenderer) {
+                            break;
+                        }
+                    }
+                    drawsCameras = postCheck <= 8;
+                    this._activeCamera = drawCamera;
+                    if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass && (drawCamera !== boundCamera || boundPrePass)) {
+                        this._bindFrameBuffer(drawCamera, false);
+                    }
+                }
+            }
 
             if (drawsCameras) {
                 for (const step of this._beforeClearStage) {

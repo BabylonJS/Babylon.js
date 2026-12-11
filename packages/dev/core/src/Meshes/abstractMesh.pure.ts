@@ -837,7 +837,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     public setMaterialForRenderPass(renderPassId: number, material?: Material): void {
         this.resetDrawCache(renderPassId);
         const companionPassId = this.getScene().prePassRenderer?._getSuspendedRenderPassId?.(renderPassId);
-        if (companionPassId !== undefined) {
+        if (companionPassId !== undefined && this._internalAbstractMeshDataInfo._materialForRenderPass?.[companionPassId] === undefined) {
             this.resetDrawCache(companionPassId);
         }
         if (!this._internalAbstractMeshDataInfo._materialForRenderPass) {
@@ -877,16 +877,38 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         const materialForRenderPass = this._internalAbstractMeshDataInfo._materialForRenderPass;
         if (materialForRenderPass) {
             const prePassRenderer = this.getScene().prePassRenderer;
-            // The array is indexed by render pass id and keeps its length when an override is removed: only the passes with a draw
-            // wrapper matter (resolving any suspended-prepass companion pass back to its base pass for override lookup).
-            for (let passId = 0; passId < drawWrappers.length; passId++) {
-                if (!drawWrappers[passId]) {
-                    continue;
+            // Both arrays are indexed by render pass id and can retain sparse trailing lengths after removals:
+            // iterate the shorter table so dirtying stays O(min(drawWrappers.length, materialForRenderPass.length))
+            // while preserving exact-pass precedence over inherited suspended-prepass companion passes.
+            if (materialForRenderPass.length < drawWrappers.length) {
+                for (let passId = 0; passId < materialForRenderPass.length; passId++) {
+                    const passMaterial = materialForRenderPass[passId];
+                    if (!passMaterial || (passMaterial !== material && (passMaterial as MultiMaterial).getSubMaterial === undefined)) {
+                        continue;
+                    }
+                    if (drawWrappers[passId]) {
+                        return true;
+                    }
+                    const companionPassId = prePassRenderer?._getSuspendedRenderPassId?.(passId);
+                    if (companionPassId !== undefined && drawWrappers[companionPassId] && materialForRenderPass[companionPassId] === undefined) {
+                        return true;
+                    }
                 }
-                const materialPassId = prePassRenderer?._getBaseRenderPassId?.(passId) ?? passId;
-                const passMaterial = materialForRenderPass[materialPassId];
-                if (passMaterial && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
-                    return true;
+            } else {
+                for (let passId = 0; passId < drawWrappers.length; passId++) {
+                    if (!drawWrappers[passId]) {
+                        continue;
+                    }
+                    let passMaterial = materialForRenderPass[passId];
+                    if (passMaterial === undefined) {
+                        const basePassId = prePassRenderer?._getBaseRenderPassId?.(passId);
+                        if (basePassId !== undefined) {
+                            passMaterial = materialForRenderPass[basePassId];
+                        }
+                    }
+                    if (passMaterial && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
+                        return true;
+                    }
                 }
             }
         }

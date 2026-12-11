@@ -2371,7 +2371,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                         if (!effect) {
                             continue;
                         }
-                        const material = materialForRenderPass[renderPassIndex];
+                        const material = mesh.getMaterialForRenderPass(renderPassIndex);
                         if (material === this) {
                             geometry?._releaseVertexArrayObject(effect);
                             subMesh._removeDrawWrapper(renderPassIndex, true, true);
