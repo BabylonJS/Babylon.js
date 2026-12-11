@@ -145,4 +145,70 @@ describe("Babylon Material", function () {
             expect(computePrimaryColorsSpy).toHaveBeenCalledTimes(1);
         });
     });
+
+    describe("#forceCompilation", () => {
+        it("calls the onCompiled of a material that stores its effects on the submeshes once when the compilation takes several polls", async () => {
+            const scene = new Scene(subject);
+            const mesh = MeshBuilder.CreateBox("mesh", { size: 1 }, scene);
+            const material = new StandardMaterial("material", scene);
+            const onCompiled = vi.fn();
+            material.onCompiled = onCompiled;
+            // Holds the compilation of the effect, so that forceCompilation polls the material several times before it is compiled
+            const prepare = subject._preparePipelineContextAsync.bind(subject);
+            let compile: (() => void) | undefined;
+            vi.spyOn(subject, "_preparePipelineContextAsync").mockImplementationOnce((...args) => {
+                compile = () => prepare(...args);
+            });
+            const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh");
+
+            const compiled = new Promise<void>((resolve) => material.forceCompilation(mesh, () => resolve()));
+            await vi.waitFor(() => expect(compile).toBeDefined());
+            const polls = isReadyForSubMesh.mock.calls.length;
+            await vi.waitFor(() => expect(isReadyForSubMesh.mock.calls.length).toBeGreaterThan(polls + 2));
+            compile!();
+            await compiled;
+
+            expect(onCompiled).toHaveBeenCalledExactlyOnceWith(isReadyForSubMesh.mock.calls[0][1].effect);
+
+            scene.dispose();
+        });
+
+        it("waits for the new variant when diffuseTexture changes while the first compile is pending", async () => {
+            const scene = new Scene(subject);
+            const mesh = MeshBuilder.CreateBox("mesh", { size: 1 }, scene);
+            const material = new StandardMaterial("material", scene);
+            const onCompiled = vi.fn();
+
+            // Prepare a ready texture before forceCompilation starts
+            const texture = new Texture("/test.png", scene);
+            await vi.waitFor(() => expect(texture.isReady()).toBe(true));
+
+            // Hold the first compilation so that forceCompilation polls several times
+            const prepare = subject._preparePipelineContextAsync.bind(subject);
+            let firstCompile: (() => void) | undefined;
+            vi.spyOn(subject, "_preparePipelineContextAsync").mockImplementationOnce((...args) => {
+                firstCompile = () => prepare(...args);
+            });
+            const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh");
+
+            material.forceCompilation(mesh, (mat) => onCompiled(mat));
+            await vi.waitFor(() => expect(firstCompile).toBeDefined());
+
+            // Change a shader-affecting property while the first compile is held
+            material.diffuseTexture = texture;
+
+            // Release the first compile — forceCompilation must not resolve with the untextured variant
+            firstCompile!();
+            // Give forceCompilation time to poll again and pick up the textured variant
+            await vi.waitFor(() => expect(onCompiled).toHaveBeenCalledOnce());
+
+            // The last isReadyForSubMesh call that resolved forceCompilation must have used the textured defines
+            const lastCall = isReadyForSubMesh.mock.calls[isReadyForSubMesh.mock.calls.length - 1];
+            const tempSubMesh = lastCall[1] as { materialDefines: { DIFFUSE: boolean } };
+            expect(tempSubMesh.materialDefines.DIFFUSE).toBe(true);
+            expect(onCompiled).toHaveBeenCalledExactlyOnceWith(material);
+
+            scene.dispose();
+        });
+    });
 });

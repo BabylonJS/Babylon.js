@@ -1925,6 +1925,10 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         const currentHotSwapingState = this.allowShaderHotSwapping;
         this.allowShaderHotSwapping = false; // Turned off to let us evaluate the real compilation state
 
+        // One temporary submesh for the whole operation: its draw wrapper requests the effect once, so the callbacks of the material
+        // are not requested again by every poll (see IEffectCreationOptions.requester)
+        let tempSubMesh: SubMesh | undefined;
+
         const checkReady = () => {
             if (!this._scene || !this._scene.getEngine()) {
                 return;
@@ -1940,9 +1944,13 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                 let allDone = true,
                     lastError = null;
                 if (mesh.subMeshes) {
-                    const tempSubMesh = new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
+                    tempSubMesh ??= new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
                     if (tempSubMesh.materialDefines) {
                         tempSubMesh.materialDefines._renderId = -1;
+                        // The temporary submesh is not in mesh.subMeshes, so markAsDirty never reaches its defines.
+                        // Refresh the define state so that property changes between polls (like diffuseTexture) are
+                        // picked up without losing the stable requester.
+                        tempSubMesh.materialDefines.markAllAsDirty();
                     }
                     if (!this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances)) {
                         if (tempSubMesh.effect && tempSubMesh.effect.getCompilationError() && tempSubMesh.effect.allFallbacksProcessed()) {
@@ -2297,6 +2305,10 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         }
 
         this._uniformBuffer.dispose();
+
+        // The material no longer waits for an effect it got from the engine cache while it was compiling (the draw wrappers of the
+        // submeshes cancel their request when they are disposed, see DrawWrapper.dispose)
+        this._drawWrapper._pendingEffect = null;
 
         // Shader are kept in cache for further use but we can get rid of this by using forceDisposeEffect
         if (this._drawWrapper.effect) {
