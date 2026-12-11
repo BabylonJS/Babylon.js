@@ -1818,7 +1818,7 @@ export class NodeMaterial extends NodeMaterialBase {
             }
         }
 
-        // Check if the lights in the shader's light slots are ready. The light blocks bound to a light check it themselves.
+        // Check if the lights in the shader's light slots are ready
         if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, this.maxSimultaneousLights)) {
             return false;
         }

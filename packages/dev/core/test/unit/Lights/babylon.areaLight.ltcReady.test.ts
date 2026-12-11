@@ -7,6 +7,7 @@ import { RectAreaLight } from "core/Lights/rectAreaLight";
 import { Effect } from "core/Materials/effect";
 import { type Material } from "core/Materials/material";
 import { LightBlock } from "core/Materials/Node/Blocks/Dual/lightBlock";
+import { PBRMetallicRoughnessBlock } from "core/Materials/Node/Blocks/PBR/pbrMetallicRoughnessBlock";
 import { FragmentOutputBlock } from "core/Materials/Node/Blocks/Fragment/fragmentOutputBlock";
 import { InputBlock } from "core/Materials/Node/Blocks/Input/inputBlock";
 import { TransformBlock } from "core/Materials/Node/Blocks/transformBlock";
@@ -128,22 +129,21 @@ describe("Area light LTC textures", () => {
         });
     });
 
-    describe.each([
-        {
-            name: "PBRMaterial",
-            change: "turning it unlit",
-            createMaterial: (scene: Scene): Material => new PBRMaterial("material", scene),
-            turnOffLighting: (material: Material) => ((material as PBRMaterial).unlit = true),
-        },
-        {
-            name: "OpenPBRMaterial",
-            change: "disabling its lighting",
-            createMaterial: (scene: Scene): Material => new OpenPBRMaterial("material", scene),
-            turnOffLighting: (material: Material) => ((material as OpenPBRMaterial).disableLighting = true),
-        },
-    ])("$name shader hot swapping", ({ change, createMaterial, turnOffLighting }) => {
-        it(`keeps waiting for the LTC table after ${change}, while the lit effect still draws`, async () => {
-            const material = createMaterial(scene);
+    /**
+     * Holds back the compilation of every effect but one, as if the effects that replace it were still compiling.
+     * @param effect the effect that stays ready
+     * @returns the spy to restore to let the other effects compile
+     */
+    const holdEffectsOtherThan = (effect: Effect) => {
+        const effectIsReady = Effect.prototype.isReady;
+        return vi.spyOn(Effect.prototype, "isReady").mockImplementation(function (this: Effect) {
+            return this === effect && effectIsReady.call(this);
+        });
+    };
+
+    describe("PBRMaterial shader hot swapping", () => {
+        it("keeps waiting for the LTC table after turning it unlit, while the lit effect still draws", async () => {
+            const material = new PBRMaterial("material", scene);
             new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
             const plane = CreatePlane("plane", {}, scene);
             plane.material = material;
@@ -154,11 +154,8 @@ describe("Area light LTC textures", () => {
             const litEffect = plane.subMeshes[0].effect!;
 
             // Hold back the compilation of the effect that replaces the lit one, as well as the LTC table.
-            const effectIsReady = Effect.prototype.isReady;
-            const isEffectReady = vi.spyOn(Effect.prototype, "isReady").mockImplementation(function (this: Effect) {
-                return this === litEffect && effectIsReady.call(this);
-            });
-            turnOffLighting(material);
+            const heldEffects = holdEffectsOtherThan(litEffect);
+            material.unlit = true;
             for (let check = 0; check < 5; check++) {
                 scene.incrementRenderId();
                 expect(isReady(material, plane)).toBe(false);
@@ -167,22 +164,113 @@ describe("Area light LTC textures", () => {
             }
 
             // The replacement uses no lights, so once it compiles the material is ready without the table.
-            isEffectReady.mockRestore();
+            heldEffects.mockRestore();
             await waitForAsync(() => isReady(material, plane), "the material is ready with the replacement effect");
             expect(plane.subMeshes[0].effect).not.toBe(litEffect);
         });
     });
 
+    describe.each([
+        { name: "PBRMaterial", createMaterial: (scene: Scene) => new PBRMaterial("material", scene) },
+        { name: "OpenPBRMaterial", createMaterial: (scene: Scene) => new OpenPBRMaterial("material", scene) },
+    ])("$name shader hot swapping across light slot changes", ({ createMaterial }) => {
+        /**
+         * Lights a plane with a point light in light slot 0 and a rect area light in slot 1.
+         * @param maxSimultaneousLights the light cap of the material
+         * @returns the material, the plane and the point light
+         */
+        const createPlaneLitByTwoLights = (maxSimultaneousLights: number) => {
+            const pointLight = new PointLight("point", new Vector3(0, 1, 0), scene);
+            pointLight.renderPriority = 1;
+            new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+            const material = createMaterial(scene);
+            material.maxSimultaneousLights = maxSimultaneousLights;
+            const plane = CreatePlane("plane", {}, scene);
+            plane.material = material;
+            return { material, plane, pointLight };
+        };
+
+        it.each([
+            { change: "lowering maxSimultaneousLights below the area light's slot", apply: (material: PBRMaterial | OpenPBRMaterial) => (material.maxSimultaneousLights = 1) },
+            { change: "turning off the lights of the scene", apply: () => (scene.lightsEnabled = false) },
+            { change: "disabling the lighting of the material", apply: (material: PBRMaterial | OpenPBRMaterial) => (material.disableLighting = true) },
+        ])("doesn't keep drawing with the two-light effect after $change, since its area light slot would not be bound", async ({ apply }) => {
+            const { material, plane, pointLight } = createPlaneLitByTwoLights(2);
+            await waitForAsync(() => {
+                expect(isReady(material, plane)).toBe(false);
+                return !!plane.subMeshes[0].effect?.isReady();
+            }, "the two-light effect is compiled");
+            const twoLightEffect = plane.subMeshes[0].effect!;
+            expect(plane.lightSources[0]).toBe(pointLight);
+            expect(twoLightEffect.defines).toContain("#define AREALIGHT1\n");
+
+            const heldEffects = holdEffectsOtherThan(twoLightEffect);
+            apply(material);
+            for (let check = 0; check < 5; check++) {
+                scene.incrementRenderId();
+                // The two-light effect would sample the area light's slot, which is no longer bound, without the table.
+                expect(isReady(material, plane)).toBe(false);
+                expect(plane.subMeshes[0].effect).not.toBe(twoLightEffect);
+            }
+
+            // The replacement has no area light, so once it compiles the material is ready without the table.
+            heldEffects.mockRestore();
+            await waitForAsync(() => isReady(material, plane), "the material is ready with the replacement effect");
+            // AREALIGHTUSED stays defined once set, but the area light no longer has a slot.
+            expect(plane.subMeshes[0].effect!.defines).not.toContain("#define LIGHT1\n");
+        });
+
+        it("keeps drawing with the one-light effect after raising maxSimultaneousLights, without waiting for the area light it doesn't use", async () => {
+            const { material, plane } = createPlaneLitByTwoLights(2);
+            await waitForAsync(() => {
+                expect(isReady(material, plane)).toBe(false);
+                return !!plane.subMeshes[0].effect?.isReady();
+            }, "the two-light effect is compiled");
+            material.maxSimultaneousLights = 1;
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                return isReady(material, plane);
+            }, "the material is ready with the one-light effect");
+            const oneLightEffect = plane.subMeshes[0].effect!;
+            // The one-light effect keeps AREALIGHTUSED from the two-light defines, so the light check of the material applies
+            // to it, but its only light slot holds the point light.
+            expect(oneLightEffect.defines).not.toContain("#define LIGHT1\n");
+            expect(oneLightEffect.defines).toContain("#define AREALIGHTUSED\n");
+
+            const heldEffects = holdEffectsOtherThan(oneLightEffect);
+            material.maxSimultaneousLights = 2;
+            for (let check = 0; check < 5; check++) {
+                scene.incrementRenderId();
+                expect(isReady(material, plane)).toBe(true);
+                expect(plane.subMeshes[0].effect).toBe(oneLightEffect);
+            }
+
+            // The replacement adds the area light, so once it compiles the material waits for the table.
+            heldEffects.mockRestore();
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                isReady(material, plane);
+                return plane.subMeshes[0].effect !== oneLightEffect;
+            }, "the replacement effect is set");
+            expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT1\n");
+            scene.incrementRenderId();
+            expect(isReady(material, plane)).toBe(false);
+        });
+    });
+
     /**
-     * Creates a node material that lights its color with a light block.
-     * @param light the light to bind to the light block, if any
+     * Creates a node material that lights its color with a light block, or with a PBR block.
+     * @param options how to light the color
+     * @param options.light the light to bind to the lighting block, if any
+     * @param options.lighting the output the color comes from: the diffuse or specular output of a light block, or the lighting
+     * output of a lit or unlit PBR block. The diffuse output of a light block by default.
      * @returns the node material, once built
      */
-    const createLitNodeMaterialAsync = async (light?: Light) => {
+    const createLitNodeMaterialAsync = async ({ light, lighting = "diffuse" }: { light?: Light; lighting?: "diffuse" | "specular" | "pbr" | "unlit pbr" } = {}) => {
         const material = new NodeMaterial("material", scene);
-        const lighting = new LightBlock("lighting");
+        const block = lighting === "pbr" || lighting === "unlit pbr" ? new PBRMetallicRoughnessBlock("lighting") : new LightBlock("lighting");
         if (light) {
-            lighting.light = light;
+            block.light = light;
         }
         const position = new InputBlock("position");
         position.setAsAttribute("position");
@@ -195,18 +283,31 @@ describe("Area light LTC textures", () => {
         const worldPosition = new TransformBlock("world position");
         position.output.connectTo(worldPosition.vector);
         world.output.connectTo(worldPosition.transform);
-        worldPosition.output.connectTo(lighting.worldPosition);
+        worldPosition.output.connectTo(block.worldPosition);
         const worldNormal = new TransformBlock("world normal");
         normal.output.connectTo(worldNormal.vector);
         world.output.connectTo(worldNormal.transform);
-        worldNormal.output.connectTo(lighting.worldNormal);
+        worldNormal.output.connectTo(block.worldNormal);
         const clipPosition = new TransformBlock("clip position");
         worldPosition.output.connectTo(clipPosition.vector);
         viewProjection.output.connectTo(clipPosition.transform);
         const vertexOutput = new VertexOutputBlock("vertex output");
         clipPosition.output.connectTo(vertexOutput.vector);
         const fragmentOutput = new FragmentOutputBlock("fragment output");
-        lighting.diffuseOutput.connectTo(fragmentOutput.rgb);
+        if (block instanceof PBRMetallicRoughnessBlock) {
+            block.unlit = lighting === "unlit pbr";
+            const metallic = new InputBlock("metallic");
+            metallic.value = 0;
+            metallic.output.connectTo(block.metallic);
+            const roughness = new InputBlock("roughness");
+            roughness.value = 0.5;
+            roughness.output.connectTo(block.roughness);
+            block.lighting.connectTo(fragmentOutput.rgb);
+        } else if (lighting === "specular") {
+            block.specularOutput.connectTo(fragmentOutput.rgb);
+        } else {
+            block.diffuseOutput.connectTo(fragmentOutput.rgb);
+        }
         material.addOutputNode(vertexOutput);
         material.addOutputNode(fragmentOutput);
         const built = new Promise<void>((resolve, reject) => {
@@ -260,14 +361,31 @@ describe("Area light LTC textures", () => {
     });
 
     describe("NodeMaterial bound light", () => {
-        it("waits for an area light bound to a light block, even past maxSimultaneousLights", async () => {
-            // Sort the point light first, so the only light slot holds it and not the area light the block is bound to.
-            const pointLight = new PointLight("point", new Vector3(0, 1, 0), scene);
-            pointLight.renderPriority = 1;
+        // Only the specular term of an area light samples the LTC table, and only the automatic lights (PrepareDefinesForLights)
+        // define SPECULARTERM, so a shader lit by a bound light never samples it.
+        it.each(["diffuse", "specular", "pbr", "unlit pbr"] as const)(
+            "doesn't wait for an area light that is bound to the block and left out of the mesh's lights (%s output)",
+            async (lighting) => {
+                const areaLight = new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+                const material = await createLitNodeMaterialAsync({ light: areaLight, lighting });
+                const plane = CreatePlane("plane", {}, scene);
+                areaLight.excludedMeshes.push(plane);
+                plane.material = material;
+
+                await waitForAsync(() => isReady(material, plane), "the material is ready");
+                expect(plane.lightSources.length).toBe(0);
+                const defines = plane.subMeshes[0].effect!.defines;
+                expect(defines).toContain("#define AREALIGHT0\n");
+                expect(defines).not.toContain("#define SPECULARTERM\n");
+            }
+        );
+
+        it.each(["diffuse", "pbr"] as const)("still waits for the textures of a bound light (%s output)", async (lighting) => {
             const areaLight = new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
-            const material = await createLitNodeMaterialAsync(areaLight);
-            material.maxSimultaneousLights = 1;
+            const areLightTexturesReady = vi.spyOn(areaLight, "areLightTexturesReady").mockReturnValue(false);
+            const material = await createLitNodeMaterialAsync({ light: areaLight, lighting });
             const plane = CreatePlane("plane", {}, scene);
+            areaLight.excludedMeshes.push(plane);
             plane.material = material;
 
             for (let check = 0; check < 20; check++) {
@@ -275,9 +393,7 @@ describe("Area light LTC textures", () => {
                 expect(isReady(material, plane)).toBe(false);
                 await new Promise((resolve) => setTimeout(resolve, 1));
             }
-            expect(plane.lightSources[0]).toBe(pointLight);
-            // The area light's table is the only thing the material waits for.
-            vi.spyOn(areaLight, "_isReady").mockReturnValue(true);
+            areLightTexturesReady.mockReturnValue(true);
             await waitForAsync(() => isReady(material, plane), "the material is ready");
         });
     });

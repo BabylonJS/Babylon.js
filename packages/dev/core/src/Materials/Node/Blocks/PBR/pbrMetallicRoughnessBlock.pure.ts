@@ -911,8 +911,9 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             }
         }
 
-        // The material only checks the lights in its light slots, which may not hold the light bound to this block.
-        if (this.light && (!this.light.areLightTexturesReady() || !this.light._isReady())) {
+        // A bound area light doesn't wait for its LTC textures: only the specular term samples them, and SPECULARTERM is only
+        // defined for the automatic lights (PrepareDefinesForLights), which the material checks.
+        if (this.light && !this.light.areLightTexturesReady()) {
             return false;
         }
 

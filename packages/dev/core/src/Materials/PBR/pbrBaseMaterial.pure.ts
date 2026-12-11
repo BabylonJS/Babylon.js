@@ -69,6 +69,8 @@ import {
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
     AreLightsReady,
+    EffectHasDefine,
+    GetEffectLightSlotCount,
 } from "../materialHelper.functions";
 import { _ShaderImportLoader } from "../../Misc/shaderImportLoader";
 import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrendering";
@@ -1091,21 +1093,40 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
      */
     private _areShaderLightsReady(scene: Scene, mesh: AbstractMesh, defines: PBRMaterialDefines, keptEffect: Nullable<Effect> = null): boolean {
         if (keptEffect) {
-            // The kept effect was built for earlier defines, which may have been lit while the prepared ones aren't.
-            const keptDefines = keptEffect.defines;
+            // The kept effect was built for earlier defines, which may have had other light slots, or been lit while the prepared
+            // ones aren't. Check the lights in its own slots, which _bindsLightSlotsOf made sure get bound.
+            const lightSlotCount = GetEffectLightSlotCount(keptEffect);
             if (
-                keptDefines.includes("#define UNLIT\n") ||
-                !keptDefines.includes("#define LIGHT0\n") ||
-                !(keptDefines.includes("#define AREALIGHTUSED\n") || /#define CLUSTLIGHT_BATCH [1-9]/.test(keptDefines))
+                EffectHasDefine(keptEffect, "UNLIT") ||
+                lightSlotCount === 0 ||
+                !(EffectHasDefine(keptEffect, "AREALIGHTUSED") || /#define CLUSTLIGHT_BATCH [1-9]/.test(keptEffect.defines))
             ) {
                 return true;
             }
-            return AreLightsReady(scene, mesh, this._maxSimultaneousLights);
+            return AreLightsReady(scene, mesh, lightSlotCount);
         }
         if (defines.UNLIT || !(defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"])) {
             return true;
         }
         return AreLightsReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting);
+    }
+
+    /**
+     * Tells whether the lights bound for the mesh fill the light slots of an effect, so that shader hot swapping can keep it
+     * drawing while its replacement compiles. Lowering maxSimultaneousLights, or turning off the lighting of the scene or of the
+     * material, binds fewer lights than a previous effect has slots for, and that effect would light the mesh with stale data.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to draw
+     * @param effect the previous effect
+     * @returns true if the lights bound for the mesh fill the light slots of the effect
+     */
+    private _bindsLightSlotsOf(scene: Scene, mesh: AbstractMesh, effect: Effect): boolean {
+        if (EffectHasDefine(effect, "UNLIT")) {
+            return true;
+        }
+        // As bindForSubMesh binds them
+        const boundLightCount = scene.lightsEnabled && !this._disableLighting ? Math.min(mesh.lightSources.length, this._maxSimultaneousLights) : 0;
+        return GetEffectLightSlotCount(effect) <= boundLightCount;
     }
 
     /**
@@ -1300,8 +1321,8 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
 
-            // Use previous effect while new one is compiling
-            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
+            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
                 defines.markAsUnprocessed();
                 keptPreviousEffect = true;
 

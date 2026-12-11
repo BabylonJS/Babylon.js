@@ -1461,6 +1461,22 @@ export function EffectHasDefine(effect: Nullable<Effect>, define: string): boole
 
 /**
  * @internal
+ * Counts the light slots an effect was compiled with, as {@link PrepareDefinesForLights} fills them (LIGHT0, LIGHT1...). While shader
+ * hot swapping keeps the previous effect of a material drawing, its light slots can differ from those of the defines prepared for its
+ * replacement.
+ * @param effect the effect
+ * @returns the number of light slots of the effect
+ */
+export function GetEffectLightSlotCount(effect: Effect): number {
+    let count = 0;
+    while (EffectHasDefine(effect, "LIGHT" + count)) {
+        count++;
+    }
+    return count;
+}
+
+/**
+ * @internal
  * Tells whether eye layers (see GetMultiviewEyeLayers) are sampled in high precision: those of a full float capture are, to keep its
  * range. A half float or 8-bit capture is exact in medium precision, which costs less on the GPUs of mobile headsets.
  * @param eyeLayers the eye layers
