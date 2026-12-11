@@ -8,10 +8,23 @@ const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nG
 // How long each case may take to compile its shaders before the test fails.
 const ReadyTimeoutMs = 20000;
 
+// The time budget of a test: its page setup, and each case it renders, which may take ReadyTimeoutMs to become ready and then
+// some time to render and read back.
+const PageSetupTimeoutMs = 30000;
+const CaseTimeoutMs = ReadyTimeoutMs + 5000;
+
+/**
+ * Gives the running test the time to render its cases, each with its own readiness deadline.
+ * @param caseCount the number of cases the test renders
+ */
+function budgetCases(caseCount: number) {
+    test.setTimeout(PageSetupTimeoutMs + caseCount * CaseTimeoutMs);
+}
+
 // Size of the square render target the lighting cases render to.
 const TargetSize = 16;
 
-/** OpenPBRMaterial properties to set, with colors as linear RGB arrays. */
+/** Material properties to set, with colors as linear RGB arrays. */
 type MaterialProperties = Record<string, number | [number, number, number]>;
 
 /**
@@ -20,12 +33,16 @@ type MaterialProperties = Record<string, number | [number, number, number]>;
 interface IPrePassCase {
     /** Names the case in failure messages. */
     name: string;
+    /** The class of the spheres' materials. Defaults to OpenPBRMaterial. */
+    materialClass?: "OpenPBRMaterial" | "PBRMaterial";
     /** The material properties of each sphere, placed side by side from the center of the view. */
     materials: MaterialProperties[];
     /** The light lighting the spheres. */
     light: "hemispheric" | "directional";
     /** The specular color of the light. Defaults to white. */
     lightSpecular?: [number, number, number];
+    /** The radius of the light. Defaults to the light's. */
+    lightRadius?: number;
     /** Renders the scene with screen-space reflections, on the prepass renderer. */
     ssr?: "prepass";
     /** Names of the prepass texture type constants that a camera post-process requires from the prepass renderer. */
@@ -86,11 +103,14 @@ async function preparePageAsync(page: Page, engineName: "webgl2" | "webgpu"): Pr
  * @returns what the case rendered
  */
 async function renderCaseAsync(page: Page, errors: string[], prePassCase: IPrePassCase): Promise<IPrePassCaseResult> {
-    try {
-        return await evaluateCaseAsync(page, prePassCase);
-    } catch (error) {
-        throw new Error(`${(error as Error).message}\nLogged errors: ${errors.join("\n")}`);
-    }
+    // A step per case, so that a test that runs out of time reports the case it was rendering.
+    return await test.step(prePassCase.name, async () => {
+        try {
+            return await evaluateCaseAsync(page, prePassCase);
+        } catch (error) {
+            throw new Error(`${(error as Error).message}\nLogged errors: ${errors.join("\n")}`);
+        }
+    });
 }
 
 /**
@@ -116,12 +136,15 @@ async function evaluateCaseAsync(page: Page, prePassCase: IPrePassCase): Promise
                         ? new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, -1), scene)
                         : new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
                 light.specular = BABYLON.Color3.FromArray(prePassCase.lightSpecular ?? [1, 1, 1]);
+                if (prePassCase.lightRadius !== undefined) {
+                    light.radius = prePassCase.lightRadius;
+                }
 
                 const spheres = prePassCase.materials.map((properties, index) => {
                     const sphere = BABYLON.MeshBuilder.CreateSphere(`sphere${index}`, { diameter: 2, segments: 32 }, scene);
                     // The first sphere is at the center of the view, the others on either side of it, all in view.
                     sphere.position.x = Math.ceil(index / 2) * (index % 2 ? 2.5 : -2.5);
-                    const material = new BABYLON.OpenPBRMaterial(`material${index}`, scene);
+                    const material = new BABYLON[prePassCase.materialClass ?? "OpenPBRMaterial"](`material${index}`, scene);
                     const target = material as unknown as Record<string, unknown>;
                     for (const [property, value] of Object.entries(properties)) {
                         target[property] = Array.isArray(value) ? BABYLON.Color3.FromArray(value) : value;
@@ -218,8 +241,14 @@ async function evaluateCaseAsync(page: Page, prePassCase: IPrePassCase): Promise
                 const centerY = Math.floor(engine.getRenderHeight() / 2);
                 // Reads the center texel of a texture, scaled to bytes whatever the texture type.
                 const readCenterTexel = async (texture: InstanceType<typeof BABYLON.Texture>) => {
-                    const pixel = (await texture.readPixels(0, 0, null, true, false, centerX, centerY, 1, 1))!;
-                    return Array.from(pixel as ArrayLike<number>, (value) => (pixel instanceof Uint8Array ? value : Math.round(value * 255)));
+                    const pixel = await texture.readPixels(0, 0, null, true, false, centerX, centerY, 1, 1);
+                    if (pixel instanceof Uint8Array) {
+                        return Array.from(pixel);
+                    }
+                    if (pixel instanceof Float32Array) {
+                        return Array.from(pixel, (value) => Math.round(value * 255));
+                    }
+                    throw new Error(`The "${prePassCase.name}" case could not read ${texture.name} (${pixel ? pixel.constructor.name : "no pixel"})`);
                 };
                 const readPrePassTexture = async (type: number) => {
                     const prePassRenderer = scene.prePassRenderer!;
@@ -266,6 +295,7 @@ export function evaluateOpenPBRPrePassTests(engineName: "webgl2" | "webgpu") {
     });
 
     test(`OpenPBR writes its F0 and glossiness to the prepass reflectivity texture for screen-space reflections (${engineName})`, async ({ page }) => {
+        budgetCases(1);
         const errors = await preparePageAsync(page, engineName);
         // A half-metal base with a tinted, high-IOR dielectric specular, so the dielectric and metal F0, the specular
         // weight and the specular color all show in the result.
@@ -347,6 +377,7 @@ export function evaluateOpenPBRPrePassTests(engineName: "webgl2" | "webgpu") {
                 geometryTextures,
             })),
         ];
+        budgetCases(cases.length);
         for (const prePassCase of cases) {
             const result = await renderCaseAsync(page, errors, prePassCase);
             const message = JSON.stringify({ name: prePassCase.name, result, errors });
@@ -362,6 +393,7 @@ export function evaluateOpenPBRPrePassTests(engineName: "webgl2" | "webgpu") {
     });
 
     test(`OpenPBR writes the scene color along with the irradiance (${engineName})`, async ({ page }) => {
+        budgetCases(1);
         const errors = await preparePageAsync(page, engineName);
         // The prepass renderer can now provide the irradiance texture. With it, OpenPBR must still write the scene color.
         const result = await renderCaseAsync(page, errors, {
@@ -379,6 +411,35 @@ export function evaluateOpenPBRPrePassTests(engineName: "webgl2" | "webgpu") {
         expect(result.prePassTexels!.PREPASS_IRRADIANCE_TEXTURE_TYPE[0], message).toBeGreaterThan(16);
     });
 
+    test(`PBRMaterial writes both irradiance textures when both are requested (${engineName})`, async ({ page }) => {
+        budgetCases(1);
+        const errors = await preparePageAsync(page, engineName);
+        // The irradiance texture is new to the prepass renderer, and a camera can request it along with the legacy one that
+        // PBRMaterial's subsurface scattering uses: both must be written, along with the scene color.
+        const result = await renderCaseAsync(page, errors, {
+            name: "PBRMaterial with both irradiance textures",
+            materialClass: "PBRMaterial",
+            // A dielectric in the metallic workflow, which leaves its albedo to the diffuse.
+            materials: [{ albedoColor: [0.8, 0.8, 0.8], metallic: 0, roughness: 0.5 }],
+            light: "hemispheric",
+            prePassTextures: ["PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE", "PREPASS_IRRADIANCE_TEXTURE_TYPE"],
+            readPrePassTextures: ["PREPASS_COLOR_TEXTURE_TYPE", "PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE", "PREPASS_IRRADIANCE_TEXTURE_TYPE"],
+        });
+        const message = JSON.stringify({ texels: result.prePassTexels, errors });
+        expect(errors, message).toEqual([]);
+        const texels = result.prePassTexels!;
+        expect(texels.PREPASS_COLOR_TEXTURE_TYPE[3], message).toBe(255);
+        expect(texels.PREPASS_COLOR_TEXTURE_TYPE[0], message).toBeGreaterThan(32);
+        expect(texels.PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE[0], message).toBeGreaterThan(16);
+        expect(texels.PREPASS_IRRADIANCE_TEXTURE_TYPE[0], message).toBeGreaterThan(16);
+        // The alpha of the legacy texture is the diffusion profile, none here (255), and that of the other the scattering weight
+        // of OpenPBR's subsurface convolution, which PBRMaterial doesn't scatter through.
+        expect(texels.PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE[3], message).toBe(255);
+        expect(texels.PREPASS_IRRADIANCE_TEXTURE_TYPE[3], message).toBe(0);
+        // Without subsurface scattering, both hold the same irradiance, the legacy one clamped to 1.
+        expect(Math.abs(texels.PREPASS_IRRADIANCE_TEXTURE_TYPE[0] - texels.PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE[0]), message).toBeLessThanOrEqual(2);
+    });
+
     test(`OpenPBR punctual lights keep their specular whatever their specular color (${engineName})`, async ({ page }) => {
         const errors = await preparePageAsync(page, engineName);
         // A black base leaves the specular lobes alone, lit by the light's diffuse color. Light.specular doesn't affect
@@ -388,7 +449,10 @@ export function evaluateOpenPBRPrePassTests(engineName: "webgl2" | "webgpu") {
             ["dielectric", { baseColor: [0, 0, 0], specularWeight: 1, specularIor: 3, specularRoughness: 0.3 }],
             ["anisotropic metal", { baseColor: [0.9, 0.9, 0.9], baseMetalness: 1, specularRoughness: 0.5, specularRoughnessAnisotropy: 0.5 }],
         ];
-        for (const light of ["directional", "hemispheric"] as const) {
+        const lights = ["directional", "hemispheric"] as const;
+        // Two renders per case and light.
+        budgetCases(lights.length * cases.length * 2);
+        for (const light of lights) {
             for (const [name, material] of cases) {
                 const render = async (specular: string, lightSpecular: [number, number, number]) =>
                     await renderCaseAsync(page, errors, {
@@ -415,6 +479,30 @@ export function evaluateOpenPBRPrePassTests(engineName: "webgl2" | "webgpu") {
         }
     });
 
+    test(`OpenPBR punctual lights keep their radius whatever their specular color (${engineName})`, async ({ page }) => {
+        budgetCases(3);
+        const errors = await preparePageAsync(page, engineName);
+        // OpenPBR reads a punctual light's radius from its specular data, which widens the highlight: a directional light's
+        // radius adds to the roughness. The highlight of a black dielectric is unsaturated at this roughness, so a wider one is
+        // dimmer. A black specular color must not drop the radius.
+        const material: MaterialProperties = { baseColor: [0, 0, 0], specularWeight: 1, specularIor: 3, specularRoughness: 0.5 };
+        const render = async (name: string, lightSpecular: [number, number, number], lightRadius?: number) =>
+            await renderCaseAsync(page, errors, { name, materials: [material], light: "directional", lightSpecular, lightRadius, readCenter: true });
+        const white = await render("white light specular, radius 0.5", [1, 1, 1], 0.5);
+        const black = await render("black light specular, radius 0.5", [0, 0, 0], 0.5);
+        const pointLike = await render("white light specular, default radius", [1, 1, 1]);
+        const message = JSON.stringify({ white: white.center, black: black.center, pointLike: pointLike.center, errors });
+
+        expect(errors, message).toEqual([]);
+        expect(black.defines[0], message).not.toContain("#define SPECULARTERM");
+        // The radius dims the highlight, which isn't saturated without it.
+        expect(pointLike.center![0], message).toBeLessThan(250);
+        expect(pointLike.center![0] - white.center![0], `the radius dims the highlight: ${message}`).toBeGreaterThan(16);
+        for (let channel = 0; channel < 3; channel++) {
+            expect(Math.abs(black.center![channel] - white.center![channel]), `the radius is the same: ${message}`).toBeLessThanOrEqual(2);
+        }
+    });
+
     test(`OpenPBR compiles every punctual lobe without specular (${engineName})`, async ({ page }) => {
         const errors = await preparePageAsync(page, engineName);
         // Each case enables lobes that evaluate the specular helpers of punctual lights, under a light with a black
@@ -429,7 +517,9 @@ export function evaluateOpenPBRPrePassTests(engineName: "webgl2" | "webgpu") {
             ["subsurface", { subsurfaceWeight: 1 }, ["REFRACTED_LIGHTS", "SCATTERING"], true],
             ["thin-walled subsurface", { subsurfaceWeight: 1, geometryThinWalled: 1 }, ["REFRACTED_LIGHTS", "SCATTERING", "GEOMETRY_THIN_WALLED"], true],
         ];
-        for (const light of ["directional", "hemispheric"] as const) {
+        const lights = ["directional", "hemispheric"] as const;
+        budgetCases(lights.length * cases.length);
+        for (const light of lights) {
             for (const [name, properties, features, lit] of cases) {
                 const caseName = `${name}, ${light} light`;
                 const result = await renderCaseAsync(page, errors, {

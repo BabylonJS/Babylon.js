@@ -364,7 +364,9 @@ export abstract class Light extends Node implements ISortableLight {
     /** @internal */
     public _renderId: number;
 
+    // Whether the uniform buffer holds the specular data of the render it was last updated for, and the radius it holds
     private _lastUseSpecular: boolean;
+    private _lastSpecularRadius: number;
 
     /**
      * Used internally by ClusteredLight to sort lights
@@ -437,9 +439,15 @@ export abstract class Light extends Node implements ISortableLight {
 
         this._uniformBuffer.bindToEffect(effect, "Light" + iAsString);
 
-        if (this._renderId !== scene.getRenderId() || this._lastUseSpecular !== useSpecular || !this._uniformBuffer.useUbo) {
-            this._renderId = scene.getRenderId();
-            this._lastUseSpecular = useSpecular;
+        // A uniform buffer is updated once per render, with the specular data once an effect uses it: the effects that don't use it
+        // leave it as it is, so effects that alternate between using it and not don't update the buffer again. A radius changed
+        // during the render, as between rendering groups, is updated for the effects that use it.
+        const renderId = scene.getRenderId();
+        const sameRender = this._renderId === renderId;
+        const specularDataIsCurrent = this._lastUseSpecular && this._lastSpecularRadius === this.radius;
+        if (!sameRender || (useSpecular && !specularDataIsCurrent) || !this._uniformBuffer.useUbo) {
+            this._lastUseSpecular = useSpecular || (sameRender && this._lastUseSpecular);
+            this._renderId = renderId;
 
             const scaledIntensity = this.getScaledIntensity();
 
@@ -450,6 +458,7 @@ export abstract class Light extends Node implements ISortableLight {
             if (useSpecular) {
                 this.specular.scaleToRef(scaledIntensity, TmpColors.Color3[1]);
                 this._uniformBuffer.updateColor4("vLightSpecular", TmpColors.Color3[1], this.radius, iAsString);
+                this._lastSpecularRadius = this.radius;
             }
             needUpdate = true;
         }

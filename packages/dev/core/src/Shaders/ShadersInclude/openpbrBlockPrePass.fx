@@ -101,7 +101,8 @@
             , specular_color
             , specular_weight
         #ifdef THIN_FILM
-            , thin_film_outside_ior
+            , thinFilmRawDielectricF0
+            , thinFilmRawConductorF0
             , thin_film_ior
             , thin_film_thickness
             , thin_film_weight
