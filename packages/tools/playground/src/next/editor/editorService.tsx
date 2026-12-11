@@ -1,10 +1,9 @@
-import { makeStyles, Tab, TabList, tokens } from "@fluentui/react-components";
+import { makeStyles, tokens } from "@fluentui/react-components";
 import { type FunctionComponent, useCallback, useEffect, useId, useRef } from "react";
 
 import { type IDisposable, type IObserver } from "core/index";
 import { RandomGUID } from "core/Misc/guid";
 import { Observable } from "core/Misc/observable";
-import { Collapse } from "shared-ui-components/fluent/primitives/collapse";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 import { useThemeMode } from "shared-ui-components/modularTool/hooks/themeHooks";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
@@ -13,6 +12,7 @@ import "monaco-editor/editor/editor.main";
 import * as monaco from "monaco-editor/editor/editor.api";
 
 import { ExtFromPath, MonacoLanguageFor } from "../../tools/monaco/utils/path";
+import { DocumentTabs } from "../components/documentTabs";
 import { type IDocumentService, type IEditorDiagnostic, type IEditorService, DocumentServiceIdentity, EditorServiceIdentity } from "../contracts/services";
 import { BabylonTypeEnvironment } from "./babylonTypeEnvironment";
 import { RegisterGlsl } from "./glsl";
@@ -26,15 +26,6 @@ const useStyles = makeStyles({
         minWidth: 0,
         minHeight: 0,
         backgroundColor: tokens.colorNeutralBackground1,
-    },
-    tabs: {
-        display: "flex",
-        flexShrink: 0,
-        gap: tokens.spacingHorizontalXXS,
-        padding: `${tokens.spacingVerticalXS} ${tokens.spacingHorizontalXS}`,
-        overflowX: "auto",
-        borderBottom: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
-        backgroundColor: tokens.colorNeutralBackground2,
     },
     editor: {
         flexGrow: 1,
@@ -74,7 +65,6 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
         service.onTypingStatusChanged
     );
     const panelId = useId();
-    const hasTabs = files.length > 1;
     const activeTab = activeFile === undefined ? -1 : files.indexOf(activeFile);
 
     useEffect(() => {
@@ -91,25 +81,7 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
 
     return (
         <div className={classes.root} data-testid="playground-next-editor">
-            <Collapse visible={hasTabs}>
-                {/* Shared UI has no tab primitive, so use Fluent's accessible tab interaction directly. */}
-                <TabList
-                    className={classes.tabs}
-                    aria-label="Document files"
-                    selectedValue={activeFile}
-                    onTabSelect={(_event, data) => {
-                        if (typeof data.value === "string") {
-                            service.selectFile(data.value);
-                        }
-                    }}
-                >
-                    {files.map((file, index) => (
-                        <Tab key={file} id={`${panelId}-tab-${index}`} value={file} aria-controls={panelId}>
-                            {file}
-                        </Tab>
-                    ))}
-                </TabList>
-            </Collapse>
+            <DocumentTabs documentService={service.documentService} editorService={service} panelId={panelId} selectFile={(file) => service.selectFile(file)} />
             {typingStatus && (
                 <div className={classes.typingStatus} role="status">
                     {typingStatus}
@@ -119,8 +91,8 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
                 ref={editorHostRef}
                 className={classes.editor}
                 id={panelId}
-                role={hasTabs ? "tabpanel" : undefined}
-                aria-labelledby={hasTabs && activeTab >= 0 ? `${panelId}-tab-${activeTab}` : undefined}
+                role="tabpanel"
+                aria-labelledby={activeTab >= 0 ? `${panelId}-tab-${activeTab}` : undefined}
                 data-testid="playground-next-monaco"
             />
         </div>
@@ -226,10 +198,10 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
     public readonly onDiagnosticsChanged = new Observable<void>();
     public readonly onActiveFileChanged = new Observable<void>();
     public readonly onTypingStatusChanged = new Observable<void>();
-    public readonly diagnostics: readonly IEditorDiagnostic[] = [];
 
     private readonly _id = RandomGUID();
     private readonly _models = new Map<string, EditorModel>();
+    private readonly _markerListener: monaco.IDisposable;
     private readonly _typeEnvironment = new BabylonTypeEnvironment((status) => {
         if (status !== this._typingStatus) {
             this._typingStatus = status;
@@ -245,12 +217,18 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
     private _isSynchronizing = false;
     private _isDarkMode = false;
     private _typingStatus: string | undefined;
+    private _diagnostics: readonly IEditorDiagnostic[] = [];
 
     public constructor(public readonly documentService: IDocumentService) {
         this._documentGeneration = documentService.documentGeneration;
         this._activeFile = this._getInitialFile();
         this._synchronizeModels();
         this._documentObserver = documentService.onChanged.add(() => this._synchronizeModels());
+        this._markerListener = monaco.editor.onDidChangeMarkers((resources) => {
+            if (resources.some((resource) => [...this._models.values()].some(({ model }) => model.uri.path === resource.path))) {
+                this._refreshDiagnostics();
+            }
+        });
     }
 
     public get activeFile(): string | undefined {
@@ -259,6 +237,10 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
 
     public get typingStatus(): string | undefined {
         return this._typingStatus;
+    }
+
+    public get diagnostics(): readonly IEditorDiagnostic[] {
+        return this._diagnostics;
     }
 
     public attach(host: HTMLDivElement): () => void {
@@ -324,6 +306,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
 
     public dispose(): void {
         this._documentObserver.remove(true);
+        this._markerListener.dispose();
         this._editor?.dispose();
         this._editor = undefined;
         this._typeEnvironment.dispose();
@@ -371,6 +354,23 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
         }
         this._models.clear();
         this._viewStates.clear();
+    }
+
+    private _refreshDiagnostics(): void {
+        const diagnostics: IEditorDiagnostic[] = [];
+        for (const [file, { model }] of this._models) {
+            for (const marker of monaco.editor.getModelMarkers({ resource: model.uri })) {
+                diagnostics.push({
+                    file,
+                    line: marker.startLineNumber,
+                    column: marker.startColumn,
+                    message: marker.message,
+                    severity: marker.severity === monaco.MarkerSeverity.Error ? "error" : marker.severity === monaco.MarkerSeverity.Warning ? "warning" : "info",
+                });
+            }
+        }
+        this._diagnostics = diagnostics;
+        this.onDiagnosticsChanged.notifyObservers();
     }
 
     private _synchronizeModels(): void {
@@ -447,6 +447,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
         if (this._activeFile !== previousActiveFile) {
             this.onActiveFileChanged.notifyObservers();
         }
+        this._refreshDiagnostics();
     }
 }
 

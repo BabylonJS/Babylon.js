@@ -31,6 +31,36 @@ function NewMetadata(): IDocumentMetadata {
     return { name: "", description: "", tags: "" };
 }
 
+function ValidateFilePath(path: string): string {
+    const normalized = path.trim().replaceAll("\\", "/");
+    if (
+        !normalized ||
+        normalized.includes(":") ||
+        normalized.startsWith("/") ||
+        normalized.endsWith("/") ||
+        normalized.split("/").some((segment) => !segment || segment === "." || segment === "..")
+    ) {
+        throw new Error("Use a non-empty project-relative file path.");
+    }
+    return normalized;
+}
+
+function IsExecutableFile(path: string): boolean {
+    const lower = path.toLowerCase();
+    return !/\.d\.[cm]?ts$/.test(lower) && /\.(?:[cm]?[jt]s|[jt]sx)$/.test(lower);
+}
+
+function SelectEntry(files: Readonly<Record<string, string>>, preferred?: string): string {
+    if (preferred && Object.prototype.hasOwnProperty.call(files, preferred) && IsExecutableFile(preferred)) {
+        return preferred;
+    }
+    const entry = Object.keys(files).find(IsExecutableFile);
+    if (!entry) {
+        throw new Error("A Playground document must contain at least one executable JavaScript or TypeScript file.");
+    }
+    return entry;
+}
+
 function LegacyBackend(engine: string | undefined): BackendPreference {
     switch (engine) {
         case "WebGL":
@@ -101,6 +131,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
     let metadata = NewMetadata();
     let origin: DocumentOrigin = { kind: "new" };
     let baselineFiles: IPlaygroundDocument["files"] | undefined = document.files;
+    let baselineEntry: string | undefined = document.entry;
     let baselineMetadata = metadata;
     const changedFiles = new Set<string>();
     let draftTimer: ReturnType<typeof setTimeout> | undefined;
@@ -136,7 +167,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         );
     };
     const sameMetadata = (left: IDocumentMetadata, right: IDocumentMetadata) => left.name === right.name && left.description === right.description && left.tags === right.tags;
-    const isDirty = () => !baselineFiles || changedFiles.size !== 0 || !sameMetadata(metadata, baselineMetadata);
+    const isDirty = () => !baselineFiles || changedFiles.size !== 0 || document.entry !== baselineEntry || !sameMetadata(metadata, baselineMetadata);
     const trackFile = (path: string) => {
         if (
             baselineFiles &&
@@ -148,8 +179,9 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             changedFiles.add(path);
         }
     };
-    const setBaseline = (files: IPlaygroundDocument["files"] | undefined, savedMetadata: IDocumentMetadata) => {
+    const setBaseline = (files: IPlaygroundDocument["files"] | undefined, entry: string | undefined, savedMetadata: IDocumentMetadata) => {
         baselineFiles = files;
+        baselineEntry = entry;
         baselineMetadata = savedMetadata;
         changedFiles.clear();
         if (files !== document.files) {
@@ -191,7 +223,8 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         if (draft) {
             ({ document, metadata } = draft);
             origin = { kind: "local", draftKey: key };
-            setBaseline(CreateDefaultDocument(document.runtime).files, NewMetadata());
+            const defaultDocument = CreateDefaultDocument(document.runtime);
+            setBaseline(defaultDocument.files, defaultDocument.entry, NewMetadata());
         }
         if (draft && !isDirty()) {
             persistedEditVersion = undefined;
@@ -237,7 +270,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                 if (draftKeyChanged) {
                     knownDraftValue = undefined;
                 }
-                setBaseline(savedDocument.files, savedMetadata);
+                setBaseline(savedDocument.files, savedDocument.entry, savedMetadata);
                 persistedEditVersion = undefined;
                 const keptEdits = flushDraft();
                 if ((!isDirty() || keptEdits) && draftKeyChanged) {
@@ -283,7 +316,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             document = CreateDefaultDocument(runtime);
             metadata = NewMetadata();
             origin = { kind: "new" };
-            setBaseline(document.files, metadata);
+            setBaseline(document.files, document.entry, metadata);
             persistedEditVersion = undefined;
             if (wasSnippet) {
                 restoreNewDraft();
@@ -332,7 +365,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             generation++;
             ({ document, metadata } = loaded);
             origin = { kind: "snippet", id, revision, legacyFormat: snippet?.legacyFormat ?? loaded.legacyFormat };
-            setBaseline(snippet?.document.files, snippet?.metadata ?? NewMetadata());
+            setBaseline(snippet?.document.files, snippet?.document.entry, snippet?.metadata ?? NewMetadata());
             knownDraftValue = draft?.value;
             if (draft && !isDirty()) {
                 persistedEditVersion = undefined;
@@ -350,6 +383,47 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                 return;
             }
             document = { ...document, files: { ...document.files, [path]: content } };
+            trackFile(path);
+            markEdited();
+        },
+        addFile(path, content = "") {
+            const normalized = ValidateFilePath(path);
+            if (Object.prototype.hasOwnProperty.call(document.files, normalized)) {
+                throw new Error(`The file "${normalized}" already exists.`);
+            }
+            document = { ...document, files: { ...document.files, [normalized]: content } };
+            trackFile(normalized);
+            markEdited();
+        },
+        renameFile(path, nextPath) {
+            if (!Object.prototype.hasOwnProperty.call(document.files, path)) {
+                throw new Error(`The file "${path}" does not exist.`);
+            }
+            const normalized = ValidateFilePath(nextPath);
+            if (normalized === path) {
+                return;
+            }
+            if (Object.prototype.hasOwnProperty.call(document.files, normalized)) {
+                throw new Error(`The file "${normalized}" already exists.`);
+            }
+            const files = Object.fromEntries(Object.entries(document.files).map(([file, content]) => [file === path ? normalized : file, content]));
+            const renamedEntry = document.entry === path ? normalized : document.entry;
+            const entry = SelectEntry(files, renamedEntry);
+            document = { ...document, entry, files };
+            trackFile(path);
+            trackFile(normalized);
+            markEdited();
+        },
+        removeFile(path) {
+            if (!Object.prototype.hasOwnProperty.call(document.files, path)) {
+                return;
+            }
+            if (Object.keys(document.files).length === 1) {
+                throw new Error("A Playground document must contain at least one file.");
+            }
+            const files = Object.fromEntries(Object.entries(document.files).filter(([file]) => file !== path));
+            const entry = SelectEntry(files, document.entry === path ? undefined : document.entry);
+            document = { ...document, entry, files };
             trackFile(path);
             markEdited();
         },

@@ -211,6 +211,19 @@ export type SidePaneDefinition = {
      * user to lose the complex visual state when switching between tabs.
      */
     keepMounted?: boolean;
+
+    /**
+     * Whether the pane's containing side pane can be moved to a child window.
+     * Defaults to true. If any pane in a side pane container disables undocking, the container
+     * remains docked because top and bottom panes move together.
+     */
+    allowUndock?: boolean;
+
+    /**
+     * Whether the pane can be moved to another shell location.
+     * Defaults to true.
+     */
+    allowDocking?: boolean;
 };
 
 type RegisteredSidePane = {
@@ -226,6 +239,17 @@ type SidePaneContainer = {
     collapse(): void;
     expand(): void;
 };
+
+/**
+ * Returns whether a side pane container can be moved to a child window.
+ * A container moves all of its top and bottom panes together, so one restrictive pane keeps the
+ * complete container docked.
+ * @param sidePanes The panes currently hosted by one side pane container.
+ * @returns True when every pane permits undocking.
+ */
+export function _CanUndockSidePaneContainer(sidePanes: readonly Readonly<SidePaneDefinition>[]): boolean {
+    return sidePanes.every((entry) => entry.allowUndock !== false);
+}
 
 /**
  * Describes content that can be added to the shell's central area (between the side panes and toolbars - e.g. the main content).
@@ -366,6 +390,16 @@ export type ShellServiceOptions = {
  * on their sized host container, leaving content-sized ModularTool hosts unaffected.
  */
 export const ShellContainerName = "babylon-shell";
+/** CSS variable that controls the maximum expanded side-pane height in the stacked shell layout. */
+export const ShellStackedPaneMaxHeightCssVar = "--shell-stacked-pane-max-height";
+/** CSS variable that controls whether central content participates in the stacked shell layout. */
+export const ShellStackedCentralContentDisplayCssVar = "--shell-stacked-central-content-display";
+/** CSS variable that overrides a side pane's width for host-specific responsive layouts. */
+export const ShellPaneWidthOverrideCssVar = "--shell-pane-width-override";
+/** CSS variable that overrides the compact side pane maximum width. */
+export const ShellCompactPaneMaxWidthOverrideCssVar = "--shell-compact-pane-max-width-override";
+/** CSS variable that controls whether the side pane collapse control is displayed. */
+export const ShellPaneCollapseDisplayCssVar = "--shell-pane-collapse-display";
 
 const PaneWidthCssVar = "--shell-pane-width";
 const CompactPaneMaxWidthCssVar = "--shell-compact-pane-max-width";
@@ -497,6 +531,7 @@ const useStyles = makeStyles({
         flexDirection: "row",
     },
     paneCollapseButton: {
+        display: `var(${ShellPaneCollapseDisplayCssVar}, inline-flex)`,
         padding: `0 0 0 ${tokens.spacingHorizontalXS}`,
         borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
         backgroundColor: tokens.colorNeutralBackground2,
@@ -522,6 +557,16 @@ const useStyles = makeStyles({
         [ResponsiveLayoutQuery]: {
             minWidth: 0,
             minHeight: 0,
+        },
+        [CompactHorizontalQuery]: {
+            "> *": {
+                width: `var(${ShellPaneWidthOverrideCssVar}, auto)`,
+            },
+        },
+        [ShortLandscapeQuery]: {
+            "> *": {
+                width: `var(${ShellPaneWidthOverrideCssVar}, auto)`,
+            },
         },
         [StackedLayoutQuery]: {
             flexDirection: "column",
@@ -557,10 +602,12 @@ const useStyles = makeStyles({
             minHeight: 0,
         },
         [CompactHorizontalQuery]: {
-            maxWidth: `var(${CompactPaneMaxWidthCssVar})`,
+            width: `var(${ShellPaneWidthOverrideCssVar}, auto)`,
+            maxWidth: `var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar}))`,
         },
         [ShortLandscapeQuery]: {
-            maxWidth: `var(${CompactPaneMaxWidthCssVar})`,
+            width: `var(${ShellPaneWidthOverrideCssVar}, auto)`,
+            maxWidth: `var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar}))`,
         },
         [StackedLayoutQuery]: {
             width: "100%",
@@ -571,8 +618,8 @@ const useStyles = makeStyles({
         [StackedLayoutQuery]: {
             flexGrow: 1,
             flexShrink: 1,
-            flexBasis: "48%",
-            maxHeight: "48%",
+            flexBasis: `var(${ShellStackedPaneMaxHeightCssVar}, 48%)`,
+            maxHeight: `var(${ShellStackedPaneMaxHeightCssVar}, 48%)`,
         },
     },
     paneInnerContainer: {
@@ -590,10 +637,10 @@ const useStyles = makeStyles({
             height: "100%",
         },
         [CompactHorizontalQuery]: {
-            width: `min(var(${PaneWidthCssVar}), var(${CompactPaneMaxWidthCssVar}))`,
+            width: `min(var(${PaneWidthCssVar}), var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar})))`,
         },
         [ShortLandscapeQuery]: {
-            width: `min(var(${PaneWidthCssVar}), var(${CompactPaneMaxWidthCssVar}))`,
+            width: `min(var(${PaneWidthCssVar}), var(${ShellCompactPaneMaxWidthOverrideCssVar}, var(${CompactPaneMaxWidthCssVar})))`,
             overflowY: "auto",
         },
         [StackedLayoutQuery]: {
@@ -861,9 +908,11 @@ const PaneHeader: FunctionComponent<{ id: string; title: string; icon?: Componen
                 </div>
             )}
             <Subtitle2Stronger className={mergeClasses(classes.paneHeaderText, !props.icon && classes.paneHeaderTextNoIcon)}>{title}</Subtitle2Stronger>
-            <DockMenu sidePaneId={id} dockOptions={dockOptions}>
-                <Button className={classes.paneHeaderButton} appearance="transparent" icon={<MoreHorizontalRegular />} />
-            </DockMenu>
+            {dockOptions.size > 0 && (
+                <DockMenu sidePaneId={id} dockOptions={dockOptions}>
+                    <Button className={classes.paneHeaderButton} appearance="transparent" icon={<MoreHorizontalRegular />} aria-label={`${title} pane options`} />
+                </DockMenu>
+            )}
         </div>
     );
 };
@@ -975,12 +1024,29 @@ const SidePaneTab: FunctionComponent<
                 description={typeof props.teachingMoment === "object" ? props.teachingMoment.description : `The "${title ?? id}" extension can be accessed here.`}
             />
             <div className={tabClass}>
-                <DockMenu openOnContext sidePaneId={id} dockOptions={dockOptions}>
+                {dockOptions.size > 0 ? (
+                    <DockMenu openOnContext sidePaneId={id} dockOptions={dockOptions}>
+                        <Tooltip content={title ?? id}>
+                            <ToolbarRadioButton
+                                ref={teachingMoment.targetRef}
+                                appearance="transparent"
+                                className={classes.tabRadioButton}
+                                aria-label={title ?? id}
+                                name="selectedTab"
+                                value={id}
+                                icon={{
+                                    children: <Icon />,
+                                }}
+                            />
+                        </Tooltip>
+                    </DockMenu>
+                ) : (
                     <Tooltip content={title ?? id}>
                         <ToolbarRadioButton
                             ref={teachingMoment.targetRef}
                             appearance="transparent"
                             className={classes.tabRadioButton}
+                            aria-label={title ?? id}
                             name="selectedTab"
                             value={id}
                             icon={{
@@ -988,7 +1054,7 @@ const SidePaneTab: FunctionComponent<
                             }}
                         />
                     </Tooltip>
-                </DockMenu>
+                )}
             </div>
         </>
     );
@@ -1035,6 +1101,9 @@ function usePane(
     const currentSidePanes = useMemo(() => sidePanes.filter((entry) => entry.horizontalLocation === location), [sidePanes, location]);
     const topPanes = useMemo(() => currentSidePanes.filter((entry) => entry.verticalLocation === "top"), [currentSidePanes]);
     const bottomPanes = useMemo(() => currentSidePanes.filter((entry) => entry.verticalLocation === "bottom"), [currentSidePanes]);
+    const allowUndock = _CanUndockSidePaneContainer(currentSidePanes);
+    const allowUndockRef = useRef(allowUndock);
+    allowUndockRef.current = allowUndock;
 
     const getValidDockOperations = useCallback(
         (verticalLocation: VerticalLocation) => {
@@ -1100,7 +1169,7 @@ function usePane(
         (undocked: boolean) => {
             if (!undocked) {
                 childWindow.current?.close();
-            } else {
+            } else if (allowUndockRef.current) {
                 const paneContainer = paneContainerRef.current;
                 if (!paneContainer) {
                     // It shouldn't be possible to get here and have this ref be null, but just in case,
@@ -1134,7 +1203,23 @@ function usePane(
         const expandCollapseLabel = collapsed ? "Show Side Pane" : "Hide Side Pane";
         const paneOptionsLabel = location === "left" ? "Left side pane options" : "Right side pane options";
 
-        return (
+        const button = (
+            <Tooltip content={expandCollapseLabel}>
+                <Button
+                    className={mergeClasses(
+                        classes.paneCollapseButton,
+                        toolbarMode === "compact" ? (location === "left" ? classes.paneCollapseButtonWithRightBorder : classes.paneCollapseButtonWithLeftBorder) : undefined
+                    )}
+                    aria-label={expandCollapseLabel}
+                    size="small"
+                    appearance="transparent"
+                    icon={expandCollapseIcon}
+                    onClick={onExpandCollapseClick}
+                />
+            </Tooltip>
+        );
+
+        return allowUndock ? (
             <Menu positioning="below-end">
                 <MenuTrigger disableButtonEnhancement={true}>
                     {(triggerProps) => (
@@ -1167,8 +1252,10 @@ function usePane(
                     </MenuList>
                 </MenuPopover>
             </Menu>
+        ) : (
+            button
         );
-    }, [collapsed, onExpandCollapseClick, location]);
+    }, [allowUndock, collapsed, location, onExpandCollapseClick, setUndocked, toolbarMode]);
 
     const createPaneTabList = useCallback(
         (
@@ -1207,7 +1294,7 @@ function usePane(
                                                     isSelected={isSelected && !collapsed}
                                                     isFirst={index === 0}
                                                     isLast={index === paneComponents.length - 1}
-                                                    dockOptions={dockOptions}
+                                                    dockOptions={entry.allowDocking === false ? new Map() : dockOptions}
                                                 />
                                             );
                                         })}
@@ -1337,34 +1424,41 @@ function usePane(
         return (
             <>
                 {/* If toolbar mode is "compact" then the top toolbar is embedded at the top of the pane. */}
-                {toolbarMode === "compact" && (topPanes.length > 1 || topBarItems.length > 0 || (!isChildWindowOpen && (topPanes.length > 0 || bottomPanes.length > 0))) && (
-                    <>
-                        <div className={classes.barDiv}>
-                            {/* The tablist gets merged in with the toolbar. */}
-                            {!isChildWindowOpen && location === "left" && expandCollapseButton}
-                            {topPaneTabList}
-                            <Toolbar location="top" components={topBarItems} />
-                            {!isChildWindowOpen && location === "right" && expandCollapseButton}
-                        </div>
-                    </>
-                )}
+                {!collapsed &&
+                    toolbarMode === "compact" &&
+                    (topPanes.length > 1 || topBarItems.length > 0 || (!isChildWindowOpen && (topPanes.length > 0 || bottomPanes.length > 0))) && (
+                        <>
+                            <div className={classes.barDiv}>
+                                {/* The tablist gets merged in with the toolbar. */}
+                                {!isChildWindowOpen && location === "left" && expandCollapseButton}
+                                {topPaneTabList}
+                                <Toolbar location="top" components={topBarItems} />
+                                {!isChildWindowOpen && location === "right" && expandCollapseButton}
+                            </div>
+                        </>
+                    )}
 
                 {/* Render the top pane content. */}
-                {topPanes.length > 0 && (
+                {topPanes.length > 0 && (!collapsed || topPanes.some((pane) => pane.keepMounted)) && (
                     <div className={mergeClasses(classes.paneContent, bottomPanes.length > 0 && classes.splitPaneSection)}>
                         {topSelectedTab && (
                             <>
-                                <PaneHeader
-                                    id={topSelectedTab.key}
-                                    title={topSelectedTab.title}
-                                    icon={topPanes.length > 1 ? undefined : topSelectedTab.icon}
-                                    dockOptions={validTopDockOptions}
-                                />
+                                {!collapsed && (
+                                    <PaneHeader
+                                        id={topSelectedTab.key}
+                                        title={topSelectedTab.title}
+                                        icon={topPanes.length > 1 ? undefined : topSelectedTab.icon}
+                                        dockOptions={topSelectedTab.allowDocking === false ? new Map() : validTopDockOptions}
+                                    />
+                                )}
                                 {/* Render all panes to retain their state even when they are not selected, but only display the selected pane. */}
                                 {topPanes
-                                    .filter((pane) => pane.key === topSelectedTab.key || pane.keepMounted)
+                                    .filter((pane) => pane.keepMounted || (!collapsed && pane.key === topSelectedTab.key))
                                     .map((pane) => (
-                                        <div key={pane.key} className={mergeClasses(classes.paneContent, pane.key !== topSelectedTab.key ? classes.unselectedPane : undefined)}>
+                                        <div
+                                            key={pane.key}
+                                            className={mergeClasses(classes.paneContent, collapsed || pane.key !== topSelectedTab.key ? classes.unselectedPane : undefined)}
+                                        >
                                             <ErrorBoundary name={pane.title}>
                                                 <pane.content />
                                             </ErrorBoundary>
@@ -1376,7 +1470,7 @@ function usePane(
                 )}
 
                 {/* If we have both top and bottom panes, show a divider. This divider is also the resizer for the bottom pane. */}
-                {topPanes.length > 0 && bottomPanes.length > 0 && (
+                {!collapsed && topPanes.length > 0 && bottomPanes.length > 0 && (
                     <>
                         <Divider ref={paneVerticalResizeHandleRef} tabIndex={0} aria-label="Resize side pane height" className={classes.paneDivider} />
                         <Divider aria-hidden="true" className={classes.paneStaticDivider} />
@@ -1384,14 +1478,14 @@ function usePane(
                 )}
 
                 {/* Render the bottom pane tablist. */}
-                {bottomPanes.length > 1 && (
+                {!collapsed && bottomPanes.length > 1 && (
                     <>
                         <div className={classes.barDiv}>{bottomPaneTabList}</div>
                     </>
                 )}
 
                 {/* Render the bottom pane content. This is the element that can be resized vertically. */}
-                {bottomPanes.length > 0 && (
+                {bottomPanes.length > 0 && (!collapsed || bottomPanes.some((pane) => pane.keepMounted)) && (
                     <div
                         ref={composedVerticalElementRef}
                         className={mergeClasses(classes.paneContent, classes.bottomPaneResizable, topPanes.length > 0 && classes.splitPaneSection)}
@@ -1399,17 +1493,22 @@ function usePane(
                     >
                         {bottomSelectedTab && (
                             <>
-                                <PaneHeader
-                                    id={bottomSelectedTab.key}
-                                    title={bottomSelectedTab.title}
-                                    icon={bottomPanes.length > 1 ? undefined : bottomSelectedTab.icon}
-                                    dockOptions={validBottomDockOptions}
-                                />
+                                {!collapsed && (
+                                    <PaneHeader
+                                        id={bottomSelectedTab.key}
+                                        title={bottomSelectedTab.title}
+                                        icon={bottomPanes.length > 1 ? undefined : bottomSelectedTab.icon}
+                                        dockOptions={bottomSelectedTab.allowDocking === false ? new Map() : validBottomDockOptions}
+                                    />
+                                )}
                                 {/* Render all panes to retain their state even when they are not selected, but only display the selected pane. */}
                                 {bottomPanes
-                                    .filter((pane) => pane.key === bottomSelectedTab.key || pane.keepMounted)
+                                    .filter((pane) => pane.keepMounted || (!collapsed && pane.key === bottomSelectedTab.key))
                                     .map((pane) => (
-                                        <div key={pane.key} className={mergeClasses(classes.paneContent, pane.key !== bottomSelectedTab.key ? classes.unselectedPane : undefined)}>
+                                        <div
+                                            key={pane.key}
+                                            className={mergeClasses(classes.paneContent, collapsed || pane.key !== bottomSelectedTab.key ? classes.unselectedPane : undefined)}
+                                        >
                                             <ErrorBoundary name={pane.title}>
                                                 <pane.content />
                                             </ErrorBoundary>
@@ -1421,7 +1520,7 @@ function usePane(
                 )}
 
                 {/* If toolbar mode is "compact" then the bottom toolbar is embedded at the bottom of the pane. */}
-                {toolbarMode === "compact" && bottomBarItems.length > 0 && (
+                {!collapsed && toolbarMode === "compact" && bottomBarItems.length > 0 && (
                     <>
                         <div className={classes.barDiv}>
                             <Toolbar location="bottom" components={bottomBarItems} />
@@ -1446,6 +1545,12 @@ function usePane(
 
     const hasPanes = topPanes.length > 0 || bottomPanes.length > 0;
 
+    useEffect(() => {
+        if (isChildWindowOpen && !allowUndock) {
+            childWindow.current?.close();
+        }
+    }, [allowUndock, isChildWindowOpen]);
+
     // This deals with docked vs undocked state, where undocked is rendered into a separate window via a portal.
     const pane = useMemo(() => {
         return (
@@ -1455,13 +1560,17 @@ function usePane(
                     <div ref={paneContainerRef} className={mergeClasses(classes.paneOuterContainer, hasPanes && !collapsed && classes.paneOuterContainerExpanded)}>
                         {hasPanes && (
                             <div className={mergeClasses(classes.pane, location === "left" ? classes.paneLeft : classes.paneRight)}>
-                                <Collapse orientation="horizontal" visible={!collapsed}>
+                                <Collapse
+                                    orientation="horizontal"
+                                    visible={!collapsed}
+                                    unmountOnExit={allowUndock || (!topPanes.some((pane) => pane.keepMounted) && !bottomPanes.some((pane) => pane.keepMounted))}
+                                >
                                     <div
                                         ref={composedHorizontalElementRef}
                                         className={classes.paneInnerContainer}
                                         style={
                                             {
-                                                [PaneWidthCssVar]: `clamp(${minWidth}px, calc(${defaultWidth}px + var(${paneWidthAdjustCSSVar}, 0px)), 1000px)`,
+                                                [PaneWidthCssVar]: `var(${ShellPaneWidthOverrideCssVar}, clamp(${minWidth}px, calc(${defaultWidth}px + var(${paneWidthAdjustCSSVar}, 0px)), 1000px))`,
                                             } as CSSProperties
                                         }
                                     >
@@ -1483,7 +1592,7 @@ function usePane(
                 </ChildWindow>
             </>
         );
-    }, [collapsed, corePane, hasPanes, isChildWindowOpen]);
+    }, [bottomPanes, collapsed, corePane, hasPanes, isChildWindowOpen, topPanes]);
 
     return [topPaneTabList, pane, collapsed, setCollapsed, isChildWindowOpen, setUndocked, hasPanes] as const;
 }
@@ -1799,7 +1908,7 @@ export function MakeShellServiceDefinition({
                             {leftPane}
 
                             {/* Render the main/central content. */}
-                            <div className={classes.centralContent}>
+                            <div className={classes.centralContent} style={{ display: `var(${ShellStackedCentralContentDisplayCssVar}, flex)` }}>
                                 {centralContents.map((entry) => (
                                     <ErrorBoundary key={entry.key} name={entry.key}>
                                         <entry.component />

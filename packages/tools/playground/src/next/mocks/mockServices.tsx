@@ -153,6 +153,23 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
                 isDirty = true;
                 onChanged.notifyObservers();
             },
+            addFile: (path, content = "") => {
+                document = { ...document, files: { ...document.files, [path]: content } };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
+            renameFile: (path, nextPath) => {
+                const files = Object.fromEntries(Object.entries(document.files).map(([file, content]) => [file === path ? nextPath : file, content]));
+                document = { ...document, entry: document.entry === path ? nextPath : document.entry, files };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
+            removeFile: (path) => {
+                const files = Object.fromEntries(Object.entries(document.files).filter(([file]) => file !== path));
+                document = { ...document, entry: document.entry === path ? Object.keys(files)[0] : document.entry, files };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
             setMetadata: (partial) => {
                 metadata = { ...metadata, ...partial };
                 isDirty = true;
@@ -244,6 +261,8 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
     produces: [RunServiceIdentity],
     factory: () => {
         const onChanged = new Observable<void>();
+        const onConsoleChanged = new Observable<void>();
+        const onErrorsChanged = new Observable<void>();
         let state: RunState = "idle";
         let errors: IRunError[] = [];
         let console: IConsoleEntry[] = [];
@@ -275,6 +294,8 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
                 return backend;
             },
             onChanged,
+            onConsoleChanged,
+            onErrorsChanged,
             attach: (container) => {
                 const placeholder = container.ownerDocument.createElement("div");
                 placeholder.dataset.testid = "playground-next-mock-runner";
@@ -283,8 +304,10 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
             },
             runAsync: async (snapshot) => {
                 errors = [];
+                onErrorsChanged.notifyObservers();
                 // Console history covers the latest run only.
                 console = [{ id: nextConsoleId++, level: "info", text: `Mock run of ${snapshot.entry}`, timestamp: Date.now() }];
+                onConsoleChanged.notifyObservers();
                 setState("preparing");
                 // Generic ESM entries own rendering, so no backend is reported for them.
                 setState("running", snapshot.runtime === "esm-module" ? undefined : snapshot.backend === "auto" ? "webgl2" : snapshot.backend);
@@ -292,10 +315,14 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
             stopAsync: async () => setState("stopped"),
             clearConsole: () => {
                 console = [];
-                onChanged.notifyObservers();
+                onConsoleChanged.notifyObservers();
             },
             setInspectorVisibleAsync: async () => {},
-            dispose: () => onChanged.clear(),
+            dispose: () => {
+                onChanged.clear();
+                onConsoleChanged.clear();
+                onErrorsChanged.clear();
+            },
         } satisfies IRunService & IDisposable;
     },
 };

@@ -25,6 +25,68 @@ function CreateStorage() {
 }
 
 describe("Playground preview document service", () => {
+    it("adds, renames, and removes authored files while keeping a valid entry", () => {
+        const service = CreateDocumentService();
+
+        service.addFile("helpers/math.js", "export const value = 1;");
+        service.addFile("types.d.ts", "export declare const value: number;");
+        service.renameFile("index.js", "scene.js");
+
+        expect(service.document.entry).toBe("scene.js");
+        expect(service.document.files).toMatchObject({ "scene.js": expect.any(String), "helpers/math.js": "export const value = 1;" });
+
+        service.removeFile("scene.js");
+        expect(service.document.entry).toBe("helpers/math.js");
+        expect(service.document.files).toEqual({ "helpers/math.js": "export const value = 1;", "types.d.ts": "export declare const value: number;" });
+        expect(() => service.removeFile("helpers/math.js")).toThrow("executable");
+        service.dispose();
+    });
+
+    it("never replaces the entry with a declaration file", () => {
+        const service = CreateDocumentService();
+        service.addFile("types.d.ts", "export declare const value: number;");
+        service.addFile("scene.ts", "export const value = 1;");
+
+        service.removeFile("index.js");
+        expect(service.document.entry).toBe("scene.ts");
+
+        expect(() => service.renameFile("scene.ts", "renamed.d.ts")).toThrow("executable");
+        expect(service.document.entry).toBe("scene.ts");
+        expect(service.document.files).toHaveProperty("scene.ts");
+        service.dispose();
+    });
+
+    it("rejects duplicate and non-project-relative file paths", () => {
+        const service = CreateDocumentService();
+
+        expect(() => service.addFile("../outside.js")).toThrow("project-relative");
+        expect(() => service.addFile("C:/scene.js")).toThrow("project-relative");
+        expect(() => service.renameFile("index.js", "/scene.js")).toThrow("project-relative");
+        expect(() => service.addFile("index.js")).toThrow("already exists");
+        service.dispose();
+    });
+
+    it("keeps entry-point changes dirty when file contents return to their baseline", async () => {
+        const storage = CreateStorage();
+        const files = { "index.js": "entry", "helper.js": "helper" };
+        const response = Snippet(JSON.stringify({ v: 2, language: "JS", entry: "index.js", files, imports: {} }), { version: 2 });
+        const options = { getStorage: () => storage, fetchSnippet: async () => response };
+        const service = CreateDocumentService(options);
+        await service.loadSnippetAsync("ENTRY1");
+
+        service.removeFile("index.js");
+        service.addFile("index.js", "entry");
+
+        expect(service.document.entry).toBe("helper.js");
+        expect(service.isDirty).toBe(true);
+        expect(service.flushDraft()).toBe(true);
+
+        const restored = CreateDocumentService(options);
+        await restored.loadSnippetAsync("ENTRY1");
+        expect(restored.document.entry).toBe("helper.js");
+        expect(restored.isDirty).toBe(true);
+    });
+
     it("increments the generation only when a new document is installed, including a reload of the same snippet", async () => {
         const response = BuildPlaygroundDocumentEnvelope(CreateDefaultDocument("esm-module"));
         const fetchSnippet = vi.fn().mockResolvedValueOnce(response).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(response);

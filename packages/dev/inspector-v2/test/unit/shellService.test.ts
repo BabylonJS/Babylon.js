@@ -69,7 +69,7 @@ describe("ShellService", () => {
 
         const singlePaneMarkup = renderToStaticMarkup(createElement(SettingsStoreContext.Provider, { value: new TestSettingsStore() }, createElement(shellService.rootComponent)));
 
-        expect(singlePaneMarkup).toContain("--shell-pane-width:clamp(");
+        expect(singlePaneMarkup).toContain("--shell-pane-width:var(--shell-pane-width-override, clamp(");
         expect(singlePaneMarkup).toContain("--shell-compact-pane-max-width:44cqw");
 
         shellService.addSidePane({
