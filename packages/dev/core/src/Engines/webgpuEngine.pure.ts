@@ -18,7 +18,7 @@ import { type DataBuffer } from "../Buffers/dataBuffer";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { type IShaderProcessor } from "./Processors/iShaderProcessor";
 import { WebGPUShaderProcessorGLSL } from "./WebGPU/webgpuShaderProcessorsGLSL";
-import { WebGPUShaderProcessorWGSL } from "./WebGPU/webgpuShaderProcessorsWGSL.pure";
+import { ShouldUseVertexEyePosition, WebGPUShaderProcessorWGSL } from "./WebGPU/webgpuShaderProcessorsWGSL.pure";
 import { type _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
 import { WebGPUShaderProcessingContext } from "./WebGPU/webgpuShaderProcessingContext";
 import { Tools } from "../Misc/tools.pure";
@@ -228,6 +228,14 @@ export interface WebGPUEngineOptions extends AbstractEngineOptions, GPURequestAd
      * Defines whether we should generate debug markers in the gpu command lists (can be seen with PIX for eg). Default: false
      */
     enableGPUDebugMarkers?: boolean;
+
+    /**
+     * When true, forwards `vEyePosition` from the vertex stage to the fragment stage via a `flat` varying
+     * in WGSL shaders instead of reading it from the uniform buffer in the fragment stage.
+     * Defaults to automatic detection (enabled on Qualcomm Adreno 5xx adapters where fragment-stage
+     * reads of `vEyePosition` from a uniform buffer can return corrupted/stale values).
+     */
+    useVertexEyePosition?: boolean;
 
     /**
      * Options to load the associated Glslang library
@@ -837,6 +845,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     /**
+     * Gets whether WGSL shaders forward `vEyePosition` from the vertex stage via a `flat` varying
+     * instead of reading it from uniform buffers in the fragment stage.
+     * Configured at creation time via `WebGPUEngineOptions.useVertexEyePosition` (or auto-detected from `adapter.info`).
+     */
+    public get useVertexEyePosition(): boolean {
+        return (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition;
+    }
+
+    /**
      * Gets the number of samples used by the current render target
      * @returns the current sample count, or 1 when multisampling is disabled
      */
@@ -913,7 +930,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._sharedInit(this._renderingCanvas);
 
         this._shaderProcessor = new WebGPUShaderProcessorGLSL();
-        this._shaderProcessorWGSL = new WebGPUShaderProcessorWGSL();
+        const shaderProcessorWGSL = new WebGPUShaderProcessorWGSL();
+        if (options.useVertexEyePosition !== undefined) {
+            shaderProcessorWGSL.useVertexEyePosition = options.useVertexEyePosition;
+        }
+        this._shaderProcessorWGSL = shaderProcessorWGSL;
     }
 
     //------------------------------------------------------------------------------
@@ -972,6 +993,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         });
                         this._adapterSupportedLimits = this._adapter.limits;
                         this._adapterInfo = this._adapter.info;
+                        (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition =
+                            this._options.useVertexEyePosition ?? ShouldUseVertexEyePosition(this._adapterInfo);
 
                         const deviceDescriptor = this._options.deviceDescriptor ?? {};
                         const requiredFeatures = deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
@@ -1013,6 +1036,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         this._deviceEnabledExtensions.push(feature as GPUFeatureName);
                     });
                     this._deviceLimits = device.limits;
+                    if (this._deviceLimits?.maxInterStageShaderVariables !== undefined) {
+                        (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).maxInterStageShaderVariables = this._deviceLimits.maxInterStageShaderVariables;
+                    }
 
                     let numUncapturedErrors = -1;
                     this._device.addEventListener("uncapturederror", (event) => {
