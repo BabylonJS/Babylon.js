@@ -1082,12 +1082,29 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(exported.specular(second).color).toBeDefined();
         expect(await ktx2ImageBytesAsync(exported, exported.specular(second).color!)).toEqual(Array.from(ktx2));
     });
+
+    // Another texture of the internal texture of the given one, which asks for the given MIME type, if any
+    function shareInternalTexture(texture: Texture, name: string, mimeType?: string): Texture {
+        const internal = texture.getInternalTexture()!;
+        internal.incrementReferences();
+        const wrapper = new Texture(null, scene, { invertY: false });
+        wrapper._texture = internal;
+        wrapper.name = name;
+        wrapper.gammaSpace = texture.gammaSpace;
+        if (mimeType) {
+            (wrapper as any)._mimeType = mimeType;
+        }
+        return wrapper;
+    }
+
     it("requests the KTX2 file of a compressed texture that materials share only twice when every request for it fails", async () => {
         const { texture, fetch } = createKTX2TextureWithFailedRequest();
         fetch.mockImplementation(async () => {
             throw new Error("request failed");
         });
-        const materials = ["first", "second", "third", "fourth", "fifth"].map((name) => createMaterial(name, texture));
+        // Textures of the same internal texture share the requests for its file, whatever MIME type they ask for.
+        const textures = [texture, shareInternalTexture(texture, "ktx2", "image/ktx2"), shareInternalTexture(texture, "any")];
+        const materials = ["first", "second", "third", "fourth", "fifth", "sixth"].map((name, index) => createMaterial(name, textures[index % textures.length]));
         const { specular } = await exportAsync();
 
         // The failed request is retried once, and the second failure is kept as a miss.

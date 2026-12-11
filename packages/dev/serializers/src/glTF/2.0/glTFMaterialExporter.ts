@@ -113,6 +113,11 @@ function ForgetOnFailure(images: { [key: string]: Promise<Nullable<number>> }, k
 }
 
 /**
+ * The first failure of a request for an image file, which a later lookup requests again (see GLTFMaterialExporter._imageFileRequests).
+ */
+class RetryableImageFileError extends Error {}
+
+/**
  * Computes the metallic factor from specular glossiness values.
  * @param diffuse diffused value
  * @param specular specular value
@@ -263,12 +268,18 @@ export class GLTFMaterialExporter {
     // are loaded only once, and so that the internal textures loaded from one image source write the bytes a check
     // looked up for any of them. A lookup that found bytes is dropped once they are taken to write its image, so that the
     // bytes are not kept for the rest of the export, while a lookup that found none is kept for its URL, so that neither
-    // path loads the file again. A lookup whose request for the file failed found nothing it can keep, so it is dropped, and
-    // a later lookup requests the file again, once: a lookup whose request fails again is kept as one that found none.
+    // path loads the file again. A lookup whose request for the file failed for the first time found nothing it can keep, so
+    // it is dropped, and a later lookup requests the file again (see _imageFileRequests).
     private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }> | undefined>>();
 
-    // The keys of the lookups whose request for the file failed and was dropped (see _cachedImageLookups)
-    private _failedImageLookups = new Set<string>();
+    // The requests for image files that lookups make, by URL, which the lookups of every requested MIME type share, each
+    // checking the bytes against its own type. A request is kept while it is pending, so that lookups share it. A request that
+    // fails for the first time is dropped, so that a later lookup requests the file again, once, while a request that fails
+    // again is kept, so that a file that stays unreachable is not requested again for each texture that uses it.
+    private _imageFileRequests = new Map<string, Promise<ArrayBuffer>>();
+
+    // The URLs of the image files whose request failed once (see _imageFileRequests)
+    private _failedImageFiles = new Set<string>();
 
     // The image a check approved for each texture (see _canWriteImageWithoutReadbackAsync): its internal texture and
     // requested MIME type, which later checks and the image writer use, so that the writer writes the image the check
@@ -1803,14 +1814,13 @@ export class GLTFMaterialExporter {
             created = (async () => {
                 let cache;
                 try {
-                    cache = await GetCachedImageAsync(babylonTexture, internalTexture, true);
-                } catch {
-                    // A failed request does not show that the texture has no bytes to write, so a later lookup requests the file
-                    // again, once, so that a file that stays unreachable is not requested again for each slot that uses it
-                    if (this._failedImageLookups.has(key)) {
+                    cache = await GetCachedImageAsync(babylonTexture, internalTexture, true, async (url) => await this._requestImageFileAsync(url));
+                } catch (error) {
+                    // A request that failed for the first time does not show that the texture has no bytes to write, so a later
+                    // lookup requests the file again (see _imageFileRequests)
+                    if (!(error instanceof RetryableImageFileError)) {
                         return null;
                     }
-                    this._failedImageLookups.add(key);
                     if (this._cachedImageLookups.get(key) === created) {
                         this._cachedImageLookups.delete(key);
                     }
@@ -1834,6 +1844,41 @@ export class GLTFMaterialExporter {
                 this._cachedImageLookups.delete(key);
             }
         }
+    }
+
+    /**
+     * Requests an image file for a lookup, sharing the request with the lookups of every requested MIME type (see
+     * _imageFileRequests).
+     * @param url The URL of the file
+     * @returns The bytes of the file. Rejects with a RetryableImageFileError when the request fails for the first time.
+     */
+    private async _requestImageFileAsync(url: string): Promise<ArrayBuffer> {
+        let request = this._imageFileRequests.get(url);
+        if (!request) {
+            const retry = this._failedImageFiles.has(url);
+            const created: Promise<ArrayBuffer> = Tools.LoadFileAsync(url).then(
+                (data) => {
+                    if (this._imageFileRequests.get(url) === created) {
+                        this._imageFileRequests.delete(url);
+                    }
+                    return data;
+                },
+                (error) => {
+                    // A request that fails again is kept
+                    if (retry) {
+                        throw error;
+                    }
+                    this._failedImageFiles.add(url);
+                    if (this._imageFileRequests.get(url) === created) {
+                        this._imageFileRequests.delete(url);
+                    }
+                    throw new RetryableImageFileError(`Failed to load image file ${url}`);
+                }
+            );
+            request = created;
+            this._imageFileRequests.set(url, request);
+        }
+        return await request;
     }
 
     /**
