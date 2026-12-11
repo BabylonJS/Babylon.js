@@ -71,6 +71,10 @@ attribute vec3 position;
 	varying vec2 vMetallicUV;
 	uniform mat4 metallicMatrix;
 	#endif
+	#ifdef MICROSURFACEMAP
+	varying vec2 vMicroSurfaceUV;
+	uniform mat4 microSurfaceMatrix;
+	#endif
 	#ifdef ROUGHNESS_TEXTURE
 	varying vec2 vRoughnessUV;
 	uniform mat4 roughnessMatrix;
@@ -230,6 +234,9 @@ void main(void)
 			#ifdef ALBEDO_UV1
 			vAlbedoUV = vec2(albedoMatrix * vec4(uvUpdated, 1.0, 0.0));
 			#endif
+			#ifdef MICROSURFACEMAP_UV1
+			vMicroSurfaceUV = vec2(microSurfaceMatrix * vec4(uvUpdated, 1.0, 0.0));
+			#endif
 			#ifdef SUBSURFACE_WEIGHT_UV1
 			vSubsurfaceWeightUV = vec2(subsurfaceWeightMatrix * vec4(uvUpdated, 1.0, 0.0));
 			#endif
@@ -259,6 +266,9 @@ void main(void)
 			#endif
 			#ifdef ALBEDO_UV2
 			vAlbedoUV = vec2(albedoMatrix * vec4(uv2Updated, 1.0, 0.0));
+			#endif
+			#ifdef MICROSURFACEMAP_UV2
+			vMicroSurfaceUV = vec2(microSurfaceMatrix * vec4(uv2Updated, 1.0, 0.0));
 			#endif
 			#ifdef SUBSURFACE_WEIGHT_UV2
 			vSubsurfaceWeightUV = vec2(subsurfaceWeightMatrix * vec4(uv2Updated, 1.0, 0.0));

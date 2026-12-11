@@ -66,6 +66,7 @@ export const Samplers = [
     "metallicSampler",
     "roughnessSampler",
     "albedoSampler",
+    "microSurfaceSampler",
     "morphTargets",
     "boneSampler",
     "bakedVertexAnimationTexture",
@@ -91,6 +92,7 @@ export const Uniforms = [
     "metallicMatrix",
     "roughnessMatrix",
     "albedoMatrix",
+    "microSurfaceMatrix",
     "transmissionWeightMatrix",
     "subsurfaceWeightMatrix",
     "reflectivityColor",
@@ -104,6 +106,8 @@ export const Uniforms = [
     "shadowTextureSize",
     "metallic",
     "glossiness",
+    "autoMicroSurfaceColorFactor",
+    "microSurfaceLevel",
     "vTangentSpaceParams",
     "vBumpInfos",
     "morphTargetInfluences",
@@ -966,8 +970,19 @@ export class GeometryBufferRenderer {
                             if (material.reflectivityTexture.gammaSpace) {
                                 defines.push("#define GAMMAREFLECTIVITYTEXTURE");
                             }
+                            // As the material, which reads its glossiness from the texture's alpha, or else derives it from the
+                            // texture's color and from its micro-surface texture, while specular textures are enabled
                             if (!material.useMicroSurfaceFromReflectivityMapAlpha) {
                                 defines.push("#define REFLECTIVITY_ALPHA_UNUSED");
+                            }
+                            if (!material.useMicroSurfaceFromReflectivityMapAlpha && this._scene.texturesEnabled && MaterialFlags.SpecularTextureEnabled) {
+                                if (material.useAutoMicroSurfaceFromReflectivityMap) {
+                                    defines.push("#define MICROSURFACEAUTOMATIC");
+                                }
+                                if (material.microSurfaceTexture) {
+                                    defines.push("#define MICROSURFACEMAP");
+                                    defines.push(`#define MICROSURFACEMAP_UV${material.microSurfaceTexture.coordinatesIndex + 1}`);
+                                }
                             }
                             needUv = true;
                         } else if (material.reflectivityColor) {
@@ -1643,6 +1658,20 @@ export class GeometryBufferRenderer {
                             if (material.reflectivityTexture !== null) {
                                 effect.setTexture("reflectivitySampler", material.reflectivityTexture);
                                 effect.setMatrix("reflectivityMatrix", material.reflectivityTexture.getTextureMatrix());
+                                if (!material.useMicroSurfaceFromReflectivityMapAlpha && scene.texturesEnabled && MaterialFlags.SpecularTextureEnabled) {
+                                    if (material.useAutoMicroSurfaceFromReflectivityMap) {
+                                        // The material derives its micro-surface from its reflectivity color times the texture's
+                                        // color, scaled by the texture's level
+                                        const reflectivityColor = material.reflectivityColor;
+                                        const level = material.reflectivityTexture.level;
+                                        effect.setFloat3("autoMicroSurfaceColorFactor", reflectivityColor.r * level, reflectivityColor.g * level, reflectivityColor.b * level);
+                                    }
+                                    if (material.microSurfaceTexture) {
+                                        effect.setTexture("microSurfaceSampler", material.microSurfaceTexture);
+                                        effect.setMatrix("microSurfaceMatrix", material.microSurfaceTexture.getTextureMatrix());
+                                        effect.setFloat("microSurfaceLevel", material.microSurfaceTexture.level);
+                                    }
+                                }
                             } else if (material.reflectivityColor !== null) {
                                 effect.setColor3("reflectivityColor", material.reflectivityColor);
                             }

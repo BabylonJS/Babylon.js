@@ -49,7 +49,7 @@ describe("Geometry buffer reflectivity", () => {
     }
 
     // The statements that set the alpha of the reflectivity, in order.
-    const alphaStatements = (code: string) => code.split(";").filter((statement) => /^(?:reflectivity\.a=|reflectivity=vec4f\(reflectivity\.rgb,)/.test(statement));
+    const alphaStatements = (code: string) => code.split(";").filter((statement) => /^(?:reflectivity\.a\*?=|reflectivity=vec4f\(reflectivity\.rgb,)/.test(statement));
 
     for (const [language, source, platformName] of Languages) {
         it(`in ${language}, applies the glossiness of the specular-glossiness workflows, clamped, and the texture's alpha only when the material reads it`, () => {
@@ -67,6 +67,31 @@ describe("Geometry buffer reflectivity", () => {
                 language === "WGSL"
                     ? ["reflectivity=vec4f(reflectivity.rgb,1.0)", `reflectivity=vec4f(reflectivity.rgb,clamp(reflectivity.a*${glossiness},0.0,1.0))`]
                     : ["reflectivity.a=1.0", `reflectivity.a=clamp(reflectivity.a*${glossiness},0.0,1.0)`]
+            );
+        });
+
+        it(`in ${language}, derives the glossiness from the texture's color and the micro-surface texture as PBRMaterial does without the alpha`, () => {
+            const uniform = (name: string) => (language === "WGSL" ? `uniforms.${name}` : name);
+            const code = preprocess(source, [...SpecularGlossiness, "REFLECTIVITY_ALPHA_UNUSED", "MICROSURFACEAUTOMATIC", "MICROSURFACEMAP"], platformName);
+            const microSurfaceTexel =
+                language === "WGSL" ? "textureSample(microSurfaceSampler,microSurfaceSamplerSampler,input.vMicroSurfaceUV).r" : "texture2D(microSurfaceSampler,vMicroSurfaceUV).r";
+            const automatic = `sqrt(getLuminance(${uniform("autoMicroSurfaceColorFactor")}*reflectivity.rgb))*0.95`;
+            // The alpha is ignored, the luminance of the color replaces it, the micro-surface texture scales it, and the
+            // micro-surface of the material scales the result, clamped.
+            expect(alphaStatements(code)).toEqual(
+                language === "WGSL"
+                    ? [
+                          "reflectivity=vec4f(reflectivity.rgb,1.0)",
+                          `reflectivity=vec4f(reflectivity.rgb,${automatic})`,
+                          `reflectivity=vec4f(reflectivity.rgb,reflectivity.a*${microSurfaceTexel}*${uniform("microSurfaceLevel")})`,
+                          `reflectivity=vec4f(reflectivity.rgb,clamp(reflectivity.a*${uniform("glossiness")},0.0,1.0))`,
+                      ]
+                    : [
+                          "reflectivity.a=1.0",
+                          `reflectivity.a=${automatic}`,
+                          `reflectivity.a*=${microSurfaceTexel}*${uniform("microSurfaceLevel")}`,
+                          `reflectivity.a=clamp(reflectivity.a*${uniform("glossiness")},0.0,1.0)`,
+                      ]
             );
         });
     }

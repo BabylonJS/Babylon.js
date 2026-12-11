@@ -18,6 +18,8 @@ interface IReflectivityCase {
     materialClass: "PBRMaterial" | "PBRSpecularGlossinessMaterial";
     /** The material properties. */
     properties: MaterialProperties;
+    /** Whether to render with specular textures disabled (MaterialFlags.SpecularTextureEnabled). */
+    specularTexturesDisabled?: boolean;
 }
 
 /**
@@ -57,7 +59,11 @@ async function renderReflectivityAsync(page: Page, errors: string[], reflectivit
             async ({ reflectivityCase, readyTimeoutMs }) => {
                 const BABYLON = window.BABYLON;
                 const scene = new BABYLON.Scene(window.engine!);
+                const specularTextureEnabled = BABYLON.MaterialFlags.SpecularTextureEnabled;
                 try {
+                    if (reflectivityCase.specularTexturesDisabled) {
+                        BABYLON.MaterialFlags.SpecularTextureEnabled = false;
+                    }
                     const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -4), scene);
                     camera.setTarget(BABYLON.Vector3.Zero());
                     new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, -1), scene);
@@ -100,9 +106,16 @@ async function renderReflectivityAsync(page: Page, errors: string[], reflectivit
                     const texture = geometryBufferRenderer.getGBuffer().textures[index];
                     const x = Math.floor(engine.getRenderWidth() / 2);
                     const y = Math.floor(engine.getRenderHeight() / 2);
-                    const pixel = (await texture.readPixels(0, 0, null, true, false, x, y, 1, 1))!;
-                    return Array.from(pixel as ArrayLike<number>, (value) => (pixel instanceof Uint8Array ? value : Math.round(value * 255)));
+                    const pixel = await texture.readPixels(0, 0, null, true, false, x, y, 1, 1);
+                    if (pixel instanceof Uint8Array) {
+                        return Array.from(pixel);
+                    }
+                    if (pixel instanceof Float32Array) {
+                        return Array.from(pixel, (value) => Math.round(value * 255));
+                    }
+                    throw new Error(`The "${reflectivityCase.name}" case could not read the reflectivity (${pixel ? pixel.constructor.name : "no pixel"})`);
                 } finally {
+                    BABYLON.MaterialFlags.SpecularTextureEnabled = specularTextureEnabled;
                     scene.dispose();
                 }
             },
@@ -128,6 +141,13 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
         // 128, 102, 77 in gamma space, which textures are in by default.
         const linear = (value: number) => Math.pow(value / 255, 2.2) * 255;
         const texel: [number, number, number, number] = [128, 102, 77, 128];
+        // PBRMaterial's automatic micro-surface (computeDefaultMicroSurface): from the luminance of the texture's color in linear
+        // space, times its reflectivity color.
+        const automaticGlossiness = (reflectivityColor: number) =>
+            (Math.sqrt(reflectivityColor * (0.2126 * linear(texel[0]) + 0.7152 * linear(texel[1]) + 0.0722 * linear(texel[2]))) / Math.sqrt(255)) * 0.95;
+        // Micro-surface textures, read from their red channel.
+        const lowMicroSurface: [number, number, number, number] = [64, 0, 0, 255];
+        const highMicroSurface: [number, number, number, number] = [191, 0, 0, 255];
         const cases: [IReflectivityCase, number][] = [
             [{ name: "PBRMaterial", materialClass: "PBRMaterial", properties: { reflectivityColor: [0.5, 0.4, 0.3], microSurface: 0.6 } }, 0.6],
             [{ name: "PBRSpecularGlossinessMaterial", materialClass: "PBRSpecularGlossinessMaterial", properties: { specularColor: [0.5, 0.4, 0.3], glossiness: 0.4 } }, 0.4],
@@ -140,6 +160,75 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                     name: "PBRMaterial with the glossiness in a reflectivity texture",
                     materialClass: "PBRMaterial",
                     properties: { reflectivityTexture: { texel }, microSurface: 0.5, useMicroSurfaceFromReflectivityMapAlpha: true },
+                },
+                0.25,
+            ],
+            // Without the texture's alpha, the material can derive its glossiness from the texture's color, and scale it with a
+            // micro-surface texture.
+            [
+                {
+                    name: "PBRMaterial with the glossiness derived from a reflectivity texture's color",
+                    materialClass: "PBRMaterial",
+                    properties: { reflectivityTexture: { texel }, reflectivityColor: [0.5, 0.5, 0.5], microSurface: 1, useAutoMicroSurfaceFromReflectivityMap: true },
+                },
+                automaticGlossiness(0.5),
+            ],
+            [
+                {
+                    name: "PBRMaterial with a low micro-surface texture",
+                    materialClass: "PBRMaterial",
+                    properties: { reflectivityTexture: { texel }, microSurface: 1, microSurfaceTexture: { texel: lowMicroSurface } },
+                },
+                64 / 255,
+            ],
+            [
+                {
+                    name: "PBRMaterial with a high micro-surface texture",
+                    materialClass: "PBRMaterial",
+                    properties: { reflectivityTexture: { texel }, microSurface: 1, microSurfaceTexture: { texel: highMicroSurface } },
+                },
+                191 / 255,
+            ],
+            [
+                {
+                    name: "PBRMaterial with the glossiness derived from a reflectivity texture's color and a micro-surface texture",
+                    materialClass: "PBRMaterial",
+                    properties: {
+                        reflectivityTexture: { texel },
+                        microSurface: 0.8,
+                        useAutoMicroSurfaceFromReflectivityMap: true,
+                        microSurfaceTexture: { texel: highMicroSurface },
+                    },
+                },
+                0.8 * automaticGlossiness(1) * (191 / 255),
+            ],
+            // With specular textures disabled, the material only has its micro-surface.
+            [
+                {
+                    name: "PBRMaterial with the glossiness derived from textures, with specular textures disabled",
+                    materialClass: "PBRMaterial",
+                    properties: {
+                        reflectivityTexture: { texel },
+                        microSurface: 0.6,
+                        useAutoMicroSurfaceFromReflectivityMap: true,
+                        microSurfaceTexture: { texel: highMicroSurface },
+                    },
+                    specularTexturesDisabled: true,
+                },
+                0.6,
+            ],
+            // The texture's alpha takes precedence over the other sources, as in the material.
+            [
+                {
+                    name: "PBRMaterial with the glossiness in a reflectivity texture, and the other sources",
+                    materialClass: "PBRMaterial",
+                    properties: {
+                        reflectivityTexture: { texel },
+                        microSurface: 0.5,
+                        useMicroSurfaceFromReflectivityMapAlpha: true,
+                        useAutoMicroSurfaceFromReflectivityMap: true,
+                        microSurfaceTexture: { texel: lowMicroSurface },
+                    },
                 },
                 0.25,
             ],

@@ -62,6 +62,15 @@ uniform vTangentSpaceParams: vec2f;
     #if defined(ROUGHNESS) || defined(GLOSSINESS)
         uniform glossiness: f32;
     #endif
+    #ifdef MICROSURFACEAUTOMATIC
+        uniform autoMicroSurfaceColorFactor: vec3f;
+    #endif
+    #ifdef MICROSURFACEMAP
+        var microSurfaceSamplerSampler: sampler;
+        var microSurfaceSampler: texture_2d<f32>;
+        varying vMicroSurfaceUV: vec2f;
+        uniform microSurfaceLevel: f32;
+    #endif
 #endif
 
 #if defined(ALPHATEST) && defined(NEED_UV)
@@ -255,9 +264,17 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                 #ifdef GAMMAREFLECTIVITYTEXTURE
                     reflectivity = vec4f(toLinearSpaceVec3(reflectivity.rgb), reflectivity.a);
                 #endif
+                // The glossiness sources of PBRMaterial's reflectivity texture, with the same precedence as the material: the
+                // texture's alpha, or else the luminance of its color and the micro-surface texture.
                 #ifdef REFLECTIVITY_ALPHA_UNUSED
-                    // The material doesn't read its glossiness from the texture's alpha.
                     reflectivity = vec4f(reflectivity.rgb, 1.0);
+                #endif
+                #ifdef MICROSURFACEAUTOMATIC
+                    // As computeDefaultMicroSurface, from the reflectivity color the material derives from the texture.
+                    reflectivity = vec4f(reflectivity.rgb, sqrt(getLuminance(uniforms.autoMicroSurfaceColorFactor * reflectivity.rgb)) * 0.95);
+                #endif
+                #ifdef MICROSURFACEMAP
+                    reflectivity = vec4f(reflectivity.rgb, reflectivity.a * textureSample(microSurfaceSampler, microSurfaceSamplerSampler, input.vMicroSurfaceUV).r * uniforms.microSurfaceLevel);
                 #endif
             #else 
                 #ifdef REFLECTIVITYCOLOR
