@@ -129,11 +129,6 @@ vec3 computeProjectionTextureDiffuseLighting(sampler2D projectionLightSampler, m
             return lightColor * fresnel * info.areaLightSpecular;
         }
 
-        vec3 computeOpenPBRAreaSpecularLighting(preLightingInfo info, vec3 lightColor, vec3 reflectance0, vec3 reflectance90) {
-            vec3 fresnel = reflectance0 * info.areaLightFresnel.x + (reflectance90 - reflectance0) * info.areaLightFresnel.y;
-            return lightColor * fresnel * info.areaLightSpecular;
-        }
-
         #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
             vec3 computeOpenPBRAreaConductorSpecularLighting(preLightingInfo info, vec3 lightColor, vec3 reflectance0, vec3 edgeTint) {
                 vec3 b = getF82B(reflectance0, edgeTint);

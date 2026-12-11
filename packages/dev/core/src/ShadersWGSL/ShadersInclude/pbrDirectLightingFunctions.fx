@@ -132,11 +132,6 @@ fn computeProjectionTextureDiffuseLighting(projectionLightTexture: texture_2d<f3
             return lightColor * fresnel * info.areaLightSpecular;
         }
 
-        fn computeOpenPBRAreaSpecularLighting(info: preLightingInfo, lightColor: vec3f, reflectance0: vec3f, reflectance90: vec3f) -> vec3f {
-            let fresnel: vec3f = reflectance0 * info.areaLightFresnel.x + (reflectance90 - reflectance0) * info.areaLightFresnel.y;
-            return lightColor * fresnel * info.areaLightSpecular;
-        }
-
         #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
             fn computeOpenPBRAreaConductorSpecularLighting(info: preLightingInfo, lightColor: vec3f, reflectance0: vec3f, edgeTint: vec3f) -> vec3f {
                 let b: vec3f = getF82B(reflectance0, edgeTint);

@@ -166,9 +166,9 @@ describe("OpenPBRMaterial", () => {
             ["GLSL", openpbrDirectLightingGLSL.shader],
             ["WGSL", openpbrDirectLightingWGSL.shader],
         ])("applies OpenPBR area-light Fresnel once in %s", (_language, shader) => {
-            expect(shader).toContain("slab_glossy=computeOpenPBRAreaSpecularLighting(");
+            expect(shader).toContain("slab_glossy=computeAreaSpecularLighting(");
             expect(shader).toContain("slab_metal=computeOpenPBRAreaConductorSpecularLighting(");
-            expect(shader).toContain("slab_coat=computeOpenPBRAreaSpecularLighting(");
+            expect(shader).toContain("slab_coat=computeAreaSpecularLighting(");
             expect(shader).toContain("baseDielectricReflectance.coloredF0");
             expect(shader).toContain("baseConductorReflectance.coloredF0");
             expect(shader).toMatch(/material_dielectric_gloss(?:: vec3f)?\s*=\s*material_dielectric_base\s*\*\s*\(1\.0f?\s*-\s*specularFresnel\)\s*\+\s*slab_glossy\s*;/);

@@ -49,7 +49,7 @@
 
     // Specular Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_glossy = computeOpenPBRAreaSpecularLighting(
+        slab_glossy = computeAreaSpecularLighting(
             preInfo{X},
             shadowedLightSpecular,
             baseDielectricReflectance.coloredF0,
@@ -245,7 +245,7 @@
                 baseConductorReflectance.coloredF90
             );
         #else
-            slab_metal = computeOpenPBRAreaSpecularLighting(
+            slab_metal = computeAreaSpecularLighting(
                 preInfo{X},
                 shadowedLightSpecular,
                 baseConductorReflectance.coloredF0,
@@ -286,7 +286,7 @@
 
     // Coat Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_coat = computeOpenPBRAreaSpecularLighting(
+        slab_coat = computeAreaSpecularLighting(
             preInfoCoat{X},
             shadowedLightSpecular,
             vec3f(coatReflectance.F0),
