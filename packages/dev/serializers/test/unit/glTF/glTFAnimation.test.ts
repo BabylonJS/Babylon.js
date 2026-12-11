@@ -333,19 +333,23 @@ describe("glTF Exporter - animations", () => {
         expect(midpoint.isApprox(Quaternion.Slerp(middle, end, 0.5), 1e-6)).toBe(true);
     });
 
-    it("keeps a nearly orthogonal span within an endpoint-only budget when the packed arc is stable", () => {
+    it.each(["after", "before"])("keeps a stable nearly orthogonal span within the endpoint-only budget %s continuous easing", (placement) => {
         const node = new TransformNode("animated", testScene.scene);
         const animation = new Animation("rotate", "rotationQuaternion", 1, Animation.ANIMATIONTYPE_QUATERNION);
-        const end = new Quaternion(0, 0, 1, 5e-7).normalize();
+        const halfTurn = new Quaternion(0, 0, 1, 5e-7).normalize();
+        const ease = new QuadraticEase();
+        const easingFollows = placement === "before";
         animation.setKeys([
-            { frame: 0, value: Quaternion.Identity(), easingFunction: new QuadraticEase() },
-            { frame: 1, value: Quaternion.Identity() },
-            { frame: 2, value: end },
+            { frame: 0, value: Quaternion.Identity(), easingFunction: easingFollows ? undefined : ease },
+            { frame: 1, value: easingFollows ? halfTurn : Quaternion.Identity(), easingFunction: easingFollows ? ease : undefined },
+            { frame: 2, value: easingFollows ? Quaternion.Identity() : halfTurn },
         ]);
 
-        const context = { sampleInterval: 1, remainingSamples: 3 };
+        const context = { sampleInterval: 1, remainingSamples: easingFollows ? 4 : 3 };
         const data = _GLTFAnimation._CreateNodeAnimation(node, animation, AnimationChannelTargetPath.ROTATION, true, context, false);
         expect(data?.inputs).toEqual([0, 1, 2]);
+        expect(data?.outputs[1]).toEqual((easingFollows ? halfTurn : Quaternion.Identity()).asArray());
+        expect(context.remainingSamples).toBe(0);
     });
 
     it.each([

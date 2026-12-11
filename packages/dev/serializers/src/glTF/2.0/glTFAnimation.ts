@@ -717,7 +717,7 @@ export class _GLTFAnimation {
         const sharesPackedTime = (index: number, neighbor: number) =>
             keyFrames[neighbor] !== undefined && Math.fround(keyFrames[index].frame / fps) === Math.fround(keyFrames[neighbor].frame / fps);
         const needsStepHold = (index: number) => bakeEasing && index + 1 < keyFrames.length && keyFrames[index].interpolation === AnimationKeyInterpolation.STEP;
-        const getSparseSampleCount = (index: number): number | undefined => {
+        const getSparseSpan = (index: number): "endpoints" | "midpoint" | "checkEasedEnd" | undefined => {
             const startKey = keyFrames[index];
             const endKey = keyFrames[index + 1];
             if (
@@ -732,43 +732,46 @@ export class _GLTFAnimation {
                 return undefined;
             }
             if (isVectorTrack && hasLinearInterpolation) {
-                return 1;
+                return "endpoints";
             }
             if (hasSphericalInterpolation && isUnitQuaternion(startKey.value) && isUnitQuaternion(endKey.value)) {
                 const dot = Quaternion.Dot(startKey.value, endKey.value);
                 // Near a half-turn, rounding or substituting an adjacent key can change the shortest arc.
                 if (Math.abs(dot) <= 1e-6 && getInteriorTime(startKey.frame, endKey.frame) !== undefined) {
-                    if (
-                        hasEasing(index + 1) ||
-                        sharesPackedTime(index, index - 1) ||
-                        sharesPackedTime(index + 1, index + 2) ||
-                        _GLTFAnimation._PackedQuaternionChangesArc(startKey.value, endKey.value, dot, convertToRightHanded, isCamera)
-                    ) {
-                        return 2;
+                    if (sharesPackedTime(index, index - 1) || sharesPackedTime(index + 1, index + 2)) {
+                        return "midpoint";
+                    }
+                    if (hasEasing(index + 1)) {
+                        return "checkEasedEnd";
+                    }
+                    if (_GLTFAnimation._PackedQuaternionChangesArc(startKey.value, endKey.value, dot < 0, convertToRightHanded, isCamera)) {
+                        return "midpoint";
                     }
                 }
-                return 1;
+                return "endpoints";
             }
             return undefined;
         };
         const mayStartWithJump = (index: number) => bakeEasing && index > 0 && hasEasing(index) && !needsStepHold(index - 1);
-        const getSampleCount = (index: number, sparseSampleCount: number | undefined) => {
-            if (needsStepHold(index)) {
-                return 1;
+        const getSampleCount = (index: number, sparseSpan: ReturnType<typeof getSparseSpan>) => {
+            if (sparseSpan !== undefined || needsStepHold(index)) {
+                return sparseSpan === "midpoint" ? 2 : 1;
             }
             const startFrame = keyFrames[index].frame;
-            return sparseSampleCount ?? Math.max(1, Math.ceil(((keyFrames[index + 1]?.frame ?? startFrame) - startFrame) / frameStep));
+            return Math.max(1, Math.ceil(((keyFrames[index + 1]?.frame ?? startFrame) - startFrame) / frameStep));
         };
 
-        // Reserve the entire track's budget before evaluating any samples.
         let remainingSamples = bakeContext.remainingSamples;
-        for (let i = 0; i < keyFrames.length; ++i) {
-            remainingSamples -= getSampleCount(i, getSparseSampleCount(i)) + (needsStepHold(i) || mayStartWithJump(i) ? 1 : 0);
+        const reserveSamples = (count: number) => {
+            remainingSamples -= count;
             if (!(remainingSamples >= 0)) {
                 throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate or use shouldExportAnimation to export fewer tracks.");
             }
+        };
+        // Check the known budget before evaluating any samples, including user-supplied easing.
+        for (let i = 0; i < keyFrames.length; ++i) {
+            reserveSamples(getSampleCount(i, getSparseSpan(i)) + (needsStepHold(i) || mayStartWithJump(i) ? 1 : 0));
         }
-        bakeContext.remainingSamples = remainingSamples;
 
         const quaternionCache = Quaternion.Identity();
         const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode, useIndependentKeyLookup: true };
@@ -787,12 +790,30 @@ export class _GLTFAnimation {
             );
         };
 
+        let nextBoundary: Quaternion | undefined;
         for (let i = 0; i < keyFrames.length; ++i) {
             const startFrame = keyFrames[i].frame;
             const endFrame = keyFrames[i + 1]?.frame ?? startFrame;
-            const sparseSampleCount = getSparseSampleCount(i);
-            const sampleCount = getSampleCount(i, sparseSampleCount);
-            const interiorTime = sparseSampleCount === 2 ? getInteriorTime(startFrame, endFrame) : undefined;
+            const boundary = nextBoundary;
+            nextBoundary = undefined;
+            let sparseSpan = getSparseSpan(i);
+            if (sparseSpan === "checkEasedEnd") {
+                const start: Quaternion = keyFrames[i].value;
+                const end: Quaternion = keyFrames[i + 1].value;
+                const emittedEnd: Quaternion = animation._interpolate(endFrame, state);
+                // Reuse the evaluated boundary when writing the next span, even if a callback reuses its result.
+                nextBoundary = emittedEnd.clone();
+                // Align the emitted endpoint with the authored endpoint before comparing arc signs.
+                const sourceFlip = Quaternion.Dot(start, end) < 0;
+                const endNegated = Quaternion.Dot(end, emittedEnd) < 0;
+                const flip = sourceFlip !== endNegated;
+                if (_GLTFAnimation._PackedQuaternionChangesArc(start, emittedEnd, flip, convertToRightHanded, isCamera)) {
+                    reserveSamples(1);
+                    sparseSpan = "midpoint";
+                }
+            }
+            const sampleCount = getSampleCount(i, sparseSpan);
+            const interiorTime = sparseSpan === "midpoint" ? getInteriorTime(startFrame, endFrame) : undefined;
             const endTime = Tools.FloatRound(endFrame / fps);
             for (let sample = 0; sample < sampleCount; ++sample) {
                 const frame = sample === 0 ? startFrame : interiorTime !== undefined ? interiorTime * fps : startFrame + sample * frameStep;
@@ -804,7 +825,7 @@ export class _GLTFAnimation {
                 if (inputs.length && time <= inputs[inputs.length - 1]) {
                     continue;
                 }
-                let value: number | Vector3 | Quaternion = animation._interpolate(frame, state);
+                let value: number | Vector3 | Quaternion = (sample === 0 ? boundary : undefined) ?? animation._interpolate(frame, state);
                 if (sample === 0 && mayStartWithJump(i)) {
                     const previousTime = _GLTFAnimation._PreviousFloat32(time);
                     if (previousTime > inputs[inputs.length - 1]) {
@@ -813,7 +834,7 @@ export class _GLTFAnimation {
                             value = value.clone();
                         }
                         // Linear spans have a known endpoint. For other spans, probe just before the boundary.
-                        const exactLinearEndpoint = isVectorTrack && getSparseSampleCount(i - 1) === 1;
+                        const exactLinearEndpoint = isVectorTrack && getSparseSpan(i - 1) === "endpoints";
                         const leftFrame = frame - Math.max(Number.MIN_VALUE, Math.abs(frame) * Number.EPSILON);
                         const leftValue: number | Vector3 | Quaternion = exactLinearEndpoint ? keyFrames[i].value : animation._interpolate(leftFrame, state);
                         let startsWithJump = false;
@@ -846,12 +867,12 @@ export class _GLTFAnimation {
                 }
             }
         }
+        bakeContext.remainingSamples = remainingSamples;
     }
 
-    private static _PackedQuaternionChangesArc(start: Quaternion, end: Quaternion, dot: number, convertToRightHanded: boolean, isCamera: boolean): boolean {
+    private static _PackedQuaternionChangesArc(start: Quaternion, end: Quaternion, flip: boolean, convertToRightHanded: boolean, isCamera: boolean): boolean {
         const packedStart = Quaternion.Normalize(start);
         const packedEnd = Quaternion.Normalize(end);
-        let flip = dot < 0;
         if (convertToRightHanded) {
             const convert = (source: Quaternion, packed: Quaternion) => {
                 ConvertToRightHandedRotation(packed);
