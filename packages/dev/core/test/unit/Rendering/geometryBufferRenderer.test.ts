@@ -330,6 +330,106 @@ describe("GeometryBufferRenderer sizing", () => {
             engine.dispose();
         }
     });
+
+    it("sizes the G-buffer from active camera or rig camera outputRenderTarget instead of offscreen canvas", () => {
+        const engine = new NullEngine({ renderWidth: 76, renderHeight: 76, textureSize: 256, deterministicLockstep: false, lockstepMaxSteps: 1 });
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const head = new FreeCamera("head", Vector3.Zero(), scene);
+        const leftEye = new FreeCamera("leftEye", Vector3.Zero(), scene);
+        head._rigCameras.push(leftEye);
+        scene.activeCamera = head;
+
+        try {
+            // Active camera has outputRenderTarget (e.g. multiview XR projection layer)
+            head.outputRenderTarget = new RenderTargetTexture("headOutput", { width: 2000, height: 1800 }, scene);
+            const gbrHead = new GeometryBufferRenderer(scene, 0.5);
+            expect(gbrHead.getGBuffer().getRenderWidth()).toBe(1000);
+            expect(gbrHead.getGBuffer().getRenderHeight()).toBe(900);
+            gbrHead.dispose();
+
+            // Active camera has null outputRenderTarget, rig camera holds per-eye outputRenderTarget
+            head.outputRenderTarget = null;
+            leftEye.outputRenderTarget = new RenderTargetTexture("eyeOutput", { width: 1600, height: 1400 }, scene);
+            const gbrRig = new GeometryBufferRenderer(scene, 0.5);
+            expect(gbrRig.getGBuffer().getRenderWidth()).toBe(800);
+            expect(gbrRig.getGBuffer().getRenderHeight()).toBe(700);
+            gbrRig.dispose();
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("synchronizes an existing ratio-based G-buffer before rendering when eye outputRenderTarget is assigned and removed without canvas resize", () => {
+        const engine = new NullEngine({ renderWidth: 76, renderHeight: 76, textureSize: 256, deterministicLockstep: false, lockstepMaxSteps: 1 });
+        mockMultipleRenderTargets(engine);
+        vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation((rt, _isCube, onBeforeUnbind) => {
+            engine.unBindFramebuffer(rt, true, onBeforeUnbind);
+        });
+        const bindSpy = vi.spyOn(engine, "bindFramebuffer");
+        const scene = new Scene(engine);
+        const head = new FreeCamera("head", Vector3.Zero(), scene);
+        const leftEye = new FreeCamera("leftEye", Vector3.Zero(), scene);
+        head._rigCameras.push(leftEye);
+        scene.activeCamera = head;
+
+        const renderer = new GeometryBufferRenderer(scene, 0.5);
+        const explicitRenderer = new GeometryBufferRenderer(scene, { width: 100, height: 50 });
+
+        try {
+            const gBuffer = renderer.getGBuffer();
+            const resizeSpy = vi.spyOn(gBuffer, "resize");
+            const explicitResizeSpy = vi.spyOn(explicitRenderer.getGBuffer(), "resize");
+
+            // Created before XR starts: sized from the 76x76 canvas.
+            expect(gBuffer.getRenderWidth()).toBe(38);
+            expect(gBuffer.getRenderHeight()).toBe(38);
+
+            // Rendering with unchanged dimensions does not rebuild.
+            gBuffer.render();
+            expect(resizeSpy).not.toHaveBeenCalled();
+            expect(bindSpy.mock.lastCall![0]).toMatchObject({ width: 38, height: 38 });
+
+            // XR assigns a 1600x1400 eye output target without firing engine.onResizeObservable.
+            leftEye.outputRenderTarget = new RenderTargetTexture("eyeOutput", { width: 1600, height: 1400 }, scene);
+            gBuffer.render();
+            expect(resizeSpy).toHaveBeenCalledTimes(1);
+            expect(gBuffer.getRenderWidth()).toBe(800);
+            expect(gBuffer.getRenderHeight()).toBe(700);
+            expect(bindSpy.mock.lastCall![0]).toMatchObject({ width: 800, height: 700 });
+
+            // Subsequent render at the same eye size does not rebuild again.
+            gBuffer.render();
+            expect(resizeSpy).toHaveBeenCalledTimes(1);
+
+            // Fixed-dimension G-buffer ignores camera outputRenderTarget changes.
+            explicitRenderer.getGBuffer().render();
+            expect(explicitResizeSpy).not.toHaveBeenCalled();
+            expect(explicitRenderer.getGBuffer().getRenderWidth()).toBe(100);
+            expect(explicitRenderer.getGBuffer().getRenderHeight()).toBe(50);
+
+            // XR ends and removes the eye output target without resizing the canvas.
+            leftEye.outputRenderTarget.dispose();
+            leftEye.outputRenderTarget = null;
+            gBuffer.render();
+            expect(resizeSpy).toHaveBeenCalledTimes(2);
+            expect(gBuffer.getRenderWidth()).toBe(38);
+            expect(gBuffer.getRenderHeight()).toBe(38);
+            expect(bindSpy.mock.lastCall![0]).toMatchObject({ width: 38, height: 38 });
+
+            // Steady-state render back on canvas does not rebuild.
+            gBuffer.render();
+            expect(resizeSpy).toHaveBeenCalledTimes(2);
+        } finally {
+            explicitRenderer.dispose();
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 describe("GeometryBufferRenderer mesh-blending tags", () => {
@@ -504,36 +604,6 @@ describe("GeometryBufferRenderer mesh-blending tags", () => {
             expect(renderer.getTextureIndex(GeometryBufferRenderer.MESH_BLEND_TAG_TEXTURE_TYPE)).toBe(-1);
         } finally {
             renderer.dispose();
-            scene.dispose();
-            engine.dispose();
-        }
-    });
-
-    it("sizes the G-buffer from active camera or rig camera outputRenderTarget instead of offscreen canvas", () => {
-        const engine = new NullEngine({ renderWidth: 76, renderHeight: 76, textureSize: 256, deterministicLockstep: false, lockstepMaxSteps: 1 });
-        mockMultipleRenderTargets(engine);
-        const scene = new Scene(engine);
-        const head = new FreeCamera("head", Vector3.Zero(), scene);
-        const leftEye = new FreeCamera("leftEye", Vector3.Zero(), scene);
-        head._rigCameras.push(leftEye);
-        scene.activeCamera = head;
-
-        try {
-            // Active camera has outputRenderTarget (e.g. multiview XR projection layer)
-            head.outputRenderTarget = new RenderTargetTexture("headOutput", { width: 2000, height: 1800 }, scene);
-            const gbrHead = new GeometryBufferRenderer(scene, 0.5);
-            expect(gbrHead.getGBuffer().getRenderWidth()).toBe(1000);
-            expect(gbrHead.getGBuffer().getRenderHeight()).toBe(900);
-            gbrHead.dispose();
-
-            // Active camera has null outputRenderTarget, rig camera holds per-eye outputRenderTarget
-            head.outputRenderTarget = null;
-            leftEye.outputRenderTarget = new RenderTargetTexture("eyeOutput", { width: 1600, height: 1400 }, scene);
-            const gbrRig = new GeometryBufferRenderer(scene, 0.5);
-            expect(gbrRig.getGBuffer().getRenderWidth()).toBe(800);
-            expect(gbrRig.getGBuffer().getRenderHeight()).toBe(700);
-            gbrRig.dispose();
-        } finally {
             scene.dispose();
             engine.dispose();
         }

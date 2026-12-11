@@ -21,6 +21,21 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
      */
     public _disableEngineYFlip = false;
 
+    /** @internal */
+    public _lastBoundFaceIndex = 0;
+
+    /** @internal */
+    public _lastBoundLodLevel = 0;
+
+    /** @internal */
+    public _lastBoundLayer = 0;
+
+    /** @internal */
+    public _unresolvedColorSubresources?: Array<{ faceIndex: number; lodLevel: number; layer: number }>;
+
+    /** @internal */
+    public _unresolvedDepthLayers?: number[];
+
     /**
      * Gets the GPU time spent rendering this render target in the last frame (in nanoseconds).
      * You have to enable the "timestamp-query" extension in the engine constructor options and set engine.enableGPUTimingMeasurements = true.
