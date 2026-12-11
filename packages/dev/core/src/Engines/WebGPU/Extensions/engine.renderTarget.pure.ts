@@ -177,6 +177,10 @@ export function RegisterEnginesWebGPUExtensionsEngineRenderTarget(): void {
             rtWrapper._depthStencilTexture.samples = samples;
         }
 
+        const webgpuRtWrapper = rtWrapper as WebGPURenderTargetWrapper;
+        webgpuRtWrapper._unresolvedColorSubresources = undefined;
+        webgpuRtWrapper._unresolvedDepthLayers = undefined;
+
         rtWrapper._samples = samples;
         rtWrapper.texture.samples = samples;
 
