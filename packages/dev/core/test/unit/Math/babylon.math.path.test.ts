@@ -276,6 +276,7 @@ describe("Path2.isPointInside", () => {
             const quad = new IsolatedPath2(1 - 3 * u, 0).addLineTo(4, 3).addLineTo(5, 3).addLineTo(5, 0).close();
             expect(quad.isPointInside(new IsolatedVector2(2 - 2 * u, 1))).toBe(true);
             expect(quad.isPointInside(new IsolatedVector2(2 - 4 * u, 1))).toBe(false);
+            expect(quad.isPointInside(new IsolatedVector2(2, 1))).toBe(true);
 
             const tri = new IsolatedPath2(0, 0).addLineTo(2, 2).addLineTo(2, 0).close();
             expect(tri.isPointInside(new IsolatedVector2(1 + u, 1))).toBe(true);
