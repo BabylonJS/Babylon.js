@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
+import { routeLTCTableAsync } from "./areaLightLTCFixture.utils";
 import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 // OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
@@ -10,50 +11,6 @@ type Pixel = [number, number, number];
 
 /** The center pixel at metalness 0, 0.5 and 1. */
 type Sweep = { dielectric: Pixel; half: Pixel; metal: Pixel };
-
-/**
- * Converts a number to the bits of the nearest-below half float. Values below the smallest normal half float become 0.
- * @param value the number to convert
- * @returns the half float bits
- */
-function toHalfFloatBits(value: number): number {
-    const bits = new Uint32Array(new Float32Array([value]).buffer)[0];
-    const sign = (bits >>> 16) & 0x8000;
-    const exponent = ((bits >>> 23) & 0xff) - 127 + 15;
-    if (exponent <= 0) {
-        return sign;
-    }
-    if (exponent >= 31) {
-        return sign | 0x7c00;
-    }
-    return sign | (exponent << 10) | ((bits >>> 13) & 0x3ff);
-}
-
-/**
- * Builds a fixed stand-in for the areaLightsLTC.bin table that RectAreaLight otherwise fetches from the asset host.
- * The table has 64x64 texels indexed by roughness (u) and sqrt(1 - NdotV) (v), and each texel holds 8 half floats: the
- * inverse LTC matrix terms (m11, m13, m31, m33), then the two Fresnel moments and two unused values.
- * Each texel describes a lobe around the normal, the inverse matrix diag(1, 1, roughness^2), with Fresnel moments 1
- * and (1 - NdotV)^5. It has none of the real table's view-dependent skew, but the highlight it gives narrows with the
- * roughness and its Fresnel follows Schlick.
- * @returns the table bytes
- */
-function createLTCTable(): Buffer {
-    const size = 64;
-    const table = new Uint16Array(size * size * 8);
-    for (let v = 0; v < size; v++) {
-        const oneMinusNdotV = (v / (size - 1)) ** 2;
-        for (let u = 0; u < size; u++) {
-            const roughness = u / (size - 1);
-            const texel = (v * size + u) * 8;
-            table[texel] = toHalfFloatBits(1);
-            table[texel + 3] = toHalfFloatBits(Math.max(roughness * roughness, 0.001));
-            table[texel + 4] = toHalfFloatBits(1);
-            table[texel + 5] = toHalfFloatBits(oneMinusNdotV ** 5);
-        }
-    }
-    return Buffer.from(table.buffer);
-}
 
 /**
  * Loads Babylon.js and installs `window.pbrSpecularTest`: a scene with a camera at (0, 0, -2) looking at a 4x4 plane
@@ -73,8 +30,7 @@ async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Prom
     });
     await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
     // Serve fixed LTC data, so area lights don't depend on the asset host.
-    const ltcTable = createLTCTable();
-    await page.route("**/areaLightsLTC.bin", async (route) => await route.fulfill({ contentType: "application/octet-stream", body: ltcTable }));
+    await routeLTCTableAsync(page);
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
