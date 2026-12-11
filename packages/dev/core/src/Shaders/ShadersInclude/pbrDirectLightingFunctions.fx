@@ -103,7 +103,8 @@ vec3 computeProjectionTextureDiffuseLighting(sampler2D projectionLightSampler, m
         float roughness = max(info.roughness, geometricRoughnessFactor);
         float alphaG = convertRoughnessToAverageSlope(roughness);
 
-        #ifdef IRIDESCENCE
+        // OpenPBR passes a Fresnel that already includes its thin film, and doesn't set iridescenceIntensity.
+        #if defined(IRIDESCENCE) && !defined(OPENPBR_FRAGMENT_SHADER)
             fresnel = mix(fresnel, reflectance0, info.iridescenceIntensity);
         #endif
 
