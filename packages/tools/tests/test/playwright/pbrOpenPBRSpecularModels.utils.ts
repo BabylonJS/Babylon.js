@@ -674,7 +674,8 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
      * Without the environment BRDF lookup, the environment reflection falls back to an analytical Fresnel. With the
      * OpenPBR conductor model, the metal lobe there must still be the weighted F82 one: a black metal with a black edge
      * tint and a specular weight of 0 reflects nothing, even at a grazing angle, and a tinted metal reflects as it does
-     * with the lookup, whose metal lobe doesn't use the lookup either.
+     * with the lookup, whose metal lobe doesn't use the lookup either. At metalness 0 with alpha Fresnel, which scales the
+     * F90 of the analytical Fresnel for a low F0, the dielectric lobe must reflect as with the glTF conductor model.
      */
     test(`PBR keeps the weighted F82 metal lobe without the environment BRDF lookup (${engineName})`, async ({ page }) => {
         await setUpPageAsync(page, engineName);
@@ -703,11 +704,27 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
                 const black = [0, 0, 0];
                 const base = [0.95, 0.6, 0.3];
                 const tint = [0.2, 0.5, 1];
+                const createAlphaFresnelDielectric = (conductorModel: number) => {
+                    const material = new BABYLON.PBRMaterial("pbr", scene);
+                    material.albedoColor = BABYLON.Color3.Black();
+                    material.metallic = 0;
+                    material.roughness = 0.3;
+                    // A low F0, so alpha Fresnel scales the F90 down to about 0.5.
+                    material.metallicF0Factor = 0.5;
+                    material.useAlphaFresnel = true;
+                    material.brdf.dielectricSpecularModel = BABYLON.Constants.MATERIAL_DIELECTRIC_SPECULAR_MODEL_OPENPBR;
+                    material.brdf.conductorSpecularModel = conductorModel;
+                    material.brdf.useEnergyConservation = false;
+                    material.environmentBRDFTexture = null;
+                    return material;
+                };
                 return {
                     blackWithLookup: await render(create(true, black, black, 0)),
                     blackWithoutLookup: await render(create(false, black, black, 0)),
                     tintedWithLookup: await render(create(true, base, tint, 1)),
                     tintedWithoutLookup: await render(create(false, base, tint, 1)),
+                    alphaFresnelGltf: await render(createAlphaFresnelDielectric(BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_GLTF)),
+                    alphaFresnelOpenPBR: await render(createAlphaFresnelDielectric(BABYLON.Constants.MATERIAL_CONDUCTOR_SPECULAR_MODEL_OPENPBR)),
                 };
             });
             const message = JSON.stringify(results);
@@ -715,6 +732,8 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
             expectClose(results.blackWithoutLookup, [0, 0, 0], 0.0001, `black metal without the lookup: ${message}`);
             expect(results.tintedWithoutLookup[0], message).toBeGreaterThan(0.05);
             expectClose(results.tintedWithoutLookup, results.tintedWithLookup, 0.002, `tinted metal: ${message}`);
+            expect(results.alphaFresnelGltf[0], message).toBeGreaterThan(0.01);
+            expectClose(results.alphaFresnelOpenPBR, results.alphaFresnelGltf, 0.002, `alpha Fresnel dielectric: ${message}`);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }

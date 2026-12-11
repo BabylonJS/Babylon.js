@@ -31,7 +31,12 @@
         // As with the BRDF lookup, each lobe takes its own F0 and F90, and the metal lobe is the weighted F82 one.
         // specularEnvironmentR90 is the F90 of the diffuse energy loss, which is 1 for the metal, not its edge tint.
         let metalEnvironmentReflectance: vec3f = vec3f(reflectivityOut.specularWeight) * getF82Specular(NdotV, clearcoatOut.conductorEnvironmentR0, reflectivityOut.conductorColorF90, reflectivityOut.roughness);
-        let dielectricEnvironmentReflectance: vec3f = getReflectanceFromAnalyticalBRDFLookup_Jones(NdotV, clearcoatOut.dielectricEnvironmentR0, reflectivityOut.dielectricColorF90, sqrt(microSurface));
+        var dielectricEnvironmentR90: vec3f = reflectivityOut.dielectricColorF90;
+        #ifdef ALPHAFRESNEL
+            // Alpha Fresnel scales the F90 of the analytical Fresnel, as pbrBlockReflectance0 does for the blended F90.
+            dielectricEnvironmentR90 *= reflectance90;
+        #endif
+        let dielectricEnvironmentReflectance: vec3f = getReflectanceFromAnalyticalBRDFLookup_Jones(NdotV, clearcoatOut.dielectricEnvironmentR0, dielectricEnvironmentR90, sqrt(microSurface));
         var colorSpecularEnvironmentReflectance: vec3f = mix(dielectricEnvironmentReflectance, metalEnvironmentReflectance, reflectivityOut.metallic);
     #else
         var colorSpecularEnvironmentReflectance: vec3f = getReflectanceFromAnalyticalBRDFLookup_Jones(NdotV, clearcoatOut.specularEnvironmentR0, specularEnvironmentR90, sqrt(microSurface));
