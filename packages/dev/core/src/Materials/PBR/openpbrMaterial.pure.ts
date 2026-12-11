@@ -51,7 +51,8 @@ import {
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
     AreLightsReady,
-    GetEffectLightSlotCount,
+    GetEffectLightSlots,
+    AreLightSlotsReady,
 } from "../materialHelper.functions";
 import { Constants } from "../../Engines/constants";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
@@ -2513,11 +2514,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         if (keptEffect) {
             // The kept effect was built for earlier defines, which may have had other light slots. Check the lights in its own
             // slots, which _bindsLightSlotsOf made sure get bound.
-            const lightSlotCount = GetEffectLightSlotCount(keptEffect);
-            if (lightSlotCount === 0 || !EffectHasDefine(keptEffect, "AREALIGHTUSED")) {
+            const lightSlots = GetEffectLightSlots(keptEffect);
+            if (lightSlots.length === 0 || !EffectHasDefine(keptEffect, "AREALIGHTUSED")) {
                 return true;
             }
-            return AreLightsReady(scene, mesh, lightSlotCount);
+            return AreLightSlotsReady(mesh, lightSlots);
         }
         if (!defines["AREALIGHTUSED"]) {
             return true;
@@ -2537,7 +2538,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _bindsLightSlotsOf(scene: Scene, mesh: AbstractMesh, effect: Effect): boolean {
         // As bindForSubMesh binds them
         const boundLightCount = scene.lightsEnabled && !this._disableLighting ? Math.min(mesh.lightSources.length, this._maxSimultaneousLights) : 0;
-        return GetEffectLightSlotCount(effect) <= boundLightCount;
+        // Shader fallbacks can leave gaps in the light slots, so the highest slot must be bound
+        const lightSlots = GetEffectLightSlots(effect);
+        return lightSlots.length === 0 || lightSlots[lightSlots.length - 1] < boundLightCount;
     }
 
     /**

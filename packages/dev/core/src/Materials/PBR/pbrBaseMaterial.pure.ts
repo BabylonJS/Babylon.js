@@ -70,7 +70,8 @@ import {
     AreLightsTexturesReady,
     AreLightsReady,
     EffectHasDefine,
-    GetEffectLightSlotCount,
+    GetEffectLightSlots,
+    AreLightSlotsReady,
 } from "../materialHelper.functions";
 import { _ShaderImportLoader } from "../../Misc/shaderImportLoader";
 import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrendering";
@@ -1095,15 +1096,15 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         if (keptEffect) {
             // The kept effect was built for earlier defines, which may have had other light slots, or been lit while the prepared
             // ones aren't. Check the lights in its own slots, which _bindsLightSlotsOf made sure get bound.
-            const lightSlotCount = GetEffectLightSlotCount(keptEffect);
+            const lightSlots = GetEffectLightSlots(keptEffect);
             if (
                 EffectHasDefine(keptEffect, "UNLIT") ||
-                lightSlotCount === 0 ||
+                lightSlots.length === 0 ||
                 !(EffectHasDefine(keptEffect, "AREALIGHTUSED") || /#define CLUSTLIGHT_BATCH [1-9]/.test(keptEffect.defines))
             ) {
                 return true;
             }
-            return AreLightsReady(scene, mesh, lightSlotCount);
+            return AreLightSlotsReady(mesh, lightSlots);
         }
         if (defines.UNLIT || !(defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"])) {
             return true;
@@ -1126,7 +1127,9 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         }
         // As bindForSubMesh binds them
         const boundLightCount = scene.lightsEnabled && !this._disableLighting ? Math.min(mesh.lightSources.length, this._maxSimultaneousLights) : 0;
-        return GetEffectLightSlotCount(effect) <= boundLightCount;
+        // Shader fallbacks can leave gaps in the light slots, so the highest slot must be bound
+        const lightSlots = GetEffectLightSlots(effect);
+        return lightSlots.length === 0 || lightSlots[lightSlots.length - 1] < boundLightCount;
     }
 
     /**

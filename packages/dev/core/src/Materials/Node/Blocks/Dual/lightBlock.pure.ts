@@ -263,12 +263,23 @@ export class LightBlock extends NodeMaterialBlock {
      * @returns true if ready
      */
     public override isReady(mesh: AbstractMesh, nodeMaterial: NodeMaterial, defines: NodeMaterialDefines) {
-        // A bound area light doesn't wait for its LTC textures: only the specular term samples them, and SPECULARTERM is only
-        // defined for the automatic lights (PrepareDefinesForLights), which the material checks.
         if (this.light && !this.light.areLightTexturesReady()) {
             return false;
         }
         return true;
+    }
+
+    /**
+     * @internal
+     * The material only checks the lights in its light slots, which may not hold the light bound to this block. Only the specular term
+     * samples the LTC textures of an area light, and the shader of a bound light never defines SPECULARTERM by itself (only
+     * PrepareDefinesForLights does, for the automatic lights). But shader hot swapping can keep drawing with an effect built for the
+     * automatic lights, which defines it, while the shader for the bound light compiles.
+     * @param effect the effect that draws the submesh
+     * @returns true if the bound light is ready for the effect
+     */
+    public override _isReadyToDrawWith(effect: Effect): boolean {
+        return !this.light || !effect.defines.includes("#define SPECULARTERM\n") || this.light._isReady();
     }
 
     /**

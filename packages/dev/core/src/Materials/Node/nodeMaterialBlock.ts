@@ -592,6 +592,18 @@ export class NodeMaterialBlock {
         return true;
     }
 
+    /**
+     * @internal
+     * Checks if the block is ready to draw with the effect its material selected for a submesh: the previous effect while shader hot
+     * swapping keeps it drawing, the current one otherwise. Called for the blocking blocks once isReady passed and the effect is selected.
+     * @param effect the effect that draws the submesh
+     * @returns true if the block is ready to draw with the effect
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _isReadyToDrawWith(effect: Effect): boolean {
+        return true;
+    }
+
     protected _linkConnectionTypes(inputIndex0: number, inputIndex1: number, looseCoupling = false) {
         if (looseCoupling) {
             this._inputs[inputIndex1]._acceptedConnectionPointType = this._inputs[inputIndex0];

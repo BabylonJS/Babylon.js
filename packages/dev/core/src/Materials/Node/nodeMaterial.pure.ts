@@ -1823,6 +1823,16 @@ export class NodeMaterial extends NodeMaterialBase {
             return false;
         }
 
+        // Check if the blocks are ready to draw with the selected effect, the previous one while shader hot swapping keeps it
+        const drawingEffect = subMesh.effect;
+        if (drawingEffect) {
+            for (const block of this._sharedData.blockingBlocks) {
+                if (!block._isReadyToDrawWith(drawingEffect)) {
+                    return false;
+                }
+            }
+        }
+
         if (!subMesh.effect || !subMesh.effect.isReady()) {
             return false;
         }

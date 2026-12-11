@@ -256,6 +256,66 @@ describe("Area light LTC textures", () => {
             scene.incrementRenderId();
             expect(isReady(material, plane)).toBe(false);
         });
+
+        /**
+         * Lights a plane with three lights, in light slots 0, 1 and 2 in creation order, and waits for its effect to compile.
+         * @param lastLight creates the light in slot 2
+         * @returns the material, the plane and the compiled effect
+         */
+        const createPlaneLitByThreeLightsAsync = async (lastLight: () => Light) => {
+            const first = new PointLight("first", new Vector3(0, 1, 0), scene);
+            first.renderPriority = 2;
+            const second = new PointLight("second", new Vector3(0, -1, 0), scene);
+            second.renderPriority = 1;
+            const third = lastLight();
+            const material = createMaterial(scene);
+            material.maxSimultaneousLights = 3;
+            const plane = CreatePlane("plane", {}, scene);
+            plane.material = material;
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                isReady(material, plane);
+                return !!plane.subMeshes[0].effect?.isReady();
+            }, "the three-light effect is compiled");
+            expect(plane.lightSources).toEqual([first, second, third]);
+            const effect = plane.subMeshes[0].effect!;
+            // Drop the middle light slot, as the shader fallback HandleFallbacksForShadows adds for LIGHT1 does.
+            expect(effect.defines).toContain("#define LIGHT1\n");
+            effect.defines = effect.defines.replace("#define LIGHT1\n", "");
+            return { material, plane, effect };
+        };
+
+        it("checks the light past a slot that a shader fallback dropped from the kept effect", async () => {
+            const { material, plane, effect } = await createPlaneLitByThreeLightsAsync(() => new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene));
+            expect(effect.defines).toContain("#define AREALIGHT2\n");
+
+            // Raising the cap changes the defines but keeps all three slots bound, so shader hot swapping keeps the effect.
+            const heldEffects = holdEffectsOtherThan(effect);
+            material.maxSimultaneousLights = 4;
+            for (let check = 0; check < 5; check++) {
+                scene.incrementRenderId();
+                // The area light in slot 2 still has no table.
+                expect(isReady(material, plane)).toBe(false);
+                expect(plane.subMeshes[0].effect).toBe(effect);
+            }
+            heldEffects.mockRestore();
+        });
+
+        it("doesn't keep drawing with an effect whose last light slot is no longer bound, after a shader fallback dropped a slot before it", async () => {
+            const { material, plane, effect } = await createPlaneLitByThreeLightsAsync(() => new PointLight("third", new Vector3(1, 0, 0), scene));
+            scene.incrementRenderId();
+            expect(isReady(material, plane)).toBe(true);
+
+            const heldEffects = holdEffectsOtherThan(effect);
+            material.maxSimultaneousLights = 2;
+            for (let check = 0; check < 5; check++) {
+                scene.incrementRenderId();
+                // The effect still has slot 2, which only two bound lights would leave unbound.
+                expect(isReady(material, plane)).toBe(false);
+                expect(plane.subMeshes[0].effect).not.toBe(effect);
+            }
+            heldEffects.mockRestore();
+        });
     });
 
     /**
@@ -396,6 +456,49 @@ describe("Area light LTC textures", () => {
             areLightTexturesReady.mockReturnValue(true);
             await waitForAsync(() => isReady(material, plane), "the material is ready");
         });
+
+        it.each(["specular", "pbr"] as const)(
+            "waits for a newly bound area light while shader hot swapping keeps the automatic-light effect, which samples its table (%s output)",
+            async (lighting) => {
+                // The area light is in the mesh's lights, so the automatic-light shader defines SPECULARTERM and samples the table.
+                const areaLight = new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+                const material = await createLitNodeMaterialAsync({ lighting });
+                const plane = CreatePlane("plane", {}, scene);
+                plane.material = material;
+                await waitForAsync(() => {
+                    expect(isReady(material, plane)).toBe(false);
+                    return !!plane.subMeshes[0].effect?.isReady();
+                }, "the automatic-light effect is compiled");
+                const automaticLightEffect = plane.subMeshes[0].effect!;
+                expect(automaticLightEffect.defines).toContain("#define AREALIGHT0\n");
+                expect(automaticLightEffect.defines).toContain("#define SPECULARTERM\n");
+
+                // Turn off the mesh's lights, so the material no longer checks them, and bind the area light to the block instead.
+                scene.lightsEnabled = false;
+                const block = material.getBlockByName("lighting") as LightBlock | PBRMetallicRoughnessBlock;
+                block.light = areaLight;
+                const built = new Promise<void>((resolve) => material.onBuildObservable.addOnce(() => resolve()));
+                material.build();
+                await built;
+
+                // Hold back the compilation of the bound-light effect: shader hot swapping keeps the automatic-light one drawing.
+                const heldEffects = holdEffectsOtherThan(automaticLightEffect);
+                for (let check = 0; check < 5; check++) {
+                    scene.incrementRenderId();
+                    expect(isReady(material, plane)).toBe(false);
+                    expect(plane.subMeshes[0].effect).toBe(automaticLightEffect);
+                }
+
+                // The bound-light effect doesn't define SPECULARTERM, so once it compiles the material is ready without the table.
+                heldEffects.mockRestore();
+                await waitForAsync(() => {
+                    scene.incrementRenderId();
+                    return isReady(material, plane);
+                }, "the material is ready with the bound-light effect");
+                expect(plane.subMeshes[0].effect).not.toBe(automaticLightEffect);
+                expect(plane.subMeshes[0].effect!.defines).not.toContain("#define SPECULARTERM\n");
+            }
+        );
     });
 
     describe("lifetime", () => {

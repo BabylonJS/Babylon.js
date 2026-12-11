@@ -1459,20 +1459,47 @@ export function EffectHasDefine(effect: Nullable<Effect>, define: string): boole
     return hasDefine;
 }
 
+// For each effect, its light slots and the defines they were read from: a shader fallback changes the defines of an effect
+const EffectLightSlotsCache = /*#__PURE__*/ new WeakMap<Effect, { defines: string; slots: number[] }>();
+
 /**
  * @internal
- * Counts the light slots an effect was compiled with, as {@link PrepareDefinesForLights} fills them (LIGHT0, LIGHT1...). While shader
- * hot swapping keeps the previous effect of a material drawing, its light slots can differ from those of the defines prepared for its
- * replacement.
+ * Lists the light slots an effect is compiled with (LIGHT0, LIGHT1...), in increasing order. While shader hot swapping keeps the
+ * previous effect of a material drawing, its light slots can differ from those of the defines prepared for its replacement. They
+ * aren't always contiguous either: the shader fallbacks of HandleFallbacksForShadows remove LIGHT1 before LIGHT2.
  * @param effect the effect
- * @returns the number of light slots of the effect
+ * @returns the indices of the light slots of the effect
  */
-export function GetEffectLightSlotCount(effect: Effect): number {
-    let count = 0;
-    while (EffectHasDefine(effect, "LIGHT" + count)) {
-        count++;
+export function GetEffectLightSlots(effect: Effect): readonly number[] {
+    const defines = effect.defines;
+    let cached = EffectLightSlotsCache.get(effect);
+    if (!cached || cached.defines !== defines) {
+        const slots: number[] = [];
+        for (const match of defines.matchAll(/#define LIGHT(\d+)\n/g)) {
+            slots.push(Number(match[1]));
+        }
+        slots.sort((a, b) => a - b);
+        cached = { defines, slots };
+        EffectLightSlotsCache.set(effect, cached);
     }
-    return count;
+    return cached.slots;
+}
+
+/**
+ * @internal
+ * Checks whether the lights of a mesh in some of its light slots are ready, such as the LTC textures of area lights.
+ * @param mesh the mesh
+ * @param slots the indices of the light slots, such as those of an effect (see GetEffectLightSlots)
+ * @returns true if the lights in the slots are ready
+ */
+export function AreLightSlotsReady(mesh: AbstractMesh, slots: readonly number[]): boolean {
+    const lights = mesh.lightSources;
+    for (const slot of slots) {
+        if (slot < lights.length && !lights[slot]._isReady()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
