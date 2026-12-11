@@ -101,7 +101,9 @@ describe("Playground next workspace actions", () => {
         Disposers.push(() => service.dispose());
         service.setFileContent("index.js", "first edit");
         const save = actions.saveAsync();
-        expect(writeV3).toHaveBeenCalledWith(expect.objectContaining({ files: { "index.js": "first edit" } }), expect.objectContaining({ name: "" }), undefined);
+        await vi.waitFor(() =>
+            expect(writeV3).toHaveBeenCalledWith(expect.objectContaining({ files: { "index.js": "first edit" } }), expect.objectContaining({ name: "" }), undefined)
+        );
         service.setFileContent("index.js", "later edit");
         pending.resolve({ id: "SAVED", revision: "2" });
         await save;

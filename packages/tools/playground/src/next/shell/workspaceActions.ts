@@ -1,8 +1,9 @@
 import { Observable } from "core/Misc/observable";
 import { type IToastService } from "shared-ui-components/modularTool/services/toastService";
 
+import { type DeepReadonly, type IPlaygroundDocument, type IResolutionSnapshot } from "../contracts/document";
 import { type RunState } from "../contracts/runner";
-import { type IDocumentService, type IResolverService, type IRunService } from "../contracts/services";
+import { type IDocumentService, type IResolverService, type IRunService, type ResolveSaveSnapshot } from "../contracts/services";
 
 export type WorkspaceActions = ReturnType<typeof MakeWorkspaceActions>;
 export type WorkspaceAvailability = {
@@ -35,6 +36,8 @@ export function MakeWorkspaceActions(
     let activeRun: AbortController | undefined;
     let runStateOverride: Extract<RunState, "preparing" | "failed"> | undefined;
     let frameworkVersion: string | undefined;
+    let lastResolution: { document: DeepReadonly<IPlaygroundDocument>; resolution: IResolutionSnapshot } | undefined;
+    let saveNavigation: { changed: boolean } | undefined;
     let isSaving = false;
     let isLoading = false;
     let isStopping = false;
@@ -102,21 +105,39 @@ export function MakeWorkspaceActions(
         if (!actions.canSave) {
             return;
         }
+        const startUrl = ownerWindow?.location.href;
+        const navigation = { changed: false };
+        saveNavigation = navigation;
+        const leftSaveEntry = () => navigation.changed || ownerWindow?.location.href !== startUrl;
+        const resolveSnapshotAsync: ResolveSaveSnapshot = async (document, signal) =>
+            lastResolution?.document === document ? lastResolution.resolution : (await resolverService.createSnapshotAsync(document, signal)).resolution;
         isSaving = true;
         onChanged.notifyObservers();
         try {
-            if (saveAs || (documentService.origin.kind === "snippet" && documentService.origin.legacyFormat)) {
-                await documentService.forkAsync();
-            } else {
-                await documentService.saveAsync();
-            }
+            const result = await (saveAs || (documentService.origin.kind === "snippet" && documentService.origin.legacyFormat)
+                ? documentService.forkAsync(resolveSnapshotAsync)
+                : documentService.saveAsync(resolveSnapshotAsync));
             if (!disposed) {
-                updateHash();
+                if (leftSaveEntry()) {
+                    toastService.showToast(`Snippet saved as ${result.id}#${result.revision}.`, { intent: "success" });
+                } else {
+                    updateHash();
+                }
             }
         } catch (error) {
             reportError("Could not save the snippet", error);
         } finally {
             isSaving = false;
+            if (!disposed && ownerWindow && leftSaveEntry() && ownerWindow.location.hash !== snippetHash()) {
+                // Replay the latest destination without rewriting its history entry.
+                let destination: string;
+                do {
+                    destination = ownerWindow.location.hash;
+                    // eslint-disable-next-line no-await-in-loop -- Later traversals supersede the destination after its load settles.
+                    await restoreHistoryAsync(destination);
+                } while (!disposed && ownerWindow.location.hash !== destination);
+            }
+            saveNavigation = undefined;
             onChanged.notifyObservers();
         }
     };
@@ -134,7 +155,7 @@ export function MakeWorkspaceActions(
             return isSaving;
         },
         get canChangeDocument() {
-            return !disposed && !isSaving && !isLoading && !isStopping;
+            return !disposed && !saveNavigation && !isLoading && !isStopping;
         },
         get canSave() {
             return availability.save && actions.canChangeDocument;
@@ -165,10 +186,12 @@ export function MakeWorkspaceActions(
                 runStateOverride = "preparing";
                 frameworkVersion = undefined;
                 onChanged.notifyObservers();
-                const snapshot = await resolverService.createSnapshotAsync(documentService.document, request.signal);
+                const document = documentService.document;
+                const snapshot = await resolverService.createSnapshotAsync(document, request.signal);
                 if (request.signal.aborted) {
                     return;
                 }
+                lastResolution = { document, resolution: snapshot.resolution };
                 frameworkVersion = snapshot.framework.version ?? snapshot.resolution.dependencies["@babylonjs/core"]?.version;
                 runStateOverride = undefined;
                 const running = runService.runAsync(snapshot);
@@ -206,8 +229,8 @@ export function MakeWorkspaceActions(
         },
         saveAsync: async () => await persistAsync(false),
         saveAsAsync: async () => await persistAsync(true),
-        openSnippetAsync: async (reference: string, discardUnpersisted = false) => {
-            if (!actions.canChangeDocument) {
+        openSnippetAsync: async (reference: string, discardUnpersisted = false, preserveHistory = false) => {
+            if (disposed || isSaving || isLoading || isStopping || (!preserveHistory && saveNavigation)) {
                 return;
             }
             isLoading = true;
@@ -224,7 +247,9 @@ export function MakeWorkspaceActions(
                 if (generation !== documentService.documentGeneration) {
                     runStateOverride = undefined;
                     frameworkVersion = undefined;
-                    updateHash();
+                    if (!preserveHistory) {
+                        updateHash();
+                    }
                 } else {
                     toastService.showToast("The snippet changed while loading. Choose Open again to continue.", { intent: "warning" });
                 }
@@ -277,10 +302,28 @@ export function MakeWorkspaceActions(
             disposed = true;
             ownerDocument.removeEventListener("keydown", onKeyDown, true);
             ownerWindow?.removeEventListener("hashchange", onHashChange);
+            ownerWindow?.removeEventListener("popstate", onPopState);
             activeRun?.abort();
             activeRun = undefined;
             onChanged.clear();
         },
+    };
+
+    const restoreHistoryAsync = async (hash: string) => {
+        if (hash) {
+            await actions.openSnippetAsync(hash, false, true);
+        } else if (documentService.origin.kind === "snippet") {
+            try {
+                if (actions.canStop && !(await stopBeforeReplacingAsync("Open"))) {
+                    return;
+                }
+                documentService.newDocument(documentService.document.runtime, { keepSnippetDraft: true });
+                runStateOverride = undefined;
+                frameworkVersion = undefined;
+            } catch (error) {
+                reportError("Could not restore the workspace", error);
+            }
+        }
     };
 
     const openFromHashAsync = async (hash: string, initial = false) => {
@@ -291,6 +334,9 @@ export function MakeWorkspaceActions(
     };
 
     const onHashChange = () => {
+        if (saveNavigation) {
+            return;
+        }
         const hash = ownerWindow?.location.hash;
         if (hash === "") {
             updateHash();
@@ -304,6 +350,12 @@ export function MakeWorkspaceActions(
             } else {
                 void openFromHashAsync(hash);
             }
+        }
+    };
+
+    const onPopState = () => {
+        if (saveNavigation) {
+            saveNavigation.changed = true;
         }
     };
 
@@ -325,6 +377,7 @@ export function MakeWorkspaceActions(
     ownerDocument.addEventListener("keydown", onKeyDown, true);
     if (ownerWindow) {
         ownerWindow.addEventListener("hashchange", onHashChange);
+        ownerWindow.addEventListener("popstate", onPopState);
         if (ownerWindow.location.hash) {
             void openFromHashAsync(ownerWindow.location.hash, true);
         }
