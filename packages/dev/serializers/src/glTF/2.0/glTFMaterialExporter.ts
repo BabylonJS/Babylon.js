@@ -113,9 +113,9 @@ function ForgetOnFailure(images: { [key: string]: Promise<Nullable<number>> }, k
 }
 
 /**
- * The first failure of a request for an image file, which a later lookup requests again (see GLTFMaterialExporter._imageFileRequests).
+ * The failure of a lookup to request an image file that stays unreachable (see GLTFMaterialExporter._imageFileRequests).
  */
-class RetryableImageFileError extends Error {}
+class UnreachableImageFileError extends Error {}
 
 /**
  * Computes the metallic factor from specular glossiness values.
@@ -268,22 +268,26 @@ export class GLTFMaterialExporter {
     // are loaded only once, and so that the internal textures loaded from one image source write the bytes a check
     // looked up for any of them. A lookup that found bytes is dropped once they are taken to write its image, so that the
     // bytes are not kept for the rest of the export, while a lookup that found none is kept for its URL, so that neither
-    // path loads the file again. A lookup whose request for the file failed for the first time found nothing it can keep, so
-    // it is dropped, and a later lookup requests the file again (see _imageFileRequests).
+    // path loads the file again. A lookup that failed to get the bytes for the first time found nothing it can keep, so it
+    // is dropped, and a later lookup tries again, once, unless the file stays unreachable (see _imageFileRequests).
     private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }> | undefined>>();
 
-    // The requests for image files that lookups make, by URL, which the lookups of every requested MIME type share, each
-    // checking the bytes against its own type. A request is kept while it is pending, so that lookups share it. A request that
-    // fails for the first time is dropped, so that a later lookup requests the file again, once, while a request that fails
-    // again is kept, so that a file that stays unreachable is not requested again for each texture that uses it.
+    // The keys of the lookups that failed to get the bytes and were dropped (see _cachedImageLookups)
+    private _failedImageLookups = new Set<string>();
+
+    // The pending requests for image files that lookups make, by URL, which the lookups of every requested MIME type share,
+    // each checking the bytes against its own type. A request that fails for the first time is dropped, so that a later
+    // lookup requests the file again, once. A file whose request fails again is marked as unreachable, so that it is not
+    // requested again for each texture that uses it, and the failed request, which holds the response, is not kept.
     private _imageFileRequests = new Map<string, Promise<ArrayBuffer>>();
 
-    // The URLs of the image files whose request failed once (see _imageFileRequests)
-    private _failedImageFiles = new Set<string>();
+    // The URLs of the image files whose request failed once, by whether it failed again, which makes them unreachable
+    // (see _imageFileRequests)
+    private _failedImageFiles = new Map<string, boolean>();
 
     // The images that were to be written from the bytes a texture was loaded from (see _internalTextureToImage), but whose
-    // request for the file failed for the first time. The exports waiting for one read the texture back, while a later export
-    // ignores it and requests the file again (see _getEncodedImage).
+    // lookup failed to get them for the first time. The exports waiting for one read the texture back, while a later export
+    // ignores it and looks the bytes up again (see _getEncodedImage).
     private _retryableEncodedImages = new WeakSet<Promise<Nullable<number>>>();
 
     // The image a check approved for each texture (see _canWriteImageWithoutReadbackAsync): its internal texture and
@@ -318,7 +322,7 @@ export class GLTFMaterialExporter {
 
     // Cached image files of textures, which the export as stored can write, keyed alike and by the URL of the internal texture,
     // or null for a texture that has none.
-    // A file is kept only until it is exported, and a request for it that failed is kept only once it fails again (see
+    // A file is kept only until it is exported, and a lookup of it that failed is kept only once it fails again (see
     // _cachedImageLookups).
     private _cachedImageFiles = new Map<string, Promise<Nullable<Blob>>>();
 
@@ -1669,8 +1673,8 @@ export class GLTFMaterialExporter {
                 let file: Promise<Nullable<Blob>> | undefined = undefined;
                 file = (async () => {
                     const cache = await cachePromise;
-                    // A request that failed for the first time is not kept as a file the texture does not have, so that a later
-                    // export requests it again
+                    // A lookup that failed for the first time is not kept as a file the texture does not have, so that a later
+                    // export looks it up again
                     if (cache === undefined && this._cachedImageFiles.get(fileKey) === file) {
                         this._cachedImageFiles.delete(fileKey);
                     }
@@ -1797,14 +1801,14 @@ export class GLTFMaterialExporter {
     /**
      * Gets the image bytes a texture was loaded from, when the exporter writes them as they are rather than reading
      * the texture back: bytes of a type glTF supports, and of the type the texture asks for, if it asks for one.
-     * The lookup is kept until it is taken, or for its URL when it finds none, unless its request for the file fails for the
-     * first time (see _cachedImageLookups).
+     * The lookup is kept until it is taken, or for its URL when it finds none, unless it fails to get the bytes for the first
+     * time (see _cachedImageLookups).
      * @param babylonTexture The texture
      * @param internalTexture The internal texture of the texture whose image bytes to look up
      * @param requestedMimeType The MIME type the texture asks for, or "none"
      * @param take Whether the caller takes the lookup, which drops it if it found bytes
-     * @returns The bytes and their MIME type, or null when the exporter reads the texture back, or undefined when the request for
-     * the file failed for the first time, which the exporter also reads the texture back for, but which a later lookup requests again
+     * @returns The bytes and their MIME type, or null when the exporter reads the texture back, or undefined when the lookup failed
+     * to get the bytes for the first time, which the exporter also reads the texture back for, but which a later lookup tries again
      */
     private async _lookUpCachedImageAsync(
         babylonTexture: BaseTexture,
@@ -1821,11 +1825,12 @@ export class GLTFMaterialExporter {
                 try {
                     cache = await GetCachedImageAsync(babylonTexture, internalTexture, true, async (url) => await this._requestImageFileAsync(url));
                 } catch (error) {
-                    // A request that failed for the first time does not show that the texture has no bytes to write, so a later
-                    // lookup requests the file again (see _imageFileRequests)
-                    if (!(error instanceof RetryableImageFileError)) {
+                    // A failure to get the bytes does not show that the texture has none to write, so a later lookup tries
+                    // again, once, unless the file stays unreachable (see _imageFileRequests)
+                    if (error instanceof UnreachableImageFileError || this._failedImageLookups.has(key)) {
                         return null;
                     }
+                    this._failedImageLookups.add(key);
                     if (this._cachedImageLookups.get(key) === created) {
                         this._cachedImageLookups.delete(key);
                     }
@@ -1855,9 +1860,12 @@ export class GLTFMaterialExporter {
      * Requests an image file for a lookup, sharing the request with the lookups of every requested MIME type (see
      * _imageFileRequests).
      * @param url The URL of the file
-     * @returns The bytes of the file. Rejects with a RetryableImageFileError when the request fails for the first time.
+     * @returns The bytes of the file. Rejects with an UnreachableImageFileError when the file stays unreachable.
      */
     private async _requestImageFileAsync(url: string): Promise<ArrayBuffer> {
+        if (this._failedImageFiles.get(url)) {
+            throw new UnreachableImageFileError(`Image file ${url} is unreachable`);
+        }
         let request = this._imageFileRequests.get(url);
         if (!request) {
             const retry = this._failedImageFiles.has(url);
@@ -1869,15 +1877,12 @@ export class GLTFMaterialExporter {
                     return data;
                 },
                 (error) => {
-                    // A request that fails again is kept
-                    if (retry) {
-                        throw error;
-                    }
-                    this._failedImageFiles.add(url);
                     if (this._imageFileRequests.get(url) === created) {
                         this._imageFileRequests.delete(url);
                     }
-                    throw new RetryableImageFileError(`Failed to load image file ${url}`);
+                    // A request that fails again marks the file as unreachable, without keeping the error, which holds the response
+                    this._failedImageFiles.set(url, retry);
+                    throw retry ? new UnreachableImageFileError(`Image file ${url} is unreachable`) : error;
                 }
             );
             request = created;
@@ -1915,8 +1920,8 @@ export class GLTFMaterialExporter {
             created = (async () => {
                 const cache = await this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType, true);
                 if (cache === undefined) {
-                    // A request for the file that failed for the first time does not show that the texture has no bytes to write,
-                    // so a later export requests it again
+                    // A lookup that failed to get the bytes for the first time does not show that the texture has none to write,
+                    // so a later export looks them up again
                     this._retryableEncodedImages.add(created!);
                     return null;
                 }
@@ -2059,7 +2064,7 @@ export class GLTFMaterialExporter {
      * @param internalTexture The internal texture
      * @param requestedMimeType The MIME type the texture asks for, or "none"
      * @returns The index of the image, or null when the bytes cannot be written as they are, or undefined when none is, or
-     * when the request for the file failed for the first time (see _retryableEncodedImages)
+     * when its lookup failed to get the bytes for the first time (see _retryableEncodedImages)
      */
     private _getEncodedImage(internalTexture: InternalTexture, requestedMimeType: string): Promise<Nullable<number>> | undefined {
         const image = this._internalTextureToImage[internalTexture.uniqueId]?.[requestedMimeType];
