@@ -1,4 +1,12 @@
-import { FetchSnippet, ParseBabylonLiteSnippetResponse, ParsePlaygroundSourceResponse, ParsePlaygroundDocumentResponse, type ISnippetServerResponse } from "@tools/snippet-loader";
+import {
+    BuildPlaygroundDocumentEnvelope,
+    DEFAULT_SNIPPET_URL,
+    FetchSnippet,
+    ParseBabylonLiteSnippetResponse,
+    ParsePlaygroundSourceResponse,
+    ParsePlaygroundDocumentResponse,
+    type ISnippetServerResponse,
+} from "@tools/snippet-loader";
 import { type IDisposable } from "core/index";
 import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
@@ -14,7 +22,7 @@ import {
     DocumentFormatVersion,
     ExecutionContractVersion,
 } from "../contracts/document";
-import { type IDocumentService, type ISaveResult, DocumentServiceIdentity } from "../contracts/services";
+import { type IDocumentService, type ISaveResult, type ResolveSaveSnapshot, DocumentServiceIdentity } from "../contracts/services";
 import { ReadDraft, WriteDraft, GetDraftKey, type DraftStorage } from "./drafts";
 import { CreateDefaultDocument } from "./templates";
 
@@ -23,8 +31,68 @@ interface IDocumentServiceOptions {
     ownerWindow?: Window;
     reportError?: (error: unknown) => void;
     fetchSnippet?: (id: string) => Promise<ISnippetServerResponse>;
-    // No writer is installed in production until V3 readers have shipped.
     writeV3?: (document: DeepReadonly<IPlaygroundDocument>, metadata: Readonly<IDocumentMetadata>, id?: string) => Promise<ISaveResult>;
+}
+
+async function WriteDocumentAsync(document: DeepReadonly<IPlaygroundDocument>, metadata: Readonly<IDocumentMetadata>, id?: string): Promise<ISaveResult> {
+    const url = id ? `${DEFAULT_SNIPPET_URL}/${encodeURIComponent(id)}` : DEFAULT_SNIPPET_URL;
+    const body = JSON.stringify(BuildPlaygroundDocumentEnvelope(document, metadata));
+    const signal = AbortSignal.timeout(15000);
+    let result: unknown;
+    try {
+        const response = await fetch(url, {
+            method: "POST",
+            headers: new Headers([["Content-Type", "application/json"]]),
+            body,
+            signal,
+        });
+        if (!response.ok) {
+            throw new Error(`The snippet server rejected the save (HTTP ${response.status}).`);
+        }
+        result = await response.json();
+        signal.throwIfAborted();
+    } catch (error) {
+        if (signal.aborted) {
+            throw new Error("The save timed out. The remote outcome is unknown; your edits have been kept.", { cause: error });
+        }
+        throw error;
+    }
+
+    if (!result || typeof result !== "object" || !("id" in result) || typeof result.id !== "string" || !/^[A-Za-z0-9]+$/.test(result.id)) {
+        throw new Error("The snippet server did not return a valid snippet ID.");
+    }
+    const version = "version" in result ? result.version : undefined;
+    const revision = version == null && !id ? "0" : typeof version === "string" || typeof version === "number" ? String(version) : "";
+    if (!/^\d+$/.test(revision) || (id && (result.id !== id || Number(revision) === 0))) {
+        throw new Error("The snippet server did not return a valid revision.");
+    }
+    return { id: result.id, revision };
+}
+
+function NormalizeLegacyPath(path: string): string {
+    return path
+        .split("/")
+        .filter((segment) => segment !== ".")
+        .join("/");
+}
+
+function NormalizeLegacyFiles(files: IPlaygroundDocument["files"]): { files: IPlaygroundDocument["files"] } | { collision: string } {
+    const normalized = new Map<string, [string, string]>();
+    let changed = false;
+    for (const [path, content] of Object.entries(files)) {
+        const target = NormalizeLegacyPath(path);
+        const previous = normalized.get(target);
+        if (previous) {
+            return { collision: `Cannot convert legacy file paths '${previous[0]}' and '${path}': both become '${target}'.` };
+        }
+        changed ||= target !== path;
+        normalized.set(target, [path, content]);
+    }
+    return { files: changed ? Object.fromEntries([...normalized].map(([target, [, content]]) => [target, content])) : files };
+}
+
+function WithNormalizedPaths(document: IPlaygroundDocument, files: IPlaygroundDocument["files"]): IPlaygroundDocument {
+    return files === document.files ? document : { ...document, entry: NormalizeLegacyPath(document.entry), files };
 }
 
 function NewMetadata(): IDocumentMetadata {
@@ -210,7 +278,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         onChanged.notifyObservers();
     };
 
-    const persistAsync = async (fork: boolean): Promise<ISaveResult> => {
+    const persistAsync = async (fork: boolean, resolveSnapshot?: ResolveSaveSnapshot): Promise<ISaveResult> => {
         if (!writeV3) {
             throw new Error("Saving from the Playground preview is not enabled. Edits are kept as a local draft.");
         }
@@ -224,15 +292,51 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         }
         const savedGeneration = generation;
         const savedKey = currentDraftKey();
-        const savedDocument = document;
-        const savedMetadata = metadata;
         saving = true;
         try {
-            const result = await writeV3(savedDocument, savedMetadata, fork ? undefined : snippet?.id);
+            if (snippet?.legacyFormat) {
+                const normalized = NormalizeLegacyFiles(document.files);
+                if ("collision" in normalized) {
+                    throw new Error(normalized.collision);
+                }
+                if (normalized.files !== document.files) {
+                    const baseline = baselineFiles && NormalizeLegacyFiles(baselineFiles);
+                    document = WithNormalizedPaths(document, normalized.files);
+                    setBaseline(baseline && "files" in baseline ? baseline.files : baselineFiles, baselineMetadata);
+                    persistedEditVersion = undefined;
+                    flushDraft();
+                    onChanged.notifyObservers();
+                }
+            }
+            const savedDocument = document;
+            const savedMetadata = metadata;
+            let resolution = savedDocument.resolution;
+            if (resolveSnapshot) {
+                try {
+                    resolution = await resolveSnapshot(savedDocument, AbortSignal.timeout(10000));
+                } catch (error) {
+                    if (snippet?.legacyFormat) {
+                        throw new Error("This legacy snippet cannot run in Next and was not converted. Use the Classic link to open the original saved revision.", {
+                            cause: error,
+                        });
+                    }
+                    if (savedDocument.runtime !== "classic") {
+                        throw error;
+                    }
+                    // A Classic draft can still be saved as source when its code does not compile.
+                    resolution = undefined;
+                }
+            }
+            const published = resolution === savedDocument.resolution ? savedDocument : { ...savedDocument, resolution };
+            const result = await writeV3(published, savedMetadata, fork ? undefined : snippet?.id);
             if (!disposed && generation === savedGeneration) {
                 const savedDraftValue = knownDraftValue;
                 // eslint-disable-next-line require-atomic-updates -- The generation guard excludes document replacements.
                 origin = { kind: "snippet", id: result.id, revision: result.revision, legacyFormat: false };
+                if (document.resolution !== resolution) {
+                    // eslint-disable-next-line require-atomic-updates -- Keep source edits made while resolving or saving.
+                    document = { ...document, resolution };
+                }
                 const draftKeyChanged = savedKey !== currentDraftKey();
                 if (draftKeyChanged) {
                     knownDraftValue = undefined;
@@ -271,14 +375,17 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         onChanged,
         flushDraft,
         newDocument(runtime, options) {
-            if (isDirty() && !options?.discardUnsavedChanges) {
+            const keepSnippetDraft = options?.keepSnippetDraft && origin.kind === "snippet";
+            if (isDirty() && !options?.discardUnsavedChanges && !(keepSnippetDraft && flushDraft())) {
                 throw new Error("Confirm before discarding the current edits.");
             }
             cancelDraftWrite();
             generation++;
             loadRequest++;
             const wasSnippet = origin.kind === "snippet";
-            removeKnownDraft(currentDraftKey(), knownDraftValue);
+            if (!keepSnippetDraft) {
+                removeKnownDraft(currentDraftKey(), knownDraftValue);
+            }
             knownDraftValue = undefined;
             document = CreateDefaultDocument(runtime);
             metadata = NewMetadata();
@@ -332,7 +439,16 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             generation++;
             ({ document, metadata } = loaded);
             origin = { kind: "snippet", id, revision, legacyFormat: snippet?.legacyFormat ?? loaded.legacyFormat };
-            setBaseline(snippet?.document.files, snippet?.metadata ?? NewMetadata());
+            let loadedBaseline = snippet?.document.files;
+            if (origin.legacyFormat) {
+                const normalized = NormalizeLegacyFiles(document.files);
+                const normalizedBaseline = loadedBaseline && NormalizeLegacyFiles(loadedBaseline);
+                if ("files" in normalized && (!normalizedBaseline || "files" in normalizedBaseline)) {
+                    document = WithNormalizedPaths(document, normalized.files);
+                    loadedBaseline = snippet?.document === loaded.document ? document.files : normalizedBaseline?.files;
+                }
+            }
+            setBaseline(loadedBaseline, snippet?.metadata ?? NewMetadata());
             knownDraftValue = draft?.value;
             if (draft && !isDirty()) {
                 persistedEditVersion = undefined;
@@ -361,8 +477,8 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             metadata = next;
             markEdited();
         },
-        saveAsync: async () => await persistAsync(false),
-        forkAsync: async () => await persistAsync(true),
+        saveAsync: async (resolveSnapshot) => await persistAsync(false, resolveSnapshot),
+        forkAsync: async (resolveSnapshot) => await persistAsync(true, resolveSnapshot),
         dispose() {
             ownerWindow?.removeEventListener("pagehide", flushDraft);
             if (persistedEditVersion !== editVersion) {
@@ -381,12 +497,12 @@ export const DocumentServiceDefinition: ServiceDefinition<[IDocumentService], [I
     produces: [DocumentServiceIdentity],
     consumes: [ToastServiceIdentity],
     /**
-     * Restores local drafts without installing a remote writer.
+     * Restores local drafts and installs the V3 writer for Playground Next.
      * @param toastService Reports storage failures.
      * @returns The preview document service.
      */
     factory: (toastService) => {
         const reportError = (error: unknown) => toastService.showToast(error instanceof Error ? error.message : String(error), { intent: "error" });
-        return CreateDocumentService({ getStorage: () => window.localStorage, ownerWindow: window, reportError });
+        return CreateDocumentService({ getStorage: () => window.localStorage, ownerWindow: window, reportError, writeV3: WriteDocumentAsync });
     },
 };

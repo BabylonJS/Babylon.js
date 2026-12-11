@@ -3,7 +3,15 @@ import { type ComponentType } from "react";
 import { type IReadonlyObservable } from "core/index";
 import { type IService } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 
-import { type DeepReadonly, type DocumentOrigin, type EffectiveBackend, type IDocumentMetadata, type IPlaygroundDocument, type RuntimeProfile } from "./document";
+import {
+    type DeepReadonly,
+    type DocumentOrigin,
+    type EffectiveBackend,
+    type IDocumentMetadata,
+    type IPlaygroundDocument,
+    type IResolutionSnapshot,
+    type RuntimeProfile,
+} from "./document";
 import { type ConsoleLevel, type IExecutionSnapshot, type IRunError, type RunState } from "./runner";
 
 /**
@@ -25,6 +33,9 @@ export interface ISaveResult {
     revision: string;
 }
 
+/** Resolves the exact source being saved, without starting a preview. */
+export type ResolveSaveSnapshot = (document: DeepReadonly<IPlaygroundDocument>, signal: AbortSignal) => Promise<IResolutionSnapshot>;
+
 /** Owns the current document, its origin, dirty state, local drafts, and snippet load/save. */
 export interface IDocumentService extends IService<typeof DocumentServiceIdentity> {
     /** The current document. Deeply read-only; change it through the service operations. */
@@ -40,8 +51,8 @@ export interface IDocumentService extends IService<typeof DocumentServiceIdentit
     /** Fires after any change to the document, metadata, origin, or dirty state. */
     readonly onChanged: IReadonlyObservable<void>;
 
-    /** Starts a new document or resumes the workspace draft. Dirty edits require explicit discard. */
-    newDocument(runtime: RuntimeProfile, options?: { discardUnsavedChanges?: boolean }): void;
+    /** Starts a document or resumes the workspace draft. History navigation may keep the outgoing snippet draft instead of discarding it. */
+    newDocument(runtime: RuntimeProfile, options?: { discardUnsavedChanges?: boolean; keepSnippetDraft?: boolean }): void;
     /** Synchronously writes any pending draft. Returns true only when the latest edits are in local storage. If absent, edits are not recoverable. */
     flushDraft?(): boolean;
     /** Loads a snippet (`"ID"` or `"ID#revision"`). Rejects if current edits cannot be kept, unless the user explicitly chose to discard them. */
@@ -51,9 +62,9 @@ export interface IDocumentService extends IService<typeof DocumentServiceIdentit
     /** Updates metadata. */
     setMetadata(metadata: Partial<IDocumentMetadata>): void;
     /** Saves a new revision of the current snippet (or a new snippet when unsaved). */
-    saveAsync(): Promise<ISaveResult>;
+    saveAsync(resolveSnapshot?: ResolveSaveSnapshot): Promise<ISaveResult>;
     /** Saves the current document as a new, independent snippet. */
-    forkAsync(): Promise<ISaveResult>;
+    forkAsync(resolveSnapshot?: ResolveSaveSnapshot): Promise<ISaveResult>;
 }
 
 // ---------------------------------------------------------------------------

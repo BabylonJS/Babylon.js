@@ -232,6 +232,20 @@ describe("Playground preview document service", () => {
         expect(online.isDirty).toBe(false);
     });
 
+    it("refuses to merge colliding legacy paths when saving a copy", async () => {
+        const entry = "./index.js";
+        const files = { [entry]: "original", "index.js": "other" };
+        const response = Snippet(JSON.stringify({ v: 2, language: "JS", entry, files, imports: {} }), { version: 2 });
+        const writeV3 = vi.fn(async () => ({ id: "COPY", revision: "0" }));
+        const service = CreateDocumentService({ fetchSnippet: async () => response, writeV3 });
+        await service.loadSnippetAsync("ABC123#2");
+
+        await expect(service.forkAsync()).rejects.toThrow("both become 'index.js'");
+        expect(writeV3).not.toHaveBeenCalled();
+        expect(service.document.files).toEqual(files);
+        expect(service.origin).toMatchObject({ id: "ABC123", revision: "2", legacyFormat: true });
+    });
+
     it("resumes the separate workspace draft on New from a clean snippet", async () => {
         const storage = CreateStorage();
         const service = CreateDocumentService({ getStorage: () => storage, fetchSnippet: async () => Snippet("remote") });

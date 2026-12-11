@@ -75,7 +75,8 @@ test.describe("Playground next workspace", () => {
         await expect(run).toBeEnabled();
         await page.getByRole("button", { name: "More actions" }).click();
         await expect(page.getByRole("menuitem", { name: "Stop" })).toBeDisabled();
-        await expect(page.getByRole("menuitem", { name: "Save" })).toBeDisabled();
+        await expect(page.getByRole("menuitem", { name: "Save", exact: true })).toBeEnabled();
+        await expect(page.getByRole("menuitem", { name: "Save As", exact: true })).toBeEnabled();
         await page.keyboard.press("Escape");
 
         await codeButton.click();
@@ -84,23 +85,22 @@ test.describe("Playground next workspace", () => {
         await expect(originalRunner).toBeAttached();
     });
 
-    test("runs snippets without promising persistence in the deployed preview", async ({ page }) => {
+    test("keeps local edits when a run fails in the deployed preview", async ({ page }) => {
         await OpenWorkspaceAsync(page);
 
         const status = page.getByRole("group", { name: "Playground status" });
         await expect(status.getByText("Classic", { exact: true })).toBeVisible();
         await expect(status.getByText("Version 9.38.0")).toBeVisible();
         await expect(page.getByRole("button", { name: "Run", exact: true })).toBeEnabled();
-        await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+        await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
 
         const editor = page.getByTestId("playground-next-code-pane").getByRole("textbox");
         await editor.press("ControlOrMeta+a");
         await page.keyboard.insertText("// Keep this until confirmed");
         await expect(status.getByText("Unsaved changes")).toBeVisible();
         await editor.press("Alt+Enter");
-        await editor.press("ControlOrMeta+s");
         await expect(status.getByText("Run failed")).toBeVisible();
-        await expect(status.getByText("Save unavailable")).toBeVisible();
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
         await expect(status.getByText(/WebGL|WebGPU|FPS/)).toHaveCount(0);
 
         await page.getByRole("button", { name: "New", exact: true }).click();
@@ -118,7 +118,6 @@ test.describe("Playground next workspace", () => {
         await expect(profile).toBeInViewport({ ratio: 1 });
         await expect(status.getByText("Version 9.38.0")).toBeInViewport({ ratio: 1 });
         await expect(status.getByText("Not saved", { exact: true })).toBeInViewport({ ratio: 1 });
-        await expect(status.getByText("Save unavailable", { exact: true })).toBeInViewport({ ratio: 1 });
         await expect(runState).toBeInViewport({ ratio: 1 });
         expect((await runState.boundingBox())!.y).toBeGreaterThan((await profile.boundingBox())!.y);
     });

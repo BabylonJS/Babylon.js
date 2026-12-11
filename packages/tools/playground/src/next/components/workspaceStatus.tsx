@@ -81,6 +81,17 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
         actions.onChanged,
         documentService.onChanged
     );
+    const hasUnpinnedDependencies = useObservableState(() => {
+        const { document, origin } = documentService;
+        if (origin.kind !== "snippet" || origin.legacyFormat) {
+            return false;
+        }
+        return (
+            !document.resolution ||
+            (document.runtime !== "esm-module" && document.framework.channel !== "stable") ||
+            Object.values(document.resolution.dependencies).some((dependency) => !dependency.immutable)
+        );
+    }, documentService.onChanged);
     const runState = useObservableState(
         useCallback(() => actions.runState, [actions]),
         actions.onChanged,
@@ -97,6 +108,7 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
             {version && <Caption1>Version {version}</Caption1>}
             {backend && <Caption1>{BackendLabels[backend]}</Caption1>}
             <Caption1 aria-live="polite">{saveState}</Caption1>
+            {hasUnpinnedDependencies && <Caption1>Saved link is not reproducible: some dependencies are not pinned.</Caption1>}
             {!actions.availability.save && <Caption1>Save unavailable</Caption1>}
             <Caption1 aria-live="polite">{actions.availability.run ? RunLabels[runState] : "Preview execution unavailable"}</Caption1>
             {actions.availability.run && <WorkspaceFps runService={runService} />}
