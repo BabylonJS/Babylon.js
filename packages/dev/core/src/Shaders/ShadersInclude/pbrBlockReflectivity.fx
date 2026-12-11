@@ -11,6 +11,7 @@ struct reflectivityOutParams
     vec3 surfaceAlbedo;
     float metallic;
     float specularWeight;
+    float dielectricReflectanceF0;
     vec3 dielectricColorF0;
     vec3 dielectricColorF90;
     vec3 conductorColorF0;
@@ -133,18 +134,22 @@ reflectivityOutParams reflectivityBlock(
         // reflectanceF0 is the non-coloured reflectance used for blending between the diffuse and specular components.
         // It represents the total percentage of light reflected by the specular lobe at normal incidence.
         // In glTF's material model, the F0 value is multiplied by the maximum component of the specular colour.
+        // dielectricReflectanceF0 is its value at metalness 0, the non-coloured reflectance of the dielectric lobe alone.
         #ifdef LEGACY_SPECULAR_ENERGY_CONSERVATION
             {
-                vec3 reflectivityColor = mix(dielectricF0 * surfaceReflectivityColor, baseColor.rgb, outParams.metallic);
+                vec3 dielectricColor = dielectricF0 * surfaceReflectivityColor;
+                outParams.dielectricReflectanceF0 = max(dielectricColor.r, max(dielectricColor.g, dielectricColor.b));
+                vec3 reflectivityColor = mix(dielectricColor, baseColor.rgb, outParams.metallic);
                 outParams.reflectanceF0 = max(reflectivityColor.r, max(reflectivityColor.g, reflectivityColor.b));
             }
         #else
             #if DIELECTRIC_SPECULAR_MODEL == DIELECTRIC_SPECULAR_MODEL_GLTF
                 float maxF0 = max(surfaceReflectivityColor.r, max(surfaceReflectivityColor.g, surfaceReflectivityColor.b));
-                outParams.reflectanceF0 = mix(dielectricF0 * maxF0, 1.0, outParams.metallic);
+                outParams.dielectricReflectanceF0 = dielectricF0 * maxF0;
             #else
-                outParams.reflectanceF0 = mix(dielectricF0, 1.0, outParams.metallic);
+                outParams.dielectricReflectanceF0 = dielectricF0;
             #endif
+            outParams.reflectanceF0 = mix(outParams.dielectricReflectanceF0, 1.0, outParams.metallic);
         #endif
 
         #ifdef LEGACY_SPECULAR_ENERGY_CONSERVATION
