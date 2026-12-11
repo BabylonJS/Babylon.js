@@ -1026,4 +1026,226 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
             warn.mockRestore();
         }
     });
+
+    // A linear DXT5 texture on WebGL, loaded from the URL of a KTX2 file, which it does not keep. The first request for the file
+    // fails, and later ones return its bytes, which the export copies without decoding them.
+    function createKTX2TextureWithFailedRequest() {
+        const texture = new Texture("shared.ktx2", scene, { invertY: false });
+        texture.name = "shared";
+        texture.gammaSpace = false;
+        texture.getInternalTexture()!._buffer = null;
+        uploadOnWebGL(texture, (engine, internal) => {
+            internal.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5;
+            engine._uploadCompressedDataToTextureDirectly(internal, internal.format, 4, 4, new Uint8Array(16));
+        });
+        const ktx2 = OnePixelRedPng.slice();
+        const fetch = mockLoadFile(async () => {
+            if (fetch.mock.calls.length === 1) {
+                throw new Error("request failed");
+            }
+            return ktx2.slice().buffer;
+        });
+        return { texture, ktx2, fetch };
+    }
+
+    async function ktx2ImageBytesAsync({ gltf, files }: Awaited<ReturnType<typeof exportAsync>>, textureIndex: number, name = "shared") {
+        const image = gltf.images![(gltf.textures![textureIndex].extensions?.KHR_texture_basisu as { source: number }).source];
+        expect(image.uri).toBe(`${name}.ktx2`);
+        return Array.from(new Uint8Array(await (files[image.uri!] as Blob).arrayBuffer()));
+    }
+
+    it("requests the KTX2 file of a compressed texture again for the specular color when the emissive slot's request for it failed", async () => {
+        const { texture, ktx2, fetch } = createKTX2TextureWithFailedRequest();
+        const material = createMaterial("specular", texture);
+        material.emissiveTexture = texture;
+        // The emissive slot draws the texture instead.
+        const draw = vi.mocked(GetTextureDataAsync);
+        draw.mockClear();
+        draw.mockImplementationOnce(async () => new Uint8Array(64));
+        const exported = await exportAsync();
+
+        expect(draw).toHaveBeenCalledTimes(1);
+        expect(exported.gltf.materials![0].emissiveTexture).toBeDefined();
+        // The specular color requests the file again, and exports it.
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(exported.specular(material).color).toBeDefined();
+        expect(await ktx2ImageBytesAsync(exported, exported.specular(material).color!)).toEqual(Array.from(ktx2));
+    });
+
+    it("requests the KTX2 file of a compressed texture again for another material's specular color when the request for it failed", async () => {
+        const { texture, ktx2, fetch } = createKTX2TextureWithFailedRequest();
+        createMaterial("first", texture);
+        const second = createMaterial("second", texture);
+        const exported = await exportAsync();
+
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(exported.specular(second).color).toBeDefined();
+        expect(await ktx2ImageBytesAsync(exported, exported.specular(second).color!)).toEqual(Array.from(ktx2));
+    });
+
+    // Another texture of the internal texture of the given one, which asks for the given MIME type, if any
+    function shareInternalTexture(texture: Texture, name: string, mimeType?: string): Texture {
+        const internal = texture.getInternalTexture()!;
+        internal.incrementReferences();
+        const wrapper = new Texture(null, scene, { invertY: false });
+        wrapper._texture = internal;
+        wrapper.name = name;
+        wrapper.gammaSpace = texture.gammaSpace;
+        if (mimeType) {
+            (wrapper as any)._mimeType = mimeType;
+        }
+        return wrapper;
+    }
+
+    it("requests the KTX2 file of a compressed texture again for the export as stored of another texture of it when the request for it failed", async () => {
+        const { texture, ktx2, fetch } = createKTX2TextureWithFailedRequest();
+        const first = new PBRMaterial("first", scene);
+        first.emissiveTexture = texture;
+        CreateBox("first", { size: 1 }, scene).material = first;
+        const second = new PBRMaterial("second", scene);
+        second.emissiveTexture = shareInternalTexture(texture, "other");
+        CreateBox("second", { size: 1 }, scene).material = second;
+        // The first export as stored draws the texture instead.
+        const draw = vi.mocked(GetTextureDataAsync);
+        draw.mockClear();
+        draw.mockImplementationOnce(async () => new Uint8Array(64));
+        const exported = await exportAsync();
+
+        expect(draw).toHaveBeenCalledTimes(1);
+        expect(exported.gltf.materials![0].emissiveTexture).toBeDefined();
+        // The second requests the file again, and exports it.
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(await ktx2ImageBytesAsync(exported, exported.gltf.materials![1].emissiveTexture!.index, "other")).toEqual(Array.from(ktx2));
+    });
+
+    it("requests the KTX2 file of a compressed texture that materials share only twice when every request for it fails", async () => {
+        const { texture, fetch } = createKTX2TextureWithFailedRequest();
+        fetch.mockImplementation(async () => {
+            throw new Error("request failed");
+        });
+        // Textures of the same internal texture share the requests for its file, whatever MIME type they ask for.
+        const textures = [texture, shareInternalTexture(texture, "ktx2", "image/ktx2"), shareInternalTexture(texture, "any")];
+        const materials = ["first", "second", "third", "fourth", "fifth", "sixth"].map((name, index) => createMaterial(name, textures[index % textures.length]));
+        const { specular } = await exportAsync();
+
+        // The failed request is retried once, and the second failure is kept as a miss.
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(materials.map((material) => specular(material).color)).toEqual(materials.map(() => undefined));
+    });
+
+    it("shares one request for an image file between concurrent lookups that ask for different MIME types, each checking the bytes", async () => {
+        const texture = new Texture("shared.ktx2", scene, { invertY: false });
+        texture.getInternalTexture()!._buffer = null;
+        const ktx2 = shareInternalTexture(texture, "ktx2", "image/ktx2");
+        const png = shareInternalTexture(texture, "png", "image/png");
+        let respond!: (data: ArrayBuffer) => void;
+        const fetch = mockLoadFile(async () => await new Promise<ArrayBuffer>((resolve) => (respond = resolve)));
+        const exporter = new GLTFExporter(scene);
+        try {
+            const signal = new AbortController().signal;
+            const checks = [ktx2, png].map(async (wrapper) => await exporter._materialExporter._canWriteImageWithoutReadbackAsync(wrapper, signal));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            // Both lookups wait for the same request.
+            expect(fetch).toHaveBeenCalledTimes(1);
+            respond(OnePixelRedPng.slice().buffer);
+
+            // Only the lookup that asks for the type of the file takes its bytes.
+            expect(await Promise.all(checks)).toEqual([true, false]);
+            expect(fetch).toHaveBeenCalledTimes(1);
+        } finally {
+            exporter.dispose();
+        }
+    });
+
+    it("reads the cached image file of a texture again for another material's specular color when reading it failed", async () => {
+        const texture = new Texture("blob.png", scene, { invertY: false });
+        texture.name = "blob";
+        texture.gammaSpace = false;
+        const blob = new Blob([OnePixelRedPng.slice()], { type: "image/png" });
+        const read = vi.spyOn(blob, "arrayBuffer");
+        read.mockRejectedValueOnce(new Error("read failed"));
+        texture.getInternalTexture()!._buffer = blob;
+        const materials = ["first", "second"].map((name) => createMaterial(name, texture));
+        const { specular, imageTexelsAsync } = await exportAsync();
+
+        // The failed read is tried again once, and the second material's specular color is the file.
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(specular(materials[1]).color).toBeDefined();
+        expect(await imageTexelsAsync(specular(materials[1]).color)).toEqual(Array.from(OnePixelRedPng));
+    });
+
+    // The materials' specular colors use internal textures of the same KTX2 file: four distinct ones, or two that alternate.
+    it.each([
+        ["distinct internal textures", [0, 1, 2, 3]],
+        ["internal textures that alternate", [0, 1, 0, 0]],
+    ])("requests an image file again after a failure that follows a successful retry, for %s", async (_, uses) => {
+        const textures = [0, 1, 2, 3].map(() => createKTX2TextureWithFailedRequest());
+        const { ktx2, fetch } = textures[0];
+        // The requests for the file fail and succeed in turn.
+        fetch.mockImplementation(async () => {
+            if (fetch.mock.calls.length % 2 === 1) {
+                throw new Error("request failed");
+            }
+            return ktx2.slice().buffer;
+        });
+        const materials = uses.map((use, index) => createMaterial(`material${index}`, textures[use].texture));
+        const exported = await exportAsync();
+
+        // The failures count by URL, which a success clears, so the third request failing is a first failure, which the fourth retries.
+        expect(fetch).toHaveBeenCalledTimes(4);
+        for (const material of [materials[1], materials[3]]) {
+            const textureIndex = exported.specular(material).color!;
+            const image = exported.gltf.images![(exported.gltf.textures![textureIndex].extensions?.KHR_texture_basisu as { source: number }).source];
+            expect(Array.from(new Uint8Array(await (exported.files[image.uri!] as Blob).arrayBuffer()))).toEqual(Array.from(ktx2));
+        }
+    });
+
+    it("reads the cached image file of a texture again after a failure that follows a successful retry", async () => {
+        const texture = new Texture("blob.png", scene, { invertY: false });
+        const blob = new Blob([OnePixelRedPng.slice()], { type: "image/png" });
+        const arrayBuffer = blob.arrayBuffer;
+        // The reads of the file fail and succeed in turn.
+        const read = vi.spyOn(blob, "arrayBuffer").mockImplementation(async () => {
+            if (read.mock.calls.length % 2 === 1) {
+                throw new Error("read failed");
+            }
+            return await arrayBuffer.call(blob);
+        });
+        texture.getInternalTexture()!._buffer = blob;
+        const exporter = new GLTFExporter(scene);
+        try {
+            const materialExporter = exporter._materialExporter as unknown as {
+                _lookUpCachedImageAsync(texture: Texture, internalTexture: InternalTexture, requestedMimeType: string, take: boolean): Promise<unknown>;
+            };
+            const results = [];
+            // Each lookup is taken, so the next one reads the file again.
+            for (let i = 0; i < 4; i++) {
+                results.push(await materialExporter._lookUpCachedImageAsync(texture, texture.getInternalTexture()!, "none", true));
+            }
+
+            // A failure after a successful retry is a first failure again, which the exporter reads back for, and the next lookup retries.
+            expect(read).toHaveBeenCalledTimes(4);
+            expect(results.map((result) => (result === undefined ? "failed" : result === null ? "none" : "bytes"))).toEqual(["failed", "bytes", "failed", "bytes"]);
+        } finally {
+            exporter.dispose();
+        }
+    });
+
+    it("keeps no request for an image file that stays unreachable", async () => {
+        const { texture, fetch } = createKTX2TextureWithFailedRequest();
+        fetch.mockImplementation(async () => {
+            throw new Error("request failed");
+        });
+        ["first", "second", "third"].forEach((name) => createMaterial(name, texture));
+        const exporter = new GLTFExporter(scene);
+        try {
+            await exporter.generateGLTFAsync("test");
+            expect(fetch).toHaveBeenCalledTimes(2);
+            // The second failure is kept as a miss of the URL, not as the rejected request, which holds the response.
+            const requests = (exporter._materialExporter as unknown as { _imageFileRequests: Map<string, unknown> })._imageFileRequests;
+            expect(requests.size).toBe(0);
+        } finally {
+            exporter.dispose();
+        }
+    });
 });
