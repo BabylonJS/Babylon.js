@@ -943,6 +943,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             initGen: number;
             baseInitPromise: Nullable<Promise<void>>;
             syncEntryActive: boolean;
+            attemptMarker: string;
             recoveryGlslangArg: GlslangOptions;
             recoveryTwgslArg: TwgslOptions;
             initialGlslangSnapshot: GlslangOptions | undefined;
@@ -967,6 +968,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     private static readonly _InitSuperseded = /*#__PURE__*/ Symbol("WebGPUInitSuperseded");
     private static readonly _RecoveryAttemptSymbol = /*#__PURE__*/ Symbol("WebGPURecoveryAttempt");
     private static readonly _RecoveryOptionTokens = /*#__PURE__*/ new WeakMap<object, object>();
+    private static readonly _RecoveryAttemptMarkerPrefix = "__bjsWebGPURecoveryAttempt_";
+    private static _RecoveryAttemptMarkerSeq = 0;
+    private static _ActiveRecoveryOverrideCount = 0;
 
     private _activeInitAttempts = new Set<{ lost: boolean; notifyLost: () => void }>();
 
@@ -1000,6 +1004,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 initGen: number;
                 baseInitPromise: Nullable<Promise<void>>;
                 syncEntryActive: boolean;
+                attemptMarker: string;
                 recoveryGlslangArg: GlslangOptions;
                 recoveryTwgslArg: TwgslOptions;
                 initialGlslangSnapshot: GlslangOptions | undefined;
@@ -1183,11 +1188,100 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
     }
 
+    private _hasStaticRecoveryAsyncFrame(stack: string, hostMethodName: string): boolean {
+        let searchFrom = 0;
+        while (searchFrom < stack.length) {
+            const idx = stack.indexOf(hostMethodName, searchFrom);
+            if (idx === -1) {
+                return false;
+            }
+            const afterIdx = idx + hostMethodName.length;
+            const afterChar = afterIdx < stack.length ? stack.charCodeAt(afterIdx) : 0;
+            const validAfter = afterIdx === stack.length || afterChar === 32 || afterChar === 9 || afterChar === 10 || afterChar === 13 || afterChar === 64 || afterChar === 40;
+            const beforeChar = idx > 0 ? stack.charCodeAt(idx - 1) : 0;
+            const validBefore = idx === 0 || beforeChar === 32 || beforeChar === 9 || beforeChar === 10 || beforeChar === 13 || beforeChar === 46;
+            if (validBefore && validAfter) {
+                const lineStart = stack.lastIndexOf("\n", idx) + 1;
+                const linePrefix = stack.slice(lineStart, idx);
+                if (linePrefix.indexOf("async ") !== -1) {
+                    return true;
+                }
+            }
+            searchFrom = afterIdx;
+        }
+        return false;
+    }
+
+    private _isCurrentCallInRecoveryAsyncStack(attemptMarker: string): boolean {
+        const errorCtor = Error as ErrorConstructor & { stackTraceLimit?: number };
+        let previousStackTraceLimit: number | undefined;
+        let adjustedLimit = false;
+        try {
+            if (typeof errorCtor.stackTraceLimit === "number" && errorCtor.stackTraceLimit < 64) {
+                previousStackTraceLimit = errorCtor.stackTraceLimit;
+                errorCtor.stackTraceLimit = 64;
+                adjustedLimit = true;
+            }
+        } catch {
+            // Ignore frozen or non-writable Error.stackTraceLimit.
+        }
+        let stack: unknown;
+        try {
+            stack = new Error().stack;
+        } finally {
+            if (adjustedLimit && previousStackTraceLimit !== undefined) {
+                try {
+                    errorCtor.stackTraceLimit = previousStackTraceLimit;
+                } catch {
+                    // Ignore restoration errors.
+                }
+            }
+        }
+        if (typeof stack !== "string") {
+            return false;
+        }
+        if (stack.indexOf(attemptMarker) !== -1) {
+            return true;
+        }
+        // If the runtime emits per-attempt marker frames and another attempt's marker is present,
+        // the call originates from a different engine or stale attempt rather than this recovery.
+        if (stack.indexOf(WebGPUEngine._RecoveryAttemptMarkerPrefix) !== -1) {
+            return false;
+        }
+        // JavaScriptCore/Safari omits computed method names in async stack frames but keeps the static
+        // wrapper method name (`async _invokeWebGPURecoveryInitAsync`). Restrict this fallback to when
+        // only one recovery override is active globally so concurrent engine recoveries cannot cross-match.
+        const hostMethodName = this._invokeWebGPURecoveryInitAsync.name;
+        if (WebGPUEngine._ActiveRecoveryOverrideCount === 1 && hostMethodName.length >= 12) {
+            return this._hasStaticRecoveryAsyncFrame(stack, hostMethodName);
+        }
+        return false;
+    }
+
+    private async _invokeWebGPURecoveryInitAsync(
+        attemptMarker: string,
+        initFn: (glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions) => Promise<void>,
+        recoveryGlslangArg: GlslangOptions,
+        recoveryTwgslArg: TwgslOptions,
+        recoveryAttempt: { syncEntryActive: boolean }
+    ): Promise<void> {
+        const runner = {
+            async [attemptMarker](engine: WebGPUEngine): Promise<void> {
+                recoveryAttempt.syncEntryActive = true;
+                let overridePromise: Promise<void>;
+                try {
+                    overridePromise = initFn.call(engine, recoveryGlslangArg, recoveryTwgslArg);
+                } finally {
+                    recoveryAttempt.syncEntryActive = false;
+                }
+                await overridePromise;
+            },
+        };
+        await runner[attemptMarker](this);
+    }
+
     /**
      * Initializes the WebGPU context and dependencies, including the effect used for scissored clears.
-     * Note for subclasses overriding `initAsync`: when `await`ing asynchronous setup before calling `super.initAsync(...)`,
-     * forward or spread at least one of the incoming option objects so context-lost recovery can distinguish the recovery
-     * chain from a concurrent public `initAsync()` call.
      * @param glslangOptions Defines the GLSLang compiler options if necessary
      * @param twgslOptions Defines the Twgsl compiler options if necessary
      * @returns a promise notifying the readiness of the engine.
@@ -1204,7 +1298,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     (twgslOptions !== undefined &&
                         (WebGPUEngine._RecoveryOptionTokens.get(twgslOptions) === activeAttempt ||
                             (twgslOptions as Record<symbol, unknown>)[WebGPUEngine._RecoveryAttemptSymbol] === activeAttempt)));
-            const isExplicitRecoveryEntry = !!activeAttempt && (activeAttempt.syncEntryActive || hasRecoveryOptionToken);
+            const isExplicitRecoveryEntry =
+                !!activeAttempt && (activeAttempt.syncEntryActive || hasRecoveryOptionToken || this._isCurrentCallInRecoveryAsyncStack(activeAttempt.attemptMarker));
             if (isExplicitRecoveryEntry) {
                 if (!activeAttempt.baseInitPromise) {
                     const effectiveGlslangOptions = this._resolveRecoveryOverrideOption(
@@ -1354,6 +1449,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             const recoveryGlslangArg: GlslangOptions = attemptGlslangOptions ? { ...attemptGlslangOptions } : {};
             const recoveryTwgslArg: TwgslOptions = attemptTwgslOptions ? { ...attemptTwgslOptions } : {};
             const currentInitAsync = this.initAsync;
+            const attemptMarker = `${WebGPUEngine._RecoveryAttemptMarkerPrefix}${++WebGPUEngine._RecoveryAttemptMarkerSeq}__`;
             const recoveryAttempt = {
                 lost: false,
                 lostPromise,
@@ -1361,6 +1457,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 initGen: 0,
                 baseInitPromise: null as Nullable<Promise<void>>,
                 syncEntryActive: false,
+                attemptMarker,
                 recoveryGlslangArg,
                 recoveryTwgslArg,
                 initialGlslangSnapshot,
@@ -1388,17 +1485,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     await this._initOnceAsync(attemptGlslangOptions, attemptTwgslOptions, recoveryAttempt, false);
                 } else {
                     recovery.activeAttempt = recoveryAttempt;
+                    WebGPUEngine._ActiveRecoveryOverrideCount++;
                     try {
-                        recoveryAttempt.syncEntryActive = true;
-                        let overridePromise: Promise<void>;
-                        try {
-                            overridePromise = currentInitAsync.call(this, recoveryGlslangArg, recoveryTwgslArg);
-                        } finally {
-                            recoveryAttempt.syncEntryActive = false;
-                        }
                         // eslint-disable-next-line no-await-in-loop
-                        await overridePromise;
+                        await this._invokeWebGPURecoveryInitAsync(attemptMarker, currentInitAsync, recoveryGlslangArg, recoveryTwgslArg, recoveryAttempt);
                     } finally {
+                        WebGPUEngine._ActiveRecoveryOverrideCount--;
                         if (recovery.activeAttempt === recoveryAttempt) {
                             recovery.activeAttempt = null;
                         }
