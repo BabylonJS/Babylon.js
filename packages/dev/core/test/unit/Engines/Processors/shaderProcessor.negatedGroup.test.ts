@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
 import { ShaderDefineExpression } from "core/Engines/Processors/Expressions/shaderDefineExpression";
+import { ShaderDefineArithmeticOperator } from "core/Engines/Processors/Expressions/Operators/shaderDefineArithmeticOperator";
 
 /**
  * The shader preprocessor reads `!(...)` as the negation of the parenthesized group. It used to drop the `!` gathered before an opening
@@ -138,6 +139,36 @@ describe("ShaderProcessor: #if !(...)", () => {
         expect(kept("!(!(0x0))", [])).toBe(false);
     });
 
+    it("reads a group under an even count of negations by its value, as the nested form", () => {
+        for (const [one, zero] of [
+            ["1", "0"],
+            ["0x1", "0x0"],
+        ]) {
+            expect(kept(`!!(A || ${one})`, [])).toBe(kept(`!(!(A || ${one}))`, []));
+            expect(kept(`!!(A || ${one})`, [])).toBe(true);
+            expect(kept(`!! (A || ${one})`, [])).toBe(true);
+            expect(kept(`!!(A || ${zero})`, [])).toBe(false);
+            expect(kept(`!!!!(A || ${one})`, [])).toBe(true);
+            expect(kept(`!!!(A || ${one})`, [])).toBe(false);
+        }
+        // a literal alone keeps its old reading as the whole condition, as with one "!"
+        expect(kept("!!(1)", [])).toBe(false);
+        expect(kept("!!(0)", [])).toBe(false);
+    });
+
+    it("does not read the right side when the left one settles the group", () => {
+        const evaluate = vi.spyOn(ShaderDefineArithmeticOperator.prototype, "evaluate");
+        try {
+            expect(kept("!(defined(A) || MODE > 0)", ["A"])).toBe(false);
+            expect(kept("!(defined(A) && MODE > 0)", [])).toBe(true);
+            expect(evaluate).not.toHaveBeenCalled();
+            expect(kept("!(defined(A) || MODE > 0)", ["MODE 1"])).toBe(false);
+            expect(evaluate).toHaveBeenCalled();
+        } finally {
+            evaluate.mockRestore();
+        }
+    });
+
     it("keeps neither a comparison that can't be evaluated nor its negation", () => {
         expect(kept("!(MODE == 0)", [])).toBe(false);
         expect(kept("!(MODE == 0)", ["MODE 0"])).toBe(false);
@@ -172,5 +203,8 @@ describe("ShaderProcessor: #if !(...)", () => {
         const postfix = ShaderDefineExpression.infixToPostfix("!(A && B) || C");
         expect(postfix).toEqual(["A", "B", "&&", "!", "C", "||"]);
         expect(ShaderDefineExpression.postfixToInfix(postfix)).toBe("(!((A&&B))||C)");
+        const double = ShaderDefineExpression.infixToPostfix("!!(A && B) || C");
+        expect(double).toEqual(["A", "B", "&&", "!!", "C", "||"]);
+        expect(ShaderDefineExpression.postfixToInfix(double)).toBe("(!!((A&&B))||C)");
     });
 });

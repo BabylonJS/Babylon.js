@@ -10,8 +10,12 @@ export class ShaderDefineAndOperator extends ShaderDefineExpression {
     }
 
     public override evaluate(preprocessors: { [key: string]: string }): boolean | undefined {
-        const left = this.leftOperand.evaluate(preprocessors),
-            right = this.rightOperand.evaluate(preprocessors);
-        return left === false || right === false ? false : left && right;
+        // the left side can settle it, and then the right one is not read
+        const left = this.leftOperand.evaluate(preprocessors);
+        if (left === false) {
+            return false;
+        }
+        const right = this.rightOperand.evaluate(preprocessors);
+        return right === false ? false : left && right;
     }
 }

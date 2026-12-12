@@ -224,8 +224,8 @@ function BuildSubExpression(expression: string): ShaderDefineExpression {
     const stack: (string | ShaderDefineExpression)[] = [];
 
     for (const c of postfix) {
-        if (c === "!" && stack.length >= 1) {
-            // a group negated with "!(...)"
+        if ((c === "!" || c === "!!") && stack.length >= 1) {
+            // a group negated with "!(...)", or twice with "!!(...)"
             let v = stack[stack.length - 1];
 
             if (typeof v === "string") {
@@ -233,6 +233,7 @@ function BuildSubExpression(expression: string): ShaderDefineExpression {
             }
 
             const operator = new ShaderDefineNotOperator();
+            operator.double = c === "!!";
             operator.operand = typeof v === "string" ? ExtractOperation(v) : v;
             // a literal alone keeps the reading it had as a condition: #if !(1), as #if !1, tests a define that never exists. Under another
             // negation it is negated by its value
