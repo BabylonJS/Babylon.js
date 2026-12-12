@@ -69,6 +69,10 @@ attribute position : vec3<f32>;
 	varying vMetallicUV: vec2f;
 	uniform metallicMatrix: mat4x4f;
 	#endif
+	#ifdef MICROSURFACEMAP
+	varying vMicroSurfaceUV: vec2f;
+	uniform microSurfaceMatrix: mat4x4f;
+	#endif
 	#ifdef ROUGHNESS_TEXTURE
 	varying vRoughnessUV: vec2f;
 	uniform roughnessMatrix: mat4x4f;
@@ -236,6 +240,9 @@ fn main(input : VertexInputs) -> FragmentInputs {
 			#ifdef ALBEDO_UV1
 			vertexOutputs.vAlbedoUV = (uniforms.albedoMatrix *  vec4f(uvUpdated, 1.0, 0.0)).xy;
 			#endif
+			#ifdef MICROSURFACEMAP_UV1
+			vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(uvUpdated, 1.0, 0.0)).xy;
+			#endif
 			#ifdef SUBSURFACE_WEIGHT_UV1
 			vertexOutputs.vSubsurfaceWeightUV = (uniforms.subsurfaceWeightMatrix *  vec4f(uvUpdated, 1.0, 0.0)).xy;
 			#endif
@@ -265,6 +272,9 @@ fn main(input : VertexInputs) -> FragmentInputs {
 			#endif
 			#ifdef ALBEDO_UV2
 			vertexOutputs.vAlbedoUV = (uniforms.albedoMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;
+			#endif
+			#ifdef MICROSURFACEMAP_UV2
+			vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(uv2Updated, 1.0, 0.0)).xy;
 			#endif
 			#ifdef SUBSURFACE_WEIGHT_UV2
 			vertexOutputs.vSubsurfaceWeightUV = (uniforms.subsurfaceWeightMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;

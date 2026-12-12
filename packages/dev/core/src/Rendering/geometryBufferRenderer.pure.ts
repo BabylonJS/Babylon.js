@@ -7,6 +7,7 @@ import { Constants } from "../Engines/constants";
 import { type SmartArray } from "../Misc/smartArray";
 import { Texture } from "../Materials/Textures/texture.pure";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
+import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { MultiRenderTarget } from "../Materials/Textures/multiRenderTarget.pure";
 import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type Scene } from "../scene.pure";
@@ -66,6 +67,7 @@ export const Samplers = [
     "metallicSampler",
     "roughnessSampler",
     "albedoSampler",
+    "microSurfaceSampler",
     "morphTargets",
     "boneSampler",
     "bakedVertexAnimationTexture",
@@ -91,6 +93,7 @@ export const Uniforms = [
     "metallicMatrix",
     "roughnessMatrix",
     "albedoMatrix",
+    "microSurfaceMatrix",
     "transmissionWeightMatrix",
     "subsurfaceWeightMatrix",
     "reflectivityColor",
@@ -104,6 +107,8 @@ export const Uniforms = [
     "shadowTextureSize",
     "metallic",
     "glossiness",
+    "autoMicroSurfaceColorFactor",
+    "microSurfaceLevel",
     "vTangentSpaceParams",
     "vBumpInfos",
     "morphTargetInfluences",
@@ -801,6 +806,39 @@ export class GeometryBufferRenderer {
     }
 
     /**
+     * Tells which of the glossiness sources of a PBRMaterial's reflectivity texture, other than its alpha, the G buffer reproduces:
+     * those the material uses while specular textures are enabled, as far as the geometry pass can sample them where the material
+     * does. It doesn't displace texture coordinates as the material's parallax does, and only has the first two UV sets, so it
+     * leaves out the sources it would sample elsewhere, keeping the micro-surface alone under parallax.
+     * @param material the PBRMaterial, with a reflectivity texture
+     * @param mesh the mesh rendered
+     * @returns whether it reproduces the automatic micro-surface, and the micro-surface texture
+     */
+    private _getMicroSurfaceSources(material: any, mesh: AbstractMesh): { automatic: boolean; map: boolean } {
+        const scene = this._scene;
+        if (material.useMicroSurfaceFromReflectivityMapAlpha || !scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
+            return NoMicroSurfaceSources;
+        }
+        // The conditions of PBRMaterial's PARALLAX define, with a scale that displaces the coordinates
+        const parallax =
+            material.useParallax &&
+            material.parallaxScaleBias !== 0 &&
+            !!material.bumpTexture &&
+            MaterialFlags.BumpTextureEnabled &&
+            !material.disableBumpMap &&
+            !!material.albedoTexture &&
+            MaterialFlags.DiffuseTextureEnabled &&
+            scene.getEngine().getCaps().standardDerivatives;
+        if (parallax) {
+            return NoMicroSurfaceSources;
+        }
+        // The automatic micro-surface derives from the reflectivity texture's color, so needs its coordinates too
+        const automatic = material.useAutoMicroSurfaceFromReflectivityMap && HasGeometryPassUV(material.reflectivityTexture, mesh);
+        const map = HasGeometryPassUV(material.microSurfaceTexture, mesh);
+        return MicroSurfaceSources[(automatic ? 1 : 0) + (map ? 2 : 0)];
+    }
+
+    /**
      * Checks whether everything is ready to render a submesh to the G buffer.
      * @param subMesh the submesh to check readiness for
      * @param useInstances is the mesh drawn using instance or not
@@ -910,6 +948,10 @@ export class GeometryBufferRenderer {
                     if (material.specularGlossinessTexture) {
                         defines.push("#define SPECULARGLOSSINESSTEXTURE");
                         defines.push(`#define REFLECTIVITY_UV${material.specularGlossinessTexture.coordinatesIndex + 1}`);
+                        // As the material, which ignores the texture's glossiness while specular textures are disabled
+                        if (!this._scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
+                            defines.push("#define REFLECTIVITY_ALPHA_UNUSED");
+                        }
                         needUv = true;
                         if (material.specularGlossinessTexture.gammaSpace) {
                             defines.push("#define GAMMAREFLECTIVITYTEXTURE");
@@ -965,6 +1007,19 @@ export class GeometryBufferRenderer {
                             defines.push(`#define REFLECTIVITY_UV${material.reflectivityTexture.coordinatesIndex + 1}`);
                             if (material.reflectivityTexture.gammaSpace) {
                                 defines.push("#define GAMMAREFLECTIVITYTEXTURE");
+                            }
+                            // As the material, which reads its glossiness from the texture's alpha, or else derives it from the
+                            // texture's color and from its micro-surface texture, while specular textures are enabled
+                            if (!material.useMicroSurfaceFromReflectivityMapAlpha || !this._scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
+                                defines.push("#define REFLECTIVITY_ALPHA_UNUSED");
+                            }
+                            const microSurfaceSources = this._getMicroSurfaceSources(material, mesh);
+                            if (microSurfaceSources.automatic) {
+                                defines.push("#define MICROSURFACEAUTOMATIC");
+                            }
+                            if (microSurfaceSources.map) {
+                                defines.push("#define MICROSURFACEMAP");
+                                defines.push(`#define MICROSURFACEMAP_UV${material.microSurfaceTexture.coordinatesIndex + 1}`);
                             }
                             needUv = true;
                         } else if (material.reflectivityColor) {
@@ -1640,6 +1695,19 @@ export class GeometryBufferRenderer {
                             if (material.reflectivityTexture !== null) {
                                 effect.setTexture("reflectivitySampler", material.reflectivityTexture);
                                 effect.setMatrix("reflectivityMatrix", material.reflectivityTexture.getTextureMatrix());
+                                const microSurfaceSources = this._getMicroSurfaceSources(material, subMesh.getMesh());
+                                if (microSurfaceSources.automatic) {
+                                    // The material derives its micro-surface from its reflectivity color times the texture's
+                                    // color, scaled by the texture's level
+                                    const reflectivityColor = material.reflectivityColor;
+                                    const level = material.reflectivityTexture.level;
+                                    effect.setFloat3("autoMicroSurfaceColorFactor", reflectivityColor.r * level, reflectivityColor.g * level, reflectivityColor.b * level);
+                                }
+                                if (microSurfaceSources.map) {
+                                    effect.setTexture("microSurfaceSampler", material.microSurfaceTexture);
+                                    effect.setMatrix("microSurfaceMatrix", material.microSurfaceTexture.getTextureMatrix());
+                                    effect.setFloat("microSurfaceLevel", material.microSurfaceTexture.level);
+                                }
                             } else if (material.reflectivityColor !== null) {
                                 effect.setColor3("reflectivityColor", material.reflectivityColor);
                             }
@@ -1918,6 +1986,24 @@ export class GeometryBufferRenderer {
         return target;
     }
 }
+
+/**
+ * Tells whether the geometry pass has the texture coordinates of a texture: it only has the first two UV sets, when the mesh has them.
+ * @param texture the texture, if any
+ * @param mesh the mesh rendered
+ * @returns whether the texture has its coordinates in the geometry pass
+ */
+function HasGeometryPassUV(texture: Nullable<BaseTexture>, mesh: AbstractMesh): boolean {
+    return (
+        !!texture &&
+        ((texture.coordinatesIndex === 0 && mesh.isVerticesDataPresent(VertexBuffer.UVKind)) ||
+            (texture.coordinatesIndex === 1 && mesh.isVerticesDataPresent(VertexBuffer.UV2Kind)))
+    );
+}
+
+// The results of GeometryBufferRenderer._getMicroSurfaceSources, shared rather than allocated on each call
+const NoMicroSurfaceSources = { automatic: false, map: false };
+const MicroSurfaceSources = [NoMicroSurfaceSources, { automatic: true, map: false }, { automatic: false, map: true }, { automatic: true, map: true }];
 
 let _Registered = false;
 /**
