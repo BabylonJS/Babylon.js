@@ -11,6 +11,69 @@ This package contains the Playwright-based test suites for Babylon.js:
 
 ## Running Tests Locally
 
+### BabylonNative visualization tests
+
+Build BabylonNative's Win32 `Playground` target with the Playwright bridge,
+then point the native Playwright project at the executable:
+
+```powershell
+$env:BABYLON_NATIVE_PLAYGROUND = "C:\path\to\BabylonNative\Build\Apps\Playground\Release\Playground.exe"
+# Optional identity for granular excludedEngines matching:
+$env:BABYLON_NATIVE_GRAPHICS_API = "d3d11"   # d3d11 | d3d12 | vk | gl | gles | metal | ...
+$env:BABYLON_NATIVE_PLATFORM = "win32"       # win32 | uwp | android | ios | osx | unix | ...
+npx playwright test --config playwright.config.ts --project native
+```
+
+Native uses the **same** goldens as browser visualization tests under
+`test/visualization/ReferenceImages/` — native output is expected to match web.
+
+Other native hosts can set `BABYLON_NATIVE_TRANSPORT` to an absolute CommonJS module path instead of an executable. The module exports `createTransport(onConsole, signal)` and returns the `NativePageTransport` contract in `nativePage.ts`: protocol requests, abort and asynchronous close. Each Playwright worker owns its transport. An external run owner may retain a device across worker replacement; transport close must reset and release that worker's lease, and the run owner must release every device and tunnel on exit. The shared scene definitions, snapshot assertions and native exclusion tags stay unchanged.
+
+`BABYLON_NATIVE_STARTUP_TIMEOUT_MS` sets the startup deadline (default 30 seconds). The factory must observe its abort signal and finish failed-startup cleanup before rejecting; the signal must not cancel subsequent session cleanup requests.
+
+The native project defaults to zero test retries (`--retries` can override this).
+Native scene-construction errors fail immediately rather than evaluating the same
+scene repeatedly; transient asset-request retries are unchanged. Browser projects
+retain their existing retry behavior. Failed native tests close their transport
+before Playwright replaces the worker, while successful tests reuse the engine.
+Executable hosts terminate; external transports may retain a reset run-owned device.
+Native framebuffer screenshots do not reproduce CSS canvas backgrounds; a test
+requesting `canvasBackgroundColor` fails explicitly rather than ignoring it.
+Native startup is lazy per worker inside `beforeEach`, so a host startup crash
+fails the current test instead of skipping the rest of a `beforeAll` group.
+Shutdown waits at most five seconds before forcing termination, then allows five
+seconds to observe exit; shutdown failures are reported, not silently ignored.
+
+For timing comparisons, keep the catalog, executable, assets, worker count and
+goldens fixed, and retain a structured report:
+
+```powershell
+$env:PLAYWRIGHT_JSON_OUTPUT_NAME = "$PWD\native-results.json"
+npx playwright test --config playwright.config.ts --project native --workers 4 --retries 0 --update-snapshots=none --trace off --reporter=line,json
+```
+
+The report includes engine initialization, snippet fetch, scene preparation,
+rendering, PNG capture and comparison steps. Count actual result statuses;
+unexecuted cases are not passes. Native and legacy validation timings are not
+directly comparable when their catalogs, exclusions or reference images differ.
+
+#### `excludedEngines` for native (combinable, OR)
+
+| Tag | Meaning |
+|---|---|
+| `native` | all native backends/platforms |
+| `native-d3d11` / `native-d3d12` / `native-vk` / `native-gl` / `native-gles` / `native-metal` | one graphics API |
+| `native-win32` / `native-uwp` / `native-android` / `native-ios` / `native-osx` / `native-unix` | one platform |
+| `native-win32-d3d11` (etc.) | compound platform+API |
+
+Examples in `config.json`:
+
+```json
+"excludedEngines": ["native"]
+"excludedEngines": ["native-d3d11", "native-vk"]
+"excludedEngines": ["webgpu", "native-gles"]
+"excludedEngines": ["native-android-gles", "native-ios-metal"]
+```
 ### Linting
 
 Run `npm run lint:check` from the repository root to lint production source and
