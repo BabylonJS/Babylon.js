@@ -16,7 +16,7 @@ import { type Nullable } from "../../../../types";
 import { type Scene } from "../../../../scene.pure";
 import { editableInPropertyPage, PropertyTypeForEdition } from "../../../../Decorators/nodeDecorator";
 import { Logger } from "../../../../Misc/logger";
-import { BindLight, BindLights, PrepareDefinesForLight, PrepareDefinesForLights, PrepareUniformsAndSamplersForLight } from "../../../materialHelper.functions";
+import { BindLight, BindLights, EffectHasDefine, PrepareDefinesForLight, PrepareDefinesForLights, PrepareUniformsAndSamplersForLight } from "../../../materialHelper.functions";
 import { ShaderLanguage } from "../../../../Materials/shaderLanguage";
 import { RegisterClass } from "../../../../Misc/typeStore";
 
@@ -270,6 +270,46 @@ export class LightBlock extends NodeMaterialBlock {
     }
 
     /**
+     * @internal
+     * The light the block is bound to, in its light slot, or else the light of the mesh in the slot, up to the light cap, as bind binds
+     * them now. A light assigned to the block since the build is bound in the slot the block was built with, whatever that slot was
+     * built for.
+     * @param slot the index of the light slot
+     * @param mesh the mesh to draw
+     * @param maxSimultaneousLights the light cap of the material
+     * @returns the light the block binds in the slot, or undefined if it binds none there
+     */
+    public override _getBoundLight(slot: number, mesh: AbstractMesh, maxSimultaneousLights: number): Light | undefined {
+        if (this.light) {
+            return slot === this._lightId ? this.light : undefined;
+        }
+        // The slots PrepareDefinesForLights fills, for every light when the cap is 0
+        const slotCount = maxSimultaneousLights > 0 ? Math.min(mesh.lightSources.length, maxSimultaneousLights) : mesh.lightSources.length;
+        return slot < slotCount ? mesh.lightSources[slot] : undefined;
+    }
+
+    /**
+     * @internal
+     * Only the specular term samples the LTC textures of area lights. The shader of a bound light never defines SPECULARTERM by itself
+     * (only PrepareDefinesForLights does, for the automatic lights), but shader hot swapping can keep drawing with an effect built for
+     * the automatic lights while the shader for the bound light compiles.
+     * @param effect the effect that draws the mesh
+     * @returns true if the block samples the LTC textures with the effect
+     */
+    public override _samplesAreaLightTextures(effect: Effect): boolean {
+        return EffectHasDefine(effect, "SPECULARTERM");
+    }
+
+    /**
+     * @internal
+     * @param effect the effect that draws the mesh
+     * @returns true if the block samples the batches of clustered light containers with the effect
+     */
+    public override _samplesClusteredLights(effect: Effect): boolean {
+        return true;
+    }
+
+    /**
      * Update the uniforms and samples
      * @param state - the build state
      * @param nodeMaterial - the node material
@@ -429,6 +469,8 @@ export class LightBlock extends NodeMaterialBlock {
         const accessor = isWGSL ? "fragmentInputs." : "";
         state.sharedData.forcedBindableBlocks.push(this);
         state.sharedData.blocksWithDefines.push(this);
+        // Whether or not it has a light, as the material checks the lights of every light slot the blocks bind
+        state.sharedData.lightBlocks.push(this);
         if (this.light) {
             state.sharedData.blockingBlocks.push(this);
         }

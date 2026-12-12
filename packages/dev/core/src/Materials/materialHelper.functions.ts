@@ -782,6 +782,31 @@ export function AreLightsTexturesReady(scene: Scene, mesh: AbstractMesh, maxSimu
 }
 
 /**
+ * Checks whether the lights in the light slots of a material's shader are ready, such as the LTC textures of area
+ * lights or the batches of clustered light containers. It considers the same lights as {@link PrepareDefinesForLights}:
+ * the lights that can affect the mesh, up to the material's `maxSimultaneousLights` cap as clamped by
+ * {@link GetSupportedSimultaneousLights}, so a light the shader leaves out can't keep the material from becoming ready.
+ * @param scene The scene the mesh belongs to
+ * @param mesh The mesh to check
+ * @param maxSimultaneousLights The material's max simultaneous lights cap
+ * @param disableLighting Whether lighting is disabled for the material
+ * @returns true if all the lights in the light slots are ready
+ */
+export function AreLightsReady(scene: Scene, mesh: AbstractMesh, maxSimultaneousLights: number, disableLighting = false): boolean {
+    if (!scene.lightsEnabled || disableLighting) {
+        return true;
+    }
+    const lights = mesh.lightSources;
+    const count = Math.min(lights.length, GetSupportedSimultaneousLights(scene, maxSimultaneousLights));
+    for (let i = 0; i < count; i++) {
+        if (!lights[i]._isReady()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * Prepares the defines related to the light information passed in parameter
  * @param scene The scene we are intending to draw
  * @param mesh The mesh the effect is compiling for
@@ -1432,6 +1457,115 @@ export function EffectHasDefine(effect: Nullable<Effect>, define: string): boole
         cache.set(effect, hasDefine);
     }
     return hasDefine;
+}
+
+// For each effect, its light slots and the defines they were read from: a shader fallback changes the defines of an effect
+const EffectLightSlotsCache = /*#__PURE__*/ new WeakMap<Effect, { defines: string; slots: number[] }>();
+
+/**
+ * @internal
+ * Lists the light slots an effect is compiled with (LIGHT0, LIGHT1...), in increasing order. While shader hot swapping keeps the
+ * previous effect of a material drawing, its light slots can differ from those of the defines prepared for its replacement. They
+ * aren't always contiguous either: the shader fallbacks of HandleFallbacksForShadows remove LIGHT1 before LIGHT2.
+ * @param effect the effect
+ * @returns the indices of the light slots of the effect
+ */
+export function _GetEffectLightSlots(effect: Effect): readonly number[] {
+    const defines = effect.defines;
+    let cached = EffectLightSlotsCache.get(effect);
+    if (!cached || cached.defines !== defines) {
+        const slots: number[] = [];
+        for (const match of defines.matchAll(/#define LIGHT(\d+)\n/g)) {
+            slots.push(Number(match[1]));
+        }
+        slots.sort((a, b) => a - b);
+        cached = { defines, slots };
+        EffectLightSlotsCache.set(effect, cached);
+    }
+    return cached.slots;
+}
+
+/**
+ * @internal
+ * A light slot whose light an effect samples resources of: the LTC textures of an area light (AREALIGHTn), or the batches of a
+ * clustered light container (CLUSTLIGHTn, with CLUSTLIGHT_BATCH).
+ */
+interface IEffectLightResourceSlot {
+    /** The index of the light slot */
+    slot: number;
+    /**
+     * The kind of resources the effect samples in the slot, which only a light of the same kind (see Light._getSlotResourceKind)
+     * binds: "area" for AREALIGHTn, "clustered" for CLUSTLIGHTn
+     */
+    kind: "area" | "clustered";
+}
+
+// For each effect, the light slots whose light it samples resources of, and the defines they were read from
+const EffectLightResourceSlotsCache = /*#__PURE__*/ new WeakMap<Effect, { defines: string; slots: IEffectLightResourceSlot[] }>();
+
+/**
+ * @internal
+ * Lists the light slots whose light an effect samples resources of (see IEffectLightResourceSlot), in increasing order. While shader
+ * hot swapping keeps a previous effect drawing, or after a light is assigned to a node material block without building again, the
+ * lights bound in those slots can differ from the ones the effect was built for, or be missing.
+ * @param effect the effect
+ * @returns the light slots, empty if the effect samples no light resources
+ */
+export function _GetEffectLightResourceSlots(effect: Effect): readonly IEffectLightResourceSlot[] {
+    const defines = effect.defines;
+    let cached = EffectLightResourceSlotsCache.get(effect);
+    if (!cached || cached.defines !== defines) {
+        const slots: IEffectLightResourceSlot[] = [];
+        const hasBatches = /#define CLUSTLIGHT_BATCH [1-9]/.test(defines);
+        for (const slot of _GetEffectLightSlots(effect)) {
+            if (defines.indexOf(`#define AREALIGHT${slot}\n`) !== -1) {
+                slots.push({ slot, kind: "area" });
+            } else if (hasBatches && defines.indexOf(`#define CLUSTLIGHT${slot}\n`) !== -1) {
+                slots.push({ slot, kind: "clustered" });
+            }
+        }
+        cached = { defines, slots };
+        EffectLightResourceSlotsCache.set(effect, cached);
+    }
+    return cached.slots;
+}
+
+/**
+ * @internal
+ * Checks whether a light bound in a light slot whose light an effect samples resources of is ready for it: only a ready light of
+ * the kind the slot was built for binds them, whatever its type.
+ * @param light the light bound in the slot, if any
+ * @param resourceSlot the light slot
+ * @returns true if the light is ready for the slot
+ */
+export function _IsLightReadyForEffectResourceSlot(light: Nullable<Light> | undefined, resourceSlot: IEffectLightResourceSlot): boolean {
+    return !!light && light._getSlotResourceKind() === resourceSlot.kind && light._isReady();
+}
+
+/**
+ * @internal
+ * Checks whether an effect can draw with the lights bound in its light slots, as far as their resources go. In a slot the effect was
+ * built for an area light (AREALIGHTn), it samples the LTC textures, and in a slot built for a clustered light container
+ * (CLUSTLIGHTn) with batches, the batches (see _IsLightReadyForEffectResourceSlot).
+ * @param effect the effect, which may have been built for other lights while shader hot swapping keeps it drawing
+ * @param lights the lights bound in the light slots, by slot, such as the light sources of a mesh
+ * @param samplesAreaLights whether the shader of the effect samples the LTC textures of area lights
+ * @param samplesClusteredLights whether the shader of the effect samples the batches of clustered light containers
+ * @returns true if the lights in the light slots of the effect are ready for it
+ */
+export function _AreLightsReadyForEffect(effect: Effect, lights: ArrayLike<Nullable<Light> | undefined>, samplesAreaLights = true, samplesClusteredLights = true): boolean {
+    const resourceSlots = _GetEffectLightResourceSlots(effect);
+    for (let index = 0; index < resourceSlots.length; index++) {
+        const resourceSlot = resourceSlots[index];
+        if (!(resourceSlot.kind === "clustered" ? samplesClusteredLights : samplesAreaLights)) {
+            continue;
+        }
+        const light = resourceSlot.slot < lights.length ? lights[resourceSlot.slot] : null;
+        if (!_IsLightReadyForEffectResourceSlot(light, resourceSlot)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**

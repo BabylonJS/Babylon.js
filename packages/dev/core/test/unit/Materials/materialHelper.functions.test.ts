@@ -6,6 +6,7 @@ import {
     GetSupportedSimultaneousLights,
     BindLights,
     AreLightsTexturesReady,
+    AreLightsReady,
     PrepareAttributesForInstances,
 } from "core/Materials/materialHelper.functions";
 import { Logger } from "core/Misc/logger";
@@ -236,6 +237,36 @@ describe("maxSimultaneousLights clamping against the per-stage uniform buffer li
         expect(AreLightsTexturesReady(makeScene(webGpuLimit), mesh, 10)).toBe(false);
         mesh.lightSources[9].areLightTexturesReady = () => true;
         expect(AreLightsTexturesReady(makeScene(webGpuLimit), mesh, 10)).toBe(true);
+    });
+
+    it("gates readiness on the lights the shader has slots for, and on no others", () => {
+        const mesh = makeMesh(3);
+        for (const light of mesh.lightSources) {
+            light._isReady = () => true;
+        }
+        mesh.lightSources[2]._isReady = () => false;
+        // The third light is past the cap of two, so the shader leaves it out.
+        expect(AreLightsReady(makeScene(undefined), mesh, 2)).toBe(true);
+        expect(AreLightsReady(makeScene(undefined), mesh, 3)).toBe(false);
+        expect(AreLightsReady(makeScene(undefined), mesh, 3, true)).toBe(true);
+    });
+
+    it("gates readiness only on the lights within the uniform buffer budget, as PrepareDefinesForLights does", () => {
+        // Nine lights requested with room for eight: the shader leaves the ninth out, so it can't block the mesh.
+        const mesh = makeMesh(9);
+        for (const light of mesh.lightSources) {
+            light._isReady = () => true;
+            light.areLightTexturesReady = () => true;
+        }
+        mesh.lightSources[8]._isReady = () => false;
+        expect(GetSupportedSimultaneousLights(makeScene(webGpuLimit), 9)).toBe(8);
+        expect(AreLightsReady(makeScene(webGpuLimit), mesh, 9)).toBe(true);
+        mesh.lightSources[7]._isReady = () => false;
+        expect(AreLightsReady(makeScene(webGpuLimit), mesh, 9)).toBe(false);
+        // Unlike AreLightsTexturesReady, which #18797 leaves unclamped on the per-draw path.
+        mesh.lightSources[7]._isReady = () => true;
+        mesh.lightSources[8].areLightTexturesReady = () => false;
+        expect(AreLightsTexturesReady(makeScene(webGpuLimit), mesh, 9)).toBe(false);
     });
 });
 

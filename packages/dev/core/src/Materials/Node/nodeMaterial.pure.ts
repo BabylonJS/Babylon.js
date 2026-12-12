@@ -18,6 +18,7 @@ import { type SubMesh } from "../../Meshes/subMesh.pure";
 import { MaterialDefines } from "../../Materials/materialDefines";
 import { type NodeMaterialOptimizer } from "./Optimizers/nodeMaterialOptimizer";
 import { type Nullable } from "../../types";
+import { type Light } from "../../Lights/light";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
 import { Tools } from "../../Misc/tools.pure";
 import { SfeModeDefine } from "./Blocks/Fragment/smartFilterFragmentOutputBlock.pure";
@@ -64,7 +65,14 @@ import { type PrePassOutputBlock } from "./Blocks/Fragment/prePassOutputBlock.pu
 import { type NodeMaterialTeleportOutBlock } from "./Blocks/Teleport/teleportOutBlock.pure";
 import { type NodeMaterialTeleportInBlock } from "./Blocks/Teleport/teleportInBlock.pure";
 import { Logger } from "core/Misc/logger";
-import { PrepareDefinesForCamera, PrepareDefinesForPrePass, AreLightsTexturesReady } from "../materialHelper.functions";
+import {
+    PrepareDefinesForCamera,
+    PrepareDefinesForPrePass,
+    AreLightsTexturesReady,
+    AreLightsReady,
+    _GetEffectLightResourceSlots,
+    _IsLightReadyForEffectResourceSlot,
+} from "../materialHelper.functions";
 import { ImageProcessingDefinesMixin } from "../imageProcessingConfiguration.defines";
 import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { ShaderLanguage } from "../shaderLanguage";
@@ -1818,10 +1826,35 @@ export class NodeMaterial extends NodeMaterialBase {
             }
         }
 
-        // Check if lights are ready
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
+        // Check if the lights in the shader's light slots are ready
+        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, this.maxSimultaneousLights)) {
+            return false;
+        }
+
+        // Check that the effect that draws the submesh can sample the resources of the lights the blocks bind in its light slots, such
+        // as the LTC textures of area lights. While shader hot swapping keeps a previous effect drawing, or after a light is assigned to
+        // a block without building again, they can differ from the lights it was built for, or be missing.
+        const drawingEffect = subMesh.effect;
+        const lightBlocks = this._sharedData.lightBlocks;
+        const resourceSlots = drawingEffect && lightBlocks.length > 0 ? _GetEffectLightResourceSlots(drawingEffect) : null;
+        if (drawingEffect && resourceSlots && resourceSlots.length > 0) {
+            let samplesAreaLights = false;
+            let samplesClusteredLights = false;
+            for (let blockIndex = 0; blockIndex < lightBlocks.length; blockIndex++) {
+                samplesAreaLights ||= lightBlocks[blockIndex]._samplesAreaLightTextures(drawingEffect);
+                samplesClusteredLights ||= lightBlocks[blockIndex]._samplesClusteredLights(drawingEffect);
+            }
+            for (let slotIndex = 0; slotIndex < resourceSlots.length; slotIndex++) {
+                const resourceSlot = resourceSlots[slotIndex];
+                if (!(resourceSlot.kind === "clustered" ? samplesClusteredLights : samplesAreaLights)) {
+                    continue;
+                }
+                // The blocks bind in order, so the last one to bind a light in the slot wins
+                let light: Light | undefined = undefined;
+                for (let blockIndex = 0; blockIndex < lightBlocks.length; blockIndex++) {
+                    light = lightBlocks[blockIndex]._getBoundLight(resourceSlot.slot, mesh, this.maxSimultaneousLights) ?? light;
+                }
+                if (!_IsLightReadyForEffectResourceSlot(light, resourceSlot)) {
                     return false;
                 }
             }
