@@ -806,6 +806,23 @@ describe("Area light LTC textures", () => {
             expect(getBoundLights).toHaveBeenCalled();
         });
 
+        it.each(["specular", "pbr"] as const)("becomes ready once the LTC table loads with a light cap of 0 (%s output)", async (lighting) => {
+            readyRawTexturesOnUpdate();
+            new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+            const material = await createLitNodeMaterialAsync({ lighting });
+            material.maxSimultaneousLights = 0;
+            const plane = CreatePlane("plane", {}, scene);
+            plane.material = material;
+
+            resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                return isReady(material, plane);
+            }, "the material is ready");
+            // PrepareDefinesForLights fills a slot for every light when the cap is 0.
+            expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT0\n");
+        });
+
         it("becomes ready once the LTC table loads for a subclass of an area light with its own type ID", async () => {
             readyRawTexturesOnUpdate();
             class CustomAreaLight extends RectAreaLight {

@@ -283,7 +283,9 @@ export class LightBlock extends NodeMaterialBlock {
         if (this.light) {
             return slot === this._lightId ? this.light : undefined;
         }
-        return slot < Math.min(mesh.lightSources.length, maxSimultaneousLights) ? mesh.lightSources[slot] : undefined;
+        // The slots PrepareDefinesForLights fills, for every light when the cap is 0
+        const slotCount = maxSimultaneousLights > 0 ? Math.min(mesh.lightSources.length, maxSimultaneousLights) : mesh.lightSources.length;
+        return slot < slotCount ? mesh.lightSources[slot] : undefined;
     }
 
     /**
