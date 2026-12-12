@@ -164,7 +164,7 @@
         var environmentRadiance: vec4f = vec4f(0.f, 0.f, 0.f, 0.f);
         // _____________________________ 2D vs 3D Maps ________________________________
         #if defined(LODINREFLECTIONALPHA) && !defined(REFLECTIONMAP_SKYBOX)
-            var reflectionLOD: f32 = getLodFromAlphaG(reflectionMicrosurfaceInfos.x, alphaG, geoInfo.NdotVUnclamped);
+            var reflectionLOD: f32 = getLodFromAlphaGNdotV(reflectionMicrosurfaceInfos.x, alphaG, geoInfo.NdotVUnclamped);
         #elif defined(LINEARSPECULARREFLECTION)
             var reflectionLOD: f32 = getLinearLodFromRoughness(reflectionMicrosurfaceInfos.x, roughness);
         #else
@@ -227,7 +227,7 @@
         let modifiedAlphaG = alphaB;
         // _____________________________ 2D vs 3D Maps ________________________________
         #if defined(LODINREFLECTIONALPHA) && !defined(REFLECTIONMAP_SKYBOX)
-            var reflectionLOD: f32 = getLodFromAlphaG(reflectionMicrosurfaceInfos.x, modifiedAlphaG, geoInfo.NdotVUnclamped);
+            var reflectionLOD: f32 = getLodFromAlphaGNdotV(reflectionMicrosurfaceInfos.x, modifiedAlphaG, geoInfo.NdotVUnclamped);
         #elif defined(LINEARSPECULARREFLECTION)
             var reflectionLOD: f32 = getLinearLodFromRoughness(reflectionMicrosurfaceInfos.x, roughness);
         #else
