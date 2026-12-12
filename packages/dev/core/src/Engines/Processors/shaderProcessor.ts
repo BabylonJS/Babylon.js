@@ -352,6 +352,7 @@ function MoveCursor(cursor: ShaderCodeCursor, rootNode: ShaderCodeNode, preProce
         if (code !== line) {
             newNode.code = code;
         }
+        newNode.goesOn = cursor.currentLineGoesOn;
         rootNode.children.push(newNode);
 
         // Detect additional defines

@@ -11,6 +11,8 @@ export class ShaderCodeNode {
     additionalDefineValue?: string;
     /** What is read of the line, when it has comments: the line without them */
     code?: string;
+    /** The line goes on with the next one on the same line of the source, as in a macro */
+    goesOn = false;
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     isValid(preprocessors: { [key: string]: string }): boolean {
@@ -78,7 +80,7 @@ export class ShaderCodeNode {
                 }
             }
 
-            result += (value === code ? this.line : value) + "\n";
+            result += (value === code ? this.line : value) + (this.goesOn ? " " : "\n");
         }
 
         for (const child of this.children) {

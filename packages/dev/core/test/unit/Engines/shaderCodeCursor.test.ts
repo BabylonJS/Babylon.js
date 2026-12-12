@@ -11,6 +11,23 @@ function cursorLines(source: string): string[] {
     return lines;
 }
 
+// The lines as they are written out: a line that goes on joins the next one on its line, with a space
+function sourceLines(source: string): string[] {
+    const cursor = new ShaderCodeCursor();
+    cursor.lines = source.split("\n");
+    const lines: string[] = [];
+    let goesOn = false;
+    for (cursor.lineIndex = 0; cursor.currentLine !== undefined; cursor.lineIndex++) {
+        if (goesOn) {
+            lines[lines.length - 1] += " " + cursor.currentLine;
+        } else {
+            lines.push(cursor.currentLine);
+        }
+        goesOn = cursor.currentLineGoesOn;
+    }
+    return lines;
+}
+
 describe("ShaderCodeCursor", () => {
     it("keeps both semicolons of an empty for loop header", () => {
         expect(cursorLines("for (;;) {")).toEqual(["for (;;", ") {"]);
@@ -70,15 +87,12 @@ describe("ShaderCodeCursor", () => {
         expect(cursorLines("if (tint < 0.0) /* intentionally\nempty */ ;\ncolor = vec4(1.0);")).toEqual(["if (tint < 0.0)", "/* intentionally", "empty */;", "color = vec4(1.0);"]);
     });
 
-    it("keeps a directive and the lines it goes on to whole", () => {
-        expect(cursorLines("#define PICK(c) \\\n    /* choose; the color */ \\\n    a = c; b = c; \\\n    vec4(c)\nx = 1; y = 2;")).toEqual([
-            "#define PICK(c) \\",
-            "/* choose; the color */ \\",
-            "a = c; b = c; \\",
-            "vec4(c)",
-            "x = 1;",
-            "y = 2;",
-        ]);
+    it("keeps a directive, indented or not, and the lines it goes on to whole, a statement at a time", () => {
+        for (const indent of ["", "    "]) {
+            const source = `${indent}#define PICK(c) \\\n    /* choose; the color */ \\\n    a = c; b = c; \\\n    vec4(c)\nx = 1; y = 2;`;
+            expect(cursorLines(source)).toEqual(["#define PICK(c) \\", "/* choose; the color */", "\\", "a = c;", "b = c;", "\\", "vec4(c)", "x = 1;", "y = 2;"]);
+            expect(sourceLines(source)).toEqual(["#define PICK(c) \\", "/* choose; the color */ \\", "a = c; b = c; \\", "vec4(c)", "x = 1;", "y = 2;"]);
+        }
     });
 
     it("reads a statement without the comments inside it", () => {

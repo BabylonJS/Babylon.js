@@ -3,6 +3,7 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { WebGPUShaderProcessorWGSL } from "core/Engines/WebGPU/webgpuShaderProcessorsWGSL.pure";
+import { WebGL2ShaderProcessor } from "core/Engines/WebGL/webGL2ShaderProcessors";
 
 describe("ShaderProcessor: comments that hold semicolons", () => {
     let engine: NullEngine;
@@ -31,7 +32,7 @@ describe("ShaderProcessor: comments that hold semicolons", () => {
 
     // a WGSL processor that only lowers the uniform declarations, found as the production one finds them
     function createProcessor() {
-        return { shaderLanguage: ShaderLanguage.WGSL, uniformRegexp: new WebGPUShaderProcessorWGSL().uniformRegexp, uniformProcessor: vi.fn(() => "lowered") };
+        return { shaderLanguage: ShaderLanguage.WGSL, uniformRegexp: new WebGPUShaderProcessorWGSL().uniformRegexp, uniformProcessor: vi.fn((_uniform: string) => "lowered") };
     }
 
     // the code as the compiler reads it: no comments, no blanks
@@ -90,10 +91,20 @@ describe("ShaderProcessor: comments that hold semicolons", () => {
         }
     });
 
-    it("keeps a macro whole when a line it goes on to has a comment or a semicolon", () => {
-        const macro = "#define PICK(c) \\\n    /* choose; the color */ \\\n    color = c; alpha = 1.0; \\\n    vec4(c)";
-        const result = processed(macro + "\nvoid main() { gl_FragColor = PICK(1.0); }");
-        expect(result).toContain("#define PICK(c) \\\n/* choose; the color */ \\\ncolor = c; alpha = 1.0; \\\nvec4(c)\n");
+    it("keeps a macro whole, its directive indented or not, when a line it goes on to has a comment or a semicolon", () => {
+        for (const indent of ["", "    "]) {
+            const macro = `${indent}#define PICK(c) \\\n    /* choose; the color */ \\\n    color = c; alpha = 1.0; \\\n    vec4(c)`;
+            const result = processed(macro + "\nvoid main() { gl_FragColor = PICK(1.0); }");
+            expect(result).toContain("#define PICK(c) \\\n/* choose; the color */ \\\ncolor = c; alpha = 1.0; \\\nvec4(c)\n");
+        }
+    });
+
+    it("migrates each declaration on a line a macro goes on to, and keeps both ends of a comment there, with the real WebGL2 processor", () => {
+        const macro = "#define DECLARE_UV \\\n    varying vec2 vUV; /* note \\\n    continued note */ \\\n    varying vec2 firstUV; varying vec2 secondUV;";
+        for (const indent of ["", "    "]) {
+            const result = processed(`${indent}${macro}\nDECLARE_UV\nvoid main() {}`, new WebGL2ShaderProcessor());
+            expect(result).toContain("#define DECLARE_UV \\\nin vec2 vUV; /* note \\\ncontinued note */ \\\nin vec2 firstUV; in vec2 secondUV;\n");
+        }
     });
 
     // the include defines OMIT_KEEP only if what is in its comment is read

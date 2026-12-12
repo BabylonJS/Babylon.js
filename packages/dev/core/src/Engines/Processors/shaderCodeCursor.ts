@@ -3,6 +3,8 @@ export class ShaderCodeCursor {
     private _lines: string[] = [];
     // What is read of a line that has comments: the line without them
     private _codes = new Map<number, string>();
+    // The lines that go on, on the same line of the source, with the next one
+    private _goesOn = new Set<number>();
     /** Block comments nest in WGSL, not in GLSL. To be set before the lines */
     nestedBlockComments = false;
     lineIndex: number;
@@ -16,6 +18,11 @@ export class ShaderCodeCursor {
         return this._codes.get(this.lineIndex) ?? this._lines[this.lineIndex];
     }
 
+    /** The current line goes on with the next one on the same line of the source: a piece of a line a directive goes on to */
+    get currentLineGoesOn(): boolean {
+        return this._goesOn.has(this.lineIndex);
+    }
+
     get canRead(): boolean {
         return this.lineIndex < this._lines.length - 1;
     }
@@ -23,6 +30,7 @@ export class ShaderCodeCursor {
     set lines(value: string[]) {
         this._lines.length = 0;
         this._codes.clear();
+        this._goesOn.clear();
         let blockCommentDepth = 0;
         // The line goes on the directive before it, which ended in a backslash
         let continued = false;
@@ -42,25 +50,35 @@ export class ShaderCodeCursor {
                 blockCommentDepth = this._scanComments(line, blockCommentDepth, inComment);
             }
 
-            // A line break ends a macro, so a directive and the lines it goes on to are not split. Nor is a line comment
-            const isDirective = !startsInBlockComment && line[0] === "#";
-            if (continued || isDirective || (!startsInBlockComment && line.trim().startsWith("//"))) {
-                const text = continued ? line.trim() : line;
-                if (text) {
-                    // a directive or a line comment is read as before, what goes on a directive out of its comments
-                    this._pushLine(text, continued && hasComment ? ShaderCodeCursor._Code(line, inComment, 0, line.length).trim() : text);
+            const trimmed = line.trim();
+
+            // A line break ends a macro: a line a directive goes on to is read as any line, a statement at a time, but its pieces go on with
+            // each other on its line
+            if (continued) {
+                const first = this._lines.length;
+                this._pushStatements(line, inComment);
+                for (let index = first; index < this._lines.length - 1; index++) {
+                    this._goesOn.add(index);
                 }
-                continued = (continued || isDirective) && line.trimEnd().endsWith("\\");
+                continued = trimmed.endsWith("\\");
+                continue;
+            }
+
+            // A directive, indented or not, and a line comment are read whole, as before
+            const isDirective = !startsInBlockComment && trimmed[0] === "#";
+            if (isDirective || (!startsInBlockComment && trimmed.startsWith("//"))) {
+                const text = isDirective && line[0] !== "#" ? trimmed : line;
+                this._pushLine(text, text);
+                continued = isDirective && trimmed.endsWith("\\");
                 continue;
             }
 
             // Most lines hold no comment and a single statement
             if (!hasComment) {
-                const statement = line.trim();
-                const semicolonIndex = statement.indexOf(";");
-                if (semicolonIndex === -1 || semicolonIndex === statement.length - 1) {
-                    if (statement && statement !== ";") {
-                        this._pushLine(statement, statement);
+                const semicolonIndex = trimmed.indexOf(";");
+                if (semicolonIndex === -1 || semicolonIndex === trimmed.length - 1) {
+                    if (trimmed && trimmed !== ";") {
+                        this._pushLine(trimmed, trimmed);
                     }
                     continue;
                 }
