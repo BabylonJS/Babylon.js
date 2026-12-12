@@ -805,6 +805,40 @@ export class GeometryBufferRenderer {
     }
 
     /**
+     * Tells which of the glossiness sources of a PBRMaterial's reflectivity texture, other than its alpha, the G buffer reproduces:
+     * those the material uses while specular textures are enabled, as far as the geometry pass can sample them where the material
+     * does. It doesn't displace texture coordinates as the material's parallax does, and only has the first two UV sets, so it
+     * leaves out the sources it would sample elsewhere, keeping the micro-surface alone under parallax.
+     * @param material the PBRMaterial, with a reflectivity texture
+     * @param mesh the mesh rendered
+     * @returns whether it reproduces the automatic micro-surface, and the micro-surface texture
+     */
+    private _getMicroSurfaceSources(material: any, mesh: AbstractMesh): { automatic: boolean; map: boolean } {
+        const scene = this._scene;
+        if (material.useMicroSurfaceFromReflectivityMapAlpha || !scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
+            return NoMicroSurfaceSources;
+        }
+        // The conditions of PBRMaterial's PARALLAX define, with a scale that displaces the coordinates
+        const parallax =
+            material.useParallax &&
+            material.parallaxScaleBias !== 0 &&
+            !!material.bumpTexture &&
+            MaterialFlags.BumpTextureEnabled &&
+            !material.disableBumpMap &&
+            !!material.albedoTexture &&
+            MaterialFlags.DiffuseTextureEnabled &&
+            scene.getEngine().getCaps().standardDerivatives;
+        if (parallax) {
+            return NoMicroSurfaceSources;
+        }
+        const map = material.microSurfaceTexture;
+        const mapHasUV =
+            !!map &&
+            ((map.coordinatesIndex === 0 && mesh.isVerticesDataPresent(VertexBuffer.UVKind)) || (map.coordinatesIndex === 1 && mesh.isVerticesDataPresent(VertexBuffer.UV2Kind)));
+        return MicroSurfaceSources[(material.useAutoMicroSurfaceFromReflectivityMap ? 1 : 0) + (mapHasUV ? 2 : 0)];
+    }
+
+    /**
      * Checks whether everything is ready to render a submesh to the G buffer.
      * @param subMesh the submesh to check readiness for
      * @param useInstances is the mesh drawn using instance or not
@@ -975,14 +1009,13 @@ export class GeometryBufferRenderer {
                             if (!material.useMicroSurfaceFromReflectivityMapAlpha) {
                                 defines.push("#define REFLECTIVITY_ALPHA_UNUSED");
                             }
-                            if (!material.useMicroSurfaceFromReflectivityMapAlpha && this._scene.texturesEnabled && MaterialFlags.SpecularTextureEnabled) {
-                                if (material.useAutoMicroSurfaceFromReflectivityMap) {
-                                    defines.push("#define MICROSURFACEAUTOMATIC");
-                                }
-                                if (material.microSurfaceTexture) {
-                                    defines.push("#define MICROSURFACEMAP");
-                                    defines.push(`#define MICROSURFACEMAP_UV${material.microSurfaceTexture.coordinatesIndex + 1}`);
-                                }
+                            const microSurfaceSources = this._getMicroSurfaceSources(material, mesh);
+                            if (microSurfaceSources.automatic) {
+                                defines.push("#define MICROSURFACEAUTOMATIC");
+                            }
+                            if (microSurfaceSources.map) {
+                                defines.push("#define MICROSURFACEMAP");
+                                defines.push(`#define MICROSURFACEMAP_UV${material.microSurfaceTexture.coordinatesIndex + 1}`);
                             }
                             needUv = true;
                         } else if (material.reflectivityColor) {
@@ -1658,19 +1691,18 @@ export class GeometryBufferRenderer {
                             if (material.reflectivityTexture !== null) {
                                 effect.setTexture("reflectivitySampler", material.reflectivityTexture);
                                 effect.setMatrix("reflectivityMatrix", material.reflectivityTexture.getTextureMatrix());
-                                if (!material.useMicroSurfaceFromReflectivityMapAlpha && scene.texturesEnabled && MaterialFlags.SpecularTextureEnabled) {
-                                    if (material.useAutoMicroSurfaceFromReflectivityMap) {
-                                        // The material derives its micro-surface from its reflectivity color times the texture's
-                                        // color, scaled by the texture's level
-                                        const reflectivityColor = material.reflectivityColor;
-                                        const level = material.reflectivityTexture.level;
-                                        effect.setFloat3("autoMicroSurfaceColorFactor", reflectivityColor.r * level, reflectivityColor.g * level, reflectivityColor.b * level);
-                                    }
-                                    if (material.microSurfaceTexture) {
-                                        effect.setTexture("microSurfaceSampler", material.microSurfaceTexture);
-                                        effect.setMatrix("microSurfaceMatrix", material.microSurfaceTexture.getTextureMatrix());
-                                        effect.setFloat("microSurfaceLevel", material.microSurfaceTexture.level);
-                                    }
+                                const microSurfaceSources = this._getMicroSurfaceSources(material, subMesh.getMesh());
+                                if (microSurfaceSources.automatic) {
+                                    // The material derives its micro-surface from its reflectivity color times the texture's
+                                    // color, scaled by the texture's level
+                                    const reflectivityColor = material.reflectivityColor;
+                                    const level = material.reflectivityTexture.level;
+                                    effect.setFloat3("autoMicroSurfaceColorFactor", reflectivityColor.r * level, reflectivityColor.g * level, reflectivityColor.b * level);
+                                }
+                                if (microSurfaceSources.map) {
+                                    effect.setTexture("microSurfaceSampler", material.microSurfaceTexture);
+                                    effect.setMatrix("microSurfaceMatrix", material.microSurfaceTexture.getTextureMatrix());
+                                    effect.setFloat("microSurfaceLevel", material.microSurfaceTexture.level);
                                 }
                             } else if (material.reflectivityColor !== null) {
                                 effect.setColor3("reflectivityColor", material.reflectivityColor);
@@ -1950,6 +1982,10 @@ export class GeometryBufferRenderer {
         return target;
     }
 }
+
+// The results of GeometryBufferRenderer._getMicroSurfaceSources, shared rather than allocated on each call
+const NoMicroSurfaceSources = { automatic: false, map: false };
+const MicroSurfaceSources = [NoMicroSurfaceSources, { automatic: true, map: false }, { automatic: false, map: true }, { automatic: true, map: true }];
 
 let _Registered = false;
 /**

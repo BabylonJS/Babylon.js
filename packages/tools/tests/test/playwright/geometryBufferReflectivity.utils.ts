@@ -5,8 +5,8 @@ import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 // How long each case may take to compile its shaders and load its textures before the test fails.
 const ReadyTimeoutMs = 20000;
 
-/** Material properties to set, with colors as linear RGB arrays and textures as the RGBA bytes of a single texel. */
-type MaterialProperties = Record<string, boolean | number | [number, number, number] | { texel: [number, number, number, number] }>;
+/** Material properties to set, with colors as linear RGB arrays and textures as the RGBA bytes of a single texel, on a UV set. */
+type MaterialProperties = Record<string, boolean | number | [number, number, number] | { texel: [number, number, number, number]; coordinatesIndex?: number }>;
 
 /**
  * A material to render to the geometry buffer.
@@ -20,6 +20,8 @@ interface IReflectivityCase {
     properties: MaterialProperties;
     /** Whether to render with specular textures disabled (MaterialFlags.SpecularTextureEnabled). */
     specularTexturesDisabled?: boolean;
+    /** Whether the sphere has a third UV set, a copy of its first one. */
+    uv3?: boolean;
 }
 
 /**
@@ -68,13 +70,18 @@ async function renderReflectivityAsync(page: Page, errors: string[], reflectivit
                     camera.setTarget(BABYLON.Vector3.Zero());
                     new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, -1), scene);
                     const sphere = BABYLON.MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
+                    if (reflectivityCase.uv3) {
+                        sphere.setVerticesData(BABYLON.VertexBuffer.UV3Kind, sphere.getVerticesData(BABYLON.VertexBuffer.UVKind)!);
+                    }
                     const material = new BABYLON[reflectivityCase.materialClass]("material", scene);
                     const target = material as unknown as Record<string, unknown>;
                     for (const [property, value] of Object.entries(reflectivityCase.properties)) {
                         if (Array.isArray(value)) {
                             target[property] = BABYLON.Color3.FromArray(value);
                         } else if (typeof value === "object") {
-                            target[property] = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array(value.texel), 1, 1, scene);
+                            const texture = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array(value.texel), 1, 1, scene);
+                            texture.coordinatesIndex = value.coordinatesIndex ?? 0;
+                            target[property] = texture;
                         } else {
                             target[property] = value;
                         }
@@ -216,6 +223,55 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                     specularTexturesDisabled: true,
                 },
                 0.6,
+            ],
+            // The geometry pass only has the first two UV sets: it leaves out a micro-surface texture on another one, rather than
+            // sampling it without coordinates.
+            [
+                {
+                    name: "PBRMaterial with a micro-surface texture on the third UV set",
+                    materialClass: "PBRMaterial",
+                    properties: { reflectivityTexture: { texel }, microSurface: 0.6, microSurfaceTexture: { texel: lowMicroSurface, coordinatesIndex: 2 } },
+                    uv3: true,
+                },
+                0.6,
+            ],
+            // The geometry pass doesn't displace texture coordinates as parallax does, so it keeps the micro-surface alone rather
+            // than sampling the textures elsewhere than the material.
+            [
+                {
+                    name: "PBRMaterial with the glossiness derived from textures, under parallax",
+                    materialClass: "PBRMaterial",
+                    properties: {
+                        reflectivityTexture: { texel },
+                        reflectivityColor: [0.5, 0.5, 0.5],
+                        microSurface: 0.6,
+                        useAutoMicroSurfaceFromReflectivityMap: true,
+                        microSurfaceTexture: { texel: highMicroSurface },
+                        albedoTexture: { texel: [255, 255, 255, 255] },
+                        bumpTexture: { texel: [128, 128, 255, 255] },
+                        useParallax: true,
+                    },
+                },
+                0.6,
+            ],
+            // Parallax without a scale doesn't displace the coordinates, so the geometry pass samples the textures as the material.
+            [
+                {
+                    name: "PBRMaterial with the glossiness derived from textures, under parallax without a scale",
+                    materialClass: "PBRMaterial",
+                    properties: {
+                        reflectivityTexture: { texel },
+                        reflectivityColor: [0.5, 0.5, 0.5],
+                        microSurface: 0.8,
+                        useAutoMicroSurfaceFromReflectivityMap: true,
+                        microSurfaceTexture: { texel: highMicroSurface },
+                        albedoTexture: { texel: [255, 255, 255, 255] },
+                        bumpTexture: { texel: [128, 128, 255, 255] },
+                        useParallax: true,
+                        parallaxScaleBias: 0,
+                    },
+                },
+                automaticGlossiness(0.5) * (191 / 255) * 0.8,
             ],
             // The texture's alpha takes precedence over the other sources, as in the material.
             [
