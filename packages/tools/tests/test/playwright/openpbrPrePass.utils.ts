@@ -51,6 +51,8 @@ interface IPrePassCase {
     readPrePassTextures?: string[];
     /** Textures rendered by a frame graph geometry renderer instead, as names of the prepass texture type, texture type and texture format constants. */
     geometryTextures?: [string, string, string][];
+    /** Names of the geometry renderer's texture handles (such as geometryIrradianceTexture) whose texel at the center of the first sphere to read. */
+    readGeometryTextures?: string[];
     /** Renders the first sphere to a render target and reads its center. */
     readCenter?: boolean;
 }
@@ -65,6 +67,8 @@ interface IPrePassCaseResult {
     reflectivity?: number[];
     /** The texels requested by readPrePassTextures, scaled to bytes, by constant name. */
     prePassTexels?: Record<string, number[]>;
+    /** The texels requested by readGeometryTextures, scaled to bytes, by handle name. */
+    geometryTexels?: Record<string, number[]>;
     /** The RGBA bytes at the center of the first sphere rendered to a render target, when requested. */
     center?: number[];
 }
@@ -126,6 +130,7 @@ async function evaluateCaseAsync(page: Page, prePassCase: IPrePassCase): Promise
             const constants = BABYLON.Constants as unknown as Record<string, number>;
             const scene = new BABYLON.Scene(window.engine!);
             let frameGraph: InstanceType<typeof BABYLON.FrameGraph> | null = null;
+            let geometryTask: InstanceType<typeof BABYLON.FrameGraphGeometryRendererTask> | null = null;
             try {
                 scene.clearColor = new BABYLON.Color4(0, 0, 0, 1);
                 const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -6), scene);
@@ -169,6 +174,7 @@ async function evaluateCaseAsync(page: Page, prePassCase: IPrePassCase): Promise
                 if (prePassCase.geometryTextures) {
                     frameGraph = new BABYLON.FrameGraph(scene);
                     const task = new BABYLON.FrameGraphGeometryRendererTask("geometry", frameGraph, scene);
+                    geometryTask = task;
                     task.camera = camera;
                     task.objectList = { meshes: spheres, particleSystems: [], spriteManagers: [] };
                     task.size = { width: size, height: size };
@@ -239,16 +245,19 @@ async function evaluateCaseAsync(page: Page, prePassCase: IPrePassCase): Promise
 
                 const centerX = Math.floor(engine.getRenderWidth() / 2);
                 const centerY = Math.floor(engine.getRenderHeight() / 2);
-                // Reads the center texel of a texture, scaled to bytes whatever the texture type.
-                const readCenterTexel = async (texture: InstanceType<typeof BABYLON.Texture>) => {
-                    const pixel = await texture.readPixels(0, 0, null, true, false, centerX, centerY, 1, 1);
+                // Scales a texel to bytes whatever the texture type.
+                const toBytes = (pixel: ArrayBufferView | null, textureName: string) => {
                     if (pixel instanceof Uint8Array) {
                         return Array.from(pixel);
                     }
                     if (pixel instanceof Float32Array) {
                         return Array.from(pixel, (value) => Math.round(value * 255));
                     }
-                    throw new Error(`The "${prePassCase.name}" case could not read ${texture.name} (${pixel ? pixel.constructor.name : "no pixel"})`);
+                    throw new Error(`The "${prePassCase.name}" case could not read ${textureName} (${pixel ? pixel.constructor.name : "no pixel"})`);
+                };
+                // Reads the center texel of a texture.
+                const readCenterTexel = async (texture: InstanceType<typeof BABYLON.Texture>) => {
+                    return toBytes(await texture.readPixels(0, 0, null, true, false, centerX, centerY, 1, 1), texture.name);
                 };
                 const readPrePassTexture = async (type: number) => {
                     const prePassRenderer = scene.prePassRenderer!;
@@ -258,6 +267,18 @@ async function evaluateCaseAsync(page: Page, prePassCase: IPrePassCase): Promise
                     result.prePassTexels = {};
                     for (const name of prePassCase.readPrePassTextures) {
                         result.prePassTexels[name] = await readPrePassTexture(constants[name]);
+                    }
+                }
+                if (prePassCase.readGeometryTextures) {
+                    result.geometryTexels = {};
+                    for (const name of prePassCase.readGeometryTextures) {
+                        const handle = (geometryTask as unknown as Record<string, number>)[name];
+                        const texture = frameGraph!.textureManager.getTextureFromHandle(handle);
+                        if (!texture) {
+                            throw new Error(`The "${prePassCase.name}" case has no texture for ${name}`);
+                        }
+                        // The center of the geometry renderer's texture, of the case's size.
+                        result.geometryTexels[name] = toBytes(await engine._readTexturePixels(texture, 1, 1, -1, 0, null, true, false, size / 2, size / 2), name);
                     }
                 }
                 if (prePassCase.ssr === "prepass") {
@@ -432,12 +453,30 @@ export function evaluateOpenPBRPrePassTests(engineName: "webgl2" | "webgpu") {
         expect(texels.PREPASS_COLOR_TEXTURE_TYPE[0], message).toBeGreaterThan(32);
         expect(texels.PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE[0], message).toBeGreaterThan(16);
         expect(texels.PREPASS_IRRADIANCE_TEXTURE_TYPE[0], message).toBeGreaterThan(16);
-        // The alpha of the legacy texture is the diffusion profile, none here (255), and that of the other the scattering weight
-        // of OpenPBR's subsurface convolution, which PBRMaterial doesn't scatter through.
+        // The alpha of the legacy texture is the diffusion profile, none here (255), and that of the other the coverage.
         expect(texels.PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE[3], message).toBe(255);
-        expect(texels.PREPASS_IRRADIANCE_TEXTURE_TYPE[3], message).toBe(0);
+        expect(texels.PREPASS_IRRADIANCE_TEXTURE_TYPE[3], message).toBe(255);
         // Without subsurface scattering, both hold the same irradiance, the legacy one clamped to 1.
         expect(Math.abs(texels.PREPASS_IRRADIANCE_TEXTURE_TYPE[0] - texels.PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE[0]), message).toBeLessThanOrEqual(2);
+    });
+
+    test(`PBRMaterial writes its coverage to the alpha of the geometry renderer's irradiance texture (${engineName})`, async ({ page }) => {
+        budgetCases(1);
+        const errors = await preparePageAsync(page, engineName);
+        // With only the irradiance texture requested from a frame graph's geometry renderer, as without the legacy one.
+        const result = await renderCaseAsync(page, errors, {
+            name: "PBRMaterial with the geometry renderer's irradiance",
+            materialClass: "PBRMaterial",
+            materials: [{ albedoColor: [0.8, 0.8, 0.8], metallic: 0, roughness: 0.5 }],
+            light: "hemispheric",
+            geometryTextures: [["PREPASS_IRRADIANCE_TEXTURE_TYPE", "TEXTURETYPE_HALF_FLOAT", "TEXTUREFORMAT_RGBA"]],
+            readGeometryTextures: ["geometryIrradianceTexture"],
+        });
+        const message = JSON.stringify({ texels: result.geometryTexels, errors });
+        expect(errors, message).toEqual([]);
+        const irradiance = result.geometryTexels!.geometryIrradianceTexture;
+        expect(irradiance[0], message).toBeGreaterThan(16);
+        expect(irradiance[3], message).toBe(255);
     });
 
     test(`OpenPBR punctual lights keep their specular whatever their specular color (${engineName})`, async ({ page }) => {

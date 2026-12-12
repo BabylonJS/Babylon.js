@@ -35,9 +35,14 @@ describe("Light uniform buffer updates", () => {
         vi.spyOn(light, "transferToEffect").mockImplementation(() => light);
         vi.spyOn(light, "transferTexturesToEffect").mockImplementation(() => light);
         const update = vi.spyOn(uniformBuffer, "update").mockImplementation(() => {});
-        const updateColor4 = vi.spyOn(uniformBuffer, "updateColor4").mockImplementation(() => {});
+        // The red component of each color uploaded, by uniform, recorded as the light reuses the colors it uploads
+        const uploaded: Record<string, number[]> = {};
+        const updateColor4 = vi.spyOn(uniformBuffer, "updateColor4").mockImplementation((name, color) => {
+            (uploaded[name] ??= []).push(color.r);
+        });
         const specularUpdates = () => updateColor4.mock.calls.filter(([name]) => name === "vLightSpecular").length;
-        return { light, update, specularUpdates };
+        const lastUploaded = (uniform: string) => uploaded[uniform]?.at(-1);
+        return { light, update, specularUpdates, lastUploaded };
     };
 
     const effect = {} as Effect;
@@ -71,6 +76,39 @@ describe("Light uniform buffer updates", () => {
         light._bindLight(0, scene, effect, true);
         expect(update).toHaveBeenCalledTimes(2);
         expect(specularUpdates()).toBe(2);
+    });
+
+    it.each([
+        ["intensity", (light: PointLight) => (light.intensity = 2)],
+        ["diffuse color", (light: PointLight) => light.diffuse.set(2, 2, 2)],
+    ] as const)("updates the light data of a uniform buffer again when the %s changes during the render", (_, change) => {
+        const { light, update, specularUpdates, lastUploaded } = createLight(true);
+        // An OpenPBR group, then a classic PBR group under a black specular light, as the light changes between them.
+        light._bindLight(0, scene, effect, true);
+        light._bindLight(0, scene, effect, false);
+        expect(lastUploaded("vLightDiffuse")).toBe(1);
+        change(light);
+        light._bindLight(0, scene, effect, false);
+        light._bindLight(0, scene, effect, false);
+        expect(update).toHaveBeenCalledTimes(2);
+        expect(lastUploaded("vLightDiffuse")).toBe(2);
+        // The specular data held was written before the change, so the next effect that uses it updates it.
+        expect(specularUpdates()).toBe(1);
+        light._bindLight(0, scene, effect, true);
+        light._bindLight(0, scene, effect, true);
+        expect(update).toHaveBeenCalledTimes(3);
+        expect(specularUpdates()).toBe(2);
+    });
+
+    it("updates the specular data of a uniform buffer again when the specular color changes during the render", () => {
+        const { light, update, lastUploaded } = createLight(true);
+        light._bindLight(0, scene, effect, true);
+        light.specular.set(0.5, 0.5, 0.5);
+        light._bindLight(0, scene, effect, false);
+        expect(update).toHaveBeenCalledTimes(1);
+        light._bindLight(0, scene, effect, true);
+        expect(update).toHaveBeenCalledTimes(2);
+        expect(lastUploaded("vLightSpecular")).toBe(0.5);
     });
 
     it("updates the uniforms for every effect without a uniform buffer", () => {

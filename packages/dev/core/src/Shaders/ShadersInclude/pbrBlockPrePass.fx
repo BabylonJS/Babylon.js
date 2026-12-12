@@ -52,10 +52,9 @@
     #endif
 #endif
 
-// Both irradiance textures can be requested at once, so each is written whether or not the other is. The alpha of this one is
-// the scattering weight of OpenPBR's subsurface convolution, which PBRMaterial doesn't scatter through.
+// Both irradiance textures can be requested at once, so each is written whether or not the other is.
 #ifdef PREPASS_IRRADIANCE
-    WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_IRRADIANCE_INDEX, vec4(irradiance, 0.0));
+    WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_IRRADIANCE_INDEX, vec4(irradiance, writeGeometryInfo));
 #endif
 
 #ifdef PREPASS_IRRADIANCE_LEGACY

@@ -141,8 +141,8 @@ describe("PBRMaterial prepass outputs", () => {
                 const code = preprocess(engine, source, defines, platformName);
                 expect(writtenOutputs(code)).toEqual(["PREPASS_COLOR_INDEX", "PREPASS_IRRADIANCE_INDEX", "PREPASS_IRRADIANCE_LEGACY_INDEX"]);
                 const compact = code.replace(/\s+/g, "");
-                // The modern irradiance is the unscaled irradiance, with no scattering weight; the legacy split is unchanged.
-                expect(compact).toMatch(/[[(]PREPASS_IRRADIANCE_INDEX(?:\]=|,)vec4f?\(irradiance,0\.0\)/);
+                // The modern irradiance is the unscaled irradiance, with its coverage alpha; the legacy split is unchanged.
+                expect(compact).toMatch(/[[(]PREPASS_IRRADIANCE_INDEX(?:\]=|,)vec4f?\(irradiance,writeGeometryInfo\)/);
                 if (scattering) {
                     expect(compact).toMatch(/[[(]PREPASS_COLOR_INDEX(?:\]=|,)vec4f?\(finalColor\.rgb-irradiance,finalColor\.a\)/);
                     expect(compact).toMatch(/irradiance\/sqAlbedo/);

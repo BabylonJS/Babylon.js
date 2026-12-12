@@ -364,9 +364,14 @@ export abstract class Light extends Node implements ISortableLight {
     /** @internal */
     public _renderId: number;
 
-    // Whether the uniform buffer holds the specular data of the render it was last updated for, and the radius it holds
+    // The light data the uniform buffer holds for the render it was last updated for: whether it holds the specular data, and the
+    // values both were computed from
     private _lastUseSpecular: boolean;
+    private _lastScaledIntensity: number;
+    private _lastRange: number;
+    private readonly _lastDiffuse = new Color3();
     private _lastSpecularRadius: number;
+    private readonly _lastSpecular = new Color3();
 
     /**
      * Used internally by ClusteredLight to sort lights
@@ -440,16 +445,20 @@ export abstract class Light extends Node implements ISortableLight {
         this._uniformBuffer.bindToEffect(effect, "Light" + iAsString);
 
         // A uniform buffer is updated once per render, with the specular data once an effect uses it: the effects that don't use it
-        // leave it as it is, so effects that alternate between using it and not don't update the buffer again. A radius changed
-        // during the render, as between rendering groups, is updated for the effects that use it.
+        // leave it as it is, so effects that alternate between using it and not don't update the buffer again. The light's colors,
+        // intensity, range or radius changed during the render, as between rendering groups, update it again.
         const renderId = scene.getRenderId();
-        const sameRender = this._renderId === renderId;
-        const specularDataIsCurrent = this._lastUseSpecular && this._lastSpecularRadius === this.radius;
-        if (!sameRender || (useSpecular && !specularDataIsCurrent) || !this._uniformBuffer.useUbo) {
-            this._lastUseSpecular = useSpecular || (sameRender && this._lastUseSpecular);
+        const scaledIntensity = this.getScaledIntensity();
+        const lightDataIsCurrent =
+            this._renderId === renderId && this._lastScaledIntensity === scaledIntensity && this._lastRange === this.range && this._lastDiffuse.equals(this.diffuse);
+        const specularDataIsCurrent = lightDataIsCurrent && this._lastUseSpecular && this._lastSpecularRadius === this.radius && this._lastSpecular.equals(this.specular);
+        if (!lightDataIsCurrent || (useSpecular && !specularDataIsCurrent) || !this._uniformBuffer.useUbo) {
+            // Specular data written before the other data changed is out of date.
+            this._lastUseSpecular = useSpecular || specularDataIsCurrent;
             this._renderId = renderId;
-
-            const scaledIntensity = this.getScaledIntensity();
+            this._lastScaledIntensity = scaledIntensity;
+            this._lastRange = this.range;
+            this._lastDiffuse.copyFrom(this.diffuse);
 
             this.transferToEffect(effect, iAsString);
 
@@ -459,6 +468,7 @@ export abstract class Light extends Node implements ISortableLight {
                 this.specular.scaleToRef(scaledIntensity, TmpColors.Color3[1]);
                 this._uniformBuffer.updateColor4("vLightSpecular", TmpColors.Color3[1], this.radius, iAsString);
                 this._lastSpecularRadius = this.radius;
+                this._lastSpecular.copyFrom(this.specular);
             }
             needUpdate = true;
         }

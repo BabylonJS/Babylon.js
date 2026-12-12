@@ -56,10 +56,9 @@ var fragData: array<vec4<f32>, SCENE_MRT_COUNT>;
     #endif
 #endif
 
-// Both irradiance textures can be requested at once, so each is written whether or not the other is. The alpha of this one is
-// the scattering weight of OpenPBR's subsurface convolution, which PBRMaterial doesn't scatter through.
+// Both irradiance textures can be requested at once, so each is written whether or not the other is.
 #ifdef PREPASS_IRRADIANCE
-    fragData[PREPASS_IRRADIANCE_INDEX] = vec4f(irradiance, 0.0);
+    fragData[PREPASS_IRRADIANCE_INDEX] = vec4f(irradiance, writeGeometryInfo);
 #endif
 
 #ifdef PREPASS_IRRADIANCE_LEGACY
