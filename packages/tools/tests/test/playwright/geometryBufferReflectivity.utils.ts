@@ -235,6 +235,35 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                 },
                 0.6,
             ],
+            // Nor does it derive the glossiness from the color of a reflectivity texture on another UV set.
+            [
+                {
+                    name: "PBRMaterial with the glossiness derived from a reflectivity texture's color on the third UV set",
+                    materialClass: "PBRMaterial",
+                    properties: { reflectivityTexture: { texel, coordinatesIndex: 2 }, microSurface: 0.6, useAutoMicroSurfaceFromReflectivityMap: true },
+                    uv3: true,
+                },
+                0.6,
+            ],
+            // With specular textures disabled, the materials ignore the glossiness in the texture's alpha too.
+            [
+                {
+                    name: "PBRMaterial with the glossiness in a reflectivity texture, with specular textures disabled",
+                    materialClass: "PBRMaterial",
+                    properties: { reflectivityTexture: { texel }, microSurface: 0.6, useMicroSurfaceFromReflectivityMapAlpha: true },
+                    specularTexturesDisabled: true,
+                },
+                0.6,
+            ],
+            [
+                {
+                    name: "PBRSpecularGlossinessMaterial with a texture, with specular textures disabled",
+                    materialClass: "PBRSpecularGlossinessMaterial",
+                    properties: { specularGlossinessTexture: { texel }, glossiness: 0.6 },
+                    specularTexturesDisabled: true,
+                },
+                0.6,
+            ],
             // The geometry pass doesn't displace texture coordinates as parallax does, so it keeps the micro-surface alone rather
             // than sampling the textures elsewhere than the material.
             [

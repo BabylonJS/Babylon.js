@@ -7,6 +7,7 @@ import { Constants } from "../Engines/constants";
 import { type SmartArray } from "../Misc/smartArray";
 import { Texture } from "../Materials/Textures/texture.pure";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
+import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { MultiRenderTarget } from "../Materials/Textures/multiRenderTarget.pure";
 import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type Scene } from "../scene.pure";
@@ -831,11 +832,10 @@ export class GeometryBufferRenderer {
         if (parallax) {
             return NoMicroSurfaceSources;
         }
-        const map = material.microSurfaceTexture;
-        const mapHasUV =
-            !!map &&
-            ((map.coordinatesIndex === 0 && mesh.isVerticesDataPresent(VertexBuffer.UVKind)) || (map.coordinatesIndex === 1 && mesh.isVerticesDataPresent(VertexBuffer.UV2Kind)));
-        return MicroSurfaceSources[(material.useAutoMicroSurfaceFromReflectivityMap ? 1 : 0) + (mapHasUV ? 2 : 0)];
+        // The automatic micro-surface derives from the reflectivity texture's color, so needs its coordinates too
+        const automatic = material.useAutoMicroSurfaceFromReflectivityMap && HasGeometryPassUV(material.reflectivityTexture, mesh);
+        const map = HasGeometryPassUV(material.microSurfaceTexture, mesh);
+        return MicroSurfaceSources[(automatic ? 1 : 0) + (map ? 2 : 0)];
     }
 
     /**
@@ -948,6 +948,10 @@ export class GeometryBufferRenderer {
                     if (material.specularGlossinessTexture) {
                         defines.push("#define SPECULARGLOSSINESSTEXTURE");
                         defines.push(`#define REFLECTIVITY_UV${material.specularGlossinessTexture.coordinatesIndex + 1}`);
+                        // As the material, which ignores the texture's glossiness while specular textures are disabled
+                        if (!this._scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
+                            defines.push("#define REFLECTIVITY_ALPHA_UNUSED");
+                        }
                         needUv = true;
                         if (material.specularGlossinessTexture.gammaSpace) {
                             defines.push("#define GAMMAREFLECTIVITYTEXTURE");
@@ -1006,7 +1010,7 @@ export class GeometryBufferRenderer {
                             }
                             // As the material, which reads its glossiness from the texture's alpha, or else derives it from the
                             // texture's color and from its micro-surface texture, while specular textures are enabled
-                            if (!material.useMicroSurfaceFromReflectivityMapAlpha) {
+                            if (!material.useMicroSurfaceFromReflectivityMapAlpha || !this._scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
                                 defines.push("#define REFLECTIVITY_ALPHA_UNUSED");
                             }
                             const microSurfaceSources = this._getMicroSurfaceSources(material, mesh);
@@ -1981,6 +1985,20 @@ export class GeometryBufferRenderer {
 
         return target;
     }
+}
+
+/**
+ * Tells whether the geometry pass has the texture coordinates of a texture: it only has the first two UV sets, when the mesh has them.
+ * @param texture the texture, if any
+ * @param mesh the mesh rendered
+ * @returns whether the texture has its coordinates in the geometry pass
+ */
+function HasGeometryPassUV(texture: Nullable<BaseTexture>, mesh: AbstractMesh): boolean {
+    return (
+        !!texture &&
+        ((texture.coordinatesIndex === 0 && mesh.isVerticesDataPresent(VertexBuffer.UVKind)) ||
+            (texture.coordinatesIndex === 1 && mesh.isVerticesDataPresent(VertexBuffer.UV2Kind)))
+    );
 }
 
 // The results of GeometryBufferRenderer._getMicroSurfaceSources, shared rather than allocated on each call
