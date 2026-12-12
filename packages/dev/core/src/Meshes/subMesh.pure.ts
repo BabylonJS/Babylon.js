@@ -59,6 +59,36 @@ export class SubMesh implements ICullable {
         return drawWrapper;
     }
 
+    /** @internal The buffers of GPU-written draw arguments bound per render pass (setIndirectDrawBuffer) */
+    public _indirectDrawBuffers?: Map<number, { buffer: DataBuffer; byteOffset: number }>;
+
+    /**
+     * Makes the draw of this sub mesh in a render pass read its arguments from a buffer filled on the GPU (by a compute shader that
+     * culls instances, for example) instead of the arguments of the CPU. WebGPU only.
+     *
+     * The buffer stays the application's: it is never written into nor released here. It holds the arguments of drawIndexedIndirect
+     * for an indexed draw (indexCount, instanceCount and firstIndex as u32, baseVertex as i32, firstInstance as u32) or of drawIndirect
+     * otherwise (vertexCount, instanceCount, firstVertex and firstInstance, as u32). A firstInstance other than 0 needs the device to be
+     * created with the indirect-first-instance feature (engine.enabledExtensions), not only an adapter that supports it.
+     *
+     * Each draw of the sub mesh in the pass takes the binding, whatever draw context it goes through: the sub mesh's own, the one
+     * a material shares between its meshes, or a ShadowDepthWrapper's. Passes without a binding draw with the CPU arguments, as
+     * before: the arguments of a camera's pass never reach the shadow maps, which need bindings of their own. A new buffer or offset
+     * records the draw's bundle again; new contents written into the same buffer do not. A snapshot (snapshotRendering) must be
+     * recorded again after a binding changes. The binding of a pass goes with its render pass id (releaseRenderPassId).
+     * @param buffer the buffer of the arguments (created with the indirect usage), or null to clear the binding of the pass
+     * @param byteOffset the offset of the arguments in the buffer, in bytes (a multiple of 4)
+     * @param renderPassId the render pass of the binding: camera.renderPassId for a camera, the renderPassIds of a shadow map for a shadow
+     * generator. It is required: a camera rendering to the main framebuffer uses its own render pass id, not Constants.RENDERPASS_MAIN
+     */
+    public setIndirectDrawBuffer(buffer: Nullable<DataBuffer>, byteOffset: number, renderPassId: number): void {
+        if (buffer) {
+            (this._indirectDrawBuffers ??= new Map()).set(renderPassId, { buffer, byteOffset });
+        } else {
+            this._indirectDrawBuffers?.delete(renderPassId);
+        }
+    }
+
     /**
      * @internal
      */
@@ -176,6 +206,14 @@ export class SubMesh implements ICullable {
     public _lastColliderTransformMatrix: Nullable<Matrix> = null;
     /** @internal */
     public _wasDispatched = false;
+    /** @internal Set by dispose. The rendering queues read it for each entry they draw, and call _isRetired only when it is set. */
+    public _isDisposed = false;
+    /** @internal The bits of the rendering managers that dispatched it (RenderingManager._releaseBit). Unlike _wasDispatched, nothing resets them. */
+    public _queuedMask = 0;
+    /** @internal Written while a frozen rendering manager refreshes its queues (RenderingManager._beginReplacement to _endReplacement) */
+    public _queueStamp = 0;
+    /** @internal Written with _queueStamp: the index of the source of the frozen evaluation the submesh was dispatched for */
+    public _queueOrder = 0;
 
     /** @internal */
     public _renderId = 0;
@@ -465,6 +503,22 @@ export class SubMesh implements ICullable {
             return false;
         }
         return boundingInfo.isCompletelyInFrustum(frustumPlanes);
+    }
+
+    /**
+     * @internal
+     * A retired submesh was released by its mesh (new indices, a dispose) and is no longer one of its submeshes: its range may not fit the
+     * geometry anymore, so a rendering queue that still holds it does not draw it. A submesh disposed and then attached again (the save and
+     * restore of the submeshes around a geometry change) is live.
+     * @returns true if the submesh must not be drawn
+     */
+    public _isRetired(): boolean {
+        if (!this._isDisposed) {
+            return false;
+        }
+        // A submesh restored at the place it had (optimizeIndices) is found there; the search is for the arrays reordered since.
+        const subMeshes = this._mesh.subMeshes;
+        return subMeshes[this._id] !== this && subMeshes.indexOf(this) === -1;
     }
 
     /**
@@ -769,6 +823,28 @@ export class SubMesh implements ICullable {
      * @param immediate If true, the effect will be disposed immediately (false by default)
      */
     public dispose(immediate = false): void {
+        this._isDisposed = true;
+        let queuedMask = this._queuedMask;
+        if (queuedMask !== 0) {
+            // It may be an entry of the queues of the rendering managers that dispatched it: the count of each of their bits moves. The queues
+            // of frozen active meshes are not filled again: at its next start, the owner of such a manager evaluates this mesh again, as its
+            // evaluation does (Scene._dispatchReplacementSubMeshes, ObjectRenderer._dispatchReplacementSubMeshes).
+            // Nothing is cleared here: this can run while a list is read (an observer of a world matrix, of a draw). The rendering groups
+            // that hand their queues to code of the application before they draw them compare the count too (RenderingGroup).
+            const scene = this._mesh.getScene();
+            const counts = scene._releasedSubMeshCounts;
+            for (let bit = 0; queuedMask !== 0; bit++, queuedMask >>>= 1) {
+                if (queuedMask & 1) {
+                    counts[bit]++;
+                }
+            }
+            if (scene._activeMeshesFrozen) {
+                // A mesh frozen with the active meshes (freezeMeshes) draws only the submeshes that were ready when it was frozen: it
+                // would draw none of those that replace this one. It checks its submeshes at each draw again, as an unfrozen mesh does.
+                this._mesh._unFreeze();
+            }
+        }
+
         if (this._linesIndexBuffer) {
             this._mesh.getScene().getEngine()._releaseBuffer(this._linesIndexBuffer);
             this._linesIndexBuffer = null;
@@ -779,6 +855,7 @@ export class SubMesh implements ICullable {
         this._mesh.subMeshes.splice(index, 1);
 
         this.resetDrawCache(undefined, immediate);
+        this._indirectDrawBuffers = undefined;
     }
 
     /**

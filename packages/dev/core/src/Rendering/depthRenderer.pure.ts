@@ -370,11 +370,13 @@ export class DepthRenderer {
                 if (!renderingMaterial) {
                     // Alpha test
                     if (material.needAlphaTestingForMesh(effectiveMesh)) {
-                        const alphaTexture = material.getAlphaTestTexture();
+                        const alphaTexture = material._getRedChannelAlphaTestTexture() ?? material.getAlphaTestTexture();
 
                         if (alphaTexture) {
                             effect.setTexture("diffuseSampler", alphaTexture);
                             effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());
+                            effect.setFloat("alphaCutOff", (material as any).alphaCutOff ?? 0.4);
+                            effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
                         }
                     }
 
@@ -518,14 +520,23 @@ export class DepthRenderer {
         const color = false;
 
         // Alpha test
-        if (material.needAlphaTestingForMesh(mesh) && material.getAlphaTestTexture()) {
+        const needAlphaTest = material.needAlphaTestingForMesh(mesh);
+        const redChannelAlphaTexture = needAlphaTest ? material._getRedChannelAlphaTestTexture() : null;
+        const alphaTexture = needAlphaTest ? (redChannelAlphaTexture ?? material.getAlphaTestTexture()) : null;
+        if (alphaTexture) {
             defines.push("#define ALPHATEST");
+            if (redChannelAlphaTexture) {
+                defines.push("#define ALPHAFROMRED");
+            }
             if (mesh.isVerticesDataPresent(VertexBuffer.UVKind)) {
                 attribs.push(VertexBuffer.UVKind);
                 defines.push("#define UV1");
                 uv1 = true;
             }
-            if (mesh.isVerticesDataPresent(VertexBuffer.UV2Kind)) {
+            // The vertex shader reads the second UV set when it is defined, so leave it out when the texture uses the mesh's first UV set.
+            // Only the first two UV sets are available: a texture on a later set is sampled with the second set if the mesh has one, or
+            // else the first, as for every material.
+            if (mesh.isVerticesDataPresent(VertexBuffer.UV2Kind) && (alphaTexture.coordinatesIndex !== 0 || !uv1)) {
                 attribs.push(VertexBuffer.UV2Kind);
                 defines.push("#define UV2");
                 uv2 = true;
@@ -639,6 +650,8 @@ export class DepthRenderer {
                 "viewProjection",
                 "view",
                 "diffuseMatrix",
+                "alphaCutOff",
+                "alphaTestFactor",
                 "depthValues",
                 "morphTargetInfluences",
                 "morphTargetCount",

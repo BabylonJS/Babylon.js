@@ -35,6 +35,9 @@ export function RegisterEnginesExtensionsEngineReadTexture(): void {
         if (!gl) {
             throw new Error("Engine does not have gl rendering context.");
         }
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
         if (!this._dummyFramebuffer) {
             const dummy = gl.createFramebuffer();
 

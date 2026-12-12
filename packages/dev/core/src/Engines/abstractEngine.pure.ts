@@ -23,6 +23,7 @@ import { type IWebRequest } from "../Misc/interfaces/iWebRequest";
 import { type IFileRequest } from "../Misc/fileRequest";
 import { type Texture } from "../Materials/Textures/texture.pure";
 import { type LoadFileError } from "../Misc/fileTools.pure";
+import { GetExtensionFromUrl } from "../Misc/urlTools";
 import { type _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
 import { type IPipelineContext } from "./IPipelineContext";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
@@ -186,11 +187,12 @@ export interface AbstractEngineOptions {
      * applied during construction, so it is already in effect for the first frame.
      *
      * A reversed depth buffer gives more depth precision to distant objects and reduces z-fighting, especially when the
-     * camera covers a large depth range. It is recommended for WebGPU. With WebGL it brings little or no gain, because the
-     * [-1, 1] clip space depth range loses the extra precision.
+     * camera covers a large depth range. It is recommended for WebGPU and for WebGL with the `useNDCHalfZRange` option
+     * and a floating-point depth attachment. WebGL's default [-1, 1] clip-space depth range provides little or no gain.
      * For the best precision, pair it with a floating-point depth buffer (on WebGPU, creating the engine with `stencil: false`
      * makes the main depth buffer `depth32float` instead of `depth24plus-stencil8`).
      *
+     * For WebXR rendering, keep this disabled so depth testing matches the runtime's projection.
      * Custom shaders that write or read depth values must account for the reversed range (see the `USE_REVERSE_DEPTHBUFFER` define).
      */
     useReverseDepthBuffer?: boolean;
@@ -496,6 +498,35 @@ export abstract class AbstractEngine {
     public currentRenderPassId = Constants.RENDERPASS_MAIN;
 
     /**
+     * @internal True while the scene renders a pass it renders again in the next frames (its cameras, the render targets of its frame,
+     * the frame graph): only there can a mesh draw wait for its pipeline (WebGPU asynchronous pipeline creation). A pass rendered once
+     * (an object renderer, of a render target or a frame graph task, with REFRESHRATE_RENDER_ONCE or rendered by a call that its
+     * shouldRender() did not ask for: a GPU picking, the voxelization of IBL shadows, a decal of MeshUVSpaceRenderer; a screenshot through
+     * a render target, a render outside the scene's frame) draws every mesh in that rendering.
+     */
+    public _drawsMayWait = false;
+
+    /**
+     * @internal The depth of the renderings done once that are in progress (an object renderer rendered once, a screenshot through a
+     * render target): while it is not zero, the passes of the scene's frame they render do not let their draws wait either.
+     */
+    public _renderingOnce = 0;
+
+    /**
+     * @internal The mesh whose draws are being submitted (Mesh._processRendering, in any of its passes and whatever draw context its
+     * material gives them): its draws wait together for their render pipelines (WebGPU asynchronous pipeline creation). Null for every
+     * other draw (the bounding box of an occlusion query, a post-process, sprites, particles...), which never waits.
+     */
+    public _pipelineWaitOwner: Nullable<{ _pipelinePendingFrameId: number; _pipelineDrawnFrameId: number }> = null;
+
+    /**
+     * @internal The last frame in which a mesh draw waited for its render pipeline (WebGPU asynchronous pipeline creation). A mesh is held
+     * back in its passes in the frame of its last wait and the next one; until the frame after those, a render target refreshed every N
+     * frames renders in every frame (ObjectRenderer.shouldRender), so that it shows a mesh in the same frames as the other passes.
+     */
+    public _lastPipelineWaitFrameId = -Infinity;
+
+    /**
      * Gets a boolean indicating if the pointer is currently locked
      */
     public isPointerLock = false;
@@ -536,7 +567,7 @@ export abstract class AbstractEngine {
     private _useReverseDepthBuffer = false;
     /**
      * Gets or sets a boolean indicating if depth buffer should be reverse, going from far to near.
-     * This can provide greater z depth for distant objects.
+     * This can provide greater z depth for distant objects. Keep this disabled while rendering WebXR views.
      */
     public get useReverseDepthBuffer(): boolean {
         return this._useReverseDepthBuffer;
@@ -695,6 +726,11 @@ export abstract class AbstractEngine {
                 continue;
             }
 
+            if (effect._loadError && !effect._hasUsableSources) {
+                // No sources to compile: the effect keeps the error of the shader file that failed to load
+                continue;
+            }
+
             effect._pipelineContext = null; // because _prepareEffect will try to dispose this pipeline before recreating it and that would lead to webgl errors
             effect._prepareEffect();
         }
@@ -738,6 +774,9 @@ export abstract class AbstractEngine {
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
         setTimeout(async () => {
             this._clearEmptyResources();
+            if (this._lazyClearPending) {
+                this._cancelLazyClear();
+            }
 
             const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
             const depthFunc = this._depthCullingState.depthFunc;
@@ -790,6 +829,40 @@ export abstract class AbstractEngine {
     }
 
     public set snapshotRendering(activate) {
+        // Do nothing
+    }
+
+    /**
+     * The rendering groups of a rendering are about to be rendered. An engine that records the frame to play it without rendering the
+     * groups (fast snapshot rendering) records the clears issued between the groups until _endRenderingGroups().
+     * @internal
+     */
+    public _beginRenderingGroups(): void {
+        // Do nothing
+    }
+
+    /**
+     * Clears the depth and/or stencil buffer between two rendering groups. This is the clear of the rendering manager, as opposed to
+     * a clear the application issues while the groups are rendered.
+     * @param depth defines if the depth buffer must be cleared
+     * @param stencil defines if the stencil buffer must be cleared
+     * @internal
+     */
+    public _clearBetweenRenderingGroups(depth: boolean, stencil: boolean): void {
+        this.clear(null, false, depth, stencil);
+    }
+
+    /** @internal */
+    public _endRenderingGroups(): void {
+        // Do nothing
+    }
+
+    /**
+     * Issues again the clears the engine recorded while the rendering groups of this rendering were rendered in the recorded frame.
+     * This is for fast snapshot rendering, which does not render the groups.
+     * @internal
+     */
+    public _issueRenderingGroupClearsAgain(): void {
         // Do nothing
     }
 
@@ -1516,6 +1589,91 @@ export abstract class AbstractEngine {
     public abstract clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue?: number): void;
 
     /**
+     * Gets or sets a boolean indicating that the clear a scene issues when it starts rendering into the target of a camera is issued
+     * lazily (true by default). The engine then records that clear and issues it right before the first operation that reads or
+     * writes the target: the first draw into it, another clear of it, a read back, the end of the camera's rendering... When the
+     * camera renders render targets first (shadow maps, mirrors, effect layers), its target is cleared after them, in the render pass
+     * that draws the camera's meshes, instead of in a pass of its own that a tiled GPU stores and loads back. What is rendered does
+     * not change.
+     *
+     * This applies to the cameras that render into a render target (outputRenderTarget, WebXR layers, multiview). The clear of the
+     * canvas is recorded only if lazyCanvasClear is true as well. Set it to false to issue every clear at once.
+     *
+     * Engine and WebGPUEngine import the lazy clear (AbstractEngine/abstractEngine.lazyClear, thinEngine.lazyClear for WebGL): a
+     * ThinEngine without them issues every clear at once.
+     */
+    public lazyClear = true;
+
+    /**
+     * Gets or sets a boolean indicating that the clear a scene issues for a camera that renders into the canvas is issued lazily as
+     * well (false by default, see lazyClear). What reads the canvas without the engine (canvas.toDataURL, a 2D context drawing the
+     * canvas, raw WebGL calls) from a hook that runs between the camera's clear and its first draw (an observer of a render target
+     * the camera renders first, for instance) then finds the canvas as it was before the clear.
+     * What the engine reads (readPixels...) and what the browser presents are not affected. Leave it false if such a hook exists.
+     */
+    public lazyCanvasClear = false;
+
+    /** @internal Set by a scene while it clears the target of a camera: clear() may then record the clear instead of issuing it */
+    public _deferClears = false;
+    /** @internal Whether a clear is recorded and not issued yet */
+    public _lazyClearPending = false;
+    /** @internal Whether a clear is recorded for the bound target: what draws into the bound target, or reads it, issues the clear first */
+    public _lazyClearArmed = false;
+    /** @internal The render target of the recorded clear (null: the default framebuffer, or no clear is recorded) */
+    public _lazyClearTarget: Nullable<RenderTargetWrapper> = null;
+    /** @internal The face, lod and layer the current render target is bound with (see _GetSubTarget) */
+    public _currentSubTarget = 0;
+
+    /**
+     * @internal
+     * Identifies the part of a render target that bindFramebuffer binds
+     * @param faceIndex the face of a cube texture
+     * @param lodLevel the lod level
+     * @param layer the layer of a 2D array texture, or the slice of a 3D texture
+     * @returns a number that differs for two different parts
+     */
+    public static _GetSubTarget(faceIndex: number, lodLevel: number, layer: number): number {
+        return faceIndex + lodLevel * 8 + layer * 256;
+    }
+
+    /**
+     * @internal
+     * Records a clear of the bound target instead of issuing it, if the engine can issue it later with the same result (see
+     * abstractEngine.lazyClear, without which every clear is issued at once). A clear recorded for the same target, with nothing
+     * issued in between, is completed by this one.
+     * @param _color the clear color
+     * @param _backBuffer whether the color is cleared
+     * @param _depth whether the depth is cleared
+     * @param _stencil whether the stencil is cleared
+     * @param _stencilClearValue the value the stencil is cleared with
+     * @returns true if the clear is recorded: false if it must be issued now
+     */
+    public _deferClear(_color: Nullable<IColor4Like>, _backBuffer: boolean, _depth: boolean, _stencil: boolean, _stencilClearValue: number): boolean {
+        return false;
+    }
+
+    /**
+     * @internal
+     * Whether the clear a scene issues for the bound target when it starts rendering a frame can be recorded: false if it must
+     * be the first thing the frame issues
+     * @returns true if it can
+     */
+    public _canDeferFrameClear(): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     * Issues the recorded clear, if any. The engine does it before anything that reads or writes the target of the clear; a scene
+     * does it once the camera has rendered.
+     */
+    public _flushLazyClear(): void {
+        if (this._lazyClearPending) {
+            this._flushRecordedLazyClear();
+        }
+    }
+
+    /**
      * Gets a boolean indicating that only power of 2 textures are supported
      * Please note that you can still use non power of 2 textures but in this case the engine will forcefully convert them
      */
@@ -1634,6 +1792,16 @@ export abstract class AbstractEngine {
         return description;
     }
 
+    /**
+     * Checks whether a texture buffer holds decoded pixels that this engine uploads as it does an already decoded image.
+     * @param _buffer the buffer given to create a texture
+     * @returns false: only engines that upload decoded pixels, such as WebGPU, take them in place of an image
+     * @internal
+     */
+    protected _isUploadableDecodedPixels(_buffer: unknown): boolean {
+        return false;
+    }
+
     protected _createTextureBase(
         url: Nullable<string>,
         noMipmap: boolean,
@@ -1683,7 +1851,18 @@ export abstract class AbstractEngine {
             extension = extension.split("?")[0];
         }
 
-        const loaderPromise = AbstractEngine.GetCompatibleTextureLoader(extension, mimeType);
+        let loaderPromise = AbstractEngine.GetCompatibleTextureLoader(extension, mimeType);
+
+        // a dot in the query string (e.g. "texture.ktx2?v=1.2") hides the extension of the path
+        if (!loaderPromise && !forcedExtension) {
+            const pathExtension = GetExtensionFromUrl(url);
+            if (pathExtension !== extension) {
+                loaderPromise = AbstractEngine.GetCompatibleTextureLoader(pathExtension, mimeType);
+                if (loaderPromise) {
+                    extension = pathExtension;
+                }
+            }
+        }
 
         if (scene) {
             scene.addPendingData(texture);
@@ -1708,7 +1887,15 @@ export abstract class AbstractEngine {
             this._internalTexturesCache.push(texture);
         }
 
+        // set once an image load is reported, through onLoad or as a failed upload of decoded pixels, as below
+        let imageLoadReported = false;
+        // the buffer a fallback load is given: decoded pixels, or the source of pixels the upload rejected, would be uploaded again in place of the fallback image
+        let fallbackBuffer = this._isUploadableDecodedPixels(buffer) ? null : buffer;
         const onInternalError = (message?: string, exception?: any) => {
+            // an image loader, such as the built-in one, can pass on the exception of a callback of that report as a failed load: let it through instead
+            if (imageLoadReported) {
+                throw exception;
+            }
             if (scene) {
                 scene.removePendingData(texture);
             }
@@ -1729,7 +1916,7 @@ export abstract class AbstractEngine {
                         onError,
                         prepareTexture,
                         prepareTextureProcess,
-                        buffer,
+                        fallbackBuffer,
                         texture
                     );
                 }
@@ -1841,12 +2028,47 @@ export abstract class AbstractEngine {
                     texture._buffer = img;
                 }
 
-                prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
+                // the first observer to run when the texture reports itself loaded, which tells an upload error from a load callback's
+                let loadNotified = false;
+                const notificationObserver = texture.onLoadedObservable.add(
+                    (loaded) => {
+                        loadNotified = true;
+                        // the next observer gets this as the event state's last return value, as it would without this observer
+                        return loaded;
+                    },
+                    undefined,
+                    true
+                );
+                try {
+                    prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
+                } catch (e) {
+                    if (loadNotified) {
+                        // the load didn't fail, but a load callback threw: release the callbacks, as a load that completes does
+                        texture.onLoadedObservable.clear();
+                        imageLoadReported = true;
+                        throw e;
+                    }
+                    // A host's image loader can call this with the pixels it decoded, and not expect it to throw.
+                    if (!this._isUploadableDecodedPixels(img)) {
+                        throw e;
+                    }
+                    // the upload rejects decoded pixels it can't convert: report it as a failed load, and load the fallback from its URL
+                    fallbackBuffer = null;
+                    try {
+                        onInternalError("Unable to upload the decoded pixels", e);
+                    } finally {
+                        imageLoadReported = true;
+                    }
+                } finally {
+                    texture.onLoadedObservable.remove(notificationObserver);
+                }
             };
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
             // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
 
-            if (!fromData || isBase64) {
+            if (this._isUploadableDecodedPixels(buffer)) {
+                onload(<ImageBitmap>buffer);
+            } else if (!fromData || isBase64) {
                 if (buffer && (typeof (<HTMLImageElement>buffer).decoding === "string" || (<ImageBitmap>buffer).close)) {
                     onload(<HTMLImageElement>buffer);
                 } else {
@@ -2028,14 +2250,14 @@ export abstract class AbstractEngine {
      */
     // Not mixed with Version for tooling purpose.
     public static get NpmPackage(): string {
-        return "babylonjs@9.35.0";
+        return "babylonjs@9.39.0";
     }
 
     /**
      * Returns the current version of the framework
      */
     public static get Version(): string {
-        return "9.35.0";
+        return "9.39.0";
     }
 
     /**
@@ -2587,6 +2809,140 @@ export abstract class AbstractEngine {
      */
     public _reportDrawCall(numDrawCalls = 1) {
         this._drawCalls?.addCount(numDrawCalls, false);
+    }
+
+    /**
+     * @internal Whether a snapshot is recording with the recorded draws switched on: only then do the meshes and the shadow maps
+     * check a draw against what it was recorded with, and keep what it is rendered with (nothing of it runs otherwise)
+     */
+    public get _recordsDraws(): boolean {
+        return false;
+    }
+
+    /**
+     * @internal While a snapshot records, encodes again the draw last recorded for this draw wrapper, if it is still valid,
+     * instead of binding its mesh and material. Returns false when the draw must be rendered normally. waitOwner is the owner its full
+     * draw would have (see _pipelineWaitOwner): the draws of a mesh wait together for their render pipelines, recorded ones too
+     */
+    public _replayRecordedDraw(_drawWrapper: DrawWrapper, _waitOwner: Nullable<{ _pipelinePendingFrameId: number; _pipelineDrawnFrameId: number }> = null): boolean {
+        return false;
+    }
+
+    /**
+     * @internal Changes when code of the user runs between the draws of the frame (the observers of a mesh and the bind callbacks of its
+     * material, see Mesh.render, the bind callbacks of an effect, the observers of a rendering group and of its sprites and particles,
+     * and its callback before the transparent meshes): it can change any material in place, so the references the materials kept before
+     * it no longer stand for the draws after it (see Material._getRecordedDrawReference)
+     */
+    public _recordedDrawReferencesEpoch = 0;
+
+    /**
+     * @internal Whether _replayRecordedDraw would encode again the draw last recorded for this draw wrapper now: a mesh runs the scene's
+     * steps around its draw only once it knows the draw will not be rendered normally instead
+     */
+    public _canEncodeRecordedDraw(_drawWrapper: DrawWrapper, _waitOwner: Nullable<{ _pipelinePendingFrameId: number; _pipelineDrawnFrameId: number }> = null): boolean {
+        return false;
+    }
+
+    /**
+     * @internal Whether the draw just done for a draw wrapper wrote its per-draw values (what its effect sets when it binds) in a
+     * slot of its own, which a draw recorded with it keeps referencing
+     */
+    public _canKeepRecordedDraw(_drawWrapper: DrawWrapper): boolean {
+        return false;
+    }
+
+    /**
+     * @internal Whether the per-draw values of a draw wrapper are the same bytes as the ones of another draw wrapper of the same effect
+     */
+    public _hasSameDrawValues(_drawWrapper: DrawWrapper, _reference: DrawWrapper): boolean {
+        return false;
+    }
+
+    private _inheritedState: number[] = [];
+
+    /**
+     * @internal Keeps the states a draw inherits from the engine (see _getInheritedState) where it starts, before it sets any: where a
+     * recorded draw is checked before it is encoded again. A draw recorded with others is bound again
+     * @param drawWrapper the draw wrapper of the draw
+     */
+    public _keepInheritedState(drawWrapper: DrawWrapper): void {
+        const state = (drawWrapper._recordedEngineState ??= []);
+        const length = this._getInheritedState(state);
+        if (state.length !== length) {
+            state.length = length;
+        }
+    }
+
+    /**
+     * @internal Whether the engine has the states kept by _keepInheritedState for a draw wrapper
+     * @param drawWrapper the draw wrapper of the draw
+     * @returns true if they did not change
+     */
+    public _hasInheritedState(drawWrapper: DrawWrapper): boolean {
+        const recorded = drawWrapper._recordedEngineState;
+        if (!recorded) {
+            return false;
+        }
+        const current = this._inheritedState;
+        const length = this._getInheritedState(current);
+        if (length !== recorded.length) {
+            return false;
+        }
+        for (let i = 0; i < length; i++) {
+            if (current[i] !== recorded[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * @internal Writes the states the pipeline of a draw reads from the engine, which the draw inherits unless it sets them (the depth
+     * prepass turns the color writes off, the rendering groups set the stencil, ThinDepthPeelingRenderer the blend equation): the color
+     * writes, the depth test, writes and function, the stencil of both faces, the culled faces the engine forces over the material's
+     * (cullBackFaces) and the blend of each target
+     * @param target the array to write them in, from its start
+     * @returns how many were written
+     */
+    protected _getInheritedState(target: number[]): number {
+        target[0] = this.getColorWrite() ? 1 : 0;
+        target[1] = this.getDepthBuffer() ? 1 : 0;
+        target[2] = this.getDepthWrite() ? 1 : 0;
+        target[3] = this.getDepthFunction() ?? 0;
+        target[4] = this.getStencilBuffer() ? 1 : 0;
+        target[5] = this.getStencilFunction();
+        target[6] = this.getStencilFunctionReference();
+        target[7] = this.getStencilFunctionMask();
+        target[8] = this.getStencilMask();
+        target[9] = this.getStencilOperationPass();
+        target[10] = this.getStencilOperationFail();
+        target[11] = this.getStencilOperationDepthFail();
+        target[12] = this.getStencilBackFunction();
+        target[13] = this.getStencilBackOperationPass();
+        target[14] = this.getStencilBackOperationFail();
+        target[15] = this.getStencilBackOperationDepthFail();
+        target[16] = this.cullBackFaces === true ? 1 : this.cullBackFaces === false ? 0 : -1;
+        // the blend as the pipeline reads it from the alpha state: the targets that blend, then the factors and equations of each one
+        // (an alpha mode does not tell the equations: setAlphaMode resets them only when the mode changes)
+        const alphaState = this._alphaState;
+        let blending = 0;
+        let length = 18;
+        if (alphaState._numTargetEnabled > 0) {
+            for (let i = 0; i < 8; i++) {
+                if (!alphaState._alphaBlend[i]) {
+                    continue;
+                }
+                blending |= 1 << i;
+                for (let j = i * 4; j < i * 4 + 4; j++) {
+                    target[length++] = alphaState._blendFunctionParameters[j] ?? -1;
+                }
+                target[length++] = alphaState._blendEquationParameters[i * 2] ?? -1;
+                target[length++] = alphaState._blendEquationParameters[i * 2 + 1] ?? -1;
+            }
+        }
+        target[17] = blending;
+        return length;
     }
     /**
      * Gets the current framerate

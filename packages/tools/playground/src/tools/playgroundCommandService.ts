@@ -219,9 +219,17 @@ export function MakePlaygroundCommandServiceDefinition(globalState: GlobalState,
                 id: "run-playground",
                 description: "Run the current Playground code. The session will restart with a new session ID.",
                 executeAsync: async () => {
+                    if (globalState.unsupportedPlaygroundDocument) {
+                        throw new Error(globalState.unsupportedPlaygroundDocument);
+                    }
                     // Defer the run so the command response is sent before the
                     // scene teardown kills the inspectable WebSocket session.
-                    setTimeout(() => globalState.onRunRequiredObservable.notifyObservers(), 0);
+                    const generation = globalState.documentGeneration;
+                    setTimeout(() => {
+                        if (generation === globalState.documentGeneration && !globalState.unsupportedPlaygroundDocument) {
+                            globalState.onRunRequiredObservable.notifyObservers();
+                        }
+                    }, 0);
                     return "Run triggered.";
                 },
             });
@@ -230,10 +238,11 @@ export function MakePlaygroundCommandServiceDefinition(globalState: GlobalState,
                 id: "get-errors",
                 description: "Get compile and runtime errors from the Playground.",
                 executeAsync: async () => {
+                    const unsupportedDocument = globalState.unsupportedPlaygroundDocument;
                     return JSON.stringify(
                         {
-                            compileErrors: globalState.getDiagnostics(),
-                            runtimeError: lastError,
+                            compileErrors: unsupportedDocument ? [] : globalState.getDiagnostics(),
+                            runtimeError: unsupportedDocument ? { message: unsupportedDocument } : lastError,
                         },
                         null,
                         2

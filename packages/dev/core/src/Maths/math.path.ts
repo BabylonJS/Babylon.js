@@ -27,23 +27,106 @@ export class BezierCurve {
      * @returns the interpolated value
      */
     public static Interpolate(t: number, x1: number, y1: number, x2: number, y2: number): number {
-        if (t === 0) {
+        if (t <= 0) {
             return 0;
         }
+        if (t >= 1) {
+            return 1;
+        }
+
         // Extract X (which is equal to time here)
         const f0 = 1 - 3 * x2 + 3 * x1;
         const f1 = 3 * x2 - 6 * x1;
         const f2 = 3 * x1;
 
+        // Find the curve parameter whose x is t. Newton's method converges in a few steps
+        // where the curve is steep, but its slope is 0 at an end point when x1 is 0 or x2 is 1
+        // (as in the common ease-in curve (0.42, 0, 1, 1)), and in the middle of (1, 0, 0, 1).
+        // Dividing by that slope gave NaN, so keep a bracket around the root and fall back to
+        // bisection when the slope collapses or a Newton step leaves the bracket.
+        //
+        // Newton stops on the step size, not the residual: near a flat X slope the residual can be
+        // below 1e-7 while the parameter (and Y output) is still wrong by >0.003.
+        let lo = 0;
+        let hi = 1;
         let refinedT = t;
-        for (let i = 0; i < 5; i++) {
-            const refinedT2 = refinedT * refinedT;
-            const refinedT3 = refinedT2 * refinedT;
+        let converged = false;
+        for (let i = 0; i < 8; i++) {
+            const x = ((f0 * refinedT + f1) * refinedT + f2) * refinedT - t;
+            if (x === 0) {
+                // The residual is computed zero. Near a stationary point (e.g. the midpoint of
+                // (1, 0, 0, 1) or a small-x2 perturbation of it) the polynomial rounds to t by
+                // cancellation even though the parameter is off. Only accept as an exact root
+                // when the slope is large enough that a true residual of 0 is not just cancellation.
+                const slope = (3.0 * f0 * refinedT + 2.0 * f1) * refinedT + f2;
+                if (Math.abs(slope) > 1e-3) {
+                    converged = true;
+                }
+                break;
+            }
+            if (x < 0) {
+                lo = refinedT;
+            } else {
+                hi = refinedT;
+            }
+            const slope = (3.0 * f0 * refinedT + 2.0 * f1) * refinedT + f2;
+            if (Math.abs(slope) < 1e-6) {
+                break;
+            }
+            const step = x / slope;
+            const next = refinedT - step;
+            if (next < lo || next > hi) {
+                break;
+            }
+            refinedT = next;
+            if (Math.abs(step) < 1e-7) {
+                converged = true;
+                break;
+            }
+        }
 
-            const x = f0 * refinedT3 + f1 * refinedT2 + f2 * refinedT;
-            const slope = 1.0 / (3.0 * f0 * refinedT2 + 2.0 * f1 * refinedT + f2);
-            refinedT -= (x - t) * slope;
-            refinedT = Math.min(1, Math.max(0, refinedT));
+        if (!converged) {
+            // x grows monotonically from 0 to 1 for x1 and x2 in [0, 1]; bisect until the
+            // parameter bracket is narrow enough.
+            for (let i = 0; i < 40; i++) {
+                if (hi - lo < 1e-7) {
+                    break;
+                }
+                const mid = (lo + hi) / 2;
+                const x = ((f0 * mid + f1) * mid + f2) * mid;
+                if (x === t) {
+                    // Horner residual is zero. Near the stationary center this can be cancellation
+                    // (e.g. x2 = 2**-53 shifts the root by ~2e-6 but x(0.5) still rounds to t).
+                    // Use the Bernstein form with compensated summation to get the sign of the
+                    // true residual before accepting equality or bracketing.
+                    const sm = 1 - mid;
+                    const a = 3 * sm * sm * mid * x1;
+                    const b = 3 * sm * mid * mid * x2;
+                    const c = mid * mid * mid;
+                    const p = a + b;
+                    const ep = b - (p - a);
+                    const q = p + c;
+                    const eq = c - (q - p) + ep;
+                    const r = q - t;
+                    const er = -t - (r - q) + eq;
+                    const cr = r + er;
+                    if (cr === 0) {
+                        lo = mid;
+                        hi = mid;
+                        break;
+                    }
+                    if (cr < 0) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                } else if (x < t) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            refinedT = (lo + hi) / 2;
         }
 
         // Resolve cubic bezier for the given x
@@ -299,7 +382,7 @@ export class Path2 {
             return res;
         };
         const startPoint = this._points[this._points.length - 1];
-        for (let i = 0; i <= numberOfSegments; i++) {
+        for (let i = 1; i <= numberOfSegments; i++) {
             const step = i / numberOfSegments;
             const x = equation(step, startPoint.x, controlX, endX);
             const y = equation(step, startPoint.y, controlY, endY);
@@ -337,7 +420,7 @@ export class Path2 {
             return res;
         };
         const startPoint = this._points[this._points.length - 1];
-        for (let i = 0; i <= numberOfSegments; i++) {
+        for (let i = 1; i <= numberOfSegments; i++) {
             const step = i / numberOfSegments;
             const x = equation(step, startPoint.x, originTangentX, destinationTangentX, endX);
             const y = equation(step, startPoint.y, originTangentY, destinationTangentY, endY);
@@ -725,7 +808,8 @@ export class Path3D {
         }
 
         slicePoints.push(...curvePoints.slice(startIndex, endIndex));
-        if (end !== 1.0 || start === 1.0) {
+        // An end at an existing vertex is already included. Keep two points for a zero-length slice.
+        if ((end !== 1.0 || start === 1.0) && (slicePoints.length < 2 || !slicePoints[slicePoints.length - 1].equals(endPoint))) {
             slicePoints.push(endPoint);
         }
         return new Path3D(slicePoints, this.getNormalAt(start), this._raw, this._alignTangentsWithPath);
@@ -1089,7 +1173,7 @@ export class Curve3 {
      * @param first (Vector3) the first point the arc must pass through.
      * @param second (Vector3) the second point the arc must pass through.
      * @param third (Vector3) the third point the arc must pass through.
-     * @param steps (number) the larger the number of steps the more detailed the arc.
+     * @param steps (number) the larger the number of steps the more detailed the arc. For a full circle, use a positive count: an integer gives that many equal segments, and zero gives only the first point.
      * @param closed (boolean) optional with default false, when true forms the chord from the first and third point
      * @param fullCircle Circle (boolean) optional with default false, when true forms the complete circle through the three points
      * @returns the created Curve3
@@ -1123,11 +1207,21 @@ export class Curve3 {
         const xAxis = radiusVec.normalize();
         const yAxis = Vector3.Cross(zAxis, xAxis).normalize();
         if (fullCircle) {
-            const dStep = (2 * Math.PI) / steps;
-            for (let theta = 0; theta <= 2 * Math.PI; theta += dStep) {
-                arc.push(center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta)))));
+            // Seed with an exact clone of first so the opening point matches the input exactly
+            // rather than the trig reconstruction, which can differ by one ULP.
+            arc.push(first.clone());
+            // Any positive count closes the path, so counts below one still give two samples and a tangent frame.
+            if (steps > 0) {
+                const dStep = (2 * Math.PI) / steps;
+                // Count the steps instead of adding dStep up to 2 * PI: depending on rounding, the sum
+                // reached 2 * PI or not, so the circle sometimes ended with a duplicate of its first point.
+                // Start from index 1; first.clone() already covers the theta=0 position.
+                for (let i = 1; i < steps; i++) {
+                    const theta = i * dStep;
+                    arc.push(center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta)))));
+                }
+                arc.push(first.clone());
             }
-            arc.push(first);
         } else {
             const dStep = 1 / steps;
             let theta = 0;

@@ -10,6 +10,8 @@ import { TransformNode } from "core/Meshes/transformNode";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { Texture } from "core/Materials/Textures/texture";
 import { type IKHRInteractivity, type IKHRInteractivity_Graph } from "babylonjs-gltf2interface";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { _AddInteractivityObjectModel, _RegisterKHRInteractivityRuntime } from "../../../src/glTF/2.0/Extensions/KHR_interactivity.pure";
@@ -672,6 +674,111 @@ describe("KHR_interactivity FlowGraph export", () => {
             ],
         });
         expect(() => plan.build(context)).toThrowError(KHRInteractivityExportError);
+    });
+
+    it.each(["literal", "ref-style"])("reports the material a %s material pointer references before the export", async (style) => {
+        const material = new StandardMaterial("referenced", scene);
+        const other = new StandardMaterial("other", scene);
+        const pointer = style === "literal" ? "/materials/0/pbrMetallicRoughness/metallicFactor" : "/materials/{target}/pbrMetallicRoughness/metallicFactor";
+        const graph: IKHRInteractivity_Graph = {
+            types: [{ signature: "ref" }, { signature: "float" }],
+            declarations: [{ op: "pointer/set" }],
+            nodes: [
+                {
+                    declaration: 0,
+                    configuration: { pointer: { value: [pointer] }, type: { value: [1] } },
+                    values: { ...(style === "literal" ? {} : { target: { type: 0, value: ["/materials/0"] } }), value: { type: 1, value: [0.25] } },
+                },
+            ],
+        };
+        const sourceGLTF = {
+            materials: [material, other].map((babylonMaterial, index) => ({
+                index,
+                _data: { 0: { babylonMaterial, babylonMeshes: [], promise: Promise.resolve() } },
+            })),
+        };
+        const plan = await CreatePlan({ graphs: [graph] }, sourceGLTF);
+        expect(plan.analyze().diagnostics).toEqual([]);
+
+        const referenced = plan.getReferencedMaterials()!;
+        expect(referenced).toHaveLength(1);
+        expect(referenced[0]).toBe(material);
+        expect(plan.getReferencedTextures()).toEqual([]);
+        // The real build is unaffected.
+        let resolved: unknown;
+        plan.build({ ...context, getMaterialIndex: (target) => ((resolved = target), 3) });
+        expect(resolved).toBe(material);
+    });
+
+    // An editor-authored scene object in a variable without a source value, which names no collection, so build looks
+    // it up in every collection.
+    it.each(["node", "material"])("reports only materials among editor-authored %s references", async (kind) => {
+        const node = new TransformNode("node", scene);
+        const material = new StandardMaterial("material", scene);
+        const graph: IKHRInteractivity_Graph = {
+            types: [{ signature: "ref" }],
+            variables: [{ type: 0 }],
+        };
+        const sourceGLTF = {
+            nodes: [{ index: 0, _babylonTransformNode: node }],
+            materials: [{ index: 0, _data: { 0: { babylonMaterial: material, babylonMeshes: [], promise: Promise.resolve() } } }],
+        };
+        const plan = await CreatePlan({ graphs: [graph] }, sourceGLTF);
+        coordinator.flowGraphs[0].metadata!.khrInteractivity!.authoredVariableValues = { 0: [kind === "node" ? node : material] };
+
+        const referenced = plan.getReferencedMaterials()!;
+        expect(referenced).toHaveLength(kind === "node" ? 0 : 1);
+        if (kind === "material") {
+            expect(referenced[0]).toBe(material);
+        }
+    });
+
+    it("cannot tell which materials a source-preserving plan references", async () => {
+        const material = new StandardMaterial("referenced", scene);
+        const graph: IKHRInteractivity_Graph = {
+            types: [{ signature: "float" }],
+            declarations: [{ op: "pointer/set" }],
+            nodes: [
+                {
+                    declaration: 0,
+                    configuration: { pointer: { value: ["/materials/0/pbrMetallicRoughness/metallicFactor"] }, type: { value: [0] } },
+                    values: { value: { type: 0, value: [0.25] } },
+                },
+            ],
+        };
+        const sourceGLTF = { materials: [{ index: 0, _data: { 0: { babylonMaterial: material, babylonMeshes: [], promise: Promise.resolve() } } }] };
+        const plan = await CreatePlan({ graphs: [graph] }, sourceGLTF, true);
+        expect(plan.analyze().diagnostics).toEqual([]);
+
+        expect(plan.getReferencedMaterials()).toBeUndefined();
+        expect(plan.getReferencedTextures()).toBeUndefined();
+    });
+
+    it.each(["textures", "images", "samplers"])("reports the texture a reference to %s resolves before the export", async (collection) => {
+        const texture = new Texture(null, scene);
+        const other = new Texture(null, scene);
+        const graph: IKHRInteractivity_Graph = {
+            types: [{ signature: "ref" }],
+            variables: [{ type: 0, value: [`/${collection}/0`] }],
+        };
+        const sourceGLTF = {
+            textures: [texture, other].map((babylonTexture, index) => ({
+                index,
+                sampler: index,
+                source: index,
+                _babylonTextures: [babylonTexture],
+                _babylonTextureSources: [{ imageIndex: index, samplerIndex: index, babylonTexture }],
+            })),
+            images: [{ index: 0 }, { index: 1 }],
+            samplers: [{ index: 0 }, { index: 1 }],
+        };
+        const plan = await CreatePlan({ graphs: [graph] }, sourceGLTF);
+        expect(plan.analyze().diagnostics).toEqual([]);
+
+        const referenced = plan.getReferencedTextures()!;
+        expect(referenced).toHaveLength(1);
+        expect(referenced[0]).toBe(texture);
+        expect(plan.getReferencedMaterials()).toEqual([]);
     });
 
     it("rejects an extension-backed pointer with a ref-style material index", async () => {

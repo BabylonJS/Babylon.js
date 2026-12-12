@@ -4,6 +4,7 @@ import { serialize, serializeAsColor3, expandToProperty, serializeAsFresnelParam
 import { SmartArray } from "../Misc/smartArray";
 import { type IAnimatable } from "../Animations/animatable.interface";
 import { type Nullable } from "../types";
+import { type UniformBuffer } from "./uniformBuffer";
 import { Scene } from "../scene.pure";
 import { type Matrix } from "../Maths/math.vector.pure";
 import { Color3, TmpColors } from "../Maths/math.color.pure";
@@ -26,7 +27,7 @@ import { type RenderTargetTexture } from "../Materials/Textures/renderTargetText
 import { MaterialFlags } from "./materialFlags";
 import { Constants } from "../Engines/constants";
 import { EffectFallbacks } from "./effectFallbacks";
-import { type Effect, type IEffectCreationOptions } from "./effect.pure";
+import { type IEffectCreationOptions } from "./effect.pure";
 import { DetailMapConfiguration } from "./material.detailMapConfiguration";
 import { AddClipPlaneUniforms, BindClipPlane } from "./clipPlaneMaterialHelper";
 import { PrepareVertexPullingUniforms, BindVertexPullingUniforms, type IVertexPullingMetadata } from "./vertexPullingHelper.functions";
@@ -67,8 +68,6 @@ import { ImageProcessingMixin } from "./imageProcessing";
 import { RegisterClass } from "../Misc/typeStore";
 
 /* eslint-disable @typescript-eslint/naming-convention */
-
-const onCreatedEffectParameters = { effect: null as unknown as Effect, subMesh: null as unknown as Nullable<SubMesh> };
 
 class StandardMaterialDefinesBase extends PrepassDefinesMixin(UVDefinesMixin(MaterialDefines)) {}
 
@@ -727,6 +726,32 @@ export class StandardMaterial extends StandardMaterialBase {
     }
 
     /**
+     * @internal
+     */
+    public override _getAlphaTestFactor(): number {
+        // With a transparency mode, the alpha test compares the product of every alpha source, the material alpha
+        // included (ALPHATEST_AFTERALLALPHACOMPUTATIONS), and the diffuse alpha only with ALPHAFROMDIFFUSE. Report the
+        // material alpha only when that product is the material alpha times the diffuse alpha. With other sources that
+        // a pass sampling the diffuse texture alone cannot reproduce, or a custom shader, keep 1: the diffuse alpha
+        // alone, as before. Keep 1 as well when parallax or texture repetition moves the color pass's diffuse sample
+        // away from the plain UV that the depth passes sample. Both follow the define preparation's engine checks.
+        const engine = this.getScene().getEngine();
+        const usesParallax = this._useParallax && !!this._bumpTexture && StandardMaterial.BumpTextureEnabled && engine.getCaps().standardDerivatives;
+        const usesTextureRepetition = this.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
+        const testsMaterialTimesDiffuseAlpha =
+            !this.customShaderNameResolve &&
+            !usesParallax &&
+            !usesTextureRepetition &&
+            this.transparencyMode !== null &&
+            this._shouldUseAlphaFromDiffuseTexture() &&
+            StandardMaterial.DiffuseTextureEnabled &&
+            this.getScene().texturesEnabled &&
+            !(this._opacityTexture && StandardMaterial.OpacityTextureEnabled) &&
+            !(this._opacityFresnelParameters?.isEnabled && StandardMaterial.FresnelEnabled);
+        return testsMaterialTimesDiffuseAlpha ? this.alpha : 1;
+    }
+
+    /**
      * Get if the submesh is ready to be used and all its information available.
      * Child classes can use it to update shaders
      * @param mesh defines the mesh to check
@@ -1291,11 +1316,7 @@ export class StandardMaterial extends StandardMaterialBase {
             this._eventInfo.customCode = undefined;
 
             if (effect) {
-                if (this._onEffectCreatedObservable) {
-                    onCreatedEffectParameters.effect = effect;
-                    onCreatedEffectParameters.subMesh = subMesh;
-                    this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters);
-                }
+                this._notifyEffectCreated(effect, subMesh);
 
                 // Use previous effect while new one is compiling
                 if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
@@ -1326,6 +1347,14 @@ export class StandardMaterial extends StandardMaterialBase {
         this._checkScenePerformancePriority();
 
         return true;
+    }
+
+    /**
+     * @returns the managed uniform buffer of the material, which bindForSubMesh binds to the "Material" uniform block
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffer;
     }
 
     /**
@@ -1844,7 +1873,7 @@ export class StandardMaterial extends StandardMaterialBase {
     /**
      * Makes a duplicate of the material, and gives it a new name
      * @param name defines the new name for the duplicated material
-     * @param cloneTexturesOnlyOnce - if a texture is used in more than one channel (e.g diffuse and opacity), only clone it once and reuse it on the other channels. Default false.
+     * @param cloneTexturesOnlyOnce - if a texture is used in more than one channel (e.g diffuse and opacity), only clone it once and reuse it on the other channels. Default true.
      * @param rootUrl defines the root URL to use to load textures
      * @returns the cloned material
      */

@@ -348,6 +348,21 @@ class _InternalAbstractMeshDataInfo {
      * Used in frame graph mode only, to know which meshes to update when in frozen mode
      */
     public _wasActiveLastFrame = false;
+    /**
+     * Asynchronous pipeline creation: the last frame in which a draw of the mesh waited for its render pipeline, and the last frame in
+     * which one was done (shared by the draw contexts of all the passes of the mesh)
+     */
+    public _pipelinePendingFrameId = -2;
+    public _pipelineDrawnFrameId = -1;
+    /**
+     * Asynchronous pipeline creation: the mesh whose draws the draws of this mesh wait with (a compositor drawn for another mesh), or
+     * null for its own
+     */
+    public _pipelineWaitOwner: Nullable<_InternalAbstractMeshDataInfo> = null;
+    public _instancedBuffers: any = undefined;
+    public _edgesShareWithInstances: any = undefined;
+    public _thinInstanceEnablePicking: any = undefined;
+    public _thinInstanceAllowAutomaticStaticBufferRecreation: any = undefined;
 }
 
 /**
@@ -399,6 +414,12 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      *  If not, apply the Bounding Sphere Only strategy. No Bounding Box is tested here.
      */
     public static readonly CULLINGSTRATEGY_OPTIMISTIC_INCLUSION_THEN_BSPHERE_ONLY = Constants.MESHES_CULLINGSTRATEGY_OPTIMISTIC_INCLUSION_THEN_BSPHERE_ONLY;
+
+    /**
+     * Object used to store instanced buffers defined by user
+     * @see https://doc.babylonjs.com/features/featuresDeepDive/mesh/copies/instances#custom-buffers
+     */
+    declare public instancedBuffers: { [key: string]: any };
 
     /**
      * No billboard
@@ -1165,6 +1186,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @internal Internal use only.
      */
     public _uniformBuffer: UniformBuffer;
+    private _canCreateUniformBuffer = false;
 
     // Constructor
 
@@ -1185,6 +1207,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         // Mesh Uniform Buffer.
         this._uniformBuffer = new UniformBuffer(this.getScene().getEngine(), undefined, undefined, name, !this.getScene().getEngine().isWebGPU);
         this._buildUniformLayout();
+        this._canCreateUniformBuffer = true;
 
         switch (scene.performancePriority) {
             case ScenePerformancePriority.Aggressive:
@@ -1200,7 +1223,6 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     protected _buildUniformLayout(): void {
         this._uniformBuffer.addUniform("world", 16);
         this._uniformBuffer.addUniform("visibility", 1);
-        this._uniformBuffer.create();
     }
 
     /**
@@ -1209,6 +1231,9 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public transferToEffect(world: Matrix): void {
         const ubo = this._uniformBuffer;
+        if (!this._canCreateUniformBuffer && ubo.useUbo) {
+            return;
+        }
 
         ubo.updateMatrix("world", world);
         ubo.updateFloat("visibility", this._internalAbstractMeshDataInfo._visibility);
@@ -1216,11 +1241,22 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         ubo.update();
     }
 
+    /** @internal */
+    public _transferToEffectIfAllocated(world: Matrix): void {
+        if (this.transferToEffect === AbstractMesh.prototype.transferToEffect && this._uniformBuffer.useUbo && !this._uniformBuffer.getBuffer()) {
+            return;
+        }
+        this.transferToEffect(world);
+    }
+
     /**
      * Gets the mesh uniform buffer.
      * @returns the uniform buffer of the mesh.
      */
     public getMeshUniformBuffer(): UniformBuffer {
+        if (this._canCreateUniformBuffer) {
+            this._uniformBuffer.create();
+        }
         return this._uniformBuffer;
     }
 
@@ -2566,6 +2602,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             this.disableFacetData();
         }
 
+        this._canCreateUniformBuffer = false;
         this._uniformBuffer.dispose();
 
         this.onAfterWorldMatrixUpdateObservable.clear();
@@ -3052,6 +3089,19 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     }
 }
 
+if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "instancedBuffers")) {
+    Object.defineProperty(AbstractMesh.prototype, "instancedBuffers", {
+        get(this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._instancedBuffers;
+        },
+        set(this: AbstractMesh, value: { [key: string]: any }) {
+            this._internalAbstractMeshDataInfo._instancedBuffers = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+}
+
 let _Registered = false;
 /**
  * Register side effects for abstractMesh.
@@ -3094,9 +3144,6 @@ if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "occlusionForRender
 }
 if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "decalMap")) {
     Object.defineProperty(AbstractMesh.prototype, "decalMap", _MissingSideEffectProperty("AbstractMesh", "decalMap"));
-}
-if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "instancedBuffers")) {
-    Object.defineProperty(AbstractMesh.prototype, "instancedBuffers", _MissingSideEffectProperty("AbstractMesh", "instancedBuffers"));
 }
 if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "physicsImpostor")) {
     Object.defineProperty(AbstractMesh.prototype, "physicsImpostor", _MissingSideEffectProperty("AbstractMesh", "physicsImpostor"));

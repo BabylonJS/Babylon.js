@@ -53,6 +53,7 @@ function createTrackedResource<T extends object>(): T {
 
 const Provider: IWebGPURenderPassCommandRecorderProvider = {
     protocolVersion: WebGPURenderPassCommandStreamProtocolVersion,
+    recordsAtomically: true,
     isEnabled: () => true,
     getResourceId: (resource: Nullable<object>) => (resource ? (ResourceIds.get(resource) ?? 0) : 0),
 };
@@ -183,6 +184,7 @@ function submitDraw(batcher: RenderCommandBatcher<IWebGPURenderPassDrawCommand>,
         instancesCount: 1,
         start,
         indirectDrawBuffer: null,
+        indirectDrawByteOffset: 0,
     });
 
     // The scenarios below are only meaningful if the draw actually takes the batched path.

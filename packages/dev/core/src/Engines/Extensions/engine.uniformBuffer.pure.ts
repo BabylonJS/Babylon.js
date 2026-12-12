@@ -99,6 +99,7 @@ export function RegisterEngineUniformBuffer(): void {
         const program = (pipelineContext as WebGLPipelineContext).program!;
 
         const uniformLocation = this._gl.getUniformBlockIndex(program, blockName);
+        (pipelineContext as WebGLPipelineContext)._setUniformBlockIndex(blockName, uniformLocation);
 
         if (uniformLocation !== 0xffffffff) {
             this._gl.uniformBlockBinding(program, uniformLocation, index);

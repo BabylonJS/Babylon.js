@@ -1,0 +1,61 @@
+{
+    "name": "@babylonjs/gui-mcp-server",
+    "version": "9.39.0",
+    "description": "MCP server for AI-driven Babylon.js GUI layout and design",
+    "type": "module",
+    "bin": {
+        "babylonjs-gui-mcp": "dist/gui-mcp-server.js"
+    },
+    "mcpName": "com.babylonjs/gui",
+    "files": [
+        "dist/**/*.*",
+        "README.md",
+        "server.json"
+    ],
+    "nx": {
+        "targets": {
+            "build": {
+                "inputs": [
+                    "default",
+                    "^default",
+                    "{workspaceRoot}/packages/tools/gui-mcp-server/**/*",
+                    "{workspaceRoot}/packages/tools/mcp-server-core/**/*",
+                    "{workspaceRoot}/packages/tools/snippetLoader/**/*",
+                    "{workspaceRoot}/packages/public/@babylonjs/mcp-servers/scripts/**/*"
+                ]
+            }
+        },
+        "implicitDependencies": [
+            "@babylonjs/mcp-servers"
+        ]
+    },
+    "scripts": {
+        "build": "npm run clean && npm run copy:server",
+        "clean": "rimraf dist",
+        "copy:server": "node ../mcp-servers/scripts/copyMcpServerPackage.mjs gui",
+        "prepack": "nx run @babylonjs/gui-mcp-server:build --outputStyle=static"
+    },
+    "engines": {
+        "node": "^20.19.0 || >=22.13.0 <23.0.0 || >=24.0.0 <25.0.0"
+    },
+    "keywords": [
+        "3D",
+        "javascript",
+        "html5",
+        "webgl",
+        "babylon.js",
+        "mcp",
+        "model-context-protocol",
+        "gui"
+    ],
+    "license": "Apache-2.0",
+    "homepage": "https://www.babylonjs.com",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/BabylonJS/Babylon.js.git",
+        "directory": "packages/public/@babylonjs/gui-mcp-server"
+    },
+    "bugs": {
+        "url": "https://github.com/BabylonJS/Babylon.js/issues"
+    }
+}

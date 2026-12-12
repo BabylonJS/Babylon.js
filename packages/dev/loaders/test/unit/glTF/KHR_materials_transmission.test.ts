@@ -1,14 +1,23 @@
-import { describe, it, beforeEach, afterEach, expect } from "vitest";
+import { describe, it, beforeEach, afterEach, expect, vi } from "vitest";
 import { NullEngine } from "core/Engines";
 import { Scene } from "core/scene";
 import { Mesh } from "core/Meshes/mesh";
+import type { AbstractMesh } from "core/Meshes/abstractMesh";
+import { SubMesh } from "core/Meshes/subMesh";
+import { CreateBox, CreateBoxVertexData } from "core/Meshes/Builders/boxBuilder";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { ImportMeshAsync } from "core/Loading";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import type { ObjectRenderer } from "core/Rendering/objectRenderer";
+import { ThinDepthPeelingRenderer } from "core/Rendering/thinDepthPeelingRenderer";
+import { TimingTools } from "core/Misc/timingTools";
 import { Vector3 } from "core/Maths/math.vector";
+import "core/Rendering/depthPeelingSceneComponent";
+import "core/Rendering/prePassRendererSceneComponent";
+import { OpenPBRMaterialLoadingAdapter } from "loaders/glTF/2.0/openpbrMaterialLoadingAdapter";
 import "loaders/glTF";
 
 /**
@@ -54,6 +63,40 @@ function getTransmissionHelper(scene: Scene): any {
     return (scene as any)._transmissionHelper;
 }
 
+/**
+ * Returns an opaque mesh with geometry. The opaque cache also holds meshes without a material, like the glTF root.
+ */
+function getOpaqueMesh(helper: any): Mesh {
+    return helper._opaqueMeshesCache.find((mesh: Mesh) => mesh.getTotalVertices() > 0);
+}
+
+/**
+ * Waits for the SetImmediate callbacks queued so far.
+ */
+async function nextTick(): Promise<void> {
+    await new Promise<void>((resolve) => TimingTools.SetImmediate(resolve));
+}
+
+/**
+ * Renders the opaque target, refreshed every other frame, and returns the submeshes it drew. It renders in this frame and not in the
+ * next one as long as it captures without resetting its refresh counter, and gives the meshes their submeshes back once unbound.
+ */
+function drawCapture(target: RenderTargetTexture, meshes: AbstractMesh[]): SubMesh[] {
+    const subMeshes = meshes.map((mesh) => mesh.subMeshes);
+    for (const mesh of meshes) {
+        mesh.computeWorldMatrix(true);
+    }
+    target.refreshRate = 2;
+    expect(target._shouldRender()).toBe(true);
+    const render = vi.spyOn(Mesh.prototype, "render");
+    target.render();
+    const drawnSubMeshes = render.mock.calls.map(([subMesh]) => subMesh);
+    render.mockRestore();
+    expect(target._shouldRender()).toBe(false);
+    meshes.forEach((mesh, i) => expect(mesh.subMeshes).toBe(subMeshes[i]));
+    return drawnSubMeshes;
+}
+
 describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => {
     let engine: NullEngine;
     let scene: Scene;
@@ -85,6 +128,35 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(helper).toBeDefined();
     });
 
+    it("should render the background of each eye in a layer of its own target in multiview, from its first render", async () => {
+        const gltf = buildTransmissionGltf();
+        await ImportMeshAsync(`data:${gltf}`, scene);
+
+        // the transmissive materials are the only consumers of the target: it can render the eyes' views instead of itself
+        expect(getTransmissionHelper(scene).getOpaqueTarget()._renderEyeLayersInMultiview).toBe(true);
+    });
+
+    it("should run depth peeling for the camera but not for the transmission background", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await new Promise<void>((resolve) => TimingTools.SetImmediate(resolve));
+        scene.activeCamera!.position.z = -2;
+
+        vi.spyOn(engine, "buildTextureLayout").mockReturnValue([]);
+        const depthPeelingRenderer = new ThinDepthPeelingRenderer(scene);
+        scene.onDisposeObservable.addOnce(() => depthPeelingRenderer.dispose());
+        scene.depthPeelingRenderer = depthPeelingRenderer;
+        const render = vi.spyOn(depthPeelingRenderer, "render").mockImplementation((subMeshes) => subMeshes);
+        scene.useOrderIndependentTransparency = true;
+
+        const opaqueTarget = getTransmissionHelper(scene).getOpaqueTarget() as RenderTargetTexture;
+        expect(opaqueTarget.renderList).not.toHaveLength(0);
+        opaqueTarget.render();
+        expect(render).not.toHaveBeenCalled();
+
+        scene.render();
+        expect(render).toHaveBeenCalled();
+    });
+
     it("should classify original meshes into opaque and transparent caches", async () => {
         const gltf = buildTransmissionGltf();
         await ImportMeshAsync(`data:${gltf}`, scene);
@@ -108,6 +180,350 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
             return mat && mat.subSurface && mat.subSurface.isRefractionEnabled;
         });
         expect(transparentMesh).toBeDefined();
+    });
+
+    it("should keep the scene not ready until a new mesh has been classified", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+        expect(scene.isReady()).toBe(true);
+
+        const helper = getTransmissionHelper(scene);
+        const clone = getOpaqueMesh(helper).clone("clone")!;
+
+        // The helper is notified of the new mesh on the next SetImmediate tick, and classifies it on the tick after that.
+        // Until then the mesh isn't in the opaque render target, so the scene must not be ready.
+        await nextTick();
+        expect(helper._opaqueMeshesCache).not.toContain(clone);
+        expect(scene.isReady()).toBe(false);
+
+        await nextTick();
+        expect(helper._opaqueMeshesCache).toContain(clone);
+        expect(scene.isReady()).toBe(true);
+    });
+
+    it("should classify a new mesh whose mesh-added notification is stopped by an earlier observer", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        scene.onNewMeshAddedObservable.add(
+            (_, eventState) => {
+                eventState.skipNextObservers = true;
+            },
+            undefined,
+            true
+        );
+        const clone = getOpaqueMesh(helper).clone("clone")!;
+        await nextTick();
+        await nextTick();
+        expect(helper._opaqueMeshesCache).not.toContain(clone);
+
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toContain(clone);
+    });
+
+    it("should neither wait for nor render a mesh removed before it is classified", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const clone = getOpaqueMesh(helper).clone("clone")!;
+        await nextTick();
+        expect(scene.isReady()).toBe(false);
+
+        scene.removeMesh(clone);
+        expect(scene.isReady()).toBe(true);
+        await nextTick();
+        expect(helper._opaqueMeshesCache).not.toContain(clone);
+
+        // Added again, the mesh is classified once, by its new request.
+        scene.addMesh(clone);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache.filter((mesh: Mesh) => mesh === clone)).toHaveLength(1);
+    });
+
+    it("should replace a mesh whose removal notification is stopped by a mesh added in the same turn", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const original = getOpaqueMesh(helper);
+        const meshCount = scene.meshes.length;
+        const stopRemoval = scene.onMeshRemovedObservable.add(
+            (_, eventState) => {
+                eventState.skipNextObservers = true;
+            },
+            undefined,
+            true
+        );
+        scene.removeMesh(original);
+        stopRemoval.remove();
+        const replacement = original.clone("replacement", null, true)!;
+        expect(scene.meshes.length).toBe(meshCount);
+
+        // The replacement isn't classified yet, and the removed mesh must leave the opaque render target.
+        expect(scene.isReady()).toBe(false);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toContain(replacement);
+        expect(helper._opaqueMeshesCache).not.toContain(original);
+    });
+
+    it("should render a mesh without a material, drawn with the default material, into the opaque target", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const box = CreateBox("box", {}, scene);
+        expect(box.material).toBeNull();
+
+        await scene.whenReadyAsync();
+        expect(getTransmissionHelper(scene)._opaqueMeshesCache).toContain(box);
+    });
+
+    it("should keep a mesh without a material out of the opaque target when the default material is transmissive", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const opaqueDefaultMaterial = scene.defaultMaterial;
+        const transmissiveMaterial = helper._transparentMeshesCache[0].material;
+        expect(transmissiveMaterial).toBeTruthy();
+        scene.defaultMaterial = transmissiveMaterial;
+
+        const box = CreateBox("box", {}, scene);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).not.toContain(box);
+        expect(helper._transparentMeshesCache).toContain(box);
+
+        // The scene doesn't notify a default material change: the next capture reclassifies the box.
+        scene.defaultMaterial = opaqueDefaultMaterial;
+        helper.getOpaqueTarget().render();
+        expect(helper._opaqueMeshesCache).toContain(box);
+        expect(helper._transparentMeshesCache).not.toContain(box);
+
+        // So does the ready check.
+        scene.defaultMaterial = transmissiveMaterial;
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).not.toContain(box);
+        expect(helper._transparentMeshesCache).toContain(box);
+    });
+
+    it("should leave a mesh without a material out of the next capture once it gets its geometry, when the default material is transmissive", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        scene.defaultMaterial = helper._transparentMeshesCache[0].material;
+        // Like a ground created from a height map, the meshes are classified before their geometry is loaded. The scene doesn't
+        // notify that they get submeshes, and neither does a world matrix update: the instance copies those of its source, and the
+        // frozen mesh's world matrix isn't updated.
+        const source = new Mesh("source", scene);
+        const instance = source.createInstance("instance");
+        const frozen = new Mesh("frozen", scene);
+        frozen.freezeWorldMatrix();
+        await scene.whenReadyAsync();
+        const lateMeshes = [source, instance, frozen];
+        expect(helper._opaqueMeshesCache).toEqual(expect.arrayContaining(lateMeshes));
+        const opaqueMesh = getOpaqueMesh(helper);
+
+        CreateBoxVertexData({}).applyToMesh(source);
+        CreateBoxVertexData({}).applyToMesh(frozen);
+        const render = vi.spyOn(Mesh.prototype, "render");
+        helper.getOpaqueTarget().render();
+        const drawnMeshes = new Set(render.mock.calls.flatMap(([subMesh]) => [subMesh.getMesh(), subMesh.getRenderingMesh()]));
+        render.mockRestore();
+        expect(drawnMeshes).toContain(opaqueMesh);
+        for (const mesh of lateMeshes) {
+            expect(drawnMeshes).not.toContain(mesh);
+            expect(helper._opaqueMeshesCache).not.toContain(mesh);
+            expect(helper._transparentMeshesCache).toContain(mesh);
+        }
+    });
+
+    it("should leave a mesh without a material out of the capture of each eye in multiview once it gets its geometry, when the default material is transmissive", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        scene.defaultMaterial = helper._transparentMeshesCache[0].material;
+        const late = new Mesh("late", scene);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toContain(late);
+        const opaqueMesh = getOpaqueMesh(helper);
+
+        // The camera renders both eyes at once (WebXR multiview) into a 2-view output: the target renders a pass per eye, each in a
+        // layer of a texture array, and is unbound after the last one.
+        const camera = scene.activeCamera!;
+        camera._rigCameras = [new FreeCamera("left", new Vector3(-0.03, 0, 0), scene), new FreeCamera("right", new Vector3(0.03, 0, 0), scene)];
+        camera.outputRenderTarget = new RenderTargetTexture("output", 64, scene);
+        vi.spyOn(camera.outputRenderTarget, "getViewCount").mockReturnValue(2);
+        // NullEngine has no GL context to generate the mipmaps of the layers with.
+        vi.spyOn(engine, "generateMipmaps").mockImplementation(() => {});
+
+        CreateBoxVertexData({}).applyToMesh(late);
+        const target = helper.getOpaqueTarget();
+        const render = vi.spyOn(Mesh.prototype, "render");
+        const passes: Array<{ camera: string | undefined; firstDraw: number }> = [];
+        const observer = target.onBeforeRenderObservable.add(() => passes.push({ camera: scene.activeCamera?.name, firstDraw: render.mock.calls.length }));
+        target.render();
+        target.onBeforeRenderObservable.remove(observer);
+        const drawnMeshes = passes.map((pass, i) => new Set(render.mock.calls.slice(pass.firstDraw, passes[i + 1]?.firstDraw).map(([subMesh]) => subMesh.getMesh())));
+        render.mockRestore();
+        expect(passes.map((pass) => pass.camera)).toEqual(["left", "right"]);
+        for (const drawn of drawnMeshes) {
+            expect(drawn).toContain(opaqueMesh);
+            expect(drawn).not.toContain(late);
+        }
+        expect(helper._opaqueMeshesCache).not.toContain(late);
+        expect(helper._transparentMeshesCache).toContain(late);
+    });
+
+    it("should draw a mesh without a material into the next capture once it gets its geometry, when the default material is opaque", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const frozen = new Mesh("frozen", scene);
+        frozen.freezeWorldMatrix();
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toContain(frozen);
+
+        CreateBoxVertexData({}).applyToMesh(frozen);
+        const render = vi.spyOn(Mesh.prototype, "render");
+        helper.getOpaqueTarget().render();
+        const drawnMeshes = new Set(render.mock.calls.map(([subMesh]) => subMesh.getMesh()));
+        render.mockRestore();
+        expect(drawnMeshes).toContain(frozen);
+        expect(helper._opaqueMeshesCache).toContain(frozen);
+        expect(helper._transparentMeshesCache).not.toContain(frozen);
+    });
+
+    it("should find all the meshes without a material that got their geometry in one readiness check, when the default material is transmissive", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync(true);
+
+        const helper = getTransmissionHelper(scene);
+        scene.defaultMaterial = helper._transparentMeshesCache[0].material;
+        const lateMeshes = [new Mesh("first", scene), new Mesh("second", scene), new Mesh("third", scene)];
+        await scene.whenReadyAsync(true);
+        for (const mesh of lateMeshes) {
+            expect(helper._opaqueMeshesCache).toContain(mesh);
+        }
+
+        // A readiness check renders nothing: the capture's check finds the meshes, and the scene's ready check moves them after it.
+        // The capture leaves them out, so they don't fail its check, which would stop at the first and leave the next to the next check.
+        for (const mesh of lateMeshes) {
+            CreateBoxVertexData({}).applyToMesh(mesh);
+        }
+        expect(scene.isReady(true)).toBe(true);
+        for (const mesh of lateMeshes) {
+            expect(helper._opaqueMeshesCache).not.toContain(mesh);
+            expect(helper._transparentMeshesCache).toContain(mesh);
+        }
+    });
+
+    it("should keep the refraction texture of a transmissive default material, also when the target is recreated", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const gltfMaterial = helper._transparentMeshesCache[0].material as PBRMaterial;
+        const defaultMaterial = new PBRMaterial("transmissiveDefault", scene);
+        defaultMaterial.subSurface.isRefractionEnabled = true;
+        const refractionTexture = new RenderTargetTexture("applicationRefraction", 64, scene);
+        defaultMaterial.subSurface.refractionTexture = refractionTexture;
+        scene.defaultMaterial = defaultMaterial;
+
+        const box = CreateBox("box", {}, scene);
+        await scene.whenReadyAsync();
+        expect(helper._transparentMeshesCache).toContain(box);
+        expect(defaultMaterial.subSurface.refractionTexture).toBe(refractionTexture);
+
+        const previousTarget = helper.getOpaqueTarget();
+        helper.updateOptions({ renderSize: 256 });
+        expect(helper.getOpaqueTarget()).not.toBe(previousTarget);
+        expect(gltfMaterial.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+        expect(defaultMaterial.subSurface.refractionTexture).toBe(refractionTexture);
+    });
+
+    it("should rebind the capture to a default material that only meshes without a material use, when the target is recreated", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const transmissiveMesh = helper._transparentMeshesCache[0];
+        const gltfMaterial = transmissiveMesh.material as PBRMaterial;
+        expect(gltfMaterial.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+        scene.defaultMaterial = gltfMaterial;
+        const box = CreateBox("box", {}, scene);
+        await scene.whenReadyAsync();
+        expect(helper._transparentMeshesCache).toContain(box);
+
+        // The material the helper bound is now only drawn as the default material.
+        transmissiveMesh.material = null;
+        await scene.whenReadyAsync();
+        expect(helper._transparentMeshesCache).toContain(transmissiveMesh);
+
+        const previousTarget = helper.getOpaqueTarget();
+        helper.updateOptions({ renderSize: 256 });
+        expect(helper.getOpaqueTarget()).not.toBe(previousTarget);
+        expect(gltfMaterial.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+    });
+
+    it("should bind a shared OpenPBR default material once per target, not once per mesh without a material", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        helper.addMaterialImpl({ materialClass: OpenPBRMaterial, adapterClass: OpenPBRMaterialLoadingAdapter });
+        const boxes = [0, 1, 2].map((i) => CreateBox(`box${i}`, {}, scene));
+        await scene.whenReadyAsync();
+
+        // The helper binds the material of a mesh, which then becomes the default material of the boxes.
+        const glass = new OpenPBRMaterial("glass", scene);
+        glass.transmissionWeight = 1;
+        getOpaqueMesh(helper).material = glass;
+        expect(glass.backgroundRefractionTexture).toBe(helper.getOpaqueTarget());
+        const setter = vi.spyOn(glass, "backgroundRefractionTexture", "set");
+
+        scene.defaultMaterial = glass;
+        helper.getOpaqueTarget().render();
+        for (const box of boxes) {
+            expect(helper._transparentMeshesCache).toContain(box);
+        }
+        expect(setter).not.toHaveBeenCalled();
+
+        helper.updateOptions({ renderSize: 256 });
+        expect(setter).toHaveBeenCalledTimes(1);
+        expect(glass.backgroundRefractionTexture).toBe(helper.getOpaqueTarget());
+    });
+
+    it("should move a mesh whose material is cleared in the same turn as the default material changes, and keep the other meshes", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const transmissiveMaterial = helper._transparentMeshesCache[0].material;
+        const opaqueMesh = getOpaqueMesh(helper);
+        // The box makes the helper classify meshes with the default material; the neighbor is opaque and follows them in the cache.
+        const box = CreateBox("box", {}, scene);
+        await scene.whenReadyAsync();
+        const neighbor = opaqueMesh.clone("neighbor")!;
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache.indexOf(opaqueMesh)).toBeLessThan(helper._opaqueMeshesCache.indexOf(box));
+        expect(helper._opaqueMeshesCache.indexOf(box)).toBeLessThan(helper._opaqueMeshesCache.indexOf(neighbor));
+        const renderList = helper.getOpaqueTarget().renderList;
+
+        scene.defaultMaterial = transmissiveMaterial;
+        opaqueMesh.material = null;
+
+        const count = (meshes: Mesh[], mesh: Mesh) => meshes.filter((m) => m === mesh).length;
+        for (const mesh of [opaqueMesh, box]) {
+            expect(count(helper._transparentMeshesCache, mesh)).toBe(1);
+            expect(helper._opaqueMeshesCache).not.toContain(mesh);
+        }
+        expect(count(helper._opaqueMeshesCache, neighbor)).toBe(1);
+        expect(helper._transparentMeshesCache).not.toContain(neighbor);
+        expect(helper.getOpaqueTarget().renderList).toBe(renderList);
     });
 
     it("should handle merged mesh with MultiMaterial as 'mixed'", async () => {
@@ -186,6 +602,260 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(transparent).not.toContain(transmissiveMesh);
     });
 
+    it("should move the instances of a mesh along with it when its material changes", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const glass = helper._transparentMeshesCache[0].material;
+        const source = CreateBox("source", {}, scene);
+        const instances = [source.createInstance("first"), source.createInstance("second")];
+        await scene.whenReadyAsync();
+        for (const instance of instances) {
+            expect(helper._opaqueMeshesCache).toContain(instance);
+        }
+
+        // An instance is drawn with the material of its source, which alone notifies the change.
+        source.material = glass;
+        for (const instance of instances) {
+            expect(helper._opaqueMeshesCache).not.toContain(instance);
+            expect(helper._transparentMeshesCache).toContain(instance);
+        }
+
+        source.material = new PBRMaterial("plain", scene);
+        for (const instance of instances) {
+            expect(helper._transparentMeshesCache).not.toContain(instance);
+            expect(helper._opaqueMeshesCache).toContain(instance);
+        }
+    });
+
+    it("should draw an instance into the capture as the LOD level selected for its distance, whatever its source's material, without resetting the refresh counter", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const glass = helper._transparentMeshesCache[0].material;
+        const source = CreateBox("source", {}, scene);
+        source.position.z = 5;
+        const lowDetail = CreateBox("lowDetail", {}, scene);
+        lowDetail.material = new PBRMaterial("plain", scene);
+        source.addLODLevel(50, lowDetail);
+        const near = source.createInstance("near");
+        near.position.z = 10;
+        const distant = source.createInstance("distant");
+        distant.position.z = 100;
+        await scene.whenReadyAsync();
+        const target = helper.getOpaqueTarget();
+        const drawCaptureMeshes = () => new Set(drawCapture(target, [source, lowDetail, near, distant]).map((subMesh) => subMesh.getMesh()));
+
+        // The near instance is drawn as its source, the distant one as the LOD level, which keeps its opaque material.
+        source.material = glass;
+        let drawnMeshes = drawCaptureMeshes();
+        expect(drawnMeshes).not.toContain(source);
+        expect(drawnMeshes).toContain(lowDetail);
+
+        // And the other way round.
+        source.material = new PBRMaterial("plain", scene);
+        lowDetail.material = glass;
+        drawnMeshes = drawCaptureMeshes();
+        expect(drawnMeshes).toContain(source);
+        expect(drawnMeshes).not.toContain(lowDetail);
+    });
+
+    it("should leave an LOD level out of the capture by the transmission of its material as it is now, which changes without a notification", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const source = CreateBox("source", {}, scene);
+        source.material = new PBRMaterial("plain", scene);
+        source.position.z = 100;
+        const lowDetail = CreateBox("lowDetail", {}, scene);
+        const lowDetailMaterial = new PBRMaterial("lowDetailMaterial", scene);
+        lowDetailMaterial.subSurface.isRefractionEnabled = true;
+        lowDetail.material = lowDetailMaterial;
+        source.addLODLevel(50, lowDetail);
+        await scene.whenReadyAsync();
+        const target = helper.getOpaqueTarget();
+        const drawCaptureMeshes = () => drawCapture(target, [source, lowDetail]).map((subMesh) => subMesh.getMesh());
+
+        // The source is drawn as the LOD level for its distance.
+        expect(drawCaptureMeshes()).not.toContain(lowDetail);
+        lowDetailMaterial.subSurface.isRefractionEnabled = false;
+        expect(drawCaptureMeshes()).toContain(lowDetail);
+        lowDetailMaterial.subSurface.isRefractionEnabled = true;
+        expect(drawCaptureMeshes()).not.toContain(lowDetail);
+    });
+
+    it("should leave the translucent submeshes of an LOD level removed from the scene out of the capture, as its source still draws it", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const glass = helper._transparentMeshesCache[0].material;
+        const plain = new PBRMaterial("plain", scene);
+        const source = CreateBox("source", {}, scene);
+        source.material = plain;
+        source.position.z = 100;
+        const lowDetail = CreateBox("lowDetail", {}, scene);
+        lowDetail.subMeshes = [];
+        SubMesh.AddToMesh(0, 0, lowDetail.getTotalVertices(), 0, 18, lowDetail);
+        SubMesh.AddToMesh(1, 0, lowDetail.getTotalVertices(), 18, 18, lowDetail);
+        lowDetail.material = glass;
+        source.addLODLevel(50, lowDetail);
+        await scene.whenReadyAsync();
+        // The level stays registered on its source, which draws it for its distance, but the helper no longer tracks it.
+        scene.removeMesh(lowDetail);
+        expect(helper._materialObservers.has(lowDetail)).toBe(false);
+        const target = helper.getOpaqueTarget();
+        const drawCaptureLowDetailSubMeshes = () =>
+            drawCapture(target, [source, lowDetail])
+                .filter((subMesh) => subMesh.getMesh() === lowDetail)
+                .map((subMesh) => subMesh.materialIndex);
+
+        expect(drawCaptureLowDetailSubMeshes()).toEqual([]);
+        const mixed = new MultiMaterial("mixed", scene);
+        mixed.subMaterials = [plain, glass];
+        lowDetail.material = mixed;
+        // The level has its own submeshes again once the target dispatched the capture: one the application adds as the target renders
+        // stays on it, and is drawn in the next capture.
+        let added: SubMesh | undefined;
+        target.onAfterRenderObservable.addOnce(() => {
+            added = SubMesh.AddToMesh(0, 0, lowDetail.getTotalVertices(), 0, 18, lowDetail);
+        });
+        expect(drawCaptureLowDetailSubMeshes()).toEqual([0]);
+        expect(added).toBeDefined();
+        expect(lowDetail.subMeshes.length).toBe(3);
+        expect(lowDetail.subMeshes[2]).toBe(added);
+        expect(drawCaptureLowDetailSubMeshes()).toEqual([0, 0]);
+    });
+
+    it("should find the translucent submeshes of an LOD level once per capture for all the instances drawn as it", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const glass = helper._transparentMeshesCache[0].material;
+        const plain = new PBRMaterial("plain", scene);
+        const source = CreateBox("source", {}, scene);
+        source.material = plain;
+        source.position.z = 100;
+        const lowDetail = CreateBox("lowDetail", {}, scene);
+        lowDetail.subMeshes = [];
+        SubMesh.AddToMesh(0, 0, lowDetail.getTotalVertices(), 0, 18, lowDetail);
+        SubMesh.AddToMesh(1, 0, lowDetail.getTotalVertices(), 18, 18, lowDetail);
+        const mixed = new MultiMaterial("mixed", scene);
+        mixed.subMaterials = [plain, glass];
+        lowDetail.material = mixed;
+        source.addLODLevel(50, lowDetail);
+        const instances: AbstractMesh[] = [];
+        for (let i = 0; i < 8; i++) {
+            const instance = source.createInstance(`instance${i}`);
+            instance.position.set(i, 0, 100);
+            instances.push(instance);
+        }
+        await scene.whenReadyAsync();
+        const target = helper.getOpaqueTarget();
+        const isTranslucent = vi.spyOn(helper._getOrCreateAdapter(glass), "isTranslucent");
+        // No instance is skipped, so no LOD selection is restored, and the selections are not iterated as each pass is dispatched.
+        const unsetSelections = helper._lodSelectionsUnsetInPass;
+        const iterateUnsetSelections = [vi.spyOn(unsetSelections, "entries"), vi.spyOn(unsetSelections, "forEach")];
+
+        for (let capture = 0; capture < 2; capture++) {
+            isTranslucent.mockClear();
+            const drawnSubMeshes = drawCapture(target, [source, lowDetail, ...instances]).filter((subMesh) => subMesh.getMesh() === lowDetail);
+            expect(drawnSubMeshes.map((subMesh) => subMesh.materialIndex)).toEqual([0]);
+            expect(isTranslucent).toHaveBeenCalledTimes(1);
+        }
+        isTranslucent.mockRestore();
+        for (const iterate of iterateUnsetSelections) {
+            expect(iterate).not.toHaveBeenCalled();
+            iterate.mockRestore();
+        }
+    });
+
+    it("should find the translucent submeshes of an LOD level again after a selection callback, which may change its materials, and draw it only with the instances that draw some", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const source = CreateBox("source", {}, scene);
+        source.material = new PBRMaterial("plain", scene);
+        source.position.z = 100;
+        source.isVisible = false;
+        const lowDetail = CreateBox("lowDetail", {}, scene);
+        const lowDetailMaterial = new PBRMaterial("lowDetailMaterial", scene);
+        lowDetail.material = lowDetailMaterial;
+        source.addLODLevel(50, lowDetail);
+        const distant = source.createInstance("distant");
+        distant.position.z = 200;
+        const near = source.createInstance("near");
+        near.position.z = 120;
+        // The application turns the refraction of the level on for the meshes drawn as it farther than a distance.
+        let refractionDistance = 250;
+        source.onLODLevelSelection = (distance) => {
+            lowDetailMaterial.subSurface.isRefractionEnabled = distance > refractionDistance;
+        };
+        await scene.whenReadyAsync();
+        const target = helper.getOpaqueTarget();
+        // The level is drawn once for all the instances drawn as it: the instances of each of its draws.
+        const getInstancesRenderList = Mesh.prototype._getInstancesRenderList;
+        const batches: string[][] = [];
+        const getBatch = vi.spyOn(Mesh.prototype, "_getInstancesRenderList").mockImplementation(function (this: Mesh, subMeshId: number, isReplacementMode?: boolean) {
+            const batch = getInstancesRenderList.call(this, subMeshId, isReplacementMode);
+            if (this === lowDetail) {
+                batches.push((batch.visibleInstances[subMeshId] ?? []).map((instance) => instance.name));
+            }
+            return batch;
+        });
+        const drawCaptureBatches = () => {
+            batches.length = 0;
+            drawCapture(target, [source, lowDetail, distant, near]);
+            return batches.slice();
+        };
+
+        expect(drawCaptureBatches()).toEqual([["distant", "near"]]);
+        // In the next frame, the hidden source, first in the render list, selects the level with its refraction off, the distant instance
+        // with its refraction on, and the near one with its refraction off again: the distant one, which draws nothing, doesn't keep the
+        // near one from drawing the level, and isn't drawn with it.
+        refractionDistance = 150;
+        (scene as any)._frameId++;
+        expect(drawCaptureBatches()).toEqual([["near"]]);
+        getBatch.mockRestore();
+        expect(lowDetailMaterial.subSurface.isRefractionEnabled).toBe(false);
+        // The scene and the other targets reuse the selection made for the distant instance in the frame.
+        expect(distant._internalAbstractMeshDataInfo._currentLOD.get(scene.activeCamera!)?.[0]).toBe(lowDetail);
+    });
+
+    it("should draw all the submeshes of a mirrored instance into the capture again once the mixed material of its source is replaced", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const glass = helper._transparentMeshesCache[0].material;
+        const plain = new PBRMaterial("plain", scene);
+        const source = CreateBox("source", {}, scene);
+        source.subMeshes = [];
+        SubMesh.AddToMesh(0, 0, source.getTotalVertices(), 0, 18, source);
+        SubMesh.AddToMesh(1, 0, source.getTotalVertices(), 18, 18, source);
+        // Mirrored, the instance is drawn by itself, with its own submeshes (see InstancedMesh._activate).
+        const mirrored = source.createInstance("mirrored");
+        mirrored.scaling.x = -1;
+        await scene.whenReadyAsync();
+
+        const mixed = new MultiMaterial("mixed", scene);
+        mixed.subMaterials = [plain, glass];
+        source.material = mixed;
+        source.material = plain;
+        source.computeWorldMatrix(true);
+        mirrored.computeWorldMatrix(true);
+        const render = vi.spyOn(Mesh.prototype, "render");
+        helper.getOpaqueTarget().render();
+        const drawnSubMeshes = render.mock.calls.map(([subMesh]) => subMesh).filter((subMesh) => subMesh.getMesh() === mirrored);
+        render.mockRestore();
+        expect(drawnSubMeshes.map((subMesh) => subMesh.materialIndex).sort()).toEqual([0, 1]);
+    });
+
     it("should clean up tracking when merged mesh is disposed", async () => {
         const gltf = buildTransmissionGltf();
         const result = await ImportMeshAsync(`data:${gltf}`, scene);
@@ -228,7 +898,7 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         // even though a renderList is provided.
         expect(opaqueRenderTarget.forceLayerMaskCheck).toBe(true);
 
-        const opaqueMesh = helper._opaqueMeshesCache[0] as Mesh;
+        const opaqueMesh = getOpaqueMesh(helper);
         expect(opaqueMesh).toBeDefined();
 
         const camera = scene.activeCamera!;

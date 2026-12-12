@@ -228,6 +228,7 @@ export class NullEngine extends Engine {
             supportMSAA: false,
             supportSSAO2: false,
             supportIBLShadows: false,
+            supportMeshBlending: false,
             supportExtendedTextureFormats: false,
             supportSwitchCaseInShader: false,
             supportSyncTextureRead: false,
@@ -288,8 +289,63 @@ export class NullEngine extends Engine {
      * @param backBuffer defines if the back buffer must be cleared
      * @param depth defines if the depth buffer must be cleared
      * @param stencil defines if the stencil buffer must be cleared
+     * @param stencilClearValue defines the value to use to clear the stencil buffer (default is 0)
      */
-    public override clear(color: IColor4Like, backBuffer: boolean, depth: boolean, stencil: boolean = false): void {}
+    public override clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil: boolean = false, stencilClearValue = 0): void {
+        if (this._deferClears && this._deferClear(color, backBuffer, depth, stencil, stencilClearValue)) {
+            return;
+        }
+        if (this._lazyClearArmed) {
+            this._flushLazyClear();
+        }
+        this._clearNow(color, backBuffer, depth, stencil, stencilClearValue);
+    }
+
+    /**
+     * @internal
+     * Nothing to clear: clear() issues its clears here, at once or lazily (see lazyClear), as the WebGL engine does
+     */
+    public override _clearNow(_color: Nullable<IColor4Like>, _backBuffer: boolean, _depth: boolean, _stencil: boolean, _stencilClearValue: number): void {}
+
+    public override _canDeferClear(): boolean {
+        if (!this._tracksLazyClearBindings) {
+            return false;
+        }
+        const renderTarget = this._currentRenderTarget;
+        return renderTarget ? !renderTarget.isMulti && this._currentFramebuffer === this._getFramebuffer(renderTarget) : this._currentFramebuffer === null;
+    }
+
+    public override _lazyClearRecorded(): void {}
+
+    /**
+     * @internal
+     * @returns true: there is no canvas for a browser to clear
+     */
+    public override _canDeferFrameClear(): boolean {
+        return true;
+    }
+
+    /**
+     * There is no framebuffer to bind: a render target stands for its own, so that the engine tells which target is the bound
+     * one as the WebGL engine does (a render target stays the bound one until it is unbound, while its unbind callback runs too)
+     * @param renderTarget the render target
+     * @returns what stands for the framebuffer of the render target
+     */
+    private _getFramebuffer(renderTarget: RenderTargetWrapper): WebGLFramebuffer {
+        return renderTarget as unknown as WebGLFramebuffer;
+    }
+
+    /**
+     * @internal
+     */
+    public override _bindUnboundFramebuffer(framebuffer: Nullable<WebGLFramebuffer>) {
+        if (this._currentFramebuffer !== framebuffer) {
+            this._currentFramebuffer = framebuffer;
+            if (this._lazyClearPending) {
+                this._updateLazyClearArmed();
+            }
+        }
+    }
 
     /**
      * Gets the current render width
@@ -731,7 +787,11 @@ export class NullEngine extends Engine {
      * @param indexCount defines the number of index to draw
      * @param instancesCount defines the number of instances to draw (if instantiation is enabled)
      */
-    public override draw(useTriangles: boolean, indexStart: number, indexCount: number, instancesCount?: number): void {}
+    public override draw(useTriangles: boolean, indexStart: number, indexCount: number, instancesCount?: number): void {
+        if (this._lazyClearArmed) {
+            this._flushLazyClear();
+        }
+    }
 
     /**
      * Draw a list of indexed primitives
@@ -740,7 +800,11 @@ export class NullEngine extends Engine {
      * @param indexCount defines the number of index to draw
      * @param instancesCount defines the number of instances to draw (if instantiation is enabled)
      */
-    public override drawElementsType(fillMode: number, indexStart: number, indexCount: number, instancesCount?: number): void {}
+    public override drawElementsType(fillMode: number, indexStart: number, indexCount: number, instancesCount?: number): void {
+        if (this._lazyClearArmed) {
+            this._flushLazyClear();
+        }
+    }
 
     /**
      * Draw a list of unindexed primitives
@@ -749,7 +813,11 @@ export class NullEngine extends Engine {
      * @param verticesCount defines the count of vertices to draw
      * @param instancesCount defines the number of instances to draw (if instantiation is enabled)
      */
-    public override drawArraysType(fillMode: number, verticesStart: number, verticesCount: number, instancesCount?: number): void {}
+    public override drawArraysType(fillMode: number, verticesStart: number, verticesCount: number, instancesCount?: number): void {
+        if (this._lazyClearArmed) {
+            this._flushLazyClear();
+        }
+    }
 
     /** @internal */
     protected override _createTexture(): WebGLTexture {
@@ -1059,19 +1127,64 @@ export class NullEngine extends Engine {
     }
 
     /**
+     * Update a portion of an internal texture. NullEngine has no GPU texture, so only a complete update of the base level
+     * is recorded, like updateRawTexture does.
+     * @param texture defines the texture to update
+     * @param imageData defines the data to store into the texture
+     * @param xOffset defines the x coordinates of the update rectangle
+     * @param yOffset defines the y coordinates of the update rectangle
+     * @param width defines the width of the update rectangle
+     * @param height defines the height of the update rectangle
+     * @param faceIndex defines the face index if texture is a cube (0 by default)
+     * @param lod defines the lod level to update (0 by default)
+     * @param generateMipMaps defines whether to generate mipmaps or not (ignored by NullEngine)
+     */
+    public override updateTextureData(
+        texture: InternalTexture,
+        imageData: ArrayBufferView,
+        xOffset: number,
+        yOffset: number,
+        width: number,
+        height: number,
+        faceIndex: number = 0,
+        lod: number = 0,
+        generateMipMaps: boolean = false
+    ): void {
+        void generateMipMaps;
+        if (faceIndex === 0 && lod === 0 && xOffset === 0 && yOffset === 0 && width === texture.width && height === texture.height) {
+            texture._bufferView = imageData;
+        }
+    }
+
+    /**
      * Binds the frame buffer to the specified texture.
      * @param rtWrapper The render target wrapper to render to
      * @param faceIndex The face of the texture to render to in case of cube texture
      * @param requiredWidth The width of the target to render to
      * @param requiredHeight The height of the target to render to
      * @param forceFullscreenViewport Forces the viewport to be the entire texture/screen if true
+     * @param lodLevel Defines the lod level to bind to the frame buffer
+     * @param layer Defines the 2d array index to bind to the frame buffer
      */
-    public override bindFramebuffer(rtWrapper: RenderTargetWrapper, faceIndex?: number, requiredWidth?: number, requiredHeight?: number, forceFullscreenViewport?: boolean): void {
+    public override bindFramebuffer(
+        rtWrapper: RenderTargetWrapper,
+        faceIndex: number = 0,
+        requiredWidth?: number,
+        requiredHeight?: number,
+        forceFullscreenViewport?: boolean,
+        lodLevel = 0,
+        layer = 0
+    ): void {
+        const subTarget = Engine._GetSubTarget(faceIndex, lodLevel, layer);
+        if (this._lazyClearPending) {
+            this._lazyClearBeforeBind(rtWrapper, subTarget);
+        }
         if (this._currentRenderTarget) {
             this.unBindFramebuffer(this._currentRenderTarget);
         }
         this._currentRenderTarget = rtWrapper;
-        this._currentFramebuffer = null;
+        this._currentSubTarget = subTarget;
+        this._bindUnboundFramebuffer(this._getFramebuffer(rtWrapper));
         if (this._cachedViewport && !forceFullscreenViewport) {
             this.setViewport(this._cachedViewport, requiredWidth, requiredHeight);
         }
@@ -1089,7 +1202,7 @@ export class NullEngine extends Engine {
         if (onBeforeUnbind) {
             onBeforeUnbind();
         }
-        this._currentFramebuffer = null;
+        this._bindUnboundFramebuffer(null);
     }
 
     /**
@@ -1163,6 +1276,9 @@ export class NullEngine extends Engine {
      * @internal
      */
     public override _bindTextureDirectly(target: number, texture: InternalTexture): boolean {
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
         if (this._boundTexturesCache[this._activeChannel] !== texture) {
             this._boundTexturesCache[this._activeChannel] = texture;
             return true;

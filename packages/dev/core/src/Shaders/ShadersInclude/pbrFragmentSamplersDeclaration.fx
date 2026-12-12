@@ -59,6 +59,19 @@
                 uniform samplerCube refractionSamplerLow;
                 uniform samplerCube refractionSamplerHigh;
             #endif
+        #elif defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
+            // the view of each eye in a layer, rendered with the eye's view-projection
+            // a half float or 8-bit background is exact in mediump, cheaper on mobile GPUs; a full float one keeps its range in highp
+            #ifdef SS_REFRACTIONMAP_EYE_LAYERS_HIGHP
+                #define refractionSampler2D highp sampler2DArray
+            #else
+                #define refractionSampler2D mediump sampler2DArray
+            #endif
+            #define sampleRefraction(s, c) texture(s, vec3(c, vEyeLayer))
+            #define sampleRefractionLod(s, c, l) textureLod(s, vec3(c, vEyeLayer), l)
+            #define refractionProjectionCoords(p, view, refractionMatrix) eyeLayerProjectionCoords(p)
+
+            uniform refractionSampler2D refractionSampler;
         #else
             #define sampleRefraction(s, c) texture2D(s, c)
 

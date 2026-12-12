@@ -20,6 +20,12 @@ export class WebGPUTimestampQuery {
     private _measureDuration: WebGPUDurationMeasure;
     private _measureDurationState = 0;
 
+    /**
+     * Set while the engine records a frame of its own, as the depth clear of a resize does: that frame is not measured,
+     * and it neither starts nor ends the sample of a frame it is recorded in.
+     */
+    public framesSuspended = false;
+
     public get gpuFrameTimeCounter() {
         return this._gpuFrameTimeCounter;
     }
@@ -50,22 +56,36 @@ export class WebGPUTimestampQuery {
                 return;
             }
         } else {
-            this._measureDuration.dispose();
+            // Capture stops now, but commands recorded and not submitted yet can reference the query set (the start stamp of the frame,
+            // pass stamps, a resolve): destroying it before they are submitted would invalidate the whole submission. A capture that
+            // none of them references is released now, so that toggling it on an engine that does not render keeps nothing alive
+            const measureDuration = this._measureDuration;
+            if (measureDuration.isReferencedByUnsubmittedCommands) {
+                // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+                this._engine._whenSubmittedAsync().then(() => measureDuration.dispose());
+            } else {
+                measureDuration.dispose();
+            }
         }
     }
 
     public startFrame(commandEncoder: GPUCommandEncoder): void {
-        if (this._enabled && this._measureDurationState === 0) {
+        if (this._enabled && this._measureDurationState === 0 && !this.framesSuspended) {
             this._measureDuration.start(commandEncoder);
             this._measureDurationState = 1;
         }
     }
 
     public endFrame(commandEncoder: GPUCommandEncoder): void {
-        if (this._measureDurationState === 1) {
+        if (this._measureDurationState === 1 && !this.framesSuspended) {
             this._measureDurationState = 2;
+            const measureDuration = this._measureDuration;
             // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-            this._measureDuration.stop(commandEncoder).then((duration) => {
+            measureDuration.stop(commandEncoder).then((duration) => {
+                // A readback of a capture disabled since then: no sample, and the state belongs to the capture enabled after it, if any
+                if (measureDuration !== this._measureDuration || !this._enabled) {
+                    return;
+                }
                 if (duration !== null && duration >= 0) {
                     this._gpuFrameTimeCounter.fetchNewFrame();
                     this._gpuFrameTimeCounter.addCount(duration, true);
@@ -92,23 +112,39 @@ export class WebGPUTimestampQuery {
 
         // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
         this._measureDuration.stopPass(index, this._engine._renderEncoder).then((duration_) => {
-            gpuPerfCounter._addDuration(currentFrameId, duration_ !== null && duration_ > 0 ? duration_ : 0);
+            if (duration_ !== null) {
+                gpuPerfCounter._addDuration(currentFrameId, duration_ > 0 ? duration_ : 0);
+            }
         });
     }
 
     public dispose() {
-        this._measureDuration?.dispose();
+        // A disabled capture has already given its query set to the next submission, which the engine disposal releases
+        if (this._enabled) {
+            this._measureDuration.dispose();
+        }
     }
 }
 
 /** @internal */
 export class WebGPUDurationMeasure {
+    private _engine: WebGPUEngine;
     private _querySet: WebGPUQuerySet;
     private _count: number;
     private _startDescriptor: GPUComputePassDescriptor;
     private _stopDescriptor: GPUComputePassDescriptor;
+    // The engine submission the commands last recorded with the query set go in (see WebGPUEngine._submissionCount)
+    private _lastRecordingSubmission = -1;
+
+    /**
+     * Whether commands of the engine's encoders that are not submitted yet reference the query set: it must not be destroyed before they are
+     */
+    public get isReferencedByUnsubmittedCommands(): boolean {
+        return this._lastRecordingSubmission === this._engine._submissionCount;
+    }
 
     constructor(engine: WebGPUEngine, device: GPUDevice, bufferManager: WebGPUBufferManager, count = 2, querySetLabel?: string) {
+        this._engine = engine;
         this._count = count;
         this._querySet = new WebGPUQuerySet(engine, count, WebGPUConstants.QueryType.Timestamp, device, bufferManager, true, querySetLabel);
         // timestamps are written by passes: an empty compute pass stamps the start of the commands, another one their end
@@ -117,10 +153,12 @@ export class WebGPUDurationMeasure {
     }
 
     public start(encoder: GPUCommandEncoder): void {
+        this._lastRecordingSubmission = this._engine._submissionCount;
         encoder.beginComputePass(this._startDescriptor).end();
     }
 
     public async stop(encoder: GPUCommandEncoder): Promise<number | null> {
+        this._lastRecordingSubmission = this._engine._submissionCount;
         encoder.beginComputePass(this._stopDescriptor).end();
 
         return await this._querySet.readTwoValuesAndSubtract(0, encoder);
@@ -131,6 +169,7 @@ export class WebGPUDurationMeasure {
             throw new Error("WebGPUDurationMeasure: index out of range (" + index + ")");
         }
 
+        this._lastRecordingSubmission = this._engine._submissionCount;
         descriptor.timestampWrites = {
             querySet: this._querySet.querySet,
             beginningOfPassWriteIndex: index + 2,
@@ -139,10 +178,16 @@ export class WebGPUDurationMeasure {
     }
 
     public async stopPass(index: number, encoder?: GPUCommandEncoder): Promise<number | null> {
+        if (encoder) {
+            this._lastRecordingSubmission = this._engine._submissionCount;
+        }
         return await this._querySet.readTwoValuesAndSubtract(index + 2, encoder);
     }
 
+    /**
+     * Destroys the query set and its buffers now: commands not submitted yet must not reference it (see isReferencedByUnsubmittedCommands)
+     */
     public dispose() {
-        this._querySet.dispose();
+        this._querySet.dispose(true);
     }
 }

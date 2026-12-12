@@ -33,7 +33,7 @@ import { type OpenPBRMaterial } from "../Materials/PBR/openpbrMaterial.pure";
 import { type IblShadowsRenderPipeline } from "./IBLShadows/iblShadowsRenderPipeline.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
 import { _IsGaussianSplattingMesh } from "../Meshes/GaussianSplatting/gaussianSplatting.functions";
-import { _IsMeshBlendingSupported } from "../Meshes/meshBlendingTag";
+import { _CanBlendWithMeshBlendTag, _IsMeshBlendingSupported } from "../Meshes/meshBlendingTag";
 import {
     _GetGeometryRenderingMeshBlendTag,
     _GetGeometryRenderingObjectId,
@@ -68,6 +68,7 @@ export const Samplers = [
     "albedoSampler",
     "morphTargets",
     "boneSampler",
+    "bakedVertexAnimationTexture",
     "transmissionWeightSampler",
     "subsurfaceWeightSampler",
     "iblShadowSampler",
@@ -80,6 +81,7 @@ export const Uniforms = [
     "viewProjection",
     "diffuseMatrix",
     "alphaCutOff",
+    "alphaTestFactor",
     "view",
     "previousWorld",
     "previousViewProjection",
@@ -109,6 +111,9 @@ export const Uniforms = [
     "morphTargetTextureInfo",
     "morphTargetTextureIndices",
     "boneTextureInfo",
+    "bakedVertexAnimationSettings",
+    "bakedVertexAnimationTextureSizeInverted",
+    "bakedVertexAnimationTime",
     "objectId",
     "meshBlendTag",
 ];
@@ -203,7 +208,7 @@ export class GeometryBufferRenderer {
     }
 
     public set renderTransparentMeshes(value: boolean) {
-        if (value && this._enableMeshBlendTag && !this._scene.getEngine().getCaps().blendParametersPerTarget) {
+        if (value && this._enableMeshBlendTag && !_CanBlendWithMeshBlendTag(this._scene.getEngine())) {
             throw new Error("GeometryBufferRenderer: transparent mesh-blending tags require per-target blend parameters");
         }
         this._renderTransparentMeshes = value;
@@ -273,6 +278,9 @@ export class GeometryBufferRenderer {
     private _irradianceIndex: number = -1;
     private _objectIdIndex: number = -1;
     private _meshBlendTagIndex: number = -1;
+    // Number of color attachments in the layout above. The texture list of the render target cannot give it: it also holds the depth texture
+    // where the engine creates one, and MultiRenderTarget.count follows that list once setInternalTexture has been called.
+    private _colorAttachmentCount: number = 0;
 
     private _linkedWithPrePass: boolean = false;
     private _prePassRenderer: PrePassRenderer;
@@ -673,7 +681,7 @@ export class GeometryBufferRenderer {
             if (!_IsMeshBlendingSupported(engine)) {
                 throw new Error("GeometryBufferRenderer: mesh-blending tag textures require WebGL2 or WebGPU");
             }
-            if (this.renderTransparentMeshes && !engine.isWebGPU && !engine.getCaps().blendParametersPerTarget) {
+            if (this.renderTransparentMeshes && !_CanBlendWithMeshBlendTag(engine)) {
                 throw new Error("GeometryBufferRenderer: transparent mesh-blending tags require per-target blend parameters");
             }
             if (this._linkedWithPrePass) {
@@ -820,6 +828,7 @@ export class GeometryBufferRenderer {
         const defines = [];
         const attribs = [VertexBuffer.PositionKind];
         const mesh = subMesh.getMesh();
+        const useBakedVertexAnimation = mesh.bakedVertexAnimationManager?.isEnabled;
         const hasNormals = mesh.isVerticesDataPresent(VertexBuffer.NormalKind);
 
         if (hasNormals) {
@@ -834,9 +843,20 @@ export class GeometryBufferRenderer {
         if (material) {
             let needUv = false;
             // Alpha test
-            if (material.needAlphaTestingForMesh(mesh) && material.getAlphaTestTexture()) {
+            const needAlphaTest = material.needAlphaTestingForMesh(mesh);
+            const redChannelAlphaTexture = needAlphaTest ? material._getRedChannelAlphaTestTexture() : null;
+            const alphaTexture = needAlphaTest ? (redChannelAlphaTexture ?? material.getAlphaTestTexture()) : null;
+            if (alphaTexture) {
                 defines.push("#define ALPHATEST");
-                defines.push(`#define ALPHATEST_UV${material.getAlphaTestTexture().coordinatesIndex + 1}`);
+                // Only the first two UV sets are available: a texture on a later set is sampled, untransformed, with the second
+                // set if the mesh has one, or else the first, as for every material.
+                defines.push(`#define ALPHATEST_UV${alphaTexture.coordinatesIndex + 1}`);
+                if (redChannelAlphaTexture) {
+                    defines.push("#define ALPHAFROMRED");
+                }
+                if (material._alphaTestsAllPassesAlike()) {
+                    defines.push("#define ALPHATESTFACTOR");
+                }
                 needUv = true;
             }
 
@@ -1053,20 +1073,20 @@ export class GeometryBufferRenderer {
             defines.push("#define POSITION_INDEX " + this._positionIndex);
         }
 
+        // VAT has no previous bone matrices; keep the rigid-body velocity path for these meshes.
+        const useBonesVelocity = (this._enableVelocity || this._enableVelocityLinear) && !useBakedVertexAnimation && this.excludedSkinnedMeshesFromVelocity.indexOf(mesh) === -1;
         if (this._enableVelocity) {
             defines.push("#define VELOCITY");
             defines.push("#define VELOCITY_INDEX " + this._velocityIndex);
-            if (this.excludedSkinnedMeshesFromVelocity.indexOf(mesh) === -1) {
-                defines.push("#define BONES_VELOCITY_ENABLED");
-            }
         }
 
         if (this._enableVelocityLinear) {
             defines.push("#define VELOCITY_LINEAR");
             defines.push("#define VELOCITY_LINEAR_INDEX " + this._velocityLinearIndex);
-            if (this.excludedSkinnedMeshesFromVelocity.indexOf(mesh) === -1) {
-                defines.push("#define BONES_VELOCITY_ENABLED");
-            }
+        }
+
+        if (useBonesVelocity) {
+            defines.push("#define BONES_VELOCITY_ENABLED");
         }
 
         if (this._enableReflectivity) {
@@ -1187,11 +1207,18 @@ export class GeometryBufferRenderer {
             }
         }
 
+        if (useBakedVertexAnimation) {
+            defines.push("#define BAKED_VERTEX_ANIMATION_TEXTURE");
+            if (useInstances) {
+                attribs.push("bakedVertexAnimationSettingsInstanced");
+            }
+        }
+
         // Setup textures count
         if (this._linkedWithPrePass) {
             defines.push("#define SCENE_MRT_COUNT " + this._attachmentsFromPrePass.length);
         } else {
-            defines.push("#define SCENE_MRT_COUNT " + this._multiRenderTarget.textures.length);
+            defines.push("#define SCENE_MRT_COUNT " + this._colorAttachmentCount);
         }
 
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);
@@ -1353,6 +1380,8 @@ export class GeometryBufferRenderer {
                 samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE,
             });
         }
+
+        this._colorAttachmentCount = count;
 
         return [count, textureNames, textureTypesAndFormats];
     }
@@ -1524,11 +1553,14 @@ export class GeometryBufferRenderer {
 
                 // Alpha test
                 if (material.needAlphaTestingForMesh(effectiveMesh)) {
-                    const alphaTexture = material.getAlphaTestTexture();
+                    const alphaTexture = material._getRedChannelAlphaTestTexture() ?? material.getAlphaTestTexture();
                     if (alphaTexture) {
                         effect.setTexture("diffuseSampler", alphaTexture);
                         effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());
                         effect.setFloat("alphaCutOff", material.alphaCutOff ?? 0.4);
+                        if (material._alphaTestsAllPassesAlike()) {
+                            effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
+                        }
                     }
                 }
 
@@ -1727,8 +1759,10 @@ export class GeometryBufferRenderer {
                 // Clip plane
                 BindClipPlane(effect, material, this._scene);
 
-                // Bones
-                if (renderingMesh.useBones && renderingMesh.computeBonesUsingShaders && renderingMesh.skeleton) {
+                const bakedVertexAnimationManager = subMesh.getMesh().bakedVertexAnimationManager;
+                if (bakedVertexAnimationManager?.isEnabled) {
+                    bakedVertexAnimationManager.bind(effect, hardwareInstancedRendering);
+                } else if (renderingMesh.useBones && renderingMesh.computeBonesUsingShaders && renderingMesh.skeleton) {
                     const skeleton = renderingMesh.skeleton;
 
                     if (skeleton.isUsingTextureForMatrices && effect.getUniformIndex("boneTextureInfo") > -1) {

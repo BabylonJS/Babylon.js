@@ -1,0 +1,97 @@
+import { type IDisposable } from "core/index";
+import { init, parse } from "es-module-lexer";
+import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
+
+import { ResolverServiceIdentity, type DeepReadonly, type IExecutionSnapshot, type IPlaygroundDocument, type IResolverService, type IRunError } from "../contracts";
+import { CreateClassicSnapshot } from "../runtime/adapters/classic/classicSnapshot";
+import { ResolveDependenciesAsync, type IResolutionOptions, type PackageVersionResolver } from "./resolutionPolicy";
+import { CreateWorkerCompiler, type IModuleCompiler } from "./workerCompiler";
+
+const HistoricalAssetBaseUrl = "https://playground.babylonjs.com/";
+
+const ResolvePackageVersionAsync: PackageVersionResolver = async (packageName, signal) => {
+    const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`, { signal });
+    if (!response.ok) {
+        throw new Error(`Unable to resolve '${packageName}' (${response.status} ${response.statusText}).`);
+    }
+    const metadata = (await response.json()) as { version?: unknown };
+    if (typeof metadata.version !== "string") {
+        throw new Error(`Registry metadata for '${packageName}' did not contain a version.`);
+    }
+    return metadata.version;
+};
+
+function RunError(phase: "compile" | "resolve", error: unknown): IRunError {
+    const detail = error as Partial<IRunError> | null | undefined;
+    return {
+        phase,
+        message: typeof detail?.message === "string" ? detail.message : String(error),
+        file: typeof detail?.file === "string" ? detail.file : undefined,
+        line: typeof detail?.line === "number" ? detail.line : undefined,
+        column: typeof detail?.column === "number" ? detail.column : undefined,
+        stack: error instanceof Error ? error.stack : undefined,
+    };
+}
+
+export class ResolverService implements IResolverService, IDisposable {
+    public constructor(
+        private readonly _compiler: IModuleCompiler = CreateWorkerCompiler(),
+        private readonly _resolvePackageVersion: PackageVersionResolver = ResolvePackageVersionAsync,
+        private readonly _options: Readonly<IResolutionOptions> = {}
+    ) {}
+
+    public async createSnapshotAsync(document: DeepReadonly<IPlaygroundDocument>, signal?: AbortSignal): Promise<IExecutionSnapshot> {
+        let compiled;
+        try {
+            signal?.throwIfAborted();
+            compiled = await this._compiler.compileAsync(document.files, signal);
+            signal?.throwIfAborted();
+            if (!Object.prototype.hasOwnProperty.call(compiled.modules, document.entry)) {
+                throw { message: `Playground entry '${document.entry}' did not compile to an executable module.`, file: document.entry };
+            }
+        } catch (error) {
+            throw RunError("compile", error);
+        }
+
+        if (document.runtime === "classic") {
+            await init;
+            const [imports, exports] = parse(compiled.modules[document.entry], document.entry);
+            if (Object.keys(compiled.modules).length !== 1 || imports.some(({ d }) => d < 0) || exports.length > 0) {
+                throw RunError("compile", {
+                    message:
+                        "Classic Playground execution does not support module imports or exports yet. For a saved legacy snippet, use the Classic link to open its saved revision. Local edits stay in the preview.",
+                    file: document.entry,
+                });
+            }
+            return CreateClassicSnapshot(document, compiled.modules[document.entry]);
+        }
+
+        try {
+            const resolved = await ResolveDependenciesAsync(document, compiled.modules, this._resolvePackageVersion, this._options, signal);
+            signal?.throwIfAborted();
+            return {
+                runtime: document.runtime,
+                backend: document.backend,
+                framework: { ...document.framework },
+                entry: document.entry,
+                modules: compiled.modules,
+                sourceMaps: compiled.sourceMaps,
+                importMap: resolved.importMap,
+                resolution: resolved.resolution,
+                assetBase: new URL(document.assetBase ?? HistoricalAssetBaseUrl, globalThis.location?.href ?? HistoricalAssetBaseUrl).href,
+            };
+        } catch (error) {
+            throw RunError("resolve", error);
+        }
+    }
+
+    public dispose(): void {
+        this._compiler.dispose();
+    }
+}
+
+export const ResolverServiceDefinition: ServiceDefinition<[IResolverService], []> = {
+    friendlyName: "Playground Resolver Service",
+    produces: [ResolverServiceIdentity],
+    factory: () => new ResolverService(),
+};

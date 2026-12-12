@@ -386,7 +386,7 @@ function shouldUsePathMapping(projectRoot: string, importPath: string, filename:
         for (const [pathKey, pathValues] of Object.entries(paths)) {
             for (const pathValue of pathValues) {
                 // Convert tsconfig path to absolute path
-                const absolutePackageRoot = path.resolve(projectRoot, baseUrl, pathValue).replace("*", "");
+                const absolutePackageRoot = path.resolve(projectRoot, baseUrl, pathValue).replaceAll("*", "");
 
                 // Check if the resolved import matches this path mapping
                 if (filename.startsWith(absolutePackageRoot)) {
@@ -414,7 +414,7 @@ function shouldUsePathMapping(projectRoot: string, importPath: string, filename:
         const relativePart = path.relative(importPathInfo.absolutePackageRoot, resolvedImportPath);
 
         const suggestedImport = importPathInfo.pathKey
-            .replace("*", relativePart)
+            .replaceAll("*", relativePart)
             .replace(/\\/g, "/") // Normalize to forward slashes
             .replace(/\.(ts|tsx)$/, ""); // Remove extension
 
@@ -814,6 +814,29 @@ const plugin: IPlugin = {
                                     return;
                                 }
                             }
+                        }
+                    },
+                };
+            },
+        },
+        "no-inner-html": {
+            meta: {
+                type: "problem",
+                schema: [],
+                messages: {
+                    useDomApis: "Use DOM APIs such as textContent or replaceChildren() instead of innerHTML.",
+                },
+            },
+            create(context: eslint.Rule.RuleContext) {
+                return {
+                    MemberExpression(node: ESTree.MemberExpression) {
+                        const { computed, property } = node;
+                        const matches = computed
+                            ? (property.type === "Literal" && property.value === "innerHTML") ||
+                              (property.type === "TemplateLiteral" && property.expressions.length === 0 && property.quasis[0].value.cooked === "innerHTML")
+                            : property.type === "Identifier" && property.name === "innerHTML";
+                        if (matches) {
+                            context.report({ node: property, messageId: "useDomApis" });
                         }
                     },
                 };
@@ -1396,6 +1419,71 @@ const plugin: IPlugin = {
                                 node,
                                 messageId: "unsafeDynamicImport",
                                 data: { source },
+                            });
+                        }
+                    },
+                };
+            },
+        },
+        "consistent-type-specifier-style": {
+            meta: {
+                type: "suggestion",
+                docs: {
+                    description: "Enforce inline type specifiers (import { type A }) over top-level type-only named imports (import type { A })",
+                },
+                fixable: "code",
+                schema: [],
+                messages: {
+                    preferInline: "Prefer using inline type specifiers instead of a top-level type-only import.",
+                },
+            },
+            create: (context: eslint.Rule.RuleContext) => {
+                return {
+                    ImportDeclaration(node: ESTree.ImportDeclaration) {
+                        const specifiers = node.specifiers;
+                        // Default and namespace type imports cannot be written inline.
+                        if ((node as any).importKind !== "type" || specifiers.length === 0 || specifiers.some((specifier) => specifier.type !== "ImportSpecifier")) {
+                            return;
+                        }
+                        context.report({
+                            node,
+                            messageId: "preferInline",
+                            fix: (fixer) => {
+                                const sourceCode = context.sourceCode;
+                                const typeToken = sourceCode.getFirstToken(node, { skip: 1 })!;
+                                // Remove only `type` and the whitespace after it, keeping any comment that follows.
+                                const next = sourceCode.getTokenAfter(typeToken, { includeComments: true })!;
+                                const fixes = [fixer.removeRange([typeToken.range![0], next.range![0]])];
+                                for (const specifier of specifiers) {
+                                    fixes.push(fixer.insertTextBefore(specifier, "type "));
+                                }
+                                return fixes;
+                            },
+                        });
+                    },
+                };
+            },
+        },
+        "no-then": {
+            meta: {
+                type: "suggestion",
+                docs: {
+                    description: "Enforce using async/await syntax over Promise.then() and Promise.catch()",
+                },
+                schema: [],
+                messages: {
+                    preferAsyncAwait: "Prefer async/await to Promise.{{method}}()",
+                },
+            },
+            create: (context: eslint.Rule.RuleContext) => {
+                return {
+                    MemberExpression(node: ESTree.MemberExpression) {
+                        const property = node.property;
+                        if (property.type === "Identifier" && (property.name === "then" || property.name === "catch")) {
+                            context.report({
+                                node: property,
+                                messageId: "preferAsyncAwait",
+                                data: { method: property.name },
                             });
                         }
                     },

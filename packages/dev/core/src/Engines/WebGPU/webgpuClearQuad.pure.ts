@@ -28,6 +28,10 @@ export class WebGPUClearQuad {
     private _bundleCache: { [key: string]: GPURenderBundle } = {};
     private _keyTemp: number[] = [];
 
+    public static async LoadShadersAsync(): Promise<void> {
+        await Promise.all([import("../../ShadersWGSL/clearQuad.vertex"), import("../../ShadersWGSL/clearQuad.fragment")]);
+    }
+
     public setDepthStencilFormat(format: GPUTextureFormat | undefined): void {
         this._depthTextureFormat = format;
         this._cacheRenderPipeline.setDepthStencilFormat(format);
@@ -50,24 +54,29 @@ export class WebGPUClearQuad {
         this._cacheRenderPipeline.setDepthTestEnabled(false);
         this._cacheRenderPipeline.setStencilReadMask(0xff);
 
-        this._effect = engine.createEffect(
-            "clearQuad",
-            [],
-            ["color", "depthValue"],
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            ShaderLanguage.WGSL,
-            // On the pure import path the wrapper modules that eagerly register the clearQuad shaders are not in the
-            // module graph, so load the generated shader modules here to guarantee they are present in the ShaderStore
-            // before the effect compiles (otherwise the engine falls back to fetching clearQuad.*.fx and 404s).
-            async () => {
-                await Promise.all([import("../../ShadersWGSL/clearQuad.vertex"), import("../../ShadersWGSL/clearQuad.fragment")]);
-            }
-        );
+        this._effect = engine.createEffect("clearQuad", [], ["color", "depthValue"], undefined, undefined, undefined, undefined, undefined, undefined, ShaderLanguage.WGSL);
+    }
+
+    public async whenReadyAsync(): Promise<void> {
+        const effect = this._effect;
+        if (effect.isReady()) {
+            return;
+        }
+
+        const compilationError = effect.getCompilationError();
+        if (compilationError) {
+            throw new Error(`WebGPU clear quad effect failed to initialize: ${compilationError}`);
+        }
+
+        await new Promise<void>((resolve, reject) => {
+            const failed = effect.onErrorObservable.addOnce(() => {
+                reject(new Error(`WebGPU clear quad effect failed to initialize: ${effect.getCompilationError()}`));
+            });
+            effect.executeWhenCompiled(() => {
+                failed.remove(true);
+                resolve();
+            });
+        });
     }
 
     public clear(

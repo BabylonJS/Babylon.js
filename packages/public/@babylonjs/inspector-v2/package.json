@@ -1,6 +1,6 @@
 {
     "name": "@babylonjs/inspector",
-    "version": "9.35.0",
+    "version": "9.39.0",
     "main": "lib/index.js",
     "module": "lib/index.js",
     "esnext": "lib/index.js",
@@ -31,7 +31,8 @@
         "build": "npm run clean && npm run bundle",
         "clean": "rimraf lib && rimraf bin && rimraf dist && rimraf *.tsbuildinfo -g",
         "bundle": "npm run bundle:lib && npm run bundle:cli",
-        "bundle:lib": "rollup -c rollup.config.lib.mjs && tsc -p tsconfig.build.dts.json && build-tools -c tp --outDir ./lib --buildType es6 --basePackage @babylonjs/inspector --appendJS",
+        "bundle:lib": "rollup -c rollup.config.lib.mjs && npm run bundle:declarations",
+        "bundle:declarations": "tsc -p tsconfig.build.dts.json && node scripts/declarations.mjs && build-tools -c tp --outDir ./lib --buildType es6 --basePackage @babylonjs/inspector --appendJS --localPackagePaths shared-ui-components=shared-ui-components",
         "bundle:cli": "rollup -c rollup.config.cli.mjs",
         "pack": "npm run build && npm pack"
     },
@@ -40,7 +41,7 @@
         "@babylonjs/core": "^9.0.0",
         "@babylonjs/gui": "^9.0.0",
         "@babylonjs/gui-editor": "^9.0.0",
-        "@babylonjs/lite": "^1.38.1",
+        "@babylonjs/lite": "^1.40.2",
         "@babylonjs/loaders": "^9.0.0",
         "@babylonjs/materials": "^9.0.0",
         "@babylonjs/node-editor": "^9.0.0",
@@ -56,8 +57,7 @@
         "@fluentui/react-motion-components-preview": "^0.15.2",
         "@fluentui/react-utilities": "^9.26.2",
         "react": ">=16.14.0 <20.0.0",
-        "react-dom": ">=16.14.0 <20.0.0",
-        "usehooks-ts": "^3.1.1"
+        "react-dom": ">=16.14.0 <20.0.0"
     },
     "peerDependenciesMeta": {
         "@babylonjs/lite": {
@@ -65,7 +65,7 @@
         }
     },
     "devDependencies": {
-        "@babylonjs/lite": "1.38.1",
+        "@babylonjs/lite": "1.41.0",
         "@dev/build-tools": "^1.0.0",
         "@dev/inspector": "1.0.0",
         "@rollup/plugin-alias": "^6.0.1",
@@ -73,10 +73,9 @@
         "@rollup/plugin-node-resolve": "^16.0.3",
         "@rollup/plugin-typescript": "^12.3.1",
         "@types/ws": "^8.18.2",
-        "chalk": "^6.0.1",
-        "rollup": "^4.65.1",
+        "rollup": "^4.68.8",
         "rollup-plugin-dts": "^6.5.1",
-        "ws": "^8.22.0"
+        "ws": "^8.23.0"
     },
     "keywords": [
         "3D",

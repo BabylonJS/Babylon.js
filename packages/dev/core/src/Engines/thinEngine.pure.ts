@@ -41,7 +41,6 @@ import { type AbstractEngineOptions, type ISceneLike, type PrepareTextureFunctio
 import { type PerformanceMonitor } from "../Misc/performanceMonitor";
 import { IsWrapper } from "../Materials/drawWrapper.functions";
 import { Logger } from "../Misc/logger";
-import { IsWindowObjectExist } from "../Misc/domManagement";
 import { WebGLShaderProcessor } from "./WebGL/webGLShaderProcessors";
 import { WebGL2ShaderProcessor } from "./WebGL/webGL2ShaderProcessors";
 import { WebGLDataBuffer } from "../Meshes/WebGL/webGLDataBuffer";
@@ -51,7 +50,7 @@ import { WebGLHardwareTexture } from "./WebGL/webGLHardwareTexture";
 import { ShaderLanguage } from "../Materials/shaderLanguage";
 import { InternalTexture, InternalTextureSource } from "../Materials/Textures/internalTexture";
 import { _ConcatenateShader, _GetGlobalDefines } from "./abstractEngine.functions";
-import { resetCachedPipeline } from "core/Materials/effect.functions";
+import { _ReleaseSharedPipeline, resetCachedPipeline } from "core/Materials/effect.functions";
 import { HasStencilAspect, IsDepthTexture, IsIntegerTextureFormat, IsUnsignedIntegerTextureType } from "core/Materials/Textures/textureHelper.functions";
 import { AlphaState } from "../States/alphaCullingState";
 
@@ -77,6 +76,19 @@ export interface EngineOptions extends AbstractEngineOptions, WebGLContextAttrib
      * @see https://doc.babylonjs.com/setup/support/webGL2
      */
     disableWebGL2Support?: boolean;
+
+    /**
+     * Requests an NDC depth range of [0, 1] using EXT_clip_control (default: false).
+     * Applies to engines created from a canvas. With `doNotHandleContextLost` enabled, resume rendering after context loss
+     * by creating a new engine on a new or restored canvas. When reusing a restored canvas, dispose the old engine
+     * before creating its replacement, since disposal can reset the context's clip depth range.
+     * Check engine.isNDCHalfZRange to see if the extension was enabled. If it is unavailable, WebGL uses [-1, 1].
+     * This option is fixed at engine creation and can be used independently of useReverseDepthBuffer.
+     * To get the full precision benefit of reversed depth, render to a floating-point depth attachment.
+     * For WebXR rendering, use this option with `useReverseDepthBuffer` disabled.
+     * This option does not change the default framebuffer's depth format.
+     */
+    useNDCHalfZRange?: boolean;
 
     /**
      * Defines that engine should compile shaders with high precision floats (if supported). True by default
@@ -111,6 +123,8 @@ export interface EngineOptions extends AbstractEngineOptions, WebGLContextAttrib
  * The base engine class (root of all engines)
  */
 export class ThinEngine extends AbstractEngine {
+    /** @internal Whether the lazy-clear hooks have seen this engine's texture bindings since construction. */
+    public readonly _tracksLazyClearBindings = "_lazyClearBeforeDraw" in this;
     private static _TempClearColorUint32 = /*#__PURE__*/ new Uint32Array(4);
     private static _TempClearColorInt32 = /*#__PURE__*/ new Int32Array(4);
     private static _TempClearColorFloat32 = /*#__PURE__*/ new Float32Array(4);
@@ -135,6 +149,9 @@ export class ThinEngine extends AbstractEngine {
 
     /** @internal */
     protected override _name = "WebGL";
+
+    /** @inheritdoc */
+    public override readonly isNDCHalfZRange: boolean = false;
 
     /**
      * Gets or sets the name of the engine
@@ -172,10 +189,42 @@ export class ThinEngine extends AbstractEngine {
     /** Gets or sets a boolean indicating if the engine should validate programs after compilation */
     public validateShaderPrograms = false;
 
+    private _disableUniformBuffers = false;
+    private _multiviewCapsWithoutUniformBuffers: Nullable<{ multiview: any; oculusMultiview: any }> = null;
+
     /**
      * Gets or sets a boolean indicating that uniform buffers must be disabled even if they are supported
      */
-    public disableUniformBuffers = false;
+    public get disableUniformBuffers(): boolean {
+        return this._disableUniformBuffers;
+    }
+
+    public set disableUniformBuffers(value: boolean) {
+        this._disableUniformBuffers = value;
+        this._syncMultiviewCaps();
+    }
+
+    /**
+     * The right eye's view-projection is only carried by the multiview scene UBO: the multiview capabilities are reported only while
+     * uniform buffers are used, and hidden while they are disabled.
+     */
+    private _syncMultiviewCaps(): void {
+        const caps = this._caps;
+        if (!caps) {
+            return;
+        }
+        if (this.supportsUniformBuffers) {
+            if (this._multiviewCapsWithoutUniformBuffers) {
+                caps.multiview = this._multiviewCapsWithoutUniformBuffers.multiview;
+                caps.oculusMultiview = this._multiviewCapsWithoutUniformBuffers.oculusMultiview;
+                this._multiviewCapsWithoutUniformBuffers = null;
+            }
+        } else if (caps.multiview || caps.oculusMultiview) {
+            this._multiviewCapsWithoutUniformBuffers = { multiview: caps.multiview, oculusMultiview: caps.oculusMultiview };
+            caps.multiview = null;
+            caps.oculusMultiview = null;
+        }
+    }
 
     /**
      * Gets a boolean indicating that the engine supports uniform buffers
@@ -250,8 +299,9 @@ export class ThinEngine extends AbstractEngine {
 
     /**
      * Creates a new snapshot at the next frame using the current snapshotRenderingMode
+     * @param _forceFullRecording reuses none of the recorded commands (WebGPU only, see WebGPUEngine.snapshotRenderingReuseDraws)
      */
-    public snapshotRenderingReset(): void {
+    public snapshotRenderingReset(_forceFullRecording = false): void {
         this.snapshotRendering = false;
     }
 
@@ -345,7 +395,13 @@ export class ThinEngine extends AbstractEngine {
                 };
 
                 this._onContextRestored = () => {
-                    this._restoreEngineAfterContextLost(() => this._initGLContext());
+                    this._restoreEngineAfterContextLost(() => {
+                        // Existing projections and shaders retain the convention selected at construction.
+                        if (!this.isDisposed && this.isNDCHalfZRange && !this._setClipDepthRange(true)) {
+                            throw new Error("Could not restore the [0, 1] NDC depth range with EXT_clip_control.");
+                        }
+                        this._initGLContext();
+                    });
                 };
 
                 canvas.addEventListener("webglcontextrestored", this._onContextRestored, false);
@@ -353,6 +409,10 @@ export class ThinEngine extends AbstractEngine {
                 options.powerPreference = options.powerPreference || "high-performance";
             } else {
                 this._onContextLost = () => {
+                    if (this.isNDCHalfZRange) {
+                        // A context restored by the host resets the clip range, so the old engine must stay suspended.
+                        this._contextWasLost = true;
+                    }
                     deleteStateObject(this._gl);
                 };
             }
@@ -424,6 +484,9 @@ export class ThinEngine extends AbstractEngine {
 
         this.resize();
 
+        if (options.useNDCHalfZRange && this._onContextLost != null) {
+            this.isNDCHalfZRange = this._setClipDepthRange(true);
+        }
         this._initGLContext();
         this._initFeatures();
 
@@ -483,6 +546,16 @@ export class ThinEngine extends AbstractEngine {
         }
 
         return true;
+    }
+
+    private _setClipDepthRange(halfZRange: boolean): boolean {
+        const extension = this._gl.getExtension("EXT_clip_control");
+        if (extension === null) {
+            return false;
+        }
+        const depthMode = halfZRange ? extension.ZERO_TO_ONE_EXT : extension.NEGATIVE_ONE_TO_ONE_EXT;
+        extension.clipControlEXT(extension.LOWER_LEFT_EXT, depthMode);
+        return this._gl.getParameter(extension.CLIP_DEPTH_MODE_EXT) === depthMode;
     }
 
     protected _initGLContext(): void {
@@ -561,6 +634,7 @@ export class ThinEngine extends AbstractEngine {
 
         this._caps.supportFloatTexturesResolve = this._caps.colorBufferFloat;
         this._caps.rg11b10ufColorRenderable = this._caps.colorBufferFloat;
+        this._syncMultiviewCaps();
 
         // Infos
         this._glVersion = this._gl.getParameter(this._gl.VERSION);
@@ -837,6 +911,7 @@ export class ThinEngine extends AbstractEngine {
             supportMSAA: this._webGLVersion !== 1,
             supportSSAO2: this._webGLVersion !== 1,
             supportIBLShadows: this._webGLVersion !== 1,
+            supportMeshBlending: this._webGLVersion !== 1,
             supportExtendedTextureFormats: this._webGLVersion !== 1,
             supportSwitchCaseInShader: this._webGLVersion !== 1,
             supportSyncTextureRead: true,
@@ -1085,16 +1160,27 @@ export class ThinEngine extends AbstractEngine {
         layer = 0
     ): void {
         const webglRtWrapper = rtWrapper as WebGLRenderTargetWrapper;
+        const subTarget = AbstractEngine._GetSubTarget(faceIndex, lodLevel, layer);
 
+        if (this._lazyClearPending) {
+            this._lazyClearBeforeBind(rtWrapper, subTarget);
+        }
         if (this._currentRenderTarget) {
             this._resolveAndGenerateMipMapsFramebuffer(this._currentRenderTarget);
         }
         this._currentRenderTarget = rtWrapper;
+        this._currentSubTarget = subTarget;
         this._integerMRTAttachmentsMask = !rtWrapper.isMulti && rtWrapper.texture && IsIntegerTextureFormat(rtWrapper.texture.format) ? 1 : 0;
         this._bindUnboundFramebuffer(webglRtWrapper._framebuffer);
 
         const gl = this._gl;
-        if (!rtWrapper.isMulti) {
+        // the texture arrays of a multiview target are attached by bindMultiviewFramebuffer: its textures here have no WebGL texture
+        const isMultiview = !!rtWrapper.texture?.isMultiview || !!webglRtWrapper._colorTextureArray;
+        if (!isMultiview) {
+            // what bindMultiviewFramebuffer attached may be replaced here
+            webglRtWrapper._attachedMultiviewTextures = null;
+        }
+        if (!rtWrapper.isMulti && !isMultiview) {
             if (rtWrapper.is2DArray || rtWrapper.is3D) {
                 gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, rtWrapper.texture!._hardwareTexture?.underlyingResource, lodLevel, layer);
                 webglRtWrapper._currentLOD = lodLevel;
@@ -1113,7 +1199,7 @@ export class ThinEngine extends AbstractEngine {
         }
 
         const depthStencilTexture = rtWrapper._depthStencilTexture;
-        if (depthStencilTexture) {
+        if (depthStencilTexture && !isMultiview) {
             if (rtWrapper.is3D) {
                 if (
                     rtWrapper.texture!.width !== depthStencilTexture.width ||
@@ -1291,9 +1377,18 @@ export class ThinEngine extends AbstractEngine {
             return;
         }
 
+        if (this._lazyClearArmed) {
+            // the framebuffers bound below are not tracked
+            this._flushLazyClear();
+        }
+
         let bufferBits = rtWrapper.resolveMSAAColors ? gl.COLOR_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateDepthBuffer && rtWrapper.resolveMSAADepth ? gl.DEPTH_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateStencilBuffer && rtWrapper.resolveMSAAStencil ? gl.STENCIL_BUFFER_BIT : 0;
+
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfResolve(rtWrapper, bufferBits);
+        }
 
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rtWrapper._MSAAFramebuffer);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, rtWrapper._framebuffer);
@@ -1458,6 +1553,7 @@ export class ThinEngine extends AbstractEngine {
         const program = (pipelineContext as WebGLPipelineContext).program!;
 
         const uniformLocation = this._gl.getUniformBlockIndex(program, blockName);
+        (pipelineContext as WebGLPipelineContext)._setUniformBlockIndex(blockName, uniformLocation);
 
         this._gl.uniformBlockBinding(program, uniformLocation, index);
     }
@@ -2006,11 +2102,13 @@ export class ThinEngine extends AbstractEngine {
      * @internal
      */
     public _releaseEffect(effect: Effect): void {
-        if (this._compiledEffects[effect._key]) {
+        // Another effect can be cached under the same key (see createEffect): only remove this one
+        if (this._compiledEffects[effect._key] === effect) {
             delete this._compiledEffects[effect._key];
         }
         const pipelineContext = effect.getPipelineContext();
-        if (pipelineContext) {
+        // A pipeline context shared through the WebGL2 pipeline cache stays alive while another effect uses it
+        if (pipelineContext && !_ReleaseSharedPipeline(pipelineContext)) {
             this._deletePipelineContext(pipelineContext);
         }
     }
@@ -2106,7 +2204,11 @@ export class ThinEngine extends AbstractEngine {
             (<IEffectCreationOptions>attributesNamesOrOptions).shaderLanguage ?? shaderLanguage,
             (<IEffectCreationOptions>attributesNamesOrOptions).extraInitializationsAsync ?? extraInitializationsAsync
         );
-        this._compiledEffects[name] = effect;
+        // A shader processing hook can create an effect with the same key while this one is created: the effect it created was
+        // published first and stays the cached one, so that the next request for the key gets it
+        if (!this._compiledEffects[name]) {
+            this._compiledEffects[name] = effect;
+        }
 
         return effect;
     }
@@ -3533,6 +3635,8 @@ export class ThinEngine extends AbstractEngine {
             }
         }
 
+        texture._uploadedCompressedFormat = internalFormat;
+
         if (texture.generateMipMaps) {
             const webGLHardwareTexture = texture._hardwareTexture as WebGLHardwareTexture;
             if (!webGLHardwareTexture.memoryAllocated) {
@@ -3583,6 +3687,9 @@ export class ThinEngine extends AbstractEngine {
         const width = useTextureWidthAndHeight ? texture.width : Math.pow(2, Math.max(lodMaxWidth - lod, 0));
         const height = useTextureWidthAndHeight ? texture.height : Math.pow(2, Math.max(lodMaxHeight - lod, 0));
 
+        if (lod === 0) {
+            texture._uploadedCompressedFormat = null;
+        }
         gl.texImage2D(target, lod, internalFormat, width, height, 0, format, textureType, imageData);
     }
 
@@ -4026,6 +4133,11 @@ export class ThinEngine extends AbstractEngine {
         }
         this._gl.uniform1i(uniform, destination);
         uniform._currentState = destination;
+        // the unit the lazy clear checks the sampler on (see WebGLPipelineContext._samplerUnits)
+        const units = uniform._samplerUnits;
+        if (units) {
+            units[uniform._samplerIndex!] = destination;
+        }
     }
 
     private _getTextureWrapMode(mode: number): number {
@@ -4086,6 +4198,11 @@ export class ThinEngine extends AbstractEngine {
 
         if (!isPartOfTextureArray && internalTexture) {
             internalTexture._associatedChannel = channel;
+        }
+
+        if (this._lazyClearTarget) {
+            // the texture is about to be sampled: it may be bound already
+            this._flushLazyClearOfTexture(internalTexture);
         }
 
         let needToBind = true;
@@ -4239,18 +4356,18 @@ export class ThinEngine extends AbstractEngine {
      * Dispose and release all associated resources
      */
     public override dispose(): void {
-        // Events
-        if (IsWindowObjectExist()) {
-            if (this._renderingCanvas) {
-                this._renderingCanvas.removeEventListener("webglcontextlost", this._onContextLost);
-
-                if (this._onContextRestored) {
-                    this._renderingCanvas.removeEventListener("webglcontextrestored", this._onContextRestored);
-                }
-            }
+        if (this._onContextLost != null) {
+            this._renderingCanvas?.removeEventListener("webglcontextlost", this._onContextLost);
+        }
+        if (this._onContextRestored != null) {
+            this._renderingCanvas?.removeEventListener("webglcontextrestored", this._onContextRestored);
         }
 
-        // Should not be moved up of renderingCanvas will be null.
+        // Disposal observers can reuse the canvas and set their own clip depth range.
+        if (this.isNDCHalfZRange && !this.isDisposed && this._gl != null && !this._gl.isContextLost()) {
+            this._setClipDepthRange(false);
+        }
+
         super.dispose();
 
         if (this._dummyFramebuffer) {

@@ -3,7 +3,7 @@ import * as fs from "fs";
 
 import { test, expect, Page } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
-import { FetchSnippet, ParseSnippetResponse, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
+import { FetchSnippet, ParseSnippetResponse, PlaygroundDocumentRequiresPreviewError, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
 import { NativePage } from "./nativePage";
 import { getActiveEngineExclusionTags, isEngineExcluded, resolveNativeRunIdentity } from "./engineExclusionTags";
 import { transpileSnippet } from "./snippetTranspiler";
@@ -312,10 +312,18 @@ export const evaluatePlaywrightVisTests = async (
                     engineName: engineType,
                     useLargeWorldRendering: testCase.useLargeWorldRendering ?? false,
                     useReverseDepthBuffer: testCase.useReverseDepthBuffer ?? "false",
+                    useNDCHalfZRange: testCase.useNDCHalfZRange,
                     useNonCompatibilityMode: testCase.useNonCompatibilityMode ?? "false",
                     baseUrl: getGlobalConfig({ root: config.root, usesDevHost: false }).baseUrl,
                 }));
             log(rendererData.renderer);
+            if (testCase.useNDCHalfZRange) {
+                if (!rendererData.clipControlSupported) {
+                    page.off("console", logCallback);
+                    test.skip(true, "This WebGL context does not support EXT_clip_control.");
+                }
+                expect(rendererData.isNDCHalfZRange).toBe(true);
+            }
 
             if (page instanceof NativePage) {
                 if (testCase.canvasBackgroundColor) {
@@ -348,6 +356,9 @@ export const evaluatePlaywrightVisTests = async (
                     snippetCode = preloaded.code;
                     snippetSceneCall = preloaded.sceneCall;
                 } catch (e) {
+                    if (e instanceof PlaygroundDocumentRequiresPreviewError) {
+                        throw e;
+                    }
                     // If pre-loading fails, the browser-side fallback will handle it
                     console.warn(`Failed to preload snippet ${testCase.playgroundId}, falling back to browser fetch:`, e);
                 }
@@ -403,12 +414,14 @@ export const evaluateInitEngineForVisualization = async ({
     engineName,
     useLargeWorldRendering,
     useReverseDepthBuffer,
+    useNDCHalfZRange,
     useNonCompatibilityMode,
     baseUrl,
 }: {
     engineName: string;
     useLargeWorldRendering: boolean;
     useReverseDepthBuffer: string | number;
+    useNDCHalfZRange?: boolean;
     useNonCompatibilityMode: string | number;
     baseUrl: string;
 }) => {
@@ -501,6 +514,7 @@ export const evaluateInitEngineForVisualization = async ({
             failIfMajorPerformanceCaveat: true,
             powerPreference: "high-performance",
             useLargeWorldRendering: useLargeWorldRendering,
+            useNDCHalfZRange,
         });
         engine.enableOfflineSupport = false;
         engine.setDitheringState(false);
@@ -521,6 +535,8 @@ export const evaluateInitEngineForVisualization = async ({
         forceUseNonCompatibilityMode: window.forceUseNonCompatibilityMode,
         engineName,
         renderer: (window.engine as any)._glRenderer,
+        clipControlSupported: useNDCHalfZRange && window.engine?._gl?.getSupportedExtensions()?.includes("EXT_clip_control"),
+        isNDCHalfZRange: window.engine?.isNDCHalfZRange,
     };
 };
 
@@ -562,6 +578,7 @@ export const evaluatePrepareScene = async ({
         // Native asset requests already retry transient network failures. Re-evaluating a failed
         // scene also repeats deterministic errors and can leave partially constructed scenes.
         const maxRetry = (globalThis as typeof globalThis & { __babylonNativePlaywright?: boolean }).__babylonNativePlaywright === true ? 0 : 5;
+        class UnsupportedDocumentError extends Error {}
         let retry = 0;
 
         const runSnippet = async function () {
@@ -575,6 +592,27 @@ export const evaluatePrepareScene = async ({
                 const data = await fetch(globalConfig.snippetUrl + sceneMetadata.playgroundId!.replace(/#/g, "/"));
                 const snippet = await data.json();
                 const payload = JSON.parse(snippet.jsonPayload);
+                const isV3 = (source: string) => {
+                    try {
+                        return JSON.parse(source)?.formatVersion === 3;
+                    } catch {
+                        return false;
+                    }
+                };
+                const hasV3Unicode = () => {
+                    if (typeof payload.unicode !== "string" || !payload.unicode) {
+                        return false;
+                    }
+                    try {
+                        return isV3(new TextDecoder().decode(Uint8Array.from(atob(payload.unicode), (c) => c.charCodeAt(0))));
+                    } catch {
+                        // This fallback historically reads the plain mirror.
+                        return false;
+                    }
+                };
+                if (payload.formatVersion === 3 || isV3(payload.code) || hasV3Unicode()) {
+                    throw new UnsupportedDocumentError("V3 Playground documents cannot run in the legacy visualization harness.");
+                }
                 if (Object.prototype.hasOwnProperty.call(payload, "version")) {
                     const v2Manifest = JSON.parse(payload.code);
                     code = v2Manifest.files[v2Manifest.entry];
@@ -642,6 +680,9 @@ export const evaluatePrepareScene = async ({
             try {
                 await runSnippet();
             } catch (e) {
+                if (e instanceof UnsupportedDocumentError) {
+                    throw e;
+                }
                 if (retry < maxRetry) {
                     retry++;
                     // wait for retryTime

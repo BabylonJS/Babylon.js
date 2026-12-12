@@ -4,7 +4,7 @@ import { PrePassRenderTarget } from "../Materials/Textures/prePassRenderTarget";
 import { type Scene } from "../scene.pure";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { Constants } from "../Engines/constants";
-import { type PostProcess } from "../PostProcesses/postProcess.pure";
+import { PostProcess } from "../PostProcesses/postProcess.pure";
 import { type Effect } from "../Materials/effect.pure";
 import { _WarnImport } from "../Misc/devTools";
 import { Color4 } from "../Maths/math.color.pure";
@@ -15,9 +15,113 @@ import { Material } from "../Materials/material.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
 import { type PrePassEffectConfiguration } from "./prePassEffectConfiguration";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
+import { type ImageProcessingConfiguration } from "../Materials/imageProcessingConfiguration.pure";
+import { type ImageProcessingPostProcess } from "../PostProcesses/imageProcessingPostProcess";
 import { GeometryBufferRenderer } from "../Rendering/geometryBufferRenderer.pure";
 import { RegisterPrePassRendererSceneComponent } from "./prePassRendererSceneComponent.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
+
+function GetCameraOutput(camera: Nullable<Camera>): Nullable<RenderTargetTexture> {
+    // The composition shader is single-view. A multiview attachment requires a view-aware pass.
+    const output = camera?.outputRenderTarget;
+    return !camera?._multiviewTexture && output?.getViewCount() === 1 && output.renderTarget ? output : null;
+}
+
+/**
+ * What the post-processes of a render target need from the prepass: their prepass effects, by name and textures, and whether they include image
+ * processing. Filled again in place at each check, so that requirements are compared without allocating.
+ */
+class PrePassTargetRequirement {
+    /** Whether the post-processes include image processing */
+    public hasImageProcessing = false;
+    /** The number of distinct prepass effects */
+    public effectCount = 0;
+    /** The names of the effects, of which the first `effectCount` are used */
+    public readonly effectNames: string[] = [];
+    /** The textures of effect i are those of `textures` from `textureStarts[i]` to `textureStarts[i + 1]`. */
+    public readonly textureStarts: number[] = [0];
+    /** The textures of the effects, one effect after the other, of which the first `textureStarts[effectCount]` are used */
+    public readonly textures: number[] = [];
+
+    /**
+     * Sets the requirement of post-processes. The attachments do not depend on the order of the post-processes, so it is ignored.
+     * @param postProcesses The post-processes of a render target
+     * @returns true if the post-processes need a prepass effect or image processing
+     */
+    public set(postProcesses: Nullable<Nullable<PostProcess>[]>): boolean {
+        this.hasImageProcessing = false;
+        this.effectCount = 0;
+        if (postProcesses) {
+            for (let i = 0; i < postProcesses.length; i++) {
+                const postProcess = postProcesses[i];
+                const configuration = postProcess?._prePassEffectConfiguration;
+                if (configuration) {
+                    if (!this.hasEffect(configuration.name, configuration.texturesRequired)) {
+                        // The arrays are overwritten rather than emptied, to keep their storage.
+                        let textureCount = this.textureStarts[this.effectCount];
+                        this.effectNames[this.effectCount] = configuration.name;
+                        for (let j = 0; j < configuration.texturesRequired.length; j++) {
+                            this.textures[textureCount++] = configuration.texturesRequired[j];
+                        }
+                        this.effectCount++;
+                        this.textureStarts[this.effectCount] = textureCount;
+                    }
+                } else if (postProcess?.getClassName() === "ImageProcessingPostProcess") {
+                    this.hasImageProcessing = true;
+                }
+            }
+        }
+
+        return this.hasImageProcessing || this.effectCount > 0;
+    }
+
+    /**
+     * Checks if the requirement includes an effect with the given name and textures, in the same order.
+     * @param name The name of the effect
+     * @param textures The array holding the textures of the effect
+     * @param start The index of the first texture of the effect in that array
+     * @param end The index after the last texture of the effect in that array
+     * @returns true if the effect is included
+     */
+    public hasEffect(name: string, textures: number[], start = 0, end = textures.length): boolean {
+        for (let i = 0; i < this.effectCount; i++) {
+            const ownStart = this.textureStarts[i];
+            if (this.effectNames[i] !== name || this.textureStarts[i + 1] - ownStart !== end - start) {
+                continue;
+            }
+
+            let j = 0;
+            while (start + j < end && this.textures[ownStart + j] === textures[start + j]) {
+                j++;
+            }
+            if (start + j === end) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Checks if another requirement is the same as this one.
+     * @param other The other requirement
+     * @returns true if both have the same image processing and the same effects, in any order
+     */
+    public equals(other: PrePassTargetRequirement): boolean {
+        if (this.hasImageProcessing !== other.hasImageProcessing || this.effectCount !== other.effectCount) {
+            return false;
+        }
+
+        // The effects of a requirement are distinct, so the same count and inclusion make the same set.
+        for (let i = 0; i < other.effectCount; i++) {
+            if (!this.hasEffect(other.effectNames[i], other.textures, other.textureStarts[i], other.textureStarts[i + 1])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}
 
 /**
  * Renders a pre pass of the scene
@@ -47,6 +151,8 @@ export class PrePassRenderer {
 
     private _scene: Scene;
     private _engine: AbstractEngine;
+    private _lastCameraFrame = -1;
+    private _lastCameraOutputId = -1;
 
     /**
      * Number of textures in the multi render target texture where the scene is directly rendered
@@ -205,6 +311,46 @@ export class PrePassRenderer {
     ];
 
     private _isDirty: boolean = true;
+    private _cameraForUpdate: Nullable<Camera> = null;
+    private _inheritedCameraForUpdate: Nullable<Camera> = null;
+    private readonly _camerasForUpdate: Camera[] = [];
+    /** The requirement of each render target at the last update, null for a render target that needs no prepass effect and no image processing. */
+    private readonly _cameraRequirements: Nullable<PrePassTargetRequirement>[] = [];
+    private readonly _cameraRequirementPool: PrePassTargetRequirement[] = [];
+    private readonly _cameraRequirementForCheck = new PrePassTargetRequirement();
+    private _hasUnknownCameraRequirements = false;
+    /**
+     * Whether the requirements recorded at the last update may not be those of its cameras, so that the next check updates the prepass: a render
+     * target removed since then needed something from the prepass, or one was created during the update after its requirements were recorded.
+     */
+    private _hasStaleRequirements = false;
+    /**
+     * Whether a new render target was configured for another camera than the one it inherits at the last update, the camera drawing it, so that
+     * the next check compares the requirements with those of its cameras even if they are the cameras of the last update.
+     */
+    private _hasCameraOverride = false;
+    /** The render targets being created, configured for the camera drawing them rather than the camera they inherit at the last update */
+    private readonly _createdRenderTargetCameras = new Map<PrePassRenderTarget, Nullable<Camera>>();
+    /** Whether an update is configuring the prepass, which it does not start again for the render targets created or drawn meanwhile */
+    private _isUpdating = false;
+    /** The render targets created while an update configures the prepass, whose camera it uses until it has recorded the requirements */
+    private readonly _renderTargetsCreatedDuringUpdate: PrePassRenderTarget[] = [];
+    /** Whether the update configuring the prepass, if any, is that of a new render target, drawn by the scene's active camera */
+    private _isUpdatingForCreatedRenderTarget = false;
+    /**
+     * Whether the observers of the image processing configuration are notified of whether image processing is applied by post-process: null if
+     * not, otherwise whether the notification is that of an update
+     */
+    private _notifiedApplyByPostProcessFromUpdate: Nullable<boolean> = null;
+    /** Whether image processing is applied by post-process according to the latest update, or to the pass that started the notification */
+    private _applyByPostProcessToNotify = false;
+    /** The number of updates that configured the prepass, to notice an update started while the effects create their post-processes */
+    private _updateCount = 0;
+    /** Whether image processing is applied by post-process according to the latest update, whatever the pass drawn since sets */
+    private _latestUpdateApplyByPostProcess = false;
+    /** Whether the effects are creating their post-processes, which the updates their render targets start do not do again */
+    private _isCreatingPostProcesses = false;
+    private readonly _materialIdsForUpdate: number[] = [];
 
     /**
      * The render target where the scene is directly rendered
@@ -235,7 +381,9 @@ export class PrePassRenderer {
             this._currentTarget = prePassRenderTarget;
         } else {
             this._currentTarget = this.defaultRT;
-            this._engine.currentRenderPassId = this._scene.activeCamera?.renderPassId ?? this._currentTarget.renderPassId;
+            // The render pass the camera draws its materials with, as set when it starts rendering: that of its output render target, if it has one.
+            const camera = this._scene.activeCamera;
+            this._engine.currentRenderPassId = camera ? this._scene._getCameraRenderPassId(camera) : this._currentTarget.renderPassId;
         }
     }
 
@@ -362,12 +510,120 @@ export class PrePassRenderer {
 
         this.renderTargets.push(rt);
 
-        if (this._enabled) {
-            // The pre-pass renderer is already enabled, so make sure we create the render target with the correct number of textures
-            this._update();
+        // The render targets are configured for the cameras of the current configuration, except a new one that inherits the scene's camera: the
+        // scene's active camera at this point draws it, and a direct render() outside the frame can have changed it since the last check. Its
+        // requirement may then not match the cameras of the last check, so the next check compares the requirements again.
+        const activeCamera = this._scene.activeCamera;
+        const drawnByActiveCamera =
+            !!renderTargetTexture?.useCameraPostProcesses &&
+            !renderTargetTexture.activeCamera &&
+            !this._getOwnerCamera(renderTargetTexture, this._camerasForUpdate) &&
+            activeCamera !== this._inheritedCameraForUpdate;
+
+        // A render target created while an update configures the prepass (by a registration hook or an effect creating its post-process) is
+        // configured by that update, or by the next check if the update recorded the requirements already. It is drawn by the scene's active camera
+        // if that update is the one of a new render target drawn by it, and otherwise with the cameras of the update, such as a screenshot camera
+        // that is not active yet.
+        if (this._isUpdating) {
+            if (drawnByActiveCamera && this._isUpdatingForCreatedRenderTarget) {
+                this._createdRenderTargetCameras.set(rt, activeCamera);
+            }
+            this._renderTargetsCreatedDuringUpdate.push(rt);
+            return rt;
+        }
+
+        if (drawnByActiveCamera) {
+            this._createdRenderTargetCameras.set(rt, activeCamera);
+        }
+        try {
+            if (this._enabled) {
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true);
+            } else if (!this._isDirty) {
+                // A clean disabled prepass stays as it is, without updating the materials, if the new render target needs nothing from it and the
+                // other render targets and the materials need what they needed at the last update.
+                this._cameraRequirements.push(null);
+                if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate)) {
+                    this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true);
+                }
+            }
+        } finally {
+            // An observer notified of the update can have created another render target meanwhile, which an update configured with this one.
+            if (this._createdRenderTargetCameras.delete(rt)) {
+                this._hasCameraOverride = true;
+            }
         }
 
         return rt;
+    }
+
+    /**
+     * Removes a render target. The next check of the requirements updates the prepass if the render target needed something from it at the last update.
+     * @internal
+     * @param prePassRenderTarget The render target
+     */
+    public _removeRenderTarget(prePassRenderTarget: PrePassRenderTarget): void {
+        const index = this.renderTargets.indexOf(prePassRenderTarget);
+        if (index === -1) {
+            return;
+        }
+
+        // The requirement of a render target that needed nothing from the prepass, or only effects and image processing that another render target
+        // needs, can go without changing the prepass: an update would configure it as it is. Otherwise the next check of the requirements updates
+        // the prepass, also for the same cameras, as it may no longer need the attachments of that render target. It is not marked as dirty, which
+        // would update it at the next draw, possibly after its attachments were cleared for that draw. A custom registration hook can have enabled
+        // attachments that the requirements do not show.
+        if (!this._hasUnknownCameraRequirements && this._cameraRequirements.length === this.renderTargets.length && this._isRequirementShared(index)) {
+            const requirement = this._cameraRequirements.splice(index, 1)[0];
+            this.renderTargets.splice(index, 1);
+            // The other render targets needed its effects at the last update, but may need others now, if the camera of one changed since.
+            if (requirement && !this._areCameraRequirementsUnchanged(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate)) {
+                this._hasStaleRequirements = true;
+            }
+            return;
+        }
+
+        this._hasStaleRequirements = true;
+        this.renderTargets.splice(index, 1);
+    }
+
+    /**
+     * Checks if the requirement recorded for a render target is met by the other render targets: they need each of its effects, and image
+     * processing if it needs it.
+     * @param index The index of the render target
+     * @returns true if the render target needs nothing from the prepass that another render target does not need, and has no post-process of
+     * its own if it needs something
+     */
+    private _isRequirementShared(index: number): boolean {
+        const requirement = this._cameraRequirements[index];
+        if (!requirement) {
+            return true;
+        }
+
+        // Its own post-processes are disposed with it. An image processing post-process stops applying image processing by post-process when
+        // disposed, also for the other render targets: the update at the next check applies it again.
+        if (this.renderTargets[index].renderTargetTexture?.postProcesses?.length) {
+            return false;
+        }
+
+        let hasImageProcessing = !requirement.hasImageProcessing;
+        for (let i = 0; i < requirement.effectCount; i++) {
+            const start = requirement.textureStarts[i];
+            const end = requirement.textureStarts[i + 1];
+            let hasEffect = false;
+            for (let j = 0; j < this._cameraRequirements.length && !hasEffect; j++) {
+                const other = this._cameraRequirements[j];
+                hasEffect = j !== index && !!other && other.hasEffect(requirement.effectNames[i], requirement.textures, start, end);
+            }
+            if (!hasEffect) {
+                return false;
+            }
+        }
+
+        for (let j = 0; j < this._cameraRequirements.length && !hasImageProcessing; j++) {
+            hasImageProcessing = j !== index && !!this._cameraRequirements[j]?.hasImageProcessing;
+        }
+
+        return hasImageProcessing;
     }
 
     /**
@@ -529,17 +785,24 @@ export class PrePassRenderer {
             }
         }
 
-        this._setupOutputForThisPass(this._currentTarget, camera);
-    }
-
-    private _prepareFrame(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number, layer?: number) {
-        if (prePassRenderTarget.renderTargetTexture) {
-            prePassRenderTarget.renderTargetTexture._prepareFrame(this._scene, faceIndex, layer, prePassRenderTarget.renderTargetTexture.useCameraPostProcesses);
-        } else if (this._postProcessesSourceForThisPass.length) {
-            this._scene.postProcessManager._prepareFrame();
-        } else {
-            this._engine.restoreDefaultFramebuffer();
+        this._bindFrameBuffer();
+        if (camera) {
+            const output = GetCameraOutput(camera);
+            const frame = this._scene.getFrameId();
+            const outputId = output?.uniqueId ?? -1;
+            // Consecutive overlay cameras accumulate color on one destination. Rig views
+            // can select different slices of the same wrapper and must start independently.
+            const shared = !camera.isRigCamera && !camera._multiviewTexture && frame === this._lastCameraFrame && outputId === this._lastCameraOutputId;
+            this._clearAuxiliaryAttachments();
+            if (!shared) {
+                this._scene._clear(output?.clearColor);
+            } else if (this._scene.autoClearDepthAndStencil) {
+                this._engine.clear(null, false, true, true);
+            }
+            this._lastCameraFrame = camera.isRigCamera || camera._multiviewTexture ? -1 : frame;
+            this._lastCameraOutputId = outputId;
         }
+        this._setupOutputForThisPass(this._currentTarget, camera);
     }
 
     /**
@@ -560,9 +823,11 @@ export class PrePassRenderer {
         return true;
     }
 
-    private _renderPostProcesses(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number) {
+    private _renderPostProcesses(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number, layer?: number) {
         const firstPP = this._postProcessesSourceForThisPass[0];
-        const outputTexture = firstPP ? firstPP.inputTexture : prePassRenderTarget.renderTargetTexture ? prePassRenderTarget.renderTargetTexture.renderTarget : null;
+        const camera = this._scene.activeCamera;
+        const cameraOutput = GetCameraOutput(camera);
+        const rtt = prePassRenderTarget.renderTargetTexture;
 
         // Build post process chain for this prepass post draw
         let postProcessChain = this._currentTarget._beforeCompositionPostProcesses;
@@ -576,10 +841,32 @@ export class PrePassRenderer {
             postProcessChain.push(this._currentTarget.imageProcessingPostProcess);
         }
 
-        // Activates and renders the chain
+        if (rtt) {
+            rtt._prepareFrame(this._scene, faceIndex, layer, rtt.useCameraPostProcesses);
+        } else if (firstPP) {
+            this._scene.postProcessManager._prepareFrame();
+        } else if (!postProcessChain.length) {
+            if (cameraOutput) {
+                cameraOutput._bindFrameBuffer();
+            } else {
+                this._engine.restoreDefaultFramebuffer();
+            }
+        }
+
         if (postProcessChain.length) {
+            const destination = rtt ?? cameraOutput;
+            const outputTexture = firstPP ? firstPP.inputTexture : (destination?.renderTarget ?? null);
+            // An intermediate does not inherit the final eye or array slice.
+            const output = outputTexture && destination?.renderTarget === outputTexture ? destination : null;
             this._scene.postProcessManager._prepareFrame(this._currentTarget.renderTarget?.texture, postProcessChain);
-            this._scene.postProcessManager.directRender(postProcessChain, outputTexture, false, faceIndex);
+            this._scene.postProcessManager._directRender(
+                postProcessChain,
+                outputTexture,
+                output,
+                !rtt && !firstPP && !!cameraOutput,
+                output || outputTexture?.isCube ? faceIndex : undefined,
+                layer
+            );
         }
     }
 
@@ -588,8 +875,7 @@ export class PrePassRenderer {
      */
     public _afterDraw(faceIndex?: number, layer?: number) {
         if (this._enabled && this._currentTarget.enabled) {
-            this._prepareFrame(this._currentTarget, faceIndex, layer);
-            this._renderPostProcesses(this._currentTarget, faceIndex);
+            this._renderPostProcesses(this._currentTarget, faceIndex, layer);
         }
     }
 
@@ -605,16 +891,18 @@ export class PrePassRenderer {
         if (this._enabled && this._currentTarget.enabled) {
             this._bindFrameBuffer();
 
-            // Clearing other attachment with 0 on all other attachments
-            this._engine.bindAttachments(this._clearAttachments);
-            this._engine.clear(this._clearColor, true, false, false);
-            if (this._useSpecificClearForDepthTexture) {
-                this._engine.bindAttachments(this._clearDepthAttachments);
-                this._engine.clear(this._clearDepthColor, true, false, false);
-            }
-            // Regular clear color with the scene clear color of the 1st attachment
-            this._engine.bindAttachments(this._defaultAttachments);
+            this._clearAuxiliaryAttachments();
         }
+    }
+
+    private _clearAuxiliaryAttachments(): void {
+        this._engine.bindAttachments(this._clearAttachments);
+        this._engine.clear(this._clearColor, true, false, false);
+        if (this._useSpecificClearForDepthTexture) {
+            this._engine.bindAttachments(this._clearDepthAttachments);
+            this._engine.clear(this._clearDepthColor, true, false, false);
+        }
+        this._engine.bindAttachments(this._defaultAttachments);
     }
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -689,28 +977,64 @@ export class PrePassRenderer {
             if (this.mrtCount !== previousMrtCount || this.renderTargets[i].count !== this.mrtCount) {
                 this.renderTargets[i].updateCount(this.mrtCount, { types: this._mrtTypes, formats: this._mrtFormats }, this._mrtNames.concat("prePass_DepthBuffer"));
             }
-
-            this.renderTargets[i]._resetPostProcessChain();
-
-            for (let j = 0; j < this._effectConfigurations.length; j++) {
-                if (this._effectConfigurations[j].enabled) {
-                    // TODO : subsurface scattering has 1 scene-wide effect configuration
-                    // solution : do not stock postProcess on effectConfiguration, but in the prepassRenderTarget (hashmap configuration => postProcess)
-                    // And call createPostProcess whenever the post process does not exist in the RT
-                    if (!this._effectConfigurations[j].postProcess && this._effectConfigurations[j].createPostProcess) {
-                        this._effectConfigurations[j].createPostProcess!();
-                    }
-
-                    if (this._effectConfigurations[j].postProcess) {
-                        this.renderTargets[i]._beforeCompositionPostProcesses.push(this._effectConfigurations[j].postProcess!);
-                    }
-                }
-            }
         }
+
+        // The post-processes that the effects have not created yet are added once the update has configured the prepass and created them.
+        this._buildPostProcessChains();
 
         this._reinitializeAttachments();
         this._setEnabled(true);
         this._updateGeometryBufferLayout();
+    }
+
+    /**
+     * Sets on each render target the post-processes of the enabled effects, which run before the composition.
+     */
+    private _buildPostProcessChains(): void {
+        for (let i = 0; i < this.renderTargets.length; i++) {
+            this.renderTargets[i]._resetPostProcessChain();
+
+            for (let j = 0; j < this._effectConfigurations.length; j++) {
+                // TODO : subsurface scattering has 1 scene-wide effect configuration
+                // solution : do not stock postProcess on effectConfiguration, but in the prepassRenderTarget (hashmap configuration => postProcess)
+                // And call createPostProcess whenever the post process does not exist in the RT
+                if (this._effectConfigurations[j].enabled && this._effectConfigurations[j].postProcess) {
+                    this.renderTargets[i]._beforeCompositionPostProcesses.push(this._effectConfigurations[j].postProcess!);
+                }
+            }
+        }
+    }
+
+    /**
+     * Creates the post-processes of the enabled effects that have none yet, once an update has configured the prepass. An effect can create and
+     * draw a render target as it creates its post-process: that render target then starts its own update, which configures the prepass for it
+     * before it draws.
+     */
+    private _createEffectPostProcesses(): void {
+        if (this._isCreatingPostProcesses) {
+            return;
+        }
+
+        let created = false;
+        // A render target an effect draws changes the render target the prepass draws to, such as the one whose clear started the update.
+        const currentTarget = this._currentTarget;
+        this._isCreatingPostProcesses = true;
+        try {
+            // An update started meanwhile can register more effects, which are created in turn.
+            for (let i = 0; i < this._effectConfigurations.length; i++) {
+                const configuration = this._effectConfigurations[i];
+                if (configuration.enabled && !configuration.postProcess && configuration.createPostProcess) {
+                    configuration.createPostProcess();
+                    created = true;
+                }
+            }
+        } finally {
+            this._isCreatingPostProcesses = false;
+            this._currentTarget = currentTarget;
+            if (created) {
+                this._buildPostProcessChains();
+            }
+        }
     }
 
     private _disable() {
@@ -766,7 +1090,7 @@ export class PrePassRenderer {
         let firstPP = null;
 
         // Setting the scene-wide post process configuration
-        this._scene.imageProcessingConfiguration.applyByPostProcess = this._needsCompositionForThisPass || cameraHasImageProcessing;
+        this._setApplyByPostProcess(this._needsCompositionForThisPass || cameraHasImageProcessing, false);
 
         // Create composition effect if needed
         if (this._needsCompositionForThisPass && !prePassRenderTarget.imageProcessingPostProcess) {
@@ -782,7 +1106,6 @@ export class PrePassRenderer {
             firstPP = firstCameraPP;
         }
 
-        this._bindFrameBuffer();
         this._linkInternalTexture(prePassRenderTarget, firstPP);
     }
 
@@ -862,6 +1185,16 @@ export class PrePassRenderer {
     }
 
     /**
+     * Whether the next check updates the prepass even for the cameras of the last one: it was marked as dirty, or a render target that needed
+     * something from it was removed, or one was created, since the requirements were recorded. Its layout may then not be what those cameras need,
+     * and the scene does not choose the framebuffer of a camera from it.
+     * @internal
+     */
+    public get _needsUpdate(): boolean {
+        return this._isDirty || this._hasStaleRequirements;
+    }
+
+    /**
      * Enables a texture on the MultiRenderTarget for prepass
      * @param types
      */
@@ -889,22 +1222,429 @@ export class PrePassRenderer {
      * Makes sure that the prepass renderer is up to date if it has been dirtified.
      */
     public update() {
+        // The first camera determines the scene prepass, while the scene's render targets without a camera are drawn with the active camera.
+        const camera = this._getCameraForUpdate();
+        this._updateForCameras(camera, this._scene.activeCamera || camera, this._scene.activeCameras);
+    }
+
+    /**
+     * Updates the prepass if it is dirty, as the scene clears for the cameras of a frame. The check after the render targets has already
+     * prepared the prepass for those cameras, with the camera the render targets without a camera were drawn with: checking the cameras again
+     * here would configure those render targets for the camera drawing first instead, and the next frame back.
+     * @internal
+     */
+    public _updateIfDirty(): void {
         if (this._isDirty) {
             this._update();
         }
     }
 
-    private _update() {
+    /**
+     * Checks prepass requirements for a render where a single camera is active, such as a screenshot.
+     * @internal
+     * @param camera The camera used for the scene prepass and by render targets without a camera of their own
+     */
+    public _updateForCamera(camera: Nullable<Camera>): void {
+        // No other camera renders, so the render targets in the custom render targets of the active cameras are not drawn with them.
+        this._updateForCameras(camera, camera, null);
+    }
+
+    /**
+     * Checks the prepass requirements again for the cameras of a frame, once the scene's render targets are drawn: a render target can change them
+     * (for example by detaching a post-process), or update the prepass for its own camera.
+     * @internal
+     * @param camera The camera that draws first, which determines the scene prepass
+     * @param inheritedCamera The camera used by the scene's render targets without a camera of their own
+     */
+    public _updateForFrame(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): void {
+        this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras);
+    }
+
+    private _updateForCameras(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): void {
+        if (this._isUpdating) {
+            return;
+        }
+
+        if (!this._isDirty && !this._hasStaleRequirements) {
+            const sameCameras = this._areCamerasForUpdate(cameras);
+            // A render target configured for the camera drawing it may need something else with these cameras, even if they did not change.
+            if (!this._hasCameraOverride && sameCameras && this._cameraForUpdate === camera && this._inheritedCameraForUpdate === inheritedCamera) {
+                return;
+            }
+
+            // Cameras whose post-processes need the same prepass effects keep the current attachments and material state.
+            if (this._meetsRequirements(camera, inheritedCamera, cameras)) {
+                this._hasCameraOverride = false;
+                this._cameraForUpdate = camera;
+                this._inheritedCameraForUpdate = inheritedCamera;
+                if (!sameCameras) {
+                    this._setCamerasForUpdate(cameras);
+                }
+                return;
+            }
+        }
+
+        this._update(camera, inheritedCamera, cameras);
+    }
+
+    /**
+     * Checks if the current attachments and material state meet the requirements of the render targets for some cameras, which is the case
+     * when the materials are those of the last update and the post-processes of each render target need the effects they needed then.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     * @returns true if the requirements are met, in which case the effect configurations of the post-processes are registered
+     */
+    private _meetsRequirements(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): boolean {
+        if (this._hasUnknownCameraRequirements || !this._areMaterialsUnchanged() || this._registerPostProcesses(camera, inheritedCamera, cameras)) {
+            return false;
+        }
+
+        return this._areCameraRequirementsUnchanged(camera, inheritedCamera, cameras);
+    }
+
+    /**
+     * Checks if a list of active cameras is the one of the last update.
+     * @param cameras The active cameras, which draw the render targets in their custom render targets
+     * @returns true if the cameras are the same, in the same order
+     */
+    private _areCamerasForUpdate(cameras: Nullable<Camera[]>): boolean {
+        const current = this._camerasForUpdate;
+        const count = cameras ? cameras.length : 0;
+        if (current.length !== count) {
+            return false;
+        }
+
+        for (let i = 0; i < count; i++) {
+            if (current[i] !== cameras![i]) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private _setCamerasForUpdate(cameras: Nullable<Camera[]>): void {
+        const current = this._camerasForUpdate;
+        if (cameras === current) {
+            return;
+        }
+
+        current.length = 0;
+        if (cameras) {
+            for (let i = 0; i < cameras.length; i++) {
+                current.push(cameras[i]);
+            }
+        }
+    }
+
+    private _getCameraForUpdate(): Nullable<Camera> {
+        // In a multi-camera render the first camera determines the scene prepass.
+        return this._scene.activeCameras?.[0] ?? this._scene.activeCamera;
+    }
+
+    private _getPostProcessesForUpdate(
+        prePassRenderTarget: PrePassRenderTarget,
+        camera: Nullable<Camera>,
+        inheritedCamera: Nullable<Camera>,
+        cameras: Nullable<Camera[]>
+    ): Nullable<Nullable<PostProcess>[]> {
+        const renderTargetTexture = prePassRenderTarget.renderTargetTexture;
+        if (!renderTargetTexture) {
+            return camera ? camera._postProcesses : null;
+        }
+
+        if (renderTargetTexture.useCameraPostProcesses) {
+            const renderTargetCamera =
+                renderTargetTexture.activeCamera ??
+                this._getOwnerCamera(renderTargetTexture, cameras) ??
+                (this._createdRenderTargetCameras.has(prePassRenderTarget) ? this._createdRenderTargetCameras.get(prePassRenderTarget)! : inheritedCamera);
+            return renderTargetCamera ? renderTargetCamera._postProcesses : null;
+        }
+
+        return renderTargetTexture.postProcesses ?? null;
+    }
+
+    /**
+     * Gets the active camera that lists a render target in its custom render targets, and draws it.
+     * @param renderTargetTexture The render target
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     * @returns the camera, or null if the render target is not a camera render target
+     */
+    private _getOwnerCamera(renderTargetTexture: RenderTargetTexture, cameras: Nullable<Camera[]>): Nullable<Camera> {
+        if (cameras) {
+            for (let i = 0; i < cameras.length; i++) {
+                if (cameras[i].customRenderTargets.indexOf(renderTargetTexture) !== -1) {
+                    return cameras[i];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Checks if a post-process registers with the prepass renderer through a custom hook, whose requirements are unknown.
+     * @param postProcess The post-process
+     * @returns true if the post-process overrides setPrePassRenderer
+     */
+    private _hasCustomRegistration(postProcess: PostProcess): boolean {
+        return postProcess.setPrePassRenderer !== PostProcess.prototype.setPrePassRenderer;
+    }
+
+    /**
+     * Sets, for each render target, the prepass effects (with their textures) that its post-processes need and whether they include image processing.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     */
+    private _collectCameraRequirements(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): void {
+        const requirements = this._cameraRequirements;
+        const pool = this._cameraRequirementPool;
+        requirements.length = 0;
+        let used = 0;
+        for (let i = 0; i < this.renderTargets.length; i++) {
+            if (used === pool.length) {
+                pool.push(new PrePassTargetRequirement());
+            }
+            const requirement = pool[used];
+            if (requirement.set(this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera, cameras))) {
+                requirements.push(requirement);
+                used++;
+            } else {
+                requirements.push(null);
+            }
+        }
+    }
+
+    /**
+     * Registers the post-processes of each render target with the prepass renderer, as a full update does.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     * @returns true if a post-process registers through a custom hook, so that its requirements are unknown; the hooks are not run then
+     */
+    private _registerPostProcesses(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): boolean {
+        const postProcessesToRegister = this._postProcessesForUpdate;
+        postProcessesToRegister.length = 0;
+        for (let i = 0; i < this.renderTargets.length; i++) {
+            const postProcesses = this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera, cameras);
+            if (!postProcesses) {
+                continue;
+            }
+
+            for (let j = 0; j < postProcesses.length; j++) {
+                const postProcess = postProcesses[j];
+                if (!postProcess) {
+                    continue;
+                }
+
+                // Only the default registration, which registers the effect configuration of the post-process, can be compared.
+                if (this._hasCustomRegistration(postProcess)) {
+                    return true;
+                }
+                postProcessesToRegister.push(postProcess);
+            }
+        }
+
+        for (let i = 0; i < postProcessesToRegister.length; i++) {
+            postProcessesToRegister[i].setPrePassRenderer(this);
+        }
+
+        return false;
+    }
+
+    private _areMaterialsUnchanged(): boolean {
+        const materials = this._scene.materials;
+        if (materials.length !== this._materialIdsForUpdate.length) {
+            return false;
+        }
+
+        for (let i = 0; i < materials.length; i++) {
+            if (materials[i].uniqueId !== this._materialIdsForUpdate[i]) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Checks if the post-processes of each render target need what they needed at the last update.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     * @returns true if the requirements are unchanged
+     */
+    private _areCameraRequirementsUnchanged(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): boolean {
+        const current = this._cameraRequirements;
+        if (current.length !== this.renderTargets.length) {
+            return false;
+        }
+
+        const requirement = this._cameraRequirementForCheck;
+        for (let i = 0; i < current.length; i++) {
+            const needed = requirement.set(this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera, cameras));
+            const previous = current[i];
+            if (previous ? !needed || !previous.equals(requirement) : needed) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Updates the prepass for some cameras, and notifies the observers of the image processing configuration.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     * @param forCreatedRenderTarget Whether the update is that of a new render target, drawn by the scene's active camera
+     */
+    private _update(camera = this._getCameraForUpdate(), inheritedCamera = this._scene.activeCamera, cameras = this._scene.activeCameras, forCreatedRenderTarget = false) {
+        // A render target that a registration hook or an effect creates and draws during the update, which can clear a dirty prepass, does not
+        // start the update again: the update in progress, or the next check, configures it.
+        if (this._isUpdating) {
+            return;
+        }
+
+        let applyByPostProcess: boolean;
+        this._isUpdating = true;
+        this._isUpdatingForCreatedRenderTarget = forCreatedRenderTarget;
+        try {
+            applyByPostProcess = this._updateRenderTargets(camera, inheritedCamera, cameras);
+            this._latestUpdateApplyByPostProcess = applyByPostProcess;
+        } finally {
+            this._isUpdating = false;
+            this._isUpdatingForCreatedRenderTarget = false;
+            // The render targets created meanwhile were configured for the camera drawing them, until the requirements were recorded.
+            for (let i = 0; i < this._renderTargetsCreatedDuringUpdate.length; i++) {
+                if (this._createdRenderTargetCameras.delete(this._renderTargetsCreatedDuringUpdate[i])) {
+                    this._hasCameraOverride = true;
+                }
+            }
+            this._renderTargetsCreatedDuringUpdate.length = 0;
+        }
+
+        // The effects create their post-processes once the prepass is configured, so that a render target they create and draw is configured
+        // before it draws. The update it starts then notifies the observers of its own setting, which is the latest, and the draw that follows
+        // sets the setting of its own pass: the setting of the latest update applies again, with a notification if the draw changed it.
+        const updateCount = this._updateCount;
+        this._createEffectPostProcesses();
+        if (this._updateCount !== updateCount) {
+            applyByPostProcess = this._latestUpdateApplyByPostProcess;
+            if (this._scene.imageProcessingConfiguration.applyByPostProcess === applyByPostProcess) {
+                return;
+            }
+        }
+
+        // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and
+        // draw is configured before it draws.
+        this._setApplyByPostProcess(applyByPostProcess, true);
+    }
+
+    /**
+     * Sets whether image processing is applied by post-process, for an update or for the pass being set up, and notifies the observers of the
+     * image processing configuration. They are not notified again while they are notified: a value that an update or a draw they start sets
+     * meanwhile applies at once, and once they return they are notified of the value that started the notification, or of the latest update if
+     * an update started it, if it is not the one they last heard of, a few times at most, after which that value is set without notifying them:
+     * the defines that image processing builds from it, for its post-processes and the materials, are then updated directly. The render target
+     * the prepass draws to, which a draw they start changes, is restored after the notification.
+     * @param value Whether image processing is applied by post-process
+     * @param fromUpdate Whether the value is that of an update, which notifies the observers also when image processing stays applied by
+     * post-process, as it always did
+     */
+    private _setApplyByPostProcess(value: boolean, fromUpdate: boolean): void {
+        const configuration = this._scene.imageProcessingConfiguration;
+        if (this._notifiedApplyByPostProcessFromUpdate !== null) {
+            configuration._applyByPostProcess = value;
+            if (fromUpdate && this._notifiedApplyByPostProcessFromUpdate) {
+                this._applyByPostProcessToNotify = value;
+            }
+            return;
+        }
+
+        const currentTarget = this._currentTarget;
+        this._applyByPostProcessToNotify = value;
+        this._notifiedApplyByPostProcessFromUpdate = fromUpdate;
+        try {
+            let notified = configuration.applyByPostProcess;
+            if (fromUpdate && value && notified) {
+                configuration.applyByPostProcess = false;
+                notified = false;
+            }
+            // Observers that keep changing the value through the updates they start stop after a few notifications. The value of the latest
+            // update, which its requirements reflect, is set even if they are not notified of it again.
+            for (let i = 0; i < 4 && notified !== this._applyByPostProcessToNotify; i++) {
+                notified = this._applyByPostProcessToNotify;
+                // The setter notifies of a change only, from a value that a draw during the last notification may have set already.
+                configuration._applyByPostProcess = !notified;
+                configuration.applyByPostProcess = notified;
+            }
+            configuration._applyByPostProcess = this._applyByPostProcessToNotify;
+            // The observers were last notified of another value if they reached the limit. What image processing computes from the value as it
+            // is notified is updated directly instead, without the observers that would start updates again.
+            if (notified !== this._applyByPostProcessToNotify) {
+                this._updateImageProcessingDefines(configuration);
+            }
+        } finally {
+            this._notifiedApplyByPostProcessFromUpdate = null;
+            this._currentTarget = currentTarget;
+        }
+    }
+
+    /**
+     * Updates the defines that depend on whether image processing is applied by post-process, for a value set without notifying the observers
+     * of the image processing configuration: those of its image processing post-processes, which they build when notified, and those of the
+     * materials, which they build again once marked as dirty.
+     * @param configuration The image processing configuration
+     */
+    private _updateImageProcessingDefines(configuration: ImageProcessingConfiguration): void {
+        this._updateImageProcessingPostProcesses(this._scene.postProcesses, configuration);
+        // Image processing post-processes without a camera, such as the composition of the prepass render targets, are listed by the engine.
+        this._updateImageProcessingPostProcesses(this._engine.postProcesses, configuration);
+        const materials = this._scene.materials;
+        for (let i = 0; i < materials.length; i++) {
+            materials[i].markAsDirty(Material.ImageProcessingDirtyFlag);
+        }
+    }
+
+    private _updateImageProcessingPostProcesses(postProcesses: PostProcess[], configuration: ImageProcessingConfiguration): void {
+        for (let i = 0; i < postProcesses.length; i++) {
+            const postProcess = postProcesses[i];
+            if (postProcess.getClassName() === "ImageProcessingPostProcess" && (postProcess as ImageProcessingPostProcess).imageProcessingConfiguration === configuration) {
+                (postProcess as ImageProcessingPostProcess)._updateParameters();
+            }
+        }
+    }
+
+    /**
+     * Configures the prepass and its render targets for some cameras.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     * @returns true if image processing is applied by post-process
+     */
+    private _updateRenderTargets(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): boolean {
+        this._updateCount++;
+        this._cameraForUpdate = camera;
+        this._inheritedCameraForUpdate = inheritedCamera;
+        this._setCamerasForUpdate(cameras);
+        this._hasUnknownCameraRequirements = false;
+        this._hasStaleRequirements = false;
+        this._hasCameraOverride = false;
         this._disable();
         let enablePrePass = false;
-        this._scene.imageProcessingConfiguration.applyByPostProcess = false;
+        let applyByPostProcess = false;
 
         if (this._scene._depthPeelingRenderer && this._scene.useOrderIndependentTransparency) {
             this._scene._depthPeelingRenderer.setPrePassRenderer(this);
             enablePrePass = true;
         }
 
+        this._materialIdsForUpdate.length = 0;
         for (let i = 0; i < this._scene.materials.length; i++) {
+            this._materialIdsForUpdate.push(this._scene.materials[i].uniqueId);
             if (this._scene.materials[i].setPrePassRenderer(this)) {
                 enablePrePass = true;
             }
@@ -917,19 +1657,7 @@ export class PrePassRenderer {
         let postProcesses;
 
         for (let i = 0; i < this.renderTargets.length; i++) {
-            if (this.renderTargets[i].renderTargetTexture) {
-                postProcesses = this._getPostProcessesSource(this.renderTargets[i]);
-            } else {
-                // When there are multiple active cameras, we have to choose one. We assume it's the first one and not scene.activeCamera, because in a number of cases,
-                // _update() will be called from an async method, meaning the active camera will be the last one in the list of active cameras,
-                // which is generally not the right camera to use for the prepass setup.
-                const camera = this._scene.activeCameras && this._scene.activeCameras.length > 0 ? this._scene.activeCameras[0] : this._scene.activeCamera;
-                if (!camera) {
-                    continue;
-                }
-
-                postProcesses = camera._postProcesses;
-            }
+            postProcesses = this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera, cameras);
 
             if (!postProcesses) {
                 continue;
@@ -951,20 +1679,32 @@ export class PrePassRenderer {
                         this._setRenderTargetEnabled(this.renderTargets[i], true);
                         enablePrePass = true;
                     }
+                    if (this._hasCustomRegistration(postProcesses[j])) {
+                        this._hasUnknownCameraRequirements = true;
+                    }
                 }
 
                 if (this._hasImageProcessing(postProcesses)) {
-                    this._scene.imageProcessingConfiguration.applyByPostProcess = true;
+                    applyByPostProcess = true;
                 }
             }
         }
 
+        // Collected after registration, so the requirements are those of the installed effect configurations.
+        this._collectCameraRequirements(camera, inheritedCamera, cameras);
         this._markAllMaterialsAsPrePassDirty();
         this._isDirty = false;
 
         if (enablePrePass) {
             this._enable();
         }
+
+        // A render target created after the requirements were recorded is configured by the next check.
+        if (this._cameraRequirements.length !== this.renderTargets.length) {
+            this._hasStaleRequirements = true;
+        }
+
+        return applyByPostProcess;
     }
 
     private _markAllMaterialsAsPrePassDirty() {

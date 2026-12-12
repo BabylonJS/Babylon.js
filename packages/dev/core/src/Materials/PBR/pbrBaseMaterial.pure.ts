@@ -6,6 +6,7 @@ import { Logger } from "../../Misc/logger";
 import { SmartArray } from "../../Misc/smartArray";
 import { GetEnvironmentBRDFTexture } from "../../Misc/brdfTextureTools";
 import { type Nullable } from "../../types";
+import { type UniformBuffer } from "../../Materials/uniformBuffer";
 import { Scene } from "../../scene.pure";
 import { type Matrix, Vector4 } from "../../Maths/math.vector.pure";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
@@ -73,8 +74,6 @@ import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrende
 import { UVDefinesMixin } from "../uv.defines";
 import { PrepassDefinesMixin } from "../prepass.defines";
 import { ImageProcessingMixin } from "../imageProcessing";
-
-const onCreatedEffectParameters = { effect: null as unknown as Effect, subMesh: null as unknown as Nullable<SubMesh> };
 
 class PBRMaterialDefinesBase extends PrepassDefinesMixin(UVDefinesMixin(MaterialDefines)) {}
 
@@ -1032,6 +1031,34 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         return this._albedoTexture;
     }
 
+    /**
+     * @internal
+     */
+    public override _getAlphaTestFactor(): number {
+        // The alpha test compares the material alpha times the albedo alpha, unless refraction is linked to
+        // transparency (the material alpha is then bound as 1, or there is no alpha test) or the albedo alpha debug
+        // view (88) skips it. Report the material alpha only in that case. With other sources that a pass sampling the
+        // albedo texture alone cannot reproduce, an opacity texture or alpha Fresnel, or a custom shader, keep 1: the
+        // albedo alpha alone, as before. Keep 1 as well when parallax or texture repetition moves the color pass's
+        // albedo sample away from the plain UV that the depth passes sample. Both follow the define preparation's engine
+        // checks.
+        const engine = this.getScene().getEngine();
+        const usesParallax = this._useParallax && !!this._bumpTexture && MaterialFlags.BumpTextureEnabled && !this._disableBumpMap && engine.getCaps().standardDerivatives;
+        const usesTextureRepetition = this.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
+        const testsMaterialTimesAlbedoAlpha =
+            !this.customShaderNameResolve &&
+            !usesParallax &&
+            !usesTextureRepetition &&
+            !this.subSurface?._linkRefractionWithTransparency &&
+            this.debugMode !== 88 &&
+            MaterialFlags.DiffuseTextureEnabled &&
+            this.getScene().texturesEnabled &&
+            !(this._opacityTexture && MaterialFlags.OpacityTextureEnabled) &&
+            !this._useAlphaFresnel &&
+            !this._useLinearAlphaFresnel;
+        return testsMaterialTimesAlbedoAlpha ? this.alpha : 1;
+    }
+
     private _isEffectivelyUnlit(mesh: AbstractMesh): boolean {
         return this._unlit || ((this.pointsCloud || this.wireframe) && !mesh.isVerticesDataPresent(VertexBuffer.NormalKind));
     }
@@ -1242,11 +1269,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         let forceWasNotReadyPreviously = false;
 
         if (effect) {
-            if (this._onEffectCreatedObservable) {
-                onCreatedEffectParameters.effect = effect;
-                onCreatedEffectParameters.subMesh = subMesh;
-                this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters);
-            }
+            this._notifyEffectCreated(effect, subMesh);
 
             // Use previous effect while new one is compiling
             if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
@@ -1895,11 +1918,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             }
             const defines = new PBRMaterialDefines(this._eventInfo.defineNames);
             const effect = this._prepareEffect(mesh, mesh, defines, undefined, undefined, localOptions.useInstances, localOptions.clipPlane)!;
-            if (this._onEffectCreatedObservable) {
-                onCreatedEffectParameters.effect = effect;
-                onCreatedEffectParameters.subMesh = null;
-                this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters);
-            }
+            this._notifyEffectCreated(effect, null);
             if (effect.isReady()) {
                 if (onCompiled) {
                     onCompiled(this);
@@ -1913,6 +1932,14 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             }
         };
         checkReady();
+    }
+
+    /**
+     * @returns the managed uniform buffer of the material, which bindForSubMesh binds to the "Material" uniform block
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffer;
     }
 
     /**

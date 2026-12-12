@@ -1,0 +1,35 @@
+# =============================================================================
+# Template: Replace a nightly report at a stable URL
+#
+# The public reporter writes a single index.html, so uploading it overwrites
+# the previous report in place. The previous report is never deleted first,
+# so it stays available when no new report is produced, the new report fails
+# validation, or the upload fails. The URL is logged only after a successful
+# upload.
+# =============================================================================
+
+parameters:
+    - name: name
+      type: string
+    - name: deployPath
+      type: string
+    - name: condition
+      type: string
+      default: "failed()"
+
+steps:
+    - template: upload-test-results.yml
+      parameters:
+          reportDir: "packages/tools/tests/playwright-report"
+          fallbackReportDir: "playwright-report"
+          deployPath: "${{ parameters.deployPath }}"
+          displayName: "Upload ${{ parameters.name }} report"
+          condition: "${{ parameters.condition }}"
+          continueOnError: true
+          successVariable: "NewReportUploaded"
+
+    - bash: |
+          echo "##[section]${{ parameters.name }} report URL"
+          echo "  $(SNAPSHOT_CDN_URL)/${{ parameters.deployPath }}/index.html"
+      displayName: "Log ${{ parameters.name }} report URL"
+      condition: and(${{ parameters.condition }}, eq(variables['NewReportUploaded'], 'true'))
