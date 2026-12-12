@@ -1846,7 +1846,7 @@ export class NodeMaterial extends NodeMaterialBase {
             }
             for (let slotIndex = 0; slotIndex < resourceSlots.length; slotIndex++) {
                 const resourceSlot = resourceSlots[slotIndex];
-                if (!(resourceSlot.clustered ? samplesClusteredLights : samplesAreaLights)) {
+                if (!(resourceSlot.kind === "clustered" ? samplesClusteredLights : samplesAreaLights)) {
                     continue;
                 }
                 // The blocks bind in order, so the last one to bind a light in the slot wins

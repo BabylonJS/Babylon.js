@@ -122,6 +122,13 @@ export abstract class AreaLight extends Light {
         defines["AREALIGHTUSED"] = true;
     }
 
+    /**
+     * @internal
+     */
+    public override _getSlotResourceKind(): "area" | "clustered" | null {
+        return "area";
+    }
+
     public override _isReady(): boolean {
         if (this._scene._ltcTextures) {
             return this._scene._ltcTextures.LTC1.isReady() && this._scene._ltcTextures.LTC2.isReady();

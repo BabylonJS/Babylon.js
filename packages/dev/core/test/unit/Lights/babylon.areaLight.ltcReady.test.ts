@@ -806,6 +806,31 @@ describe("Area light LTC textures", () => {
             expect(getBoundLights).toHaveBeenCalled();
         });
 
+        it("becomes ready once the LTC table loads for a subclass of an area light with its own type ID", async () => {
+            readyRawTexturesOnUpdate();
+            class CustomAreaLight extends RectAreaLight {
+                public override getTypeID(): number {
+                    return 1000;
+                }
+            }
+            new CustomAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+            const material = await createLitNodeMaterialAsync({ lighting: "specular" });
+            const plane = CreatePlane("plane", {}, scene);
+            plane.material = material;
+            for (let check = 0; check < 5; check++) {
+                scene.incrementRenderId();
+                expect(isReady(material, plane)).toBe(false);
+                await new Promise((resolve) => setTimeout(resolve, 1));
+            }
+
+            resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                return isReady(material, plane);
+            }, "the material is ready");
+            expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT0\n");
+        });
+
         it("stays ready when checking a light's readiness checks another mesh with the same material", async () => {
             readyRawTexturesOnUpdate();
             // Both area lights are in the light slots of the first plane, and only the first one in those of the second plane.
@@ -831,7 +856,7 @@ describe("Area light LTC textures", () => {
             const slot0Light = first.lightSources[0];
             // Check every time, rather than once per render, as the nested check is the second of this render for the second plane.
             material.checkReadyOnEveryCall = true;
-            const isLightReady = slot0Light._isReady.bind(slot0Light);
+            const isLightReady = slot0Light._isReady;
             let nested = false;
             vi.spyOn(slot0Light, "_isReady").mockImplementation(() => {
                 if (!nested) {
@@ -839,7 +864,7 @@ describe("Area light LTC textures", () => {
                     expect(isReady(material, second)).toBe(true);
                     nested = false;
                 }
-                return isLightReady();
+                return isLightReady.call(slot0Light);
             });
             for (let check = 0; check < 3; check++) {
                 scene.incrementRenderId();

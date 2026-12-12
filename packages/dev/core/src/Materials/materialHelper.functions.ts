@@ -1490,16 +1490,14 @@ export function _GetEffectLightSlots(effect: Effect): readonly number[] {
  * A light slot whose light an effect samples resources of: the LTC textures of an area light (AREALIGHTn), or the batches of a
  * clustered light container (CLUSTLIGHTn, with CLUSTLIGHT_BATCH).
  */
-export interface IEffectLightResourceSlot {
+interface IEffectLightResourceSlot {
     /** The index of the light slot */
     slot: number;
     /**
-     * The type of the lights that set the define of the slot in their prepareLightSpecificDefines, and so bind its resources:
-     * RectAreaLight for AREALIGHTn, ClusteredLightContainer for CLUSTLIGHTn
+     * The kind of resources the effect samples in the slot, which only a light of the same kind (see Light._getSlotResourceKind)
+     * binds: "area" for AREALIGHTn, "clustered" for CLUSTLIGHTn
      */
-    lightTypeId: number;
-    /** Whether the slot is that of a clustered light container, rather than an area light */
-    clustered: boolean;
+    kind: "area" | "clustered";
 }
 
 // For each effect, the light slots whose light it samples resources of, and the defines they were read from
@@ -1521,9 +1519,9 @@ export function _GetEffectLightResourceSlots(effect: Effect): readonly IEffectLi
         const hasBatches = /#define CLUSTLIGHT_BATCH [1-9]/.test(defines);
         for (const slot of _GetEffectLightSlots(effect)) {
             if (defines.indexOf(`#define AREALIGHT${slot}\n`) !== -1) {
-                slots.push({ slot, lightTypeId: LightConstants.LIGHTTYPEID_RECT_AREALIGHT, clustered: false });
+                slots.push({ slot, kind: "area" });
             } else if (hasBatches && defines.indexOf(`#define CLUSTLIGHT${slot}\n`) !== -1) {
-                slots.push({ slot, lightTypeId: LightConstants.LIGHTTYPEID_CLUSTERED_CONTAINER, clustered: true });
+                slots.push({ slot, kind: "clustered" });
             }
         }
         cached = { defines, slots };
@@ -1535,13 +1533,13 @@ export function _GetEffectLightResourceSlots(effect: Effect): readonly IEffectLi
 /**
  * @internal
  * Checks whether a light bound in a light slot whose light an effect samples resources of is ready for it: only a ready light of
- * the kind the slot was built for binds them.
+ * the kind the slot was built for binds them, whatever its type.
  * @param light the light bound in the slot, if any
  * @param resourceSlot the light slot
  * @returns true if the light is ready for the slot
  */
 export function _IsLightReadyForEffectResourceSlot(light: Nullable<Light> | undefined, resourceSlot: IEffectLightResourceSlot): boolean {
-    return !!light && light.getTypeID() === resourceSlot.lightTypeId && light._isReady();
+    return !!light && light._getSlotResourceKind() === resourceSlot.kind && light._isReady();
 }
 
 /**
@@ -1559,7 +1557,7 @@ export function _AreLightsReadyForEffect(effect: Effect, lights: ArrayLike<Nulla
     const resourceSlots = _GetEffectLightResourceSlots(effect);
     for (let index = 0; index < resourceSlots.length; index++) {
         const resourceSlot = resourceSlots[index];
-        if (!(resourceSlot.clustered ? samplesClusteredLights : samplesAreaLights)) {
+        if (!(resourceSlot.kind === "clustered" ? samplesClusteredLights : samplesAreaLights)) {
             continue;
         }
         const light = resourceSlot.slot < lights.length ? lights[resourceSlot.slot] : null;
