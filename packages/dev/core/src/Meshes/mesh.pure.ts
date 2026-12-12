@@ -683,7 +683,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
         // Note: if two sided lighting is enabled, we need to ensure that the normal will point in the right direction even if the determinant of the world matrix is negative
         const sideOrientation = material._getEffectiveOrientation(this);
-        if (effectiveMesh._getWorldMatrixDeterminant() < 0) {
+        if (effectiveMesh._getWorldMatrixDeterminantForOrientation() < 0) {
             return sideOrientation === Material.ClockWiseSideOrientation ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
         }
         return sideOrientation;
@@ -879,6 +879,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Clone parameters allowing mesh to be updated in case of parametric shapes.
         this._originalBuilderSideOrientation = source._originalBuilderSideOrientation;
         this._creationDataStorage = source._creationDataStorage;
+        this._windingOrderBoneIndex = source._windingOrderBoneIndex;
 
         // Animation ranges
         if (source._ranges) {
@@ -4676,6 +4677,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         serializationObject.doNotSyncBoundingInfo = this.doNotSyncBoundingInfo;
         serializationObject.isBlocker = this.isBlocker;
         serializationObject.sideOrientation = this.sideOrientation;
+        if (this._windingOrderBoneIndex !== null) {
+            serializationObject._windingOrderBoneIndex = this._windingOrderBoneIndex;
+        }
 
         if (this._isWorldMatrixFrozen) {
             serializationObject.freezeWorldMatrix = true;
@@ -5135,6 +5139,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         if (parsedMesh.sideOrientation !== undefined) {
             mesh.sideOrientation = parsedMesh.sideOrientation;
+        }
+
+        if (parsedMesh._windingOrderBoneIndex !== undefined) {
+            mesh._windingOrderBoneIndex = parsedMesh._windingOrderBoneIndex;
         }
 
         if (parsedMesh.isBlocker !== undefined) {

@@ -515,7 +515,7 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
         // Culling
         let sideOrientation = material._getEffectiveOrientation(renderingMesh);
-        const mainDeterminant = effectiveMesh._getWorldMatrixDeterminant();
+        const mainDeterminant = effectiveMesh._getWorldMatrixDeterminantForOrientation();
         if (mainDeterminant < 0) {
             sideOrientation = sideOrientation === Material.ClockWiseSideOrientation ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
         }

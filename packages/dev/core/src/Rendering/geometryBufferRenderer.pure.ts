@@ -1539,7 +1539,7 @@ export class GeometryBufferRenderer {
                 const instanceDataStorage = renderingMesh._instanceDataStorage;
 
                 if (!instanceDataStorage.isFrozen && (material.backFaceCulling || material.sideOrientation !== null)) {
-                    const mainDeterminant = effectiveMesh._getWorldMatrixDeterminant();
+                    const mainDeterminant = effectiveMesh._getWorldMatrixDeterminantForOrientation();
                     sideOrientation = material._getEffectiveOrientation(renderingMesh);
 
                     if (mainDeterminant < 0) {

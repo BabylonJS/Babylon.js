@@ -1768,6 +1768,19 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         return super._getWorldMatrixDeterminant();
     }
 
+    /** @internal */
+    public _windingOrderBoneIndex: Nullable<number> = null;
+
+    /** @internal */
+    public _getWorldMatrixDeterminantForOrientation(): number {
+        const node = this._windingOrderBoneIndex === null ? null : this.skeleton?.bones[this._windingOrderBoneIndex]?.getTransformNode();
+        if (node) {
+            node.computeWorldMatrix();
+            return node._getWorldMatrixDeterminant();
+        }
+        return this._getWorldMatrixDeterminant();
+    }
+
     /**
      * Gets a boolean indicating if this mesh is an instance or a regular mesh
      */
