@@ -4,6 +4,7 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { DirectionalLight } from "core/Lights/directionalLight";
 import { HemisphericLight } from "core/Lights/hemisphericLight";
 import { Vector3 } from "core/Maths/math.vector";
+import { type Material } from "core/Materials/material";
 import { MaterialDefines } from "core/Materials/materialDefines";
 import { MaterialPluginBase } from "core/Materials/materialPluginBase";
 import { NodeMaterialDefines } from "core/Materials/Node/nodeMaterial";
@@ -137,55 +138,97 @@ describe("MaterialDefines key order", () => {
             expect(early.subMeshes[0].effect).toBe(late.subMeshes[0].effect);
         });
 
-        it("keeps two materials with the same plugins in a different order, and so another uniform buffer layout, apart", async () => {
-            const uniforms: { [name: string]: { name: string; size: number; type: string } } = {
-                PluginA: { name: "pluginA", size: 1, type: "float" },
-                PluginB: { name: "pluginB", size: 4, type: "vec4" },
-            };
-            const createPlugins = (box: Mesh, names: string[]) =>
-                names.forEach((name) => {
-                    const plugin = new MaterialPluginBase(box.material!, name, 200, { [name.toUpperCase()]: true }, true, true);
-                    plugin.getUniforms = () => ({ ubo: [uniforms[name]] });
-                });
+        // Two plugin classes of the same priority: each has its own class marker and its own uniform, and no define of its own
+        class UboPluginA extends MaterialPluginBase {
+            constructor(material: Material) {
+                super(material, "UboPluginA", 200, undefined, true, true);
+            }
+            public override getClassName() {
+                return "UboPluginA";
+            }
+            public override getUniforms() {
+                return { ubo: [{ name: "pluginA", size: 1, type: "float" }] };
+            }
+        }
+        class UboPluginB extends MaterialPluginBase {
+            constructor(material: Material) {
+                super(material, "UboPluginB", 200, undefined, true, true);
+            }
+            public override getClassName() {
+                return "UboPluginB";
+            }
+            public override getUniforms() {
+                return { ubo: [{ name: "pluginB", size: 4, type: "vec4" }] };
+            }
+        }
+
+        it("keeps two materials with the same plugin classes in a different order, and so another uniform buffer layout, apart", async () => {
             const first = createBox("first");
-            createPlugins(first, ["PluginA", "PluginB"]);
+            new UboPluginA(first.material!);
+            new UboPluginB(first.material!);
             const second = createBox("second");
-            createPlugins(second, ["PluginB", "PluginA"]);
+            new UboPluginB(second.material!);
+            new UboPluginA(second.material!);
             expect(await compile(first)).toBe(true);
             expect(await compile(second)).toBe(true);
 
             const layout = (box: Mesh) => box.material!._uniformBuffer.getUniformNames().filter((name) => name.startsWith("plugin"));
             expect(layout(first)).toEqual(["pluginA", "pluginB"]);
             expect(layout(second)).toEqual(["pluginB", "pluginA"]);
+            // the class markers are all that tells the two texts apart
             const text = first.subMeshes[0].materialDefines!.toString();
-            expect(text).toContain("#define PLUGINA");
-            expect(text).not.toBe(second.subMeshes[0].materialDefines!.toString());
+            const secondText = second.subMeshes[0].materialDefines!.toString();
+            const markers = (defines: string) => defines.match(/MATERIALPLUGIN_\d+/g) ?? [];
+            const withoutMarkers = (defines: string) => defines.replace(/#define MATERIALPLUGIN_\d+\n/g, "");
+            expect(withoutMarkers(text)).toBe(withoutMarkers(secondText));
+            expect(markers(secondText).slice().sort()).toEqual(markers(text).slice().sort());
+            expect(markers(secondText)).not.toEqual(markers(text));
             expect(first.subMeshes[0].effect).not.toBe(second.subMeshes[0].effect);
         });
 
-        it("keeps a plugin's text before the light's define it reads, and still reuses one effect for a light gained later", async () => {
-            const helper = "1\n#ifndef LIGHT0\n#define PLUGIN_HELPER\n#endif";
-            const createLit = (name: string) => {
-                const box = createBox(name);
-                new MaterialPluginBase(box.material!, "Helper", 200, { PLUGIN_CONFIG: helper }, true, true);
-                return box;
-            };
-            const early = createLit("early");
-            expect(await compile(early)).toBe(true);
-            const text = early.subMeshes[0].materialDefines!.toString();
-            expect(text).toContain("#define LIGHT0");
-            expect(text.indexOf("#ifndef LIGHT0")).toBeLessThan(text.indexOf("#define LIGHT0"));
+        // A plugin's text that reads a light's define: given in its constructor, or first "1" and written by its prepareDefines hook
+        const helper = "1\n#ifndef LIGHT0\n#define PLUGIN_HELPER\n#endif";
+        class HelperPlugin extends MaterialPluginBase {
+            constructor(
+                material: Material,
+                private _inHook: boolean
+            ) {
+                super(material, "Helper", 200, { PLUGIN_CONFIG: _inHook ? "1" : helper }, true, true);
+            }
+            public override getClassName() {
+                return "HelperPlugin";
+            }
+            public override prepareDefines(defines: MaterialDefines) {
+                if (this._inHook) {
+                    defines.PLUGIN_CONFIG = helper;
+                }
+            }
+        }
 
-            new DirectionalLight("moon", new Vector3(0, -1, -1), scene);
-            expect(await compile(early)).toBe(true);
-            const late = createLit("late");
-            expect(await compile(late)).toBe(true);
+        for (const inHook of [false, true]) {
+            it(`keeps a plugin's text before the light's define it reads, ${inHook ? "written in its hook" : "given in its constructor"}, and still reuses one effect for a light gained later`, async () => {
+                const createLit = (name: string) => {
+                    const box = createBox(name);
+                    new HelperPlugin(box.material!, inHook);
+                    return box;
+                };
+                const early = createLit("early");
+                expect(await compile(early)).toBe(true);
+                const text = early.subMeshes[0].materialDefines!.toString();
+                expect(text).toContain("#define LIGHT0");
+                expect(text.indexOf("#ifndef LIGHT0")).toBeLessThan(text.indexOf("#define LIGHT0"));
 
-            const earlyText = early.subMeshes[0].materialDefines!.toString();
-            expect(earlyText).toContain("#define LIGHT2");
-            expect(earlyText.indexOf("#ifndef LIGHT0")).toBeLessThan(earlyText.indexOf("#define LIGHT0"));
-            expect(earlyText).toBe(late.subMeshes[0].materialDefines!.toString());
-            expect(early.subMeshes[0].effect).toBe(late.subMeshes[0].effect);
-        });
+                new DirectionalLight("moon", new Vector3(0, -1, -1), scene);
+                expect(await compile(early)).toBe(true);
+                const late = createLit("late");
+                expect(await compile(late)).toBe(true);
+
+                const earlyText = early.subMeshes[0].materialDefines!.toString();
+                expect(earlyText).toContain("#define LIGHT2");
+                expect(earlyText.indexOf("#ifndef LIGHT0")).toBeLessThan(earlyText.indexOf("#define LIGHT0"));
+                expect(earlyText).toBe(late.subMeshes[0].materialDefines!.toString());
+                expect(early.subMeshes[0].effect).toBe(late.subMeshes[0].effect);
+            });
+        }
     });
 });
