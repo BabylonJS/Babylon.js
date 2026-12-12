@@ -1,3 +1,16 @@
+import { type Nullable } from "../types";
+
+// The defines a light adds for itself, with its index at the end (PrepareDefinesForLight and the shadow generators)
+const RegexLightDefine =
+    /^((AREA|CLUST|DIR|HEMI|POINT|SPOT)?LIGHT|LIGHTMAP(EXCLUDED|NOSPECULAR)|LIGHT_FALLOFF_(GLTF|PHYSICAL|STANDARD)|(IES|PROJECTED)LIGHTTEXTURE|RECTAREALIGHTEMISSIONTEXTURE|SHADOW[A-Z_]*)\d+$/;
+
+// A string value with a line break brings text of its own into the defines
+const IsOwnText = (value: any) => typeof value === "string" && value.indexOf("\n") !== -1;
+
+// The line a define writes: its value after it if it is a number or a string, else nothing if it is off
+const DefineText = (prop: string, value: any) =>
+    typeof value === "number" || typeof value === "string" ? "#define " + prop + " " + value + "\n" : value ? "#define " + prop + "\n" : "";
+
 /**
  * Manages the defines for the Material
  */
@@ -250,23 +263,36 @@ export class MaterialDefines {
      * @returns - String of material define information
      */
     public toString(): string {
+        // The lights' defines go first, in one order whenever each light came: a material that gains a light later would otherwise compile a
+        // second effect for the same shader. The others keep the order they were added in. A string with a line break is text of its own, whose
+        // directives read the defines before it, as a plugin's can: no light's define crosses it. Decided here, on the values written out, after
+        // every writer of the defines (a plugin's prepareDefines among them); each key read once
         let result = "";
-        for (let index = 0; index < this._keys.length; index++) {
-            const prop = this._keys[index];
-            const value = (<any>this)[prop];
-            const type = typeof value;
+        let others = "";
+        let lights: Nullable<string[]> = null;
 
-            switch (type) {
-                case "number":
-                case "string":
-                    result += "#define " + prop + " " + value + "\n";
-                    break;
-                default:
-                    if (value) {
-                        result += "#define " + prop + "\n";
-                    }
-                    break;
+        for (let index = 0; index <= this._keys.length; index++) {
+            const prop = this._keys[index];
+            const end = index === this._keys.length;
+            const value = end ? undefined : (<any>this)[prop];
+            if (!end && !IsOwnText(value)) {
+                if (RegexLightDefine.test(prop) && this._externalProperties?.[prop] === undefined) {
+                    (lights ??= []).push(prop);
+                } else {
+                    others += DefineText(prop, value);
+                }
+                continue;
             }
+
+            if (lights?.length) {
+                lights.sort();
+                for (const light of lights) {
+                    result += DefineText(light, (<any>this)[light]);
+                }
+                lights.length = 0;
+            }
+            result += others + (end ? "" : DefineText(prop, value));
+            others = "";
         }
 
         return result;
