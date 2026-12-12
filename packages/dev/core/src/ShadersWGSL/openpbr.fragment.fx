@@ -47,6 +47,9 @@
 
 #include<openpbrDielectricReflectance>
 #include<openpbrConductorReflectance>
+#ifdef PREPASS_REFLECTIVITY
+    #include<openpbrBaseReflectivity>
+#endif
 
 #include<openpbrAmbientOcclusionFunctions>
 #include<openpbrGeometryInfo>
@@ -172,6 +175,13 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
     // Base Metallic
     let baseConductorReflectance: ReflectanceParams = conductorReflectance(base_color, specular_color, specular_weight);
+
+#if defined(THIN_FILM) && (defined(REFLECTION) || (defined(PREPASS) && defined(PREPASS_REFLECTIVITY) && !defined(UNLIT)))
+    // The thin film's F0 at normal incidence over the base dielectric and conductor, which the environment lighting and the prepass
+    // reflectivity both use, each desaturating and blending it in its own way.
+    let thinFilmRawDielectricF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, vec3f(baseDielectricReflectance.F0));
+    let thinFilmRawConductorF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, baseConductorReflectance.coloredF0);
+#endif
 
     // Absorption for entire volume thickness
     var volume_absorption: vec3f = vec3f(1.0f);

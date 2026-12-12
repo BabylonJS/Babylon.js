@@ -78,6 +78,7 @@
         "ShadersWGSL/ShadersInclude/openpbrAmbientOcclusionFunctions.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrBackgroundTransmission.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrBaseLayerData.ts": ["shader-store-write"],
+        "ShadersWGSL/ShadersInclude/openpbrBaseReflectivity.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrBlockNormalFinal.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrBlockPrePass.ts": ["bare-import", "shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrCoatLayerData.ts": ["shader-store-write"],

@@ -227,7 +227,8 @@ export class PrePassRenderer {
     }
 
     /**
-     * Describes the types and formats of the textures used by the pre-pass renderer
+     * Describes the types and formats of the textures used by the pre-pass renderer, indexed by texture type (Constants.PREPASS_XXX_TEXTURE_TYPE).
+     * The albedo and normalized view depth entries only keep the following types at their index: the pre-pass renderer doesn't provide them.
      */
     public static TextureFormats = [
         {
@@ -301,6 +302,18 @@ export class PrePassRenderer {
             type: Constants.TEXTURETYPE_HALF_FLOAT,
             format: Constants.TEXTUREFORMAT_RGBA,
             name: "prePass_VelocityLinear",
+        },
+        {
+            purpose: Constants.PREPASS_ALBEDO_TEXTURE_TYPE,
+            type: Constants.TEXTURETYPE_UNSIGNED_BYTE,
+            format: Constants.TEXTUREFORMAT_RGBA,
+            name: "prePass_AlbedoColor",
+        },
+        {
+            purpose: Constants.PREPASS_NORMALIZED_VIEW_DEPTH_TEXTURE_TYPE,
+            type: Constants.TEXTURETYPE_HALF_FLOAT,
+            format: Constants.TEXTUREFORMAT_R,
+            name: "prePass_NormalizedViewDepth",
         },
         {
             purpose: Constants.PREPASS_IRRADIANCE_TEXTURE_TYPE,
@@ -1201,6 +1214,12 @@ export class PrePassRenderer {
     private _enableTextures(types: number[]) {
         for (let i = 0; i < types.length; i++) {
             const type = types[i];
+
+            // Materials only write these for the geometry renderer of frame graphs: their entries in TextureFormats only
+            // keep each type at its index.
+            if (type === Constants.PREPASS_ALBEDO_TEXTURE_TYPE || type === Constants.PREPASS_NORMALIZED_VIEW_DEPTH_TEXTURE_TYPE) {
+                continue;
+            }
 
             if (this._textureIndices[type] === -1) {
                 this._textureIndices[type] = this._mrtLayout.length;

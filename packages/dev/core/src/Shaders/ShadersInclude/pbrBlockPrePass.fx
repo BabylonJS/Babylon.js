@@ -43,37 +43,36 @@
     vec3 sqAlbedo = sqrt(surfaceAlbedo); // for pre and post scatter
 #endif
 
-#ifdef PREPASS_IRRADIANCE_LEGACY
+#if defined(PREPASS_IRRADIANCE_LEGACY) || defined(PREPASS_IRRADIANCE)
     vec3 irradiance = finalDiffuse;
     #ifndef UNLIT
         #ifdef REFLECTION
             irradiance += finalIrradiance;
         #endif
     #endif
+#endif
 
+// Both irradiance textures can be requested at once, so each is written whether or not the other is.
+#ifdef PREPASS_IRRADIANCE
+    WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_IRRADIANCE_INDEX, vec4(irradiance, writeGeometryInfo));
+#endif
+
+#ifdef PREPASS_IRRADIANCE_LEGACY
     #ifdef SS_SCATTERING
         #ifdef PREPASS_COLOR
             WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_COLOR_INDEX, vec4(finalColor.rgb - irradiance, finalColor.a)); // Split irradiance from final color
         #endif
-        irradiance /= sqAlbedo;
+        vec3 legacyIrradiance = irradiance / sqAlbedo;
     #else
         #ifdef PREPASS_COLOR
             WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_COLOR_INDEX, finalColor); // No split lighting
         #endif
+        vec3 legacyIrradiance = irradiance;
         float scatteringDiffusionProfile = 255.;
     #endif
 
-    WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_IRRADIANCE_LEGACY_INDEX, vec4(clamp(irradiance, vec3(0.), vec3(1.)), writeGeometryInfo * scatteringDiffusionProfile / 255.)); // Irradiance + SS diffusion profile
+    WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_IRRADIANCE_LEGACY_INDEX, vec4(clamp(legacyIrradiance, vec3(0.), vec3(1.)), writeGeometryInfo * scatteringDiffusionProfile / 255.)); // Irradiance + SS diffusion profile
 #else
-    #ifdef PREPASS_IRRADIANCE
-        vec3 irradiance = finalDiffuse;
-        #ifndef UNLIT
-            #ifdef REFLECTION
-                irradiance += finalIrradiance;
-            #endif
-        #endif
-        WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_IRRADIANCE_INDEX, vec4(irradiance, writeGeometryInfo));
-    #endif
     #if defined(PREPASS_COLOR)
         WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_COLOR_INDEX, vec4(finalColor.rgb, finalColor.a));
     #endif

@@ -47,20 +47,26 @@ var fragData: array<vec4<f32>, SCENE_MRT_COUNT>;
     var sqAlbedo : vec3f = sqrt(surfaceAlbedo); // for pre and post scatter
 #endif
 
-#ifdef PREPASS_IRRADIANCE_LEGACY
+#if defined(PREPASS_IRRADIANCE_LEGACY) || defined(PREPASS_IRRADIANCE)
     var irradiance : vec3f = finalDiffuse;
     #ifndef UNLIT
         #ifdef REFLECTION
             irradiance += finalIrradiance;
         #endif
     #endif
+#endif
 
+// Both irradiance textures can be requested at once, so each is written whether or not the other is.
+#ifdef PREPASS_IRRADIANCE
+    fragData[PREPASS_IRRADIANCE_INDEX] = vec4f(irradiance, writeGeometryInfo);
+#endif
+
+#ifdef PREPASS_IRRADIANCE_LEGACY
     #ifdef SS_SCATTERING
         #ifdef PREPASS_COLOR
             fragData[PREPASS_COLOR_INDEX] = vec4f(finalColor.rgb - irradiance, finalColor.a); // Split irradiance from final color
         #endif
-        irradiance /= sqAlbedo;
-        fragData[PREPASS_IRRADIANCE_LEGACY_INDEX] = vec4f(clamp(irradiance, vec3f(0.), vec3f(1.)), writeGeometryInfo * uniforms.scatteringDiffusionProfile / 255.); // Irradiance + SS diffusion profile
+        fragData[PREPASS_IRRADIANCE_LEGACY_INDEX] = vec4f(clamp(irradiance / sqAlbedo, vec3f(0.), vec3f(1.)), writeGeometryInfo * uniforms.scatteringDiffusionProfile / 255.); // Irradiance + SS diffusion profile
     #else
         #ifdef PREPASS_COLOR
             fragData[PREPASS_COLOR_INDEX] = finalColor; // No split lighting
@@ -68,15 +74,6 @@ var fragData: array<vec4<f32>, SCENE_MRT_COUNT>;
         fragData[PREPASS_IRRADIANCE_LEGACY_INDEX] = vec4f(clamp(irradiance, vec3f(0.), vec3f(1.)), writeGeometryInfo); // Irradiance + SS diffusion profile
     #endif
 #else
-    #ifdef PREPASS_IRRADIANCE
-        var irradiance : vec3f = finalDiffuse;
-        #ifndef UNLIT
-            #ifdef REFLECTION
-                irradiance += finalIrradiance;
-            #endif
-        #endif
-        fragData[PREPASS_IRRADIANCE_INDEX] = vec4f(irradiance, writeGeometryInfo);
-    #endif
     #ifdef PREPASS_COLOR
         fragData[PREPASS_COLOR_INDEX] = vec4f(finalColor.rgb, finalColor.a);
     #endif

@@ -93,7 +93,22 @@
 
 #ifdef PREPASS_REFLECTIVITY
     #ifndef UNLIT
-        WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_REFLECTIVITY_INDEX, vec4(specularEnvironmentR0, microSurface) * writeGeometryInfo);
+        vec4 prePassReflectivity = openpbrBaseReflectivity(
+            baseDielectricReflectance
+            , baseConductorReflectance
+            , base_metalness
+            , specular_roughness
+            , specular_color
+            , specular_weight
+        #ifdef THIN_FILM
+            , thinFilmRawDielectricF0
+            , thinFilmRawConductorF0
+            , thin_film_ior
+            , thin_film_thickness
+            , thin_film_weight
+        #endif
+        );
+        WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_REFLECTIVITY_INDEX, prePassReflectivity * writeGeometryInfo);
     #else
         WRITE_GEOMETRY_FRAGMENT_OUTPUT(PREPASS_REFLECTIVITY_INDEX, vec4( 0.0, 0.0, 0.0, 1.0 ) * writeGeometryInfo);
     #endif

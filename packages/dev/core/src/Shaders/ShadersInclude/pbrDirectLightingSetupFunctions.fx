@@ -92,7 +92,8 @@ preLightingInfo computeHemisphericPreLightingInfo(vec4 lightData, vec3 V, vec3 N
     result.NdotL = saturateEps(result.NdotL);
     result.NdotLUnclamped = result.NdotL;
 
-    #ifdef SPECULARTERM
+    // OpenPBR's punctual specular lobes don't depend on SPECULARTERM.
+    #if defined(SPECULARTERM) || defined(OPENPBR_FRAGMENT_SHADER)
         result.L = normalize(lightData.xyz);
         result.H = normalize(V + result.L);
         result.VdotH = saturate(dot(V, result.H));
