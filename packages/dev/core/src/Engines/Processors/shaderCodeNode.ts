@@ -9,6 +9,10 @@ export class ShaderCodeNode {
     children: ShaderCodeNode[] = [];
     additionalDefineKey?: string;
     additionalDefineValue?: string;
+    /** What is read of the line, when it has comments: the line without them */
+    code?: string;
+    /** The line goes on with the next one on the same line of the source, as in a macro */
+    goesOn = false;
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     isValid(preprocessors: { [key: string]: string }): boolean {
@@ -18,8 +22,10 @@ export class ShaderCodeNode {
     process(preprocessors: { [key: string]: string }, options: _IProcessingOptions, preProcessorsFromCode: { [key: string]: string }): string {
         let result = "";
         if (this.line) {
-            let value: string = this.line;
-            const processor = options.processor;
+            // The code is read. The line is written out as it is, comments and all, unless reading changed its code
+            const code = this.code ?? this.line;
+            let value = code;
+            const processor = code ? options.processor : null;
             if (processor) {
                 // This must be done before other replacements to avoid mistakenly changing something that was already changed.
                 if (processor.lineProcessor) {
@@ -34,50 +40,47 @@ export class ShaderCodeNode {
                           ? options.processor?.varyingVertexKeywordName
                           : DefaultVaryingKeywordName;
 
-                if (!options.isFragment && processor.attributeProcessor && this.line.startsWith(attributeKeyword)) {
-                    value = processor.attributeProcessor(this.line, preprocessors, options.processingContext);
-                } else if (
-                    processor.varyingProcessor &&
-                    (processor.varyingCheck?.(this.line, options.isFragment) || (!processor.varyingCheck && this.line.startsWith(varyingKeyword)))
-                ) {
-                    value = processor.varyingProcessor(this.line, options.isFragment, preprocessors, options.processingContext);
-                } else if (processor.uniformProcessor && processor.uniformRegexp && processor.uniformRegexp.test(this.line)) {
+                if (!options.isFragment && processor.attributeProcessor && code.startsWith(attributeKeyword)) {
+                    value = processor.attributeProcessor(code, preprocessors, options.processingContext);
+                } else if (processor.varyingProcessor && (processor.varyingCheck?.(code, options.isFragment) || (!processor.varyingCheck && code.startsWith(varyingKeyword)))) {
+                    value = processor.varyingProcessor(code, options.isFragment, preprocessors, options.processingContext);
+                } else if (processor.uniformProcessor && processor.uniformRegexp && processor.uniformRegexp.test(code)) {
                     if (!options.lookForClosingBracketForUniformBuffer) {
-                        value = processor.uniformProcessor(this.line, options.isFragment, preprocessors, options.processingContext);
+                        value = processor.uniformProcessor(code, options.isFragment, preprocessors, options.processingContext);
                     }
-                } else if (processor.uniformBufferProcessor && processor.uniformBufferRegexp && processor.uniformBufferRegexp.test(this.line)) {
+                } else if (processor.uniformBufferProcessor && processor.uniformBufferRegexp && processor.uniformBufferRegexp.test(code)) {
                     if (!options.lookForClosingBracketForUniformBuffer) {
-                        value = processor.uniformBufferProcessor(this.line, options.isFragment, options.processingContext);
+                        value = processor.uniformBufferProcessor(code, options.isFragment, options.processingContext);
                         options.lookForClosingBracketForUniformBuffer = true;
                     }
-                } else if (processor.textureProcessor && processor.textureRegexp && processor.textureRegexp.test(this.line)) {
-                    value = processor.textureProcessor(this.line, options.isFragment, preprocessors, options.processingContext);
-                } else if ((processor.uniformProcessor || processor.uniformBufferProcessor) && this.line.startsWith("uniform") && !options.lookForClosingBracketForUniformBuffer) {
+                } else if (processor.textureProcessor && processor.textureRegexp && processor.textureRegexp.test(code)) {
+                    value = processor.textureProcessor(code, options.isFragment, preprocessors, options.processingContext);
+                } else if ((processor.uniformProcessor || processor.uniformBufferProcessor) && code.startsWith("uniform") && !options.lookForClosingBracketForUniformBuffer) {
                     const regex = /uniform\s+(?:(?:highp)?|(?:lowp)?)\s*(\S+)\s+(\S+)\s*;/;
 
-                    if (regex.test(this.line)) {
+                    if (regex.test(code)) {
                         // uniform
                         if (processor.uniformProcessor) {
-                            value = processor.uniformProcessor(this.line, options.isFragment, preprocessors, options.processingContext);
+                            value = processor.uniformProcessor(code, options.isFragment, preprocessors, options.processingContext);
                         }
                     } else {
                         // Uniform buffer
                         if (processor.uniformBufferProcessor) {
-                            value = processor.uniformBufferProcessor(this.line, options.isFragment, options.processingContext);
+                            value = processor.uniformBufferProcessor(code, options.isFragment, options.processingContext);
                             options.lookForClosingBracketForUniformBuffer = true;
                         }
                     }
                 }
 
-                if (options.lookForClosingBracketForUniformBuffer && this.line.indexOf("}") !== -1) {
+                if (options.lookForClosingBracketForUniformBuffer && code.indexOf("}") !== -1) {
                     options.lookForClosingBracketForUniformBuffer = false;
                     if (processor.endOfUniformBufferProcessor) {
-                        value = processor.endOfUniformBufferProcessor(this.line, options.isFragment, options.processingContext);
+                        value = processor.endOfUniformBufferProcessor(code, options.isFragment, options.processingContext);
                     }
                 }
             }
 
-            result += value + "\n";
+            result += (value === code ? this.line : value) + (this.goesOn ? " " : "\n");
         }
 
         for (const child of this.children) {

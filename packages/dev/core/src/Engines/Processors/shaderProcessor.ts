@@ -301,9 +301,10 @@ function MoveCursor(cursor: ShaderCodeCursor, rootNode: ShaderCodeNode, preProce
     while (cursor.canRead) {
         cursor.lineIndex++;
         const line = cursor.currentLine;
+        const code = cursor.currentCode;
 
-        if (line.indexOf("#") >= 0) {
-            const matches = MoveCursorRegex.exec(line);
+        if (code.indexOf("#") >= 0) {
+            const matches = MoveCursorRegex.exec(code);
 
             if (matches && matches.length) {
                 const keyword = matches[0];
@@ -348,11 +349,15 @@ function MoveCursor(cursor: ShaderCodeCursor, rootNode: ShaderCodeNode, preProce
 
         const newNode = new ShaderCodeNode();
         newNode.line = line;
+        if (code !== line) {
+            newNode.code = code;
+        }
+        newNode.goesOn = cursor.currentLineGoesOn;
         rootNode.children.push(newNode);
 
         // Detect additional defines
-        if (line[0] === "#" && line[1] === "d") {
-            const split = line.replace(";", "").split(" ");
+        if (code[0] === "#" && code[1] === "d") {
+            const split = code.replace(";", "").split(" ");
             newNode.additionalDefineKey = split[1];
 
             if (split.length === 3) {
@@ -373,6 +378,7 @@ function EvaluatePreProcessors(
     const cursor = new ShaderCodeCursor();
 
     cursor.lineIndex = -1;
+    cursor.nestedBlockComments = options.processor?.shaderLanguage === ShaderLanguage.WGSL;
     cursor.lines = sourceCode.split("\n");
 
     // Decompose (We keep it in 2 steps so it is easier to maintain and perf hit is insignificant)
