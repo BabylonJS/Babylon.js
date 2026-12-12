@@ -7,8 +7,8 @@ const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nG
 
 /**
  * Renders an OpenPBR plane with vertex tangents whose only normal map is a coat normal texture, and checks that the coat
- * normal is read through the tangent frame of the vertices: a flat coat normal keeps the coat highlight, and a tilted one
- * moves it away.
+ * normal is tilted along the vertex tangent: with the tangent along the plane's V axis, not the U axis a tangent frame built
+ * from the texture coordinates would use, the tilted coat normal reflects a light to the camera that the flat plane doesn't.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateOpenPBRCoatNormalTangentsTests(engineName: "webgl2" | "webgpu") {
@@ -40,27 +40,29 @@ export function evaluateOpenPBRCoatNormalTangentsTests(engineName: "webgl2" | "w
                 scene.clearColor = new BABYLON.Color4(0, 0, 0, 1);
                 const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -2), scene);
                 camera.setTarget(BABYLON.Vector3.Zero());
-                // The light points along the view direction, so the center of the plane reflects it straight back.
-                const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
+                // A coat normal tilted 30 degrees from the surface normal along the tangent: 0.5 along the tangent, 0.866 along
+                // the normal.
+                const tilted = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([191, 128, 238, 255]), 1, 1, scene);
+                // The plane faces the camera, along -Z. Only that normal tilted toward +Y, (0, 0.5, -0.866), reflects this light
+                // to the camera: the flat normal, or the normal tilted toward X, leaves the center of the plane dark.
+                const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, -0.866, 0.5), scene);
                 light.intensity = 1;
                 const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 4 }, scene);
-                // The plane faces the camera with its U axis along X.
-                const tangents: number[] = [];
-                for (let vertex = 0; vertex < plane.getTotalVertices(); vertex++) {
-                    tangents.push(1, 0, 0, 1);
-                }
-                plane.setVerticesData(BABYLON.VertexBuffer.TangentKind, tangents, false, 4);
+                const setTangent = (x: number, y: number) => {
+                    const tangents: number[] = [];
+                    for (let vertex = 0; vertex < plane.getTotalVertices(); vertex++) {
+                        tangents.push(x, y, 0, 1);
+                    }
+                    plane.setVerticesData(BABYLON.VertexBuffer.TangentKind, tangents, false, 4);
+                };
 
                 const size = 16;
                 const target = new BABYLON.RenderTargetTexture("target", size, scene);
                 target.activeCamera = camera;
                 target.renderList = [plane];
 
-                // A normal along the surface normal, and one tilted far along the tangent.
-                const flat = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([128, 128, 255, 255]), 1, 1, scene);
-                const tilted = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([255, 128, 128, 255]), 1, 1, scene);
-
-                const render = async (coatNormalTexture: InstanceType<typeof BABYLON.RawTexture> | null) => {
+                const render = async (tangentX: number, tangentY: number, coatNormalTexture: InstanceType<typeof BABYLON.RawTexture> | null) => {
+                    setTangent(tangentX, tangentY);
                     const material = new BABYLON.OpenPBRMaterial("material", scene);
                     // Render with the shader the current inputs require, not the previous one while it compiles.
                     material.allowShaderHotSwapping = false;
@@ -84,21 +86,19 @@ export function evaluateOpenPBRCoatNormalTangentsTests(engineName: "webgl2" | "w
                 };
 
                 return {
-                    none: await render(null),
-                    flat: await render(flat),
-                    tilted: await render(tilted),
+                    // The tangent along V, at a right angle to the U axis of the texture coordinates
+                    tangentAlongV: await render(0, 1, tilted),
+                    // The tangent along U
+                    tangentAlongU: await render(1, 0, tilted),
+                    noCoatNormal: await render(0, 1, null),
                 };
             });
 
             const details = JSON.stringify({ pixels, errors });
             expect(errors, details).toEqual([]);
-            // The coat highlight must be visible, or the comparisons below prove nothing.
-            expect(pixels.none[0], details).toBeGreaterThan(64);
-            // 128 encodes a slight tilt, not exactly zero, so the flat normal map dims the highlight a little.
-            for (let channel = 0; channel < 3; channel++) {
-                expect(Math.abs(pixels.flat[channel] - pixels.none[channel]), `a flat coat normal keeps the coat highlight: ${details}`).toBeLessThanOrEqual(4);
-            }
-            expect(pixels.tilted[0], `a tilted coat normal moves the coat highlight away: ${details}`).toBeLessThan(pixels.none[0] - 32);
+            expect(pixels.tangentAlongV[0], `the coat normal tilted along the vertex tangent reflects the light: ${details}`).toBeGreaterThan(64);
+            expect(pixels.tangentAlongU[0], `the coat normal tilted along U doesn't: ${details}`).toBeLessThan(16);
+            expect(pixels.noCoatNormal[0], `the flat plane doesn't: ${details}`).toBeLessThan(16);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
