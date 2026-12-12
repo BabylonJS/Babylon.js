@@ -239,13 +239,34 @@ describe("Slider step", () => {
         // position/length rounds to 0. The reordered fallback (position*range)/(length*step) stays finite.
         const slider = createSlider(0, 1, 2 ** -1024);
         expect(dragTo(slider, Number.MIN_VALUE)).toBe(0); // step count ≈ 9e-18, rounds to index 0 = minimum
+        expect(dragTo(slider, 2 ** -1023)).toBe(0);
+    });
+
+    it("snaps bounds whose difference overflows", () => {
+        // maximum - minimum is 2^1024, which overflows to Infinity; x = 75 is exactly index 1.5 and rounds up
+        const slider = createSlider(-(2 ** 1023), 2 ** 1023, 2 ** 1023);
+        expect(dragTo(slider, 75)).toBe(2 ** 1023);
+        expect(dragTo(slider, 74)).toBe(0);
+        expect(dragTo(slider, 25)).toBe(0);
+        expect(dragTo(slider, 24)).toBe(-(2 ** 1023));
+        const widest = createSlider(-Number.MAX_VALUE, Number.MAX_VALUE, Number.MAX_VALUE / 2);
+        expect(dragTo(widest, 75)).toBe(Number.MAX_VALUE / 2);
+        expect(dragTo(widest, 60)).toBe(0);
+    });
+
+    it("reuses the value of the current tick while dragging within it", () => {
+        const slider = createSlider(0.1, 1.1, 1 / 3);
+        const first = dragTo(slider, 30);
+        expect(dragTo(slider, 31)).toBe(first);
+        slider.minimum = 0;
+        expect(dragTo(slider, 31)).toBe(1 / 3);
     });
 
     it("computes a fractional-step grid with zero minimum without exact decimal form", () => {
         // step = 1/3 has no exact decimal form; minimum = 0 so value = index * step (single
         // multiplication, no ExactToDouble allocation on each drag)
         const slider = createSlider(0, 1, 1 / 3);
-        expect(dragTo(slider, 20)).toBe(1 / 3);  // index 1
-        expect(dragTo(slider, 70)).toBe(2 / 3);  // index 2
+        expect(dragTo(slider, 20)).toBe(1 / 3); // index 1
+        expect(dragTo(slider, 70)).toBe(2 / 3); // index 2
     });
 });

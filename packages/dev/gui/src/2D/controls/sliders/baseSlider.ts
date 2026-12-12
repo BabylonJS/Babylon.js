@@ -163,7 +163,7 @@ export class BaseSlider extends Control {
     protected _displayThumb = true;
     private _step = 0;
     // Powers of ten that make the step grid exact integers (0 when there is none), cached until minimum, maximum or step change
-    private _snapScales: { range: number; value: number } | undefined = undefined;
+    private _snapScales: { range: number; value: number; lastIndex: number; lastValue: number } | undefined = undefined;
 
     private _lastPointerDownId = -1;
 
@@ -477,6 +477,8 @@ export class BaseSlider extends Control {
             this._snapScales = {
                 range: BaseSlider._DecimalScale(this._minimum, this._maximum, this._step),
                 value: BaseSlider._DecimalScale(this._minimum, this._step),
+                lastIndex: NaN,
+                lastValue: NaN,
             };
         }
         const scales = this._snapScales;
@@ -487,25 +489,34 @@ export class BaseSlider extends Control {
         // otherwise the doubles themselves
         let range: number;
         let stepSize: number;
+        // Track position matching range; doubled when range is halved below
+        let trackPosition = position;
         if (scales.range) {
             range = Math.round(this._maximum * scales.range) - Math.round(minimum * scales.range);
             stepSize = Math.round(step * scales.range);
         } else {
             range = this._maximum - minimum;
             stepSize = step;
+            if (!isFinite(range)) {
+                // Finite bounds whose difference overflows are both far above the subnormal range (at least
+                // 2^970 in magnitude), so halving them is exact and their half-difference is finite. Doubling
+                // the position keeps the step count unchanged.
+                range = this._maximum * 0.5 - minimum * 0.5;
+                trackPosition = position * 2;
+            }
         }
 
         // Position in steps from minimum. The track-space quotient rounds once per product, but products that
         // overflow or become subnormal have lost bits, so those fall back to dividing first.
-        const numerator = position * range;
+        const numerator = trackPosition * range;
         const denominator = length * stepSize;
         const productsAreNormal = isFinite(numerator) && isFinite(denominator) && numerator >= BaseSlider._MinNormal && denominator >= BaseSlider._MinNormal;
         // Fallback: when products are not normal we divide differently to stay finite.
         // If range/stepSize is finite, (position/length)*(range/stepSize) is accurate (the large-exponent path).
-        // If range/stepSize overflows (subnormal step), (position*range)/(length*stepSize) stays finite
-        // because length*stepSize is then normal even when position*range is subnormal.
+        // If range/stepSize overflows, the step is far below the finite range, so length*stepSize is normal and
+        // (position*range)/(length*stepSize) stays finite even when position*range is subnormal.
         const rangePerStep = range / stepSize;
-        const steps = productsAreNormal ? numerator / denominator : isFinite(rangePerStep) ? (position / length) * rangePerStep : (position * range) / (length * stepSize);
+        const steps = productsAreNormal ? numerator / denominator : isFinite(rangePerStep) ? (trackPosition / length) * rangePerStep : numerator / denominator;
         const tiesDown = this._step < 0;
         let index = tiesDown ? -Math.round(-steps) : Math.round(steps);
 
@@ -530,6 +541,11 @@ export class BaseSlider extends Control {
             }
         }
 
+        // Dragging within one tick selects the same index again, so reuse its value
+        if (index === scales.lastIndex) {
+            return scales.lastValue;
+        }
+
         let value: number;
         const scaledValue = scales.value ? Math.round(minimum * scales.value) + index * Math.round(step * scales.value) : NaN;
         if (Number.isSafeInteger(scaledValue)) {
@@ -542,7 +558,10 @@ export class BaseSlider extends Control {
         } else {
             value = minimum + index * step;
         }
-        return Math.min(value, this._maximum);
+        value = Math.min(value, this._maximum);
+        scales.lastIndex = index;
+        scales.lastValue = value;
+        return value;
     }
 
     // Step counts from 2^53 on are not all representable, so their rounding is left to the estimate
