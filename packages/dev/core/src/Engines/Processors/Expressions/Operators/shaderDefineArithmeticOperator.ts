@@ -15,6 +15,10 @@ export class ShaderDefineArithmeticOperator extends ShaderDefineExpression {
     }
 
     public override isTrue(preprocessors: { [key: string]: string }) {
+        return this.evaluate(preprocessors) === true;
+    }
+
+    public override evaluate(preprocessors: { [key: string]: string }): boolean | undefined {
         let condition = false;
 
         const left = parseInt(preprocessors[this.define] != undefined ? preprocessors[this.define] : this.define);
@@ -23,7 +27,7 @@ export class ShaderDefineArithmeticOperator extends ShaderDefineExpression {
         if (isNaN(left) || isNaN(right)) {
             // We can't evaluate the expression because we can't resolve the left and/or right side
             // We should not throw an error here because the code might be using a define that is not defined in the material/shader!
-            return false;
+            return undefined;
         }
 
         switch (this.operand) {

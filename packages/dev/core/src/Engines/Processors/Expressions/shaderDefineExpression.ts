@@ -29,6 +29,16 @@ export class ShaderDefineExpression {
         return true;
     }
 
+    /**
+     * The value of the expression under a negation: a numeric literal by its value, and undefined when it can't be resolved, which its
+     * negation can't resolve either
+     * @param preprocessors the defines
+     * @returns true or false when known, undefined otherwise
+     */
+    public evaluate(preprocessors: { [key: string]: string }): boolean | undefined {
+        return this.isTrue(preprocessors);
+    }
+
     private static _OperatorPriority: { [name: string]: number } = {
         ")": 0,
         "(": 1,
@@ -42,7 +52,10 @@ export class ShaderDefineExpression {
         const stack: string[] = [];
 
         for (const c of postfix) {
-            if (ShaderDefineExpression._OperatorPriority[c] === undefined) {
+            if ((c === "!" || c === "!!") && stack.length >= 1) {
+                // the negation of a parenthesized group, or a double one
+                stack.push(`${c}(${stack.pop()})`);
+            } else if (ShaderDefineExpression._OperatorPriority[c] === undefined) {
                 stack.push(c);
             } else {
                 const v1 = stack[stack.length - 1],
@@ -118,14 +131,20 @@ export class ShaderDefineExpression {
                 token = idx < infix.length - 1 ? infix.substring(idx, 2 + idx) : "";
 
             if (c === "(") {
+                // "!" right before the parenthesis negate the group: an odd count opens it with "!(", an even one with "!!(" (a double negation,
+                // which reads the group by its value); "!" or "!!" follows the group in the postfix
+                const bangs = operand.replace(/\s/g, "");
+                push(/^!+$/.test(bangs) ? (bangs.length % 2 ? "!(" : "!!(") : c);
                 operand = "";
-                push(c);
             } else if (c === ")") {
                 pushOperand();
-                while (stackIdx !== -1 && peek() !== "(") {
+                while (stackIdx !== -1 && peek() !== "(" && peek() !== "!(" && peek() !== "!!(") {
                     result.push(pop());
                 }
-                pop();
+                const open = pop();
+                if (open !== "(") {
+                    result.push(open.slice(0, -1));
+                }
             } else if (ShaderDefineExpression._OperatorPriority[token] > 1) {
                 pushOperand();
                 while (stackIdx !== -1 && ShaderDefineExpression._OperatorPriority[peek()] >= ShaderDefineExpression._OperatorPriority[token]) {
@@ -144,6 +163,9 @@ export class ShaderDefineExpression {
         while (stackIdx !== -1) {
             if (peek() === "(") {
                 pop();
+            } else if (peek() === "!(" || peek() === "!!(") {
+                // a negated group left open negates what follows it
+                result.push(pop().slice(0, -1));
             } else {
                 result.push(pop());
             }

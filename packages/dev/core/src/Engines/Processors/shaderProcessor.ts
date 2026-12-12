@@ -6,6 +6,7 @@ import { ShaderCodeTestNode } from "./shaderCodeTestNode";
 import { ShaderDefineIsDefinedOperator } from "./Expressions/Operators/shaderDefineIsDefinedOperator";
 import { ShaderDefineOrOperator } from "./Expressions/Operators/shaderDefineOrOperator";
 import { ShaderDefineAndOperator } from "./Expressions/Operators/shaderDefineAndOperator";
+import { ShaderDefineNotOperator } from "./Expressions/Operators/shaderDefineNotOperator";
 import { ShaderDefineExpression } from "./Expressions/shaderDefineExpression";
 import { ShaderDefineArithmeticOperator } from "./Expressions/Operators/shaderDefineArithmeticOperator";
 import { type _IProcessingOptions } from "./shaderProcessingOptions";
@@ -223,7 +224,22 @@ function BuildSubExpression(expression: string): ShaderDefineExpression {
     const stack: (string | ShaderDefineExpression)[] = [];
 
     for (const c of postfix) {
-        if (c !== "||" && c !== "&&") {
+        if ((c === "!" || c === "!!") && stack.length >= 1) {
+            // a group negated with "!(...)", or twice with "!!(...)"
+            let v = stack[stack.length - 1];
+
+            if (typeof v === "string") {
+                v = v.replace(RegexSeRevert, "defined($1)");
+            }
+
+            const operator = new ShaderDefineNotOperator();
+            operator.double = c === "!!";
+            operator.operand = typeof v === "string" ? ExtractOperation(v) : v;
+            // a literal alone keeps the reading it had as a condition: #if !(1), as #if !1, tests a define that never exists. Under another
+            // negation it is negated by its value
+            operator.literalAlone = operator.operand instanceof ShaderDefineIsDefinedOperator && !RegexMacroName.test(operator.operand.define);
+            stack[stack.length - 1] = operator;
+        } else if (c !== "||" && c !== "&&") {
             stack.push(c);
         } else if (stack.length >= 2) {
             let v1 = stack[stack.length - 1],
