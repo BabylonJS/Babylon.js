@@ -200,6 +200,9 @@ export class ThinGlowLayer extends ThinEffectLayer {
         if (this._options.ldrMerge) {
             defines += "#define LDR \n";
         }
+        if (this._options.alphaBlendingMode === Constants.ALPHA_ADD) {
+            defines += "#define DISCARD_ZERO_GLOW \n";
+        }
 
         // Effect
         return this._engine.createEffect(

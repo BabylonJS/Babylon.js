@@ -36,6 +36,13 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         baseColor = clamp(baseColor, vec4f(0.), vec4f(1.0));
     #endif
 
+    #ifdef DISCARD_ZERO_GLOW
+        let glowContrib = abs(baseColor.rgb) * abs(baseColor.a);
+        if (max(glowContrib.r, max(glowContrib.g, glowContrib.b)) < 1e-5) {
+            discard;
+        }
+    #endif
+
     fragmentOutputs.color = baseColor;
 
 #define CUSTOM_FRAGMENT_MAIN_END

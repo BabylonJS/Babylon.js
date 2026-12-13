@@ -34,6 +34,13 @@ void main(void) {
         baseColor = clamp(baseColor, 0., 1.0);
     #endif
 
+    #ifdef DISCARD_ZERO_GLOW
+        vec3 glowContrib = abs(baseColor.rgb) * abs(baseColor.a);
+        if (max(glowContrib.r, max(glowContrib.g, glowContrib.b)) < 1e-5) {
+            discard;
+        }
+    #endif
+
     gl_FragColor = baseColor;
 
 #define CUSTOM_FRAGMENT_MAIN_END
