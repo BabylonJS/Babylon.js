@@ -267,4 +267,42 @@ describe("WebXRWebGPUCompositionLayerRenderTargetTextureProvider", () => {
             expect(owned.destroy).toHaveBeenCalledOnce();
         });
     });
+
+    it("falls back to single-view when a multiview-enabled layer receives a mono 1-layer subimage", () => {
+        const wrapper = new WebXRWebGPUCompositionLayerWrapper(
+            () => 2,
+            () => 1,
+            layer,
+            "XRProjectionLayer",
+            true,
+            (sessionManager) => new WebXRWebGPUCompositionLayerRenderTargetTextureProvider(sessionManager, binding as unknown as GPUBinding, wrapper, "depth24plus-stencil8")
+        );
+        const provider = wrapper.createRenderTargetTextureProvider({ scene, currentFrame } as unknown as WebXRSessionManager);
+        const monoColor = { label: "mono-color", width: 1170, height: 2532, depthOrArrayLayers: 1, sampleCount: 1 } as GPUTexture;
+        const monoDepth = { label: "mono-depth", width: 1170, height: 2532, depthOrArrayLayers: 1, sampleCount: 1 } as GPUTexture;
+        binding.getSubImage.mockReturnValue(createSubImage(monoColor, monoDepth));
+
+        const target = provider.getRenderTargetTextureForEye("none")!;
+
+        expect(target.getInternalTexture()!.isMultiview).toBe(false);
+    });
+
+    it("falls back to single-view when eye is left/right but subimage colorTexture has only 1 array layer", () => {
+        const wrapper = new WebXRWebGPUCompositionLayerWrapper(
+            () => 2,
+            () => 1,
+            layer,
+            "XRProjectionLayer",
+            true,
+            (sessionManager) => new WebXRWebGPUCompositionLayerRenderTargetTextureProvider(sessionManager, binding as unknown as GPUBinding, wrapper, "depth24plus-stencil8")
+        );
+        const provider = wrapper.createRenderTargetTextureProvider({ scene, currentFrame } as unknown as WebXRSessionManager);
+        const monoColor = { label: "mono-color", width: 1170, height: 2532, depthOrArrayLayers: 1, sampleCount: 1 } as GPUTexture;
+        const monoDepth = { label: "mono-depth", width: 1170, height: 2532, depthOrArrayLayers: 1, sampleCount: 1 } as GPUTexture;
+        binding.getSubImage.mockReturnValue(createSubImage(monoColor, monoDepth));
+
+        const target = provider.getRenderTargetTextureForEye("left")!;
+
+        expect(target.getInternalTexture()!.isMultiview).toBe(false);
+    });
 });

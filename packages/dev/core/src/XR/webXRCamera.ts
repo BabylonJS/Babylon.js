@@ -370,7 +370,7 @@ export class WebXRCamera extends FreeCamera {
             }
 
             const renderTargetTexture = this._xrSessionManager.getRenderTargetTextureForView(view);
-            this._renderingMultiview = renderTargetTexture?._texture?.isMultiview || false;
+            this._renderingMultiview = views.length >= 2 && (renderTargetTexture?._texture?.isMultiview || false);
             if (this._renderingMultiview) {
                 // For multiview, the render target texture is the same per-view (just the slice index is different),
                 // so we only need to set the output render target once for the rig parent.

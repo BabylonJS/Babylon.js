@@ -365,5 +365,16 @@ describe("WebXRCamera", () => {
                 expect(converted.m[k]).toBeCloseTo(reference.m[k], 6);
             }
         });
+
+        it("disables multiview rendering when the XR pose only exposes a single view", () => {
+            const multiviewTarget = { _texture: { isMultiview: true } } as unknown as ReturnType<WebXRSessionManager["getRenderTargetTextureForView"]>;
+            vi.spyOn(sessionManager, "getRenderTargetTextureForView").mockReturnValue(multiviewTarget);
+
+            driveViewUpdate(buildXRProjection(true));
+
+            expect((xrCamera as any)._renderingMultiview).toBe(false);
+            expect(xrCamera.rigCameras[0].outputRenderTarget).toBe(multiviewTarget);
+            expect(xrCamera.outputRenderTarget).toBeNull();
+        });
     });
 });
