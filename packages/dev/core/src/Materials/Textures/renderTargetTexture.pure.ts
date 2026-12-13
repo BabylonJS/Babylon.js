@@ -410,6 +410,12 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     /** @internal */
     public _cleared = false;
     /**
+     * @internal
+     * When >= 0 and < 6 on a cubemap RTT, render only that single face per render() call.
+     */
+    public _singleCubeFaceIndex = -1;
+
+    /**
      * Skip the initial clear of the rtt at the beginning of the frame render loop
      */
     public skipInitialClear = false;
@@ -1187,10 +1193,16 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                 scene.resetCachedMaterial();
             }
         } else if (this.isCube && !this.isMulti) {
-            for (let face = 0; face < 6; face++) {
+            if (this._singleCubeFaceIndex >= 0 && this._singleCubeFaceIndex < 6) {
                 scene.incrementRenderId();
-                this._renderToTarget(face, useCameraPostProcess, dumpForDebug);
+                this._renderToTarget(this._singleCubeFaceIndex, useCameraPostProcess, dumpForDebug);
                 scene.resetCachedMaterial();
+            } else {
+                for (let face = 0; face < 6; face++) {
+                    scene.incrementRenderId();
+                    this._renderToTarget(face, useCameraPostProcess, dumpForDebug);
+                    scene.resetCachedMaterial();
+                }
             }
         } else {
             scene.incrementRenderId();
@@ -1377,8 +1389,14 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this._unbindFrameBuffer(engine, faceIndex);
 
-        if (this._texture && this.isCube && faceIndex === 5) {
-            engine.generateMipMapsForCubemap(this._texture, true);
+        if (this._texture && this.isCube) {
+            if (this._singleCubeFaceIndex >= 0 && this._singleCubeFaceIndex < 6 && engine.isWebGPU) {
+                if (this._texture.generateMipMaps) {
+                    (engine as unknown as { generateMipmaps(texture: InternalTexture, faceIndex?: number): void }).generateMipmaps(this._texture, faceIndex);
+                }
+            } else if (faceIndex === 5) {
+                engine.generateMipMapsForCubemap(this._texture, true);
+            }
         }
     }
 

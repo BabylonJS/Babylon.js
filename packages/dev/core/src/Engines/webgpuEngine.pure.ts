@@ -3881,9 +3881,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     /**
      * Generates the mipmaps for a texture
      * @param texture texture to generate the mipmaps for
+     * @param faceIndex optional cubemap face index (0..5) to update only a single face
      */
-    public generateMipmaps(texture: InternalTexture): void {
-        this._generateMipmaps(texture);
+    public generateMipmaps(texture: InternalTexture, faceIndex?: number): void {
+        this._generateMipmaps(texture, undefined, faceIndex);
     }
 
     /**

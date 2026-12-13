@@ -149,7 +149,7 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
     /**
      * @internal
      */
-    public _generateMipmaps(texture: InternalTexture, commandEncoder?: GPUCommandEncoder) {
+    public _generateMipmaps(texture: InternalTexture, commandEncoder?: GPUCommandEncoder, faceIndex?: number) {
         commandEncoder = commandEncoder ?? this._renderEncoder;
 
         const gpuHardwareTexture = texture._hardwareTexture as Nullable<WebGPUHardwareTexture>;
@@ -170,7 +170,11 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
         const mipmapCount = WebGPUTextureHelper.ComputeNumMipmapLevels(texture.width, texture.height, texture.is3D ? texture.depth : 1);
 
         if (texture.isCube) {
-            this._textureHelper.generateCubeMipmaps(gpuHardwareTexture, mipmapCount, commandEncoder);
+            if (faceIndex !== undefined && faceIndex >= 0 && faceIndex < 6) {
+                this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, faceIndex, commandEncoder);
+            } else {
+                this._textureHelper.generateCubeMipmaps(gpuHardwareTexture, mipmapCount, commandEncoder);
+            }
         } else if (texture.is3D) {
             this._textureHelper.generate3DMipmaps(gpuHardwareTexture, gpuHardwareTexture.underlyingResource?.mipLevelCount ?? mipmapCount, commandEncoder);
         } else if (texture._source === InternalTextureSource.Raw2DArray) {
