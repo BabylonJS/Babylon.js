@@ -92,7 +92,7 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
     }
 
     public set enableGPUTimingMeasurements(enable: boolean) {
-        if (this._timestampQuery.enable === enable) {
+        if (!this._timestampQuery || this._timestampQuery.enable === enable) {
             return;
         }
         (this.gpuTimeInFrameForMainPass as any) = enable ? new WebGPUPerfCounter() : undefined;
