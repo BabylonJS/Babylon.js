@@ -34,7 +34,7 @@ export interface ISaveResult {
 }
 
 /** Resolves the exact source being saved, without starting a preview. */
-export type ResolveSaveSnapshot = (document: DeepReadonly<IPlaygroundDocument>, signal: AbortSignal) => Promise<IResolutionSnapshot>;
+export type ResolveSaveSnapshot = (document: DeepReadonly<IPlaygroundDocument>, signal: AbortSignal) => Promise<IResolutionSnapshot | undefined>;
 
 /** Owns the current document, its origin, dirty state, local drafts, and snippet load/save. */
 export interface IDocumentService extends IService<typeof DocumentServiceIdentity> {
@@ -56,7 +56,7 @@ export interface IDocumentService extends IService<typeof DocumentServiceIdentit
     /** Synchronously writes any pending draft. Returns true only when the latest edits are in local storage. If absent, edits are not recoverable. */
     flushDraft?(): boolean;
     /** Loads a snippet (`"ID"` or `"ID#revision"`). Rejects if current edits cannot be kept, unless the user explicitly chose to discard them. */
-    loadSnippetAsync(id: string, options?: { discardUnsavedChanges?: boolean }): Promise<void>;
+    loadSnippetAsync(id: string, options?: { discardUnsavedChanges?: boolean; signal?: AbortSignal }): Promise<void>;
     /** Replaces one file's content. */
     setFileContent(path: string, content: string): void;
     /** Updates metadata. */

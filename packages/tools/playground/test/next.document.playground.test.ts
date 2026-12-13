@@ -247,17 +247,46 @@ test("Preview Save on a legacy snippet never updates its ID, even after retrying
     expect(writes).toEqual(["/", "/"]);
 });
 
-for (const status of [200, 503]) {
-    test(`History keeps its destination when Save As settles with HTTP ${status}`, async ({ page }) => {
+for (const { status, restore } of [
+    { status: 200, restore: "success" },
+    { status: 503, restore: "success" },
+    { status: 200, restore: "retry" },
+    { status: 200, restore: "timeout" },
+    { status: 200, restore: "superseded" },
+] as const) {
+    test(`History keeps its destination after Save As returns ${status} (${restore})`, async ({ page }) => {
         test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
         const releaseSave = Promise.withResolvers<void>();
+        const releaseRestore = Promise.withResolvers<void>();
+        const backRequest = "https://snippet.babylonjs.com/HISTORYA/0";
+        let openedFirst = false;
+        let restoring = false;
+        if (restore === "timeout") {
+            await page.addInitScript(() => {
+                const timeout = AbortSignal.timeout.bind(AbortSignal);
+                AbortSignal.timeout = (milliseconds) => timeout(milliseconds === 10000 ? 1500 : milliseconds);
+            });
+        }
         await page.route("https://snippet.babylonjs.com/**", async (route) => {
-            if (route.request().method() === "POST") {
+            const request = route.request();
+            if (request.method() === "POST") {
                 await releaseSave.promise;
                 await route.fulfill({ status, json: { id: "SAVECOPY", version: 0 } });
                 return;
             }
-            const first = new URL(route.request().url()).pathname === "/HISTORYA/0";
+            const first = request.url() === backRequest;
+            if (first && openedFirst && !restoring) {
+                restoring = true;
+                if (restore === "retry") {
+                    await route.fulfill({ status: 503 });
+                    return;
+                }
+                if (restore === "timeout" || restore === "superseded") {
+                    await releaseRestore.promise;
+                    return;
+                }
+            }
+            openedFirst ||= first;
             await route.fulfill({ json: { jsonPayload: JSON.stringify({ code: first ? "// First history snippet" : "// Second history snippet" }) } });
         });
         const url = new URL(nextUrl!);
@@ -271,17 +300,92 @@ for (const status of [200, 503]) {
         const post = page.waitForRequest((request) => request.url() === "https://snippet.babylonjs.com/" && request.method() === "POST");
         await page.getByRole("button", { name: "Save As", exact: true }).click();
         await post;
+        const reopening = page.waitForRequest(backRequest);
         try {
             await page.goBack();
             await expect(page).toHaveURL(url.href);
         } finally {
             releaseSave.resolve();
         }
+        try {
+            await reopening;
+            const save = page.getByRole("button", { name: "Save", exact: true });
+            const share = page.getByRole("button", { name: "Share", exact: true });
+            if (restore === "superseded") {
+                await expect(save).toBeDisabled();
+                const cancelled = page.waitForEvent("requestfailed", (request) => request.url() === backRequest);
+                await page.goForward();
+                await expect(page).toHaveURL(/#HISTORYB#7$/);
+                await expect(source).toContainText("Second history snippet");
+                await expect(save).toBeEnabled();
+                await expect(share).toBeEnabled();
+                await cancelled;
+                return;
+            }
+            if (restore === "retry" || restore === "timeout") {
+                const retry = page.getByRole("button", { name: "Retry opening history entry" });
+                await expect(retry).toBeEnabled();
+                await expect(page).toHaveURL(url.href);
+                await expect(source).toContainText("Second history snippet");
+                await expect(save).toBeDisabled();
+                await expect(share).toBeDisabled();
+                await retry.click();
+            }
+        } finally {
+            releaseRestore.resolve();
+        }
         await expect(source).toContainText("First history snippet");
         await expect(page).toHaveURL(url.href);
         await page.goForward();
         await expect(page).toHaveURL(/#HISTORYB#7$/);
         await expect(source).toContainText("Second history snippet");
+    });
+}
+
+for (const { runtime, source, saveCommand } of [
+    { runtime: "babylon-esm", source: `import "./unfinished.js";\nexport const unfinished = true;`, saveCommand: "Save" },
+    {
+        runtime: "classic",
+        source: `function loadHelper() { return import("https://example.com/unpinned.js"); }\nfunction createScene() { return new BABYLON.Scene(engine); }`,
+        saveCommand: "Save As",
+    },
+] as const) {
+    test(`${saveCommand} preserves ${runtime} source and warns about unverified dependencies`, async ({ page }) => {
+        test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+        const initial = BuildPlaygroundDocumentEnvelope({
+            ...CreateDefaultDocument(runtime),
+            framework: { channel: "stable", version: "9.38.0" },
+            files: { "index.js": source },
+        });
+        let saved = initial;
+        await page.route("https://snippet.babylonjs.com/**", async (route) => {
+            const request = route.request();
+            const path = new URL(request.url()).pathname;
+            if (request.method() === "POST") {
+                expect(path).toBe(saveCommand === "Save" ? "/UNVERIFIED" : "/");
+                saved = request.postDataJSON();
+                const document = JSON.parse(JSON.parse(saved.payload).code);
+                expect(document.files["index.js"]).toBe(source);
+                expect(document.resolution).toBeUndefined();
+                await route.fulfill({ json: saveCommand === "Save" ? { id: "UNVERIFIED", version: 1 } : { id: "UNVERIFIEDCOPY", version: 0 } });
+                return;
+            }
+            const { payload, ...metadata } = path === "/UNVERIFIED/0" ? initial : saved;
+            await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+        });
+        const url = new URL(nextUrl!);
+        url.hash = "UNVERIFIED";
+        await page.goto(url.href);
+        const sourceLines = page.getByTestId("playground-next-monaco").locator(".view-lines");
+        const marker = runtime === "classic" ? "unpinned.js" : "unfinished.js";
+        await expect(sourceLines).toContainText(marker);
+        await page.getByRole("button", { name: saveCommand, exact: true }).click();
+        await expect(page).toHaveURL(saveCommand === "Save" ? /#UNVERIFIED#1$/ : /#UNVERIFIEDCOPY$/);
+        const warning = page.getByText("Saved link is not reproducible:", { exact: false });
+        await expect(warning).toBeVisible();
+        await page.reload();
+        await expect(sourceLines).toContainText(marker);
+        await expect(warning).toBeVisible();
     });
 }
 
@@ -356,7 +460,7 @@ test("A stalled save response body times out without retrying or losing the draf
         const timeout = AbortSignal.timeout.bind(AbortSignal);
         AbortSignal.timeout = (milliseconds) => timeout(milliseconds === 15000 ? 500 : milliseconds);
         window.fetch = async (input, options) => {
-            if (options?.method === "POST" && String(input).startsWith("https://snippet.babylonjs.com")) {
+            if (options?.method === "POST" && typeof input === "string" && new URL(input, location.href).origin === "https://snippet.babylonjs.com") {
                 sessionStorage.setItem("posted", String(Number(sessionStorage.getItem("posted")) + 1));
                 const stream = new ReadableStream({
                     start(controller) {

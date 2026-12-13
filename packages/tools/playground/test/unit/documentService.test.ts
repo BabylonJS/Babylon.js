@@ -56,7 +56,7 @@ describe("Playground preview document service", () => {
 
         await service.loadSnippetAsync("#ABC123#2");
 
-        expect(fetchSnippet).toHaveBeenCalledWith("ABC123#2");
+        expect(fetchSnippet).toHaveBeenCalledWith("ABC123#2", expect.any(AbortSignal));
         expect(service.document).toMatchObject({ runtime: "classic", backend: "webgl1", language: "TS", entry: "index.ts", files: { "index.ts": code } });
         expect(service.origin).toEqual({ kind: "snippet", id: "ABC123", revision: "2", legacyFormat: true });
         expect(service.metadata.name).toBe("Example");

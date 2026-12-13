@@ -1,7 +1,6 @@
 import {
     BuildPlaygroundDocumentEnvelope,
     DEFAULT_SNIPPET_URL,
-    FetchSnippet,
     ParseBabylonLiteSnippetResponse,
     ParsePlaygroundSourceResponse,
     ParsePlaygroundDocumentResponse,
@@ -30,8 +29,16 @@ interface IDocumentServiceOptions {
     getStorage?: () => DraftStorage;
     ownerWindow?: Window;
     reportError?: (error: unknown) => void;
-    fetchSnippet?: (id: string) => Promise<ISnippetServerResponse>;
+    fetchSnippet?: (id: string, signal: AbortSignal) => Promise<ISnippetServerResponse>;
     writeV3?: (document: DeepReadonly<IPlaygroundDocument>, metadata: Readonly<IDocumentMetadata>, id?: string) => Promise<ISaveResult>;
+}
+
+async function ReadDocumentAsync(reference: string, signal: AbortSignal): Promise<ISnippetServerResponse> {
+    const response = await fetch(`${DEFAULT_SNIPPET_URL}/${reference.replace("#", "/")}`, { signal });
+    if (!response.ok) {
+        throw new Error(`Failed to fetch snippet "${reference}": ${response.status} ${response.statusText}`);
+    }
+    return (await response.json()) as ISnippetServerResponse;
 }
 
 async function WriteDocumentAsync(document: DeepReadonly<IPlaygroundDocument>, metadata: Readonly<IDocumentMetadata>, id?: string): Promise<ISaveResult> {
@@ -163,7 +170,7 @@ function ReadSnippet(response: ISnippetServerResponse, id: string, revision: str
  * @returns A disposable document service.
  */
 export function CreateDocumentService(options: IDocumentServiceOptions = {}): IDocumentService & IDisposable & { flushDraft(): boolean } {
-    const { getStorage, ownerWindow, fetchSnippet = FetchSnippet, writeV3, reportError = (error) => Logger.Warn(String(error)) } = options;
+    const { getStorage, ownerWindow, fetchSnippet = ReadDocumentAsync, writeV3, reportError = (error) => Logger.Warn(String(error)) } = options;
     const onChanged = new Observable<void>();
     let document = CreateDefaultDocument("classic");
     let metadata = NewMetadata();
@@ -320,10 +327,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                             cause: error,
                         });
                     }
-                    if (savedDocument.runtime !== "classic") {
-                        throw error;
-                    }
-                    // A Classic draft can still be saved as source when its code does not compile.
+                    // A modern draft can be published as source even if it cannot run yet.
                     resolution = undefined;
                 }
             }
@@ -400,6 +404,8 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             onChanged.notifyObservers();
         },
         async loadSnippetAsync(reference, options) {
+            const cancellation = options?.signal;
+            cancellation?.throwIfAborted();
             const request = ++loadRequest;
             const match = /^#?([A-Za-z0-9]+)(?:#(\d+))?$/.exec(reference.trim());
             if (!match) {
@@ -416,14 +422,18 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             const requestedEditVersion = editVersion;
             const obsolete = () => request !== loadRequest || requestedEditVersion !== editVersion;
             const targetKey = GetDraftKey({ kind: "snippet", id, revision, legacyFormat: false });
+            const deadline = AbortSignal.timeout(10000);
+            const signal = cancellation ? AbortSignal.any([cancellation, deadline]) : deadline;
             let response: ISnippetServerResponse | undefined;
             let fetchError: unknown;
             try {
-                response = await fetchSnippet(`${id}#${revision}`);
+                const fetched = await fetchSnippet(`${id}#${revision}`, signal);
+                signal.throwIfAborted();
+                response = fetched;
             } catch (error) {
-                fetchError = error;
+                fetchError = deadline.aborted ? new Error("Opening the snippet timed out.", { cause: error }) : error;
             }
-            if (obsolete()) {
+            if (cancellation?.aborted || obsolete()) {
                 return;
             }
             const snippet = response && ReadSnippet(response, id, revision);
