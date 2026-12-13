@@ -20,6 +20,10 @@ attribute vec2 offset;
 // Uniforms
 uniform mat4 view;
 uniform mat4 projection;
+#ifdef MULTIVIEW
+uniform mat4 viewR;
+uniform mat4 projectionR;
+#endif
 uniform vec2 translationPivot;
 
 #ifdef PREPASS
@@ -65,6 +69,9 @@ varying vec4 remapRanges;
 
 #if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
 uniform mat4 invView;
+#ifdef MULTIVIEW
+uniform mat4 invViewR;
+#endif
 #endif
 #include<clipPlaneVertexDeclaration>
 #include<fogVertexDeclaration>
@@ -72,6 +79,9 @@ uniform mat4 invView;
 
 #ifdef BILLBOARD
 	uniform vec3 eyePosition;
+#ifdef MULTIVIEW
+	uniform vec3 eyePositionR;
+#endif
 #endif
 
 vec3 rotate(vec3 yaxis, vec3 rotatedCorner) {
@@ -128,6 +138,26 @@ void main(void) {
 
 #define CUSTOM_VERTEX_MAIN_BEGIN
 
+#ifdef MULTIVIEW
+	mat4 activeView = gl_ViewID_OVR == 0u ? view : viewR;
+	mat4 activeProjection = gl_ViewID_OVR == 0u ? projection : projectionR;
+#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
+	mat4 activeInvView = gl_ViewID_OVR == 0u ? invView : invViewR;
+#endif
+#ifdef BILLBOARD
+	vec3 activeEyePosition = gl_ViewID_OVR == 0u ? eyePosition : eyePositionR;
+#endif
+#else
+	mat4 activeView = view;
+	mat4 activeProjection = projection;
+#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
+	mat4 activeInvView = invView;
+#endif
+#ifdef BILLBOARD
+	vec3 activeEyePosition = eyePosition;
+#endif
+#endif
+
 	vec2 cornerPos;
 #ifndef POSITIONW_AS_VARYING
 	vec3 vPositionW;
@@ -148,7 +178,7 @@ void main(void) {
 	rotatedCorner.y = 0.;
     rotatedCorner.xz += translationPivot;
 
-	vec3 yaxis = position - eyePosition;
+	vec3 yaxis = position - activeEyePosition;
 	yaxis.y = 0.;
 
 	vPositionW = rotate(normalize(yaxis), rotatedCorner);
@@ -156,31 +186,31 @@ void main(void) {
 	geometryNormalW = normalize(yaxis);
 #endif
 
-	vec3 viewPos = (view * vec4(vPositionW, 1.0)).xyz;
+	vec3 viewPos = (activeView * vec4(vPositionW, 1.0)).xyz;
 #elif defined(BILLBOARDSTRETCHED)
 	rotatedCorner.x = cornerPos.x * cos(angle) - cornerPos.y * sin(angle);
 	rotatedCorner.y = cornerPos.x * sin(angle) + cornerPos.y * cos(angle);
 	rotatedCorner.z = 0.;
     rotatedCorner.xy += translationPivot;
 
-	vec3 toCamera = position - eyePosition;
+	vec3 toCamera = position - activeEyePosition;
 	vPositionW = rotateAlign(toCamera, rotatedCorner);
 #ifdef PREPASS
 	geometryNormalW = stretchedNormal(toCamera, direction);
 #endif
 
-	vec3 viewPos = (view * vec4(vPositionW, 1.0)).xyz;
+	vec3 viewPos = (activeView * vec4(vPositionW, 1.0)).xyz;
 #else
 	rotatedCorner.x = cornerPos.x * cos(angle) - cornerPos.y * sin(angle);
 	rotatedCorner.y = cornerPos.x * sin(angle) + cornerPos.y * cos(angle);
 	rotatedCorner.z = 0.;
     rotatedCorner.xy += translationPivot;
 
-	vec3 viewPos = (view * vec4(position, 1.0)).xyz + rotatedCorner;
+	vec3 viewPos = (activeView * vec4(position, 1.0)).xyz + rotatedCorner;
 
-    vPositionW = (invView * vec4(viewPos, 1)).xyz;
+    vPositionW = (activeInvView * vec4(viewPos, 1)).xyz;
 #ifdef PREPASS
-	geometryNormalW = normalize((invView * vec4(0.0, 0.0, 1.0, 0.0)).xyz);
+	geometryNormalW = normalize((activeInvView * vec4(0.0, 0.0, 1.0, 0.0)).xyz);
 #endif
 #endif
 
@@ -189,7 +219,7 @@ void main(void) {
 #endif
 
 	// Position
-	gl_Position = projection * vec4(viewPos, 1.0);
+	gl_Position = activeProjection * vec4(viewPos, 1.0);
 #else
 	// Rotate
 	vec3 rotatedCorner;
@@ -204,7 +234,7 @@ void main(void) {
 	geometryNormalW = yaxis;
 #endif
 
-	gl_Position = projection * view * vec4(vPositionW, 1.0);
+	gl_Position = activeProjection * activeView * vec4(vPositionW, 1.0);
 #endif
 	vColor = color;
 
@@ -228,10 +258,10 @@ void main(void) {
 	#include<logDepthVertex>
 
 #ifdef PREPASS
-	vec4 geometryViewPosition = view * vec4(vPositionW, 1.0);
+	vec4 geometryViewPosition = activeView * vec4(vPositionW, 1.0);
 #if defined(PREPASS_NORMAL) || defined(PREPASS_WORLD_NORMAL)
-	vec3 geometryNormalV = normalize((view * vec4(geometryNormalW, 0.0)).xyz);
-	vec3 geometryViewDirection = projection[3][3] == 0.0 ? geometryViewPosition.xyz : vec3(0.0, 0.0, geometryViewPosition.z);
+	vec3 geometryNormalV = normalize((activeView * vec4(geometryNormalW, 0.0)).xyz);
+	vec3 geometryViewDirection = activeProjection[3][3] == 0.0 ? geometryViewPosition.xyz : vec3(0.0, 0.0, geometryViewPosition.z);
 	if (dot(geometryNormalV, geometryViewDirection) > 0.0) {
 		geometryNormalV = -geometryNormalV;
 		geometryNormalW = -geometryNormalW;
@@ -251,7 +281,7 @@ void main(void) {
 		vec3 geometryRenderPosition = vPositionW;
 		#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
 			// invView can contain absolute camera translation in floating-origin mode.
-			geometryRenderPosition = position + (invView * vec4(rotatedCorner, 0.0)).xyz;
+			geometryRenderPosition = position + (activeInvView * vec4(rotatedCorner, 0.0)).xyz;
 		#endif
 		vPosition = (inverseEmitterWM * vec4(geometryRenderPosition - geometryWorldOffset, 1.0)).xyz;
 	#else

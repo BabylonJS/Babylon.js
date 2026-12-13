@@ -2,6 +2,10 @@ precision highp float;
 
 uniform mat4 view;
 uniform mat4 projection;
+#ifdef MULTIVIEW
+uniform mat4 viewR;
+uniform mat4 projectionR;
+#endif
 uniform vec2 translationPivot;
 uniform vec3 worldOffset;
 #ifdef LOCAL
@@ -57,6 +61,9 @@ varying vec3 vPositionW;
 
 #if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
 uniform mat4 invView;
+#ifdef MULTIVIEW
+uniform mat4 invViewR;
+#endif
 #endif
 
 #include<clipPlaneVertexDeclaration2>
@@ -79,6 +86,9 @@ uniform vec3 sheetInfos;
 
 #ifdef BILLBOARD
 	uniform vec3 eyePosition;
+#ifdef MULTIVIEW
+	uniform vec3 eyePositionR;
+#endif
 #endif
 
 vec3 particleBasePosition() {
@@ -146,6 +156,26 @@ void main() {
 	vec3 geometryNormalW;
 #endif
 
+#ifdef MULTIVIEW
+	mat4 activeView = gl_ViewID_OVR == 0u ? view : viewR;
+	mat4 activeProjection = gl_ViewID_OVR == 0u ? projection : projectionR;
+#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
+	mat4 activeInvView = gl_ViewID_OVR == 0u ? invView : invViewR;
+#endif
+#ifdef BILLBOARD
+	vec3 activeEyePosition = gl_ViewID_OVR == 0u ? eyePosition : eyePositionR;
+#endif
+#else
+	mat4 activeView = view;
+	mat4 activeProjection = projection;
+#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
+	mat4 activeInvView = invView;
+#endif
+#ifdef BILLBOARD
+	vec3 activeEyePosition = eyePosition;
+#endif
+#endif
+
 #ifdef EMITRATECTRL
   // Skip dead particles (age >= life means particle has expired).
   // Place vertex outside the clip frustum (z=2 > w=1) so the GPU
@@ -196,21 +226,21 @@ void main() {
 		rotatedCorner.y = 0.;
         rotatedCorner.xz += translationPivot;
 
-		vec3 yaxis = (position + worldOffset) - eyePosition;
+		vec3 yaxis = (position + worldOffset) - activeEyePosition;
 		yaxis.y = 0.;
 		vPositionW = rotate(normalize(yaxis), rotatedCorner.xyz);
 #ifdef PREPASS
 		geometryNormalW = normalize(yaxis);
 #endif
 
-		vec4 viewPosition = (view * vec4(vPositionW, 1.0));
+		vec4 viewPosition = (activeView * vec4(vPositionW, 1.0));
 	#elif defined(BILLBOARDSTRETCHED)
 		rotatedCorner.x = cornerPos.x * cos(angle) - cornerPos.y * sin(angle);
 		rotatedCorner.y = cornerPos.x * sin(angle) + cornerPos.y * cos(angle);
 		rotatedCorner.z = 0.;
         rotatedCorner.xy += translationPivot;
 
-		vec3 toCamera = (position + worldOffset) - eyePosition;
+		vec3 toCamera = (position + worldOffset) - activeEyePosition;
 		vPositionW = rotateAlign(toCamera, rotatedCorner.xyz);
 #ifdef PREPASS
 	#ifdef BILLBOARDSTRETCHED_LOCAL
@@ -220,7 +250,7 @@ void main() {
 	#endif
 #endif
 
-		vec4 viewPosition = (view * vec4(vPositionW, 1.0));
+		vec4 viewPosition = (activeView * vec4(vPositionW, 1.0));
 	#else
 		// Rotate
 		rotatedCorner.x = cornerPos.x * cos(angle) - cornerPos.y * sin(angle);
@@ -230,14 +260,14 @@ void main() {
 
 		// Expand position
 		#ifdef LOCAL
-			vec4 viewPosition = view * vec4(((emitterWM * vec4(position, 1.0)).xyz + worldOffset), 1.0) + rotatedCorner;
+			vec4 viewPosition = activeView * vec4(((emitterWM * vec4(position, 1.0)).xyz + worldOffset), 1.0) + rotatedCorner;
 		#else
-			vec4 viewPosition = view * vec4((position + worldOffset), 1.0) + rotatedCorner;
+			vec4 viewPosition = activeView * vec4((position + worldOffset), 1.0) + rotatedCorner;
 		#endif
 
-        vPositionW = (invView * viewPosition).xyz;
+        vPositionW = (activeInvView * viewPosition).xyz;
 #ifdef PREPASS
-		geometryNormalW = normalize((invView * vec4(0.0, 0.0, 1.0, 0.0)).xyz);
+		geometryNormalW = normalize((activeInvView * vec4(0.0, 0.0, 1.0, 0.0)).xyz);
 #endif
 	#endif
 
@@ -256,9 +286,9 @@ void main() {
 #endif
 
     // Expand position
-    vec4 viewPosition = view * vec4(vPositionW, 1.0);
+    vec4 viewPosition = activeView * vec4(vPositionW, 1.0);
 #endif
-	gl_Position = projection * viewPosition;
+	gl_Position = activeProjection * viewPosition;
 
 	// Clip plane
 #if defined(CLIPPLANE) || defined(CLIPPLANE2) || defined(CLIPPLANE3) || defined(CLIPPLANE4) || defined(CLIPPLANE5) || defined(CLIPPLANE6) || defined(FOG)
@@ -269,10 +299,10 @@ void main() {
 	#include<logDepthVertex>
 
 #ifdef PREPASS
-	vec4 geometryViewPosition = view * vec4(vPositionW, 1.0);
+	vec4 geometryViewPosition = activeView * vec4(vPositionW, 1.0);
 #if defined(PREPASS_NORMAL) || defined(PREPASS_WORLD_NORMAL)
-	vec3 geometryNormalV = normalize((view * vec4(geometryNormalW, 0.0)).xyz);
-	vec3 geometryViewDirection = projection[3][3] == 0.0 ? geometryViewPosition.xyz : vec3(0.0, 0.0, geometryViewPosition.z);
+	vec3 geometryNormalV = normalize((activeView * vec4(geometryNormalW, 0.0)).xyz);
+	vec3 geometryViewDirection = activeProjection[3][3] == 0.0 ? geometryViewPosition.xyz : vec3(0.0, 0.0, geometryViewPosition.z);
 	if (dot(geometryNormalV, geometryViewDirection) > 0.0) {
 		geometryNormalV = -geometryNormalV;
 		geometryNormalW = -geometryNormalW;
@@ -291,7 +321,7 @@ void main() {
 	#ifdef LOCAL
 		vec3 geometryRenderPosition = vPositionW;
 		#if defined(BILLBOARD) && !defined(BILLBOARDY) && !defined(BILLBOARDSTRETCHED)
-			geometryRenderPosition = particleBasePosition() + (invView * vec4(rotatedCorner.xyz, 0.0)).xyz;
+			geometryRenderPosition = particleBasePosition() + (activeInvView * vec4(rotatedCorner.xyz, 0.0)).xyz;
 		#endif
 		vPosition = (inverseEmitterWM * vec4(geometryRenderPosition - worldOffset, 1.0)).xyz;
 	#else
