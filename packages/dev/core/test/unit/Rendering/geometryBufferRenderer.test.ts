@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { BakedVertexAnimationManager } from "core/BakedVertexAnimation/bakedVertexAnimationManager";
 import { Bone } from "core/Bones/bone";
 import { Skeleton } from "core/Bones/skeleton";
-import { VertexBuffer } from "core/Buffers/buffer";
+import { Buffer, VertexBuffer } from "core/Buffers/buffer";
+import "core/Buffers/buffer.align";
+import { DataBuffer } from "core/Buffers/dataBuffer";
 import "core/Engines/Extensions/engine.multiRender";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Constants } from "core/Engines/constants";
@@ -538,8 +540,8 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
     }
 
     // The glossiness sources of the effect isReady builds: the automatic micro-surface, and the micro-surface texture's UV set.
-    async function getSourcesAsync(renderer: GeometryBufferRenderer, subMesh: SubMesh) {
-        await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+    async function getSourcesAsync(renderer: GeometryBufferRenderer, subMesh: SubMesh, useInstances = false) {
+        await vi.waitFor(() => expect(renderer.isReady(subMesh, useInstances)).toBe(true));
         const defines = subMesh.effect!.defines.split("\n");
         return {
             automatic: defines.includes("#define MICROSURFACEAUTOMATIC"),
@@ -583,6 +585,59 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
             engine.getCaps().maxVertexAttribs = fitting.attributes.length;
             expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV3", attributes: fitting.attributes });
             expect(bindsMicroSurfaceTexture()).toBe(true);
+        });
+    });
+
+    it("leaves out a texture whose UV set doesn't fit within WebGPU's vertex buffers, as its render pipelines group the attributes", async () => {
+        await withMicroSurfaceAsync(async ({ engine, renderer, subMesh }) => {
+            // The box has its positions, normals, first and third UV sets in buffers of their own, and its instances bring the
+            // current and previous world matrices, each from a buffer of its own: six vertex buffers.
+            renderer.enableVelocity = true;
+            const mesh = subMesh.getRenderingMesh();
+            const limits = { maxVertexBuffers: 6, maxVertexBufferArrayStride: 2048 };
+            const isWebGPU = vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
+            Object.defineProperty(engine, "currentLimits", { value: limits, configurable: true });
+            // Each data buffer stands for a GPU buffer of its own.
+            vi.spyOn(DataBuffer.prototype, "underlyingResource", "get").mockImplementation(function (this: DataBuffer) {
+                return this;
+            });
+
+            const fitting = await getSourcesAsync(renderer, subMesh, true);
+            expect(fitting.map).toBe("UV3");
+            // The third UV set follows the first, ahead of the instances' attributes.
+            expect(fitting.attributes.slice(0, 4)).toEqual([VertexBuffer.PositionKind, VertexBuffer.NormalKind, VertexBuffer.UVKind, VertexBuffer.UV3Kind]);
+            expect(fitting.attributes).toContain("previousWorld3");
+
+            // One vertex buffer less: the third UV set doesn't fit any more, though the vertex attributes have room for it.
+            limits.maxVertexBuffers = 5;
+            expect(fitting.attributes.length).toBeLessThan(engine.getCaps().maxVertexAttribs);
+            const full = await getSourcesAsync(renderer, subMesh, true);
+            expect(full.map).toBeNull();
+            expect(full.attributes).toEqual(fitting.attributes.filter((attribute) => attribute !== VertexBuffer.UV3Kind));
+
+            // With the first and third UV sets interleaved in one buffer, WebGPU reads them with one vertex buffer, and the third
+            // fits again.
+            const uvs = mesh.getVerticesData(VertexBuffer.UVKind)!;
+            const interleaved = new Float32Array(uvs.length * 2);
+            for (let index = 0; index < uvs.length; index += 2) {
+                interleaved.set([uvs[index], uvs[index + 1], uvs[index], uvs[index + 1]], index * 2);
+            }
+            const buffer = new Buffer(engine, interleaved, false, 4);
+            mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.UVKind, 0, 2));
+            mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.UV3Kind, 2, 2));
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: "UV3", attributes: fitting.attributes });
+
+            // Back in buffers of their own, it doesn't.
+            mesh.setVerticesData(VertexBuffer.UVKind, uvs);
+            mesh.setVerticesData(VertexBuffer.UV3Kind, uvs);
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: null, attributes: full.attributes });
+
+            // Without the instances' buffers, it fits.
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ map: "UV3" });
+
+            // WebGL has no limit on vertex buffers.
+            isWebGPU.mockReturnValue(false);
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: "UV3", attributes: fitting.attributes });
         });
     });
 
