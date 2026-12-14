@@ -807,6 +807,38 @@ export function AreLightsReady(scene: Scene, mesh: AbstractMesh, maxSimultaneous
 }
 
 /**
+ * @internal
+ * Removes a light slot from the defines: the shader then has no code for the slot, and no light is bound in it.
+ * @param defines the defines to update
+ * @param lightIndex the index of the light slot
+ */
+export function _ResetLightSlotDefines(defines: any, lightIndex: number): void {
+    defines["LIGHT" + lightIndex] = false;
+    defines["HEMILIGHT" + lightIndex] = false;
+    defines["POINTLIGHT" + lightIndex] = false;
+    defines["DIRLIGHT" + lightIndex] = false;
+    defines["SPOTLIGHT" + lightIndex] = false;
+    defines["AREALIGHT" + lightIndex] = false;
+    defines["CLUSTLIGHT" + lightIndex] = false;
+    defines["SHADOW" + lightIndex] = false;
+    defines["SHADOWCSM" + lightIndex] = false;
+    defines["SHADOWCSMDEBUG" + lightIndex] = false;
+    defines["SHADOWCSMNUM_CASCADES" + lightIndex] = false;
+    defines["SHADOWCSMUSESHADOWMAXZ" + lightIndex] = false;
+    defines["SHADOWCSMNOBLEND" + lightIndex] = false;
+    defines["SHADOWCSM_RIGHTHANDED" + lightIndex] = false;
+    defines["SHADOWCSMUBO" + lightIndex] = false;
+    defines["SHADOWPCF" + lightIndex] = false;
+    defines["SHADOWPCSS" + lightIndex] = false;
+    defines["SHADOWPOISSON" + lightIndex] = false;
+    defines["SHADOWESM" + lightIndex] = false;
+    defines["SHADOWCLOSEESM" + lightIndex] = false;
+    defines["SHADOWCUBE" + lightIndex] = false;
+    defines["SHADOWLOWQUALITY" + lightIndex] = false;
+    defines["SHADOWMEDIUMQUALITY" + lightIndex] = false;
+}
+
+/**
  * Prepares the defines related to the light information passed in parameter
  * @param scene The scene we are intending to draw
  * @param mesh The mesh the effect is compiling for
@@ -862,29 +894,7 @@ export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, define
 
     for (let index = lightIndex; index < maxLightCount; index++) {
         if (defines["LIGHT" + index] !== undefined) {
-            defines["LIGHT" + index] = false;
-            defines["HEMILIGHT" + index] = false;
-            defines["POINTLIGHT" + index] = false;
-            defines["DIRLIGHT" + index] = false;
-            defines["SPOTLIGHT" + index] = false;
-            defines["AREALIGHT" + index] = false;
-            defines["CLUSTLIGHT" + index] = false;
-            defines["SHADOW" + index] = false;
-            defines["SHADOWCSM" + index] = false;
-            defines["SHADOWCSMDEBUG" + index] = false;
-            defines["SHADOWCSMNUM_CASCADES" + index] = false;
-            defines["SHADOWCSMUSESHADOWMAXZ" + index] = false;
-            defines["SHADOWCSMNOBLEND" + index] = false;
-            defines["SHADOWCSM_RIGHTHANDED" + index] = false;
-            defines["SHADOWCSMUBO" + index] = false;
-            defines["SHADOWPCF" + index] = false;
-            defines["SHADOWPCSS" + index] = false;
-            defines["SHADOWPOISSON" + index] = false;
-            defines["SHADOWESM" + index] = false;
-            defines["SHADOWCLOSEESM" + index] = false;
-            defines["SHADOWCUBE" + index] = false;
-            defines["SHADOWLOWQUALITY" + index] = false;
-            defines["SHADOWMEDIUMQUALITY" + index] = false;
+            _ResetLightSlotDefines(defines, index);
         }
     }
     defines["LIGHTCOUNT"] = lightIndex;

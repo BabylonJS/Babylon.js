@@ -687,53 +687,128 @@ describe("Area light LTC textures", () => {
             }
         );
 
-        it.each(["specular", "pbr"] as const)(
-            "doesn't draw with an effect whose area light slot a light assigned to the block without building again leaves unbound, and draws once built (%s output)",
-            async (lighting) => {
-                readyRawTexturesOnUpdate();
-                // The point light takes light slot 0 and the area light slot 1 of the automatic-light effect.
+        /**
+         * Preprocesses the fragment code of an effect with its defines, as the engine does before it compiles the code.
+         * @param effect the effect
+         * @returns the code the engine compiles
+         */
+        const preprocessFragmentCode = (effect: Effect) => {
+            const options = {
+                defines: effect.defines.split("\n").filter((line) => line.length > 0),
+                indexParameters: {},
+                isFragment: true,
+                shouldUseHighPrecisionShader: true,
+                supportsUniformBuffers: true,
+                shadersRepository: "",
+                includesShadersStore: ShaderStore.IncludesShadersStore,
+                processor: null,
+                version: "300",
+                platformName: "WEBGL2",
+                processingContext: null,
+                isNDCHalfZRange: false,
+                useReverseDepthBuffer: false,
+            } as unknown as _IProcessingOptions;
+            let code = "";
+            PreProcess(effect._fragmentSourceCode, options, (processed) => (code = processed), engine);
+            expect(code.length).toBeGreaterThan(0);
+            return code;
+        };
+
+        it.each([
+            { slotLight: "area light", lighting: "specular" },
+            { slotLight: "area light", lighting: "pbr" },
+            { slotLight: "clustered light container", lighting: "specular" },
+            { slotLight: "clustered light container", lighting: "pbr" },
+        ] as const)(
+            "doesn't draw with the kept effect whose $slotLight slot a light assigned to the block without building again leaves unbound, and leaves the slot out of the replacement ($lighting output)",
+            async ({ slotLight, lighting }) => {
+                // The point light takes light slot 0 of the automatic-light effect, and the area light or the container slot 1.
                 const automaticPointLight = new PointLight("automatic point", new Vector3(0, 1, 0), scene);
                 automaticPointLight.renderPriority = 1;
-                new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+                // The define of the slot of the light, the define the light sets for any slot it is in, and the code that depends on it
+                let slotDefine: string;
+                let aggregateDefine: RegExp;
+                let aggregateCode: RegExp;
+                if (slotLight === "area light") {
+                    readyRawTexturesOnUpdate();
+                    new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+                    slotDefine = "AREALIGHT1";
+                    aggregateDefine = /#define AREALIGHTUSED\n/;
+                    // The LTC textures
+                    aggregateCode = /\bareaLightsLTC1Sampler\b/;
+                } else {
+                    // As in the test of the light cap with a clustered light container, which NullEngine supports once it reports the caps.
+                    Object.assign(engine.getCaps(), { texelFetch: true, colorBufferFloat: true, blendFloat: true, shaderFloatPrecision: 24 });
+                    vi.spyOn(engine, "version", "get").mockReturnValue(2);
+                    const container = new ClusteredLightContainer("cluster", [new PointLight("clustered", new Vector3(0, -1, 0), scene)], scene);
+                    // NullEngine never readies the container's proxy mesh: take the container as ready.
+                    vi.spyOn(container, "_isReady").mockReturnValue(true);
+                    slotDefine = "CLUSTLIGHT1";
+                    aggregateDefine = /#define CLUSTLIGHT_SLICES [1-9]/;
+                    // The size of the slice ranges of the container, in its uniforms
+                    aggregateCode = /\bCLUSTLIGHT_SLICES\b/;
+                }
                 const material = await createLitNodeMaterialAsync({ lighting });
                 const plane = CreatePlane("plane", {}, scene);
                 plane.material = material;
-                resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+                if (slotLight === "area light") {
+                    resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+                }
                 await waitForAsync(() => {
                     scene.incrementRenderId();
                     return isReady(material, plane);
                 }, "the material is ready with the automatic-light effect");
-                expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT1\n");
+                const automaticLightEffect = plane.subMeshes[0].effect!;
+                expect(automaticLightEffect.defines).toContain("#define POINTLIGHT0\n");
+                expect(automaticLightEffect.defines).toContain(`#define ${slotDefine}\n`);
+                expect(automaticLightEffect.defines).toMatch(aggregateDefine);
+                const automaticLightCode = preprocessFragmentCode(automaticLightEffect);
+                expect(automaticLightCode).toMatch(/\bvLightData1\b/);
+                expect(automaticLightCode).toMatch(aggregateCode);
 
-                // Until the material is built again, the block binds the light assigned to it in its slot 0 only. The defines prepared
-                // for the point light keep the area light slot 1 of the automatic lights, which samples the LTC textures that nothing
-                // binds now, so the material doesn't draw with that effect.
+                // Until the material is built again, the block binds the light assigned to it in its slot 0 only. Shader hot swapping
+                // keeps the automatic-light effect while its replacement compiles, but nothing binds the light of its slot 1 now.
                 const block = material.getBlockByName("lighting") as LightBlock | PBRMetallicRoughnessBlock;
                 const pointLight = new PointLight("point", new Vector3(0, 1, 0), scene);
                 pointLight.excludedMeshes.push(plane);
+                const heldEffects = holdEffectsOtherThan(automaticLightEffect);
                 block.light = pointLight;
-                // A light change marks the light defines dirty, so the material prepares an effect for them.
+                // Assigning the light doesn't mark the light defines dirty: mark them, so the material prepares an effect for them.
                 scene.markAllMaterialsAsDirty(Constants.MATERIAL_LightDirtyFlag);
-                await waitForAsync(() => {
-                    scene.incrementRenderId();
-                    isReady(material, plane);
-                    return !!plane.subMeshes[0].effect?.isReady() && plane.subMeshes[0].effect.defines.includes("#define POINTLIGHT0\n");
-                }, "the effect for the dirty defines is compiled");
-                expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT1\n");
                 for (let check = 0; check < 5; check++) {
                     scene.incrementRenderId();
                     expect(isReady(material, plane)).toBe(false);
+                    expect(plane.subMeshes[0].effect).toBe(automaticLightEffect);
                 }
 
-                // Once built, the effect for the point light has no area light slot, and is ready.
-                const built = new Promise<void>((resolve) => material.onBuildObservable.addOnce(() => resolve()));
-                material.build();
-                await built;
+                // Without building again, the replacement has only the slot the block binds, so neither the code of slot 1 nor the code
+                // that depends on the defines its light set, and it is ready.
+                heldEffects.mockRestore();
                 await waitForAsync(() => {
                     scene.incrementRenderId();
-                    return isReady(material, plane) && !!plane.subMeshes[0].effect?.defines.includes("#define POINTLIGHT0\n");
-                }, "the material is ready with the point light effect");
-                expect(plane.subMeshes[0].effect!.defines).not.toContain("#define AREALIGHT1\n");
+                    return isReady(material, plane);
+                }, "the material is ready with the bound-light effect");
+                const boundLightEffect = plane.subMeshes[0].effect!;
+                expect(boundLightEffect).not.toBe(automaticLightEffect);
+                expect(boundLightEffect.defines).toContain("#define POINTLIGHT0\n");
+                expect(boundLightEffect.defines).not.toContain("#define LIGHT1\n");
+                expect(boundLightEffect.defines).not.toContain(`#define ${slotDefine}\n`);
+                expect(boundLightEffect.defines).not.toMatch(aggregateDefine);
+                const boundLightCode = preprocessFragmentCode(boundLightEffect);
+                expect(boundLightCode).toMatch(/\bvLightData0\b/);
+                expect(boundLightCode).not.toMatch(/\bvLightData1\b/);
+                expect(boundLightCode).not.toMatch(aggregateCode);
+
+                // Without the light assigned to the block, the automatic lights take both slots again.
+                block.light = null;
+                scene.markAllMaterialsAsDirty(Constants.MATERIAL_LightDirtyFlag);
+                await waitForAsync(() => {
+                    scene.incrementRenderId();
+                    return isReady(material, plane) && plane.subMeshes[0].effect !== boundLightEffect;
+                }, "the material is ready with the automatic-light effect again");
+                expect(plane.subMeshes[0].effect!.defines).toContain(`#define ${slotDefine}\n`);
+                expect(plane.subMeshes[0].effect!.defines).toMatch(aggregateDefine);
+                expect(preprocessFragmentCode(plane.subMeshes[0].effect!)).toMatch(aggregateCode);
             }
         );
 
