@@ -2,11 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
+import { PreProcess } from "core/Engines/Processors/shaderProcessor";
 import { DirectionalLight } from "core/Lights/directionalLight";
 import { HemisphericLight } from "core/Lights/hemisphericLight";
 import { Light } from "core/Lights/light";
+import { PointLight } from "core/Lights/pointLight";
 import { type Effect } from "core/Materials/effect";
 import { type Material } from "core/Materials/material";
+import { type MaterialDefines } from "core/Materials/materialDefines";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
@@ -15,6 +19,7 @@ import { type IColor3Like } from "core/Maths/math.like";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Scene } from "core/scene";
+import { lightFragmentDeclaration } from "core/Shaders/ShadersInclude/lightFragmentDeclaration";
 
 // PBRMaterial and OpenPBR bind punctual lights with their specular data whatever their specular color, as they read the light's
 // radius from it, and StandardMaterial without it under a black specular light, so the binds of a light can alternate between the
@@ -167,5 +172,68 @@ describe("Light uniform buffer updates", () => {
             light._bindLight(0, scene, effect, useSpecular);
         }
         expect(update).toHaveBeenCalledTimes(4);
+    });
+});
+
+// Without uniform buffers (WebGL1), the light's specular data is a uniform of the effect only when its fragment shader declares one.
+describe("Light specular data without uniform buffers", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    // Returns how the light declaration of a fragment shader without uniform buffers declares light 0's specular data, under the given defines.
+    const declareSpecularData = (defines: string) => {
+        const options = {
+            defines: defines.split("\n"),
+            indexParameters: {},
+            isFragment: true,
+            shouldUseHighPrecisionShader: true,
+            supportsUniformBuffers: false,
+            shadersRepository: "",
+            includesShadersStore: {},
+            processor: null,
+            version: "100",
+            platformName: "WEBGL1",
+            processingContext: null,
+            isNDCHalfZRange: false,
+            useReverseDepthBuffer: false,
+        } as unknown as _IProcessingOptions;
+        let code = "";
+        PreProcess(lightFragmentDeclaration.shader.replace(/\{X\}/g, "0"), options, (processed) => (code = processed), engine);
+        return code.match(/^.*\bvLightSpecular0\b.*$/m)?.[0].trim();
+    };
+
+    it.each([
+        // PBRMaterial reads the light's radius from it with or without SPECULARTERM.
+        ["PBRMaterial", () => new PBRMaterial("pbr", scene), "uniform vec4 vLightSpecular0;"],
+        // The positive control: StandardMaterial reads it only with SPECULARTERM.
+        ["StandardMaterial", () => new StandardMaterial("standard", scene), "vec4 vLightSpecular0=vec4(0.);"],
+    ] as const)("declares the specular data of a black specular light for %s", async (_, createMaterial, declaration) => {
+        const light = new PointLight("light", new Vector3(0, 1, 0), scene);
+        light.specular = new Color3(0, 0, 0);
+        const mesh = CreateBox("box", {}, scene);
+        const material = createMaterial();
+        mesh.material = material;
+        const subMesh = mesh.subMeshes[0];
+        await vi.waitFor(() => expect(material.isReadyForSubMesh(mesh, subMesh)).toBe(true));
+        const defines = subMesh.materialDefines as MaterialDefines;
+        expect(defines["LIGHT0"]).toBe(true);
+        expect(defines["SPECULARTERM"]).toBe(false);
+        expect(declareSpecularData(defines.toString())).toBe(declaration);
+    });
+
+    // The node PBR block sets PBR, and OpenPBR's fragment shader OPENPBR_FRAGMENT_SHADER.
+    it.each(["PBR", "OPENPBR_FRAGMENT_SHADER"])("declares the specular data without SPECULARTERM under %s", (define) => {
+        expect(declareSpecularData(`#define LIGHT0\n#define ${define}`)).toBe("uniform vec4 vLightSpecular0;");
+        expect(declareSpecularData("#define LIGHT0")).toBe("vec4 vLightSpecular0=vec4(0.);");
     });
 });
