@@ -808,8 +808,8 @@ export class GeometryBufferRenderer {
     /**
      * Tells which of the glossiness sources of a PBRMaterial's reflectivity texture, other than its alpha, the G buffer reproduces:
      * those the material uses while specular textures are enabled, as far as the geometry pass can sample them where the material
-     * does. It doesn't displace texture coordinates as the material's parallax does, and only has the first two UV sets, so it
-     * leaves out the sources it would sample elsewhere, keeping the micro-surface alone under parallax.
+     * does. It doesn't displace texture coordinates as the material's parallax does, so it keeps the micro-surface alone under
+     * parallax, and it leaves out a source whose UV set the mesh doesn't have.
      * @param material the PBRMaterial, with a reflectivity texture
      * @param mesh the mesh rendered
      * @returns whether it reproduces the automatic micro-surface, and the micro-surface texture
@@ -832,9 +832,11 @@ export class GeometryBufferRenderer {
         if (parallax) {
             return NoMicroSurfaceSources;
         }
-        // The automatic micro-surface derives from the reflectivity texture's color, so needs its coordinates too
-        const automatic = material.useAutoMicroSurfaceFromReflectivityMap && HasGeometryPassUV(material.reflectivityTexture, mesh);
-        const map = HasGeometryPassUV(material.microSurfaceTexture, mesh);
+        // The automatic micro-surface derives from the reflectivity texture's color as the geometry pass samples it, with the first
+        // two UV sets only, as all the textures it writes. The micro-surface texture, which only the glossiness reads, brings any of
+        // the material's UV sets.
+        const automatic = material.useAutoMicroSurfaceFromReflectivityMap && HasUVSet(material.reflectivityTexture, mesh, 2);
+        const map = HasUVSet(material.microSurfaceTexture, mesh, UVKinds.length);
         return MicroSurfaceSources[(automatic ? 1 : 0) + (map ? 2 : 0)];
     }
 
@@ -1018,8 +1020,13 @@ export class GeometryBufferRenderer {
                                 defines.push("#define MICROSURFACEAUTOMATIC");
                             }
                             if (microSurfaceSources.map) {
+                                const coordinatesIndex = material.microSurfaceTexture.coordinatesIndex;
                                 defines.push("#define MICROSURFACEMAP");
-                                defines.push(`#define MICROSURFACEMAP_UV${material.microSurfaceTexture.coordinatesIndex + 1}`);
+                                defines.push(`#define MICROSURFACEMAP_UV${coordinatesIndex + 1}`);
+                                // The first two UV sets come with NEED_UV; the texture brings a later one
+                                if (coordinatesIndex > 1) {
+                                    attribs.push(UVKinds[coordinatesIndex]);
+                                }
                             }
                             needUv = true;
                         } else if (material.reflectivityColor) {
@@ -1987,18 +1994,18 @@ export class GeometryBufferRenderer {
     }
 }
 
+// The UV sets of a mesh, by the coordinates index of a texture
+const UVKinds = [VertexBuffer.UVKind, VertexBuffer.UV2Kind, VertexBuffer.UV3Kind, VertexBuffer.UV4Kind, VertexBuffer.UV5Kind, VertexBuffer.UV6Kind];
+
 /**
- * Tells whether the geometry pass has the texture coordinates of a texture: it only has the first two UV sets, when the mesh has them.
+ * Tells whether a texture is on one of the first count UV sets, and the mesh has that set.
  * @param texture the texture, if any
  * @param mesh the mesh rendered
- * @returns whether the texture has its coordinates in the geometry pass
+ * @param count the number of UV sets the texture can be on
+ * @returns whether the texture has its coordinates
  */
-function HasGeometryPassUV(texture: Nullable<BaseTexture>, mesh: AbstractMesh): boolean {
-    return (
-        !!texture &&
-        ((texture.coordinatesIndex === 0 && mesh.isVerticesDataPresent(VertexBuffer.UVKind)) ||
-            (texture.coordinatesIndex === 1 && mesh.isVerticesDataPresent(VertexBuffer.UV2Kind)))
-    );
+function HasUVSet(texture: Nullable<BaseTexture>, mesh: AbstractMesh, count: number): boolean {
+    return !!texture && texture.coordinatesIndex < count && mesh.isVerticesDataPresent(UVKinds[texture.coordinatesIndex]);
 }
 
 // The results of GeometryBufferRenderer._getMicroSurfaceSources, shared rather than allocated on each call

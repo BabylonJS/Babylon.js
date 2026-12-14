@@ -5,8 +5,25 @@ import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 // How long each case may take to compile its shaders and load its textures before the test fails.
 const ReadyTimeoutMs = 20000;
 
-/** Material properties to set, with colors as linear RGB arrays and textures as the RGBA bytes of a single texel, on a UV set. */
-type MaterialProperties = Record<string, boolean | number | [number, number, number] | { texel: [number, number, number, number]; coordinatesIndex?: number }>;
+/** The RGBA bytes of a texel. */
+type Texel = [number, number, number, number];
+
+/**
+ * A texture of a single texel, or of two side by side, sampled without filtering, on a UV set, and offset along u.
+ */
+interface ITextureProperties {
+    /** The texel, or the left one when there are two. */
+    texel: Texel;
+    /** The right texel, if there are two. */
+    rightTexel?: Texel;
+    /** The UV set, the first one by default. */
+    coordinatesIndex?: number;
+    /** The offset along u, applied by the texture matrix. */
+    uOffset?: number;
+}
+
+/** Material properties to set, with colors as linear RGB arrays. */
+type MaterialProperties = Record<string, boolean | number | [number, number, number] | ITextureProperties>;
 
 /**
  * A material to render to the geometry buffer.
@@ -20,8 +37,10 @@ interface IReflectivityCase {
     properties: MaterialProperties;
     /** Whether to render with specular textures disabled (MaterialFlags.SpecularTextureEnabled). */
     specularTexturesDisabled?: boolean;
-    /** Whether the sphere has a third UV set, a copy of its first one. */
-    uv3?: boolean;
+    /** Coordinates to give every vertex of the sphere in its first UV set, instead of its own. */
+    uv?: [number, number];
+    /** Coordinates to give every vertex of the sphere in a third UV set, which it doesn't have otherwise. */
+    uv3?: [number, number];
 }
 
 /**
@@ -70,8 +89,14 @@ async function renderReflectivityAsync(page: Page, errors: string[], reflectivit
                     camera.setTarget(BABYLON.Vector3.Zero());
                     new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, -1), scene);
                     const sphere = BABYLON.MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
-                    if (reflectivityCase.uv3) {
-                        sphere.setVerticesData(BABYLON.VertexBuffer.UV3Kind, sphere.getVerticesData(BABYLON.VertexBuffer.UVKind)!);
+                    const vertexCount = sphere.getTotalVertices();
+                    for (const [kind, uv] of [
+                        [BABYLON.VertexBuffer.UVKind, reflectivityCase.uv],
+                        [BABYLON.VertexBuffer.UV3Kind, reflectivityCase.uv3],
+                    ] as const) {
+                        if (uv) {
+                            sphere.setVerticesData(kind, Array.from({ length: vertexCount }, () => uv).flat());
+                        }
                     }
                     const material = new BABYLON[reflectivityCase.materialClass]("material", scene);
                     const target = material as unknown as Record<string, unknown>;
@@ -79,8 +104,18 @@ async function renderReflectivityAsync(page: Page, errors: string[], reflectivit
                         if (Array.isArray(value)) {
                             target[property] = BABYLON.Color3.FromArray(value);
                         } else if (typeof value === "object") {
-                            const texture = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array(value.texel), 1, 1, scene);
+                            const texels = value.rightTexel ? [...value.texel, ...value.rightTexel] : value.texel;
+                            const texture = BABYLON.RawTexture.CreateRGBATexture(
+                                new Uint8Array(texels),
+                                texels.length / 4,
+                                1,
+                                scene,
+                                false,
+                                false,
+                                BABYLON.Texture.NEAREST_SAMPLINGMODE
+                            );
                             texture.coordinatesIndex = value.coordinatesIndex ?? 0;
+                            texture.uOffset = value.uOffset ?? 0;
                             target[property] = texture;
                         } else {
                             target[property] = value;
@@ -147,14 +182,18 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
         // Alpha holds the glossiness, as SSR reads it, and rgb the specular color in linear space. The texel's color is
         // 128, 102, 77 in gamma space, which textures are in by default.
         const linear = (value: number) => Math.pow(value / 255, 2.2) * 255;
-        const texel: [number, number, number, number] = [128, 102, 77, 128];
+        const texel: Texel = [128, 102, 77, 128];
         // PBRMaterial's automatic micro-surface (computeDefaultMicroSurface): from the luminance of the texture's color in linear
         // space, times its reflectivity color.
         const automaticGlossiness = (reflectivityColor: number) =>
             (Math.sqrt(reflectivityColor * (0.2126 * linear(texel[0]) + 0.7152 * linear(texel[1]) + 0.0722 * linear(texel[2]))) / Math.sqrt(255)) * 0.95;
         // Micro-surface textures, read from their red channel.
-        const lowMicroSurface: [number, number, number, number] = [64, 0, 0, 255];
-        const highMicroSurface: [number, number, number, number] = [191, 0, 0, 255];
+        const lowMicroSurface: Texel = [64, 0, 0, 255];
+        const highMicroSurface: Texel = [191, 0, 0, 255];
+        // A micro-surface texture whose halves differ. Set to (0.25, 0.5), the sphere's first UV set reads the low half, and a
+        // third UV set set to (0.75, 0.5) reads the high half.
+        const lowHighMicroSurface: ITextureProperties = { texel: lowMicroSurface, rightTexel: highMicroSurface };
+        const uvSets = { uv: [0.25, 0.5], uv3: [0.75, 0.5] } satisfies Partial<IReflectivityCase>;
         const cases: [IReflectivityCase, number][] = [
             [{ name: "PBRMaterial", materialClass: "PBRMaterial", properties: { reflectivityColor: [0.5, 0.4, 0.3], microSurface: 0.6 } }, 0.6],
             [{ name: "PBRSpecularGlossinessMaterial", materialClass: "PBRSpecularGlossinessMaterial", properties: { specularColor: [0.5, 0.4, 0.3], glossiness: 0.4 } }, 0.4],
@@ -224,24 +263,54 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                 },
                 0.6,
             ],
-            // The geometry pass only has the first two UV sets: it leaves out a micro-surface texture on another one, rather than
-            // sampling it without coordinates.
+            // The micro-surface texture is sampled with its own UV set, as in the material, here the first one, reading the low half,
+            [
+                {
+                    name: "PBRMaterial with a micro-surface texture on the first UV set",
+                    materialClass: "PBRMaterial",
+                    properties: { reflectivityTexture: { texel }, microSurface: 0.6, microSurfaceTexture: lowHighMicroSurface },
+                    ...uvSets,
+                },
+                0.6 * (64 / 255),
+            ],
+            // or the third one, reading the high half,
             [
                 {
                     name: "PBRMaterial with a micro-surface texture on the third UV set",
                     materialClass: "PBRMaterial",
-                    properties: { reflectivityTexture: { texel }, microSurface: 0.6, microSurfaceTexture: { texel: lowMicroSurface, coordinatesIndex: 2 } },
-                    uv3: true,
+                    properties: { reflectivityTexture: { texel }, microSurface: 0.6, microSurfaceTexture: { ...lowHighMicroSurface, coordinatesIndex: 2 } },
+                    ...uvSets,
+                },
+                0.6 * (191 / 255),
+            ],
+            // transformed by the texture's matrix, which offsets the coordinates back to the low half.
+            [
+                {
+                    name: "PBRMaterial with an offset micro-surface texture on the third UV set",
+                    materialClass: "PBRMaterial",
+                    properties: { reflectivityTexture: { texel }, microSurface: 0.6, microSurfaceTexture: { ...lowHighMicroSurface, coordinatesIndex: 2, uOffset: -0.5 } },
+                    ...uvSets,
+                },
+                0.6 * (64 / 255),
+            ],
+            // On a mesh without that UV set, the texture has no coordinates, and the geometry pass leaves it out.
+            [
+                {
+                    name: "PBRMaterial with a micro-surface texture on a third UV set the mesh doesn't have",
+                    materialClass: "PBRMaterial",
+                    properties: { reflectivityTexture: { texel }, microSurface: 0.6, microSurfaceTexture: { ...lowHighMicroSurface, coordinatesIndex: 2 } },
+                    uv: uvSets.uv,
                 },
                 0.6,
             ],
-            // Nor does it derive the glossiness from the color of a reflectivity texture on another UV set.
+            // The geometry pass samples the reflectivity texture with the first two UV sets only, so doesn't derive the glossiness
+            // from its color on another one.
             [
                 {
                     name: "PBRMaterial with the glossiness derived from a reflectivity texture's color on the third UV set",
                     materialClass: "PBRMaterial",
                     properties: { reflectivityTexture: { texel, coordinatesIndex: 2 }, microSurface: 0.6, useAutoMicroSurfaceFromReflectivityMap: true },
-                    uv3: true,
+                    ...uvSets,
                 },
                 0.6,
             ],
@@ -344,7 +413,7 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
     test(`The geometry buffer reads a gamma albedo texture of the metallic workflow in linear space (${engineName})`, async ({ page }) => {
         const errors = await preparePageAsync(page, engineName);
         // A full metal reflects its albedo, read from a texture in gamma space, which textures are in by default.
-        const texel: [number, number, number, number] = [200, 100, 50, 255];
+        const texel: Texel = [200, 100, 50, 255];
         const reflectivity = await renderReflectivityAsync(page, errors, {
             name: "gamma albedo texture",
             materialClass: "PBRMaterial",

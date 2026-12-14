@@ -95,6 +95,20 @@ attribute vec3 position;
 	#ifdef UV2
 	attribute vec2 uv2;
 	#endif
+
+	// The micro-surface texture brings its UV set when it is a later one, which only it reads
+	#ifdef MICROSURFACEMAP_UV3
+	attribute vec2 uv3;
+	#endif
+	#ifdef MICROSURFACEMAP_UV4
+	attribute vec2 uv4;
+	#endif
+	#ifdef MICROSURFACEMAP_UV5
+	attribute vec2 uv5;
+	#endif
+	#ifdef MICROSURFACEMAP_UV6
+	attribute vec2 uv6;
+	#endif
 #endif
 
 #ifdef BUMP
@@ -276,6 +290,18 @@ void main(void)
 			#ifdef TRANSMISSION_WEIGHT_UV2
 			vTransmissionWeightUV = vec2(transmissionWeightMatrix * vec4(uv2Updated, 1.0, 0.0));
 			#endif
+		#endif
+		#ifdef MICROSURFACEMAP_UV3
+		vMicroSurfaceUV = vec2(microSurfaceMatrix * vec4(uv3, 1.0, 0.0));
+		#endif
+		#ifdef MICROSURFACEMAP_UV4
+		vMicroSurfaceUV = vec2(microSurfaceMatrix * vec4(uv4, 1.0, 0.0));
+		#endif
+		#ifdef MICROSURFACEMAP_UV5
+		vMicroSurfaceUV = vec2(microSurfaceMatrix * vec4(uv5, 1.0, 0.0));
+		#endif
+		#ifdef MICROSURFACEMAP_UV6
+		vMicroSurfaceUV = vec2(microSurfaceMatrix * vec4(uv6, 1.0, 0.0));
 		#endif
 	#endif
 

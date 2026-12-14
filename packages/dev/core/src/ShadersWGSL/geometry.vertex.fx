@@ -93,6 +93,20 @@ attribute position : vec3<f32>;
 	#ifdef UV2
 	attribute uv2: vec2f;
 	#endif
+
+	// The micro-surface texture brings its UV set when it is a later one, which only it reads
+	#ifdef MICROSURFACEMAP_UV3
+	attribute uv3: vec2f;
+	#endif
+	#ifdef MICROSURFACEMAP_UV4
+	attribute uv4: vec2f;
+	#endif
+	#ifdef MICROSURFACEMAP_UV5
+	attribute uv5: vec2f;
+	#endif
+	#ifdef MICROSURFACEMAP_UV6
+	attribute uv6: vec2f;
+	#endif
 #endif
 
 #ifdef BUMP
@@ -282,6 +296,18 @@ fn main(input : VertexInputs) -> FragmentInputs {
 			#ifdef TRANSMISSION_WEIGHT_UV2
 			vertexOutputs.vTransmissionWeightUV = (uniforms.transmissionWeightMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;
 			#endif
+		#endif
+		#ifdef MICROSURFACEMAP_UV3
+		vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(vertexInputs.uv3, 1.0, 0.0)).xy;
+		#endif
+		#ifdef MICROSURFACEMAP_UV4
+		vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(vertexInputs.uv4, 1.0, 0.0)).xy;
+		#endif
+		#ifdef MICROSURFACEMAP_UV5
+		vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(vertexInputs.uv5, 1.0, 0.0)).xy;
+		#endif
+		#ifdef MICROSURFACEMAP_UV6
+		vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(vertexInputs.uv6, 1.0, 0.0)).xy;
 		#endif
 	#endif
 
