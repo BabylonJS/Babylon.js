@@ -103,21 +103,15 @@ describe("Light uniform buffer updates", () => {
         }
     });
 
-    it.each([
-        ["OpenPBRMaterial and PBRMaterial", () => new PBRMaterial("pbr", scene), 1],
-        // The positive control: StandardMaterial binds a black specular light without its specular data, and each of the four
-        // switches transfers the light data again, as on master.
-        ["OpenPBRMaterial and StandardMaterial", () => new StandardMaterial("standard", scene), 5],
-    ] as const)("transfers an unchanged light again only on a switch to or from a draw without its specular data, alternating %s", async (_, createOtherMaterial, transfers) => {
-        const { light } = createLight(true, hemisphericLight());
-        // StandardMaterial drops SPECULARTERM under a black specular light, as PBRMaterial does.
-        light.specular = new Color3(0, 0, 0);
-        const bindLight = vi.spyOn(light, "_bindLight");
-        const transferToEffect = vi.spyOn(light, "transferToEffect");
+    /**
+     * Creates a box for each material and waits for their shaders.
+     * @param materials the materials
+     * @returns a function that draws the box of a material, as a render does
+     */
+    const createDraws = async (materials: Material[]) => {
         const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
         scene.activeCamera = camera;
         scene.updateTransformMatrix(true);
-        const materials: Material[] = [new OpenPBRMaterial("openpbr", scene), createOtherMaterial()];
         const meshes = materials.map((material) => {
             const mesh = CreateBox(material.name, {}, scene);
             mesh.material = material;
@@ -129,17 +123,57 @@ describe("Light uniform buffer updates", () => {
                 expect(mesh.material!.isReadyForSubMesh(mesh, mesh.subMeshes[0])).toBe(true);
             }
         });
+        return (material: number) => {
+            const mesh = meshes[material];
+            mesh.material!.bindForSubMesh(mesh.getWorldMatrix(), mesh, mesh.subMeshes[0]);
+        };
+    };
+
+    it.each([
+        ["OpenPBRMaterial and PBRMaterial", () => new PBRMaterial("pbr", scene), 1],
+        // The positive control: StandardMaterial binds a black specular light without its specular data, and each of the four
+        // switches transfers the light data again, as on master.
+        ["OpenPBRMaterial and StandardMaterial", () => new StandardMaterial("standard", scene), 5],
+    ] as const)("transfers an unchanged light again only on a switch to or from a draw without its specular data, alternating %s", async (_, createOtherMaterial, transfers) => {
+        const { light } = createLight(true, hemisphericLight());
+        // StandardMaterial drops SPECULARTERM under a black specular light, as PBRMaterial does.
+        light.specular = new Color3(0, 0, 0);
+        const bindLight = vi.spyOn(light, "_bindLight");
+        const transferToEffect = vi.spyOn(light, "transferToEffect");
+        const draw = await createDraws([new OpenPBRMaterial("openpbr", scene), createOtherMaterial()]);
         expect(transferToEffect).not.toHaveBeenCalled();
         // The draws of a render, alternating the two materials, as rendering groups or a sorted transparent pass do.
-        for (let draw = 0; draw < 5; draw++) {
-            const mesh = meshes[draw % 2];
-            mesh.material!.bindForSubMesh(mesh.getWorldMatrix(), mesh, mesh.subMeshes[0]);
+        for (let index = 0; index < 5; index++) {
+            draw(index % 2);
         }
         expect(bindLight).toHaveBeenCalledTimes(5);
         expect(transferToEffect).toHaveBeenCalledTimes(transfers);
     });
 
+    it("uploads a light's intensity changed between an OpenPBRMaterial draw and a PBRMaterial draw of a render", async () => {
+        const { light, lastUploaded } = createLight(true, hemisphericLight());
+        light.specular = new Color3(0, 0, 0);
+        const bindLight = vi.spyOn(light, "_bindLight");
+        const transferToEffect = vi.spyOn(light, "transferToEffect");
+        const draw = await createDraws([new OpenPBRMaterial("openpbr", scene), new PBRMaterial("pbr", scene)]);
+        draw(0);
+        expect(transferToEffect).toHaveBeenCalledTimes(1);
+        expect(lastUploaded("vLightDiffuse")).toEqual([1, 1, 1, Number.MAX_VALUE]);
+        // As a rendering group callback between an OpenPBR group and a PBR group, changing only the intensity.
+        light.intensity = 2;
+        draw(1);
+        expect(transferToEffect).toHaveBeenCalledTimes(2);
+        expect(lastUploaded("vLightDiffuse")).toEqual([2, 2, 2, Number.MAX_VALUE]);
+        // Setting the same intensity again keeps the data of the render.
+        light.intensity = 2;
+        draw(0);
+        draw(1);
+        expect(bindLight).toHaveBeenCalledTimes(4);
+        expect(transferToEffect).toHaveBeenCalledTimes(2);
+    });
+
     const lightChanges: [string, string, (light: Light) => void, (light: Light) => number[]][] = [
+        ["intensity", "vLightDiffuse", (light) => (light.intensity = 2), (light) => [2, 2, 2, light.range]],
         ["radius", "vLightSpecular", (light) => (light.radius = 0.5), (light) => [1, 1, 1, light.radius]],
         ["range", "vLightDiffuse", (light) => (light.range = 10), (light) => [1, 1, 1, light.range]],
         [
