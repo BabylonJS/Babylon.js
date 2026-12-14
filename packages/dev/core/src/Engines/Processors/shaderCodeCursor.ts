@@ -56,7 +56,7 @@ export class ShaderCodeCursor {
             // each other on its line
             if (continued) {
                 const first = this._lines.length;
-                this._pushStatements(line, inComment);
+                this._pushStatements(line, inComment, true);
                 for (let index = first; index < this._lines.length - 1; index++) {
                     this._goesOn.add(index);
                 }
@@ -68,7 +68,9 @@ export class ShaderCodeCursor {
             const isDirective = !startsInBlockComment && trimmed[0] === "#";
             if (isDirective || (!startsInBlockComment && trimmed.startsWith("//"))) {
                 const text = isDirective && line[0] !== "#" ? trimmed : line;
-                this._pushLine(text, text);
+                // a directive is written out whole and read without its comments: a "#else" in its comment is no directive
+                const from = line.indexOf(text);
+                this._pushLine(text, isDirective && hasComment ? ShaderCodeCursor._Code(line, inComment, from, from + text.length).trimEnd() : text);
                 continued = isDirective && trimmed.endsWith("\\");
                 continue;
             }
@@ -88,8 +90,9 @@ export class ShaderCodeCursor {
         }
     }
 
-    // Splits a line after each semicolon of its code. A comment before or after a statement goes apart from it; one inside it stays, and is not read
-    private _pushStatements(line: string, inComment: boolean[]): void {
+    // Splits a line after each semicolon of its code. A comment before or after a statement goes apart from it; one inside it stays, and is not read.
+    // keepEmpty: a line a macro goes on to keeps its empty statements, or a backslash before one would pull the next line into the macro
+    private _pushStatements(line: string, inComment: boolean[], keepEmpty = false): void {
         // Parentheses are only counted in this line, so a kept semicolon always goes back on a statement of it
         let parenthesisDepth = 0;
         let lastStatement = -1;
@@ -135,6 +138,9 @@ export class ShaderCodeCursor {
                     if (code !== undefined) {
                         this._codes.set(lastStatement, code + char);
                     }
+                } else if (char === ";" && keepEmpty) {
+                    lastStatement = this._lines.length;
+                    this._pushLine(char, char);
                 }
                 this._pushComment(text);
             }

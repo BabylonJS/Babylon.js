@@ -107,6 +107,37 @@ describe("ShaderProcessor: comments that hold semicolons", () => {
         }
     });
 
+    it("migrates only the varying qualifier on a line a macro goes on to, not a name that holds the word, with the real WebGL2 processor", () => {
+        const macro = "#define DECLARE \\\n    varying vec2 vUV; float f(float varyingValue) { return varyingValue; }";
+        for (const indent of ["", "    "]) {
+            const result = processed(`${indent}${macro}\nDECLARE\nvoid main() {}`, new WebGL2ShaderProcessor());
+            expect(result).toContain("#define DECLARE \\\nin vec2 vUV; float f(float varyingValue) { return varyingValue; }\n");
+        }
+        // and on lines of their own
+        const own = processed("flat varying float vIndex;\nfloat g(float varyingValue) { return varyingValue; }\nvoid main() {}", new WebGL2ShaderProcessor());
+        expect(own).toContain("flat in float vIndex;");
+        expect(own).toContain("float g(float varyingValue) { return varyingValue;");
+    });
+
+    it("keeps an empty statement a macro goes on to on its own line, so the macro ends there", () => {
+        for (const indent of ["", "    "]) {
+            const result = processed(`${indent}#define EMPTY \\\n;\nvoid main() {}`);
+            expect(result).toContain("#define EMPTY \\\n;\nvoid main() {}\n");
+        }
+    });
+
+    it("reads an indented directive without its comment, and writes it out whole with the code after it", () => {
+        for (const indent of ["", "    "]) {
+            const result = processed(`${indent}#define FACTOR 1.0 // example: #else\nvoid main() {}`);
+            expect(result).toContain("#define FACTOR 1.0 // example: #else\n");
+            expect(result).toContain("void main() {}");
+        }
+        const branch = processed("#define FOO\n    #ifdef FOO // or #else\nfoo();\n    #else /* #endif */\nbar();\n    #endif\nvoid main() {}");
+        expect(branch).toContain("foo();");
+        expect(branch).not.toContain("bar();");
+        expect(branch).toContain("void main() {}");
+    });
+
     // the include defines OMIT_KEEP only if what is in its comment is read
     function keepsDeclaration(comment: string, shaderLanguage: ShaderLanguage): boolean {
         const processor = { ...createProcessor(), shaderLanguage };
