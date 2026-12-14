@@ -27,7 +27,7 @@ import { VertexOutputBlock } from "./Blocks/Vertex/vertexOutputBlock.pure";
 import { FragmentOutputBlock } from "./Blocks/Fragment/fragmentOutputBlock.pure";
 import { InputBlock } from "./Blocks/Input/inputBlock.pure";
 import { GetClass, RegisterClass } from "../../Misc/typeStore";
-import { serialize } from "../../Misc/decorators";
+import { expandToProperty, serialize } from "../../Misc/decorators";
 import { SerializationHelper } from "../../Misc/decorators.serialization";
 import { type TextureBlock } from "./Blocks/Dual/textureBlock.pure";
 import { type ReflectionTextureBaseBlock } from "./Blocks/Dual/reflectionTextureBaseBlock.pure";
@@ -384,7 +384,8 @@ export class NodeMaterial extends NodeMaterialBase {
      * Defines the maximum number of lights that can be used in the material
      */
     @serialize()
-    public maxSimultaneousLights = 4;
+    @expandToProperty("_markAllSubMeshesAsLightsDirty")
+    public accessor maxSimultaneousLights = 4;
 
     /**
      * Observable raised when the material is built

@@ -910,9 +910,8 @@ describe("Area light LTC textures", () => {
                 expect(zeroCapEffect.defines).not.toContain("#define LIGHT0\n");
                 expect(zeroCapEffect.defines).not.toContain("#define AREALIGHT0\n");
 
-                // Raise the cap. The effect for it has the area light in slot 0, so it waits for the table.
+                // Raise the cap, which marks the lights dirty. The effect for it has the area light in slot 0, so it waits for the table.
                 material.maxSimultaneousLights = 1;
-                scene.markAllMaterialsAsDirty(Constants.MATERIAL_LightDirtyFlag);
                 await waitForAsync(() => {
                     scene.incrementRenderId();
                     isReady(material, plane);
@@ -980,8 +979,10 @@ describe("Area light LTC textures", () => {
                 expect(litEffect.defines).toContain("#define SPECULARTERM\n");
                 expect(declaresLTCTexturesInWGSL(litEffect, lighting)).toBe(true);
 
-                // Lower the cap without building again or marking the lights dirty, so the lit effect stays installed, and let the table
-                // load. The blocks now bind no light (BindLights), so the lit effect's area light slot has no LTC textures.
+                // Lower the cap, without building again, and let the table load. The blocks now bind no light (BindLights), so the lit
+                // effect's area light slot has no LTC textures. Shader hot swapping keeps the lit effect while its replacement compiles,
+                // and the material doesn't draw with it.
+                const heldEffects = holdEffectsOtherThan(litEffect);
                 material.maxSimultaneousLights = 0;
                 resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
                 await waitForAsync(() => areaLight._isReady(), "the area light is ready with the table");
@@ -992,17 +993,8 @@ describe("Area light LTC textures", () => {
                     await new Promise((resolve) => setTimeout(resolve, 1));
                 }
 
-                // Once the lights are dirty, shader hot swapping keeps the lit effect while the replacement compiles, and the material
-                // still doesn't draw with it.
-                const heldEffects = holdEffectsOtherThan(litEffect);
-                scene.markAllMaterialsAsDirty(Constants.MATERIAL_LightDirtyFlag);
-                for (let check = 0; check < 5; check++) {
-                    scene.incrementRenderId();
-                    expect(isReady(material, plane)).toBe(false);
-                    expect(plane.subMeshes[0].effect).toBe(litEffect);
-                }
-
-                // The replacement has no light slot, and is ready.
+                // The cap marked the lights dirty, so the replacement compiles, without another change. It has no light slot, and is
+                // ready.
                 heldEffects.mockRestore();
                 await waitForAsync(() => {
                     scene.incrementRenderId();
@@ -1038,8 +1030,8 @@ describe("Area light LTC textures", () => {
                 expect(litEffect.defines).toContain("#define AREALIGHTUSED\n");
                 expect(declaresLTCTexturesInWGSL(litEffect, lighting)).toBe(true);
 
+                // Both changes mark the lights dirty.
                 apply(material);
-                scene.markAllMaterialsAsDirty(Constants.MATERIAL_LightDirtyFlag);
                 await waitForAsync(() => {
                     scene.incrementRenderId();
                     return isReady(material, plane);
