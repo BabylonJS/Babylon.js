@@ -806,22 +806,98 @@ describe("Area light LTC textures", () => {
             expect(getBoundLights).toHaveBeenCalled();
         });
 
-        it.each(["specular", "pbr"] as const)("becomes ready once the LTC table loads with a light cap of 0 (%s output)", async (lighting) => {
-            readyRawTexturesOnUpdate();
-            new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
-            const material = await createLitNodeMaterialAsync({ lighting });
-            material.maxSimultaneousLights = 0;
-            const plane = CreatePlane("plane", {}, scene);
-            plane.material = material;
+        it.each(["specular", "pbr"] as const)(
+            "doesn't wait for the LTC table with a light cap of 0, which gives the automatic lights no slot, and waits once the cap is raised (%s output)",
+            async (lighting) => {
+                readyRawTexturesOnUpdate();
+                new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+                const material = await createLitNodeMaterialAsync({ lighting });
+                material.maxSimultaneousLights = 0;
+                const plane = CreatePlane("plane", {}, scene);
+                plane.material = material;
 
-            resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
-            await waitForAsync(() => {
-                scene.incrementRenderId();
-                return isReady(material, plane);
-            }, "the material is ready");
-            // PrepareDefinesForLights fills a slot for every light when the cap is 0.
-            expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT0\n");
-        });
+                // The blocks emit no code for the automatic lights and bind none, so the effect has no light slot, and the material is
+                // ready while the table is still loading.
+                await waitForAsync(() => {
+                    scene.incrementRenderId();
+                    return isReady(material, plane);
+                }, "the material is ready with the zero-cap effect");
+                const zeroCapEffect = plane.subMeshes[0].effect!;
+                expect(plane.lightSources.length).toBe(1);
+                expect(zeroCapEffect.defines).not.toContain("#define LIGHT0\n");
+                expect(zeroCapEffect.defines).not.toContain("#define AREALIGHT0\n");
+
+                // Raise the cap. The effect for it has the area light in slot 0, so it waits for the table.
+                material.maxSimultaneousLights = 1;
+                scene.markAllMaterialsAsDirty(Constants.MATERIAL_LightDirtyFlag);
+                await waitForAsync(() => {
+                    scene.incrementRenderId();
+                    isReady(material, plane);
+                    return plane.subMeshes[0].effect !== zeroCapEffect;
+                }, "the one-light effect is set");
+                expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT0\n");
+                for (let check = 0; check < 5; check++) {
+                    scene.incrementRenderId();
+                    expect(isReady(material, plane)).toBe(false);
+                }
+
+                resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+                await waitForAsync(() => {
+                    scene.incrementRenderId();
+                    return isReady(material, plane);
+                }, "the material is ready once the table loads");
+            }
+        );
+
+        it.each(["specular", "pbr"] as const)(
+            "doesn't draw with an effect built for an area light after lowering the light cap to 0, which leaves its slot unbound, even once the LTC table loads (%s output)",
+            async (lighting) => {
+                readyRawTexturesOnUpdate();
+                const areaLight = new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+                const material = await createLitNodeMaterialAsync({ lighting });
+                material.maxSimultaneousLights = 1;
+                const plane = CreatePlane("plane", {}, scene);
+                plane.material = material;
+                await waitForAsync(() => {
+                    expect(isReady(material, plane)).toBe(false);
+                    return !!plane.subMeshes[0].effect?.isReady();
+                }, "the lit effect is compiled");
+                const litEffect = plane.subMeshes[0].effect!;
+                expect(litEffect.defines).toContain("#define AREALIGHT0\n");
+                expect(litEffect.defines).toContain("#define SPECULARTERM\n");
+
+                // Lower the cap without building again or marking the lights dirty, so the lit effect stays installed, and let the table
+                // load. The blocks now bind no light (BindLights), so the lit effect's area light slot has no LTC textures.
+                material.maxSimultaneousLights = 0;
+                resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+                await waitForAsync(() => areaLight._isReady(), "the area light is ready with the table");
+                for (let check = 0; check < 5; check++) {
+                    scene.incrementRenderId();
+                    expect(isReady(material, plane)).toBe(false);
+                    expect(plane.subMeshes[0].effect).toBe(litEffect);
+                    await new Promise((resolve) => setTimeout(resolve, 1));
+                }
+
+                // Once the lights are dirty, shader hot swapping keeps the lit effect while the replacement compiles, and the material
+                // still doesn't draw with it.
+                const heldEffects = holdEffectsOtherThan(litEffect);
+                scene.markAllMaterialsAsDirty(Constants.MATERIAL_LightDirtyFlag);
+                for (let check = 0; check < 5; check++) {
+                    scene.incrementRenderId();
+                    expect(isReady(material, plane)).toBe(false);
+                    expect(plane.subMeshes[0].effect).toBe(litEffect);
+                }
+
+                // The replacement has no light slot, and is ready.
+                heldEffects.mockRestore();
+                await waitForAsync(() => {
+                    scene.incrementRenderId();
+                    return isReady(material, plane);
+                }, "the material is ready with the zero-cap effect");
+                expect(plane.subMeshes[0].effect).not.toBe(litEffect);
+                expect(plane.subMeshes[0].effect!.defines).not.toContain("#define LIGHT0\n");
+            }
+        );
 
         it("becomes ready once the LTC table loads for a subclass of an area light with its own type ID", async () => {
             readyRawTexturesOnUpdate();

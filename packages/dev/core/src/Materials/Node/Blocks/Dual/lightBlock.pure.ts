@@ -237,7 +237,9 @@ export class LightBlock extends NodeMaterialBlock {
         const scene = mesh.getScene();
 
         if (!this.light) {
-            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights);
+            // With a light cap of 0, the block emits no code for the automatic lights and binds none (BindLights), so it prepares
+            // no light slot for them either, whereas PrepareDefinesForLights would prepare one for every light.
+            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights, nodeMaterial.maxSimultaneousLights <= 0);
         } else {
             const state = {
                 needNormals: false,
@@ -283,9 +285,8 @@ export class LightBlock extends NodeMaterialBlock {
         if (this.light) {
             return slot === this._lightId ? this.light : undefined;
         }
-        // The slots PrepareDefinesForLights fills, for every light when the cap is 0
-        const slotCount = maxSimultaneousLights > 0 ? Math.min(mesh.lightSources.length, maxSimultaneousLights) : mesh.lightSources.length;
-        return slot < slotCount ? mesh.lightSources[slot] : undefined;
+        // The slots BindLights binds: none with a light cap of 0
+        return slot < Math.min(mesh.lightSources.length, maxSimultaneousLights) ? mesh.lightSources[slot] : undefined;
     }
 
     /**
