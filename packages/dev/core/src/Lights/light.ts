@@ -158,6 +158,10 @@ export abstract class Light extends Node implements ISortableLight {
      * Note: Unused in PBR material as the distance light falloff is defined following the inverse squared falloff.
      */
     public set range(value: number) {
+        if (value !== this._range) {
+            // The next bind writes the new range, even within the render that last bound the light.
+            this._renderId = -1;
+        }
         this._range = value;
         this._inverseSquaredRange = 1.0 / (this.range * this.range);
     }
@@ -182,6 +186,10 @@ export abstract class Light extends Node implements ISortableLight {
      * This is only relevant with PBR Materials where the light intensity can be defined in a physical way.
      */
     public set intensityMode(value: number) {
+        if (value !== this._intensityMode) {
+            // The next bind writes the new scaled intensity, even within the render that last bound the light.
+            this._renderId = -1;
+        }
         this._intensityMode = value;
         this._computePhotometricScale();
     }
@@ -198,6 +206,10 @@ export abstract class Light extends Node implements ISortableLight {
      * sets the light radius used by PBR Materials to simulate soft area lights.
      */
     public set radius(value: number) {
+        if (value !== this._radius) {
+            // The next bind writes the new radius, even within the render that last bound the light.
+            this._renderId = -1;
+        }
         this._radius = value;
         this._computePhotometricScale();
     }
