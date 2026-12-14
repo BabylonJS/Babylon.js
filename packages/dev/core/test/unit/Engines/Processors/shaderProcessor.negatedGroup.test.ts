@@ -185,6 +185,16 @@ describe("ShaderProcessor: #if !(...)", () => {
         expect(kept("!(MODE == 0 || A)", ["MODE 1"])).toBe(true);
     });
 
+    it("keeps a group nested deeper than the operator stack (20 slots): 21 pairs of plain parentheses, negated or not", () => {
+        const deep = (n: number) => "(".repeat(n) + "A" + ")".repeat(n);
+        for (const n of [20, 21, 25]) {
+            expect(kept(deep(n), ["A"])).toBe(true);
+            expect(kept(deep(n), [])).toBe(false);
+            expect(kept("!" + deep(n), ["A"])).toBe(false);
+            expect(kept("!" + deep(n), [])).toBe(true);
+        }
+    });
+
     it("counts the negations before a group", () => {
         for (const [negations, odd] of [
             ["!", true],

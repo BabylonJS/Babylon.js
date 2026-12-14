@@ -141,8 +141,9 @@ export class ShaderDefineExpression {
                 while (stackIdx !== -1 && peek() !== "(" && peek() !== "!(" && peek() !== "!!(") {
                     result.push(pop());
                 }
+                // only the two negating markers leave an operator; a plain "(" or the empty-stack sentinel (a group deeper than the stack) leaves none
                 const open = pop();
-                if (open !== "(") {
+                if (open === "!(" || open === "!!(") {
                     result.push(open.slice(0, -1));
                 }
             } else if (ShaderDefineExpression._OperatorPriority[token] > 1) {
