@@ -21,6 +21,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
+import { Plane } from "core/Maths/math.plane";
 import { Matrix } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type SubMesh } from "core/Meshes/subMesh";
@@ -29,6 +30,7 @@ import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import { Scene } from "core/scene";
 import "core/Shaders/geometry.fragment";
 import "core/Shaders/geometry.vertex";
+import { geometryPixelShaderWGSL } from "core/ShadersWGSL/geometry.fragment";
 import { geometryVertexShaderWGSL } from "core/ShadersWGSL/geometry.vertex";
 
 function mockMultipleRenderTargets(engine: NullEngine) {
@@ -638,6 +640,60 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
             // WebGL has no limit on vertex buffers.
             isWebGPU.mockReturnValue(false);
             expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: "UV3", attributes: fitting.attributes });
+        });
+    });
+
+    it("declares in the WebGPU vertex shader only the varyings the fragment shader reads", async () => {
+        await withMicroSurfaceAsync(async ({ renderer, material, subMesh }) => {
+            // A normal-mapped specular-glossiness material, with its glossiness from a micro-surface texture, rendered with the
+            // velocity and two clip planes: the varyings, with the fragment shader's front-facing input, fill WebGPU's default
+            // limit of 16 inter-stage variables.
+            renderer.enableVelocity = true;
+            material.bumpTexture = new BaseTexture(material.getScene());
+            material.microSurfaceTexture!.coordinatesIndex = 0;
+            material.clipPlane = new Plane(0, 1, 0, 0);
+            material.clipPlane2 = new Plane(1, 0, 0, 0);
+            await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+            const defines = subMesh.effect!.defines;
+            for (const define of ["BUMP", "SPECULARGLOSSINESSTEXTURE", "MICROSURFACEMAP", "VELOCITY", "CLIPPLANE", "CLIPPLANE2"]) {
+                expect(defines.split("\n")).toContain(`#define ${define}`);
+            }
+
+            const processor = new WebGPUShaderProcessorWGSL();
+            const declared = { vertex: [] as string[], fragment: [] as string[] };
+            const processVarying = processor.varyingProcessor.bind(processor);
+            processor.varyingProcessor = (varying, isFragment, preProcessors) => {
+                const name = /varying\s+(\w+)/.exec(varying)?.[1];
+                if (name) {
+                    declared[isFragment ? "fragment" : "vertex"].push(name);
+                }
+                return processVarying(varying, isFragment, preProcessors);
+            };
+            const processingContext = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL);
+            for (const [shader, isFragment] of [
+                [geometryVertexShaderWGSL.shader, false],
+                [geometryPixelShaderWGSL.shader, true],
+            ] as const) {
+                const options: _IProcessingOptions = {
+                    defines: defines.split("\n"),
+                    indexParameters: { maxSimultaneousMorphTargets: 0 },
+                    isFragment,
+                    shouldUseHighPrecisionShader: true,
+                    processor,
+                    supportsUniformBuffers: true,
+                    shadersRepository: "",
+                    includesShadersStore: ShaderStore.IncludesShadersStoreWGSL,
+                    version: "100",
+                    platformName: "WEBGPU",
+                    processingContext,
+                    isNDCHalfZRange: true,
+                    useReverseDepthBuffer: false,
+                };
+                Initialize(options);
+                Process(shader, options, () => {});
+            }
+            expect(declared.vertex.filter((name) => !declared.fragment.includes(name))).toEqual([]);
+            expect(declared.vertex.length + 1).toBeLessThanOrEqual(16);
         });
     });
 

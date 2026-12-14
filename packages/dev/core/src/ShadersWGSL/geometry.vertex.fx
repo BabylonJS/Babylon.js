@@ -50,10 +50,11 @@ attribute position : vec3<f32>;
 #endif
 
 #ifdef NEED_UV
-	varying vUV: vec2f;
-
+	// The UV varyings are declared only where the fragment shader reads them, as they count against the engine's limit on
+	// varyings
 	#ifdef ALPHATEST
 	uniform diffuseMatrix: mat4x4f;
+	varying vUV: vec2f;
 	#endif
 	#ifdef BUMP
 	uniform bumpMatrix: mat4x4f;
@@ -62,8 +63,12 @@ attribute position : vec3<f32>;
 	#ifdef REFLECTIVITY
 	uniform reflectivityMatrix: mat4x4f;
 	uniform albedoMatrix: mat4x4f;
+	#if defined(ORMTEXTURE) || defined(SPECULARGLOSSINESSTEXTURE) || defined(REFLECTIVITYTEXTURE)
 	varying vReflectivityUV: vec2f;
+	#endif
+	#ifdef ALBEDOTEXTURE
 	varying vAlbedoUV: vec2f;
+	#endif
 	#endif
 	#ifdef METALLIC_TEXTURE
 	varying vMetallicUV: vec2f;
@@ -234,7 +239,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 		#ifdef UV1
 			#if defined(ALPHATEST) && defined(ALPHATEST_UV1)
 			vertexOutputs.vUV = (uniforms.diffuseMatrix *  vec4f(uvUpdated, 1.0, 0.0)).xy;
-			#else
+			#elif defined(ALPHATEST)
 			vertexOutputs.vUV = uvUpdated;
 			#endif
 
@@ -267,7 +272,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 		#ifdef UV2
 			#if defined(ALPHATEST) && defined(ALPHATEST_UV2)
 			vertexOutputs.vUV = (uniforms.diffuseMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;
-			#elif !defined(UV1) || !defined(ALPHATEST_UV1)
+			#elif defined(ALPHATEST) && (!defined(UV1) || !defined(ALPHATEST_UV1))
 			vertexOutputs.vUV = uv2Updated;
 			#endif
 

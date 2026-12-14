@@ -24,7 +24,7 @@ varying vec4 vCurrentPosition;
 varying vec4 vPreviousPosition;
 #endif
 
-#ifdef NEED_UV
+#if defined(ALPHATEST) && defined(NEED_UV)
 varying vec2 vUV;
 #endif
 
