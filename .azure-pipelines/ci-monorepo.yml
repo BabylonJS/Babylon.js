@@ -461,7 +461,6 @@ jobs:
                   -F "zip=@snapshot.zip"
             displayName: "Upload file size results"
 
-
     # ============================================================================
     # INTERACTION TESTS
     # Depends on: Build
@@ -832,38 +831,31 @@ jobs:
 
           - pwsh: |
                 $ErrorActionPreference = "Stop"
-
                 curl.exe --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_SNAPSHOT_CHECK)?buildNumber=$(BuildName)&fileTocheck=cdnSnapshot.zip" -o ./tmp.json -H "Authorization: Bearer $env:DEPLOY_TOKEN"
-                if ($LASTEXITCODE -ne 0) {
-                    exit $LASTEXITCODE
-                }
-                if (Select-String -Path .\tmp.json -Pattern "true" -Quiet) {
+                if ($LASTEXITCODE -ne 0) { throw "Snapshot check failed (curl exit $LASTEXITCODE)" }
+                if (Select-String -Path ./tmp.json -Pattern "true" -Quiet) {
                     Write-Host "snapshot exists"
                 } else {
                     Write-Host "snapshot does not exist"
                 }
 
                 curl.exe --fail-with-body --silent --show-error "$(SNAPSHOT_CDN_URL)/$(BuildName)/cdnSnapshot.zip" -o snapshot.zip
-                if ($LASTEXITCODE -ne 0) {
-                    exit $LASTEXITCODE
-                }
+                if ($LASTEXITCODE -ne 0) { throw "Snapshot download failed (curl exit $LASTEXITCODE)" }
 
                 $archive = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $PWD "snapshot.zip"))
                 try {
-                    $destDirs = @(
-                        "..\BabylonNativeNightlyUnitTests\RelWithDebInfo\Assets",
-                        "..\BabylonNativeNightlyPlayground\RelWithDebInfo\Scripts"
-                    )
-                    foreach ($destDir in $destDirs) {
-                        foreach ($target in Get-ChildItem -Path $destDir -Filter "babylon*" -File) {
-                            $matchingEntries = @($archive.Entries | Where-Object {
-                                [string]::Equals($_.Name, $target.Name, [StringComparison]::OrdinalIgnoreCase)
-                            })
-                            if ($matchingEntries.Count -ne 1) {
-                                throw "Expected one snapshot entry named '$($target.Name)', found $($matchingEntries.Count)."
+                    foreach ($destination in @(
+                        "../BabylonNativeNightlyUnitTests/RelWithDebInfo/Assets",
+                        "../BabylonNativeNightlyPlayground/RelWithDebInfo/Scripts"
+                    )) {
+                        $files = @(Get-ChildItem -LiteralPath $destination -Filter "babylon*" -File)
+                        if ($files.Count -eq 0) { throw "No Babylon scripts found in $destination" }
+                        foreach ($file in $files) {
+                            $entries = @($archive.Entries | Where-Object { $_.Name -ceq $file.Name })
+                            if ($entries.Count -ne 1) {
+                                throw "Expected one snapshot entry for $($file.Name), found $($entries.Count)"
                             }
-
-                            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($matchingEntries[0], $target.FullName, $true)
+                            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $file.FullName, $true)
                         }
                     }
                 } finally {
