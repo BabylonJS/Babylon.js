@@ -50,8 +50,11 @@ export class EngineFactory {
                 // The requested adapter exists, so WebGPU has claimed this path:
                 // initialization errors from here (e.g. canvas configuration) must
                 // propagate to the caller, as on the core path above, instead of
-                // being retried as WebGL on a canvas WebGPU may already own.
-                return await WebGPUEngine.CreateAsync(canvas, webgpuOptions);
+                // being retried as WebGL on a canvas WebGPU may already own. The
+                // probed adapter is passed through so initial setup requests the
+                // device from it instead of requesting (and possibly missing) a
+                // second adapter.
+                return await WebGPUEngine._CreateAsync(canvas, webgpuOptions, adapter);
             }
             // No adapter at the requested feature level either: fall back below.
         }
