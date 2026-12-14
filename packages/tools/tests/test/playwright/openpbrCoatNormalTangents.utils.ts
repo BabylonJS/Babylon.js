@@ -61,6 +61,15 @@ export function evaluateOpenPBRCoatNormalTangentsTests(engineName: "webgl2" | "w
                 target.activeCamera = camera;
                 target.renderList = [plane];
 
+                // The first shader compilation error, with the case that reported it. WebGPU reports an error once the shader modules
+                // have compiled, which can be after the target was ready and rendered.
+                let compilationError: string | null = null;
+                const throwIfCompilationFailed = () => {
+                    if (compilationError !== null) {
+                        throw new Error(compilationError);
+                    }
+                };
+
                 const render = async (tangentX: number, tangentY: number, coatNormalTexture: InstanceType<typeof BABYLON.RawTexture> | null) => {
                     setTangent(tangentX, tangentY);
                     const material = new BABYLON.OpenPBRMaterial("material", scene);
@@ -72,15 +81,26 @@ export function evaluateOpenPBRCoatNormalTangentsTests(engineName: "webgl2" | "w
                     material.coatWeight = 1;
                     material.coatRoughness = 0.3;
                     material.geometryCoatNormalTexture = coatNormalTexture;
+                    const renderCase = `tangent (${tangentX}, ${tangentY}), ${coatNormalTexture ? "with" : "without"} a coat normal texture`;
+                    // Set before the effect is created, which takes the callback from the material.
+                    material.onError = (_effect, errors) => {
+                        compilationError ??= `Failed to compile with ${renderCase}: ${errors}`;
+                    };
                     plane.material = material;
                     // Each render is a new frame, so the material prepares its defines again.
                     scene.incrementRenderId();
+                    const deadline = performance.now() + 10000;
                     while (!target.isReadyForRendering()) {
+                        throwIfCompilationFailed();
+                        if (performance.now() > deadline) {
+                            throw new Error(`Not ready after 10 s with ${renderCase}`);
+                        }
                         await new Promise((resolve) => setTimeout(resolve, 16));
                     }
                     target.render();
                     const pixel = new Uint8Array(4);
                     await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1);
+                    throwIfCompilationFailed();
                     material.dispose();
                     return Array.from(pixel);
                 };
