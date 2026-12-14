@@ -261,12 +261,13 @@ for (const { status, restore } of [
         const backRequest = "https://snippet.babylonjs.com/HISTORYA/0";
         let openedFirst = false;
         let restoring = false;
-        if (restore === "timeout") {
-            await page.addInitScript(() => {
-                const timeout = AbortSignal.timeout.bind(AbortSignal);
-                AbortSignal.timeout = (milliseconds) => timeout(milliseconds === 10000 ? 1500 : milliseconds);
-            });
-        }
+        await page.addInitScript((shortenDeadline) => {
+            Object.defineProperty(AbortSignal, "any", { value: undefined });
+            if (shortenDeadline) {
+                const setTimeout = window.setTimeout.bind(window);
+                window.setTimeout = (handler, delay, ...args) => setTimeout(handler, delay === 10000 ? 1500 : delay, ...args);
+            }
+        }, restore === "timeout");
         await page.route("https://snippet.babylonjs.com/**", async (route) => {
             const request = route.request();
             if (request.method() === "POST") {
@@ -388,6 +389,74 @@ for (const { runtime, source, saveCommand } of [
         await expect(warning).toBeVisible();
     });
 }
+
+test("Repairing an unfinished ESM save reuses existing package pins after npm latest changes", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    const source = `import "pg-save-pin";
+export const createEngine = () => ({
+    dispose() {}, getFps() { return 60; }, resize() {}, runRenderLoop() {}, stopRenderLoop() {}
+});
+export const createScene = () => ({ render() {}, dispose() {} });`;
+    const unfinished = `import "./missing.js";\n${source}`;
+    const pin = { specifier: "pg-save-pin", version: "1.2.3", url: "https://esm.sh/pg-save-pin@1.2.3", immutable: true };
+    const initial = BuildPlaygroundDocumentEnvelope({
+        ...CreateDefaultDocument("babylon-esm"),
+        framework: { channel: "stable", version: "9.38.0" },
+        files: { "index.js": unfinished },
+        resolution: { policyVersion: 3, dependencies: { [pin.specifier]: pin } },
+    });
+    const revisions = [initial];
+    let registryRequests = 0;
+    await page.route("https://registry.npmjs.org/pg-save-pin/latest", async (route) => {
+        registryRequests++;
+        await route.fulfill({ json: { version: "2.0.0" }, headers: { "Access-Control-Allow-Origin": "*" } });
+    });
+    await page.route("https://esm.sh/pg-save-pin@*", (route) =>
+        route.fulfill({ contentType: "text/javascript", headers: { "Access-Control-Allow-Origin": "*" }, body: "export {};" })
+    );
+    await page.route("https://cdn.babylonjs.com/v9.38.0/esm/babylon.esm.js", (route) =>
+        route.fulfill({ contentType: "text/javascript", headers: { "Access-Control-Allow-Origin": "*" }, body: "export class Engine {}" })
+    );
+    await page.route("https://snippet.babylonjs.com/**", async (route) => {
+        const request = route.request();
+        if (request.method() === "POST") {
+            revisions.push(request.postDataJSON());
+            await route.fulfill({ json: { id: "REPAIR", version: revisions.length - 1 } });
+            return;
+        }
+        const revision = Number(new URL(request.url()).pathname.split("/").at(-1));
+        const { payload, ...metadata } = revisions[revision];
+        await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+    });
+    const url = new URL(nextUrl!);
+    url.hash = "REPAIR";
+    await page.goto(url.href);
+    const editor = page.getByTestId("playground-next-monaco");
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    const warning = page.getByText("Saved link is not reproducible:", { exact: false });
+    await expect(editor.locator(".view-lines")).toContainText("missing.js");
+    await save.click();
+    await expect(page).toHaveURL(/#REPAIR#1$/);
+    const savedResolution = (revision: number) => JSON.parse(JSON.parse(revisions[revision].payload!).code).resolution;
+    expect(savedResolution(1)).toMatchObject({ incomplete: true, dependencies: { [pin.specifier]: pin } });
+    await page.reload();
+    await expect(editor.locator(".view-lines")).toContainText("missing.js");
+    await expect(warning).toBeVisible();
+    const missingImport = editor.locator(".view-line").filter({ hasText: "missing.js" });
+    await missingImport.click();
+    await page.keyboard.press("Home");
+    await page.keyboard.insertText("// ");
+    await expect(missingImport).toContainText('// import "./missing.js";');
+    const run = page.getByRole("button", { name: "Run", exact: true });
+    await Promise.all([page.waitForRequest(pin.url), run.click()]);
+    await expect(page.getByRole("group", { name: "Playground status" }).getByText("Running", { exact: true })).toBeVisible();
+    await save.click();
+    await expect(page).toHaveURL(/#REPAIR#2$/);
+    expect(savedResolution(2).dependencies[pin.specifier]).toEqual(pin);
+    expect(savedResolution(2).incomplete).toBeUndefined();
+    expect(registryRequests).toBe(0);
+    await expect(warning).toBeHidden();
+});
 
 test("Save captures the exact run pins and replays them even after npm latest changes", async ({ page }) => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");

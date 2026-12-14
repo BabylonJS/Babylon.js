@@ -89,6 +89,7 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
         }
         return (
             !document.resolution ||
+            document.resolution.incomplete === true ||
             (document.runtime !== "esm-module" && document.framework.channel !== "stable") ||
             Object.values(document.resolution.dependencies).some((dependency) => !dependency.immutable)
         );

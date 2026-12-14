@@ -384,12 +384,14 @@ export function MakeWorkspaceActions(
         }
     };
 
+    const isRestoringHistory = () => !!(historyLoad || historyStop || historyRestoreFailed);
+
     const onHashChange = () => {
         if (saveNavigation) {
             return;
         }
         const hash = ownerWindow?.location.hash;
-        if (hash !== undefined && (historyLoad || historyRestoreFailed)) {
+        if (hash !== undefined && isRestoringHistory()) {
             if (!isLoading) {
                 void restoreHistoryAsync(hash);
             }
@@ -411,7 +413,7 @@ export function MakeWorkspaceActions(
     const onPopState = () => {
         if (saveNavigation) {
             saveNavigation.changed = true;
-        } else if (ownerWindow && !isLoading && (historyLoad || historyRestoreFailed)) {
+        } else if (ownerWindow && !isLoading && isRestoringHistory()) {
             void restoreHistoryAsync(ownerWindow.location.hash);
         }
     };

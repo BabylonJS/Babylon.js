@@ -327,8 +327,8 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                             cause: error,
                         });
                     }
-                    // A modern draft can be published as source even if it cannot run yet.
-                    resolution = undefined;
+                    // The resolver revalidates saved package pins before reusing them.
+                    resolution = savedDocument.runtime !== "classic" && resolution ? { ...resolution, incomplete: true } : undefined;
                 }
             }
             const published = resolution === savedDocument.resolution ? savedDocument : { ...savedDocument, resolution };
@@ -422,8 +422,12 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             const requestedEditVersion = editVersion;
             const obsolete = () => request !== loadRequest || requestedEditVersion !== editVersion;
             const targetKey = GetDraftKey({ kind: "snippet", id, revision, legacyFormat: false });
-            const deadline = AbortSignal.timeout(10000);
-            const signal = cancellation ? AbortSignal.any([cancellation, deadline]) : deadline;
+            const requestAbort = new AbortController();
+            const timeout = new Error("Opening the snippet timed out.");
+            const timer = setTimeout(() => requestAbort.abort(timeout), 10000);
+            const cancel = () => requestAbort.abort(cancellation?.reason);
+            cancellation?.addEventListener("abort", cancel, { once: true });
+            const { signal } = requestAbort;
             let response: ISnippetServerResponse | undefined;
             let fetchError: unknown;
             try {
@@ -431,7 +435,10 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                 signal.throwIfAborted();
                 response = fetched;
             } catch (error) {
-                fetchError = deadline.aborted ? new Error("Opening the snippet timed out.", { cause: error }) : error;
+                fetchError = signal.aborted ? signal.reason : error;
+            } finally {
+                clearTimeout(timer);
+                cancellation?.removeEventListener("abort", cancel);
             }
             if (cancellation?.aborted || obsolete()) {
                 return;

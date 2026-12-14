@@ -54,6 +54,8 @@ export interface IResolutionSnapshot {
     policyVersion: number;
     /** Resolved dependencies keyed by specifier. */
     dependencies: Record<string, IResolvedDependency>;
+    /** Existing pins are replay hints; resolution did not verify the current source. */
+    incomplete?: true;
 }
 
 /** User-facing snippet metadata. */
