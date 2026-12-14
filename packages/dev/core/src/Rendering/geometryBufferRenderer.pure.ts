@@ -808,14 +808,16 @@ export class GeometryBufferRenderer {
     /**
      * Tells which of the glossiness sources of a PBRMaterial's reflectivity texture, other than its alpha, the G buffer reproduces:
      * those the material uses while specular textures are enabled, as far as the geometry pass can sample them where the material
-     * does. It doesn't displace texture coordinates as the material's parallax does, so it keeps the micro-surface alone under
-     * parallax, and it leaves out a source whose UV set the mesh doesn't have.
+     * does. It doesn't displace texture coordinates as the material's parallax does, nor break their repetition as its texture
+     * repetition modes do, so it keeps the micro-surface alone under either, and it leaves out a source whose UV set the mesh
+     * doesn't have.
      * @param material the PBRMaterial, with a reflectivity texture
      * @param mesh the mesh rendered
      * @returns whether it reproduces the automatic micro-surface, and the micro-surface texture
      */
     private _getMicroSurfaceSources(material: any, mesh: AbstractMesh): { automatic: boolean; map: boolean } {
         const scene = this._scene;
+        const engine = scene.getEngine();
         if (material.useMicroSurfaceFromReflectivityMapAlpha || !scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
             return NoMicroSurfaceSources;
         }
@@ -828,8 +830,10 @@ export class GeometryBufferRenderer {
             !material.disableBumpMap &&
             !!material.albedoTexture &&
             MaterialFlags.DiffuseTextureEnabled &&
-            scene.getEngine().getCaps().standardDerivatives;
-        if (parallax) {
+            engine.getCaps().standardDerivatives;
+        // The conditions of PBRMaterial's TEXTURE_REPETITION_MODE define, under which it samples both textures with TEXRD
+        const textureRepetition = material.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
+        if (parallax || textureRepetition) {
             return NoMicroSurfaceSources;
         }
         // The automatic micro-surface derives from the reflectivity texture's color as the geometry pass samples it, with the first
@@ -879,6 +883,7 @@ export class GeometryBufferRenderer {
         let uv1 = false;
         let uv2 = false;
         const color = false;
+        let microSurfaceMap: Nullable<BaseTexture> = null;
 
         if (material) {
             let needUv = false;
@@ -1020,13 +1025,8 @@ export class GeometryBufferRenderer {
                                 defines.push("#define MICROSURFACEAUTOMATIC");
                             }
                             if (microSurfaceSources.map) {
-                                const coordinatesIndex = material.microSurfaceTexture.coordinatesIndex;
-                                defines.push("#define MICROSURFACEMAP");
-                                defines.push(`#define MICROSURFACEMAP_UV${coordinatesIndex + 1}`);
-                                // The first two UV sets come with NEED_UV; the texture brings a later one
-                                if (coordinatesIndex > 1) {
-                                    attribs.push(UVKinds[coordinatesIndex]);
-                                }
+                                // Added once the other attributes are known
+                                microSurfaceMap = material.microSurfaceTexture;
                             }
                             needUv = true;
                         } else if (material.reflectivityColor) {
@@ -1285,8 +1285,24 @@ export class GeometryBufferRenderer {
 
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);
 
-        // Get correct effect
         const engine = this._scene.getEngine();
+
+        // The micro-surface texture, last: the first two UV sets come with NEED_UV, but it brings a later one, which only it reads. It
+        // is left out, keeping the scalar micro-surface, when that set doesn't fit within the engine's vertex attributes, rather
+        // than failing the effect and dropping the mesh from the G buffer.
+        if (microSurfaceMap) {
+            const coordinatesIndex = microSurfaceMap.coordinatesIndex;
+            const uvKind = coordinatesIndex > 1 ? UVKinds[coordinatesIndex] : null;
+            if (!uvKind || attribs.length < engine.getCaps().maxVertexAttribs) {
+                if (uvKind) {
+                    attribs.push(uvKind);
+                }
+                defines.push("#define MICROSURFACEMAP");
+                defines.push(`#define MICROSURFACEMAP_UV${coordinatesIndex + 1}`);
+            }
+        }
+
+        // Get correct effect
         const drawWrapper = subMesh._getDrawWrapper(undefined, true)!;
         const cachedDefines = drawWrapper.defines;
         const join = defines.join("\n");
@@ -1702,15 +1718,15 @@ export class GeometryBufferRenderer {
                             if (material.reflectivityTexture !== null) {
                                 effect.setTexture("reflectivitySampler", material.reflectivityTexture);
                                 effect.setMatrix("reflectivityMatrix", material.reflectivityTexture.getTextureMatrix());
-                                const microSurfaceSources = this._getMicroSurfaceSources(material, subMesh.getMesh());
-                                if (microSurfaceSources.automatic) {
+                                // As the effect has them: isReady can leave the micro-surface texture out of it
+                                if (effect.defines.indexOf("#define MICROSURFACEAUTOMATIC") !== -1) {
                                     // The material derives its micro-surface from its reflectivity color times the texture's
                                     // color, scaled by the texture's level
                                     const reflectivityColor = material.reflectivityColor;
                                     const level = material.reflectivityTexture.level;
                                     effect.setFloat3("autoMicroSurfaceColorFactor", reflectivityColor.r * level, reflectivityColor.g * level, reflectivityColor.b * level);
                                 }
-                                if (microSurfaceSources.map) {
+                                if (effect.defines.indexOf("#define MICROSURFACEMAP") !== -1) {
                                     effect.setTexture("microSurfaceSampler", material.microSurfaceTexture);
                                     effect.setMatrix("microSurfaceMatrix", material.microSurfaceTexture.getTextureMatrix());
                                     effect.setFloat("microSurfaceLevel", material.microSurfaceTexture.level);

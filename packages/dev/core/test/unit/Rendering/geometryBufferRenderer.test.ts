@@ -14,6 +14,7 @@ import { WebGPUShaderProcessingContext } from "core/Engines/WebGPU/webgpuShaderP
 import { WebGPUShaderProcessorWGSL } from "core/Engines/WebGPU/webgpuShaderProcessorsWGSL";
 import { Effect } from "core/Materials/effect";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
@@ -505,5 +506,102 @@ describe("GeometryBufferRenderer mesh-blending tags", () => {
             scene.dispose();
             engine.dispose();
         }
+    });
+});
+
+describe("GeometryBufferRenderer micro-surface texture", () => {
+    // Renders, with the geometry buffer's reflectivity, a box whose PBRMaterial derives its glossiness from its reflectivity
+    // texture's color and scales it with a micro-surface texture on the box's third UV set.
+    async function withMicroSurfaceAsync(test: (context: { engine: NullEngine; renderer: GeometryBufferRenderer; material: PBRMaterial; subMesh: SubMesh }) => Promise<void>) {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            scene.setTransformMatrix(Matrix.Identity(), Matrix.Identity());
+            renderer.enableReflectivity = true;
+            const mesh = CreateBox("box", {}, scene);
+            mesh.setVerticesData(VertexBuffer.UV3Kind, mesh.getVerticesData(VertexBuffer.UVKind)!);
+            const material = new PBRMaterial("material", scene);
+            material.reflectivityTexture = new BaseTexture(scene);
+            material.useAutoMicroSurfaceFromReflectivityMap = true;
+            material.microSurfaceTexture = new BaseTexture(scene);
+            material.microSurfaceTexture.coordinatesIndex = 2;
+            mesh.material = material;
+            await test({ engine, renderer, material, subMesh: mesh.subMeshes[0] });
+        } finally {
+            vi.restoreAllMocks();
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    }
+
+    // The glossiness sources of the effect isReady builds: the automatic micro-surface, and the micro-surface texture's UV set.
+    async function getSourcesAsync(renderer: GeometryBufferRenderer, subMesh: SubMesh) {
+        await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+        const defines = subMesh.effect!.defines.split("\n");
+        return {
+            automatic: defines.includes("#define MICROSURFACEAUTOMATIC"),
+            map: defines.find((define) => define.startsWith("#define MICROSURFACEMAP_UV"))?.slice("#define MICROSURFACEMAP_".length) ?? null,
+            attributes: subMesh.effect!.getAttributesNames(),
+        };
+    }
+
+    it("leaves out a texture whose UV set doesn't fit within the vertex attributes, and doesn't bind it", async () => {
+        await withMicroSurfaceAsync(async ({ engine, renderer, material, subMesh }) => {
+            const fitting = await getSourcesAsync(renderer, subMesh);
+            expect(fitting).toMatchObject({ automatic: true, map: "UV3" });
+            expect(fitting.attributes).toContain(VertexBuffer.UV3Kind);
+
+            // The texture is bound only while the effect samples it.
+            const setTexture = vi.spyOn(Effect.prototype, "setTexture").mockImplementation(() => {});
+            vi.spyOn(subMesh.getMesh() as any, "_processRendering").mockImplementation(() => {});
+            const opaque = new SmartArray<SubMesh>(1);
+            const empty = new SmartArray<SubMesh>(0);
+            opaque.push(subMesh);
+            const bindsMicroSurfaceTexture = () => {
+                setTexture.mockClear();
+                renderer.getGBuffer().customRenderFunction(opaque, empty, empty, empty);
+                return setTexture.mock.calls.some(([name]) => name === "microSurfaceSampler");
+            };
+            expect(bindsMicroSurfaceTexture()).toBe(true);
+
+            // The other attributes fill the engine's vertex attributes: the third UV set doesn't fit any more.
+            engine.getCaps().maxVertexAttribs = fitting.attributes.length - 1;
+            const full = await getSourcesAsync(renderer, subMesh);
+            expect(full).toMatchObject({ automatic: true, map: null });
+            expect(full.attributes).toEqual(fitting.attributes.filter((attribute) => attribute !== VertexBuffer.UV3Kind));
+            expect(bindsMicroSurfaceTexture()).toBe(false);
+
+            // A texture on the first UV set adds no attribute.
+            material.microSurfaceTexture!.coordinatesIndex = 0;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1", attributes: full.attributes });
+
+            // Back on the third UV set, with room for it again.
+            material.microSurfaceTexture!.coordinatesIndex = 2;
+            engine.getCaps().maxVertexAttribs = fitting.attributes.length;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV3", attributes: fitting.attributes });
+            expect(bindsMicroSurfaceTexture()).toBe(true);
+        });
+    });
+
+    it("leaves out the textures' glossiness where PBRMaterial breaks their repetition", async () => {
+        await withMicroSurfaceAsync(async ({ engine, renderer, material, subMesh }) => {
+            material.microSurfaceTexture!.coordinatesIndex = 0;
+            const version = vi.spyOn(engine, "version", "get").mockReturnValue(2);
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1" });
+
+            material.textureRepetitionMode = Constants.TEXTURE_REPETITION_NOISE_BLEND;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: false, map: null });
+
+            // On WebGL 1, PBRMaterial samples the textures without repetition breaking.
+            version.mockReturnValue(1);
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1" });
+
+            version.mockReturnValue(2);
+            material.textureRepetitionMode = Constants.TEXTURE_REPETITION_NONE;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1" });
+        });
     });
 });

@@ -373,6 +373,25 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                 },
                 automaticGlossiness(0.5) * (64 / 255) * 0.8,
             ],
+            // Nor does it break the repetition of the textures as the material's texture repetition modes do, so it keeps the
+            // micro-surface alone there too, where the plain samples would lower it.
+            [
+                {
+                    name: "PBRMaterial with the glossiness derived from textures, under texture repetition",
+                    materialClass: "PBRMaterial",
+                    properties: {
+                        reflectivityTexture: { texel },
+                        reflectivityColor: [0.5, 0.5, 0.5],
+                        microSurface: 0.6,
+                        useAutoMicroSurfaceFromReflectivityMap: true,
+                        microSurfaceTexture: lowHighMicroSurface,
+                        // Constants.TEXTURE_REPETITION_NOISE_BLEND
+                        textureRepetitionMode: 1,
+                    },
+                    uv: uvSets.uv,
+                },
+                0.6,
+            ],
             // The texture's alpha takes precedence over the other sources, as in the material.
             [
                 {
