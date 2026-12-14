@@ -470,11 +470,40 @@ export class ThinEngine extends AbstractEngine {
         return null;
     }
 
+    private _createdEffectCollectors: Set<Effect>[] = [];
+    private _effectCollections = new Set<Set<Effect>>();
+
     /**
      * @internal
      */
     public override _areAllEffectsReadyExcept(ignoredEffects: ReadonlySet<Effect>): boolean {
-        return this.areAllEffectsReady() || Object.values(this._compiledEffects).every((effect) => ignoredEffects.has(effect) || effect.isReady());
+        // An engine that replaces areAllEffectsReady has readiness rules this class does not know, so its answer is kept as it is
+        if (this.areAllEffectsReady !== ThinEngine.prototype.areAllEffectsReady) {
+            return this.areAllEffectsReady();
+        }
+
+        for (const key in this._compiledEffects) {
+            const effect = this._compiledEffects[key];
+
+            if (!ignoredEffects.has(effect) && !effect.isReady()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @internal
+     */
+    public override _collectCreatedEffects(action: () => void, created: Set<Effect>): void {
+        this._createdEffectCollectors.push(created);
+        this._effectCollections.add(created);
+        try {
+            action();
+        } finally {
+            this._createdEffectCollectors.pop();
+        }
     }
 
     /**
@@ -2095,6 +2124,15 @@ export class ThinEngine extends AbstractEngine {
                 onCompiled(compiledEffect);
             }
             compiledEffect._refCount++;
+            if (!this._createdEffectCollectors.length) {
+                // A request from outside a probe makes the effect count for every check again, whoever created it first
+                for (const collection of this._effectCollections) {
+                    collection.delete(compiledEffect);
+                    if (!collection.size) {
+                        this._effectCollections.delete(collection);
+                    }
+                }
+            }
             return compiledEffect;
         }
         if (this._gl) {
@@ -2116,6 +2154,10 @@ export class ThinEngine extends AbstractEngine {
             (<IEffectCreationOptions>attributesNamesOrOptions).extraInitializationsAsync ?? extraInitializationsAsync
         );
         this._compiledEffects[name] = effect;
+
+        for (const created of this._createdEffectCollectors) {
+            created.add(effect);
+        }
 
         return effect;
     }

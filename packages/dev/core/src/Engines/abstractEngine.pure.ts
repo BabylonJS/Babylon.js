@@ -411,15 +411,11 @@ export abstract class AbstractEngine {
     }
 
     /**
-     * Runs the action and returns the effects that it created.
-     * @param action the function to run
-     * @returns the effects that were not compiled before the action
+     * Runs the action and adds the effects that it creates to the set. Engines that cannot leave effects out of their readiness only run the action.
      * @internal
      */
-    public _collectCreatedEffects(action: () => void): Effect[] {
-        const before = new Set(Object.values(this._compiledEffects));
+    public _collectCreatedEffects(action: () => void, _created: Set<Effect>): void {
         action();
-        return Object.values(this._compiledEffects).filter((effect) => !before.has(effect));
     }
 
     /**

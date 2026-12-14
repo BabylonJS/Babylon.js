@@ -1,7 +1,9 @@
 import { FreeCamera } from "core/Cameras/freeCamera";
+import { AbstractEngine } from "core/Engines/abstractEngine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Vector3 } from "core/Maths/math.vector";
 import { ThinEngine } from "core/Engines/thinEngine";
+import { WebGPUEngine } from "core/Engines/webgpuEngine";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import type { Effect } from "core/Materials/effect";
 import type { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -402,6 +404,29 @@ describe("Scene readiness polling", () => {
         scene.customRenderTargets.length = 0;
     });
 
+    it("calls a wait on the render targets when a target that finishes on the last check makes a registered check pass", () => {
+        // the render target is the first to see that the deadline poll is due, and the check registered with addIsReadyCheck follows it
+        let flag = false;
+        const readyTime = performance.now() + 99;
+        scene.customRenderTargets.push({
+            isReadyForRendering: () => {
+                flag ||= performance.now() >= readyTime;
+                return flag;
+            },
+        } as unknown as RenderTargetTexture);
+        scene.addIsReadyCheck({ isReady: () => flag });
+        scene.onReadyTimeoutDuration = 100;
+        const strictWait = vi.fn();
+        const onTimeout = vi.fn();
+        scene.onReadyTimeoutObservable.add(onTimeout);
+        scene.executeWhenReady(strictWait, true);
+        vi.advanceTimersByTime(300);
+
+        expect(strictWait).toHaveBeenCalledTimes(1);
+        expect(onTimeout).not.toHaveBeenCalled();
+        scene.customRenderTargets.length = 0;
+    });
+
     it("gives a wait that a callback requests on the last check a check of its own", () => {
         // the scene is first ready at the check that runs at the deadline
         readyAfter(99);
@@ -653,15 +678,33 @@ describe("Scene readiness polling", () => {
         expect(vi.getTimerCount()).toBe(1);
     });
 
+    // Creates the effect, or gets it from the cache of the engine, the way a material does. Its readiness is the given one.
+    const requestEffect = (key: string, isReady: () => boolean) => {
+        const effect = engine.createEffect(
+            { vertexSource: key, fragmentSource: key },
+            { attributes: [], uniformsNames: [], uniformBuffersNames: [], samplers: [], defines: "" } as any,
+            engine
+        );
+        if (!vi.isMockFunction(effect.isReady)) {
+            vi.spyOn(effect, "isReady").mockImplementation(isReady);
+        }
+        return effect;
+    };
+
+    const removeEffect = (effect?: Effect) => {
+        if (effect) {
+            delete (engine as unknown as { _compiledEffects: { [key: string]: Effect } })._compiledEffects[effect._key];
+        }
+    };
+
     // NullEngine reports every effect ready: use the WebGL check, and let the first probe of a render target start an effect that stays pending
     const renderTargetStartingAnEffect = () => {
-        const state = { ready: false, probes: 0 };
-        const compiledEffects = (engine as unknown as { _compiledEffects: { [key: string]: Effect } })._compiledEffects;
-        vi.spyOn(engine, "areAllEffectsReady").mockImplementation(() => ThinEngine.prototype.areAllEffectsReady.call(engine));
+        const state: { ready: boolean; probes: number; effect?: Effect } = { ready: false, probes: 0 };
+        engine.areAllEffectsReady = ThinEngine.prototype.areAllEffectsReady;
         scene.customRenderTargets.push({
             isReadyForRendering: () => {
                 state.probes++;
-                compiledEffects["renderTargetOnly"] ??= { isReady: () => state.ready } as unknown as Effect;
+                state.effect ??= requestEffect("renderTargetOnly", () => state.ready);
                 return state.ready;
             },
             dispose: () => {},
@@ -669,7 +712,7 @@ describe("Scene readiness polling", () => {
         return {
             state,
             release: () => {
-                delete compiledEffects["renderTargetOnly"];
+                removeEffect(state.effect);
                 scene.customRenderTargets.length = 0;
             },
         };
@@ -744,8 +787,34 @@ describe("Scene readiness polling", () => {
 
     it("does not hold an ordinary wait back for an effect that a render target started when isReady is overridden", () => {
         const target = renderTargetStartingAnEffect();
-        const isReady = scene.isReady.bind(scene);
-        scene.isReady = (checkRenderTargets) => isReady(checkRenderTargets);
+        const isReady = scene.isReady;
+        scene.isReady = (checkRenderTargets) => isReady.call(scene, checkRenderTargets);
+        readyAfter(50);
+        const ordinary = vi.fn();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+
+        target.state.ready = true;
+        vi.advanceTimersByTime(200);
+
+        expect(strict).toHaveBeenCalledTimes(1);
+        target.release();
+    });
+
+    it("does not hold an ordinary wait back for an effect of a render target that an isReady override probes through the scene", () => {
+        const target = renderTargetStartingAnEffect();
+        const own = scene.customRenderTargets.pop()!;
+        const isReady = scene.isReady;
+        scene.isReady = (checkRenderTargets) => {
+            const ready = isReady.call(scene, checkRenderTargets);
+            return checkRenderTargets ? scene.isRenderTargetReadyForRendering(own) && ready : ready;
+        };
         readyAfter(50);
         const ordinary = vi.fn();
         const strict = vi.fn();
@@ -919,9 +988,9 @@ describe("Scene readiness polling", () => {
         [
             "the override itself, after the built-in check",
             (_: { probes: number }, create: () => void) => {
-                const isReady = scene.isReady.bind(scene);
+                const isReady = scene.isReady;
                 scene.isReady = (checkRenderTargets) => {
-                    const ready = isReady(checkRenderTargets);
+                    const ready = isReady.call(scene, checkRenderTargets);
                     if (checkRenderTargets) {
                         create();
                     }
@@ -932,8 +1001,8 @@ describe("Scene readiness polling", () => {
         [
             "a shared check that runs after the probes",
             (state: { probes: number }, create: () => void) => {
-                const isReady = scene.isReady.bind(scene);
-                scene.isReady = (checkRenderTargets) => isReady(checkRenderTargets);
+                const isReady = scene.isReady;
+                scene.isReady = (checkRenderTargets) => isReady.call(scene, checkRenderTargets);
                 scene.addIsReadyCheck({
                     isReady: () => {
                         if (state.probes > 0) {
@@ -946,9 +1015,9 @@ describe("Scene readiness polling", () => {
         ],
     ])("holds an ordinary wait back for an effect of the strict check that no render target probe created: %s", (_, install) => {
         const target = renderTargetStartingAnEffect();
-        const compiledEffects = (engine as unknown as { _compiledEffects: { [key: string]: Effect } })._compiledEffects;
         let sharedReady = false;
-        install(target.state, () => (compiledEffects["shared"] ??= { isReady: () => sharedReady } as unknown as Effect));
+        let shared: Effect | undefined;
+        install(target.state, () => (shared ??= requestEffect("shared", () => sharedReady)));
         // the first ordinary check fails, so that the shared effect exists before an ordinary check can pass
         readyAfter(50);
         const ordinary = vi.fn();
@@ -971,7 +1040,7 @@ describe("Scene readiness polling", () => {
         vi.advanceTimersByTime(200);
 
         expect(strict).toHaveBeenCalledTimes(1);
-        delete compiledEffects["shared"];
+        removeEffect(shared);
         target.release();
     });
 
@@ -979,13 +1048,13 @@ describe("Scene readiness polling", () => {
         const target = renderTargetStartingAnEffect();
         const camera = new FreeCamera("camera", Vector3.Zero(), scene);
         camera.renderPassId = 7;
-        const isReady = scene.isReady.bind(scene);
+        const isReady = scene.isReady;
         let fail = true;
         scene.isReady = (checkRenderTargets) => {
             if (checkRenderTargets && fail) {
                 throw new Error("strict check failed");
             }
-            return isReady(checkRenderTargets);
+            return isReady.call(scene, checkRenderTargets);
         };
         engine.currentRenderPassId = 3;
 
@@ -1003,7 +1072,7 @@ describe("Scene readiness polling", () => {
         target.release();
     });
 
-    it("runs the shared checks once for each probe of the render targets while a mixed wait stays busy", () => {
+    it.each(["a mixed wait", "a wait on the render targets alone"])("runs the shared checks once for each probe of the render targets while %s stays busy", (waits) => {
         let probes = 0;
         scene.customRenderTargets.push({
             isReadyForRendering: () => {
@@ -1013,7 +1082,9 @@ describe("Scene readiness polling", () => {
         } as unknown as RenderTargetTexture);
         readyAfter(Infinity);
         scene.onReadyTimeoutDuration = 0;
-        scene.executeWhenReady(() => {});
+        if (waits === "a mixed wait") {
+            scene.executeWhenReady(() => {});
+        }
         scene.executeWhenReady(() => {}, true);
         const probesAtStart = probes;
         const checksAtStart = checks;
@@ -1090,9 +1161,8 @@ describe("Scene readiness polling", () => {
 
     it("holds an ordinary wait back for a render target effect that another object of the scene checks itself", () => {
         const target = renderTargetStartingAnEffect();
-        const compiledEffects = (engine as unknown as { _compiledEffects: { [key: string]: Effect } })._compiledEffects;
         // a mesh, a particle system or a layer reports the effect it was given, which is the cached object when the key is shared
-        scene.addIsReadyCheck({ isReady: () => compiledEffects["renderTargetOnly"]?.isReady() ?? true });
+        scene.addIsReadyCheck({ isReady: () => target.state.effect?.isReady() ?? true });
         const ordinary = vi.fn();
         const strict = vi.fn();
 
@@ -1109,6 +1179,34 @@ describe("Scene readiness polling", () => {
         expect(ordinary).toHaveBeenCalledTimes(1);
         expect(strict).toHaveBeenCalledTimes(1);
         target.release();
+    });
+
+    it("holds an ordinary wait back for a pending effect that a render target probe and a check of the scene both request", () => {
+        engine.areAllEffectsReady = ThinEngine.prototype.areAllEffectsReady;
+        // the check returns true without testing the effect, so only the effect cache can hold the ordinary wait back
+        scene.customRenderTargets.push({
+            isReadyForRendering: () => {
+                requestEffect("shared", () => false);
+                return false;
+            },
+            dispose: () => {},
+        } as unknown as RenderTargetTexture);
+        scene.addIsReadyCheck({
+            isReady: () => {
+                requestEffect("shared", () => false);
+                return true;
+            },
+        });
+        const strict = vi.fn();
+        const ordinary = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(500);
+
+        expect(ordinary).not.toHaveBeenCalled();
+        expect(strict).not.toHaveBeenCalled();
+        scene.customRenderTargets.length = 0;
     });
 
     it("leaves a pending render target effect out of the ordinary wait that a callback starts after a nested strict wait", () => {
@@ -1146,9 +1244,9 @@ describe("Scene readiness polling", () => {
 
     it("keeps the condition of an isReady override on both kinds of waiters", () => {
         scene.customRenderTargets.push({ isReadyForRendering: () => true } as unknown as RenderTargetTexture);
-        const isReady = scene.isReady.bind(scene);
+        const isReady = scene.isReady;
         let allowed = false;
-        scene.isReady = (checkRenderTargets) => isReady(checkRenderTargets) && allowed;
+        scene.isReady = (checkRenderTargets) => isReady.call(scene, checkRenderTargets) && allowed;
         const ordinary = vi.fn();
         const strict = vi.fn();
 
@@ -1164,4 +1262,195 @@ describe("Scene readiness polling", () => {
         expect(strict).toHaveBeenCalledTimes(1);
         scene.customRenderTargets.length = 0;
     });
+
+    const renderTarget = (isReadyForRendering: () => boolean) => ({ isReadyForRendering, dispose: () => {} }) as unknown as RenderTargetTexture;
+
+    it("keeps an ordinary wait pending while the engine has its own reason not to be ready", () => {
+        const target = renderTargetStartingAnEffect();
+        let busy = true;
+        // an engine subclass that adds a condition of its own to the built-in check
+        engine.areAllEffectsReady = () => ThinEngine.prototype.areAllEffectsReady.call(engine) && !busy;
+        const ordinary = vi.fn();
+
+        scene.executeWhenReady(vi.fn(), true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+        expect(ordinary).not.toHaveBeenCalled();
+
+        // everything the built-in check looks at is ready, only the engine's own condition is left
+        target.state.ready = true;
+        vi.advanceTimersByTime(200);
+        expect(ordinary).not.toHaveBeenCalled();
+
+        busy = false;
+        vi.advanceTimersByTime(200);
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        target.release();
+    });
+
+    it("reports the timeout to a listener that an ordinary callback adds on the last check", () => {
+        scene.onReadyTimeoutDuration = 100;
+        readyAfter(100);
+        scene.customRenderTargets.push(renderTarget(() => false));
+        const listener = vi.fn();
+
+        scene.executeWhenReady(vi.fn(), true);
+        scene.executeWhenReady(() => scene.onReadyTimeoutObservable.add(listener));
+        vi.advanceTimersByTime(200);
+
+        expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    it("ends the timeout dispatch when a listener subscribes a new function each time it runs", () => {
+        scene.onReadyTimeoutDuration = 100;
+        readyAfter(1000);
+        let calls = 0;
+        const arm = () => {
+            scene.onReadyTimeoutObservable.addOnce(() => {
+                // bounded, so that a dispatch that keeps going fails the test instead of hanging it
+                if (++calls < 5) {
+                    arm();
+                }
+            });
+        };
+        arm();
+
+        scene.executeWhenReady(vi.fn());
+        vi.advanceTimersByTime(200);
+
+        expect(calls).toBe(1);
+    });
+
+    it("answers about every effect to a callback that runs while the poll checks the effects", () => {
+        const target = renderTargetStartingAnEffect();
+        const answers: boolean[] = [];
+        let asking = false;
+        // stands for an effect whose compile callback asks the engine whether everything is ready
+        const compiling = requestEffect("compiling", () => {
+            if (!asking && target.state.probes > 0) {
+                asking = true;
+                answers.push(engine.areAllEffectsReady());
+                asking = false;
+            }
+            return true;
+        });
+        const ordinary = vi.fn();
+        // the first ordinary check fails, so that a render target has been probed before an ordinary check passes
+        readyAfter(10);
+
+        scene.executeWhenReady(vi.fn(), true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(50);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(answers.length).toBeGreaterThan(0);
+        expect(answers).not.toContain(true);
+        removeEffect(compiling);
+        target.release();
+    });
+
+    it("restores the render pass id when a render target throws during the poll", () => {
+        const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+        camera.renderPassId = 7;
+        scene.customRenderTargets.push(
+            renderTarget(() => {
+                throw new Error("probe failed");
+            })
+        );
+        engine.currentRenderPassId = 3;
+
+        expect(() => scene.executeWhenReady(vi.fn(), true)).toThrow("probe failed");
+        expect(engine.currentRenderPassId).toBe(3);
+        scene.customRenderTargets.length = 0;
+    });
+
+    it("restores the render pass id when a check throws in the ordinary check of an isReady override", () => {
+        const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+        camera.renderPassId = 7;
+        const isReady = scene.isReady;
+        scene.isReady = (checkRenderTargets) => isReady.call(scene, checkRenderTargets);
+        scene.addIsReadyCheck({
+            isReady: () => {
+                throw new Error("check failed");
+            },
+        });
+        engine.currentRenderPassId = 3;
+
+        expect(() => scene.executeWhenReady(vi.fn())).toThrow("check failed");
+        expect(engine.currentRenderPassId).toBe(3);
+    });
+
+    it("keeps every effect in an isReady(false) call that a render target makes while it is probed", () => {
+        const target = renderTargetStartingAnEffect();
+        const answers: boolean[] = [];
+        scene.customRenderTargets.push(
+            renderTarget(() => {
+                answers.push(scene.isReady(false));
+                return true;
+            })
+        );
+
+        scene.executeWhenReady(vi.fn(), true);
+        vi.advanceTimersByTime(50);
+
+        expect(answers.length).toBeGreaterThan(1);
+        expect(answers).not.toContain(true);
+        target.release();
+    });
+
+    it("answers an isReady(false) call made by a readiness check during the poll as an ordinary call", () => {
+        const target = renderTargetStartingAnEffect();
+        const answers: boolean[] = [];
+        const probesAround: number[][] = [];
+        let nested = false;
+        scene.addIsReadyCheck({
+            isReady: () => {
+                if (!nested) {
+                    nested = true;
+                    const probes = target.state.probes;
+                    answers.push(scene.isReady(false));
+                    probesAround.push([probes, target.state.probes]);
+                    nested = false;
+                }
+                return true;
+            },
+        });
+
+        scene.executeWhenReady(vi.fn(), true);
+        vi.advanceTimersByTime(50);
+
+        expect(answers.length).toBeGreaterThan(1);
+        // the effect of the render target is still pending, and the nested call does not probe the render targets again
+        expect(answers).not.toContain(true);
+        for (const [before, after] of probesAround) {
+            expect(after).toBe(before);
+        }
+        target.release();
+    });
+
+    it.each(["records its effects", "runs the probes directly, as WebGPUEngine does"])(
+        "does not list the effect cache to probe the render targets with an engine that %s",
+        (engineKind) => {
+            // WebGPUEngine keeps the pass-through of AbstractEngine
+            expect(WebGPUEngine.prototype._collectCreatedEffects).toBe(AbstractEngine.prototype._collectCreatedEffects);
+            if (engineKind !== "records its effects") {
+                engine._collectCreatedEffects = AbstractEngine.prototype._collectCreatedEffects;
+            }
+            const holder = engine as unknown as { _compiledEffects: object };
+            let listings = 0;
+            holder._compiledEffects = new Proxy(holder._compiledEffects, {
+                ownKeys: (effects) => {
+                    listings++;
+                    return Reflect.ownKeys(effects);
+                },
+            });
+            scene.customRenderTargets.push(renderTarget(() => false));
+
+            scene.executeWhenReady(vi.fn(), true);
+            vi.advanceTimersByTime(200);
+
+            expect(listings).toBe(0);
+            scene.customRenderTargets.length = 0;
+        }
+    );
 });
