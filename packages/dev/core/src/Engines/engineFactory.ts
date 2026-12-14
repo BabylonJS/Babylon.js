@@ -19,6 +19,18 @@ export class EngineFactory {
         if (supported) {
             return await WebGPUEngine.CreateAsync(canvas, options as WebGPUEngineOptions);
         }
+        if ((options as WebGPUEngineOptions)?.featureLevel) {
+            // IsSupportedAsync requests a core adapter, which resolves to null on
+            // compatibility-mode-only devices (e.g. OpenGL ES 3.1 Android devices
+            // without Vulkan). A caller who explicitly opted into another feature
+            // level may still get an adapter, so try before falling back. This is
+            // opt-in only: without featureLevel the fallback below is unchanged.
+            try {
+                return await WebGPUEngine.CreateAsync(canvas, options as WebGPUEngineOptions);
+            } catch {
+                // No adapter at the requested feature level either: fall back below.
+            }
+        }
         if (Engine.IsSupported) {
             return new Engine(canvas, undefined, options as EngineOptions);
         }
