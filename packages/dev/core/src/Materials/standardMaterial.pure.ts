@@ -786,7 +786,7 @@ export class StandardMaterial extends StandardMaterialBase {
         const engine = scene.getEngine();
 
         // Lights
-        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
+        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
         defines.SKIP_OUT_OF_RANGE_LIGHTING = this._skipOutOfRangeLighting;
 
         if (!AreLightsTexturesReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting)) {

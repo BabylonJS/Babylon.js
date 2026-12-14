@@ -516,11 +516,44 @@ export function BindLight(light: Light, lightIndex: number, scene: Scene, effect
  */
 const _NonLightVertexUniformBufferCount = 4;
 
-/** Reflection paths can use several sampler uniforms for one active texture, so reserve additional non-light slots. */
-const _AdditionalNonLightFragmentSamplerCount = 4;
-
 /** Light counts already warned about, per engine, so the warning is emitted once. */
 const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<string>>();
+
+function GetSharedSamplerCount(scene: Scene, material: Material | undefined, defines: any): number {
+    const activeTextures = material?.getActiveTextures() ?? [];
+    let samplerCount = activeTextures.length;
+
+    if (defines["REFLECTION"]) {
+        const reflectionTexture = (material as (Material & { reflectionTexture?: Nullable<BaseTexture> }) | undefined)?.reflectionTexture ?? scene.environmentTexture;
+        const reflectionSamplers = defines["LODBASEDMICROSFURACE"] === undefined || defines["LODBASEDMICROSFURACE"] ? 1 : 3;
+        samplerCount += reflectionSamplers - (reflectionTexture && activeTextures.includes(reflectionTexture) ? 1 : 0);
+
+        if (defines["USEIRRADIANCEMAP"]) {
+            samplerCount++;
+        }
+        if (defines["IBL_CDF_FILTERING"]) {
+            samplerCount++;
+        }
+    }
+
+    if (defines["ENVIRONMENTBRDF"]) {
+        samplerCount++;
+    }
+    if (defines["AREALIGHTUSED"]) {
+        samplerCount += 2;
+    }
+    if (defines["BONETEXTURE"]) {
+        samplerCount++;
+    }
+    if (defines["MORPHTARGETS_TEXTURE"]) {
+        samplerCount++;
+    }
+    if (defines["ORDER_INDEPENDENT_TRANSPARENCY"]) {
+        samplerCount += 2;
+    }
+
+    return samplerCount;
+}
 
 function GetLightSamplerCount(defines: any, lightIndex: number, isWebGPU: boolean): number {
     let samplerCount = 0;
@@ -838,10 +871,19 @@ export function AreLightsTexturesReady(scene: Scene, mesh: AbstractMesh, maxSimu
  * @param specularSupported Specifies whether specular is supported or not (override lights data)
  * @param maxSimultaneousLights Specifies how manuy lights can be added to the effect at max
  * @param disableLighting Specifies whether the lighting is disabled (override scene and light)
+ * @param material The material whose sampler demand is used to budget light samplers
  * @returns true if normals will be required for the rest of the effect
  */
-export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, defines: any, specularSupported: boolean, maxSimultaneousLights = 4, disableLighting = false): boolean {
-    if (!defines._areLightsDirty) {
+export function PrepareDefinesForLights(
+    scene: Scene,
+    mesh: AbstractMesh,
+    defines: any,
+    specularSupported: boolean,
+    maxSimultaneousLights = 4,
+    disableLighting = false,
+    material?: Material
+): boolean {
+    if (!defines._areLightsDirty && !defines._areTexturesDirty) {
         return defines._needNormals;
     }
 
@@ -851,11 +893,9 @@ export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, define
     maxSimultaneousLights = GetSupportedSimultaneousLights(scene, maxSimultaneousLights);
     const engine = scene.getEngine();
     const maxTexturesImageUnits = engine.getCaps().maxTexturesImageUnits;
-    const activeMaterialTextureCount = typeof maxTexturesImageUnits === "number" ? (mesh.material?.getActiveTextures().length ?? 0) : 0;
+    const effectiveMaterial = material ?? mesh.material ?? undefined;
     const fragmentSamplerUnitsAvailable =
-        typeof maxTexturesImageUnits === "number"
-            ? Math.max(0, maxTexturesImageUnits - activeMaterialTextureCount - _AdditionalNonLightFragmentSamplerCount)
-            : Number.POSITIVE_INFINITY;
+        typeof maxTexturesImageUnits === "number" ? Math.max(0, maxTexturesImageUnits - GetSharedSamplerCount(scene, effectiveMaterial, defines)) : Number.POSITIVE_INFINITY;
 
     let lightIndex = 0;
     let lightSamplerUnitsUsed = 0;

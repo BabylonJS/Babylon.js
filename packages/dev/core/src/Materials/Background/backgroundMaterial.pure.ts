@@ -611,7 +611,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
         const engine = scene.getEngine();
 
         // Lights
-        PrepareDefinesForLights(scene, mesh, defines, false, this._maxSimultaneousLights);
+        PrepareDefinesForLights(scene, mesh, defines, false, this._maxSimultaneousLights, false, this);
         defines._needNormals = true;
 
         if (!AreLightsTexturesReady(scene, mesh, this._maxSimultaneousLights)) {

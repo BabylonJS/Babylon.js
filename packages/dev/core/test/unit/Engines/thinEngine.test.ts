@@ -333,6 +333,14 @@ describe("Engine", () => {
 
 describe("ThinEngine", () => {
     describe("uniform buffer limits", () => {
+        beforeEach(() => {
+            vi.stubGlobal("WebGL2RenderingContext", { SRGB: 0x8c40, SRGB8: 0x8c41, SRGB8_ALPHA8: 0x8c43 });
+        });
+
+        afterEach(() => {
+            vi.unstubAllGlobals();
+        });
+
         it("reports the lower WebGL2 per-stage uniform block limit", () => {
             const { canvas, context } = CreateMockWebGL2Canvas();
             vi.spyOn(context, "getParameter").mockImplementation((parameter) => {

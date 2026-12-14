@@ -836,13 +836,13 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             nodeMaterial.imageProcessingConfiguration.prepareDefines(defines);
         }
 
-        if (!defines._areLightsDirty) {
+        if (!defines._areLightsDirty && !defines._areTexturesDirty) {
             return;
         }
 
         if (!this.light) {
             // Lights
-            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights);
+            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights, false, nodeMaterial);
             defines._needNormals = true;
 
             // Multiview

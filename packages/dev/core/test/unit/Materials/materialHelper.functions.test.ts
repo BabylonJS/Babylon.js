@@ -140,7 +140,9 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
             receiveShadows: false,
         }) as unknown as AbstractMesh;
 
-    const makeDefines = () => ({ _areLightsDirty: true, _needNormals: false, rebuild: () => {} }) as any;
+    const makeMaterial = (textures: unknown[] = [], reflectionTexture?: unknown) => ({ getActiveTextures: () => textures, reflectionTexture }) as any;
+
+    const makeDefines = () => ({ _areLightsDirty: true, _areTexturesDirty: false, _needNormals: false, rebuild: () => {} }) as any;
 
     it("reports the requested count unchanged on engines that do not report the limit", () => {
         // WebGL1 and native do not report a per-stage uniform buffer count, so nothing should be clamped.
@@ -216,22 +218,81 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         warn.mockRestore();
     });
 
-    it("clamps lights with IES samplers to the remaining fragment texture-unit budget", () => {
+    it("budgets light samplers against the effective material texture demand", () => {
         const warn = spyOnWarn();
         const mesh = makeMesh(12, (defines, lightIndex) => {
             defines["IESLIGHTTEXTURE" + lightIndex] = true;
         }) as any;
-        mesh.material = { getActiveTextures: () => [{}, {}] };
+        mesh.material = makeMaterial(new Array(20).fill({}));
+        const effectiveMaterial = makeMaterial(new Array(5).fill({}));
         const defines = makeDefines();
 
-        PrepareDefinesForLights(makeScene(undefined, true, 16), mesh, defines, true, 32);
+        PrepareDefinesForLights(makeScene(undefined, true, 16), mesh, defines, true, 32, false, effectiveMaterial);
 
-        expect(defines["LIGHTCOUNT"]).toBe(10);
-        expect(defines["LIGHT9"]).toBe(true);
-        expect(defines["LIGHT10"]).toBe(false);
+        expect(defines["LIGHTCOUNT"]).toBe(11);
+        expect(defines["LIGHT10"]).toBe(true);
+        expect(defines["LIGHT11"]).toBe(false);
         expect(warn).toHaveBeenCalledTimes(1);
-        expect(String(warn.mock.calls[0][0])).toContain("11 fragment texture units");
+        expect(String(warn.mock.calls[0][0])).toContain("12 fragment texture units");
+        expect(String(warn.mock.calls[0][0])).toContain("11 are available");
         warn.mockRestore();
+    });
+
+    it("reserves shared PBR reflection, irradiance, BRDF and area-light samplers", () => {
+        const mesh = makeMesh(4, (defines, lightIndex) => {
+            defines["IESLIGHTTEXTURE" + lightIndex] = true;
+        });
+        const defines = makeDefines();
+        Object.assign(defines, {
+            REFLECTION: true,
+            LODBASEDMICROSFURACE: true,
+            USEIRRADIANCEMAP: true,
+            ENVIRONMENTBRDF: true,
+            AREALIGHTUSED: true,
+        });
+
+        PrepareDefinesForLights(makeScene(undefined, true, 8), mesh, defines, true, 4, false, makeMaterial());
+
+        expect(defines["LIGHTCOUNT"]).toBe(3);
+    });
+
+    it("counts a StandardMaterial reflection map as one sampler", () => {
+        const reflectionTexture = {};
+        const material = makeMaterial([reflectionTexture, {}, {}, {}, {}], reflectionTexture);
+        const mesh = makeMesh(4, (defines, lightIndex) => {
+            defines["IESLIGHTTEXTURE" + lightIndex] = true;
+        });
+        const defines = makeDefines();
+        defines.REFLECTION = true;
+
+        PrepareDefinesForLights(makeScene(undefined, true, 8), mesh, defines, true, 4, false, material);
+
+        expect(defines["LIGHTCOUNT"]).toBe(3);
+    });
+
+    it("recalculates the sampler budget when material textures are added or removed", () => {
+        const textures: unknown[] = [];
+        const material = { getActiveTextures: () => textures } as any;
+        const mesh = makeMesh(10, (defines, lightIndex) => {
+            defines["IESLIGHTTEXTURE" + lightIndex] = true;
+        });
+        const defines = makeDefines();
+        const scene = makeScene(undefined, true, 8);
+
+        PrepareDefinesForLights(scene, mesh, defines, true, 10, false, material);
+        expect(defines["LIGHTCOUNT"]).toBe(8);
+
+        textures.push(...new Array(6).fill({}));
+        defines._areLightsDirty = false;
+        defines._areTexturesDirty = true;
+        PrepareDefinesForLights(scene, mesh, defines, true, 10, false, material);
+        expect(defines["LIGHTCOUNT"]).toBe(2);
+
+        textures.length = 0;
+        defines._areLightsDirty = false;
+        defines._areTexturesDirty = true;
+        PrepareDefinesForLights(scene, mesh, defines, true, 10, false, material);
+        expect(defines["LIGHTCOUNT"]).toBe(8);
     });
 
     it("counts multiple per-light samplers and does not limit lights without sampler demand", () => {

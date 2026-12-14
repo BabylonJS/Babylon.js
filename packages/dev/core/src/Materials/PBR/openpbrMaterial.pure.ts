@@ -3394,7 +3394,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const engine = scene.getEngine();
 
         // Lights
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
         defines._needNormals = true;
 
         // Multiview
