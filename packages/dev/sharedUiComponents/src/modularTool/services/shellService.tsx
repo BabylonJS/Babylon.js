@@ -770,6 +770,11 @@ const useStyles = makeStyles({
         },
         [ResponsiveLayoutQuery]: {
             minWidth: 0,
+        },
+        [CompactHorizontalQuery]: {
+            minHeight: 0,
+        },
+        [ShortLandscapeQuery]: {
             minHeight: 0,
         },
         [StackedLayoutQuery]: {
