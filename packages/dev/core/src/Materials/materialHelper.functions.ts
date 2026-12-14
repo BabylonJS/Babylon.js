@@ -516,7 +516,7 @@ export function BindLight(light: Light, lightIndex: number, scene: Scene, effect
  */
 const _NonLightVertexUniformBufferCount = 4;
 
-/** Light counts already warned about, per engine, so the warning is emitted once. */
+/** Light budget warnings already emitted, per engine. */
 const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<string>>();
 
 function GetSharedSamplerCount(scene: Scene, material: Material | undefined, defines: any): number {
@@ -549,7 +549,6 @@ function GetSharedSamplerCount(scene: Scene, material: Material | undefined, def
 function GetLightSamplerCount(defines: any, lightIndex: number, isWebGPU: boolean): number {
     let samplerCount = 0;
 
-    // Shadows are left to effect fallbacks, which can drop a shadow without dropping its light.
     if (defines["PROJECTEDLIGHTTEXTURE" + lightIndex]) {
         samplerCount++;
     }
@@ -564,6 +563,33 @@ function GetLightSamplerCount(defines: any, lightIndex: number, isWebGPU: boolea
     }
 
     return samplerCount;
+}
+
+function BudgetShadowSamplers(engine: AbstractEngine, defines: any, lightCount: number, samplerUnitsAvailable: number): boolean {
+    let hasShadows = false;
+    let shadowsDropped = false;
+
+    // Spend the remaining units on shadows only after reserving the samplers needed by all accepted lights.
+    for (let lightIndex = 0; lightIndex < lightCount; lightIndex++) {
+        if (!defines["SHADOW" + lightIndex]) {
+            continue;
+        }
+
+        const samplerCount = defines["SHADOWPCSS" + lightIndex] ? 2 : 1;
+        if (samplerCount > samplerUnitsAvailable) {
+            ResetLightShadowDefines(defines, lightIndex);
+            shadowsDropped = true;
+        } else {
+            samplerUnitsAvailable -= samplerCount;
+            hasShadows = true;
+        }
+    }
+
+    if (shadowsDropped && ShouldWarnAboutLightBudget(engine, "shadows")) {
+        Logger.Warn("Some light shadows were disabled because their samplers would exceed the fragment texture unit limit. The lights remain enabled.");
+    }
+
+    return hasShadows;
 }
 
 /**
@@ -628,6 +654,19 @@ function PrepareDefinesForCascadesUniformBuffers(scene: Scene, defines: any, lig
     }
 }
 
+function ShouldWarnAboutLightBudget(engine: AbstractEngine, warningKey: string): boolean {
+    let warned = _LightBudgetWarnedEngines.get(engine);
+    if (!warned) {
+        warned = new Set<string>();
+        _LightBudgetWarnedEngines.set(engine, warned);
+    }
+    if (warned.has(warningKey)) {
+        return false;
+    }
+    warned.add(warningKey);
+    return true;
+}
+
 function WarnAboutClampedLights(
     engine: AbstractEngine,
     requested: number,
@@ -637,17 +676,9 @@ function WarnAboutClampedLights(
     fragmentSamplerUnitsNeeded?: number,
     fragmentSamplerUnitsAvailable?: number
 ): void {
-    let warned = _LightBudgetWarnedEngines.get(engine);
-    if (!warned) {
-        warned = new Set<string>();
-        _LightBudgetWarnedEngines.set(engine, warned);
-    }
-    const warningKey = `${requested}:${supported}`;
-    if (warned.has(warningKey)) {
+    if (!ShouldWarnAboutLightBudget(engine, `${requested}:${supported}`)) {
         return;
     }
-    warned.add(warningKey);
-
     let message =
         `maxSimultaneousLights is ${requested} but this effect can use at most ${supported} simultaneous lights. ` +
         `The ${lightsInUse} lights affecting this mesh exceed the available resource budget.`;
@@ -939,6 +970,9 @@ export function PrepareDefinesForLights(
         }
     }
 
+    if (state.shadowEnabled) {
+        state.shadowEnabled = BudgetShadowSamplers(engine, defines, lightIndex, fragmentSamplerUnitsAvailable - lightSamplerUnitsUsed);
+    }
     defines["SPECULARTERM"] = state.specularEnabled;
     defines["SHADOWS"] = state.shadowEnabled;
 
@@ -950,28 +984,8 @@ export function PrepareDefinesForLights(
     for (let index = lightIndex; index < maxLightCount; index++) {
         if (defines["LIGHT" + index] !== undefined) {
             defines["LIGHT" + index] = false;
-            defines["HEMILIGHT" + index] = false;
-            defines["POINTLIGHT" + index] = false;
-            defines["DIRLIGHT" + index] = false;
-            defines["SPOTLIGHT" + index] = false;
-            defines["AREALIGHT" + index] = false;
-            defines["CLUSTLIGHT" + index] = false;
-            defines["SHADOW" + index] = false;
-            defines["SHADOWCSM" + index] = false;
-            defines["SHADOWCSMDEBUG" + index] = false;
-            defines["SHADOWCSMNUM_CASCADES" + index] = false;
-            defines["SHADOWCSMUSESHADOWMAXZ" + index] = false;
-            defines["SHADOWCSMNOBLEND" + index] = false;
-            defines["SHADOWCSM_RIGHTHANDED" + index] = false;
-            defines["SHADOWCSMUBO" + index] = false;
-            defines["SHADOWPCF" + index] = false;
-            defines["SHADOWPCSS" + index] = false;
-            defines["SHADOWPOISSON" + index] = false;
-            defines["SHADOWESM" + index] = false;
-            defines["SHADOWCLOSEESM" + index] = false;
-            defines["SHADOWCUBE" + index] = false;
-            defines["SHADOWLOWQUALITY" + index] = false;
-            defines["SHADOWMEDIUMQUALITY" + index] = false;
+            ResetLightTypeDefines(defines, index);
+            ResetLightShadowDefines(defines, index);
         }
     }
     defines["LIGHTCOUNT"] = lightIndex;
@@ -1171,13 +1185,7 @@ export function PrepareDefinesForLight(
 
     defines["LIGHT" + lightIndex] = true;
 
-    defines["SPOTLIGHT" + lightIndex] = false;
-    defines["HEMILIGHT" + lightIndex] = false;
-    defines["POINTLIGHT" + lightIndex] = false;
-    defines["DIRLIGHT" + lightIndex] = false;
-    defines["AREALIGHT" + lightIndex] = false;
-    defines["CLUSTLIGHT" + lightIndex] = false;
-
+    ResetLightTypeDefines(defines, lightIndex);
     light.prepareLightSpecificDefines(defines, lightIndex);
 
     // FallOff.
@@ -1202,26 +1210,7 @@ export function PrepareDefinesForLight(
         state.specularEnabled = true;
     }
 
-    // Shadows
-    defines["SHADOW" + lightIndex] = false;
-    defines["SHADOWCSM" + lightIndex] = false;
-    defines["SHADOWCSMDEBUG" + lightIndex] = false;
-    defines["SHADOWCSMNUM_CASCADES" + lightIndex] = false;
-    defines["SHADOWCSMUSESHADOWMAXZ" + lightIndex] = false;
-    defines["SHADOWCSMNOBLEND" + lightIndex] = false;
-    defines["SHADOWCSM_RIGHTHANDED" + lightIndex] = false;
-    // set by PrepareDefinesForLights once it knows how many lights the effect has (PrepareDefinesForCascadesUniformBuffers):
-    // lights prepared one by one (node material light blocks) keep the effect uniforms
-    defines["SHADOWCSMUBO" + lightIndex] = false;
-    defines["SHADOWPCF" + lightIndex] = false;
-    defines["SHADOWPCSS" + lightIndex] = false;
-    defines["SHADOWPOISSON" + lightIndex] = false;
-    defines["SHADOWESM" + lightIndex] = false;
-    defines["SHADOWCLOSEESM" + lightIndex] = false;
-    defines["SHADOWCUBE" + lightIndex] = false;
-    defines["SHADOWLOWQUALITY" + lightIndex] = false;
-    defines["SHADOWMEDIUMQUALITY" + lightIndex] = false;
-
+    ResetLightShadowDefines(defines, lightIndex);
     if (mesh && mesh.receiveShadows && scene.shadowsEnabled && light.shadowEnabled) {
         const shadowGenerator = light.getShadowGenerator(scene.activeCamera) ?? light.getShadowGenerator();
         if (shadowGenerator) {
@@ -1243,6 +1232,38 @@ export function PrepareDefinesForLight(
         defines["LIGHTMAPEXCLUDED" + lightIndex] = false;
         defines["LIGHTMAPNOSPECULAR" + lightIndex] = false;
     }
+}
+
+function ResetLightTypeDefines(defines: any, lightIndex: number): void {
+    defines["SPOTLIGHT" + lightIndex] = false;
+    defines["HEMILIGHT" + lightIndex] = false;
+    defines["POINTLIGHT" + lightIndex] = false;
+    defines["DIRLIGHT" + lightIndex] = false;
+    defines["AREALIGHT" + lightIndex] = false;
+    defines["CLUSTLIGHT" + lightIndex] = false;
+    defines["PROJECTEDLIGHTTEXTURE" + lightIndex] = false;
+    defines["IESLIGHTTEXTURE" + lightIndex] = false;
+    defines["RECTAREALIGHTEMISSIONTEXTURE" + lightIndex] = false;
+}
+
+function ResetLightShadowDefines(defines: any, lightIndex: number): void {
+    defines["SHADOW" + lightIndex] = false;
+    defines["SHADOWCSM" + lightIndex] = false;
+    defines["SHADOWCSMDEBUG" + lightIndex] = false;
+    defines["SHADOWCSMNUM_CASCADES" + lightIndex] = false;
+    defines["SHADOWCSMUSESHADOWMAXZ" + lightIndex] = false;
+    defines["SHADOWCSMNOBLEND" + lightIndex] = false;
+    defines["SHADOWCSM_RIGHTHANDED" + lightIndex] = false;
+    // Only the multi-light path may enable cascades buffers; individual node light blocks use effect uniforms.
+    defines["SHADOWCSMUBO" + lightIndex] = false;
+    defines["SHADOWPCF" + lightIndex] = false;
+    defines["SHADOWPCSS" + lightIndex] = false;
+    defines["SHADOWPOISSON" + lightIndex] = false;
+    defines["SHADOWESM" + lightIndex] = false;
+    defines["SHADOWCLOSEESM" + lightIndex] = false;
+    defines["SHADOWCUBE" + lightIndex] = false;
+    defines["SHADOWLOWQUALITY" + lightIndex] = false;
+    defines["SHADOWMEDIUMQUALITY" + lightIndex] = false;
 }
 
 /**

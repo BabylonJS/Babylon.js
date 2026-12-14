@@ -356,6 +356,90 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         expect(noSamplerDefines["LIGHTCOUNT"]).toBe(12);
     });
 
+    it.each([
+        ["projected and IES spot", ["PROJECTEDLIGHTTEXTURE", "IESLIGHTTEXTURE"]],
+        ["textured area", ["RECTAREALIGHTEMISSIONTEXTURE"]],
+    ])("clears the samplers when a %s light's slot is reused by a point light", (_lightType, textureDefines) => {
+        const scene = makeScene(undefined, false, 2);
+        const mesh = makeMesh(1, (defines) => {
+            for (const textureDefine of textureDefines) {
+                defines[textureDefine + 0] = true;
+            }
+        });
+        const defines = makeDefines();
+        const textures: unknown[] = [];
+        const material = makeMaterial(textures);
+        PrepareDefinesForLights(scene, mesh, defines, true, 1, false, material);
+        expect(defines["LIGHTCOUNT"]).toBe(1);
+        for (const textureDefine of textureDefines) {
+            expect(defines[textureDefine + 0]).toBe(true);
+        }
+
+        textures.push({}, {});
+        mesh.lightSources[0] = makeLight((pointDefines) => {
+            pointDefines.POINTLIGHT0 = true;
+        });
+        PrepareDefinesForLights(scene, mesh, defines, true, 1, false, material);
+
+        expect(defines["LIGHTCOUNT"]).toBe(1);
+        expect(defines.POINTLIGHT0).toBe(true);
+        for (const textureDefine of textureDefines) {
+            expect(defines[textureDefine + 0]).toBe(false);
+        }
+    });
+
+    const addShadow = (mesh: AbstractMesh, lightIndex: number, cascadedPcss = false) => {
+        mesh.lightSources[lightIndex].shadowEnabled = true;
+        vi.spyOn(mesh.lightSources[lightIndex], "getShadowGenerator").mockImplementation(
+            () =>
+                ({
+                    getShadowMap: () => ({ renderList: [mesh] }),
+                    prepareDefines: (defines, index) => {
+                        defines["SHADOW" + index] = true;
+                        defines["SHADOWPCSS" + index] = cascadedPcss;
+                        defines["SHADOWCSM" + index] = cascadedPcss;
+                    },
+                }) as ReturnType<AbstractMesh["lightSources"][number]["getShadowGenerator"]>
+        );
+    };
+
+    it.each([16, 17])("keeps eight two-sampler lights with %i units and only adds their shadow if it fits", (limit) => {
+        const scene = makeScene(undefined, false, limit);
+        scene.shadowsEnabled = true;
+        const mesh = makeMesh(8, (defines, lightIndex) => {
+            defines["IESLIGHTTEXTURE" + lightIndex] = true;
+            defines["PROJECTEDLIGHTTEXTURE" + lightIndex] = true;
+        });
+        mesh.receiveShadows = true;
+        addShadow(mesh, 0);
+        const defines = makeDefines();
+
+        PrepareDefinesForLights(scene, mesh, defines, true, 8);
+
+        expect(defines["LIGHTCOUNT"]).toBe(8);
+        expect(defines.SHADOW0).toBe(limit === 17);
+        expect(defines.SHADOWS).toBe(limit === 17);
+    });
+
+    it("skips a cascaded PCSS shadow that does not fit and keeps a later one-sampler shadow", () => {
+        const scene = makeScene(undefined, false, 1);
+        scene.shadowsEnabled = true;
+        const mesh = makeMesh(2);
+        mesh.receiveShadows = true;
+        addShadow(mesh, 0, true);
+        addShadow(mesh, 1);
+        const defines = makeDefines();
+
+        PrepareDefinesForLights(scene, mesh, defines, true, 2);
+
+        expect(defines["LIGHTCOUNT"]).toBe(2);
+        expect(defines.SHADOW0).toBe(false);
+        expect(defines.SHADOWPCSS0).toBe(false);
+        expect(defines.SHADOWCSM0).toBe(false);
+        expect(defines.SHADOW1).toBe(true);
+        expect(defines.SHADOWS).toBe(true);
+    });
+
     it("binds every light the material asked for, leaving the clamp to the defines", () => {
         const mesh = makeMesh(10);
         const bound: number[] = [];
