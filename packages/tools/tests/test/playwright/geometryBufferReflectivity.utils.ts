@@ -190,8 +190,9 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
         // Micro-surface textures, read from their red channel.
         const lowMicroSurface: Texel = [64, 0, 0, 255];
         const highMicroSurface: Texel = [191, 0, 0, 255];
-        // A micro-surface texture whose halves differ. Set to (0.25, 0.5), the sphere's first UV set reads the low half, and a
-        // third UV set set to (0.75, 0.5) reads the high half.
+        // A micro-surface texture whose halves differ. The center of the sphere, which the readback reads, is at u = 0.25 in the
+        // sphere's own first UV set, on the low half. Set to (0.25, 0.5), the first UV set reads the low half too, and a third
+        // UV set set to (0.75, 0.5) reads the high half.
         const lowHighMicroSurface: ITextureProperties = { texel: lowMicroSurface, rightTexel: highMicroSurface };
         const uvSets = { uv: [0.25, 0.5], uv3: [0.75, 0.5] } satisfies Partial<IReflectivityCase>;
         const cases: [IReflectivityCase, number][] = [
@@ -334,7 +335,7 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                 0.6,
             ],
             // The geometry pass doesn't displace texture coordinates as parallax does, so it keeps the micro-surface alone rather
-            // than sampling the textures elsewhere than the material.
+            // than sampling the textures elsewhere than the material, though the undisplaced texel would lower it.
             [
                 {
                     name: "PBRMaterial with the glossiness derived from textures, under parallax",
@@ -344,7 +345,7 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                         reflectivityColor: [0.5, 0.5, 0.5],
                         microSurface: 0.6,
                         useAutoMicroSurfaceFromReflectivityMap: true,
-                        microSurfaceTexture: { texel: highMicroSurface },
+                        microSurfaceTexture: lowHighMicroSurface,
                         albedoTexture: { texel: [255, 255, 255, 255] },
                         bumpTexture: { texel: [128, 128, 255, 255] },
                         useParallax: true,
@@ -352,7 +353,8 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                 },
                 0.6,
             ],
-            // Parallax without a scale doesn't displace the coordinates, so the geometry pass samples the textures as the material.
+            // Parallax without a scale doesn't displace the coordinates, so the geometry pass samples the textures as the material,
+            // reading the low texel.
             [
                 {
                     name: "PBRMaterial with the glossiness derived from textures, under parallax without a scale",
@@ -362,14 +364,14 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                         reflectivityColor: [0.5, 0.5, 0.5],
                         microSurface: 0.8,
                         useAutoMicroSurfaceFromReflectivityMap: true,
-                        microSurfaceTexture: { texel: highMicroSurface },
+                        microSurfaceTexture: lowHighMicroSurface,
                         albedoTexture: { texel: [255, 255, 255, 255] },
                         bumpTexture: { texel: [128, 128, 255, 255] },
                         useParallax: true,
                         parallaxScaleBias: 0,
                     },
                 },
-                automaticGlossiness(0.5) * (191 / 255) * 0.8,
+                automaticGlossiness(0.5) * (64 / 255) * 0.8,
             ],
             // The texture's alpha takes precedence over the other sources, as in the material.
             [
