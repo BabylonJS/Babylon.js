@@ -22,6 +22,7 @@ import {
     ExecutionContractVersion,
 } from "../contracts/document";
 import { type IDocumentService, type ISaveResult, type ResolveSaveSnapshot, DocumentServiceIdentity } from "../contracts/services";
+import { IsReplayablePackagePin } from "../resolve/resolutionPolicy";
 import { ReadDraft, WriteDraft, GetDraftKey, type DraftStorage } from "./drafts";
 import { CreateDefaultDocument } from "./templates";
 
@@ -327,8 +328,16 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                             cause: error,
                         });
                     }
-                    // The resolver revalidates saved package pins before reusing them.
-                    resolution = savedDocument.runtime !== "classic" && resolution ? { ...resolution, incomplete: true } : undefined;
+                    resolution =
+                        savedDocument.runtime !== "classic" && resolution
+                            ? {
+                                  ...resolution,
+                                  incomplete: true,
+                                  dependencies: Object.fromEntries(
+                                      Object.entries(resolution.dependencies).filter(([specifier, dependency]) => IsReplayablePackagePin(specifier, dependency))
+                                  ),
+                              }
+                            : undefined;
                 }
             }
             const published = resolution === savedDocument.resolution ? savedDocument : { ...savedDocument, resolution };

@@ -397,15 +397,19 @@ export const createEngine = () => ({
     dispose() {}, getFps() { return 60; }, resize() {}, runRenderLoop() {}, stopRenderLoop() {}
 });
 export const createScene = () => ({ render() {}, dispose() {} });`;
-    const unfinished = `import "./missing.js";\n${source}`;
+    const removedUrl = "https://example.com/removed-helper.js";
+    const unfinished = `import "./missing.js";\nimport "${removedUrl}";\n${source}`;
     const pin = { specifier: "pg-save-pin", version: "1.2.3", url: "https://esm.sh/pg-save-pin@1.2.3", immutable: true };
     const initial = BuildPlaygroundDocumentEnvelope({
         ...CreateDefaultDocument("babylon-esm"),
         framework: { channel: "stable", version: "9.38.0" },
         files: { "index.js": unfinished },
-        resolution: { policyVersion: 3, dependencies: { [pin.specifier]: pin } },
+        resolution: {
+            policyVersion: 3,
+            dependencies: { [pin.specifier]: pin, [removedUrl]: { specifier: removedUrl, url: removedUrl, immutable: false } },
+        },
     });
-    const revisions = [initial];
+    const revisions: (typeof initial)[] = [];
     let registryRequests = 0;
     await page.route("https://registry.npmjs.org/pg-save-pin/latest", async (route) => {
         registryRequests++;
@@ -419,26 +423,33 @@ export const createScene = () => ({ render() {}, dispose() {} });`;
     );
     await page.route("https://snippet.babylonjs.com/**", async (route) => {
         const request = route.request();
+        const path = new URL(request.url()).pathname;
         if (request.method() === "POST") {
+            expect(path).toBe(revisions.length === 0 ? "/" : "/REPAIR");
             revisions.push(request.postDataJSON());
             await route.fulfill({ json: { id: "REPAIR", version: revisions.length - 1 } });
             return;
         }
-        const revision = Number(new URL(request.url()).pathname.split("/").at(-1));
-        const { payload, ...metadata } = revisions[revision];
+        const revision = Number(path.split("/").at(-1));
+        const { payload, ...metadata } = path === "/ORIGINAL/0" ? initial : revisions[revision];
         await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
     });
     const url = new URL(nextUrl!);
-    url.hash = "REPAIR";
+    url.hash = "ORIGINAL";
     await page.goto(url.href);
     const editor = page.getByTestId("playground-next-monaco");
     const save = page.getByRole("button", { name: "Save", exact: true });
     const warning = page.getByText("Saved link is not reproducible:", { exact: false });
-    await expect(editor.locator(".view-lines")).toContainText("missing.js");
-    await save.click();
-    await expect(page).toHaveURL(/#REPAIR#1$/);
+    const removedImport = editor.locator(".view-line").filter({ hasText: removedUrl });
+    await removedImport.click();
+    await page.keyboard.press("Home");
+    await page.keyboard.press("Shift+End");
+    await page.keyboard.press("Backspace");
+    await expect(removedImport).toHaveCount(0);
+    await page.getByRole("button", { name: "Save As", exact: true }).click();
+    await expect(page).toHaveURL(/#REPAIR$/);
     const savedResolution = (revision: number) => JSON.parse(JSON.parse(revisions[revision].payload!).code).resolution;
-    expect(savedResolution(1)).toMatchObject({ incomplete: true, dependencies: { [pin.specifier]: pin } });
+    expect(savedResolution(0)).toEqual({ policyVersion: 3, incomplete: true, dependencies: { [pin.specifier]: pin } });
     await page.reload();
     await expect(editor.locator(".view-lines")).toContainText("missing.js");
     await expect(warning).toBeVisible();
@@ -451,9 +462,9 @@ export const createScene = () => ({ render() {}, dispose() {} });`;
     await Promise.all([page.waitForRequest(pin.url), run.click()]);
     await expect(page.getByRole("group", { name: "Playground status" }).getByText("Running", { exact: true })).toBeVisible();
     await save.click();
-    await expect(page).toHaveURL(/#REPAIR#2$/);
-    expect(savedResolution(2).dependencies[pin.specifier]).toEqual(pin);
-    expect(savedResolution(2).incomplete).toBeUndefined();
+    await expect(page).toHaveURL(/#REPAIR#1$/);
+    expect(savedResolution(1).dependencies[pin.specifier]).toEqual(pin);
+    expect(savedResolution(1).incomplete).toBeUndefined();
     expect(registryRequests).toBe(0);
     await expect(warning).toBeHidden();
 });

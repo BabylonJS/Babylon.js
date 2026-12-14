@@ -145,7 +145,7 @@ function IsAbsoluteUrl(value: string): boolean {
 }
 
 function IsResolutionSnapshot(value: unknown): value is IResolutionSnapshot {
-    if (!IsRecord(value) || !Number.isInteger(value.policyVersion) || !IsRecord(value.dependencies)) {
+    if (!IsRecord(value) || !Number.isInteger(value.policyVersion) || !IsRecord(value.dependencies) || (value.incomplete !== undefined && value.incomplete !== true)) {
         return false;
     }
 
