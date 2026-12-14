@@ -516,26 +516,57 @@ export function BindLight(light: Light, lightIndex: number, scene: Scene, effect
  */
 const _NonLightVertexUniformBufferCount = 4;
 
+/** Reflection paths can use several sampler uniforms for one active texture, so reserve additional non-light slots. */
+const _AdditionalNonLightFragmentSamplerCount = 4;
+
 /** Light counts already warned about, per engine, so the warning is emitted once. */
-const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<number>>();
+const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<string>>();
+
+function GetLightSamplerCount(defines: any, lightIndex: number, isWebGPU: boolean): number {
+    let samplerCount = 0;
+
+    if (defines["SHADOW" + lightIndex]) {
+        samplerCount += defines["SHADOWPCSS" + lightIndex] ? 2 : 1;
+    }
+
+    if (defines["PROJECTEDLIGHTTEXTURE" + lightIndex]) {
+        samplerCount++;
+    }
+    if (defines["IESLIGHTTEXTURE" + lightIndex]) {
+        samplerCount++;
+    }
+    if (defines["RECTAREALIGHTEMISSIONTEXTURE" + lightIndex]) {
+        samplerCount++;
+    }
+    if (defines["CLUSTLIGHT" + lightIndex]) {
+        samplerCount += isWebGPU ? 1 : 2;
+    }
+
+    return samplerCount;
+}
 
 /**
  * Returns the number of simultaneous lights the engine can actually render, which may be lower than the
  * requested maximum.
  *
- * Engines that declare one uniform buffer per light in the vertex shader (WebGPU, through
+ * Engines that declare one uniform buffer per light in the vertex shader (WebGPU and WebGL2, through
  * lightVxUboDeclaration) are bounded by maxUniformBuffersPerShaderStage: past that limit every pipeline
- * creation is rejected by the WebGPU validator and nothing renders at all, with only a CreateBindGroupLayout
- * validation error to go on. maxUniformBuffersPerShaderStage is 12 both as the WebGPU spec default and as
- * the maximum a D3D12 adapter reports, so it cannot be raised through requiredLimits either.
+ * creation is rejected and nothing renders at all. The limit is reported for WebGPU and WebGL2; engines that
+ * do not report it leave the requested count unchanged.
  * @param scene The scene that will be rendered
  * @param maxSimultaneousLights The requested maximum number of simultaneous lights
  * @returns The number of simultaneous lights supported, clamped to the engine's capabilities
  */
 export function GetSupportedSimultaneousLights(scene: Scene, maxSimultaneousLights: number): number {
-    const maxUniformBuffersPerShaderStage = scene.getEngine().getCaps().maxUniformBuffersPerShaderStage;
+    const engine = scene.getEngine();
+    const maxUniformBuffersPerShaderStage = engine.getCaps().maxUniformBuffersPerShaderStage;
 
-    // Engines that do not report the limit (WebGL, native) do not enforce it: leave the count untouched.
+    // The limit only applies while the shader uses one uniform buffer per light.
+    if (engine.supportsUniformBuffers === false) {
+        return maxSimultaneousLights;
+    }
+
+    // Engines that do not report the limit (for example WebGL1 and native) do not enforce it: leave the count untouched.
     // Tested against null rather than for truthiness so that a limit of 0, however unlikely, still clamps.
     if (maxUniformBuffersPerShaderStage == null) {
         return maxSimultaneousLights;
@@ -561,9 +592,10 @@ export function GetSupportedSimultaneousLights(scene: Scene, maxSimultaneousLigh
  * @param lightCount The number of lights the effect is prepared for
  */
 function PrepareDefinesForCascadesUniformBuffers(scene: Scene, defines: any, lightCount: number): void {
-    const maxUniformBuffersPerShaderStage = scene.getEngine().getCaps().maxUniformBuffersPerShaderStage;
+    const engine = scene.getEngine();
+    const maxUniformBuffersPerShaderStage = engine.isWebGPU ? engine.getCaps().maxUniformBuffersPerShaderStage : undefined;
 
-    // Engines that do not report the limit (WebGL, native) have no WGSL receivers.
+    // Cascades uniform buffers are only used by WGSL receivers.
     let freeUniformBuffers = maxUniformBuffersPerShaderStage == null ? 0 : maxUniformBuffersPerShaderStage - _NonLightVertexUniformBufferCount - lightCount;
 
     for (let lightIndex = 0; lightIndex < lightCount; lightIndex++) {
@@ -575,26 +607,43 @@ function PrepareDefinesForCascadesUniformBuffers(scene: Scene, defines: any, lig
     }
 }
 
-function WarnAboutClampedLights(engine: AbstractEngine, requested: number, supported: number, lightsInUse: number): void {
+function WarnAboutClampedLights(
+    engine: AbstractEngine,
+    requested: number,
+    supported: number,
+    lightsInUse: number,
+    uniformBuffersNeeded?: number,
+    fragmentSamplerUnitsNeeded?: number,
+    fragmentSamplerUnitsAvailable?: number
+): void {
     let warned = _LightBudgetWarnedEngines.get(engine);
     if (!warned) {
-        warned = new Set<number>();
+        warned = new Set<string>();
         _LightBudgetWarnedEngines.set(engine, warned);
     }
-    if (warned.has(lightsInUse)) {
+    const warningKey = `${requested}:${supported}`;
+    if (warned.has(warningKey)) {
         return;
     }
-    warned.add(lightsInUse);
+    warned.add(warningKey);
 
-    // Report the lights actually affecting the mesh, not maxSimultaneousLights: the per-light uniform buffers
-    // are declared per light in use, so a very high cap on a mesh with fewer lights would overstate the cost.
+    let message =
+        `maxSimultaneousLights is ${requested} but this effect can use at most ${supported} simultaneous lights. ` +
+        `The ${lightsInUse} lights affecting this mesh exceed the available resource budget.`;
+
+    if (uniformBuffersNeeded !== undefined) {
+        message +=
+            ` They would need ${uniformBuffersNeeded} uniform buffers including the scene, mesh, material and leftover buffers, over ` +
+            `the device limit of ${engine.getCaps().maxUniformBuffersPerShaderStage} per shader stage.`;
+    }
+
+    if (fragmentSamplerUnitsNeeded !== undefined && fragmentSamplerUnitsAvailable !== undefined) {
+        message += ` Their light samplers need at least ${fragmentSamplerUnitsNeeded} fragment texture units, but only ${fragmentSamplerUnitsAvailable} are available after reserving material and renderer samplers.`;
+    }
+
     Logger.Warn(
-        `maxSimultaneousLights is ${requested} but this engine supports at most ${supported} simultaneous lights. ` +
-            `Each light declares its own uniform buffer in the vertex shader, so the ${lightsInUse} lights affecting this mesh plus ` +
-            `the scene, mesh, material and leftover buffers would need ${lightsInUse + _NonLightVertexUniformBufferCount} uniform buffers, over ` +
-            `the device limit of ${engine.getCaps().maxUniformBuffersPerShaderStage} per shader stage. The light count has been clamped ` +
-            `to ${supported}, so the extra lights will not contribute to the render. Set maxSimultaneousLights to ${supported} or less ` +
-            `to silence this warning.`
+        `${message} The light count has been clamped to ${supported}, so the extra lights will not contribute to the render. ` +
+            `Set maxSimultaneousLights to ${supported} or less to silence this warning.`
     );
 }
 
@@ -800,8 +849,17 @@ export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, define
     // count so the scene renders with fewer lights, rather than failing pipeline creation and rendering nothing.
     const requestedSimultaneousLights = maxSimultaneousLights;
     maxSimultaneousLights = GetSupportedSimultaneousLights(scene, maxSimultaneousLights);
+    const engine = scene.getEngine();
+    const maxTexturesImageUnits = engine.getCaps().maxTexturesImageUnits;
+    const activeMaterialTextureCount = typeof maxTexturesImageUnits === "number" ? (mesh.material?.getActiveTextures().length ?? 0) : 0;
+    const fragmentSamplerUnitsAvailable =
+        typeof maxTexturesImageUnits === "number"
+            ? Math.max(0, maxTexturesImageUnits - activeMaterialTextureCount - _AdditionalNonLightFragmentSamplerCount)
+            : Number.POSITIVE_INFINITY;
 
     let lightIndex = 0;
+    let lightSamplerUnitsUsed = 0;
+    let fragmentSamplerUnitsNeeded: number | undefined;
     const state = {
         needNormals: defines._needNormals, // prevents overriding previous reflection or other needs for normals
         needRebuild: false,
@@ -809,21 +867,32 @@ export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, define
         shadowEnabled: false,
         specularEnabled: false,
     };
+    const candidateState = { ...state };
 
     if (scene.lightsEnabled && !disableLighting) {
-        // Only worth telling the user about the clamp when lights are actually being dropped because of it:
-        // the per-light uniform buffers are declared per light in use, not per maxSimultaneousLights.
-        if (mesh.lightSources.length > maxSimultaneousLights && maxSimultaneousLights < requestedSimultaneousLights) {
-            WarnAboutClampedLights(scene.getEngine(), requestedSimultaneousLights, maxSimultaneousLights, Math.min(mesh.lightSources.length, requestedSimultaneousLights));
-        }
-
         for (const light of mesh.lightSources) {
-            PrepareDefinesForLight(scene, mesh, light, lightIndex, defines, specularSupported, state);
-
-            lightIndex++;
             if (lightIndex === maxSimultaneousLights) {
                 break;
             }
+
+            Object.assign(candidateState, state);
+            PrepareDefinesForLight(scene, mesh, light, lightIndex, defines, specularSupported, candidateState);
+            const lightSamplerCount = GetLightSamplerCount(defines, lightIndex, engine.isWebGPU);
+            if (lightSamplerUnitsUsed + lightSamplerCount > fragmentSamplerUnitsAvailable) {
+                state.needRebuild = candidateState.needRebuild;
+                fragmentSamplerUnitsNeeded = lightSamplerUnitsUsed + lightSamplerCount;
+                break;
+            }
+            Object.assign(state, candidateState);
+            lightSamplerUnitsUsed += lightSamplerCount;
+            lightIndex++;
+        }
+
+        const lightsInUse = Math.min(mesh.lightSources.length, requestedSimultaneousLights);
+        const uniformBuffersNeeded =
+            maxSimultaneousLights < requestedSimultaneousLights && lightsInUse > maxSimultaneousLights ? lightsInUse + _NonLightVertexUniformBufferCount : undefined;
+        if (lightIndex < lightsInUse) {
+            WarnAboutClampedLights(engine, requestedSimultaneousLights, lightIndex, lightsInUse, uniformBuffersNeeded, fragmentSamplerUnitsNeeded, fragmentSamplerUnitsAvailable);
         }
     }
 

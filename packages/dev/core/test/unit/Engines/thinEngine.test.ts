@@ -332,6 +332,28 @@ describe("Engine", () => {
 });
 
 describe("ThinEngine", () => {
+    describe("uniform buffer limits", () => {
+        it("reports the lower WebGL2 per-stage uniform block limit", () => {
+            const { canvas, context } = CreateMockWebGL2Canvas();
+            vi.spyOn(context, "getParameter").mockImplementation((parameter) => {
+                if (parameter === context.MAX_VERTEX_UNIFORM_BLOCKS) {
+                    return 12;
+                }
+                if (parameter === context.MAX_FRAGMENT_UNIFORM_BLOCKS) {
+                    return 8;
+                }
+                return 16;
+            });
+            const thinEngine = new Engine(canvas, false);
+
+            try {
+                expect(thinEngine.getCaps().maxUniformBuffersPerShaderStage).toBe(8);
+            } finally {
+                thinEngine.dispose();
+            }
+        });
+    });
+
     describe("render loop", () => {
         it("uses the custom animation frame requester from AbstractEngine", () => {
             const thinEngine = new ThinEngine(null);

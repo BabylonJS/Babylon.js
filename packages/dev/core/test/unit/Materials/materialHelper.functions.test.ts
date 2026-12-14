@@ -99,16 +99,16 @@ describe("PrepareDefinesForBones uniform-budget warning", () => {
     });
 });
 
-describe("maxSimultaneousLights clamping against the per-stage uniform buffer limit", () => {
+describe("maxSimultaneousLights clamping against shader resource limits", () => {
     // One uniform buffer per light in the vertex stage, plus the scene, mesh, material and leftover buffers,
     // so a device reporting the WebGPU/D3D12 maximum of 12 supports 12 - 4 = 8 simultaneous lights.
     const webGpuLimit = 12;
     const supportedForWebGpu = 8;
 
-    const makeScene = (maxUniformBuffersPerShaderStage?: number): Scene => {
+    const makeScene = (maxUniformBuffersPerShaderStage?: number, supportsUniformBuffers = true, maxTexturesImageUnits?: number): Scene => {
         // A single engine instance per scene: the warning is deduped per engine, so handing out a fresh
         // object on every getEngine() call would defeat it.
-        const engine = { getCaps: () => ({ maxUniformBuffersPerShaderStage }) };
+        const engine = { getCaps: () => ({ maxUniformBuffersPerShaderStage, maxTexturesImageUnits }), supportsUniformBuffers, isWebGPU: false };
         return {
             lightsEnabled: true,
             shadowsEnabled: false,
@@ -123,9 +123,9 @@ describe("maxSimultaneousLights clamping against the per-stage uniform buffer li
         return warn;
     };
 
-    const makeLight = () =>
+    const makeLight = (prepareLightSpecificDefines: (defines: any, lightIndex: number) => void = () => {}) =>
         ({
-            prepareLightSpecificDefines: () => {},
+            prepareLightSpecificDefines,
             falloffType: 0,
             specular: { equalsFloats: () => true },
             shadowEnabled: false,
@@ -134,17 +134,21 @@ describe("maxSimultaneousLights clamping against the per-stage uniform buffer li
             _bindLight: () => {},
         }) as any;
 
-    const makeMesh = (lightCount: number): AbstractMesh =>
+    const makeMesh = (lightCount: number, prepareLightSpecificDefines?: (defines: any, lightIndex: number) => void): AbstractMesh =>
         ({
-            lightSources: new Array(lightCount).fill(null).map(makeLight),
+            lightSources: new Array(lightCount).fill(null).map(() => makeLight(prepareLightSpecificDefines)),
             receiveShadows: false,
         }) as unknown as AbstractMesh;
 
     const makeDefines = () => ({ _areLightsDirty: true, _needNormals: false, rebuild: () => {} }) as any;
 
     it("reports the requested count unchanged on engines that do not report the limit", () => {
-        // WebGL and native do not enforce a per-stage uniform buffer count, so nothing should be clamped.
+        // WebGL1 and native do not report a per-stage uniform buffer count, so nothing should be clamped.
         expect(GetSupportedSimultaneousLights(makeScene(undefined), 10)).toBe(10);
+    });
+
+    it("does not apply the uniform-buffer limit when uniform buffers are disabled", () => {
+        expect(GetSupportedSimultaneousLights(makeScene(webGpuLimit, false), 10)).toBe(10);
     });
 
     it("clamps the requested count to the device budget", () => {
@@ -188,7 +192,7 @@ describe("maxSimultaneousLights clamping against the per-stage uniform buffer li
         PrepareDefinesForLights(makeScene(webGpuLimit), makeMesh(10), makeDefines(), true, 64);
         expect(warn).toHaveBeenCalledTimes(1);
         const message = String(warn.mock.calls[0][0]);
-        expect(message).toContain("the 10 lights affecting this mesh");
+        expect(message.toLowerCase()).toContain("the 10 lights affecting this mesh");
         expect(message).toContain("14 uniform buffers");
         expect(message).not.toContain("68 uniform buffers");
         warn.mockRestore();
@@ -210,6 +214,39 @@ describe("maxSimultaneousLights clamping against the per-stage uniform buffer li
         expect(warn).not.toHaveBeenCalled();
         expect(defines["LIGHTCOUNT"]).toBe(10);
         warn.mockRestore();
+    });
+
+    it("clamps lights with IES samplers to the remaining fragment texture-unit budget", () => {
+        const warn = spyOnWarn();
+        const mesh = makeMesh(12, (defines, lightIndex) => {
+            defines["IESLIGHTTEXTURE" + lightIndex] = true;
+        }) as any;
+        mesh.material = { getActiveTextures: () => [{}, {}] };
+        const defines = makeDefines();
+
+        PrepareDefinesForLights(makeScene(undefined, true, 16), mesh, defines, true, 32);
+
+        expect(defines["LIGHTCOUNT"]).toBe(10);
+        expect(defines["LIGHT9"]).toBe(true);
+        expect(defines["LIGHT10"]).toBe(false);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0][0])).toContain("11 fragment texture units");
+        warn.mockRestore();
+    });
+
+    it("counts multiple per-light samplers and does not limit lights without sampler demand", () => {
+        const scene = makeScene(undefined, true, 16);
+        const twoSamplersPerLight = makeMesh(12, (defines, lightIndex) => {
+            defines["IESLIGHTTEXTURE" + lightIndex] = true;
+            defines["PROJECTEDLIGHTTEXTURE" + lightIndex] = true;
+        });
+        const twoSamplerDefines = makeDefines();
+        PrepareDefinesForLights(scene, twoSamplersPerLight, twoSamplerDefines, true, 32);
+        expect(twoSamplerDefines["LIGHTCOUNT"]).toBe(6);
+
+        const noSamplerDefines = makeDefines();
+        PrepareDefinesForLights(scene, makeMesh(12), noSamplerDefines, true, 32);
+        expect(noSamplerDefines["LIGHTCOUNT"]).toBe(12);
     });
 
     it("binds every light the material asked for, leaving the clamp to the defines", () => {
