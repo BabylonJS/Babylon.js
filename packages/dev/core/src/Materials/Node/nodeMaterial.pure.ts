@@ -1656,6 +1656,16 @@ export class NodeMaterial extends NodeMaterialBase {
             b.initializeDefines(defines);
         }
 
+        // The lights the light blocks prepare, automatic or bound to a block, set the defines that tell an area light (AREALIGHTUSED,
+        // which declares the LTC textures) or a clustered light container (CLUSTLIGHT_BATCH, CLUSTLIGHT_SLICES) is in a light slot, but
+        // nothing clears them. Clear them before the blocks prepare their lights, so that they stay set only while a block prepares, and
+        // so binds, such a light: not after the light leaves the mesh, the light cap goes to 0 or the lights of the scene are turned off.
+        if (mesh && defines._areLightsDirty && this._sharedData.lightBlocks.length > 0) {
+            defines["AREALIGHTUSED"] = false;
+            defines["CLUSTLIGHT_BATCH"] = false;
+            defines["CLUSTLIGHT_SLICES"] = false;
+        }
+
         for (const b of this._sharedData.blocksWithDefines) {
             b.prepareDefines(defines, this, mesh, useInstances, subMesh);
         }

@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
+import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
+import { PreProcess } from "core/Engines/Processors/shaderProcessor";
+import { ShaderStore } from "core/Engines/shaderStore";
 import { ClusteredLightContainer } from "core/Lights/Clustered/clusteredLightContainer";
 import { DirectionalLight } from "core/Lights/directionalLight";
 import { type Light } from "core/Lights/light";
@@ -28,6 +31,9 @@ import { Tools } from "core/Misc/tools.pure";
 import { Scene } from "core/scene";
 
 import "core/Lights/Clustered/clusteredLightingSceneComponent";
+// The WGSL includes in which the light block and the PBR block declare the LTC textures
+import "core/ShadersWGSL/ShadersInclude/lightsFragmentFunctions";
+import "core/ShadersWGSL/ShadersInclude/pbrDirectLightingSetupFunctions";
 
 describe("Area light LTC textures", () => {
     let engine: NullEngine;
@@ -580,6 +586,8 @@ describe("Area light LTC textures", () => {
                 expect(plane.lightSources.length).toBe(0);
                 const defines = plane.subMeshes[0].effect!.defines;
                 expect(defines).toContain("#define AREALIGHT0\n");
+                // The light bound to the block binds the LTC textures, which the effect declares.
+                expect(defines).toContain("#define AREALIGHTUSED\n");
                 expect(defines).not.toContain("#define SPECULARTERM\n");
             }
         );
@@ -849,6 +857,36 @@ describe("Area light LTC textures", () => {
             }
         );
 
+        /**
+         * Tells whether the WGSL code of the light block or the PBR block declares the LTC textures with the defines of an effect.
+         * WebGPU creates a binding for each texture that the code declares, which the lights the blocks bind have to fill.
+         * @param effect the effect
+         * @param lighting the block, by its output
+         * @returns true if the code declares the LTC textures
+         */
+        const declaresLTCTexturesInWGSL = (effect: Effect, lighting: "specular" | "pbr") => {
+            const include = lighting === "pbr" ? "pbrDirectLightingSetupFunctions" : "lightsFragmentFunctions";
+            const options = {
+                defines: effect.defines.split("\n").filter((line) => line.length > 0),
+                indexParameters: { maxSimultaneousLights: 1 },
+                isFragment: true,
+                shouldUseHighPrecisionShader: true,
+                supportsUniformBuffers: true,
+                shadersRepository: "",
+                includesShadersStore: ShaderStore.IncludesShadersStoreWGSL,
+                processor: null,
+                version: "300",
+                platformName: "WEBGPU",
+                processingContext: null,
+                isNDCHalfZRange: false,
+                useReverseDepthBuffer: false,
+            } as unknown as _IProcessingOptions;
+            let code = "";
+            PreProcess(`#include<${include}>\n`, options, (processed) => (code = processed), engine);
+            expect(code.length).toBeGreaterThan(0);
+            return /var areaLightsLTC1Sampler\s*:/.test(code);
+        };
+
         it.each(["specular", "pbr"] as const)(
             "doesn't draw with an effect built for an area light after lowering the light cap to 0, which leaves its slot unbound, even once the LTC table loads (%s output)",
             async (lighting) => {
@@ -865,6 +903,7 @@ describe("Area light LTC textures", () => {
                 const litEffect = plane.subMeshes[0].effect!;
                 expect(litEffect.defines).toContain("#define AREALIGHT0\n");
                 expect(litEffect.defines).toContain("#define SPECULARTERM\n");
+                expect(declaresLTCTexturesInWGSL(litEffect, lighting)).toBe(true);
 
                 // Lower the cap without building again or marking the lights dirty, so the lit effect stays installed, and let the table
                 // load. The blocks now bind no light (BindLights), so the lit effect's area light slot has no LTC textures.
@@ -894,8 +933,48 @@ describe("Area light LTC textures", () => {
                     scene.incrementRenderId();
                     return isReady(material, plane);
                 }, "the material is ready with the zero-cap effect");
-                expect(plane.subMeshes[0].effect).not.toBe(litEffect);
-                expect(plane.subMeshes[0].effect!.defines).not.toContain("#define LIGHT0\n");
+                const zeroCapEffect = plane.subMeshes[0].effect!;
+                expect(zeroCapEffect).not.toBe(litEffect);
+                expect(zeroCapEffect.defines).not.toContain("#define LIGHT0\n");
+                // No block binds the area light, so the effect doesn't declare the LTC textures either.
+                expect(zeroCapEffect.defines).not.toContain("#define AREALIGHTUSED\n");
+                expect(declaresLTCTexturesInWGSL(zeroCapEffect, lighting)).toBe(false);
+            }
+        );
+
+        it.each([
+            { lighting: "specular", change: "lowering the light cap to 0", apply: (material: NodeMaterial) => (material.maxSimultaneousLights = 0) },
+            { lighting: "pbr", change: "lowering the light cap to 0", apply: (material: NodeMaterial) => (material.maxSimultaneousLights = 0) },
+            { lighting: "specular", change: "turning off the lights of the scene", apply: () => (scene.lightsEnabled = false) },
+            { lighting: "pbr", change: "turning off the lights of the scene", apply: () => (scene.lightsEnabled = false) },
+        ] as const)(
+            "doesn't declare the LTC textures after $change, which leaves no area light in a light slot, and is ready while the LTC table loads ($lighting output)",
+            async ({ lighting, apply }) => {
+                const areaLight = new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+                const material = await createLitNodeMaterialAsync({ lighting });
+                material.maxSimultaneousLights = 1;
+                const plane = CreatePlane("plane", {}, scene);
+                plane.material = material;
+                await waitForAsync(() => {
+                    expect(isReady(material, plane)).toBe(false);
+                    return !!plane.subMeshes[0].effect?.isReady();
+                }, "the lit effect is compiled");
+                const litEffect = plane.subMeshes[0].effect!;
+                expect(litEffect.defines).toContain("#define AREALIGHTUSED\n");
+                expect(declaresLTCTexturesInWGSL(litEffect, lighting)).toBe(true);
+
+                apply(material);
+                scene.markAllMaterialsAsDirty(Constants.MATERIAL_LightDirtyFlag);
+                await waitForAsync(() => {
+                    scene.incrementRenderId();
+                    return isReady(material, plane);
+                }, "the material is ready with the effect without an area light");
+                expect(areaLight._isReady()).toBe(false);
+                const effect = plane.subMeshes[0].effect!;
+                expect(effect).not.toBe(litEffect);
+                expect(effect.defines).not.toContain("#define AREALIGHT0\n");
+                expect(effect.defines).not.toContain("#define AREALIGHTUSED\n");
+                expect(declaresLTCTexturesInWGSL(effect, lighting)).toBe(false);
             }
         );
 
