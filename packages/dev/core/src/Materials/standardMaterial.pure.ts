@@ -785,8 +785,6 @@ export class StandardMaterial extends StandardMaterialBase {
 
         const engine = scene.getEngine();
 
-        // Lights
-        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
         defines.SKIP_OUT_OF_RANGE_LIGHTING = this._skipOutOfRangeLighting;
 
         if (!AreLightsTexturesReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting)) {
@@ -1011,15 +1009,6 @@ export class StandardMaterial extends StandardMaterialBase {
             }
         }
 
-        // Check if lights are ready
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
-        }
-
         // Misc.
         PrepareDefinesForMisc(
             mesh,
@@ -1037,6 +1026,18 @@ export class StandardMaterial extends StandardMaterialBase {
 
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
+
+        // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
+        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
+
+        // Check if lights are ready
+        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
+            for (let index = 0; index < mesh.lightSources.length; index++) {
+                if (!mesh.lightSources[index]._isReady()) {
+                    return false;
+                }
+            }
+        }
 
         // External config
         this._eventInfo.defines = defines;

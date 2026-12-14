@@ -519,7 +519,7 @@ const _NonLightVertexUniformBufferCount = 4;
 /** Light counts already warned about, per engine, so the warning is emitted once. */
 const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<string>>();
 
-function GetSharedSamplerCount(scene: Scene, material: Material | undefined, defines: any): number {
+function GetSharedSamplerCount(scene: Scene, material: Material | undefined, mesh: AbstractMesh, defines: any): number {
     const activeTextures = material?.getActiveTextures() ?? [];
     let samplerCount = activeTextures.length;
 
@@ -542,10 +542,12 @@ function GetSharedSamplerCount(scene: Scene, material: Material | undefined, def
     if (defines["AREALIGHTUSED"]) {
         samplerCount += 2;
     }
-    if (defines["BONETEXTURE"]) {
+    const usesBoneTexture =
+        defines["BONETEXTURE"] || (defines["BONETEXTURE"] !== undefined && mesh.useBones && mesh.computeBonesUsingShaders && mesh.skeleton?.isUsingTextureForMatrices);
+    if (usesBoneTexture) {
         samplerCount++;
     }
-    if (defines["MORPHTARGETS_TEXTURE"]) {
+    if (defines["MORPHTARGETS_TEXTURE"] || (mesh as Mesh).morphTargetManager?.isUsingTextureForTargets) {
         samplerCount++;
     }
     if (defines["ORDER_INDEPENDENT_TRANSPARENCY"]) {
@@ -894,11 +896,14 @@ export function PrepareDefinesForLights(
     const engine = scene.getEngine();
     const maxTexturesImageUnits = engine.getCaps().maxTexturesImageUnits;
     const effectiveMaterial = material ?? mesh.material ?? undefined;
-    const fragmentSamplerUnitsAvailable =
-        typeof maxTexturesImageUnits === "number" ? Math.max(0, maxTexturesImageUnits - GetSharedSamplerCount(scene, effectiveMaterial, defines)) : Number.POSITIVE_INFINITY;
+    const fragmentSamplerUnitsLimit = typeof maxTexturesImageUnits === "number" ? maxTexturesImageUnits : Number.POSITIVE_INFINITY;
+    defines["AREALIGHTUSED"] = false;
+    const sharedSamplerUnits = GetSharedSamplerCount(scene, effectiveMaterial, mesh, defines);
+    let fragmentSamplerUnitsAvailable = Math.max(0, fragmentSamplerUnitsLimit - sharedSamplerUnits);
 
     let lightIndex = 0;
     let lightSamplerUnitsUsed = 0;
+    let areaLightsUsed = false;
     let fragmentSamplerUnitsNeeded: number | undefined;
     const state = {
         needNormals: defines._needNormals, // prevents overriding previous reflection or other needs for normals
@@ -918,13 +923,18 @@ export function PrepareDefinesForLights(
             Object.assign(candidateState, state);
             PrepareDefinesForLight(scene, mesh, light, lightIndex, defines, specularSupported, candidateState);
             const lightSamplerCount = GetLightSamplerCount(defines, lightIndex, engine.isWebGPU);
-            if (lightSamplerUnitsUsed + lightSamplerCount > fragmentSamplerUnitsAvailable) {
+            const candidateFragmentSamplerUnitsAvailable = Math.max(0, fragmentSamplerUnitsLimit - sharedSamplerUnits - (defines["AREALIGHTUSED"] ? 2 : 0));
+            if (lightSamplerUnitsUsed + lightSamplerCount > candidateFragmentSamplerUnitsAvailable) {
+                defines["AREALIGHTUSED"] = areaLightsUsed;
                 state.needRebuild = candidateState.needRebuild;
                 fragmentSamplerUnitsNeeded = lightSamplerUnitsUsed + lightSamplerCount;
+                fragmentSamplerUnitsAvailable = candidateFragmentSamplerUnitsAvailable;
                 break;
             }
             Object.assign(state, candidateState);
             lightSamplerUnitsUsed += lightSamplerCount;
+            areaLightsUsed = !!defines["AREALIGHTUSED"];
+            fragmentSamplerUnitsAvailable = candidateFragmentSamplerUnitsAvailable;
             lightIndex++;
         }
 

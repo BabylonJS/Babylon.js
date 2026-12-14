@@ -1621,10 +1621,6 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         const scene = this.getScene();
         const engine = scene.getEngine();
 
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
-        defines._needNormals = true;
-
         // Multiview
         PrepareDefinesForMultiview(scene, defines);
 
@@ -1881,6 +1877,10 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
+
+        // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
+        defines._needNormals = true;
 
         // External config
         this._eventInfo.defines = defines;

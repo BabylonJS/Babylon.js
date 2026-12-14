@@ -238,9 +238,12 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         warn.mockRestore();
     });
 
-    it("reserves shared PBR reflection, irradiance, BRDF and area-light samplers", () => {
+    it("budgets the first light preparation with PBR reflection, irradiance, BRDF and area-light samplers", () => {
         const mesh = makeMesh(4, (defines, lightIndex) => {
             defines["IESLIGHTTEXTURE" + lightIndex] = true;
+            if (lightIndex === 0) {
+                defines.AREALIGHTUSED = true;
+            }
         });
         const defines = makeDefines();
         Object.assign(defines, {
@@ -248,12 +251,30 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
             LODBASEDMICROSFURACE: true,
             USEIRRADIANCEMAP: true,
             ENVIRONMENTBRDF: true,
-            AREALIGHTUSED: true,
         });
 
         PrepareDefinesForLights(makeScene(undefined, true, 8), mesh, defines, true, 4, false, makeMaterial());
 
         expect(defines["LIGHTCOUNT"]).toBe(3);
+    });
+
+    it("charges area-light LTC samplers before admitting the first area light", () => {
+        const mesh = makeMesh(8, (defines, lightIndex) => {
+            if (lightIndex < 7) {
+                defines["IESLIGHTTEXTURE" + lightIndex] = true;
+                defines["PROJECTEDLIGHTTEXTURE" + lightIndex] = true;
+            } else {
+                defines["AREALIGHT" + lightIndex] = true;
+                defines.AREALIGHTUSED = true;
+            }
+        });
+        const defines = makeDefines();
+        const material = makeMaterial([{}]);
+
+        PrepareDefinesForLights(makeScene(undefined, true, 15), mesh, defines, true, 8, false, material);
+
+        expect(defines["LIGHTCOUNT"]).toBe(7);
+        expect(defines.AREALIGHTUSED).toBe(false);
     });
 
     it("counts a StandardMaterial reflection map as one sampler", () => {
@@ -303,7 +324,7 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         });
         const twoSamplerDefines = makeDefines();
         PrepareDefinesForLights(scene, twoSamplersPerLight, twoSamplerDefines, true, 32);
-        expect(twoSamplerDefines["LIGHTCOUNT"]).toBe(6);
+        expect(twoSamplerDefines["LIGHTCOUNT"]).toBe(8);
 
         const noSamplerDefines = makeDefines();
         PrepareDefinesForLights(scene, makeMesh(12), noSamplerDefines, true, 32);

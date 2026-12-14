@@ -610,10 +610,6 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
 
         const engine = scene.getEngine();
 
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, false, this._maxSimultaneousLights, false, this);
-        defines._needNormals = true;
-
         if (!AreLightsTexturesReady(scene, mesh, this._maxSimultaneousLights)) {
             return false;
         }
@@ -719,6 +715,10 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
 
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
+
+        // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
+        PrepareDefinesForLights(scene, mesh, defines, false, this._maxSimultaneousLights, false, this);
+        defines._needNormals = true;
 
         // Attribs
         if (PrepareDefinesForAttributes(mesh, defines, false, true, false)) {

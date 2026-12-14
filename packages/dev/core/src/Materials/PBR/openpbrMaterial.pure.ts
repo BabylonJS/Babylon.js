@@ -3393,10 +3393,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const scene = this.getScene();
         const engine = scene.getEngine();
 
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
-        defines._needNormals = true;
-
         // Multiview
         PrepareDefinesForMultiview(scene, defines);
 
@@ -3655,6 +3651,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP = backgroundEyeLayersHighp;
             defines.markAsUnprocessed();
         }
+
+        // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
+        defines._needNormals = true;
 
         // External config
         this._eventInfo.defines = defines;
