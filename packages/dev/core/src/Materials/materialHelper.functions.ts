@@ -519,7 +519,7 @@ const _NonLightVertexUniformBufferCount = 4;
 /** Light counts already warned about, per engine, so the warning is emitted once. */
 const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<string>>();
 
-function GetSharedSamplerCount(scene: Scene, material: Material | undefined, mesh: AbstractMesh, defines: any): number {
+function GetSharedSamplerCount(scene: Scene, material: Material | undefined, defines: any): number {
     const activeTextures = material?.getActiveTextures() ?? [];
     let samplerCount = activeTextures.length;
 
@@ -539,17 +539,6 @@ function GetSharedSamplerCount(scene: Scene, material: Material | undefined, mes
     if (defines["ENVIRONMENTBRDF"]) {
         samplerCount++;
     }
-    if (defines["AREALIGHTUSED"]) {
-        samplerCount += 2;
-    }
-    const usesBoneTexture =
-        defines["BONETEXTURE"] || (defines["BONETEXTURE"] !== undefined && mesh.useBones && mesh.computeBonesUsingShaders && mesh.skeleton?.isUsingTextureForMatrices);
-    if (usesBoneTexture) {
-        samplerCount++;
-    }
-    if (defines["MORPHTARGETS_TEXTURE"] || (mesh as Mesh).morphTargetManager?.isUsingTextureForTargets) {
-        samplerCount++;
-    }
     if (defines["ORDER_INDEPENDENT_TRANSPARENCY"]) {
         samplerCount += 2;
     }
@@ -560,10 +549,7 @@ function GetSharedSamplerCount(scene: Scene, material: Material | undefined, mes
 function GetLightSamplerCount(defines: any, lightIndex: number, isWebGPU: boolean): number {
     let samplerCount = 0;
 
-    if (defines["SHADOW" + lightIndex]) {
-        samplerCount += defines["SHADOWPCSS" + lightIndex] ? 2 : 1;
-    }
-
+    // Shadows are left to effect fallbacks, which can drop a shadow without dropping its light.
     if (defines["PROJECTEDLIGHTTEXTURE" + lightIndex]) {
         samplerCount++;
     }
@@ -898,8 +884,8 @@ export function PrepareDefinesForLights(
     const effectiveMaterial = material ?? mesh.material ?? undefined;
     const fragmentSamplerUnitsLimit = typeof maxTexturesImageUnits === "number" ? maxTexturesImageUnits : Number.POSITIVE_INFINITY;
     defines["AREALIGHTUSED"] = false;
-    const sharedSamplerUnits = GetSharedSamplerCount(scene, effectiveMaterial, mesh, defines);
-    let fragmentSamplerUnitsAvailable = Math.max(0, fragmentSamplerUnitsLimit - sharedSamplerUnits);
+    const sharedSamplerUnits = GetSharedSamplerCount(scene, effectiveMaterial, defines);
+    const fragmentSamplerUnitsAvailable = fragmentSamplerUnitsLimit - sharedSamplerUnits;
 
     let lightIndex = 0;
     let lightSamplerUnitsUsed = 0;
@@ -922,19 +908,18 @@ export function PrepareDefinesForLights(
 
             Object.assign(candidateState, state);
             PrepareDefinesForLight(scene, mesh, light, lightIndex, defines, specularSupported, candidateState);
-            const lightSamplerCount = GetLightSamplerCount(defines, lightIndex, engine.isWebGPU);
-            const candidateFragmentSamplerUnitsAvailable = Math.max(0, fragmentSamplerUnitsLimit - sharedSamplerUnits - (defines["AREALIGHTUSED"] ? 2 : 0));
-            if (lightSamplerUnitsUsed + lightSamplerCount > candidateFragmentSamplerUnitsAvailable) {
+            const lightSamplerCount = GetLightSamplerCount(defines, lightIndex, engine.isWebGPU) + (!areaLightsUsed && defines["AREALIGHTUSED"] ? 2 : 0);
+            const candidateSamplerUnits = lightSamplerUnitsUsed + lightSamplerCount;
+            // A light without sampler demand cannot make the material's sampler usage worse.
+            if (candidateSamplerUnits > 0 && candidateSamplerUnits > fragmentSamplerUnitsAvailable) {
                 defines["AREALIGHTUSED"] = areaLightsUsed;
                 state.needRebuild = candidateState.needRebuild;
-                fragmentSamplerUnitsNeeded = lightSamplerUnitsUsed + lightSamplerCount;
-                fragmentSamplerUnitsAvailable = candidateFragmentSamplerUnitsAvailable;
+                fragmentSamplerUnitsNeeded = candidateSamplerUnits;
                 break;
             }
             Object.assign(state, candidateState);
-            lightSamplerUnitsUsed += lightSamplerCount;
+            lightSamplerUnitsUsed = candidateSamplerUnits;
             areaLightsUsed = !!defines["AREALIGHTUSED"];
-            fragmentSamplerUnitsAvailable = candidateFragmentSamplerUnitsAvailable;
             lightIndex++;
         }
 
@@ -942,7 +927,15 @@ export function PrepareDefinesForLights(
         const uniformBuffersNeeded =
             maxSimultaneousLights < requestedSimultaneousLights && lightsInUse > maxSimultaneousLights ? lightsInUse + _NonLightVertexUniformBufferCount : undefined;
         if (lightIndex < lightsInUse) {
-            WarnAboutClampedLights(engine, requestedSimultaneousLights, lightIndex, lightsInUse, uniformBuffersNeeded, fragmentSamplerUnitsNeeded, fragmentSamplerUnitsAvailable);
+            WarnAboutClampedLights(
+                engine,
+                requestedSimultaneousLights,
+                lightIndex,
+                lightsInUse,
+                uniformBuffersNeeded,
+                fragmentSamplerUnitsNeeded,
+                Math.max(0, fragmentSamplerUnitsAvailable)
+            );
         }
     }
 

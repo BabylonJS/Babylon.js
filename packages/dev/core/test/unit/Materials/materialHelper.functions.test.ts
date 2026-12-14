@@ -277,6 +277,31 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         expect(defines.AREALIGHTUSED).toBe(false);
     });
 
+    it("rejects an area light when its only sampler cost is two LTC units and just one unit is free", () => {
+        const mesh = makeMesh(1, (defines) => {
+            defines.AREALIGHTUSED = true;
+        });
+        const defines = makeDefines();
+
+        PrepareDefinesForLights(makeScene(undefined, true, 16), mesh, defines, true, 1, false, makeMaterial(new Array(15).fill({})));
+
+        expect(defines["LIGHTCOUNT"]).toBe(0);
+        expect(defines.AREALIGHTUSED).toBe(false);
+    });
+
+    it("does not charge vertex-stage bone and morph textures against the fragment sampler budget", () => {
+        const mesh = makeMesh(4, (defines, lightIndex) => {
+            defines["IESLIGHTTEXTURE" + lightIndex] = true;
+        });
+        const defines = makeDefines();
+        defines.BONETEXTURE = true;
+        defines.MORPHTARGETS_TEXTURE = true;
+
+        PrepareDefinesForLights(makeScene(undefined, true, 4), mesh, defines, true, 4);
+
+        expect(defines["LIGHTCOUNT"]).toBe(4);
+    });
+
     it("counts a StandardMaterial reflection map as one sampler", () => {
         const reflectionTexture = {};
         const material = makeMaterial([reflectionTexture, {}, {}, {}, {}], reflectionTexture);
@@ -327,7 +352,7 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         expect(twoSamplerDefines["LIGHTCOUNT"]).toBe(8);
 
         const noSamplerDefines = makeDefines();
-        PrepareDefinesForLights(scene, makeMesh(12), noSamplerDefines, true, 32);
+        PrepareDefinesForLights(scene, makeMesh(12), noSamplerDefines, true, 32, false, makeMaterial(new Array(17).fill({})));
         expect(noSamplerDefines["LIGHTCOUNT"]).toBe(12);
     });
 
