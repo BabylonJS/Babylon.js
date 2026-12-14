@@ -19,6 +19,8 @@ export class MaterialDefines {
 
     /** @internal */
     protected _keys: string[] = [];
+    // which keys are a light's define, and those keys' indices in name order: they depend on the key list only, so they are kept until it changes
+    private _lightKeys: Nullable<{ isLight: boolean[]; order: number[] }> = null;
     private _isDirty = true;
     /** @internal */
     public _renderId: number;
@@ -177,6 +179,7 @@ export class MaterialDefines {
      */
     public rebuild() {
         this._keys.length = 0;
+        this._lightKeys = null;
 
         for (const key of Object.keys(this)) {
             if (key[0] === "_") {
@@ -223,6 +226,7 @@ export class MaterialDefines {
     public cloneTo(other: MaterialDefines): void {
         if (this._keys.length !== other._keys.length) {
             other._keys = this._keys.slice(0);
+            other._lightKeys = null;
         }
 
         for (let index = 0; index < this._keys.length; index++) {
@@ -266,35 +270,48 @@ export class MaterialDefines {
         // The lights' defines go first, in one order whenever each light came: a material that gains a light later would otherwise compile a
         // second effect for the same shader. The others keep the order they were added in. A string with a line break is text of its own, whose
         // directives read the defines before it, as a plugin's can: no light's define crosses it. Decided here, on the values written out, after
-        // every writer of the defines (a plugin's prepareDefines among them); each key read once
+        // every writer of the defines (a plugin's prepareDefines among them); which keys are lights' and their order are kept with the key list
+        const keys = this._keys;
+        const lightKeys = this._lightKeys ?? (this._lightKeys = this._classifyKeys());
         let result = "";
         let others = "";
-        let lights: Nullable<string[]> = null;
+        let start = 0;
 
-        for (let index = 0; index <= this._keys.length; index++) {
-            const prop = this._keys[index];
-            const end = index === this._keys.length;
+        for (let index = 0; index <= keys.length; index++) {
+            const prop = keys[index];
+            const end = index === keys.length;
             const value = end ? undefined : (<any>this)[prop];
             if (!end && !IsOwnText(value)) {
-                if (RegexLightDefine.test(prop) && this._externalProperties?.[prop] === undefined) {
-                    (lights ??= []).push(prop);
-                } else {
+                if (!lightKeys.isLight[index]) {
                     others += DefineText(prop, value);
                 }
                 continue;
             }
 
-            if (lights?.length) {
-                lights.sort();
-                for (const light of lights) {
-                    result += DefineText(light, (<any>this)[light]);
+            // the lights' defines between the last text of its own and this one, by name
+            for (const light of lightKeys.order) {
+                if (light >= start && light < index) {
+                    result += DefineText(keys[light], (<any>this)[keys[light]]);
                 }
-                lights.length = 0;
             }
             result += others + (end ? "" : DefineText(prop, value));
             others = "";
+            start = index + 1;
         }
 
         return result;
+    }
+
+    private _classifyKeys(): { isLight: boolean[]; order: number[] } {
+        const keys = this._keys;
+        const isLight = keys.map((prop) => RegexLightDefine.test(prop) && this._externalProperties?.[prop] === undefined);
+        const order: number[] = [];
+        for (let index = 0; index < keys.length; index++) {
+            if (isLight[index]) {
+                order.push(index);
+            }
+        }
+        order.sort((a, b) => (keys[a] < keys[b] ? -1 : keys[a] > keys[b] ? 1 : 0));
+        return { isLight, order };
     }
 }

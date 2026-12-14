@@ -12,7 +12,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // Pre-load the shader modules that StandardMaterial imports during effect creation.
 import "core/Shaders/default.fragment";
 import "core/Shaders/default.vertex";
@@ -66,6 +66,61 @@ describe("MaterialDefines key order", () => {
         expect(defines.toString()).toBe(
             "#define LIGHT1\n#define PLUGIN_TEXT 1\n#ifndef LIGHT0\n#define PLUGIN_HELPER\n#endif\n#define LIGHT0\n#define SPOTLIGHT2\n#define SHADOWS\n"
         );
+    });
+
+    it("orders the lights' keys once per key list: an effect-cache hit writes the text without sorting again, and a new key is placed", () => {
+        const defines = new MaterialDefines();
+        defines.SHADOWS = true;
+        defines.LIGHT1 = true;
+        defines.LIGHT0 = true;
+        defines.DEPTHPREPASS = false;
+        defines.rebuild();
+        const sort = vi.spyOn(Array.prototype, "sort");
+        const first = defines.toString();
+        const sortsFirst = sort.mock.calls.length;
+        // needDepthPrePass: the depth-only and the color draw both check the defines, with DEPTHPREPASS toggled in between
+        defines.DEPTHPREPASS = true;
+        const depth = defines.toString();
+        defines.DEPTHPREPASS = false;
+        const color = defines.toString();
+        const sortsHits = sort.mock.calls.length;
+        defines.HEMILIGHT2 = true;
+        defines.rebuild();
+        const placed = defines.toString();
+        const sortsAfterNewKey = sort.mock.calls.length;
+        sort.mockRestore();
+
+        expect(first).toBe("#define LIGHT0\n#define LIGHT1\n#define SHADOWS\n");
+        expect(depth).toBe("#define LIGHT0\n#define LIGHT1\n#define SHADOWS\n#define DEPTHPREPASS\n");
+        expect(color).toBe(first);
+        expect([sortsFirst, sortsHits]).toEqual([1, 1]);
+        expect(placed).toBe("#define HEMILIGHT2\n#define LIGHT0\n#define LIGHT1\n#define SHADOWS\n");
+        expect(sortsAfterNewKey).toBe(2);
+    });
+
+    it("takes the key list's order with it when defines are cloned into ones with another key list", () => {
+        const source = new MaterialDefines();
+        source.LIGHT1 = true;
+        source.SHADOWS = true;
+        source.LIGHT0 = true;
+        source.rebuild();
+        const target = new MaterialDefines();
+        target.LIGHT1 = true;
+        target.rebuild();
+        expect(target.toString()).toBe("#define LIGHT1\n");
+        source.cloneTo(target);
+        expect(target.toString()).toBe(source.toString());
+        expect(target.toString()).toBe("#define LIGHT0\n#define LIGHT1\n#define SHADOWS\n");
+    });
+
+    it("keeps a light's key that holds text of its own as the boundary it is, whatever the cached order says", () => {
+        const defines = new MaterialDefines();
+        defines.LIGHT1 = true;
+        defines.LIGHT0 = true;
+        defines.rebuild();
+        expect(defines.toString()).toBe("#define LIGHT0\n#define LIGHT1\n");
+        defines.LIGHT1 = "1\n#define AFTER_LIGHT1";
+        expect(defines.toString()).toBe("#define LIGHT1 1\n#define AFTER_LIGHT1\n#define LIGHT0\n");
     });
 
     it("gives a node material the same text when a light came after what its blocks added", () => {
