@@ -173,6 +173,9 @@ export interface IEffectCreationOptions {
 // the record was added, which it keeps, and which tells the notifications that report it (see Effect._notifyCacheHitWaiters)
 type CacheHitCallbacks = [Nullable<(effect: Effect) => void> | undefined, Nullable<(effect: Effect, errors: string) => void> | undefined, number];
 
+// A preparation attempt of an effect whose result can still change (see Effect._prepareEffect)
+type PreparationAttempt = { settle?: () => void; fail?: (e: unknown) => void };
+
 // The number of the last lookup of a requester in the engine cache, or of the last notification of the requests that wait for an effect:
 // identifies the lookup that owns the handle of a requester (see Effect._getFromCache), and the requests made before a notification
 let LastCacheLookup = 0;
@@ -291,12 +294,16 @@ export class Effect implements IDisposable {
     private _creator?: WeakSet<DrawWrapper>;
     // The waiting requests of the callers that got the effect from the engine cache while it was compiling, by requester (see _getFromCache)
     private _cacheHits?: Map<object, CacheHitCallbacks>;
-    // The requesters whose callback was already called with the result of the current compilation
-    private _calledCacheHits?: Nullable<WeakSet<object>>;
+    // The requesters whose callback was already called, with the number of the result they got (see _cacheHitResult): created once a requester
+    // gets a callback, it keeps no requester alive
+    private _calledCacheHits?: WeakMap<object, number>;
+    // The number of the result the requests get now: a compilation starts another one, and so does an error a validation (WebGPU) finds once
+    // the effect is ready for drawing, the context an error restores, and the readiness of an effect after an error it did not recover from
+    private _cacheHitResult = 0;
     // The preparation attempt (see _prepareEffect) whose result can still change, until the engine prepared the context. WebGPU validates the shader
     // modules once they compiled, and rejects it after the effect is ready for drawing: until then, the requests it delivered as compiled keep their
     // error callback (see _getFromCache). The other engines report their errors before the readiness, and keep nothing
-    private _pendingValidation: Nullable<{ settle?: () => void; fail?: (e: unknown) => void }> = null;
+    private _pendingValidation: Nullable<PreparationAttempt> = null;
     // The number of the last preparation (see _prepareEffect): it identifies the preparation without holding anything of it
     private _preparation = 0;
     private _attributesNames: string[];
@@ -863,8 +870,10 @@ export class Effect implements IDisposable {
         let previousLookup: number | undefined;
         let lookup: number | undefined;
         let delivered = false;
-        // The requesters called with the result this lookup delivers (a callback can prepare the effect again, which starts another set)
-        let called: WeakSet<object> | undefined;
+        // The number of the result this lookup delivers, taken before the callback (which can prepare the effect again, which starts another one),
+        // and the number of the result the requester had got before
+        let result: number | undefined;
+        let recorded: number | undefined;
         try {
             if (options) {
                 // Like the constructor, the callbacks come from the options when the caller gave options
@@ -899,7 +908,8 @@ export class Effect implements IDisposable {
                     return this;
                 }
                 if (compiled || (this._allFallbacksProcessed && this._compilationError)) {
-                    this._callCacheHit(compiled, requester, onCompiled, onError, (called = this._calledCacheHits ??= new WeakSet()));
+                    recorded = requester && this._calledCacheHits?.get(requester);
+                    this._callCacheHit(compiled, requester, onCompiled, onError, (result = this._cacheHitResult));
                     delivered = compiled;
                 } else if (!requester || !this._cacheHits?.has(requester)) {
                     const request: CacheHitCallbacks = [onCompiled, onError, LastCacheLookup];
@@ -939,7 +949,14 @@ export class Effect implements IDisposable {
             // callback can have released the other references). In persistent mode, where dispose() does not count the references, the
             // reference is given back without disposing the effect
             if (requester) {
-                called?.delete(requester);
+                if (result !== undefined && this._calledCacheHits?.get(requester) === result) {
+                    // The requester has the record it had before, of an earlier result that a notification still going on reports
+                    if (recorded === undefined) {
+                        this._calledCacheHits.delete(requester);
+                    } else {
+                        this._calledCacheHits.set(requester, recorded);
+                    }
+                }
                 if (requester._pendingLookup === lookup && requester._pendingEffect === this) {
                     // The handle is still the one of this lookup: the request it replaced waits again
                     requester._pendingEffect = previousPendingEffect;
@@ -958,6 +975,10 @@ export class Effect implements IDisposable {
 
     // Returns whether a callback disposed the effect, which then reports nothing more (like an effect disposed before it is ready)
     private _notifyCacheHitWaiters(compiled: boolean, ready = compiled) {
+        // The requests it calls are recorded with the result it reports, not with a preparation a callback starts: a request it calls after that
+        // still gets the result of that preparation. An error that restores the previous context reports the result of the failed preparation:
+        // the effect ready again with that context is another one, also for the lookups made by the callbacks of the error
+        const result = compiled === ready ? this._cacheHitResult : this._cacheHitResult++;
         const requests = this._cacheHits;
         if (!requests?.size || this._isDisposed) {
             return false;
@@ -970,12 +991,14 @@ export class Effect implements IDisposable {
         const reported = ++LastCacheLookup;
         // A callback that prepares the effect again also ends an error notification: the requests it did not reach wait for that preparation
         const preparation = this._preparation;
-        // The requests it calls are recorded with the result it reports, not with a preparation a callback starts: a request it calls after that
-        // still gets the result of that preparation
-        const called = (this._calledCacheHits ??= new WeakSet());
         for (const [requester, request] of requests) {
             if (request[2] >= reported || (!compiled && this._preparation !== preparation)) {
                 break;
+            }
+            if (compiled && (<DrawWrapper>requester)._pendingEffect === this && (this._calledCacheHits?.get(requester) ?? -1) >= result) {
+                // A lookup made by a callback already gave the requester this result or a later one: its record, kept for the validation or updated
+                // by a retry once a callback prepared the effect again, is left for what follows (a requester gets each result once)
+                continue;
             }
             const onCompiled = request[0];
             // Ready for drawing while a validation is pending (WebGPU), also after an error that restored the previous context, a request keeps
@@ -988,7 +1011,7 @@ export class Effect implements IDisposable {
                 requests.delete(requester);
             }
             try {
-                this._callCacheHit(compiled, requester === request ? undefined : <DrawWrapper>requester, onCompiled, request[1], called);
+                this._callCacheHit(compiled, requester === request ? undefined : <DrawWrapper>requester, onCompiled, request[1], result);
             } catch (e) {
                 // Reported on its own: it must not stop the other requests, nor be taken for an error of the compilation running the callback.
                 // Neither must the report, which can throw (like a hook of the logger): the thrown value is given as is, not formatted
@@ -1006,8 +1029,10 @@ export class Effect implements IDisposable {
         return this._isDisposed;
     }
 
-    // Calls the callback of a request that matches the result of the compilation, once per requester for that result (called records it)
-    private _callCacheHit(compiled: boolean, requester: DrawWrapper | undefined, onCompiled: CacheHitCallbacks[0], onError: CacheHitCallbacks[1], called: WeakSet<object>) {
+    // Calls the callback of a request that matches the result of the compilation, once per requester for that result (the number of the result,
+    // see _cacheHitResult). The numbers only grow: a requester that got a later result, also from a lookup made by a callback of a notification
+    // of this one, does not get this one
+    private _callCacheHit(compiled: boolean, requester: DrawWrapper | undefined, onCompiled: CacheHitCallbacks[0], onError: CacheHitCallbacks[1], result: number) {
         if (!(compiled ? onCompiled : onError)) {
             // Not a delivery: a later lookup can give the callback
             return;
@@ -1015,10 +1040,10 @@ export class Effect implements IDisposable {
         // Each lookup without requester is a request of its own
         if (requester) {
             // A request is cancelled when its requester no longer waits for this effect (like a disposed material), also by a callback called before
-            if (requester._pendingEffect !== this || called.has(requester)) {
+            if (requester._pendingEffect !== this || (this._calledCacheHits?.get(requester) ?? -1) >= result) {
                 return;
             }
-            called.add(requester);
+            (this._calledCacheHits ??= new WeakMap()).set(requester, result);
         }
         if (compiled) {
             onCompiled!(this);
@@ -1186,6 +1211,11 @@ export class Effect implements IDisposable {
 
         this._engine.bindSamplers(this);
 
+        // Ready while the effect reports an error it did not recover from (like once the readiness poll of this preparation timed out, or the
+        // error of an earlier preparation): another result than that error
+        if (this._compilationError && !this._isReady) {
+            this._cacheHitResult++;
+        }
         this._compilationError = "";
         this._isReady = true;
         // Not through onCompileObservable, which its users can clear, nor after the callbacks of the effect, which can throw. Once a
@@ -1235,56 +1265,13 @@ export class Effect implements IDisposable {
         let previousValidation = this._pendingValidation;
         // This preparation attempt: an earlier one that settles once this one started no longer describes the effect (WebGPU can prepare a
         // ready effect again in the same context, like for non-float vertex buffers)
-        const attempt: { settle?: () => void; fail?: (e: unknown) => void } = {};
+        const attempt: PreparationAttempt = {};
         // Identifies this preparation once it settled, when the effect no longer holds its attempt
         const generation = ++this._preparation;
-        const endAttempt = () => {
-            this._pendingValidation = null;
-        };
-        // Applies the result of the validation of this preparation if it is pending. Once a later preparation started, the result is kept
-        // for when that one fails before the effect is ready, and restores the context of this one (see fail)
-        const settle = (result: () => void) => {
-            if (this._pendingValidation === attempt) {
-                result();
-            } else if (!this._isDisposed) {
-                attempt.settle = result;
-            }
-        };
-        // A failure before the effect is ready restores the previous context when the effect has no fallback (see _processCompilationErrors),
-        // and with it its validation, before the error is reported: the requests kept for it, and the lookups made by the callbacks of the
-        // error, keep their error callback for its result, like the effect
-        const fail = (e: unknown) => {
-            const restores = previousPipelineContext && !this._fallbacks;
-            if (restores) {
-                this._pendingValidation = previousValidation;
-            }
-            const applyRestoredResult = () => {
-                if (restores && this._pendingValidation === previousValidation) {
-                    previousValidation?.settle?.();
-                }
-            };
-            try {
-                this._processCompilationErrors(e, previousPipelineContext);
-            } catch (callbackError) {
-                // A callback of the error threw: the restored validation still applies its result, and that error is let out as is. An error
-                // a callback throws for the result is reported on its own, like the ones of the callbacks of the callers (see _notifyCacheHitWaiters)
-                try {
-                    applyRestoredResult();
-                } catch (resultError) {
-                    try {
-                        Logger.Error(["A callback of the effect failed:", resultError]);
-                    } catch {
-                        // Nothing else can report it
-                    }
-                }
-                throw callbackError;
-            }
-            applyRestoredResult();
-        };
         this._isReady = false;
         // A new compilation starts (a context restoration compiles the effect again): the previous result no longer describes the effect
         this._allFallbacksProcessed = false;
-        this._calledCacheHits = null;
+        this._cacheHitResult++;
         this._pipelinePreparationFailed = false;
         this._pendingValidation = null;
 
@@ -1325,7 +1312,7 @@ export class Effect implements IDisposable {
                             }
                             this._pendingValidation = attempt;
                         }
-                        // Ready: a failure no longer restores what this preparation replaced (see fail), so the attempt no longer holds the
+                        // Ready: a failure no longer restores what this preparation replaced (see _failPreparation), so the attempt no longer holds the
                         // validation it replaced, nor a failure handler
                         attempt.fail = undefined;
                         previousValidation = null;
@@ -1351,19 +1338,19 @@ export class Effect implements IDisposable {
                     const preparation: unknown = engine._preparePipelineContextAsync(pipelineContext, ...args);
                     if (!(preparation instanceof Promise)) {
                         // Prepared (WebGL, Native): no validation follows, and these engines keep nothing for one
-                        settle(endAttempt);
+                        this._endAttempt(attempt);
                     } else {
                         if (!renderingStateCompiled) {
                             // The readiness poll of a preparation that is not ready yet can time out (see _checkIsReady): it then ends, and fails
                             // like a rejected one. Only the pending attempt holds this handler, until it is ready
                             attempt.fail = (e) => {
                                 timedOut = true;
-                                endAttempt();
+                                this._pendingValidation = null;
                                 this._pipelinePreparationFailed = true;
                                 // The error restores the previous context or goes to a fallback, else the effect keeps this one (also when a
                                 // callback of the error prepares the effect again, which then replaces it)
                                 keptOnTimeout = !previousPipelineContext && !this._fallbacks;
-                                fail(e);
+                                this._failPreparation(e, previousPipelineContext, previousValidation);
                             };
                         }
                         // eslint-disable-next-line github/no-then
@@ -1371,14 +1358,14 @@ export class Effect implements IDisposable {
                             // A successful validation ends: the error callbacks kept for it are dropped once the effect was ready for drawing
                             // (before that, the requests still wait for the compilation)
                             () =>
-                                settle(() => {
-                                    endAttempt();
+                                this._settleAttempt(attempt, () => {
+                                    this._pendingValidation = null;
                                     if (renderingStateCompiled) {
                                         this._cacheHits?.clear();
                                     }
                                 }),
                             (e) =>
-                                settle(() => {
+                                this._settleAttempt(attempt, () => {
                                     if (this._isDisposed) {
                                         return;
                                     }
@@ -1387,15 +1374,15 @@ export class Effect implements IDisposable {
                                     // Set first: a fallback compiled by the error processing starts a new preparation, which clears it
                                     this._pipelinePreparationFailed = true;
                                     if (!renderingStateCompiled) {
-                                        fail(e);
+                                        this._failPreparation(e, previousPipelineContext, previousValidation);
                                         return;
                                     }
                                     // The effect was reported compiled with this context (WebGPU finds the errors of its shader modules once they
                                     // compiled): the context it replaced is released, and the draws of the effect may already be cached with this one
                                     // (render pipelines, bind groups, bundles). The effect keeps it, not ready, and no fallback is tried: a fallback
                                     // would replace the context of an effect that was ready, which these caches do not expect.
-                                    // Reset the dedup set so each live caller's onError is delivered even if its onCompiled was already called
-                                    this._calledCacheHits = null;
+                                    // Another result, so each live caller's onError is delivered even if its onCompiled was already called
+                                    this._cacheHitResult++;
                                     this._isReady = false;
                                     this._processCompilationErrors(e, null, false);
                                 })
@@ -1411,9 +1398,64 @@ export class Effect implements IDisposable {
         } catch (e) {
             // The preparation threw (like a callback of the readiness notification of a synchronous engine): no validation follows, and the
             // requests still waiting for the compilation get its error
-            settle(endAttempt);
-            fail(e);
+            this._endAttempt(attempt);
+            this._failPreparation(e, previousPipelineContext, previousValidation);
         }
+    }
+
+    // Applies the result of the validation of a preparation attempt if it is pending. Once a later preparation started, the result is kept
+    // for when that one fails before the effect is ready, and restores the context of this one (see _failPreparation)
+    private _settleAttempt(attempt: PreparationAttempt, result: () => void) {
+        if (this._pendingValidation === attempt) {
+            result();
+        } else if (!this._isDisposed) {
+            attempt.settle = result;
+        }
+    }
+
+    // Ends a preparation attempt that no validation follows (see _settleAttempt): only one that a later preparation started before it ended
+    // needs a function, for when that one fails and restores it
+    private _endAttempt(attempt: PreparationAttempt) {
+        if (this._pendingValidation === attempt) {
+            this._pendingValidation = null;
+        } else if (!this._isDisposed) {
+            attempt.settle = () => {
+                this._pendingValidation = null;
+            };
+        }
+    }
+
+    // A failure of a preparation before the effect is ready (see _prepareEffect) restores the previous context when the effect has no fallback
+    // (see _processCompilationErrors), and with it its validation, before the error is reported: the requests kept for it, and the lookups made
+    // by the callbacks of the error, keep their error callback for its result, like the effect. A method: a preparation that does not fail
+    // makes no function for it
+    private _failPreparation(e: unknown, previousPipelineContext: Nullable<IPipelineContext>, previousValidation: Nullable<PreparationAttempt>) {
+        const restores = previousPipelineContext && !this._fallbacks;
+        if (restores) {
+            this._pendingValidation = previousValidation;
+        }
+        const applyRestoredResult = () => {
+            if (restores && this._pendingValidation === previousValidation) {
+                previousValidation?.settle?.();
+            }
+        };
+        try {
+            this._processCompilationErrors(e, previousPipelineContext);
+        } catch (callbackError) {
+            // A callback of the error threw: the restored validation still applies its result, and that error is let out as is. An error
+            // a callback throws for the result is reported on its own, like the ones of the callbacks of the callers (see _notifyCacheHitWaiters)
+            try {
+                applyRestoredResult();
+            } catch (resultError) {
+                try {
+                    Logger.Error(["A callback of the effect failed:", resultError]);
+                } catch {
+                    // Nothing else can report it
+                }
+            }
+            throw callbackError;
+        }
+        applyRestoredResult();
     }
 
     private _getShaderCodeAndErrorLine(code: Nullable<string>, error: Nullable<string>, isFragment: boolean): [Nullable<string>, Nullable<string>] {

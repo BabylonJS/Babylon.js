@@ -126,6 +126,7 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
     afterEach(() => {
         engine.dispose();
         vi.restoreAllMocks();
+        vi.unstubAllGlobals();
     });
 
     it("calls the creation options onCompiled of a caller that hits the cache once the effect is ready", async () => {
@@ -3442,6 +3443,642 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         return reads;
     };
 
+    // Counts the weak sets and maps created from now on: an effect creates one to record the requesters it called with a result (see
+    // Effect._callCacheHit), and nothing else these lookups and notifications run creates one
+    const countRecordSets = () => {
+        const sets = { count: 0 };
+        vi.stubGlobal(
+            "WeakSet",
+            class extends WeakSet<object> {
+                constructor(values?: readonly object[] | null) {
+                    super(values);
+                    sets.count++;
+                }
+            }
+        );
+        vi.stubGlobal(
+            "WeakMap",
+            class extends WeakMap<object, unknown> {
+                constructor(entries?: readonly (readonly [object, unknown])[] | null) {
+                    super(entries);
+                    sets.count++;
+                }
+            }
+        );
+        return sets;
+    };
+
+    it.each([
+        ["is ready", "ready"],
+        ["is ready while its validation is pending (WebGPU)", "pending"],
+        ["failed", "failed"],
+    ] as const)(
+        "records the requesters it calls right away in a record it creates once a requester gets a callback, not for a lookup with no callback for the result nor for one without requester, when the effect %s",
+        async (_case, path) => {
+            const preparation = path === "pending" ? prepareLikeWebGPU() : undefined;
+            const failed = path === "failed";
+            if (failed) {
+                vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(() => {
+                    throw new Error("Shader stage creation failed");
+                });
+            }
+            const first = createWithOptions();
+            await vi.waitFor(() => {
+                if (!(failed ? first.allFallbacksProcessed() : first.isReady())) {
+                    throw new Error("The compilation did not complete");
+                }
+            });
+            const requesters = [new DrawWrapper(engine), new DrawWrapper(engine), new DrawWrapper(engine)];
+            const called = vi.fn();
+            const notCalled = vi.fn();
+            // The callback for the result, and the other one
+            const forResult = (callback: Mock) => (failed ? { onCompiled: notCalled, onError: callback } : { onCompiled: callback, onError: notCalled });
+            const sets = countRecordSets();
+
+            // No callback for the result, like a material that gives only onError: nothing to call, nor to record
+            createWithOptions({ ...(failed ? { onCompiled: notCalled } : { onError: notCalled }), requester: requesters[0] });
+            // Without requester, each lookup is a request of its own: nothing to record
+            createWithArguments(failed ? notCalled : called, failed ? called : notCalled);
+            createWithOptions(forResult(called));
+            expect(called).toHaveBeenCalledTimes(2);
+            expect(sets.count).toBe(0);
+
+            // A requester that gets a callback: one record keeps the requesters called with the result
+            createWithOptions({ ...forResult(called), requester: requesters[1] });
+            createWithOptions({ ...forResult(called), requester: requesters[1] });
+            createWithOptions({ ...forResult(called), requester: requesters[2] });
+            expect(called).toHaveBeenCalledTimes(4);
+            expect(sets.count).toBe(1);
+            expect(notCalled).not.toHaveBeenCalled();
+            for (const call of called.mock.calls) {
+                expect(call[0]).toBe(first);
+            }
+            preparation?.pass?.();
+            await settle();
+            expect(notCalled).not.toHaveBeenCalled();
+            expectNothingKeptForValidation(first);
+        }
+    );
+
+    it("records nothing for a lookup whose requester a callback of the readiness check of the lookup cancels", async () => {
+        const compilation = useParallelCompilation();
+        try {
+            const cancelledOnCompiled = vi.fn();
+            const cancelledRequester = new DrawWrapper(engine);
+            const first = createWithOptions();
+            // A request without requester, which the notification does not record either
+            const waiterOnCompiled = vi.fn(() => cancelledRequester.dispose());
+            createWithOptions({ onCompiled: waiterOnCompiled });
+            await vi.waitFor(() => expect(getContext(first)?.onCompiled).toBeDefined());
+            compilation.completed = true;
+            compilation.getProgramParameter.mockClear();
+            const sets = countRecordSets();
+            createWithOptions({ onCompiled: cancelledOnCompiled, requester: cancelledRequester });
+
+            // The readiness check of the lookup completed the compilation, whose notification cancelled the request of the lookup
+            compilation.expectCompletedByReadinessCheck();
+            expect(first["_isReady"]).toBe(true);
+            expect(waiterOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+            expect(cancelledOnCompiled).not.toHaveBeenCalled();
+            expect(sets.count).toBe(0);
+        } finally {
+            compilation.restore();
+        }
+    });
+
+    it.each(
+        (
+            [
+                ["a synchronous WebGL compilation completes", "synchronous"],
+                ["a parallel WebGL compilation completes in a readiness check", "parallel"],
+                ["a WebGL compilation fails", "failed"],
+                ["WebGPU reports the effect ready while its validation is pending", "provisional"],
+                ["a later WebGPU preparation fails before the effect is ready and restores the context", "restored"],
+            ] as const
+        ).flatMap(([description, path]) => [
+            [description, "no waiting requester gets a callback", path, false] as const,
+            [description, "waiting requesters get a callback", path, true] as const,
+        ])
+    )("records the requesters a notification calls in a record it creates once a requester gets a callback, when %s and %s", async (_case, _kind, path, withRequesters) => {
+        const compilation = path === "parallel" ? useParallelCompilation() : undefined;
+        try {
+            const webGPU = path === "provisional" || path === "restored";
+            const firstPreparation = webGPU ? prepareLikeWebGPU() : undefined;
+            if (path === "failed") {
+                vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+                    throw new Error("Compilation error");
+                });
+            }
+            const first = createWithOptions();
+            let failLater: (() => void) | undefined;
+            if (path === "restored") {
+                await vi.waitFor(() => {
+                    if (!first.isReady()) {
+                        throw new Error("The effect is not ready");
+                    }
+                });
+                // A later preparation, which fails before the effect is ready once the test lets it: the error restores the context
+                vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(
+                    async () => await new Promise<void>((_resolve, reject) => (failLater = () => reject(new Error("Preparation error"))))
+                );
+                first._prepareEffect();
+            }
+            const errors = path === "failed" || path === "restored";
+            const called = vi.fn();
+            const notCalled = vi.fn();
+            const forResult = (callback: Mock) => (errors ? { onCompiled: notCalled, onError: callback } : { onCompiled: callback, onError: notCalled });
+            // Requests the notification records nothing for: without requester, with no callback for the result, or cancelled
+            createWithOptions(forResult(called));
+            createWithArguments(errors ? notCalled : called, errors ? called : notCalled);
+            createWithOptions({ ...(errors ? { onCompiled: notCalled } : { onError: notCalled }), requester: new DrawWrapper(engine) });
+            const cancelled = new DrawWrapper(engine);
+            createWithOptions({ ...forResult(notCalled), requester: cancelled });
+            cancelled.dispose();
+            if (withRequesters) {
+                createWithOptions({ ...forResult(called), requester: new DrawWrapper(engine) });
+                createWithOptions({ ...forResult(called), requester: new DrawWrapper(engine) });
+            }
+            expect(called).not.toHaveBeenCalled();
+            const sets = countRecordSets();
+            failLater?.();
+            // A parallel compilation completes in the readiness check of the render loop
+            await vi.waitFor(() => expect(!compilation || getContext(first)?.onCompiled).toBeTruthy());
+            if (compilation) {
+                compilation.completed = true;
+                first.isReady();
+            }
+            await vi.waitFor(() => expect(called).toHaveBeenCalledTimes(withRequesters ? 4 : 2));
+            firstPreparation?.pass?.();
+            await settle();
+
+            expect(called).toHaveBeenCalledTimes(withRequesters ? 4 : 2);
+            for (const call of called.mock.calls) {
+                expect(call[0]).toBe(first);
+            }
+            expect(notCalled).not.toHaveBeenCalled();
+            expect(sets.count).toBe(withRequesters ? 1 : 0);
+            expectNothingKeptForValidation(first);
+        } finally {
+            compilation?.restore();
+        }
+    });
+
+    it("reports the compilation error once to a requester that a callback of the error notification without requester looks the effect up for, before the notification reaches its waiting request", async () => {
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(() => {
+            throw new Error("Shader stage creation failed");
+        });
+        const originalOnError = vi.fn();
+        const replacementOnError = vi.fn();
+        const requester = new DrawWrapper(engine);
+        const first = createWithOptions();
+        // Called before the request of the requester, with no requester of its own: the notification records no requester before it
+        createWithOptions({ onError: () => createWithOptions({ onError: replacementOnError, requester }) });
+        createWithOptions({ onError: originalOnError, requester });
+        const sets = countRecordSets();
+        await vi.waitFor(() => expect(first.allFallbacksProcessed()).toBe(true));
+
+        // The lookup reported the error right away, and the notification then found the requester recorded with the same result
+        expect(replacementOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+        expect(originalOnError).not.toHaveBeenCalled();
+        expect(sets.count).toBe(1);
+        // The error is final: the notification dropped the request, also the callbacks the lookup gave it
+        expectNothingKeptForValidation(first);
+    });
+
+    it("gives the result a readiness notification reports once to a requester that a callback without requester looks the effect up for before it prepares the effect again and looks it up again, before the notification reaches the waiting request", async () => {
+        const firstPreparation = prepareLikeWebGPU({ gateReadiness: true });
+        const first = createWithOptions();
+        const requester = new DrawWrapper(engine);
+        const originalOnCompiled = vi.fn();
+        const readyOnCompiled = vi.fn();
+        const retryOnCompiled = vi.fn();
+        const onError = vi.fn();
+        let secondPreparation: ReturnType<typeof prepareLikeWebGPU> | undefined;
+        // Called before the request of the requester, with no requester of its own: the notification records no requester before it
+        createWithOptions({
+            onCompiled: () => {
+                // The effect is ready: the lookup calls the requester right away, and the waiting request keeps only its error callback
+                createWithOptions({ onCompiled: readyOnCompiled, onError, requester });
+                // Prepared again, like for a shader rebuild: the lookup that follows updates the waiting request, which the notification reaches
+                secondPreparation = prepareLikeWebGPU({ gateReadiness: true });
+                first._prepareEffect();
+                createWithOptions({ onCompiled: retryOnCompiled, onError, requester });
+            },
+        });
+        createWithOptions({ onCompiled: originalOnCompiled, onError, requester });
+        await vi.waitFor(() => {
+            if (!firstPreparation.readiness) {
+                throw new Error("The preparation did not start");
+            }
+        });
+        firstPreparation.readiness!();
+        await vi.waitFor(() => expect(readyOnCompiled).toHaveBeenCalled());
+
+        // The notification reached the request with the result the lookup already gave the requester
+        expect(readyOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(retryOnCompiled).not.toHaveBeenCalled();
+        expect(originalOnCompiled).not.toHaveBeenCalled();
+        await vi.waitFor(() => expect(secondPreparation?.readiness).toBeDefined());
+        secondPreparation!.readiness!();
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        firstPreparation.pass!();
+        secondPreparation!.pass!();
+        await settle();
+        expect(readyOnCompiled).toHaveBeenCalledOnce();
+        // The retry, made once the callback prepared the effect again, gets the result of that preparation
+        expect(retryOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(originalOnCompiled).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["", false],
+        [" in a lookup whose callback throws", true],
+    ])(
+        "gives the result a readiness notification reports once to a requester that a callback without requester looks the effect up for, and that gets the result of a preparation the callback then starts%s, before the notification reaches the waiting request",
+        async (_case, throws) => {
+            const firstPreparation = prepareLikeWebGPU({ gateReadiness: true });
+            const first = createWithOptions();
+            const requester = new DrawWrapper(engine);
+            const originalOnCompiled = vi.fn();
+            const readyOnCompiled = vi.fn();
+            const thrown = new Error("Callback error");
+            const laterOnCompiled = vi.fn(() => {
+                if (throws) {
+                    throw thrown;
+                }
+            });
+            const retryOnCompiled = vi.fn();
+            const onError = vi.fn();
+            let lookupError: unknown;
+            let laterPreparation: ReturnType<typeof prepareLikeWebGPU> | undefined;
+            let lastPreparation: ReturnType<typeof prepareLikeWebGPU> | undefined;
+            // Called before the request of the requester, with no requester of its own: the notification records no requester before it
+            createWithOptions({
+                onCompiled: () => {
+                    // The effect is ready: the lookup calls the requester right away, and the waiting request keeps only its error callback
+                    createWithOptions({ onCompiled: readyOnCompiled, onError, requester });
+                    // Prepared again by an engine that reports the readiness in the call: the lookup that follows gets that result right away
+                    laterPreparation = prepareLikeWebGPU();
+                    first._prepareEffect();
+                    try {
+                        createWithOptions({ onCompiled: laterOnCompiled, onError, requester });
+                    } catch (e) {
+                        lookupError = e;
+                    }
+                    // Prepared again, and looked up again: the waiting request, which the notification reaches, gets the new callback
+                    lastPreparation = prepareLikeWebGPU({ gateReadiness: true });
+                    first._prepareEffect();
+                    createWithOptions({ onCompiled: retryOnCompiled, onError, requester });
+                },
+            });
+            createWithOptions({ onCompiled: originalOnCompiled, onError, requester });
+            await vi.waitFor(() => {
+                if (!firstPreparation.readiness) {
+                    throw new Error("The preparation did not start");
+                }
+            });
+            firstPreparation.readiness!();
+            await vi.waitFor(() => expect(readyOnCompiled).toHaveBeenCalled());
+
+            // The notification reached the request with the result the first lookup already gave the requester
+            expect(readyOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+            expect(laterOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+            expect(lookupError).toBe(throws ? thrown : undefined);
+            expect(retryOnCompiled).not.toHaveBeenCalled();
+            expect(originalOnCompiled).not.toHaveBeenCalled();
+            await vi.waitFor(() => expect(lastPreparation?.readiness).toBeDefined());
+            lastPreparation!.readiness!();
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+            firstPreparation.pass!();
+            laterPreparation!.pass!();
+            lastPreparation!.pass!();
+            await settle();
+            expect(readyOnCompiled).toHaveBeenCalledOnce();
+            expect(laterOnCompiled).toHaveBeenCalledOnce();
+            // The retry, made once the callback prepared the effect again, gets the result of the last preparation
+            expect(retryOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+            expect(originalOnCompiled).not.toHaveBeenCalled();
+            expect(onError).not.toHaveBeenCalled();
+        }
+    );
+
+    it("drops the request of a requester that a callback of the readiness notification gave the result and then cancelled, when the notification reaches it", async () => {
+        const firstPreparation = prepareLikeWebGPU({ gateReadiness: true });
+        const first = createWithOptions();
+        const requester = new DrawWrapper(engine);
+        const originalOnCompiled = vi.fn();
+        const readyOnCompiled = vi.fn();
+        const onError = vi.fn();
+        // Called before the request of the requester, with no requester of its own
+        createWithOptions({
+            onCompiled: () => {
+                // The effect is ready: the lookup calls the requester right away, and the waiting request keeps only its error callback
+                createWithOptions({ onCompiled: readyOnCompiled, onError, requester });
+                // Then the requester is disposed, which cancels its request
+                requester.dispose();
+            },
+        });
+        createWithOptions({ onCompiled: originalOnCompiled, onError, requester });
+        await vi.waitFor(() => {
+            if (!firstPreparation.readiness) {
+                throw new Error("The preparation did not start");
+            }
+        });
+        firstPreparation.readiness!();
+        await vi.waitFor(() => expect(readyOnCompiled).toHaveBeenCalled());
+
+        // The notification reached the cancelled request: it keeps nothing of it, although the validation is still pending
+        expect(first["_cacheHits"]?.has(requester) ?? false).toBe(false);
+        firstPreparation.fail!(new Error("WGSL validation error"));
+        await settle();
+        expect(readyOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(originalOnCompiled).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it.each(
+        (
+            [
+                ["WebGPU reports the effect ready while its validation is pending", "provisional"],
+                ["a parallel WebGL compilation completes", "parallel"],
+            ] as const
+        ).flatMap(([description, path]) => [
+            [description, "that a callback without requester looked the effect up for before", path, true] as const,
+            [description, "that no lookup called before", path, false] as const,
+        ])
+    )(
+        "calls once a requester that looks the effect up again once a callback of the readiness notification prepared it again, when %s, for a requester %s",
+        async (_case, _kind, path, hitFirst) => {
+            const compilation = path === "parallel" ? useParallelCompilation() : undefined;
+            try {
+                const firstPreparation = compilation ? undefined : prepareLikeWebGPU({ gateReadiness: true });
+                const first = createWithOptions();
+                const requester = new DrawWrapper(engine);
+                const originalOnCompiled = vi.fn();
+                const readyOnCompiled = vi.fn();
+                const retryOnCompiled = vi.fn();
+                const onError = vi.fn();
+                let secondPreparation: ReturnType<typeof prepareLikeWebGPU> | undefined;
+                // Called before the request of the requester, with no requester of its own
+                createWithOptions({
+                    onCompiled: () => {
+                        if (hitFirst) {
+                            // The effect is ready: the lookup calls the requester right away
+                            createWithOptions({ onCompiled: readyOnCompiled, onError, requester });
+                        }
+                        // Prepared again, like for a shader rebuild, by an engine that completes the preparation once the test lets it
+                        if (compilation) {
+                            compilation.completed = false;
+                        } else {
+                            secondPreparation = prepareLikeWebGPU({ gateReadiness: true });
+                        }
+                        first._prepareEffect();
+                        // Looked up again while the effect is prepared again
+                        createWithOptions({ onCompiled: retryOnCompiled, onError, requester });
+                    },
+                });
+                createWithOptions({ onCompiled: originalOnCompiled, onError, requester });
+                await vi.waitFor(() => {
+                    if (!(compilation ? getContext(first)?.onCompiled : firstPreparation!.readiness)) {
+                        throw new Error("The preparation did not start");
+                    }
+                });
+                if (compilation) {
+                    compilation.completed = true;
+                } else {
+                    firstPreparation!.readiness!();
+                }
+                await vi.waitFor(() => expect(hitFirst ? readyOnCompiled : retryOnCompiled).toHaveBeenCalled());
+
+                // A requester that got the result keeps the retry for the new preparation; one that did not gets the result with the callback of
+                // the retry, as the notification reports the result to the requests made before it, with the callbacks a callback gave them
+                expect(first.isReady()).toBe(false);
+                expect(readyOnCompiled.mock.calls).toEqual(hitFirst ? [[first]] : []);
+                expect(retryOnCompiled.mock.calls).toEqual(hitFirst ? [] : [[first]]);
+                await vi.waitFor(() => {
+                    if (!compilation && !secondPreparation?.readiness) {
+                        throw new Error("The second preparation did not start");
+                    }
+                });
+                if (compilation) {
+                    compilation.completed = true;
+                } else {
+                    secondPreparation!.readiness!();
+                }
+                await vi.waitFor(() => expect(first.isReady()).toBe(true));
+                firstPreparation?.pass!();
+                secondPreparation?.pass!();
+                await settle();
+
+                expect(readyOnCompiled.mock.calls).toEqual(hitFirst ? [[first]] : []);
+                expect(retryOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+                expect(originalOnCompiled).not.toHaveBeenCalled();
+                expect(onError).not.toHaveBeenCalled();
+                expectNothingKeptForValidation(first);
+            } finally {
+                compilation?.restore();
+            }
+        }
+    );
+
+    // Prepares a ready effect again, like for a shader rebuild, with a preparation that fails once the test lets it
+    const prepareAgainFailing = (first: Effect, compilation: ReturnType<typeof useParallelCompilation> | undefined) => {
+        let failLater: (() => void) | undefined;
+        if (compilation) {
+            compilation.completed = false;
+        } else {
+            vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(
+                async () => await new Promise<void>((_resolve, reject) => (failLater = () => reject(new Error("Preparation error"))))
+            );
+        }
+        first._prepareEffect();
+        return () => {
+            if (compilation) {
+                compilation.error = "Preparation error";
+                compilation.completed = true;
+            } else {
+                failLater!();
+            }
+        };
+    };
+
+    const restoringPaths = [
+        ["WebGPU rejects the later preparation", "provisional"],
+        ["a later parallel WebGL compilation fails", "parallel"],
+    ] as const;
+
+    it.each(restoringPaths)(
+        "calls a requester that got the error of a later preparation that restored the context once it looks the effect up again, when %s",
+        async (_case, path) => {
+            const compilation = path === "parallel" ? useParallelCompilation() : undefined;
+            try {
+                const firstPreparation = compilation ? undefined : prepareLikeWebGPU();
+                if (compilation) {
+                    compilation.completed = true;
+                }
+                const first = createWithOptions();
+                await vi.waitFor(() => expect(first.isReady()).toBe(true));
+                firstPreparation?.pass!();
+                await settle();
+                const fail = prepareAgainFailing(first, compilation);
+                const requester = new DrawWrapper(engine);
+                const waiting = { onCompiled: vi.fn(), onError: vi.fn() };
+                createWithOptions({ ...waiting, requester });
+                fail();
+                await vi.waitFor(() => expect(waiting.onError).toHaveBeenCalled());
+                // The error restored the previous context: the effect is ready for drawing, which is another result than the error
+                expect(first.isReady()).toBe(true);
+                expect(waiting.onCompiled).not.toHaveBeenCalled();
+
+                // Looked up again, like in the next frame
+                createWithOptions({ ...waiting, requester });
+                createWithOptions({ ...waiting, requester });
+                expect(waiting.onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+                expect(waiting.onError).toHaveBeenCalledExactlyOnceWith(first, expect.stringContaining("Preparation error"));
+                expectNothingKeptForValidation(first);
+            } finally {
+                compilation?.restore();
+            }
+        }
+    );
+
+    it.each(restoringPaths)(
+        "calls a requester that got the error of a later preparation that restored the context, like a new requester, when a later callback of the error looks the effect up for it before the fallback, when %s",
+        async (_case, path) => {
+            const compilation = path === "parallel" ? useParallelCompilation() : undefined;
+            try {
+                const firstPreparation = compilation ? undefined : prepareLikeWebGPU();
+                if (compilation) {
+                    compilation.completed = true;
+                }
+                const fallbacks = new EffectFallbacks();
+                fallbacks.addFallback(0, "OPTIONAL");
+                // A lookup with other defines would get another effect
+                const options = { defines: "#define OPTIONAL", fallbacks };
+                const first = createWithOptions(options);
+                await vi.waitFor(() => expect(first.isReady()).toBe(true));
+                firstPreparation?.pass!();
+                await settle();
+                const fail = prepareAgainFailing(first, compilation);
+                const earlier = { onCompiled: vi.fn(), onError: vi.fn() };
+                const requester = new DrawWrapper(engine);
+                const retryOnCompiled = vi.fn();
+                const newOnCompiled = vi.fn();
+                let readyInCallback: boolean | undefined;
+                createWithOptions({ ...options, ...earlier, requester });
+                createWithOptions({
+                    ...options,
+                    onError: () => {
+                        readyInCallback = first.isReady();
+                        if (compilation) {
+                            // The fallback compiles
+                            compilation.error = "";
+                        }
+                        // Looked up again for the requester that got the error, and by a new requester
+                        createWithOptions({ ...options, onCompiled: retryOnCompiled, requester });
+                        createWithOptions({ ...options, onCompiled: newOnCompiled, requester: new DrawWrapper(engine) });
+                    },
+                    requester: new DrawWrapper(engine),
+                });
+                fail();
+                await vi.waitFor(() => expect(readyInCallback).toBeDefined());
+
+                // The restored context is ready for drawing while the error is reported, before the fallback replaces it: both get it
+                expect(readyInCallback).toBe(true);
+                expect(earlier.onError).toHaveBeenCalledExactlyOnceWith(first, expect.stringContaining("Preparation error"));
+                expect(newOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+                expect(retryOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+                await vi.waitFor(() => expect(first.isReady()).toBe(true));
+                await settle();
+                expect(retryOnCompiled).toHaveBeenCalledOnce();
+                expect(earlier.onCompiled).not.toHaveBeenCalled();
+                expect(earlier.onError).toHaveBeenCalledOnce();
+            } finally {
+                compilation?.restore();
+            }
+        }
+    );
+
+    it.each([
+        ["WebGPU", "provisional"],
+        ["a parallel WebGL compilation", "parallel"],
+    ] as const)(
+        "calls a requester that got the error of a first preparation whose readiness poll timed out once it looks the effect up again after the preparation got ready, with %s",
+        async (_case, path) => {
+            const compilation = path === "parallel" ? useParallelCompilation() : undefined;
+            let stuck: ReturnType<typeof prepareStuck> | undefined;
+            if (!compilation) {
+                likeWebGPU();
+                stuck = prepareStuck();
+            }
+            const requester = new DrawWrapper(engine);
+            const waiting = { onCompiled: vi.fn(), onError: vi.fn() };
+            let first: Effect | undefined;
+            vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+            try {
+                first = createWithOptions();
+                createWithOptions({ ...waiting, requester });
+                for (let i = 0; i < 20 && !(compilation ? getContext(first)?.onCompiled : stuck!.settle); i++) {
+                    await settle();
+                }
+                vi.advanceTimersByTime(121000);
+            } finally {
+                vi.useRealTimers();
+            }
+            try {
+                expect(waiting.onError).toHaveBeenCalledExactlyOnceWith(first, expect.stringMatching(/timed out/));
+                expect(first.isReady()).toBe(false);
+
+                // The preparation gets ready late
+                if (compilation) {
+                    compilation.completed = true;
+                } else {
+                    stuck!.ready!();
+                    stuck!.settle!();
+                    await settle();
+                }
+                createWithOptions({ ...waiting, requester });
+                createWithOptions({ ...waiting, requester });
+                expect(first.isReady()).toBe(true);
+                expect(waiting.onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+                expect(waiting.onError).toHaveBeenCalledOnce();
+                expectNothingKeptForValidation(first);
+            } finally {
+                compilation?.restore();
+            }
+        }
+    );
+
+    it("calls once a requester that looked the effect up once a timeout restored the context, also once the preparation that timed out gets ready", async () => {
+        const firstPreparation = prepareLikeWebGPU();
+        const first = createWithOptions();
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        firstPreparation.pass!();
+        await settle();
+        const stuck = prepareStuck();
+        const requester = new DrawWrapper(engine);
+        const waiting = { onCompiled: vi.fn(), onError: vi.fn() };
+        timeOut(() => {
+            first._prepareEffect();
+            createWithOptions({ ...waiting, requester });
+        });
+        expect(waiting.onError).toHaveBeenCalledExactlyOnceWith(first, expect.stringMatching(/timed out/));
+        expect(first.isReady()).toBe(true);
+        createWithOptions({ ...waiting, requester });
+        expect(waiting.onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+
+        // The preparation that timed out gets ready and replaces the restored context: the effect is still ready, which is the same result
+        stuck.ready!();
+        stuck.settle!();
+        await settle();
+        createWithOptions({ ...waiting, requester });
+        expect(first.isReady()).toBe(true);
+        expect(waiting.onCompiled).toHaveBeenCalledOnce();
+        expect(waiting.onError).toHaveBeenCalledOnce();
+        expectNothingKeptForValidation(first);
+    });
+
     it.each([
         ["a synchronous WebGL compilation completes", "synchronous"],
         ["a parallel WebGL compilation completes in a readiness check", "parallel"],
@@ -3728,15 +4365,23 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         }
     });
 
-    it.each([
-        ["a parallel WebGL compilation completes", "compiled"],
-        ["a parallel WebGL compilation fails", "failed"],
-        ["WebGPU reports the effect ready and its validation passes", "passed"],
-        ["WebGPU reports the effect ready and its validation fails", "rejected"],
-        ["a WebGPU preparation fails before the effect is ready and restores the context", "restored"],
-    ] as const)(
-        "gives a request that the readiness notification calls once a callback prepared the effect again, and that is looked up again, the result of that preparation when %s",
-        async (_case, path) => {
+    it.each(
+        (
+            [
+                ["a parallel WebGL compilation completes", "compiled"],
+                ["a parallel WebGL compilation fails", "failed"],
+                ["WebGPU reports the effect ready and its validation passes", "passed"],
+                ["WebGPU reports the effect ready and its validation fails", "rejected"],
+                ["a WebGPU preparation fails before the effect is ready and restores the context", "restored"],
+            ] as const
+        ).flatMap(([description, path]) => [
+            [description, "with a requester", path, true] as const,
+            // The notification then records no requester before the preparation the callback starts
+            [description, "without requester", path, false] as const,
+        ])
+    )(
+        "gives a request that the readiness notification calls once a callback prepared the effect again, and that is looked up again, the result of that preparation when %s, for the callback of a request %s",
+        async (_case, _kind, path, preparedByRequester) => {
             const webGPU = path === "passed" || path === "rejected" || path === "restored";
             const compilation = webGPU ? undefined : useParallelCompilation();
             try {
@@ -3751,7 +4396,7 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
                 let secondPreparation: ReturnType<typeof prepareLikeWebGPU> | undefined;
                 let firstContext: unknown = null;
                 createWithOptions({
-                    requester: new DrawWrapper(engine),
+                    requester: preparedByRequester ? new DrawWrapper(engine) : undefined,
                     onCompiled: () => {
                         firstContext = first.getPipelineContext();
                         // Prepared again, like for a shader rebuild, by an engine that completes the preparation once the test lets it
@@ -3897,6 +4542,38 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
             }
         }
     );
+
+    it("undoes only the call of a lookup whose callback threw once it prepared the effect again, which got ready, and looked the effect up for the requester", async () => {
+        const firstPreparation = prepareLikeWebGPU();
+        const first = createWithOptions();
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        const requester = new DrawWrapper(engine);
+        const thrown = new Error("Callback error");
+        const nestedOnCompiled = vi.fn();
+        const retryOnCompiled = vi.fn();
+        let laterPreparation: ReturnType<typeof prepareLikeWebGPU> | undefined;
+        const throwingOnCompiled = vi.fn(() => {
+            // Prepared again by an engine that reports the readiness in the call: the lookup that follows gets the new result right away
+            laterPreparation = prepareLikeWebGPU();
+            first._prepareEffect();
+            createWithOptions({ onCompiled: nestedOnCompiled, requester });
+            throw thrown;
+        });
+        expect(() => createWithOptions({ onCompiled: throwingOnCompiled, requester })).toThrow(thrown);
+
+        expect(first.isReady()).toBe(true);
+        expect(nestedOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        // The requester already got the new result: a retry does not get it again
+        createWithOptions({ onCompiled: retryOnCompiled, requester });
+        expect(retryOnCompiled).not.toHaveBeenCalled();
+        firstPreparation.pass!();
+        laterPreparation!.pass!();
+        await settle();
+        expect(throwingOnCompiled).toHaveBeenCalledOnce();
+        expect(nestedOnCompiled).toHaveBeenCalledOnce();
+        expect(retryOnCompiled).not.toHaveBeenCalled();
+        expectNothingKeptForValidation(first);
+    });
 
     it.each([
         ["a parallel WebGL compilation fails", "webgl"],
