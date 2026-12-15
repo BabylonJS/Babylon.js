@@ -1101,6 +1101,11 @@ export class ThinEffectLayer {
 
         this._disposeMergeEffects();
 
+        for (const postProcess of this._postProcesses) {
+            postProcess.dispose();
+        }
+        this._postProcesses = [];
+
         this._objectRenderer.dispose();
 
         // Callback
