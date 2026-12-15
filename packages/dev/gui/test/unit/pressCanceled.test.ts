@@ -793,6 +793,55 @@ describe("GUI and a pointer up whose press was canceled", () => {
             manager.dispose();
         });
 
+        it("does not let a canceled pointer-up toggle a TouchButton3D after a nested completed press runs during its up observers", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const touchButton = new TouchButton3D("nestedToggleBtn");
+            manager.addControl(touchButton);
+            const mesh = MeshBuilder.CreateBox("nestedToggleMesh", { size: 1 }, utilityLayerScene);
+            mesh.computeWorldMatrix(true);
+            touchButton.collisionMesh = mesh;
+            touchButton.collidableFrontDirection = new Vector3(0, 0, -1);
+
+            const origin = MeshBuilder.CreateSphere("nestedFinger", { diameter: 0.1 }, utilityLayerScene);
+            origin.position.set(0, 0, -0.5);
+            origin.computeWorldMatrix(true);
+            const frontPick = () => {
+                const pick = new PickingInfo();
+                pick.hit = true;
+                pick.pickedMesh = mesh;
+                pick.pickedPoint = Vector3.Zero();
+                pick.originMesh = origin;
+                return pick;
+            };
+
+            // Register before setting isToggleButton = true so this observer runs before TouchButton3D's toggle callback.
+            touchButton.onPointerUpObservable.addOnce(() => {
+                scene.simulatePointerMove(frontPick(), otherPointer);
+                scene.simulatePointerDown(frontPick(), otherPointer);
+                scene.simulatePointerUp(frontPick(), otherPointer);
+            });
+            touchButton.isToggleButton = true;
+            const toggles: boolean[] = [];
+            touchButton.onToggleObservable.add((state) => toggles.push(state));
+
+            // Start a press and cancel it: the nested completed press toggles once, while the outer canceled up must not toggle.
+            scene.simulatePointerMove(frontPick(), pointer);
+            scene.simulatePointerDown(frontPick(), pointer);
+            scene._inputManager._simulatePointerCancel(new PickingInfo(), pointer);
+
+            expect(toggles).toEqual([true]);
+            expect(touchButton.isToggled).toBe(true);
+
+            // A subsequent normal press still toggles back cleanly.
+            scene.simulatePointerMove(frontPick(), pointer);
+            scene.simulatePointerDown(frontPick(), pointer);
+            scene.simulatePointerUp(frontPick(), pointer);
+            expect(toggles).toEqual([true, false]);
+            expect(touchButton.isToggled).toBe(false);
+            manager.dispose();
+        });
+
         it("lets a replacement press started during a mobile xr canceled pointer-up click on its own up without an extra move", () => {
             const origIsMobile = engine.hostInformation.isMobile;
             engine.hostInformation.isMobile = true;

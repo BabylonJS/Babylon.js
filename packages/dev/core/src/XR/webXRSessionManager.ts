@@ -146,6 +146,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @internal
      */
     public _sessionEndConfirmed = true;
+    /**
+     * Notified synchronously once {@link initializeSessionAsync} publishes a newly acquired native session,
+     * before {@link onXRSessionInit} observers run, so callers can record ownership even if init fails.
+     * @internal
+     */
+    public _onSessionAcquired: Nullable<(session: XRSession) => void> = null;
 
     /**
      * The base reference space from which the session started. good if you want to reset your
@@ -523,6 +529,9 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns a promise which will resolve once the session has been initialized
      */
     public async initializeSessionAsync(xrSessionMode: XRSessionMode = "immersive-vr", xrSessionInit: XRSessionInit = {}): Promise<XRSession> {
+        const onSessionAcquired = this._onSessionAcquired;
+        this._onSessionAcquired = null;
+
         const isWebGPU = !!this._engine?.isWebGPU;
         if (isWebGPU && !IsWebGPUXREngineCompatible(this._engine!)) {
             throw new Error(WebGPUXREngineNotCompatibleErrorMessage);
@@ -624,14 +633,15 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             }
         };
         this._sessionCleanup = cleanupSession;
-        this.session.addEventListener("end", cleanupSession, { once: true });
+        onSessionAcquired?.(session);
+        session.addEventListener("end", cleanupSession, { once: true });
 
         try {
             this.onXRSessionInit.notifyObservers(session);
         } catch (error) {
             let sessionEnded = false;
             try {
-                await this.session.end();
+                await session.end();
                 sessionEnded = true;
             } catch {
                 Logger.Warn("Could not end XR session after initialization failed.");
