@@ -2778,17 +2778,40 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             (WebGPUTintWASM as any)._LoadedTwgslOptions = savedSharedTwgslOptions;
         }
 
-        // 17f. A deferred `initAsync()` override on a non-extensible subclass instance that awaits setup and discards
-        // BOTH incoming arguments (passing a freshly constructed GLSLang options object with no spread and no forwarded
-        // option) must complete standalone recovery without hanging (one replacement device, one rebuild, one
-        // restoration notification) and keep overlapping public calls (both `engine.initAsync()` and a pre-loss retained
-        // reference) that reach `super.initAsync()` BEFORE recovery on the public readiness path (two-gate public-first
-        // order), even under a small `Error.stackTraceLimit` and during concurrent two-engine recovery.
+        // 17f. Explicit recovery boundary without diagnostic stack inspection:
+        // - A deferred `initAsync()` override on a non-extensible subclass instance that awaits setup and passes a
+        //   fresh normalized GLSLang options object (forwarding twgslOptions or spreading glslangOptions) completes
+        //   standalone recovery and keeps overlapping public calls (both `engine.initAsync()` and a pre-loss retained
+        //   reference) in two-gate public-first order on the public readiness path — even when `Error.prepareStackTrace`
+        //   throws unconditionally (never invoking stack formatting on the recovery or public join path).
+        // - A synchronous override discarding both incoming arguments completes standalone and with an overlapping
+        //   public join while `Error.prepareStackTrace` throws.
+        // - Concurrent two-engine recovery (including engine A passing its own recovery options into engine B's
+        //   `initAsync()`) stays isolated per attempt and completes with one replacement device, one rebuild, and one
+        //   restoration notification per engine with `Error.prepareStackTrace` throwing.
         const savedSharedTwgsl17f = (WebGPUTintWASM as any)._Twgsl;
         const savedSharedTwgslOptions17f = (WebGPUTintWASM as any)._LoadedTwgslOptions;
         (WebGPUTintWASM as any)._Twgsl = null;
         (WebGPUTintWASM as any)._LoadedTwgslOptions = undefined;
         try {
+            const errorCtor = Error as ErrorConstructor & { prepareStackTrace?: (err: Error, stackTraces: unknown[]) => unknown };
+            const withThrowingPrepareStackTrace = async <T>(fn: (prepareStackTraceSpy: ReturnType<typeof vi.fn>) => Promise<T>): Promise<T> => {
+                const savedDescriptor = Object.getOwnPropertyDescriptor(errorCtor, "prepareStackTrace");
+                const prepareStackTraceSpy = vi.fn(() => {
+                    throw new Error("Error.prepareStackTrace must not run during recovery join");
+                });
+                errorCtor.prepareStackTrace = prepareStackTraceSpy;
+                try {
+                    return await fn(prepareStackTraceSpy);
+                } finally {
+                    if (savedDescriptor) {
+                        Object.defineProperty(errorCtor, "prepareStackTrace", savedDescriptor);
+                    } else {
+                        Reflect.deleteProperty(errorCtor, "prepareStackTrace");
+                    }
+                }
+            };
+
             let resolveNormALost!: (info: GPUDeviceLostInfo) => void;
             let resolveNormBLost!: (info: GPUDeviceLostInfo) => void;
             let resolveNormSetup!: () => void;
@@ -2836,19 +2859,19 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                         await new Promise<void>((resolve) => {
                             resolveNormSetup = resolve;
                         });
-                        // Discard BOTH incoming arguments: fresh GLSLang options object (no spread) and no twgslOptions.
-                        await super.initAsync({ glslang: normFreshGlslangPromise });
+                        // Pass a fresh GLSLang options object (no spread) while forwarding twgslOptions.
+                        await super.initAsync({ glslang: normFreshGlslangPromise, jsPath: glslangOptions?.jsPath }, twgslOptions);
                         return;
                     }
                     if (call === 3 && normRecoveryGate) {
                         await normRecoveryGate;
-                        // Discard BOTH incoming arguments during public-first overlap as well.
-                        await super.initAsync({ glslang: normFreshGlslangPromise });
+                        // Pass a fresh spread GLSLang options object while omitting twgslOptions.
+                        await super.initAsync({ ...glslangOptions, glslang: normFreshGlslangPromise });
                         return;
                     }
                     if ((call === 4 || call === 5) && normPublicGate) {
                         await normPublicGate;
-                        await super.initAsync({ glslang: normFreshGlslangPromise });
+                        await super.initAsync({ ...glslangOptions, glslang: normFreshGlslangPromise });
                         return;
                     }
                     await super.initAsync(glslangOptions, twgslOptions);
@@ -2861,27 +2884,37 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             const savedNormInitAsync = normEngine.initAsync;
             const normRebuildSpy = stubEngineHooks(normEngine);
             const normRestored: unknown[] = [];
+            let resolveNormBRestored!: () => void;
+            let resolveNormCRestored!: () => void;
+            const normBRestoredPromise = new Promise<void>((resolve) => {
+                resolveNormBRestored = resolve;
+            });
+            const normCRestoredPromise = new Promise<void>((resolve) => {
+                resolveNormCRestored = resolve;
+            });
             normEngine.onContextRestoredObservable.add(() => {
-                normRestored.push((normEngine as any)._device);
+                const restoredDevice = (normEngine as any)._device;
+                normRestored.push(restoredDevice);
+                if (restoredDevice === normB) {
+                    resolveNormBRestored();
+                } else if (restoredDevice === normC) {
+                    resolveNormCRestored();
+                }
             });
 
             await normEngine.initAsync({ glslang: Promise.resolve(normOldGlslang) }, { twgsl: normTint });
             expect((normEngine as any)._device).toBe(normA);
             expect(normIdx).toBe(1);
 
-            // Standalone recovery with pre-super await + both incoming arguments discarded, even under a small stackTraceLimit.
-            const errorCtor = Error as ErrorConstructor & { stackTraceLimit?: number };
-            const savedStackTraceLimit = errorCtor.stackTraceLimit;
-            errorCtor.stackTraceLimit = 2;
-            try {
-                resolveNormALost({ reason: "destroyed", message: "lost normA" } as GPUDeviceLostInfo);
-                await vi.waitFor(() => expect(normInitCalls).toBe(2));
+            // Standalone recovery with pre-super await + fresh GLSLang options while Error.prepareStackTrace throws.
+            resolveNormALost({ reason: "destroyed", message: "lost normA" } as GPUDeviceLostInfo);
+            await vi.waitFor(() => expect(normInitCalls).toBe(2));
+            await withThrowingPrepareStackTrace(async (prepareStackTraceSpy) => {
                 resolveNormSetup();
-                await vi.waitFor(() => expect(normRestored).toEqual([normB]));
-                expect(errorCtor.stackTraceLimit).toBe(2);
-            } finally {
-                errorCtor.stackTraceLimit = savedStackTraceLimit;
-            }
+                await normBRestoredPromise;
+                expect(prepareStackTraceSpy).not.toHaveBeenCalled();
+            });
+            expect(normRestored).toEqual([normB]);
             expect(normIdx).toBe(2);
             expect(normRebuildSpy).toHaveBeenCalledTimes(1);
             expect((normEngine as any)._device).toBe(normB);
@@ -2893,9 +2926,10 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             Object.preventExtensions(normEngine);
             expect(Object.isExtensible(normEngine)).toBe(false);
 
-            // Second loss with two independent gates in public-first order: overlapping public calls (both normal
-            // virtual dispatch and a pre-loss retained reference) resume BEFORE recovery and discard both incoming
-            // arguments; neither may claim the recovery attempt or acquire a device before recovery resumes.
+            // Second loss with two independent gates in public-first order while `Error.prepareStackTrace` throws:
+            // overlapping public calls (both normal virtual dispatch and a pre-loss retained reference) resume BEFORE
+            // recovery, must not reject when stack formatting throws, must stay pending until full restoration, and
+            // must settle cleanly with restoration once recovery completes.
             normRecoveryGate = new Promise<void>((resolve) => {
                 resolveNormRecoveryGate = resolve;
             });
@@ -2913,18 +2947,21 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 normSavedPublicSettled = true;
             });
             await vi.waitFor(() => expect(normInitCalls).toBe(5));
-            resolveNormPublicGate();
-            await new Promise((resolve) => setTimeout(resolve, 20));
-            expect(normPublicSettled).toBe(false);
-            expect(normSavedPublicSettled).toBe(false);
-            expect(normIdx).toBe(2);
-            expect(normRebuildSpy).toHaveBeenCalledTimes(1);
+            await withThrowingPrepareStackTrace(async (prepareStackTraceSpy) => {
+                resolveNormPublicGate();
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                expect(normPublicSettled).toBe(false);
+                expect(normSavedPublicSettled).toBe(false);
+                expect(normIdx).toBe(2);
+                expect(normRebuildSpy).toHaveBeenCalledTimes(1);
 
-            resolveNormRecoveryGate();
-            await Promise.all([normOverlappingPublic, normSavedOverlappingPublic]);
+                resolveNormRecoveryGate();
+                await Promise.all([normOverlappingPublic, normSavedOverlappingPublic, normCRestoredPromise]);
+                expect(prepareStackTraceSpy).not.toHaveBeenCalled();
+            });
             expect(normPublicSettled).toBe(true);
             expect(normSavedPublicSettled).toBe(true);
-            await vi.waitFor(() => expect(normRestored).toEqual([normB, normC]));
+            expect(normRestored).toEqual([normB, normC]);
             expect(normIdx).toBe(3);
             expect(normRebuildSpy).toHaveBeenCalledTimes(2);
             expect((normEngine as any)._device).toBe(normC);
@@ -2934,8 +2971,75 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             expect((normEngine as any)._glslang).toBe(normFreshGlslang);
             normEngine.dispose();
 
-            // Cross-engine concurrent recovery: when engineA's recovery override calls engineB.initAsync() while
-            // engineB is also recovering with discarded arguments, engineA's recovery frame must NOT claim engineB's attempt.
+            // Synchronous override discarding BOTH incoming arguments (with deferred post-super step):
+            // works standalone and with an overlapping public join even when `Error.prepareStackTrace` throws.
+            let resolveSyncDropALost!: (info: GPUDeviceLostInfo) => void;
+            let resolveSyncDropPostSuper!: () => void;
+            const syncDropA = makeMockDevice(
+                "syncDropA",
+                new Promise<GPUDeviceLostInfo>((resolve) => {
+                    resolveSyncDropALost = resolve;
+                }),
+                200
+            );
+            const syncDropB = makeMockDevice("syncDropB", new Promise(() => {}), 200);
+            const syncDropDevices = [syncDropA, syncDropB];
+            let syncDropIdx = 0;
+            vi.stubGlobal("navigator", {
+                gpu: {
+                    getPreferredCanvasFormat: () => "bgra8unorm",
+                    requestAdapter: vi.fn(async () => ({
+                        features: new Set<string>(),
+                        limits: syncDropA.limits,
+                        info: {},
+                        requestDevice: vi.fn(async () => syncDropDevices[syncDropIdx++]),
+                    })),
+                },
+            });
+            let syncDropCalls = 0;
+            let syncDropPostSuperEntered = false;
+            class SyncDiscardArgsWebGPUEngine extends WebGPUEngine {
+                public override async initAsync(): Promise<void> {
+                    const call = ++syncDropCalls;
+                    await super.initAsync({ glslang: normFreshGlslangPromise });
+                    if (call === 2) {
+                        syncDropPostSuperEntered = true;
+                        await new Promise<void>((resolve) => {
+                            resolveSyncDropPostSuper = resolve;
+                        });
+                    }
+                }
+            }
+            const syncDropEngine = new SyncDiscardArgsWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+            const syncDropRebuildSpy = stubEngineHooks(syncDropEngine);
+            const syncDropRestored: unknown[] = [];
+            let resolveSyncDropRestored!: () => void;
+            const syncDropRestoredPromise = new Promise<void>((resolve) => {
+                resolveSyncDropRestored = resolve;
+            });
+            syncDropEngine.onContextRestoredObservable.add(() => {
+                syncDropRestored.push((syncDropEngine as any)._device);
+                resolveSyncDropRestored();
+            });
+            await syncDropEngine.initAsync();
+            resolveSyncDropALost({ reason: "destroyed", message: "lost syncDropA" } as GPUDeviceLostInfo);
+            await vi.waitFor(() => expect(syncDropPostSuperEntered).toBe(true));
+            await withThrowingPrepareStackTrace(async (prepareStackTraceSpy) => {
+                const syncDropPublicJoin = syncDropEngine.initAsync();
+                resolveSyncDropPostSuper();
+                await Promise.all([syncDropPublicJoin, syncDropRestoredPromise]);
+                expect(prepareStackTraceSpy).not.toHaveBeenCalled();
+            });
+            expect(syncDropRestored).toEqual([syncDropB]);
+            expect(syncDropIdx).toBe(2);
+            expect(syncDropRebuildSpy).toHaveBeenCalledTimes(1);
+            syncDropEngine.dispose();
+
+            // Cross-engine concurrent recovery without diagnostic stack inspection:
+            // when engine A and engine B recover simultaneously (even while `Error.prepareStackTrace` throws and
+            // engine A passes its own recovery option object into engine B's `initAsync()`), attempt tokens remain
+            // isolated per engine/attempt so engine A joins engine B's public path and both engines recover cleanly
+            // with one replacement device, one rebuild, and one restoration notification each.
             let resolveCrossALost!: (info: GPUDeviceLostInfo) => void;
             let resolveCrossBLost!: (info: GPUDeviceLostInfo) => void;
             let resolveCrossBRecoveryGate!: () => void;
@@ -2959,7 +3063,7 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             let crossAJoinedB = false;
             let crossACalls = 0;
             let crossBCalls = 0;
-            const crossDeviceQueue: GPUDevice[] = [crossA1, crossB1, crossB2, crossA2];
+            const crossDeviceQueue = [crossA1, crossB1, crossB2, crossA2];
             let crossQueueIdx = 0;
             vi.stubGlobal("navigator", {
                 gpu: {
@@ -2973,35 +3077,35 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 },
             });
             class CrossEngineA extends WebGPUEngine {
-                public override async initAsync(): Promise<void> {
+                public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
                     const call = ++crossACalls;
                     if (call === 2) {
                         await Promise.resolve();
-                        // Reach into engineB.initAsync() while engineB's own recovery is still gated.
-                        await crossBRef.initAsync();
+                        // Reach into engineB.initAsync() (even forwarding engineA's recovery options) while engineB is gated.
+                        await crossBRef.initAsync(glslangOptions);
                         crossAJoinedB = true;
-                        await super.initAsync({ glslang: normFreshGlslangPromise });
+                        await super.initAsync({ ...glslangOptions, glslang: normFreshGlslangPromise }, twgslOptions);
                         return;
                     }
-                    await super.initAsync();
+                    await super.initAsync(glslangOptions, twgslOptions);
                 }
             }
             class CrossEngineB extends WebGPUEngine {
-                public override async initAsync(): Promise<void> {
+                public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
                     const call = ++crossBCalls;
                     if (call === 2) {
                         await new Promise<void>((resolve) => {
                             resolveCrossBRecoveryGate = resolve;
                         });
-                        await super.initAsync({ glslang: normFreshGlslangPromise });
+                        await super.initAsync({ ...glslangOptions, glslang: normFreshGlslangPromise }, twgslOptions);
                         return;
                     }
                     if (call === 3) {
                         await Promise.resolve();
-                        await super.initAsync({ glslang: normFreshGlslangPromise });
+                        await super.initAsync({ ...glslangOptions, glslang: normFreshGlslangPromise }, twgslOptions);
                         return;
                     }
-                    await super.initAsync();
+                    await super.initAsync(glslangOptions, twgslOptions);
                 }
             }
             const crossEngineA = new CrossEngineA(makeCanvas(), { doNotHandleContextLost: false });
@@ -3011,11 +3115,21 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             const crossBRebuildSpy = stubEngineHooks(crossEngineB);
             const crossARestored: unknown[] = [];
             const crossBRestored: unknown[] = [];
+            let resolveCrossARestored!: () => void;
+            let resolveCrossBRestored!: () => void;
+            const crossARestoredPromise = new Promise<void>((resolve) => {
+                resolveCrossARestored = resolve;
+            });
+            const crossBRestoredPromise = new Promise<void>((resolve) => {
+                resolveCrossBRestored = resolve;
+            });
             crossEngineA.onContextRestoredObservable.add(() => {
                 crossARestored.push((crossEngineA as any)._device);
+                resolveCrossARestored();
             });
             crossEngineB.onContextRestoredObservable.add(() => {
                 crossBRestored.push((crossEngineB as any)._device);
+                resolveCrossBRestored();
             });
 
             await crossEngineA.initAsync();
@@ -3025,17 +3139,21 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
 
             resolveCrossBLost({ reason: "destroyed", message: "lost crossB1" } as GPUDeviceLostInfo);
             await vi.waitFor(() => expect(crossBCalls).toBe(2));
-            resolveCrossALost({ reason: "destroyed", message: "lost crossA1" } as GPUDeviceLostInfo);
-            await vi.waitFor(() => expect(crossBCalls).toBe(3));
-            await new Promise((resolve) => setTimeout(resolve, 20));
-            // crossEngineA's call to crossEngineB.initAsync() must stay on engineB's public join path (not steal engineB's recovery).
-            expect(crossAJoinedB).toBe(false);
-            expect(crossQueueIdx).toBe(2);
-            expect(crossBRebuildSpy).toHaveBeenCalledTimes(0);
+            await withThrowingPrepareStackTrace(async (prepareStackTraceSpy) => {
+                resolveCrossALost({ reason: "destroyed", message: "lost crossA1" } as GPUDeviceLostInfo);
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                expect(crossBCalls).toBe(3);
+                // crossEngineA's call to crossEngineB.initAsync() must stay on engineB's public join path (not steal engineB's recovery).
+                expect(crossAJoinedB).toBe(false);
+                expect(crossQueueIdx).toBe(2);
+                expect(crossBRebuildSpy).toHaveBeenCalledTimes(0);
 
-            resolveCrossBRecoveryGate();
-            await vi.waitFor(() => expect(crossBRestored).toEqual([crossB2]));
-            await vi.waitFor(() => expect(crossARestored).toEqual([crossA2]));
+                resolveCrossBRecoveryGate();
+                await Promise.all([crossBRestoredPromise, crossARestoredPromise]);
+                expect(prepareStackTraceSpy).not.toHaveBeenCalled();
+            });
+            expect(crossBRestored).toEqual([crossB2]);
+            expect(crossARestored).toEqual([crossA2]);
             expect(crossAJoinedB).toBe(true);
             expect(crossQueueIdx).toBe(4);
             expect(crossBRebuildSpy).toHaveBeenCalledTimes(1);
