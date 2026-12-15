@@ -277,8 +277,6 @@ export class LightBlock extends NodeMaterialBlock {
      * @param uniformBuffers - the uniform buffers
      */
     public override updateUniformsAndSamples(state: NodeMaterialBuildState, nodeMaterial: NodeMaterial, defines: NodeMaterialDefines, uniformBuffers: string[]) {
-        state.samplers.push("areaLightsLTC1Sampler");
-        state.samplers.push("areaLightsLTC2Sampler");
         for (let lightIndex = 0; lightIndex < nodeMaterial.maxSimultaneousLights; lightIndex++) {
             if (!defines["LIGHT" + lightIndex]) {
                 break;
@@ -459,6 +457,12 @@ export class LightBlock extends NodeMaterialBlock {
         state._emitFunctionFromInclude("lightsFragmentFunctions", comments, {
             replaceStrings: [replaceString],
         });
+        // The LTC textures of area lights, which lightsFragmentFunctions declares and AreaLight.transferTexturesToEffect binds
+        for (const sampler of ["areaLightsLTC1Sampler", "areaLightsLTC2Sampler"]) {
+            if (state.samplers.indexOf(sampler) === -1) {
+                state.samplers.push(sampler);
+            }
+        }
 
         state._emitFunctionFromInclude("shadowsFragmentFunctions", comments, {
             replaceStrings: [replaceString],

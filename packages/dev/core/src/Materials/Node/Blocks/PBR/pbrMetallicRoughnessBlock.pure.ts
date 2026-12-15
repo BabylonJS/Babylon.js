@@ -1276,6 +1276,12 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
         state._emitFunctionFromInclude("shadowsFragmentFunctions", comments);
 
         state._emitFunctionFromInclude("pbrDirectLightingSetupFunctions", comments);
+        // The LTC textures of area lights, which pbrDirectLightingSetupFunctions declares and AreaLight.transferTexturesToEffect binds
+        for (const sampler of ["areaLightsLTC1Sampler", "areaLightsLTC2Sampler"]) {
+            if (state.samplers.indexOf(sampler) === -1) {
+                state.samplers.push(sampler);
+            }
+        }
 
         state._emitFunctionFromInclude("pbrDirectLightingFalloffFunctions", comments);
         state._emitFunctionFromInclude("pbrBRDFFunctions", comments, {

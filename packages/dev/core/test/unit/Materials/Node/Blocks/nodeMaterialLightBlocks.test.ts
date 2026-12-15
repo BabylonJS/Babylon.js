@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { RectAreaLight } from "core/Lights/rectAreaLight";
 import { SpotLight } from "core/Lights/spotLight";
 import { type IEffectCreationOptions } from "core/Materials/effect";
 import { LightBlock } from "core/Materials/Node/Blocks/Dual/lightBlock";
@@ -127,6 +128,12 @@ describe("Node material light blocks", () => {
 
     const countOf = (list: string[], name: string) => list.filter((entry) => entry === name).length;
 
+    const createRectAreaLight = (name: string) => {
+        // The LTC tables of area lights load from the CDN, which unit tests don't reach
+        scene._ltcTextures ??= { LTC1: createProjectionTexture(), LTC2: createProjectionTexture() };
+        return new RectAreaLight(name, new Vector3(0, 2, 0), 1, 1, scene);
+    };
+
     describe.each([
         ["LightBlock", LightBlock],
         ["PBRMetallicRoughnessBlock", PBRMetallicRoughnessBlock],
@@ -177,6 +184,34 @@ describe("Node material light blocks", () => {
                 }
                 for (const uniform of ["textureProjectionMatrix0", "vLightData0"]) {
                     expect(countOf(last.uniforms, uniform)).toBe(1);
+                }
+            });
+
+            it("registers the LTC samplers of area lights once", async () => {
+                useShaderLanguage(shaderLanguage);
+                const areaLight = createRectAreaLight("area");
+                const { material } = await buildMaterialAsync(Block, shaderLanguage);
+                const mesh = CreatePlane("plane", {}, scene);
+                mesh.material = material;
+
+                await makeReadyAsync(material, mesh);
+                expect(createdEffects).toHaveLength(1);
+                // The effect samples the LTC textures...
+                expect(createdEffects[0].defines).toContain("#define AREALIGHTUSED\n");
+                expect(createdEffects[0].defines).toContain("#define AREALIGHT0\n");
+                // ...so it must be able to bind them
+                for (const sampler of ["areaLightsLTC1Sampler", "areaLightsLTC2Sampler"]) {
+                    expect(countOf(createdEffects[0].samplers, sampler)).toBe(1);
+                }
+
+                // Another area light takes over the slot: the new effect lists them once too
+                areaLight.dispose();
+                createRectAreaLight("other area");
+                await makeReadyAsync(material, mesh);
+
+                expect(createdEffects).toHaveLength(2);
+                for (const sampler of ["areaLightsLTC1Sampler", "areaLightsLTC2Sampler"]) {
+                    expect(countOf(createdEffects[1].samplers, sampler)).toBe(1);
                 }
             });
         });
