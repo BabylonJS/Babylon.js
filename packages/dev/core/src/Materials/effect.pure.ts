@@ -871,20 +871,24 @@ export class Effect implements IDisposable {
         let lookup: number | undefined;
         let delivered = false;
         // The number of the result this lookup delivers, taken before the callback (which can prepare the effect again, which starts another one),
-        // and the number of the result the requester had got before
+        // and the number of the result the requester had got before (-1 for none), read once for the delivery and for the rollback
         let result: number | undefined;
-        let recorded: number | undefined;
+        let recorded = -1;
+        // The record of the requester the end of the lookup updates or drops: read before the callbacks for a lookup with no callback, and
+        // once they ran for a lookup that called them (they can change the records)
+        let queued: CacheHitCallbacks | undefined;
         try {
             if (options) {
                 // Like the constructor, the callbacks come from the options when the caller gave options
                 ({ onCompiled, onError, requester } = options);
             }
+            if (requester && this._creator?.has(requester)) {
+                // Only the callbacks the effect calls itself are not requested
+                onCompiled = onCompiled === this.onCompiled ? null : onCompiled;
+                onError = onError === this.onError ? null : onError;
+            }
+            const requested = onCompiled || onError;
             if (requester) {
-                if (this._creator?.has(requester)) {
-                    // Only the callbacks the effect calls itself are not requested
-                    onCompiled = onCompiled === this.onCompiled ? null : onCompiled;
-                    onError = onError === this.onError ? null : onError;
-                }
                 // The handle of the request: a requester waits for one effect at a time, and changes it to cancel the request (see
                 // DrawWrapper._pendingEffect). Every lookup changes it, also one that requests no callback (like a material that goes back to an
                 // effect it created). The handle records this lookup apart from the effect: a nested lookup of the same effect then owns it
@@ -892,47 +896,49 @@ export class Effect implements IDisposable {
                 previousLookup = requester._pendingLookup;
                 requester._pendingEffect = this;
                 requester._pendingLookup = lookup = ++LastCacheLookup;
-                // A retry uses the record of the waiting request. Once the result is set, the record is left as it is dispatched: a lookup
-                // made by a callback called with the result calls its own callbacks right away
-                const request = this._cacheHits?.get(requester);
-                if (request && !this._isReady && !(this._allFallbacksProcessed && this._compilationError)) {
-                    request[0] = onCompiled;
-                    request[1] = onError;
+                // A retry uses the record of the waiting request, before the readiness check, which can call it. Once the result is set, the
+                // record is left as it is dispatched: a lookup made by a callback called with the result calls its own callbacks right away, and
+                // a lookup that calls them reads the record once they ran. A lookup with no callback reads it only to drop it (below: nothing
+                // runs in between)
+                if ((!requested || !(this._isReady || this._failed)) && (queued = this._cacheHits?.get(requester)) && requested) {
+                    queued[0] = onCompiled;
+                    queued[1] = onError;
                 }
             }
-            if (onCompiled || onError) {
+            if (requested) {
                 // isReady() can complete a parallel compilation (WebGL): it returns false if a callback of the effect then throws, but the result is set
                 const compiled = this.isReady() || this._isReady;
                 if (requester && requester._pendingLookup !== lookup) {
                     // A callback the readiness check called looked an effect up for the requester: that lookup owns the request now
                     return this;
                 }
-                if (compiled || (this._allFallbacksProcessed && this._compilationError)) {
-                    recorded = requester && this._calledCacheHits?.get(requester);
-                    this._callCacheHit(compiled, requester, onCompiled, onError, (result = this._cacheHitResult));
+                if (compiled || this._failed) {
+                    recorded = (requester && this._calledCacheHits?.get(requester)) ?? -1;
+                    this._callCacheHit(compiled, requester, onCompiled, onError, (result = this._cacheHitResult), recorded);
                     delivered = compiled;
-                } else if (!requester || !this._cacheHits?.has(requester)) {
-                    const request: CacheHitCallbacks = [onCompiled, onError, LastCacheLookup];
-                    (this._cacheHits ??= new Map()).set(requester ?? request, request);
+                    // The callbacks can change the records
+                    queued = requester && this._cacheHits?.get(requester);
+                } else {
+                    // Still waiting, and nothing ran since the ownership check. The readiness check can only have dropped the record (a parallel
+                    // compilation it completes is not validated later, so the notification drops the records it calls): a record still there has
+                    // the callbacks of the retry, and a new one is made with them
+                    if (!requester || !this._cacheHits?.get(requester)) {
+                        this._addCacheHit(requester, onCompiled, onError);
+                    }
+                    return this;
                 }
             }
-            // A successful lookup that still owns the request sets its record to the callbacks it still waits for, so a lookup with no callback
-            // does not leave the old handler for the dispatcher (see _notifyCacheHitWaiters). A throwing lookup preserves it. Once the effect is
-            // ready for drawing, only the error of a validation still pending (WebGPU) remains: read after the callbacks, which can end the
-            // validation, dispose the effect, or look the effect up for the requester (that lookup then owns the request)
+            // A successful lookup with a result that still owns the request sets its record to the callbacks it still waits for, and a lookup with
+            // no callback drops it, so it does not leave the old handler for the dispatcher (see _notifyCacheHitWaiters). A throwing lookup
+            // preserves it. Once the effect is ready for drawing, only the error of a validation still pending (WebGPU) remains: read after the
+            // callbacks, which can end the validation, dispose the effect, or look the effect up for the requester (that lookup then owns the request)
             if (!requester || requester._pendingLookup === lookup) {
-                const queued = requester && this._cacheHits?.get(requester);
-                if (
-                    delivered
-                        ? !this._isDisposed && this._pendingValidation && this._engine.isWebGPU && onError && (!requester || requester._pendingEffect === this)
-                        : onCompiled || onError
-                ) {
+                if (delivered ? !this._isDisposed && this._pendingValidation && this._engine.isWebGPU && onError && (!requester || requester._pendingEffect === this) : requested) {
                     if (queued) {
                         queued[0] = delivered ? null : onCompiled;
                         queued[1] = onError;
                     } else if (delivered) {
-                        const request: CacheHitCallbacks = [null, onError, LastCacheLookup];
-                        (this._cacheHits ??= new Map()).set(requester ?? request, request);
+                        this._addCacheHit(requester, null, onError);
                     }
                 } else if (queued) {
                     // Nothing left to call: the request no longer keeps its requester and callbacks
@@ -940,7 +946,7 @@ export class Effect implements IDisposable {
                 }
                 // A callback-free lookup does not retain the effect: the wrapper does not hold the old effect once it switches to a
                 // new variant (the lookup number preserves the ownership, see DrawWrapper._pendingLookup)
-                if (requester && !(onCompiled || onError)) {
+                if (requester && !requested) {
                     requester._pendingEffect = null;
                 }
             }
@@ -951,7 +957,7 @@ export class Effect implements IDisposable {
             if (requester) {
                 if (result !== undefined && this._calledCacheHits?.get(requester) === result) {
                     // The requester has the record it had before, of an earlier result that a notification still going on reports
-                    if (recorded === undefined) {
+                    if (recorded < 0) {
                         this._calledCacheHits.delete(requester);
                     } else {
                         this._calledCacheHits.set(requester, recorded);
@@ -971,6 +977,17 @@ export class Effect implements IDisposable {
             throw e;
         }
         return this;
+    }
+
+    // The error of a compilation that failed with no fallback left, else a false value: the result is then set, like once the effect is ready
+    private get _failed() {
+        return this._allFallbacksProcessed && this._compilationError;
+    }
+
+    // Records a request that waits for the result (or, ready for drawing, for the validation): a requester has one record at a time
+    private _addCacheHit(requester: DrawWrapper | undefined, onCompiled: CacheHitCallbacks[0], onError: CacheHitCallbacks[1]) {
+        const request: CacheHitCallbacks = [onCompiled, onError, LastCacheLookup];
+        (this._cacheHits ??= new Map()).set(requester ?? request, request);
     }
 
     // Returns whether a callback disposed the effect, which then reports nothing more (like an effect disposed before it is ready)
@@ -995,7 +1012,11 @@ export class Effect implements IDisposable {
             if (request[2] >= reported || (!compiled && this._preparation !== preparation)) {
                 break;
             }
-            if (compiled && (<DrawWrapper>requester)._pendingEffect === this && (this._calledCacheHits?.get(requester) ?? -1) >= result) {
+            // The number of the last result the requester got (-1 for none), read once for this delivery: for a request whose error callback
+            // can be called, and in a compiled notification for every request, whose record is left if the requester already got the result.
+            // An anonymous request has no requester, and a cancelled one gets nothing (see _callCacheHit)
+            const called = (compiled || request[1]) && (<DrawWrapper>requester)._pendingEffect === this ? (this._calledCacheHits?.get(requester) ?? -1) : -1;
+            if (compiled && called >= result) {
                 // A lookup made by a callback already gave the requester this result or a later one: its record, kept for the validation or updated
                 // by a retry once a callback prepared the effect again, is left for what follows (a requester gets each result once)
                 continue;
@@ -1011,7 +1032,7 @@ export class Effect implements IDisposable {
                 requests.delete(requester);
             }
             try {
-                this._callCacheHit(compiled, requester === request ? undefined : <DrawWrapper>requester, onCompiled, request[1], result);
+                this._callCacheHit(compiled, requester === request ? undefined : <DrawWrapper>requester, onCompiled, request[1], result, called);
             } catch (e) {
                 // Reported on its own: it must not stop the other requests, nor be taken for an error of the compilation running the callback.
                 // Neither must the report, which can throw (like a hook of the logger): the thrown value is given as is, not formatted
@@ -1031,8 +1052,8 @@ export class Effect implements IDisposable {
 
     // Calls the callback of a request that matches the result of the compilation, once per requester for that result (the number of the result,
     // see _cacheHitResult). The numbers only grow: a requester that got a later result, also from a lookup made by a callback of a notification
-    // of this one, does not get this one
-    private _callCacheHit(compiled: boolean, requester: DrawWrapper | undefined, onCompiled: CacheHitCallbacks[0], onError: CacheHitCallbacks[1], result: number) {
+    // of this one, does not get this one. The caller reads the number the requester got (called, -1 for none) once, before the callback
+    private _callCacheHit(compiled: boolean, requester: DrawWrapper | undefined, onCompiled: CacheHitCallbacks[0], onError: CacheHitCallbacks[1], result: number, called: number) {
         if (!(compiled ? onCompiled : onError)) {
             // Not a delivery: a later lookup can give the callback
             return;
@@ -1040,7 +1061,7 @@ export class Effect implements IDisposable {
         // Each lookup without requester is a request of its own
         if (requester) {
             // A request is cancelled when its requester no longer waits for this effect (like a disposed material), also by a callback called before
-            if (requester._pendingEffect !== this || (this._calledCacheHits?.get(requester) ?? -1) >= result) {
+            if (requester._pendingEffect !== this || called >= result) {
                 return;
             }
             (this._calledCacheHits ??= new WeakMap()).set(requester, result);

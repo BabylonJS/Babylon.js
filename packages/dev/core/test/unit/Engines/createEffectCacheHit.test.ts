@@ -4079,6 +4079,207 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expectNothingKeptForValidation(first);
     });
 
+    // Counts the operations of the maps on some keys from now on, like the record of a requester (see Effect._cacheHits) and the number of the
+    // last result it got (see Effect._callCacheHit): the returned function stops counting and gives the counts of each key
+    const countKeyOperations = (...keys: object[]) => {
+        const spy = (prototype: object, method: string) => vi.spyOn(prototype as Record<string, (...args: unknown[]) => unknown>, method);
+        const methods = ["get", "has", "set", "delete"];
+        const spies = [
+            ...methods.map((method) => [`Map.${method}`, spy(Map.prototype, method)] as const),
+            ...methods.map((method) => [`WeakMap.${method}`, spy(WeakMap.prototype, method)] as const),
+        ];
+        return () => {
+            const counts = keys.map(() => ({}) as Record<string, number>);
+            for (const [name, mock] of spies) {
+                for (const call of mock.mock.calls) {
+                    const index = keys.indexOf(call[0] as object);
+                    if (index >= 0) {
+                        counts[index][name] = (counts[index][name] ?? 0) + 1;
+                    }
+                }
+                mock.mockRestore();
+            }
+            return counts;
+        };
+    };
+
+    it("reads the record of a requester before and after the readiness check while the effect compiles and once after the callbacks of a settled lookup, and the number of the last result it got once per delivery and once more after a throwing callback", async () => {
+        createWithOptions();
+        // A request without requester creates the map of the waiting requests, and an earlier requester the record of the called requesters
+        createWithOptions({ onCompiled: vi.fn() });
+        createWithOptions({ onCompiled: vi.fn(), requester: new DrawWrapper(engine) });
+        const requester = new DrawWrapper(engine);
+        const onCompiled = vi.fn();
+
+        // While the effect compiles, a lookup reads the record before the readiness check, for a retry, and after it, whose callbacks can change it
+        let stop = countKeyOperations(requester);
+        createWithOptions({ onCompiled, requester });
+        expect(stop()).toEqual([{ "Map.get": 2, "Map.set": 1 }]);
+        // A retry updates the record it read before the readiness check, and reads it again after it
+        stop = countKeyOperations(requester);
+        createWithOptions({ onCompiled, requester });
+        expect(stop()).toEqual([{ "Map.get": 2 }]);
+        // A lookup with no callback reads the record once, to drop it
+        const dropped = new DrawWrapper(engine);
+        const droppedOnCompiled = vi.fn();
+        createWithOptions({ onCompiled: droppedOnCompiled, requester: dropped });
+        stop = countKeyOperations(dropped);
+        createWithOptions({ requester: dropped });
+        expect(stop()).toEqual([{ "Map.get": 1, "Map.delete": 1 }]);
+
+        // The readiness notification reads the number of the last result the requester got once
+        stop = countKeyOperations(requester);
+        await vi.waitFor(() => expect(onCompiled).toHaveBeenCalledOnce());
+        expect(stop()).toEqual([{ "Map.delete": 1, "WeakMap.get": 1, "WeakMap.set": 1 }]);
+
+        // A lookup of the ready effect reads the number once, before the callback, and the record once the callback ran: for a requester that
+        // got the result, for one that did not, and for a lookup with no callback
+        const other = new DrawWrapper(engine);
+        const otherOnCompiled = vi.fn();
+        stop = countKeyOperations(requester, other);
+        createWithOptions({ onCompiled, requester });
+        createWithOptions({ onCompiled: otherOnCompiled, requester: other });
+        createWithOptions({ requester: other });
+        expect(stop()).toEqual([
+            { "Map.get": 1, "WeakMap.get": 1 },
+            { "Map.get": 2, "WeakMap.get": 1, "WeakMap.set": 1 },
+        ]);
+
+        // A throwing callback: the number is read once before the callback, and once after it, to keep a newer delivery made by a nested lookup
+        const thrower = new DrawWrapper(engine);
+        stop = countKeyOperations(thrower);
+        expect(() =>
+            createWithOptions({
+                onCompiled: () => {
+                    throw new Error("Callback error");
+                },
+                requester: thrower,
+            })
+        ).toThrow("Callback error");
+        expect(stop()).toEqual([{ "WeakMap.get": 2, "WeakMap.set": 1, "WeakMap.delete": 1 }]);
+        expect(onCompiled).toHaveBeenCalledOnce();
+        expect(otherOnCompiled).toHaveBeenCalledOnce();
+        expect(droppedOnCompiled).not.toHaveBeenCalled();
+    });
+
+    it("reads the number of the last result a requester got once when the error notification calls it, and not for a requester with no error callback", async () => {
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(() => {
+            throw new Error("Shader stage creation failed");
+        });
+        const first = createWithOptions();
+        // An earlier requester creates the record of the called requesters
+        createWithOptions({ onError: vi.fn(), requester: new DrawWrapper(engine) });
+        const requester = new DrawWrapper(engine);
+        const other = new DrawWrapper(engine);
+        const onError = vi.fn();
+        const otherOnCompiled = vi.fn();
+        createWithOptions({ onError, requester });
+        createWithOptions({ onCompiled: otherOnCompiled, requester: other });
+
+        const stop = countKeyOperations(requester, other);
+        await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+        expect(stop()).toEqual([{ "Map.delete": 1, "WeakMap.get": 1, "WeakMap.set": 1 }, { "Map.delete": 1 }]);
+        expect(first.allFallbacksProcessed()).toBe(true);
+        expect(otherOnCompiled).not.toHaveBeenCalled();
+    });
+
+    it("reads the number of the last result a requester got once when the validation is pending (WebGPU), for the readiness that keeps its record and for a later error", async () => {
+        const preparation = prepareLikeWebGPU({ gateReadiness: true });
+        createWithOptions();
+        // An earlier requester creates the record of the called requesters
+        createWithOptions({ onCompiled: vi.fn(), requester: new DrawWrapper(engine) });
+        const requester = new DrawWrapper(engine);
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        createWithOptions({ onCompiled, onError, requester });
+        await vi.waitFor(() => expect(preparation.readiness).toBeDefined());
+
+        // The readiness keeps the record for the validation: no operation of the map of the records
+        let stop = countKeyOperations(requester);
+        preparation.readiness!();
+        await vi.waitFor(() => expect(onCompiled).toHaveBeenCalledOnce());
+        expect(stop()).toEqual([{ "WeakMap.get": 1, "WeakMap.set": 1 }]);
+
+        stop = countKeyOperations(requester);
+        preparation.fail!(new Error("WGSL validation error"));
+        await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+        expect(stop()).toEqual([{ "Map.delete": 1, "WeakMap.get": 1, "WeakMap.set": 1 }]);
+    });
+
+    it("reads the number of the last result a requester got once more when the readiness notification reaches the record a lookup made by an earlier callback kept for the validation (WebGPU)", async () => {
+        const preparation = prepareLikeWebGPU({ gateReadiness: true });
+        createWithOptions();
+        const requester = new DrawWrapper(engine);
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const nestedOnCompiled = vi.fn();
+        // An earlier requester creates the record of the called requesters, and an earlier waiter looks the effect up for the requester
+        createWithOptions({ onCompiled: vi.fn(), requester: new DrawWrapper(engine) });
+        createWithOptions({ onCompiled: () => createWithOptions({ onCompiled: nestedOnCompiled, onError, requester }) });
+        createWithOptions({ onCompiled, onError, requester });
+        await vi.waitFor(() => expect(preparation.readiness).toBeDefined());
+
+        // The lookup reads the number before its callback and the record once it ran; the notification then reads the number once to leave
+        // the record, which waits for the validation
+        const stop = countKeyOperations(requester);
+        preparation.readiness!();
+        await vi.waitFor(() => expect(nestedOnCompiled).toHaveBeenCalledOnce());
+        expect(stop()).toEqual([{ "Map.get": 1, "WeakMap.get": 2, "WeakMap.set": 1 }]);
+        expect(onCompiled).not.toHaveBeenCalled();
+    });
+
+    it("reads nothing for a requester that no longer waits when the readiness notification reaches its record", async () => {
+        createWithOptions();
+        // An earlier requester creates the record of the called requesters
+        createWithOptions({ onCompiled: vi.fn(), requester: new DrawWrapper(engine) });
+        const cancelled = new DrawWrapper(engine);
+        const cancelledOnCompiled = vi.fn();
+        const laterOnCompiled = vi.fn();
+        createWithOptions({ onCompiled: cancelledOnCompiled, requester: cancelled });
+        createWithOptions({ onCompiled: laterOnCompiled });
+        cancelled.dispose();
+
+        const stop = countKeyOperations(cancelled);
+        await vi.waitFor(() => expect(laterOnCompiled).toHaveBeenCalledOnce());
+        expect(stop()).toEqual([{ "Map.delete": 1 }]);
+        expect(cancelledOnCompiled).not.toHaveBeenCalled();
+    });
+
+    it("calls a requester again for the preparation a callback of the creator starts once the readiness check of a retry completed the compilation, as the lookup reads the record again after that check", async () => {
+        const compilation = useParallelCompilation();
+        try {
+            const requester = new DrawWrapper(engine);
+            const onCompiled = vi.fn();
+            let prepared = false;
+            const first: Effect = createWithOptions({
+                onCompiled: () => {
+                    if (!prepared) {
+                        prepared = true;
+                        compilation.completed = false;
+                        first._prepareEffect();
+                        throw new Error("Creator callback failure");
+                    }
+                },
+            });
+            createWithOptions({ onCompiled: vi.fn(), requester });
+            await vi.waitFor(() => expect(getContext(first)?.onCompiled).toBeDefined());
+
+            // The readiness check of the retry completes the compilation: the notification gives the requester the result and drops its
+            // record, then the callback of the creator prepares the effect again and throws. The retry waits for that preparation in a new record
+            compilation.completed = true;
+            createWithOptions({ onCompiled, requester });
+            expectCalledWith(onCompiled, 1, first);
+            expect(first["_cacheHits"]?.get(requester)?.[0]).toBe(onCompiled);
+
+            await vi.waitFor(() => expect(getContext(first)?.onCompiled).toBeDefined());
+            compilation.completed = true;
+            await vi.waitFor(() => expect(first.isReady()).toBe(true));
+            expectCalledWith(onCompiled, 2, first);
+        } finally {
+            compilation.restore();
+        }
+    });
+
     it.each([
         ["a synchronous WebGL compilation completes", "synchronous"],
         ["a parallel WebGL compilation completes in a readiness check", "parallel"],
