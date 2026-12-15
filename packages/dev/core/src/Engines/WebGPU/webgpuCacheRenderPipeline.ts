@@ -145,6 +145,9 @@ export abstract class WebGPUCacheRenderPipeline {
         this._awaitedPipelines = new Set();
     }
 
+    /** Index of the effect id in the states */
+    protected static readonly _ShaderStageIndex = StatePosition.ShaderStage;
+
     protected _states: number[];
     protected _statesLength: number;
     protected _stateDirtyLowestIndex: number;

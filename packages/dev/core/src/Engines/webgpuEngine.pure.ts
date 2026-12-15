@@ -3147,6 +3147,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         if (pipelineContext) {
             this._deletePipelineContext(pipelineContext);
         }
+        WebGPUCacheRenderPipelineTree.ReleaseEffect(effect.uniqueId);
     }
 
     // true while releaseEffects() notifies the effects it releases (see _releaseEffect)
