@@ -1,7 +1,7 @@
 /** This file must only contain pure code and pure imports */
 
 import { type FloatArray, type IndicesArray, type Nullable } from "../types";
-import { Matrix, TmpVectors } from "../Maths/math.vector.pure";
+import { Matrix } from "../Maths/math.vector.pure";
 import { type Vector3 } from "../Maths/math.vector";
 import { Logger } from "../Misc/logger";
 import { type Camera } from "../Cameras/camera.pure";
@@ -24,12 +24,20 @@ import { RegisterClass } from "../Misc/typeStore";
  * Creates an instance based on a source mesh.
  */
 export class InstancedMesh extends AbstractMesh {
+    private static _TmpBillboardWorldMatrix = /*#__PURE__*/ new Matrix();
+
     private _sourceMesh: Mesh;
     private _currentLOD: Nullable<Mesh> = null;
     private _billboardWorldMatrix: Nullable<Matrix> = null;
+    private _activeDrawLOD: Nullable<Mesh> | undefined = undefined;
+    private _refreshingBillboardParent = false;
+    private _packedAlternateMesh: Nullable<Mesh> = null;
+    private _packedAlternateMeshes: Nullable<Set<Mesh>> = null;
 
     /** @internal */
     public _indexInSourceMeshInstanceArray = -1;
+    /** @internal */
+    public _packedInstancesEpoch = 0;
     /** @internal */
     public _distanceToCamera: number = 0;
     /** @internal */
@@ -413,34 +421,38 @@ export class InstancedMesh extends AbstractMesh {
     /**
      * @internal
      */
-    public override _activate(renderId: number, intermediateRendering: boolean): boolean {
-        super._activate(renderId, intermediateRendering);
+    public override _activate(renderId: number, intermediateRendering: boolean, lodMesh?: Nullable<AbstractMesh>): boolean {
+        super._activate(renderId, intermediateRendering, lodMesh);
 
         if (!this._sourceMesh.subMeshes) {
             Logger.Warn("Instances should only be created for meshes with geometry.");
         }
 
-        if (this._currentLOD) {
-            const differentSign = this._currentLOD._getWorldMatrixDeterminant() >= 0 !== this._getWorldMatrixDeterminant() >= 0;
+        const currentLOD = lodMesh !== undefined ? lodMesh : this._currentLOD;
+        if (currentLOD && !currentLOD.isAnInstance && typeof (currentLOD as Partial<Mesh>)._registerInstanceForRenderId === "function") {
+            const targetMesh = currentLOD as Mesh;
+            const differentSign = targetMesh._getWorldMatrixDeterminant() >= 0 !== this._getWorldMatrixDeterminant() >= 0;
             if (differentSign) {
                 this._internalAbstractMeshDataInfo._actAsRegularMesh = true;
                 return true;
             }
             this._internalAbstractMeshDataInfo._actAsRegularMesh = false;
 
-            this._currentLOD._registerInstanceForRenderId(this, renderId);
+            targetMesh._registerInstanceForRenderId(this, renderId);
 
             if (intermediateRendering) {
-                if (!this._currentLOD._internalAbstractMeshDataInfo._isActiveIntermediate) {
-                    this._currentLOD._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = true;
+                if (!targetMesh._internalAbstractMeshDataInfo._isActiveIntermediate) {
+                    targetMesh._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = true;
                     return true;
                 }
             } else {
-                if (!this._currentLOD._internalAbstractMeshDataInfo._isActive) {
-                    this._currentLOD._internalAbstractMeshDataInfo._onlyForInstances = true;
+                if (!targetMesh._internalAbstractMeshDataInfo._isActive) {
+                    targetMesh._internalAbstractMeshDataInfo._onlyForInstances = true;
                     return true;
                 }
             }
+        } else {
+            this._internalAbstractMeshDataInfo._actAsRegularMesh = false;
         }
         return false;
     }
@@ -458,27 +470,149 @@ export class InstancedMesh extends AbstractMesh {
     }
 
     /** @internal */
-    public override getWorldMatrix(): Matrix {
-        if (
-            this._currentLOD &&
-            this._currentLOD !== this._sourceMesh &&
-            this._currentLOD.billboardMode !== TransformNode.BILLBOARDMODE_NONE &&
-            this._currentLOD._masterMesh !== this
-        ) {
-            if (!this._billboardWorldMatrix) {
-                this._billboardWorldMatrix = new Matrix();
+    public _trackPackedAlternateMesh(mesh: Mesh): void {
+        if (this._packedAlternateMesh === mesh) {
+            return;
+        }
+        if (this._packedAlternateMeshes) {
+            if (this._packedAlternateMeshes.has(mesh)) {
+                return;
             }
-            const tempMaster = this._currentLOD._masterMesh;
-            this._currentLOD._masterMesh = this;
-            TmpVectors.Vector3[7].copyFrom(this._currentLOD.position);
-            this._currentLOD.position.set(0, 0, 0);
-            this._billboardWorldMatrix.copyFrom(this._currentLOD.computeWorldMatrix(true));
-            this._currentLOD.position.copyFrom(TmpVectors.Vector3[7]);
-            this._currentLOD._masterMesh = tempMaster;
-            return this._billboardWorldMatrix;
+            this._packedAlternateMeshes.add(mesh);
+            mesh._trackPackedAlternateInstance(this);
+            return;
+        }
+        if (!this._packedAlternateMesh) {
+            this._packedAlternateMesh = mesh;
+            mesh._trackPackedAlternateInstance(this);
+            return;
+        }
+        this._packedAlternateMeshes = new Set<Mesh>([this._packedAlternateMesh, mesh]);
+        this._packedAlternateMesh = null;
+        mesh._trackPackedAlternateInstance(this);
+    }
+
+    /** @internal */
+    public _untrackPackedAlternateMesh(mesh: Mesh): void {
+        if (this._packedAlternateMesh === mesh) {
+            this._packedAlternateMesh = null;
+        } else if (this._packedAlternateMeshes) {
+            this._packedAlternateMeshes.delete(mesh);
+            if (this._packedAlternateMeshes.size === 0) {
+                this._packedAlternateMeshes = null;
+            }
+        }
+    }
+
+    /** @internal */
+    public _clearPackedAlternateMeshes(): void {
+        if (this._packedAlternateMesh) {
+            const mesh = this._packedAlternateMesh;
+            this._packedAlternateMesh = null;
+            mesh._untrackPackedAlternateInstance(this);
+            if (!mesh.isDisposed()) {
+                mesh._clearPackedInstancesReferencing(this);
+            }
+        }
+        if (this._packedAlternateMeshes) {
+            const meshes = this._packedAlternateMeshes;
+            this._packedAlternateMeshes = null;
+            meshes.forEach((mesh) => {
+                mesh._untrackPackedAlternateInstance(this);
+                if (!mesh.isDisposed()) {
+                    mesh._clearPackedInstancesReferencing(this);
+                }
+            });
+        }
+    }
+
+    /** @internal */
+    public override getWorldMatrix(): Matrix {
+        const lodMesh = this._activeDrawLOD !== undefined ? this._activeDrawLOD : this._currentLOD;
+        return this._computeWorldMatrixForLOD(lodMesh);
+    }
+
+    /** @internal */
+    public _getWorldMatrixForLOD(lodMesh: Nullable<Mesh>): Matrix {
+        if (lodMesh && lodMesh !== this._sourceMesh && lodMesh.billboardMode !== TransformNode.BILLBOARDMODE_NONE && lodMesh._masterMesh !== this) {
+            return this._computeBillboardWorldMatrixForLOD(lodMesh);
+        }
+
+        if (this.getWorldMatrix !== InstancedMesh.prototype.getWorldMatrix) {
+            const previousDrawLOD = this._activeDrawLOD;
+            this._activeDrawLOD = lodMesh;
+            try {
+                return this.getWorldMatrix();
+            } finally {
+                this._activeDrawLOD = previousDrawLOD;
+            }
         }
 
         return super.getWorldMatrix();
+    }
+
+    private _computeWorldMatrixForLOD(lodMesh: Nullable<Mesh>): Matrix {
+        if (lodMesh && lodMesh !== this._sourceMesh && lodMesh.billboardMode !== TransformNode.BILLBOARDMODE_NONE && lodMesh._masterMesh !== this) {
+            return this._computeBillboardWorldMatrixForLOD(lodMesh);
+        }
+
+        return super.getWorldMatrix();
+    }
+
+    private _needsWorldMatrixForceRefresh(): boolean {
+        if (!this.isSynchronized()) {
+            return true;
+        }
+        let parent = this.parent;
+        while (parent) {
+            if (!parent.isSynchronized()) {
+                return true;
+            }
+            parent = parent.parent;
+        }
+        return false;
+    }
+
+    private _computeBillboardWorldMatrixForLOD(lodMesh: Mesh): Matrix {
+        const hasCustomGetWorldMatrix = this.getWorldMatrix !== InstancedMesh.prototype.getWorldMatrix;
+        let parentWorldMatrix: Matrix;
+        if (hasCustomGetWorldMatrix) {
+            if (!this._refreshingBillboardParent && this._needsWorldMatrixForceRefresh()) {
+                this._refreshingBillboardParent = true;
+                try {
+                    super.computeWorldMatrix(true);
+                } finally {
+                    this._refreshingBillboardParent = false;
+                }
+            }
+            const previousDrawLOD = this._activeDrawLOD;
+            this._activeDrawLOD = null;
+            try {
+                parentWorldMatrix = this.getWorldMatrix();
+            } finally {
+                this._activeDrawLOD = previousDrawLOD;
+            }
+        } else if (this._refreshingBillboardParent) {
+            parentWorldMatrix = super.getWorldMatrix();
+        } else if (this._needsWorldMatrixForceRefresh()) {
+            this._refreshingBillboardParent = true;
+            try {
+                parentWorldMatrix = super.computeWorldMatrix(true);
+            } finally {
+                this._refreshingBillboardParent = false;
+            }
+        } else {
+            parentWorldMatrix = super.computeWorldMatrix(false);
+        }
+
+        const scratch = InstancedMesh._TmpBillboardWorldMatrix;
+        lodMesh._computeBillboardWorldMatrixWithParent(parentWorldMatrix, scratch);
+        if (!this._billboardWorldMatrix) {
+            this._billboardWorldMatrix = scratch.clone();
+        } else if (!this._billboardWorldMatrix.equals(scratch)) {
+            this._billboardWorldMatrix.copyFrom(scratch);
+        }
+        return this._billboardWorldMatrix;
     }
 
     /** @internal */
@@ -767,93 +901,105 @@ export function RegisterInstancedMesh(): void {
         }
 
         let bindingsChanged = false;
-        for (const kind in this.instancedBuffers) {
-            let size = this._userInstancedBuffersStorage.sizes[kind];
-            const stride = this._userInstancedBuffersStorage.strides[kind];
+        try {
+            for (const kind in this.instancedBuffers) {
+                let size = this._userInstancedBuffersStorage.sizes[kind];
+                const stride = this._userInstancedBuffersStorage.strides[kind];
 
-            // Resize if required
-            const expectedSize = (instanceCount + 1) * stride;
+                // Resize if required
+                const expectedSize = (instanceCount + 1) * stride;
 
-            while (size < expectedSize) {
-                size *= 2;
-            }
-
-            if (this._userInstancedBuffersStorage.data[kind].length != size) {
-                this._userInstancedBuffersStorage.data[kind] = new Float32Array(size);
-                this._userInstancedBuffersStorage.sizes[kind] = size;
-                if (!usePerPassStorage && this._userInstancedBuffersStorage.vertexBuffers[kind]) {
-                    this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
-                    this._userInstancedBuffersStorage.vertexBuffers[kind] = null;
+                while (size < expectedSize) {
+                    size *= 2;
                 }
-            }
 
-            const data = this._userInstancedBuffersStorage.data[kind];
+                if (this._userInstancedBuffersStorage.data[kind].length != size) {
+                    this._userInstancedBuffersStorage.data[kind] = new Float32Array(size);
+                    this._userInstancedBuffersStorage.sizes[kind] = size;
+                    if (!usePerPassStorage && this._userInstancedBuffersStorage.vertexBuffers[kind]) {
+                        this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
+                        this._userInstancedBuffersStorage.vertexBuffers[kind] = null;
+                        bindingsChanged = true;
+                    }
+                }
 
-            // Update data buffer
-            let offset = 0;
-            if (renderSelf) {
-                const value = this.instancedBuffers[kind] ?? 0;
+                const data = this._userInstancedBuffersStorage.data[kind];
 
-                if (value.toArray) {
-                    value.toArray(data, offset);
-                } else if (value.copyToArray) {
-                    value.copyToArray(data, offset);
+                // Update data buffer
+                let offset = 0;
+                if (renderSelf) {
+                    const value = this.instancedBuffers[kind] ?? 0;
+
+                    if (value.toArray) {
+                        value.toArray(data, offset);
+                    } else if (value.copyToArray) {
+                        value.copyToArray(data, offset);
+                    } else {
+                        data[offset] = value;
+                    }
+                    if (this.isDisposed()) {
+                        return;
+                    }
+
+                    offset += stride;
+                }
+
+                for (let instanceIndex = 0; instanceIndex < instanceCount; instanceIndex++) {
+                    const instance = visibleInstances![instanceIndex];
+                    if (!instance || instance.isDisposed() || !instance.instancedBuffers) {
+                        return;
+                    }
+
+                    const value = instance.instancedBuffers[kind] ?? 0;
+
+                    if (value.toArray) {
+                        value.toArray(data, offset);
+                    } else if (value.copyToArray) {
+                        value.copyToArray(data, offset);
+                    } else {
+                        data[offset] = value;
+                    }
+                    if (this.isDisposed() || instance.isDisposed()) {
+                        return;
+                    }
+
+                    offset += stride;
+                }
+
+                // Update vertex buffer (per-pass in WebGPU, shared in WebGL)
+                if (perPassVertexBuffers) {
+                    const vertexBuffer = perPassVertexBuffers[kind];
+                    const buffer = vertexBuffer?.getBuffer();
+                    if (!vertexBuffer || !buffer || buffer.capacity < offset * Float32Array.BYTES_PER_ELEMENT) {
+                        // Another pass may already have recorded a snapshot using its own buffer.
+                        vertexBuffer?.dispose();
+                        perPassVertexBuffers[kind] = new VertexBuffer(this.getEngine(), data, kind, true, false, stride, true);
+                        bindingsChanged = true;
+                    } else {
+                        vertexBuffer.getWrapperBuffer().updateDirectly(data, 0, offset / stride);
+                    }
                 } else {
-                    data[offset] = value;
-                }
-
-                offset += stride;
-            }
-
-            for (let instanceIndex = 0; instanceIndex < instanceCount; instanceIndex++) {
-                const instance = visibleInstances![instanceIndex];
-
-                const value = instance.instancedBuffers[kind] ?? 0;
-
-                if (value.toArray) {
-                    value.toArray(data, offset);
-                } else if (value.copyToArray) {
-                    value.copyToArray(data, offset);
-                } else {
-                    data[offset] = value;
-                }
-
-                offset += stride;
-            }
-
-            // Update vertex buffer (per-pass in WebGPU, shared in WebGL)
-            if (perPassVertexBuffers) {
-                const vertexBuffer = perPassVertexBuffers[kind];
-                const buffer = vertexBuffer?.getBuffer();
-                if (!vertexBuffer || !buffer || buffer.capacity < offset * Float32Array.BYTES_PER_ELEMENT) {
-                    // Another pass may already have recorded a snapshot using its own buffer.
-                    vertexBuffer?.dispose();
-                    perPassVertexBuffers[kind] = new VertexBuffer(this.getEngine(), data, kind, true, false, stride, true);
-                    bindingsChanged = true;
-                } else {
-                    vertexBuffer.getWrapperBuffer().updateDirectly(data, 0, offset / stride);
-                }
-            } else {
-                if (!this._userInstancedBuffersStorage.vertexBuffers[kind]) {
-                    this._userInstancedBuffersStorage.vertexBuffers[kind] = new VertexBuffer(
-                        this.getEngine(),
-                        this._userInstancedBuffersStorage.data[kind],
-                        kind,
-                        true,
-                        false,
-                        stride,
-                        true
-                    );
-                    bindingsChanged = true;
-                } else {
-                    this._userInstancedBuffersStorage.vertexBuffers[kind].updateDirectly(data, 0);
+                    if (!this._userInstancedBuffersStorage.vertexBuffers[kind]) {
+                        this._userInstancedBuffersStorage.vertexBuffers[kind] = new VertexBuffer(
+                            this.getEngine(),
+                            this._userInstancedBuffersStorage.data[kind],
+                            kind,
+                            true,
+                            false,
+                            stride,
+                            true
+                        );
+                        bindingsChanged = true;
+                    } else {
+                        this._userInstancedBuffersStorage.vertexBuffers[kind].updateDirectly(data, 0);
+                    }
                 }
             }
-        }
-
-        if (bindingsChanged) {
-            this._invalidateInstanceVertexArrayObject();
-            this._invalidateVertexBufferBindings();
+        } finally {
+            if (bindingsChanged && !this.isDisposed()) {
+                this._invalidateInstanceVertexArrayObject();
+                this._invalidateVertexBufferBindings();
+            }
         }
     };
 
@@ -871,10 +1017,11 @@ export function RegisterInstancedMesh(): void {
 
     Mesh.prototype._disposeInstanceSpecificData = function () {
         for (const renderPassId in this._instanceDataStorage.renderPasses) {
-            this._instanceDataStorage.renderPasses[renderPassId].instancesBuffer?.dispose();
+            this._disposeInstanceDataStorageRenderPass(this._instanceDataStorage.renderPasses[renderPassId], true);
         }
         this._instanceDataStorage.renderPasses = {};
-        this._instanceDataStorage.dataStorageRenderPass?.instancesBuffer?.dispose();
+        this._disposeInstanceDataStorageRenderPass(this._instanceDataStorage.dataStorageRenderPass, true);
+        this._untrackTrackedAlternateInstances();
 
         while (this.instances.length) {
             this.instances[0].dispose();

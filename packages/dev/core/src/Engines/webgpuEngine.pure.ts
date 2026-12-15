@@ -232,6 +232,13 @@ export interface WebGPUEngineOptions extends AbstractEngineOptions, GPURequestAd
     enableGPUDebugMarkers?: boolean;
 
     /**
+     * Scope of GPU timing when capture is enabled. Use "frame" for a frame-time display that doesn't consume
+     * individual render or compute pass timings (per-pass `gpuTimeInFrame` / `gpuTimeInFrameForMainPass` counters stay `undefined`).
+     * Defaults to "frame-and-passes". Does not itself enable capture.
+     */
+    gpuTimingScope?: "frame" | "frame-and-passes";
+
+    /**
      * Options to load the associated Glslang library
      */
     glslangOptions?: GlslangOptions;
@@ -391,6 +398,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     // Engine Life Cycle
     /** @internal */
     public _options: WebGPUEngineOptions;
+    private readonly _gpuTimingScope: "frame" | "frame-and-passes";
     private _glslang: any = null;
     private _tintWASM: Nullable<WebGPUTintWASM> = null;
     private _glslangAndTintAreFullyLoaded = false;
@@ -896,6 +904,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         options.enableGPUDebugMarkers = options.enableGPUDebugMarkers ?? false;
 
         this._enableGPUDebugMarkers = options.enableGPUDebugMarkers;
+        this._gpuTimingScope = options.gpuTimingScope === "frame" ? "frame" : "frame-and-passes";
 
         Logger.Log(`Babylon.js v${AbstractEngine.Version} - ${this.description} engine`);
         if (!navigator.gpu) {
@@ -1694,7 +1703,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._cacheSampler = new WebGPUCacheSampler(acquiredDevice);
             this._cacheBindGroups = new WebGPUCacheBindGroups(acquiredDevice, this._cacheSampler, this);
             this._cacheTextureViews = new WebGPUCacheTextureView();
-            this._timestampQuery = new WebGPUTimestampQuery(this, acquiredDevice, this._bufferManager);
+            this._timestampQuery = new WebGPUTimestampQuery(this, acquiredDevice, this._bufferManager, this._gpuTimingScope !== "frame");
             this._occlusionQuery = (acquiredDevice as any).createQuerySet ? new WebGPUOcclusionQuery(this, acquiredDevice, this._bufferManager) : (undefined as any);
             this._bundleList = new WebGPUBundleList(acquiredDevice);
             this._snapshotRendering = new WebGPUSnapshotRendering(this, this._snapshotRenderingMode, this._bundleList);
@@ -4879,7 +4888,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
         };
 
-        return this.createCubeTexture(
+        const texture = this.createCubeTexture(
             rootUrl,
             scene,
             null,
@@ -4896,6 +4905,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             false,
             buffer
         );
+
+        texture._isPrefiltered = true;
+
+        return texture;
     }
 
     /**
@@ -5084,6 +5097,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         const data = new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength);
 
+        texture._uploadedCompressedFormat = internalFormat;
         this._textureHelper.updateTexture(data, texture, width, height, texture.depth, gpuTextureWrapper.format, faceIndex, lod, false, false, 0, 0);
     }
 
@@ -5108,6 +5122,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (!texture._hardwareTexture?.underlyingResource) {
             gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture, width, height);
+            // A WebGPU texture keeps the format it is created with
+            texture._uploadedCompressedFormat = null;
         }
 
         const data = new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength);
@@ -5130,6 +5146,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (!texture._hardwareTexture?.underlyingResource) {
             gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture);
+            // A WebGPU texture keeps the format it is created with
+            texture._uploadedCompressedFormat = null;
         }
 
         if (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement) {
@@ -5835,6 +5853,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
             this._textureHelper.resolveMSAADepthTexture(gpuTextureWrapper.getMSAATexture(texture.samples)!, gpuTextureWrapper.underlyingResource!, this._renderEncoder);
         }
+    }
+
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        if (!rtWrapper.isMulti) {
+            const hardwareTexture = rtWrapper.texture?._hardwareTexture ?? null;
+            if (this._rttRenderPassWrapper.colorAttachmentGPUTextures[0] !== hardwareTexture) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public restoreDefaultFramebuffer(unbindOnly?: boolean): void {

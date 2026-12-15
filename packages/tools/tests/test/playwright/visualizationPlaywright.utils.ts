@@ -3,7 +3,7 @@ import * as fs from "fs";
 
 import { test, expect, Page } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
-import { FetchSnippet, ParseSnippetResponse, CreateTypeScriptTranspiler, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
+import { FetchSnippet, ParseSnippetResponse, CreateTypeScriptTranspiler, PlaygroundDocumentRequiresPreviewError, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
 import * as ts from "typescript";
 
 // Reusable TypeScript transpiler for TS→JS conversion on the Node side
@@ -289,6 +289,9 @@ export const evaluatePlaywrightVisTests = async (
                     snippetCode = preloaded.code;
                     snippetSceneCall = preloaded.sceneCall;
                 } catch (e) {
+                    if (e instanceof PlaygroundDocumentRequiresPreviewError) {
+                        throw e;
+                    }
                     // If pre-loading fails, the browser-side fallback will handle it
                     console.warn(`Failed to preload snippet ${testCase.playgroundId}, falling back to browser fetch:`, e);
                 }
@@ -479,6 +482,7 @@ export const evaluatePrepareScene = async ({
 
         const retryTime = 500;
         const maxRetry = 5;
+        class UnsupportedDocumentError extends Error {}
         let retry = 0;
 
         const runSnippet = async function () {
@@ -492,6 +496,27 @@ export const evaluatePrepareScene = async ({
                 const data = await fetch(globalConfig.snippetUrl + sceneMetadata.playgroundId!.replace(/#/g, "/"));
                 const snippet = await data.json();
                 const payload = JSON.parse(snippet.jsonPayload);
+                const isV3 = (source: string) => {
+                    try {
+                        return JSON.parse(source)?.formatVersion === 3;
+                    } catch {
+                        return false;
+                    }
+                };
+                const hasV3Unicode = () => {
+                    if (typeof payload.unicode !== "string" || !payload.unicode) {
+                        return false;
+                    }
+                    try {
+                        return isV3(new TextDecoder().decode(Uint8Array.from(atob(payload.unicode), (c) => c.charCodeAt(0))));
+                    } catch {
+                        // This fallback historically reads the plain mirror.
+                        return false;
+                    }
+                };
+                if (payload.formatVersion === 3 || isV3(payload.code) || hasV3Unicode()) {
+                    throw new UnsupportedDocumentError("V3 Playground documents cannot run in the legacy visualization harness.");
+                }
                 if (Object.prototype.hasOwnProperty.call(payload, "version")) {
                     const v2Manifest = JSON.parse(payload.code);
                     code = v2Manifest.files[v2Manifest.entry];
@@ -559,6 +584,9 @@ export const evaluatePrepareScene = async ({
             try {
                 await runSnippet();
             } catch (e) {
+                if (e instanceof UnsupportedDocumentError) {
+                    throw e;
+                }
                 if (retry < maxRetry) {
                     retry++;
                     // wait for retryTime

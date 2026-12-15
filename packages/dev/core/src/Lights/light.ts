@@ -992,4 +992,15 @@ export abstract class Light extends Node implements ISortableLight {
     public _isReady() {
         return true;
     }
+
+    /**
+     * @internal
+     * The resources, besides its uniforms, that this light binds for an effect built for it, and that the effect samples in the
+     * light's slot: the LTC textures of an area light (AREALIGHTn), or the batches of a clustered light container (CLUSTLIGHTn).
+     * The class that sets the define of the slot in prepareLightSpecificDefines declares them, so its subclasses inherit both.
+     * @returns the kind of resources, or null if the light binds none
+     */
+    public _getSlotResourceKind(): "area" | "clustered" | null {
+        return null;
+    }
 }
