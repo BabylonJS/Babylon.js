@@ -237,6 +237,31 @@ describe("PlaygroundEditorService", () => {
         service.dispose();
     });
 
+    test("does not republish diagnostics for content-only document changes", () => {
+        const documentService = createDocumentService();
+        const service = new PlaygroundEditorService(documentService);
+        const observed = vi.fn();
+        service.onDiagnosticsChanged.add(observed);
+        markers = [
+            {
+                resource: models[0].uri,
+                severity: 8,
+                startLineNumber: 1,
+                startColumn: 1,
+                message: "Existing error",
+            },
+        ];
+        markerChange?.([models[0].uri]);
+        observed.mockClear();
+
+        models[0].value = "export const value = helper + 1;";
+        models[0].change?.();
+
+        expect(service.diagnostics).toEqual([{ file: "index.ts", line: 1, column: 1, message: "Existing error", severity: "error" }]);
+        expect(observed).not.toHaveBeenCalled();
+        service.dispose();
+    });
+
     test("replaces removed models and follows the new document entry", () => {
         const documentService = createDocumentService();
         const service = new PlaygroundEditorService(documentService);

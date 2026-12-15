@@ -1562,7 +1562,11 @@ function usePane(
             <>
                 {/* If there is no window state, then we are docked, so render the resizable div and the collapse container. */}
                 {!isChildWindowOpen && (
-                    <div ref={paneContainerRef} className={mergeClasses(classes.paneOuterContainer, hasPanes && !collapsed && classes.paneOuterContainerExpanded)}>
+                    <div
+                        ref={paneContainerRef}
+                        className={mergeClasses(classes.paneOuterContainer, hasPanes && !collapsed && classes.paneOuterContainerExpanded)}
+                        style={hasPanes ? undefined : { width: 0, maxWidth: 0 }}
+                    >
                         {hasPanes && (
                             <div className={mergeClasses(classes.pane, location === "left" ? classes.paneLeft : classes.paneRight)}>
                                 <Collapse

@@ -98,9 +98,15 @@ test.describe("Playground next workspace", () => {
         const scene = page.getByTestId("playground-next-scene-pane");
         const codeButton = page.getByRole("button", { name: "Code view" });
         const sceneButton = page.getByRole("button", { name: "Scene view" });
+        const fullscreenButton = page.getByRole("button", { name: "Enter scene fullscreen" });
         await expect(workspace).toBeVisible();
         await expect(scene).toBeHidden();
         await expect(codeButton).toHaveAttribute("aria-pressed", "true");
+        await sceneButton.click();
+        await expect(scene).toBeVisible();
+        await expect(fullscreenButton).toBeEnabled();
+        await codeButton.click();
+        await expect(workspace).toBeVisible();
 
         await page
             .getByTestId("playground-next-monaco")
@@ -123,7 +129,7 @@ test.describe("Playground next workspace", () => {
         await expect(originalRunner).toBeAttached();
         expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
         await expect(page.getByRole("button", { name: "Run", exact: true })).toBeInViewport({ ratio: 0.9 });
-        await expect(page.getByRole("button", { name: "Enter scene fullscreen" })).toBeInViewport({ ratio: 1 });
+        await expect(fullscreenButton).toBeInViewport({ ratio: 1 });
         await expect(page.getByRole("link", { name: "Classic" })).toBeHidden();
 
         await codeButton.click();
@@ -131,13 +137,24 @@ test.describe("Playground next workspace", () => {
         await expect(scene).toBeHidden();
         await expect(originalRunner).toBeAttached();
 
-        await page.setViewportSize({ width: 700, height: 400 });
-        await sceneButton.click();
-        await expect(workspace).toBeHidden();
-        await expect(scene).toBeVisible();
-        await expect(scene).toHaveCSS("width", "700px");
-        await expect(originalRunner).toBeAttached();
-        expect(await page.evaluate(() => document.body.scrollWidth)).toBe(700);
+        for (const viewport of [
+            { width: 600, height: 800 },
+            { width: 700, height: 400 },
+        ]) {
+            await page.setViewportSize(viewport);
+            await sceneButton.click();
+            await expect(workspace).toBeHidden();
+            await expect(scene).toBeVisible();
+            await expect(scene).toHaveCSS("width", `${viewport.width}px`);
+            await expect(fullscreenButton).toBeInViewport({ ratio: 1 });
+            await expect(originalRunner).toBeAttached();
+            const bounds = await scene.boundingBox();
+            expect(bounds).not.toBeNull();
+            expect(bounds!.x).toBeGreaterThanOrEqual(0);
+            expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(viewport.width);
+            expect(await page.evaluate(() => document.body.scrollWidth)).toBe(viewport.width);
+            await codeButton.click();
+        }
     });
 
     test("keeps Classic to one executable file and supports file actions", async ({ page }) => {
@@ -192,10 +209,12 @@ test.describe("Playground next workspace", () => {
         await page.getByRole("radio", { name: "Problems" }).click();
         const problem = page.getByTestId("playground-next-problems-pane").locator("button").first();
         await expect(problem).toBeVisible();
-        await problem.click();
+        await problem.focus();
+        await problem.press("Enter");
 
         await expect(page.getByRole("button", { name: "Code view" })).toHaveAttribute("aria-pressed", "true");
         await expect(page.getByTestId("playground-next-editor")).toBeVisible();
+        await expect(editor).toBeFocused();
     });
 
     test("keeps the existing command and unsaved-change flows", async ({ page }) => {

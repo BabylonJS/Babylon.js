@@ -95,7 +95,7 @@ export const MakeWorkspaceServiceDefinition = (
         const sceneContent: FunctionComponent = () => <ScenePane actions={actions} runService={runService} toastService={toastService} />;
         const revealDiagnostic = (file: string, line: number, column: number) => {
             controller.setNarrowView("code");
-            editorService.reveal(file, line, column);
+            requestAnimationFrame(() => editorService.reveal(file, line, column));
         };
         const consoleContent: FunctionComponent = () => (
             <RuntimeOutputPane actions={actions} editorService={editorService} runService={runService} mode="console" revealDiagnostic={revealDiagnostic} />

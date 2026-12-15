@@ -369,6 +369,21 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
                 });
             }
         }
+        if (
+            diagnostics.length === this._diagnostics.length &&
+            diagnostics.every((diagnostic, index) => {
+                const current = this._diagnostics[index];
+                return (
+                    diagnostic.file === current.file &&
+                    diagnostic.line === current.line &&
+                    diagnostic.column === current.column &&
+                    diagnostic.message === current.message &&
+                    diagnostic.severity === current.severity
+                );
+            })
+        ) {
+            return;
+        }
         this._diagnostics = diagnostics;
         this.onDiagnosticsChanged.notifyObservers();
     }
@@ -377,6 +392,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
         const { document, documentGeneration } = this.documentService;
         this._typeEnvironment.update(document.runtime, document.framework, document.imports, documentGeneration);
         const replaced = documentGeneration !== this._documentGeneration;
+        let modelSetChanged = replaced;
         if (replaced) {
             this._editor?.setModel(null);
             this._clearModels();
@@ -392,6 +408,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
                     model.dispose();
                     this._models.delete(path);
                     this._viewStates.delete(path);
+                    modelSetChanged = true;
                 }
             }
 
@@ -433,6 +450,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
                     }
                 });
                 this._models.set(path, entry);
+                modelSetChanged = true;
             }
             this._documentLanguage = document.language;
         } finally {
@@ -447,7 +465,9 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
         if (this._activeFile !== previousActiveFile) {
             this.onActiveFileChanged.notifyObservers();
         }
-        this._refreshDiagnostics();
+        if (modelSetChanged) {
+            this._refreshDiagnostics();
+        }
     }
 }
 

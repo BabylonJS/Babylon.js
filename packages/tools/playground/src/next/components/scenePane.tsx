@@ -109,6 +109,7 @@ export const ScenePane: FunctionComponent<ScenePaneProps> = (props) => {
     const runnerRef = useRef<HTMLDivElement>(null);
     const [inspectorVisible, setInspectorVisible] = useState(false);
     const [fullscreen, setFullscreen] = useState(false);
+    const [fullscreenEnabled, setFullscreenEnabled] = useState(false);
     const runState = useObservableState(
         useCallback(() => actions.runState, [actions]),
         actions.onChanged,
@@ -143,6 +144,7 @@ export const ScenePane: FunctionComponent<ScenePaneProps> = (props) => {
             return;
         }
         const onFullscreenChange = () => setFullscreen(ownerDocument.fullscreenElement === rootRef.current);
+        setFullscreenEnabled(ownerDocument.fullscreenEnabled);
         ownerDocument.addEventListener("fullscreenchange", onFullscreenChange);
         return () => ownerDocument.removeEventListener("fullscreenchange", onFullscreenChange);
     }, []);
@@ -201,7 +203,7 @@ export const ScenePane: FunctionComponent<ScenePaneProps> = (props) => {
                     title={fullscreen ? "Exit scene fullscreen" : "Enter scene fullscreen"}
                     appearance="transparent"
                     icon={fullscreen ? FullScreenMinimizeRegular : FullScreenMaximizeRegular}
-                    disabled={!rootRef.current?.ownerDocument.fullscreenEnabled}
+                    disabled={!fullscreenEnabled}
                     onClick={() => void toggleFullscreenAsync()}
                 />
             </div>
