@@ -9,7 +9,6 @@ import { DirectionalLight } from "core/Lights/directionalLight";
 import { PointLight } from "core/Lights/pointLight";
 import { RectAreaLight } from "core/Lights/rectAreaLight";
 import { SpotLight } from "core/Lights/spotLight";
-import { type IEffectCreationOptions } from "core/Materials/effect";
 import { LightBlock } from "core/Materials/Node/Blocks/Dual/lightBlock";
 import { FragmentOutputBlock } from "core/Materials/Node/Blocks/Fragment/fragmentOutputBlock";
 import { InputBlock } from "core/Materials/Node/Blocks/Input/inputBlock";
@@ -44,12 +43,15 @@ describe("Node material light blocks", () => {
         scene = new Scene(engine);
         new FreeCamera("camera", new Vector3(0, 0, -5), scene);
         createdEffects = [];
-        const createEffect = engine.createEffect.bind(engine);
-        vi.spyOn(engine, "createEffect").mockImplementation(((baseName: any, options: IEffectCreationOptions, ...rest: any[]) => {
-            // NullEngine effects don't report their samplers (getSamplers), so record the lists the material passes
-            createdEffects.push({ samplers: options.samplers!.slice(), uniforms: options.uniformsNames.slice(), defines: options.defines as string });
-            return (createEffect as any)(baseName, options, ...rest);
-        }) as any);
+        const createEffect = engine.createEffect;
+        vi.spyOn(engine, "createEffect").mockImplementation((...args) => {
+            // NullEngine effects don't report their samplers (getSamplers), so record the lists the material passes in its options
+            const options = args[1];
+            if (!Array.isArray(options)) {
+                createdEffects.push({ samplers: options.samplers?.slice() ?? [], uniforms: options.uniformsNames.slice(), defines: options.defines });
+            }
+            return createEffect.call(engine, ...args);
+        });
     });
 
     afterEach(() => {
