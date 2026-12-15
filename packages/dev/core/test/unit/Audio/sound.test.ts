@@ -83,11 +83,13 @@ describe("Sound", () => {
     let mock: MockedAudioObjects;
     let scene: Scene;
 
-    beforeEach(() => {
+    beforeEach(async () => {
         mock = new MockedAudioObjects();
         engine = new NullEngine();
         scene = new Scene(engine);
         audioEngine = AbstractEngine.audioEngine = new AudioEngine(null, new AudioContext(), null);
+        // the audio engine initializes asynchronously: let it finish before a test changes the state of its audio context
+        await new Promise((resolve) => audioEngine.onAudioUnlockedObservable.addOnce(resolve));
     });
 
     afterEach(() => {
