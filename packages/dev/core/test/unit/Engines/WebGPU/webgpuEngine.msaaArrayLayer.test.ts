@@ -2,12 +2,14 @@ import { describe, expect, it, vi } from "vitest";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
 import { EngineStore } from "core/Engines/engineStore";
 import { WebGPUCacheTextureView } from "core/Engines/WebGPU/webgpuCacheTextureView";
+import { WebGPUHardwareTexture } from "core/Engines/WebGPU/webgpuHardwareTexture";
 import { WebGPURenderTargetWrapper } from "core/Engines/WebGPU/webgpuRenderTargetWrapper";
+import { WebGPUTextureHelper } from "core/Engines/WebGPU/webgpuTextureHelper";
 import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
 import { Constants } from "core/Engines/constants";
 import { RegisterAbstractEngineLazyClear } from "core/Engines/AbstractEngine/abstractEngine.lazyClear.pure";
 
-function createFakeTexture(label: string, format: GPUTextureFormat, depthOrArrayLayers = 1) {
+function createFakeTexture(label: string, format: GPUTextureFormat, depthOrArrayLayers = 1, options?: { width?: number; height?: number; sampleCount?: number }) {
     const createView = vi.fn((descriptor: GPUTextureViewDescriptor) => ({
         textureLabel: label,
         descriptor: { ...descriptor },
@@ -16,18 +18,23 @@ function createFakeTexture(label: string, format: GPUTextureFormat, depthOrArray
         label,
         format,
         depthOrArrayLayers,
+        ...(options?.width !== undefined ? { width: options.width } : {}),
+        ...(options?.height !== undefined ? { height: options.height } : {}),
+        ...(options?.sampleCount !== undefined ? { sampleCount: options.sampleCount } : {}),
         createView,
     };
 }
 
 function createFakeInternalColorTexture(label: string, layers = 2) {
     const msaaByLayer = new Map<number, ReturnType<typeof createFakeTexture>>();
+    const renderedDestinationByLayer = new Map<number, unknown>();
     const resolveTex = createFakeTexture(`${label}Resolve`, "rgba8unorm", layers);
     const getMSAA = vi.fn((_samples: number, layer = 0) => {
         let tex = msaaByLayer.get(layer);
         if (!tex) {
             tex = createFakeTexture(`${label}MsaaLayer${layer}`, "rgba8unorm", 1);
             msaaByLayer.set(layer, tex);
+            renderedDestinationByLayer.set(layer, null);
         }
         return tex;
     });
@@ -47,6 +54,10 @@ function createFakeInternalColorTexture(label: string, layers = 2) {
             getMSAATexture: getMSAA,
             _hasMSAATexture: (tex: unknown, layer = 0) => msaaByLayer.get(layer) === tex,
             _getExistingMSAATexture: (layer = 0) => msaaByLayer.get(layer) ?? null,
+            _setMSAARenderedDestination: (destination: unknown, layer = 0) => {
+                renderedDestinationByLayer.set(layer, destination);
+            },
+            _getMSAARenderedDestination: (layer = 0) => renderedDestinationByLayer.get(layer) ?? null,
         },
     };
     return { internalTexture, resolveTex, msaaByLayer, getMSAA };
@@ -54,12 +65,14 @@ function createFakeInternalColorTexture(label: string, layers = 2) {
 
 function createFakeInternalDepthTexture(label: string, layers = 2) {
     const msaaByLayer = new Map<number, ReturnType<typeof createFakeTexture>>();
+    const renderedDestinationByLayer = new Map<number, unknown>();
     const resolveTex = createFakeTexture(`${label}Resolve`, "r32float", layers);
     const getMSAA = vi.fn((_samples: number, layer = 0) => {
         let tex = msaaByLayer.get(layer);
         if (!tex) {
             tex = createFakeTexture(`${label}MsaaLayer${layer}`, "depth24plus-stencil8", 1);
             msaaByLayer.set(layer, tex);
+            renderedDestinationByLayer.set(layer, null);
         }
         return tex;
     });
@@ -78,6 +91,10 @@ function createFakeInternalDepthTexture(label: string, layers = 2) {
             getMSAATexture: getMSAA,
             _hasMSAATexture: (tex: unknown, layer = 0) => msaaByLayer.get(layer) === tex,
             _getExistingMSAATexture: (layer = 0) => msaaByLayer.get(layer) ?? null,
+            _setMSAARenderedDestination: (destination: unknown, layer = 0) => {
+                renderedDestinationByLayer.set(layer, destination);
+            },
+            _getMSAARenderedDestination: (layer = 0) => renderedDestinationByLayer.get(layer) ?? null,
         },
     };
     return { internalTexture, resolveTex, msaaByLayer, getMSAA };
@@ -1182,5 +1199,301 @@ describe("WebGPUEngine single-target MSAA on non-zero 2D array layers", () => {
         expect(rtWrapper._lastRenderedDepthTexture).toBeNull();
         expect(rtWrapper._depthResolveInvalidated).toBe(true);
         expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+    });
+
+    it("normalizes requested sample count (samples: 2 -> GPU sampleCount: 4) when resolving a shared MSAA color and depth source", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const colorMsaaByLayer = new Map<number, ReturnType<typeof createFakeTexture>>();
+        const depthMsaaByLayer = new Map<number, ReturnType<typeof createFakeTexture>>();
+        const colorRenderedDestByLayer = new Map<number, unknown>();
+        const depthRenderedDestByLayer = new Map<number, unknown>();
+        const colorResolveTex = createFakeTexture("colorSample2Resolve", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 });
+        const depthResolveTex = createFakeTexture("depthSample2Resolve", "r32float", 2, { width: 512, height: 512, sampleCount: 1 });
+
+        const colorTexture: any = {
+            format: Constants.TEXTUREFORMAT_RGBA,
+            type: Constants.TEXTURETYPE_UNSIGNED_BYTE,
+            generateMipMaps: false,
+            is3D: false,
+            isCube: false,
+            is2DArray: true,
+            depth: 2,
+            dispose: vi.fn(),
+            _hardwareTexture: {
+                underlyingResource: colorResolveTex,
+                format: "rgba8unorm",
+                originalFormat: "rgba8unorm",
+                getMSAATexture: vi.fn((samples: number, layer = 0) => {
+                    let tex = colorMsaaByLayer.get(layer);
+                    if (!tex) {
+                        tex = createFakeTexture(`colorSample2MsaaLayer${layer}`, "rgba8unorm", 1, {
+                            width: 512,
+                            height: 512,
+                            sampleCount: WebGPUTextureHelper.GetSample(samples),
+                        });
+                        colorMsaaByLayer.set(layer, tex);
+                        colorRenderedDestByLayer.set(layer, null);
+                    }
+                    return tex;
+                }),
+                _hasMSAATexture: (tex: unknown, layer = 0) => colorMsaaByLayer.get(layer) === tex,
+                _getExistingMSAATexture: (layer = 0) => colorMsaaByLayer.get(layer) ?? null,
+                _setMSAARenderedDestination: (destination: unknown, layer = 0) => {
+                    colorRenderedDestByLayer.set(layer, destination);
+                },
+                _getMSAARenderedDestination: (layer = 0) => colorRenderedDestByLayer.get(layer) ?? null,
+            },
+        };
+        const depthTexture: any = {
+            format: Constants.TEXTUREFORMAT_DEPTH24_STENCIL8,
+            is3D: false,
+            isCube: false,
+            is2DArray: true,
+            depth: 2,
+            dispose: vi.fn(),
+            incrementReferences: vi.fn(),
+            _hardwareTexture: {
+                underlyingResource: depthResolveTex,
+                format: "r32float",
+                originalFormat: "depth24plus-stencil8",
+                getMSAATexture: vi.fn((samples: number, layer = 0) => {
+                    let tex = depthMsaaByLayer.get(layer);
+                    if (!tex) {
+                        tex = createFakeTexture(`depthSample2MsaaLayer${layer}`, "depth24plus-stencil8", 1, {
+                            width: 512,
+                            height: 512,
+                            sampleCount: WebGPUTextureHelper.GetSample(samples),
+                        });
+                        depthMsaaByLayer.set(layer, tex);
+                        depthRenderedDestByLayer.set(layer, null);
+                    }
+                    return tex;
+                }),
+                _hasMSAATexture: (tex: unknown, layer = 0) => depthMsaaByLayer.get(layer) === tex,
+                _getExistingMSAATexture: (layer = 0) => depthMsaaByLayer.get(layer) ?? null,
+                _setMSAARenderedDestination: (destination: unknown, layer = 0) => {
+                    depthRenderedDestByLayer.set(layer, destination);
+                },
+                _getMSAARenderedDestination: (layer = 0) => depthRenderedDestByLayer.get(layer) ?? null,
+            },
+        };
+
+        const wrapperA = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "Sample2A");
+        wrapperA._samples = 2;
+        wrapperA.disableAutomaticMSAAResolve = true;
+        wrapperA.resolveMSAAColors = true;
+        wrapperA.resolveMSAADepth = true;
+        wrapperA.setTexture(colorTexture, 0, false);
+        wrapperA.setDepthStencilTexture(depthTexture, false);
+
+        // Wrapper A draws layer 1 with requested samples: 2; WebGPU allocates 4-sample MSAA color & depth sources.
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+
+        expect(colorMsaaByLayer.get(1)!.sampleCount).toBe(4);
+        expect(depthMsaaByLayer.get(1)!.sampleCount).toBe(4);
+
+        // Undrawn shared Wrapper B also requests samples: 2, binds layer 1, and resolves color + depth.
+        const wrapperB = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "Sample2B");
+        wrapperB._samples = 2;
+        wrapperB.disableAutomaticMSAAResolve = true;
+        wrapperB.resolveMSAAColors = true;
+        wrapperB.resolveMSAADepth = true;
+        wrapperB.setTexture(colorTexture, 0, false);
+        wrapperA.shareDepth(wrapperB);
+
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 1);
+        wrapperB.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColorB = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColorB.view as any).textureLabel).toBe("colorSample2MsaaLayer1");
+        expect((resolveColorB.resolveTarget as any).textureLabel).toBe("colorSample2Resolve");
+        expect((resolveColorB.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(depthMsaaByLayer.get(1), depthResolveTex, (fakeEngine as any)._renderEncoder, 1);
+
+        // Also works on a drawn wrapper switching to another layer whose MSAA source has GPU sampleCount: 4.
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 0);
+        fakeEngine._startRenderTargetRenderPass(wrapperB, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperB);
+        wrapperB.resolveMSAATextures();
+
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 1);
+        wrapperB.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColorB2 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColorB2.view as any).textureLabel).toBe("colorSample2MsaaLayer1");
+        expect((resolveColorB2.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(depthMsaaByLayer.get(1), depthResolveTex, (fakeEngine as any)._renderEncoder, 1);
+
+        // Still rejects a mismatched single-sampled GPU source (sampleCount: 1) against requested samples: 2 (normalized 4).
+        colorMsaaByLayer.get(1)!.sampleCount = 1;
+        depthMsaaByLayer.get(1)!.sampleCount = 1;
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        const wrapperC = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "Sample2C");
+        wrapperC._samples = 2;
+        wrapperC.disableAutomaticMSAAResolve = true;
+        wrapperC.resolveMSAAColors = true;
+        wrapperC.resolveMSAADepth = true;
+        wrapperC.setTexture(colorTexture, 0, false);
+        wrapperA.shareDepth(wrapperC);
+
+        fakeEngine.bindFramebuffer(wrapperC, 0, undefined, undefined, true, 0, 1);
+        wrapperC.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(0);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+    });
+
+    it("skips stale shared color and depth resolves when a wrapped array texture is replaced before the second wrapper binds, and resolves once redrawn", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const createdMsaaTextures: ReturnType<typeof createFakeTexture>[] = [];
+        (fakeEngine as any)._textureHelper.createMSAATexture = vi.fn((gpuTexture: GPUTexture, format: GPUTextureFormat, samples: number) => {
+            const msaa = createFakeTexture(`${gpuTexture.label}_msaa_${createdMsaaTextures.length}`, format, 1, {
+                width: gpuTexture.width,
+                height: gpuTexture.height,
+                sampleCount: WebGPUTextureHelper.GetSample(samples),
+            });
+            createdMsaaTextures.push(msaa);
+            return msaa;
+        });
+        (fakeEngine as any)._textureHelper.releaseTexture = vi.fn();
+
+        const colorGpu1 = createFakeTexture("wrappedColor1", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const colorGpu2 = createFakeTexture("wrappedColor2", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const depthGpu1 = createFakeTexture("wrappedDepth1", "r32float", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const depthGpu2 = createFakeTexture("wrappedDepth2", "r32float", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+
+        const colorInternal = fakeEngine.wrapWebGPUTexture(colorGpu1, false);
+        colorInternal.format = Constants.TEXTUREFORMAT_RGBA;
+        colorInternal.type = Constants.TEXTURETYPE_UNSIGNED_BYTE;
+        colorInternal.is2DArray = true;
+        colorInternal.depth = 2;
+
+        const depthInternal = fakeEngine.wrapWebGPUTexture(depthGpu1, false);
+        depthInternal.format = Constants.TEXTUREFORMAT_DEPTH24_STENCIL8;
+        depthInternal.is2DArray = true;
+        depthInternal.depth = 2;
+        (depthInternal._hardwareTexture as WebGPUHardwareTexture).originalFormat = "depth24plus-stencil8";
+
+        const wrapperA = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "WrappedA");
+        wrapperA._samples = 4;
+        wrapperA.disableAutomaticMSAAResolve = true;
+        wrapperA.resolveMSAAColors = true;
+        wrapperA.resolveMSAADepth = true;
+        wrapperA.setTexture(colorInternal, 0, false);
+        wrapperA.setDepthStencilTexture(depthInternal, false);
+
+        // Frame 1: Wrapper A draws layer 1 against colorGpu1 and depthGpu1, populating cached MSAA slot 1.
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+
+        const colorHw = colorInternal._hardwareTexture as WebGPUHardwareTexture;
+        const depthHw = depthInternal._hardwareTexture as WebGPUHardwareTexture;
+        const cachedColorMsaa1 = colorHw._getExistingMSAATexture(1);
+        const cachedDepthMsaa1 = depthHw._getExistingMSAATexture(1);
+        expect(cachedColorMsaa1).not.toBeNull();
+        expect(cachedDepthMsaa1).not.toBeNull();
+
+        // Replace both wrapped GPUTextures BEFORE Wrapper B binds (e.g. XR compositor rotating swapchain images).
+        fakeEngine.updateWrappedWebGPUTexture(colorInternal, colorGpu2);
+        fakeEngine.updateWrappedWebGPUTexture(depthInternal, depthGpu2);
+
+        const wrapperB = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "WrappedB");
+        wrapperB._samples = 4;
+        wrapperB.disableAutomaticMSAAResolve = true;
+        wrapperB.resolveMSAAColors = true;
+        wrapperB.resolveMSAADepth = true;
+        wrapperB.setTexture(colorInternal, 0, false);
+        wrapperA.shareDepth(wrapperB);
+
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        // Wrapper B binds layer 1 (recording colorGpu2/depthGpu2) and resolves without drawing:
+        // stale MSAA slot 1 pixels from colorGpu1/depthGpu1 must NOT be resolved onto colorGpu2/depthGpu2.
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 1);
+        wrapperB.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(0);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+
+        // Drawing only layer 0 against colorGpu2/depthGpu2 must NOT re-enable stale slot 1 on Wrapper B.
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 0);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 1);
+        wrapperB.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(0);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+
+        // Once layer 1 is actually drawn against colorGpu2/depthGpu2, resolving through Wrapper B succeeds.
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 1);
+        wrapperB.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColor = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColor.resolveTarget as any).textureLabel).toBe("wrappedColor2");
+        expect((resolveColor.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(cachedDepthMsaa1, depthGpu2, (fakeEngine as any)._renderEncoder, 1);
+
+        // Rotating back to an earlier GPUTexture handle (colorGpu1/depthGpu1) must also invalidate slot 1 until redrawn,
+        // and once Wrapper A redraws layer 1 against colorGpu1/depthGpu1, Wrapper B resolves the new frame cleanly.
+        fakeEngine.updateWrappedWebGPUTexture(colorInternal, colorGpu1);
+        fakeEngine.updateWrappedWebGPUTexture(depthInternal, depthGpu1);
+
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 1);
+        wrapperB.resolveMSAATextures();
+        wrapperA.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(0);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 1);
+        wrapperB.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColorFrame3 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColorFrame3.resolveTarget as any).textureLabel).toBe("wrappedColor1");
+        expect((resolveColorFrame3.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(cachedDepthMsaa1, depthGpu1, (fakeEngine as any)._renderEncoder, 1);
+        expect((fakeEngine as any)._textureHelper.releaseTexture).not.toHaveBeenCalled();
     });
 });

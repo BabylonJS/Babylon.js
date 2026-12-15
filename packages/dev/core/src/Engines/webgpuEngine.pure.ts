@@ -4310,7 +4310,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     private _doesExistingMSAATextureMatch(msaaTexture: GPUTexture, expectedSampleCount: number, destinationGpuTexture: GPUTexture, checkFormat: boolean, lodLevel = 0): boolean {
-        if (typeof msaaTexture.sampleCount === "number" && msaaTexture.sampleCount !== expectedSampleCount) {
+        const normalizedExpectedSampleCount = WebGPUTextureHelper.GetSample(expectedSampleCount);
+        if (normalizedExpectedSampleCount <= 1 || (typeof msaaTexture.sampleCount === "number" && msaaTexture.sampleCount !== normalizedExpectedSampleCount)) {
             return false;
         }
         if (checkFormat && msaaTexture.format && destinationGpuTexture.format && msaaTexture.format !== destinationGpuTexture.format) {
@@ -4329,6 +4330,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
         }
         return true;
+    }
+
+    private _doesMSAASlotMatchRenderedDestination(gpuWrapper: Nullable<WebGPUHardwareTexture>, index: number, destinationGpuTexture: GPUTexture): boolean {
+        if (typeof gpuWrapper?._getMSAARenderedDestination !== "function") {
+            return true;
+        }
+        return gpuWrapper._getMSAARenderedDestination(index) === destinationGpuTexture;
     }
 
     private _getDepthAttachmentBaseArrayLayer(depthStencilTexture: Nullable<InternalTexture>, faceIndex: number, layer: number): number {
@@ -4519,7 +4527,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         clearColor: Nullable<IColor4Like>,
         clearDepth: boolean,
         clearStencil: boolean,
-        omitDepthAttachment = false
+        isColorResolvePass = false
     ) {
         this._endCurrentRenderPass();
 
@@ -4536,7 +4544,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         let depthStencilView: GPUTextureView | undefined;
         let format: GPUTextureFormat | undefined;
-        if (!omitDepthAttachment && depthStencilTexture && gpuDepthStencilWrapper) {
+        if (!isColorResolvePass && depthStencilTexture && gpuDepthStencilWrapper) {
             const baseDepthDesc = this._rttRenderPassWrapper.depthAttachmentViewDescriptor!;
             const boundFaceIndex = this._rttRenderPassWrapper.boundFaceIndex;
             const boundLayer = this._rttRenderPassWrapper.boundLayer;
@@ -4556,6 +4564,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 depthStencilView = gpuMSAATexture ? this._getViewWithBaseArrayLayer(gpuMSAATexture, baseDepthDesc, 0) : undefined;
                 format = gpuMSAATexture?.format;
                 if (gpuMSAATexture && gpuDepthStencilTexture && !rtWrapper.depthReadOnly) {
+                    gpuDepthStencilWrapper._setMSAARenderedDestination?.(gpuDepthStencilTexture, depthLayerIndex);
                     this._recordUnresolvedDepthLayer(rtWrapper, depthLayerIndex, depthStencilTexture, gpuDepthStencilTexture, gpuMSAATexture);
                     rtWrapper._lastRenderedDepthLayer = depthLayerIndex;
                     rtWrapper._lastRenderedDepthTexture = depthStencilTexture;
@@ -4613,7 +4622,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 if (gpuMRTWrapper && gpuMRTTexture) {
                     const depthSlice = mrtTexture.is3D ? (rtWrapper.layerIndices?.[i] ?? 0) : undefined;
                     const baseArrayLayer = rtWrapper.getBaseArrayLayer(i);
-                    const gpuMSAATexture = useMSAA ? gpuMRTWrapper.getMSAATexture(sampleCount, mrtTexture.is3D ? depthSlice : baseArrayLayer) : undefined;
+                    const msaaIndex = mrtTexture.is3D ? (depthSlice ?? 0) : baseArrayLayer;
+                    const gpuMSAATexture = useMSAA ? gpuMRTWrapper.getMSAATexture(sampleCount, msaaIndex) : undefined;
+                    if (gpuMSAATexture && !isColorResolvePass && index !== 0) {
+                        gpuMRTWrapper._setMSAARenderedDestination?.(gpuMRTTexture, msaaIndex);
+                    }
 
                     const viewDescriptor = {
                         ...this._rttRenderPassWrapper.colorAttachmentViewDescriptor!,
@@ -4663,7 +4676,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 const isRtUnsignedInteger = IsUnsignedIntegerTextureType(internalTexture.type);
                 const autoResolveColor = !!(gpuMSAATexture && !rtWrapper.disableAutomaticMSAAResolve && rtWrapper.resolveMSAAColors);
 
-                if (gpuMSAATexture) {
+                if (gpuMSAATexture && !isColorResolvePass) {
+                    gpuWrapper._setMSAARenderedDestination?.(gpuTexture, layerIndex);
                     const passLodLevel = baseColorDesc.baseMipLevel ?? 0;
                     let passFaceIndex = 0;
                     let passLayer: number;
@@ -4709,7 +4723,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             label: `[${this.frameId}|${frameCounter}] - ` + (renderTargetWrapper.label ?? "RTT") + " - RenderPass",
             colorAttachments,
             depthStencilAttachment:
-                !omitDepthAttachment && depthStencilTexture && gpuDepthStencilTexture
+                !isColorResolvePass && depthStencilTexture && gpuDepthStencilTexture
                     ? {
                           view: depthStencilView!,
                           depthClearValue: mustClearDepth ? (this.useReverseDepthBuffer ? this._clearReverseDepthValue : this._clearDepthValue) : undefined,
@@ -4851,7 +4865,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         if (recordBoundSubresource) {
             const rtWrapper = texture as WebGPURenderTargetWrapper;
             const colorGpuTexture = hardwareTexture?.underlyingResource ?? null;
-            const depthGpuTexture = (depthStencilTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource ?? null;
+            const depthWrapper = depthStencilTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
+            const depthGpuTexture = depthWrapper?.underlyingResource ?? null;
             rtWrapper._hasBoundSubresource = true;
             rtWrapper._lastBoundFaceIndex = faceIndex;
             rtWrapper._lastBoundLodLevel = lodLevel;
@@ -4860,6 +4875,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             rtWrapper._lastBoundColorGpuTexture = colorGpuTexture;
             rtWrapper._lastBoundDepthTexture = depthGpuTexture ? depthStencilTexture : null;
             rtWrapper._lastBoundDepthGpuTexture = depthGpuTexture;
+            if (colorGpuTexture && typeof hardwareTexture?._getMSAARenderedDestination === "function") {
+                rtWrapper._colorResolveInvalidated = false;
+            }
+            if (depthGpuTexture && typeof depthWrapper?._getMSAARenderedDestination === "function") {
+                rtWrapper._depthResolveInvalidated = false;
+            }
         }
         if (this._lazyClearPending) {
             this._updateLazyClearArmed();
@@ -5065,11 +5086,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                             if (entry.texture !== currentColorTexture || entry.gpuTexture !== currentColorGpuTexture) {
                                 continue;
                             }
-                            if (hasMSAATexture && entry.msaaTexture) {
-                                const msaaIndex = this._getColorMSAAIndex(texture, entry.faceIndex, entry.layer);
-                                if (!currentColorWrapper!._hasMSAATexture(entry.msaaTexture, msaaIndex)) {
-                                    continue;
-                                }
+                            const msaaIndex = this._getColorMSAAIndex(texture, entry.faceIndex, entry.layer);
+                            if (hasMSAATexture && entry.msaaTexture && !currentColorWrapper!._hasMSAATexture(entry.msaaTexture, msaaIndex)) {
+                                continue;
+                            }
+                            if (!this._doesMSAASlotMatchRenderedDestination(currentColorWrapper, msaaIndex, currentColorGpuTexture)) {
+                                continue;
                             }
                             const scratchIndex = scratchBase + resolvedSubresourceCount;
                             let slot = scratch[scratchIndex];
@@ -5116,7 +5138,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                                 destinationSubresourceValid &&
                                 (!hasMSAATexture ||
                                     (!!rtWrapper._lastRenderedColorMsaaTexture &&
-                                        currentColorWrapper!._hasMSAATexture(rtWrapper._lastRenderedColorMsaaTexture, selectedMsaaIndex)));
+                                        currentColorWrapper!._hasMSAATexture(rtWrapper._lastRenderedColorMsaaTexture, selectedMsaaIndex))) &&
+                                this._doesMSAASlotMatchRenderedDestination(currentColorWrapper, selectedMsaaIndex, currentColorGpuTexture);
                             if (renderedMatches) {
                                 canResolveFallback = true;
                                 fallbackFaceIndex = selectedFaceIndex;
@@ -5135,8 +5158,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                             const existingMsaa =
                                 typeof currentColorWrapper?._getExistingMSAATexture === "function" ? currentColorWrapper._getExistingMSAATexture(selectedMsaaIndex) : undefined;
                             if (
-                                existingMsaa === undefined ||
-                                (!!existingMsaa && this._doesExistingMSAATextureMatch(existingMsaa, texture.samples, currentColorGpuTexture, true, selectedLodLevel))
+                                this._doesMSAASlotMatchRenderedDestination(currentColorWrapper, selectedMsaaIndex, currentColorGpuTexture) &&
+                                (existingMsaa === undefined ||
+                                    (!!existingMsaa && this._doesExistingMSAATextureMatch(existingMsaa, texture.samples, currentColorGpuTexture, true, selectedLodLevel)))
                             ) {
                                 canResolveFallback = true;
                                 fallbackFaceIndex = selectedFaceIndex;
@@ -5157,8 +5181,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         const existingMsaa =
                             typeof currentColorWrapper?._getExistingMSAATexture === "function" ? currentColorWrapper._getExistingMSAATexture(selectedMsaaIndex) : undefined;
                         if (
-                            existingMsaa === undefined ||
-                            (!!existingMsaa && this._doesExistingMSAATextureMatch(existingMsaa, texture.samples, currentColorGpuTexture, true, selectedLodLevel))
+                            this._doesMSAASlotMatchRenderedDestination(currentColorWrapper, selectedMsaaIndex, currentColorGpuTexture) &&
+                            (existingMsaa === undefined ||
+                                (!!existingMsaa && this._doesExistingMSAATextureMatch(existingMsaa, texture.samples, currentColorGpuTexture, true, selectedLodLevel)))
                         ) {
                             canResolveFallback = true;
                             fallbackFaceIndex = selectedFaceIndex;
@@ -5227,6 +5252,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         if (hasMSAATexture && entry.msaaTexture && !gpuTextureWrapper._hasMSAATexture(entry.msaaTexture, depthLayer)) {
                             continue;
                         }
+                        if (!this._doesMSAASlotMatchRenderedDestination(gpuTextureWrapper, depthLayer, currentDepthGpuTexture)) {
+                            continue;
+                        }
                         if (!resolvedPendingDepth) {
                             // the depth resolve begins a render pass of its own on the command encoder: the one in progress (the one the recorded
                             // clear started above, or the one of the bound target) ends first
@@ -5283,7 +5311,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                             const renderedMatches =
                                 depthDestinationValid &&
                                 (!hasMSAATexture ||
-                                    (!!rtWrapper._lastRenderedDepthMsaaTexture && gpuTextureWrapper._hasMSAATexture(rtWrapper._lastRenderedDepthMsaaTexture, fallbackDepthLayer)));
+                                    (!!rtWrapper._lastRenderedDepthMsaaTexture &&
+                                        gpuTextureWrapper._hasMSAATexture(rtWrapper._lastRenderedDepthMsaaTexture, fallbackDepthLayer))) &&
+                                this._doesMSAASlotMatchRenderedDestination(gpuTextureWrapper, fallbackDepthLayer, currentDepthGpuTexture);
                             if (renderedMatches) {
                                 msaaDepthTexture = gpuTextureWrapper.getMSAATexture(texture.samples, fallbackDepthLayer);
                             } else if (rtWrapper._clearPendingDepthResolves) {
@@ -5300,7 +5330,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                                 typeof gpuTextureWrapper._getExistingMSAATexture === "function"
                                     ? gpuTextureWrapper._getExistingMSAATexture(fallbackDepthLayer)
                                     : gpuTextureWrapper.getMSAATexture(texture.samples, fallbackDepthLayer);
-                            if (existingDepthMsaa && this._doesExistingMSAATextureMatch(existingDepthMsaa, texture.samples, currentDepthGpuTexture, false)) {
+                            if (
+                                existingDepthMsaa &&
+                                this._doesMSAASlotMatchRenderedDestination(gpuTextureWrapper, fallbackDepthLayer, currentDepthGpuTexture) &&
+                                this._doesExistingMSAATextureMatch(existingDepthMsaa, texture.samples, currentDepthGpuTexture, false)
+                            ) {
                                 msaaDepthTexture = existingDepthMsaa;
                             }
                         }
@@ -5319,7 +5353,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         typeof gpuTextureWrapper._getExistingMSAATexture === "function"
                             ? gpuTextureWrapper._getExistingMSAATexture(fallbackDepthLayer)
                             : gpuTextureWrapper.getMSAATexture(texture.samples, fallbackDepthLayer);
-                    if (existingDepthMsaa && this._doesExistingMSAATextureMatch(existingDepthMsaa, texture.samples, currentDepthGpuTexture, false)) {
+                    if (
+                        existingDepthMsaa &&
+                        this._doesMSAASlotMatchRenderedDestination(gpuTextureWrapper, fallbackDepthLayer, currentDepthGpuTexture) &&
+                        this._doesExistingMSAATextureMatch(existingDepthMsaa, texture.samples, currentDepthGpuTexture, false)
+                    ) {
                         msaaDepthTexture = existingDepthMsaa;
                     }
                 }
