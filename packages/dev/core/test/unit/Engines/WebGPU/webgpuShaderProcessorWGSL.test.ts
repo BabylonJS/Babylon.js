@@ -422,7 +422,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             processor.useVertexEyePosition = true;
             processor.uniformProcessor("uniform vEyePosition: vec4f;", true, {});
             for (let i = 0; i < 15; i++) {
-                processor.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {}, undefined);
+                processor.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {});
             }
             const bothFrag =
                 sceneUbo + "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" + "  fragmentOutputs.color = scene.vEyePosition + uniforms.vEyePosition;\n" + "}\n";
@@ -441,7 +441,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             processorOneSlot.initializeShaders(contextOneSlot);
             processorOneSlot.uniformProcessor("uniform vEyePosition: vec4f;", true, {});
             for (let i = 0; i < 14; i++) {
-                processorOneSlot.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {}, undefined);
+                processorOneSlot.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {});
             }
             const oneSlot = processorOneSlot.finalizeShaders(sceneVtx, bothFrag);
             expect(oneSlot.vertexCode).toContain("@location(14) @interpolate(flat) vEyePositionVertex_ : vec4<f32>,");
@@ -457,7 +457,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             processorHighLimit.initializeShaders(contextHighLimit);
             processorHighLimit.uniformProcessor("uniform vEyePosition: vec4f;", true, {});
             for (let i = 0; i < 15; i++) {
-                processorHighLimit.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {}, undefined);
+                processorHighLimit.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {});
             }
             const highLimit = processorHighLimit.finalizeShaders(sceneVtx, bothFrag);
             expect(highLimit.vertexCode).toContain("@location(15) @interpolate(flat) vEyePositionVertex_ : vec4<f32>,");
@@ -500,7 +500,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
 
             // Disabled workaround (default): custom `viewIndex` vertex attribute must NOT get a duplicate `@builtin(view_index)`.
             processor.useVertexEyePosition = false;
-            processor.attributeProcessor("attribute viewIndex : f32;", {}, undefined);
+            processor.attributeProcessor("attribute viewIndex : f32;", {});
             const disabledRes = processor.finalizeShaders(customAttrVtx, customAttrFrag);
             expect(disabledRes.vertexCode).not.toContain("@builtin(view_index)");
             expect(disabledRes.vertexCode.match(/\bviewIndex\s*:/g)?.length).toBe(1);
@@ -511,7 +511,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             procEnabled.pureMode = true;
             procEnabled.useVertexEyePosition = true;
             procEnabled.initializeShaders(ctxEnabled);
-            procEnabled.attributeProcessor("attribute viewIndex : f32;", {}, undefined);
+            procEnabled.attributeProcessor("attribute viewIndex : f32;", {});
             const enabledRes = procEnabled.finalizeShaders(customAttrVtx, customAttrFrag);
             expect(enabledRes.vertexCode).not.toContain("@builtin(view_index)");
             expect(enabledRes.vertexCode.match(/\bviewIndex\s*:/g)?.length).toBe(1);
@@ -595,15 +595,21 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 "}\n";
 
             processor.useVertexEyePosition = true;
-            processor.varyingProcessor("flat varying vEyeLayer : u32;", false, {}, undefined);
+            processor.varyingProcessor("flat varying vEyeLayer : u32;", false, {});
             const packedRes = processor.finalizeShaders(instancedVtx, xyzSelectFrag);
             expect(packedRes.vertexCode).not.toContain("view_index");
             expect(packedRes.vertexCode).not.toContain("vEyePositionWVertex_");
+            expect(packedRes.vertexCode).not.toContain("select(");
             expect(packedRes.vertexCode).toContain(
-                "vertexOutputs.vEyePositionVertex_ = vec4<f32>(select(scene.vEyePosition.xyz, scene.vEyePositionR.xyz, vertexOutputs.vEyeLayer != 0u), scene.vEyePosition.w);"
+                "  if (vertexOutputs.vEyeLayer != 0u) {\n" +
+                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePositionR;\n" +
+                    "    vertexOutputs.vEyePositionVertex_.w = scene.vEyePosition.w;\n" +
+                    "  } else {\n" +
+                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;\n" +
+                    "  }"
             );
             const writeLayerIdx = packedRes.vertexCode.indexOf("vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;");
-            const writeEyeIdx = packedRes.vertexCode.indexOf("vertexOutputs.vEyePositionVertex_ =");
+            const writeEyeIdx = packedRes.vertexCode.indexOf("if (vertexOutputs.vEyeLayer != 0u)");
             const returnIdx = packedRes.vertexCode.indexOf("return vertexOutputs;");
             expect(writeEyeIdx).toBeGreaterThan(writeLayerIdx);
             expect(returnIdx).toBeGreaterThan(writeEyeIdx);
@@ -617,7 +623,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             trailingProc.pureMode = true;
             trailingProc.useVertexEyePosition = true;
             trailingProc.initializeShaders(trailingCtx);
-            trailingProc.varyingProcessor("flat varying vEyeLayer : u32;", false, {}, undefined);
+            trailingProc.varyingProcessor("flat varying vEyeLayer : u32;", false, {});
             const trailingFrag =
                 mvSceneUbo +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
@@ -625,8 +631,14 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 "  fragmentOutputs.color = vec4<f32>(eyePos, scene.vEyePosition.w);\n" +
                 "}\n";
             const trailingRes = trailingProc.finalizeShaders(instancedVtx, trailingFrag);
+            expect(trailingRes.vertexCode).not.toContain("select(");
             expect(trailingRes.vertexCode).toContain(
-                "vertexOutputs.vEyePositionVertex_ = vec4<f32>(select(scene.vEyePosition.xyz, scene.vEyePositionR.xyz, vertexOutputs.vEyeLayer != 0u), scene.vEyePosition.w);"
+                "  if (vertexOutputs.vEyeLayer != 0u) {\n" +
+                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePositionR;\n" +
+                    "    vertexOutputs.vEyePositionVertex_.w = scene.vEyePosition.w;\n" +
+                    "  } else {\n" +
+                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;\n" +
+                    "  }"
             );
             expect(trailingRes.fragmentCode).not.toMatch(/scene\.vEyePosition/);
 
@@ -637,7 +649,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             fullProc.pureMode = true;
             fullProc.useVertexEyePosition = true;
             fullProc.initializeShaders(fullCtx);
-            fullProc.varyingProcessor("flat varying vEyeLayer : u32;", false, {}, undefined);
+            fullProc.varyingProcessor("flat varying vEyeLayer : u32;", false, {});
             const fullVec4Frag =
                 mvSceneUbo +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
@@ -645,7 +657,14 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 "  fragmentOutputs.color = vec4<f32>(eye.xy, eye.w, scene.vEyePosition.w);\n" +
                 "}\n";
             const fullRes = fullProc.finalizeShaders(instancedVtx, fullVec4Frag);
-            expect(fullRes.vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = select(scene.vEyePosition, scene.vEyePositionR, vertexOutputs.vEyeLayer != 0u);");
+            expect(fullRes.vertexCode).not.toContain("select(");
+            expect(fullRes.vertexCode).toContain(
+                "  if (vertexOutputs.vEyeLayer != 0u) {\n" +
+                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePositionR;\n" +
+                    "  } else {\n" +
+                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;\n" +
+                    "  }"
+            );
             expect(fullRes.vertexCode).toContain("@interpolate(flat) vEyePositionWVertex_ : f32,");
             expect(fullRes.vertexCode).toContain("vertexOutputs.vEyePositionWVertex_ = scene.vEyePosition.w;");
             expect(fullRes.fragmentCode).toContain("let eye = fragmentInputs.vEyePositionVertex_;");
@@ -659,9 +678,9 @@ describe("WebGPUShaderProcessorWGSL", () => {
             tightProc.pureMode = true;
             tightProc.useVertexEyePosition = true;
             tightProc.initializeShaders(tightCtx);
-            tightProc.varyingProcessor("flat varying vEyeLayer : u32;", false, {}, undefined);
+            tightProc.varyingProcessor("flat varying vEyeLayer : u32;", false, {});
             for (let i = 0; i < 13; i++) {
-                tightProc.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {}, undefined);
+                tightProc.varyingProcessor(`varying vCustom${i} : vec4<f32>;`, false, {});
             }
             const tightRes = tightProc.finalizeShaders(instancedVtx, fullVec4Frag);
             expect(tightRes.vertexCode).toContain("vEyePositionVertex_");
@@ -692,7 +711,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 p.pureMode = true;
                 p.useVertexEyePosition = true;
                 p.initializeShaders(c);
-                p.varyingProcessor("flat varying vEyeLayer : u32;", false, {}, undefined);
+                p.varyingProcessor("flat varying vEyeLayer : u32;", false, {});
                 return p;
             };
 
@@ -743,19 +762,38 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
             const resSingleInMv = makeProcessor().finalizeShaders(mvVtx, singleEyeFragMatchingMvUbo);
             expect(resSingleInMv.vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;");
-            expect(resSingleInMv.vertexCode).not.toContain("select(scene.vEyePosition, scene.vEyePositionR");
+            expect(resSingleInMv.vertexCode).not.toContain("scene.vEyePositionR");
 
-            // 6. Vertex-side shadowing of `select` (fn or local) must skip forwarding rather than calling the shadowed binding.
-            const vtxShadowSelectFn =
+            // 6. Fragment-side shadowing of `select` must still skip forwarding because fragment `select(...)` may not be the builtin.
+            const fragShadowSelectFn =
                 mvSceneUbo +
                 "fn select(a : vec4<f32>, b : vec4<f32>, c : bool) -> vec4<f32> { return a; }\n" +
-                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
-                "  vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;\n" +
-                "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
+                "  let eyePos = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
+                "  fragmentOutputs.color = vec4<f32>(eyePos, 1.0);\n" +
                 "}\n";
-            const resShadowSelectFn = makeProcessor().finalizeShaders(vtxShadowSelectFn, mvFrag);
-            expect(resShadowSelectFn.vertexCode).not.toContain("vEyePositionVertex_");
-            expect(resShadowSelectFn.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+            const resFragShadowSelect = makeProcessor().finalizeShaders(mvVtx, fragShadowSelectFn);
+            expect(resFragShadowSelect.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resFragShadowSelect.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+
+            // 7. Vertex-side `select` bindings (closed-block local, main-scope local, and module-level fn) cannot interfere
+            //    with stereo forwarding because vertex selection emits `if/else` instead of calling `select`.
+            const vtxClosedBlockSelect =
+                mvSceneUbo +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
+                "  var x = 0.0;\n" +
+                "  {\n" +
+                "    let select = 1.0;\n" +
+                "    x = select;\n" +
+                "  }\n" +
+                "  vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;\n" +
+                "  vertexOutputs.position = vec4<f32>(x, 0.0, 0.0, 1.0);\n" +
+                "}\n";
+            const resClosedBlockSelect = makeProcessor().finalizeShaders(vtxClosedBlockSelect, mvFrag);
+            expect(resClosedBlockSelect.vertexCode).toContain("if (vertexOutputs.vEyeLayer != 0u)");
+            expect(resClosedBlockSelect.vertexCode).not.toContain("select(");
+            expect(resClosedBlockSelect.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_.xyz");
+            expect(resClosedBlockSelect.fragmentCode).not.toMatch(/scene\.vEyePosition/);
 
             const vtxShadowSelectLocal =
                 mvSceneUbo +
@@ -764,9 +802,32 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 "  vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;\n" +
                 "  vertexOutputs.position = vec4<f32>(select, 0.0, 0.0, 1.0);\n" +
                 "}\n";
-            const resShadowSelectLocal = makeProcessor().finalizeShaders(vtxShadowSelectLocal, mvFrag);
-            expect(resShadowSelectLocal.vertexCode).not.toContain("vEyePositionVertex_");
-            expect(resShadowSelectLocal.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+            const mvPackedFragWithW =
+                mvSceneUbo +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
+                "  let eyePos = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
+                "  fragmentOutputs.color = vec4<f32>(eyePos, scene.vEyePosition.w);\n" +
+                "}\n";
+            const resShadowSelectLocal = makeProcessor().finalizeShaders(vtxShadowSelectLocal, mvPackedFragWithW);
+            expect(resShadowSelectLocal.vertexCode).toContain("if (vertexOutputs.vEyeLayer != 0u)");
+            expect(resShadowSelectLocal.vertexCode).toContain("vertexOutputs.vEyePositionVertex_.w = scene.vEyePosition.w;");
+            expect(resShadowSelectLocal.vertexCode).not.toContain("select(");
+            expect(resShadowSelectLocal.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_.xyz");
+            expect(resShadowSelectLocal.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_.w");
+            expect(resShadowSelectLocal.fragmentCode).not.toMatch(/scene\.vEyePosition/);
+
+            const vtxShadowSelectFn =
+                mvSceneUbo +
+                "fn select(a : vec4<f32>, b : vec4<f32>, c : bool) -> vec4<f32> { return a; }\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
+                "  vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;\n" +
+                "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" +
+                "}\n";
+            const resShadowSelectFn = makeProcessor().finalizeShaders(vtxShadowSelectFn, mvFrag);
+            expect(resShadowSelectFn.vertexCode).toContain("if (vertexOutputs.vEyeLayer != 0u)");
+            expect(resShadowSelectFn.vertexCode).not.toContain("select(scene.vEyePosition");
+            expect(resShadowSelectFn.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_.xyz");
+            expect(resShadowSelectFn.fragmentCode).not.toMatch(/scene\.vEyePosition/);
         });
 
         it("handles Object.prototype-named structs, reused nested structs, and shadowed predeclared WGSL type names", () => {
@@ -843,6 +904,86 @@ describe("WebGPUShaderProcessorWGSL", () => {
             const resStructShadow = makeProc().finalizeShaders(unshadowedVtx, structShadowFrag);
             expect(resStructShadow.vertexCode).not.toContain("vEyePositionVertex_");
             expect(resStructShadow.fragmentCode).toContain("scene.vEyePosition");
+
+            // 4b. Referenced shadowed predeclared types inside an array element, nested struct, or target field must still skip.
+            const arrayAliasShadowVtx =
+                "alias mat4x4f = mat2x2<f32>;\n" +
+                "struct Scene {\n  mats : array<mat4x4f, 2>,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+            const arrayUnshadowedFrag =
+                "struct Scene {\n  mats : array<mat4x4<f32>, 2>,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
+            const resArrayAliasShadow = makeProc().finalizeShaders(arrayAliasShadowVtx, arrayUnshadowedFrag);
+            expect(resArrayAliasShadow.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resArrayAliasShadow.fragmentCode).toContain("scene.vEyePosition");
+
+            const nestedAliasShadowVtx =
+                "alias mat4x4f = mat2x2<f32>;\n" +
+                "struct Block {\n  m : mat4x4f,\n};\n" +
+                "struct Scene {\n  block : Block,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+            const nestedUnshadowedFrag =
+                "struct Block {\n  m : mat4x4<f32>,\n};\n" +
+                "struct Scene {\n  block : Block,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
+            const resNestedAliasShadow = makeProc().finalizeShaders(nestedAliasShadowVtx, nestedUnshadowedFrag);
+            expect(resNestedAliasShadow.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resNestedAliasShadow.fragmentCode).toContain("scene.vEyePosition");
+
+            const targetAliasShadowVtx =
+                "alias vec4f = vec2<f32>;\n" +
+                "struct Scene {\n  viewProjection : mat4x4<f32>,\n  vEyePosition : vec4f,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+            const resTargetAliasShadow = makeProc().finalizeShaders(targetAliasShadowVtx, unshadowedFrag);
+            expect(resTargetAliasShadow.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resTargetAliasShadow.fragmentCode).toContain("scene.vEyePosition");
+
+            const scalarAliasShadowVtx =
+                "alias f32 = i32;\n" +
+                "struct Scene {\n  viewProjection : mat4x4<f32>,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+            const resScalarAliasShadow = makeProc().finalizeShaders(scalarAliasShadowVtx, unshadowedFrag);
+            expect(resScalarAliasShadow.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resScalarAliasShadow.fragmentCode).toContain("scene.vEyePosition");
+
+            // 5. Unrelated / unused shadowed predeclared type aliases or structs (not referenced in the compared layout)
+            //    must NOT disable forwarding.
+            const unusedAliasVtx =
+                "alias mat4x4f = mat2x2<f32>;\n" +
+                "struct UnusedHelper {\n  m : mat4x4f,\n};\n" +
+                "struct Scene {\n  viewProjection : mat4x4<f32>,\n  vEyePosition : vec4<f32>,\n  afterEye : mat4x4f,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+            const resUnusedAlias = makeProc().finalizeShaders(unusedAliasVtx, unshadowedFrag);
+            expect(resUnusedAlias.vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;");
+            expect(resUnusedAlias.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_");
+            expect(resUnusedAlias.fragmentCode).not.toMatch(/scene\.vEyePosition\b/);
+
+            // Fragment using the unshadowed predeclared `mat4x4f` still matches vertex's `mat4x4<f32>` despite vertex's unused `alias mat4x4f`.
+            const fragUsingPredeclaredMat4x4f =
+                "struct Scene {\n  viewProjection : mat4x4f,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
+            const resCrossStageUnusedAlias = makeProc().finalizeShaders(unusedAliasVtx, fragUsingPredeclaredMat4x4f);
+            expect(resCrossStageUnusedAlias.vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;");
+            expect(resCrossStageUnusedAlias.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_");
+            expect(resCrossStageUnusedAlias.fragmentCode).not.toMatch(/scene\.vEyePosition\b/);
+
+            const unusedStructShadowFrag =
+                "struct vec4f {\n  x : f32,\n};\n" +
+                "struct Scene {\n  pad : vec4<f32>,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
+            const resUnusedStructShadow = makeProc().finalizeShaders(unshadowedVtx, unusedStructShadowFrag);
+            expect(resUnusedStructShadow.vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;");
+            expect(resUnusedStructShadow.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_");
+            expect(resUnusedStructShadow.fragmentCode).not.toMatch(/scene\.vEyePosition\b/);
         });
 
         it("detects Qualcomm Adreno 5xx numeric SKUs and family identifiers without matching newer Adreno or other vendors", () => {

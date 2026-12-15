@@ -238,21 +238,22 @@ const WGSLPredeclaredBaseTypeNames = /*#__PURE__*/ new Set([
     "array",
 ]);
 
-function HasShadowedWGSLPredeclaredType(wgslNoComments: string): boolean {
+function CollectShadowedWGSLPredeclaredTypes(wgslNoComments: string): Set<string> {
+    const shadowed = new Set<string>();
     const declPattern = /\b(?:alias|struct)\s+([A-Za-z_]\w*)\b/g;
     let match: RegExpExecArray | null;
     while ((match = declPattern.exec(wgslNoComments)) !== null) {
         const name = match[1];
         if (WGSLPredeclaredBaseTypeNames.has(name) || WGSLTypeAliasMap.has(name)) {
-            return true;
+            shadowed.add(name);
         }
     }
-    return false;
+    return shadowed;
 }
 
 type ParsedWGSLField = {
     name: string;
-    type: string;
+    rawType: string;
     attrs: string;
 };
 
@@ -282,28 +283,54 @@ function SplitWGSLTopLevelCommas(text: string): string[] {
     return parts;
 }
 
-function CanonicalizeWGSLType(rawType: string): string {
+function CanonicalizeWGSLType(rawType: string, shadowedPredeclaredTypes: ReadonlySet<string>): Nullable<string> {
     const trimmed = rawType
         .trim()
         .replace(/\s+/g, " ")
         .replace(/\s*([<>,])\s*/g, "$1");
-    const mappedAlias = WGSLTypeAliasMap.get(trimmed);
-    if (mappedAlias !== undefined) {
-        return mappedAlias;
+    if (!trimmed) {
+        return null;
     }
-    if (trimmed.startsWith("array<") && trimmed.endsWith(">")) {
-        const inner = trimmed.slice(6, -1);
-        const args = SplitWGSLTopLevelCommas(inner);
+
+    const templateStart = trimmed.indexOf("<");
+    if (templateStart === -1) {
+        if (shadowedPredeclaredTypes.has(trimmed)) {
+            return null;
+        }
+        const mappedAlias = WGSLTypeAliasMap.get(trimmed);
+        return mappedAlias !== undefined ? mappedAlias : trimmed;
+    }
+
+    if (!trimmed.endsWith(">")) {
+        return null;
+    }
+    const baseName = trimmed.slice(0, templateStart);
+    if (!/^[A-Za-z_]\w*$/.test(baseName) || shadowedPredeclaredTypes.has(baseName)) {
+        return null;
+    }
+    const inner = trimmed.slice(templateStart + 1, -1);
+    const args = SplitWGSLTopLevelCommas(inner);
+    if (baseName === "array") {
         if (args.length === 1) {
-            return `array<${CanonicalizeWGSLType(args[0])}>`;
+            const elem = CanonicalizeWGSLType(args[0], shadowedPredeclaredTypes);
+            return elem ? `array<${elem}>` : null;
         }
         if (args.length === 2) {
-            const elem = CanonicalizeWGSLType(args[0]);
+            const elem = CanonicalizeWGSLType(args[0], shadowedPredeclaredTypes);
+            if (!elem) {
+                return null;
+            }
             const len = args[1].trim().replace(/^(\d+)[ui]$/, "$1");
             return `array<${elem},${len}>`;
         }
+        return null;
     }
-    return trimmed;
+
+    if (args.length !== 1) {
+        return null;
+    }
+    const elem = CanonicalizeWGSLType(args[0], shadowedPredeclaredTypes);
+    return elem ? `${baseName}<${elem}>` : null;
 }
 
 function ParseWGSLStructFields(wgslNoComments: string, structName: string): Nullable<ParsedWGSLField[]> {
@@ -378,7 +405,7 @@ function ParseWGSLStructFields(wgslNoComments: string, structName: string): Null
         attrTokens.sort();
         fields.push({
             name,
-            type: CanonicalizeWGSLType(rhs),
+            rawType: rhs,
             attrs: attrTokens.join(" "),
         });
     }
@@ -404,7 +431,16 @@ function ParseUniformBinding(wgslNoComments: string, varName: string): Nullable<
     };
 }
 
-function WGSLTypesHaveMatchingLayout(vertexScan: string, fragmentScan: string, vType: string, fType: string, active: Set<string>, verified: Set<string>): boolean {
+function WGSLTypesHaveMatchingLayout(
+    vertexScan: string,
+    fragmentScan: string,
+    vShadowed: ReadonlySet<string>,
+    fShadowed: ReadonlySet<string>,
+    vType: string,
+    fType: string,
+    active: Set<string>,
+    verified: Set<string>
+): boolean {
     if (vType !== fType) {
         // Two differently named structs could only be compared if both are struct types,
         // but for array elements / nested structs we still validate identical layout.
@@ -420,12 +456,15 @@ function WGSLTypesHaveMatchingLayout(vertexScan: string, fragmentScan: string, v
             if (vArgs.length === 2 && !/^\d+$/.test(vArgs[1])) {
                 return false;
             }
-            return WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vArgs[0], fArgs[0], active, verified);
+            return WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vShadowed, fShadowed, vArgs[0], fArgs[0], active, verified);
         }
         if (WGSLBuiltinScalarAndVecMatTypes.has(vType) || WGSLBuiltinScalarAndVecMatTypes.has(fType)) {
             return false;
         }
-        return WGSLStructsHaveMatchingFullLayout(vertexScan, fragmentScan, vType, fType, active, verified);
+        if (!/^[A-Za-z_]\w*$/.test(vType) || !/^[A-Za-z_]\w*$/.test(fType)) {
+            return false;
+        }
+        return WGSLStructsHaveMatchingFullLayout(vertexScan, fragmentScan, vShadowed, fShadowed, vType, fType, active, verified);
     }
 
     if (WGSLBuiltinScalarAndVecMatTypes.has(vType)) {
@@ -436,15 +475,24 @@ function WGSLTypesHaveMatchingLayout(vertexScan: string, fragmentScan: string, v
         if (args.length === 2 && !/^\d+$/.test(args[1])) {
             return false;
         }
-        return WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, args[0], args[0], active, verified);
+        return WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vShadowed, fShadowed, args[0], args[0], active, verified);
     }
     if (/^[A-Za-z_]\w*$/.test(vType)) {
-        return WGSLStructsHaveMatchingFullLayout(vertexScan, fragmentScan, vType, fType, active, verified);
+        return WGSLStructsHaveMatchingFullLayout(vertexScan, fragmentScan, vShadowed, fShadowed, vType, fType, active, verified);
     }
     return false;
 }
 
-function WGSLStructsHaveMatchingFullLayout(vertexScan: string, fragmentScan: string, vStruct: string, fStruct: string, active: Set<string>, verified: Set<string>): boolean {
+function WGSLStructsHaveMatchingFullLayout(
+    vertexScan: string,
+    fragmentScan: string,
+    vShadowed: ReadonlySet<string>,
+    fShadowed: ReadonlySet<string>,
+    vStruct: string,
+    fStruct: string,
+    active: Set<string>,
+    verified: Set<string>
+): boolean {
     const key = `${vStruct}:${fStruct}`;
     if (verified.has(key)) {
         return true;
@@ -463,7 +511,12 @@ function WGSLStructsHaveMatchingFullLayout(vertexScan: string, fragmentScan: str
             if (vFields[i].attrs !== fFields[i].attrs) {
                 return false;
             }
-            if (!WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vFields[i].type, fFields[i].type, active, verified)) {
+            const vFieldType = CanonicalizeWGSLType(vFields[i].rawType, vShadowed);
+            const fFieldType = CanonicalizeWGSLType(fFields[i].rawType, fShadowed);
+            if (!vFieldType || !fFieldType) {
+                return false;
+            }
+            if (!WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vShadowed, fShadowed, vFieldType, fFieldType, active, verified)) {
                 return false;
             }
         }
@@ -486,12 +539,15 @@ function WGSLStructsHaveMatchingFullLayout(vertexScan: string, fragmentScan: str
  * @returns true when both stages share an identical layout through all requested members
  */
 function HasMatchingUniformVec4Layout(vertexScan: string, fragmentScan: string, varName: string, memberNames: string[]): boolean {
-    if (HasShadowedWGSLPredeclaredType(vertexScan) || HasShadowedWGSLPredeclaredType(fragmentScan)) {
-        return false;
-    }
     const vBind = ParseUniformBinding(vertexScan, varName);
     const fBind = ParseUniformBinding(fragmentScan, varName);
     if (!vBind || !fBind || vBind.group !== fBind.group || vBind.binding !== fBind.binding) {
+        return false;
+    }
+    const vShadowed = CollectShadowedWGSLPredeclaredTypes(vertexScan);
+    const fShadowed = CollectShadowedWGSLPredeclaredTypes(fragmentScan);
+    // Reject if the injected varying types (`vec4<f32>` / `f32`) or the uniform struct name itself shadow a predeclared type.
+    if (vShadowed.has("vec4") || vShadowed.has("f32") || fShadowed.has("vec4") || fShadowed.has("f32") || vShadowed.has(vBind.structName) || fShadowed.has(fBind.structName)) {
         return false;
     }
     const vFields = ParseWGSLStructFields(vertexScan, vBind.structName);
@@ -507,7 +563,9 @@ function HasMatchingUniformVec4Layout(vertexScan: string, fragmentScan: string, 
         if (vIdx === -1 || fIdx === -1 || vIdx !== fIdx) {
             return false;
         }
-        if (vFields[vIdx].type !== "vec4<f32>" || fFields[fIdx].type !== "vec4<f32>") {
+        const vMemberType = CanonicalizeWGSLType(vFields[vIdx].rawType, vShadowed);
+        const fMemberType = CanonicalizeWGSLType(fFields[fIdx].rawType, fShadowed);
+        if (vMemberType !== "vec4<f32>" || fMemberType !== "vec4<f32>") {
             return false;
         }
         if (vIdx > maxRequiredIndex) {
@@ -521,7 +579,12 @@ function HasMatchingUniformVec4Layout(vertexScan: string, fragmentScan: string, 
         if (vFields[i].attrs !== fFields[i].attrs) {
             return false;
         }
-        if (!WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vFields[i].type, fFields[i].type, active, verified)) {
+        const vFieldType = CanonicalizeWGSLType(vFields[i].rawType, vShadowed);
+        const fFieldType = CanonicalizeWGSLType(fFields[i].rawType, fShadowed);
+        if (!vFieldType || !fFieldType) {
+            return false;
+        }
+        if (!WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vShadowed, fShadowed, vFieldType, fFieldType, active, verified)) {
             return false;
         }
     }
@@ -1526,7 +1589,6 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
             !HasMatchingUniformVec4Layout(vertexScan, fragmentScan, "scene", ["vEyePosition", "vEyePositionR"]) ||
             HasLocalOrParamShadow(vertexScan, "scene") ||
             HasLocalOrParamShadow(vertexScan, "vertexOutputs") ||
-            HasLocalOrParamShadow(vertexScan, "select") ||
             HasLocalOrParamShadow(fragmentScan, "scene") ||
             HasLocalOrParamShadow(fragmentScan, "fragmentInputs") ||
             HasLocalOrParamShadow(fragmentScan, "select")
@@ -1563,7 +1625,14 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
 
         let finalFragmentCode = selectRewritten.code;
         let vertexInit = "";
-        let vertexEnd = `  vertexOutputs.${varyingName} = select(scene.vEyePosition, scene.vEyePositionR, vertexOutputs.vEyeLayer != 0u);\n`;
+        // Emit `if/else` instead of calling `select(...)` so vertex-side `select` bindings (module-level
+        // functions, main-scope locals, or closed-block locals) cannot shadow or interfere with forwarding.
+        let vertexEnd =
+            `  if (vertexOutputs.vEyeLayer != 0u) {\n` +
+            `    vertexOutputs.${varyingName} = scene.vEyePositionR;\n` +
+            `  } else {\n` +
+            `    vertexOutputs.${varyingName} = scene.vEyePosition;\n` +
+            `  }\n`;
 
         // Preserve explicit standalone `scene.vEyePosition.w` reads (which always request the left-eye `.w`,
         // even when `scene.vEyePositionR.w` differs):
@@ -1575,7 +1644,13 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         if (packedWCheck.replaced) {
             if (selectRewritten.onlyXyzSwizzle) {
                 finalFragmentCode = packedWCheck.code;
-                vertexEnd = `  vertexOutputs.${varyingName} = vec4<f32>(select(scene.vEyePosition.xyz, scene.vEyePositionR.xyz, vertexOutputs.vEyeLayer != 0u), scene.vEyePosition.w);\n`;
+                vertexEnd =
+                    `  if (vertexOutputs.vEyeLayer != 0u) {\n` +
+                    `    vertexOutputs.${varyingName} = scene.vEyePositionR;\n` +
+                    `    vertexOutputs.${varyingName}.w = scene.vEyePosition.w;\n` +
+                    `  } else {\n` +
+                    `    vertexOutputs.${varyingName} = scene.vEyePosition;\n` +
+                    `  }\n`;
             } else {
                 const leftWVaryingName = "vEyePositionWVertex_";
                 if (
