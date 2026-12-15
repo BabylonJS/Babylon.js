@@ -13,6 +13,7 @@ export class PerformanceConfigurator {
      * @internal
      */
     public static SetMatrixPrecision(use64bits: boolean) {
+        // Only the matrices created before the first engine (module level temporaries mostly) are tracked
         PerformanceConfigurator.MatrixTrackPrecisionChange = false;
 
         if (use64bits && !PerformanceConfigurator.MatrixUse64Bits) {
@@ -28,10 +29,11 @@ export class PerformanceConfigurator {
                     }
                 }
             }
+            // Keep the list until the tracked matrices are converted: a 32 bits engine can be created before a 64 bits one
+            PerformanceConfigurator.MatrixTrackedMatrices = null;
         }
 
         PerformanceConfigurator.MatrixUse64Bits = use64bits;
         PerformanceConfigurator.MatrixCurrentType = PerformanceConfigurator.MatrixUse64Bits ? Array : Float32Array;
-        PerformanceConfigurator.MatrixTrackedMatrices = null; // reclaim some memory, as we don't need _TrackedMatrices anymore
     }
 }
