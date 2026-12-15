@@ -630,14 +630,13 @@ async function _OnImageReadyAsync(
                         effect.setFloat2("scale", 1, engine._features.needsInvertingBitmap && image instanceof ImageBitmap ? -1 : 1);
                     };
 
-                    if (!engine.scenes.length) {
-                        return;
+                    // With no scene left (all disposed while the images were decoding) there is nothing to render with, but still clean up and settle
+                    if (engine.scenes.length) {
+                        engine.scenes[0].postProcessManager.directRender([rgbdPostProcess], cubeRtt, true, face, i);
+                        engine.restoreDefaultFramebuffer();
                     }
 
-                    engine.scenes[0].postProcessManager.directRender([rgbdPostProcess], cubeRtt, true, face, i);
-
                     // Cleanup
-                    engine.restoreDefaultFramebuffer();
                     tempTexture.dispose();
                     URL.revokeObjectURL(url);
                     resolve();
@@ -926,8 +925,10 @@ async function _UploadLevelsAsync(
         }
     }
 
-    // Release temp RTT.
-    if (cubeRtt) {
+    // Release temp RTT (the texture may have been disposed while decoding, then there is nothing to swap into).
+    if (cubeRtt && texture._references === 0) {
+        cubeRtt.dispose();
+    } else if (cubeRtt) {
         const irradiance = texture._irradianceTexture;
         texture._irradianceTexture = null;
         engine._releaseTexture(texture);
