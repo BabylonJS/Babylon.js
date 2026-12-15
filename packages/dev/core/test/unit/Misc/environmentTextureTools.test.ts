@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
-import { UploadRadianceLevelsAsync } from "core/Misc/environmentTextureTools";
+import { type EnvironmentTextureInfo } from "core/Misc/environmentTextureTools";
+import { Scene } from "core/scene";
+import { UploadEnvLevelsAsync, UploadRadianceLevelsAsync } from "core/Misc/environmentTextureTools";
 import "core/Shaders/postprocess.vertex";
 import "core/Shaders/rgbdDecode.fragment";
 
@@ -45,6 +47,49 @@ describe("UploadRadianceLevelsAsync", () => {
         // The decoded data is not swapped into the disposed texture (which would revive it); the render target is released instead.
         expect(swapAndDie).not.toHaveBeenCalled();
         expect(rttDispose).toHaveBeenCalledTimes(1);
+        engine.dispose();
+    });
+});
+
+describe("UploadEnvLevelsAsync", () => {
+    it("does not create the irradiance texture again when the environment texture is released while decoding", async () => {
+        const engine = new NullEngine();
+        const caps = engine.getCaps();
+        caps.textureLOD = true;
+        caps.textureHalfFloatRender = true;
+        caps.textureHalfFloatLinearFiltering = true;
+        engine._features.supportRenderAndCopyToLodForFloatTextures = true;
+        engine._features.forceBitmapOverHTMLImageElement = true;
+        vi.spyOn(engine, "createImageBitmap").mockResolvedValue({ width: 1, height: 1, close: () => {} } as ImageBitmap);
+        new Scene(engine);
+
+        // A 2x2 .env with an irradiance texture: two specular levels and one irradiance level of six one-byte faces each
+        const face = (index: number) => ({ position: index, length: 1 });
+        const info = {
+            version: 2,
+            width: 2,
+            imageType: "image/png",
+            binaryDataPosition: 0,
+            specular: { mipmaps: Array.from({ length: 12 }, (_, index) => face(index)), lodGenerationScale: 0.8 },
+            irradiance: { irradianceTexture: { size: 2, faces: Array.from({ length: 6 }, (_, index) => face(12 + index)) } },
+        } as unknown as EnvironmentTextureInfo;
+        const texture = new InternalTexture(engine, InternalTextureSource.CubeRaw);
+        texture.isCube = true;
+        texture.width = texture.height = 2;
+        const generateMipMapsForCubemap = vi.spyOn(engine, "generateMipMapsForCubemap").mockImplementation(() => {});
+
+        const upload = UploadEnvLevelsAsync(texture, new Uint8Array(18), info);
+        const irradianceTexture = texture._irradianceTexture!;
+        const irradiance = irradianceTexture.getInternalTexture()!;
+        // Disposing the scene that loaded the environment releases the texture, and the engine its irradiance texture (the NullEngine
+        // does not)
+        texture.dispose();
+        irradianceTexture.dispose();
+        expect(irradiance._references).toBe(0);
+        await upload;
+
+        expect(generateMipMapsForCubemap).not.toHaveBeenCalled();
+        expect(irradiance.isReady).toBe(false);
         engine.dispose();
     });
 });

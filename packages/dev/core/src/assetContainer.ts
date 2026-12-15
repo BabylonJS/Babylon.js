@@ -1,4 +1,4 @@
-import { type IDisposable, type Scene } from "./scene";
+import { type Scene } from "./scene";
 import { Mesh } from "./Meshes/mesh.pure";
 import { TransformNode } from "./Meshes/transformNode.pure";
 import { type Skeleton } from "./Bones/skeleton";
@@ -224,10 +224,17 @@ export class InstantiatedEntries {
     public animationGroups: AnimationGroup[] = [];
 
     /**
-     * Materials, textures and morph target managers cloned for these entries (and owned by them)
+     * The materials (multi materials first), textures and morph target managers cloned for these entries, disposed with them unless
+     * a node of the scene still uses them (Mesh.clone shares the material and the morph target manager of its source)
      * @internal
      */
-    public _clonedAssets: IDisposable[] = [];
+    public _clonedMaterials: Material[] = [];
+    /** @internal */
+    public _clonedTextures: BaseTexture[] = [];
+    /** @internal */
+    public _clonedMorphTargetManagers: MorphTargetManager[] = [];
+    /** @internal */
+    public _scene: Nullable<Scene> = null;
 
     /**
      * Disposes the instantiated entries from the scene
@@ -251,11 +258,27 @@ export class InstantiatedEntries {
         }
         animationGroups.length = 0;
 
-        const clonedAssets = this._clonedAssets;
-        for (const clonedAsset of clonedAssets) {
-            clonedAsset.dispose();
+        const scene = this._scene;
+        if (scene) {
+            for (const material of this._clonedMaterials) {
+                if (!material.getBindedMeshes().length && !scene.multiMaterials.some((multi) => multi.subMaterials.includes(material))) {
+                    material.dispose();
+                }
+            }
+            for (const texture of this._clonedTextures) {
+                if (!scene.materials.some((material) => material.hasTexture(texture))) {
+                    texture.dispose();
+                }
+            }
+            for (const manager of this._clonedMorphTargetManagers) {
+                if (!scene.meshes.some((mesh) => mesh.morphTargetManager === manager)) {
+                    manager.dispose();
+                }
+            }
         }
-        clonedAssets.length = 0;
+        this._clonedMaterials.length = 0;
+        this._clonedTextures.length = 0;
+        this._clonedMorphTargetManagers.length = 0;
     }
 }
 
@@ -500,6 +523,7 @@ export class AssetContainer extends AbstractAssetContainer {
         const conversionMap: { [key: number]: number } = {};
         const storeMap: { [key: number]: any } = {};
         const result = new InstantiatedEntries();
+        result._scene = this.scene;
         const alreadySwappedSkeletons: Skeleton[] = [];
         const alreadySwappedMaterials: Material[] = [];
 
@@ -522,7 +546,7 @@ export class AssetContainer extends AbstractAssetContainer {
                 if (clonedMesh.morphTargetManager) {
                     const oldMorphTargetManager = (source as Mesh).morphTargetManager!;
                     clonedMesh.morphTargetManager = oldMorphTargetManager.clone();
-                    result._clonedAssets.push(clonedMesh.morphTargetManager);
+                    result._clonedMorphTargetManagers.push(clonedMesh.morphTargetManager);
 
                     for (let index = 0; index < oldMorphTargetManager.numTargets; index++) {
                         const oldTarget = oldMorphTargetManager.getTarget(index);
@@ -562,7 +586,8 @@ export class AssetContainer extends AbstractAssetContainer {
 
             // The clone owns the textures it does not share with its source (render target textures are not cloned, for example)
             const sourceTextures = source.getActiveTextures();
-            result._clonedAssets.push(clone, ...clone.getActiveTextures().filter((texture) => sourceTextures.indexOf(texture) === -1));
+            result._clonedMaterials.push(clone);
+            result._clonedTextures.push(...clone.getActiveTextures().filter((texture) => sourceTextures.indexOf(texture) === -1));
             return clone;
         };
 

@@ -712,6 +712,11 @@ export async function UploadIrradianceLevelsAsync(
 
     await _UploadLevelsAsync(texture, [imageData], false, imageType);
 
+    // Released while the images were decoding (with the environment texture): do not create its GPU texture again
+    if (texture._references === 0) {
+        return;
+    }
+
     engine.generateMipMapsForCubemap(texture);
 
     // Flag internal texture as ready in case they are in use.

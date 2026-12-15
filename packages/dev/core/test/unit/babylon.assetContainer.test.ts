@@ -294,6 +294,31 @@ describe("Babylon AssetContainer", () => {
             }
         });
 
+        it("keeps the cloned materials, textures and morph target managers a clone of the entries still uses", () => {
+            const { container } = createContainer();
+            const entries = container.instantiateModelsToScene(undefined, true);
+            // Mesh.clone shares the material and the morph target manager of its source
+            const survivor = (entries.rootNodes[0] as TransformNode).clone("survivor", null)!;
+            const survivorMeshes = survivor.getChildMeshes();
+            const used = survivorMeshes.map((mesh) => [mesh.material, mesh.morphTargetManager]);
+            const textureCount = scene.textures.length;
+
+            entries.dispose();
+
+            expect(survivorMeshes.map((mesh) => [mesh.material, mesh.morphTargetManager])).toEqual(used);
+            expect(survivorMeshes.every((mesh) => [...scene.materials, ...scene.multiMaterials].includes(mesh.material!))).toBe(true);
+            expect(scene.materials.length).toBe(3);
+            expect(scene.multiMaterials.length).toBe(1);
+            expect(scene.textures.length).toBe(textureCount);
+            expect(scene.morphTargetManagers.length).toBe(1);
+
+            // once the survivor is gone, the entries of another instantiation release everything they cloned
+            survivor.dispose(false, true);
+            const others = container.instantiateModelsToScene(undefined, true);
+            others.dispose();
+            expect(scene.multiMaterials.length).toBe(0);
+        });
+
         it("does not dispose the shared materials and textures when materials are not cloned", () => {
             const { container, disposeSpies } = createContainer();
 
