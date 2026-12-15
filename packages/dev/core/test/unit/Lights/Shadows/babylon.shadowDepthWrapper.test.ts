@@ -528,7 +528,7 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         material.dispose();
     });
 
-    it("forgets the variants a ShaderMaterial holds when the engine releases its effect cache, while it is not made ready again", async () => {
+    it("holds one reference to each variant of a ShaderMaterial it switches between, which the engine can still release with its effect cache", async () => {
         const material = createScaledShaderMaterial(scene, "1.0", false);
         const plain: Mesh = CreateSphere("plain", { diameter: 1, segments: 4 }, scene);
         const colored: Mesh = CreateSphere("colored", { diameter: 1, segments: 4 }, scene);
@@ -542,21 +542,20 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         // switched back: the reference the cache added is given back
         expect(await variantOf(plain)).toBe(variants[0]);
         expect(variants.map((effect) => effect._refCount)).toEqual([1, 1]);
-        const internals = material as unknown as { _heldEffects: Set<Effect>; _onReleaseEffects: { observer: unknown } };
-        const held = internals._heldEffects;
-        expect(held.size).toBe(2);
+        // the draw wrapper of the material holds the variant it replaced
+        const drawWrapper = material._getDrawWrapper();
+        expect(drawWrapper._heldEffects).toEqual([variants[1]]);
 
         // the NullEngine releases nothing: flush the cache as ThinEngine.releaseEffects does, the effects disposing themselves
         (engine as unknown as { _compiledEffects: object })._compiledEffects = {};
         engine.onReleaseEffectsObservable.notifyObservers(engine);
         expect(variants.map((effect) => effect.isDisposed)).toEqual([true, true]);
-        // the material is not made ready again (paused, hidden): it keeps none of them, and no longer watches the engine
-        expect(held.size).toBe(0);
-        expect(internals._onReleaseEffects.observer).toBe(null);
         const disposals = variants.map((effect) => vi.spyOn(effect, "dispose"));
         material.dispose();
-        // Material.dispose releases the current effect, as on master; the material releases nothing else
-        expect(disposals.map((spy) => spy.mock.calls.length)).toEqual([1, 0]);
+        // the material does not release again the effects the engine released
+        expect(disposals.map((spy) => spy.mock.calls.length)).toEqual([0, 0]);
+        expect(variants.map((effect) => effect._refCount)).toEqual([0, 0]);
+        expect(drawWrapper._heldEffects).toBe(null);
     });
 
     it("holds the variants a ShaderMaterial compiles again after the engine released its effect cache, released with the material", async () => {
@@ -576,8 +575,6 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         expect(compiled).not.toBe(flushed);
         await vi.waitFor(() => expect(material.isReady(colored)).toBe(true));
         expect(compiled._refCount).toBe(1);
-        // watching the engine again while it holds an effect
-        expect((material as unknown as { _onReleaseEffects: { observer: unknown } })._onReleaseEffects.observer).not.toBe(null);
         material.dispose();
         expect(compiled.isDisposed).toBe(true);
     });

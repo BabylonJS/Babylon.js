@@ -17,6 +17,11 @@ export class DrawWrapper {
      */
     public effect: Nullable<Effect>;
     /**
+     * @internal The other effects set on the wrapper (see setEffect): it holds a reference to each until it is disposed, so that it can
+     * switch back to one (like a material shared by meshes with and without instances) without compiling it again
+     */
+    public _heldEffects: Nullable<Effect[]> = null;
+    /**
      * The defines associated with this wrapper.
      */
     public defines: Nullable<string | MaterialDefines>;
@@ -127,13 +132,23 @@ export class DrawWrapper {
 
     /**
      * Sets the effect and its associated defines for this wrapper.
+     * The wrapper takes the reference to the effect the caller got from engine.createEffect, and releases it when disposed, along with
+     * the effects it replaced.
      * @param effect The effect to associate with this wrapper.
      * @param defines The defines to associate with this wrapper.
      * @param resetContext If true, resets the draw context (default is true).
      */
     public setEffect(effect: Nullable<Effect>, defines?: Nullable<string | MaterialDefines>, resetContext = true): void {
-        if (!resetContext && this.effect !== effect) {
+        const current = this.effect;
+        if (!resetContext && current !== effect) {
             this.drawContext?._releaseUniformBufferSlots?.();
+        }
+        if (effect && (effect === current || this._unholdEffect(effect))) {
+            // the wrapper already holds a reference to the effect: release the one the caller got
+            effect.dispose();
+        }
+        if (current && current !== effect && !current.isDisposed) {
+            (this._heldEffects ??= []).push(current);
         }
         this.effect = effect;
         if (defines !== undefined) {
@@ -170,19 +185,50 @@ export class DrawWrapper {
      * If dispose() is not called during a scene or engine dispose, we want to delay the dispose of the underlying effect. Mostly to give a chance to user code to reuse the effect in some way.
      */
     public dispose(immediate = false): void {
-        if (this.effect) {
-            const effect = this.effect;
-            if (immediate) {
-                effect.dispose();
-            } else {
-                TimingTools.SetImmediate(() => {
-                    effect.getEngine().onEndFrameObservable.addOnce(() => {
-                        effect.dispose();
-                    });
-                });
-            }
-            this.effect = null;
-        }
+        this._releaseEffects(immediate);
         this.drawContext?.dispose();
+    }
+
+    /**
+     * @internal
+     * Releases the references the wrapper holds to its effect and to the effects it replaced
+     * @param immediate if the effects should be released immediately or at the end of the next frame
+     */
+    public _releaseEffects(immediate = false): void {
+        const effects = this._heldEffects ?? [];
+        if (this.effect) {
+            effects.push(this.effect);
+        }
+        this._heldEffects = null;
+        this.effect = null;
+        if (!effects.length) {
+            return;
+        }
+        const release = () => {
+            for (const effect of effects) {
+                // an effect the engine released with its cache (engine.releaseEffects) is not released again
+                if (!effect.isDisposed) {
+                    effect.dispose();
+                }
+            }
+        };
+        if (immediate) {
+            release();
+        } else {
+            TimingTools.SetImmediate(() => {
+                effects[0].getEngine().onEndFrameObservable.addOnce(release);
+            });
+        }
+    }
+
+    private _unholdEffect(effect: Effect): boolean {
+        const held = this._heldEffects;
+        const index = held ? held.indexOf(effect) : -1;
+        if (index === -1) {
+            return false;
+        }
+        held![index] = held![held!.length - 1];
+        held!.pop();
+        return true;
     }
 }
