@@ -334,11 +334,20 @@ export function RegisterEnginesWebGPUExtensionsEngineComputeShader(): void {
             });
         }
 
+        let passDescriptor: GPUComputePassDescriptor | undefined;
         if (gpuPerfCounter) {
             this._timestampQuery.startPass(ComputePassDescriptor, this._timestampIndex);
+            if (ComputePassDescriptor.timestampWrites !== undefined) {
+                passDescriptor = ComputePassDescriptor;
+            }
         }
 
-        const computePass = this._renderEncoder.beginComputePass(ComputePassDescriptor);
+        let computePass: GPUComputePassEncoder;
+        try {
+            computePass = this._renderEncoder.beginComputePass(passDescriptor);
+        } finally {
+            ComputePassDescriptor.timestampWrites = undefined;
+        }
 
         computePass.setPipeline(contextPipeline.computePipeline);
 
@@ -353,7 +362,7 @@ export function RegisterEnginesWebGPUExtensionsEngineComputeShader(): void {
         }
         computePass.end();
 
-        if (gpuPerfCounter) {
+        if (passDescriptor) {
             this._timestampQuery.endPass(this._timestampIndex, gpuPerfCounter);
             this._timestampIndex += 2;
         }

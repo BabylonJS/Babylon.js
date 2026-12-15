@@ -1302,6 +1302,13 @@ export class GeometryBufferRenderer {
 
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);
 
+        const camera = this._multiRenderTarget.activeCamera ?? this._scene.activeCamera;
+        const colorPassId = this._scene._getColorRenderPassId(camera);
+        const colorMaterial = subMesh.getMaterial(true, colorPassId) ?? material;
+        if (colorMaterial?._usesWorldViewProjectionForGeometryPass?.(subMesh, colorPassId, useInstances)) {
+            defines.push("#define PROJECT_WORLD_VIEW_PROJECTION");
+        }
+
         const engine = this._scene.getEngine();
 
         // The micro-surface texture, once the other attributes are known. The UV set it brings goes next to the other UV sets or, where
