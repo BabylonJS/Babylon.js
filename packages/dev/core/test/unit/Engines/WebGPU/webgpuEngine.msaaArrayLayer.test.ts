@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
+import { EngineStore } from "core/Engines/engineStore";
 import { WebGPUCacheTextureView } from "core/Engines/WebGPU/webgpuCacheTextureView";
 import { WebGPURenderTargetWrapper } from "core/Engines/WebGPU/webgpuRenderTargetWrapper";
 import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
 import { Constants } from "core/Engines/constants";
+import { RegisterAbstractEngineLazyClear } from "core/Engines/AbstractEngine/abstractEngine.lazyClear.pure";
 
 function createFakeTexture(label: string, format: GPUTextureFormat, depthOrArrayLayers = 1) {
     const createView = vi.fn((descriptor: GPUTextureViewDescriptor) => ({
@@ -44,6 +46,7 @@ function createFakeInternalColorTexture(label: string, layers = 2) {
             originalFormat: "rgba8unorm",
             getMSAATexture: getMSAA,
             _hasMSAATexture: (tex: unknown, layer = 0) => msaaByLayer.get(layer) === tex,
+            _getExistingMSAATexture: (layer = 0) => msaaByLayer.get(layer) ?? null,
         },
     };
     return { internalTexture, resolveTex, msaaByLayer, getMSAA };
@@ -74,6 +77,7 @@ function createFakeInternalDepthTexture(label: string, layers = 2) {
             originalFormat: "depth24plus-stencil8",
             getMSAATexture: getMSAA,
             _hasMSAATexture: (tex: unknown, layer = 0) => msaaByLayer.get(layer) === tex,
+            _getExistingMSAATexture: (layer = 0) => msaaByLayer.get(layer) ?? null,
         },
     };
     return { internalTexture, resolveTex, msaaByLayer, getMSAA };
@@ -86,11 +90,16 @@ function createFakeEngine() {
         depthAttachmentViewDescriptor: null,
         colorAttachmentViewDescriptor: null,
         colorAttachmentDepthSlice: undefined,
+        boundFaceIndex: 0,
+        boundLayer: 0,
         colorAttachmentGPUTextures: [],
         depthTextureFormat: undefined,
         renderPassDescriptor: null,
     };
-    fakeEngine._isResolvingMSAAFramebuffer = false;
+    fakeEngine._colorResolveSubresourceScratch = [];
+    fakeEngine._colorResolveSubresourceScratchCount = 0;
+    fakeEngine._lazyClearBoundFaceIndex = 0;
+    fakeEngine._lazyClearBoundLayer = 0;
     fakeEngine._cacheTextureViews = new WebGPUCacheTextureView();
     fakeEngine._cacheRenderPipeline = {
         setColorFormat: vi.fn(),
@@ -162,30 +171,38 @@ function createLayeredRTWrapper(
         resolveMSAADepth?: boolean;
         colorLayers?: number;
         depthLayers?: number;
+        noColorAttachment?: boolean;
+        label?: string;
     }
 ) {
     const colorLayers = options?.colorLayers ?? 2;
     const depthLayers = options?.depthLayers ?? 2;
-    const color = createFakeInternalColorTexture("colorA", colorLayers);
-    const depth = createFakeInternalDepthTexture("depthA", depthLayers);
+    const noColorAttachment = options?.noColorAttachment ?? false;
+    const prefix = options?.label ?? "A";
+    const color = noColorAttachment ? null : createFakeInternalColorTexture(`color${prefix}`, colorLayers);
+    const depth = createFakeInternalDepthTexture(`depth${prefix}`, depthLayers);
 
-    const rtWrapper = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: colorLayers }, engine, "xrStereoArray");
+    const rtWrapper = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: colorLayers }, engine, options?.label ?? "xrStereoArray");
     rtWrapper._samples = options?.samples ?? 4;
     rtWrapper.disableAutomaticMSAAResolve = options?.disableAutomaticMSAAResolve ?? false;
     rtWrapper.resolveMSAAColors = options?.resolveMSAAColors ?? true;
     rtWrapper.resolveMSAADepth = options?.resolveMSAADepth ?? false;
-    rtWrapper.setTexture(color.internalTexture, 0, false);
+    if (color) {
+        rtWrapper.setTexture(color.internalTexture, 0, false);
+    } else {
+        rtWrapper.setTextures(null);
+    }
     rtWrapper.setDepthStencilTexture(depth.internalTexture, false);
 
     return {
         rtWrapper,
-        colorTexture: color.internalTexture,
+        colorTexture: color?.internalTexture ?? null,
         depthTexture: depth.internalTexture,
-        resolveColorTex: color.resolveTex,
+        resolveColorTex: color?.resolveTex ?? null,
         resolveDepthTex: depth.resolveTex,
-        msaaColorByLayer: color.msaaByLayer,
+        msaaColorByLayer: color?.msaaByLayer ?? null,
         msaaDepthByLayer: depth.msaaByLayer,
-        getColorMSAA: color.getMSAA,
+        getColorMSAA: color?.getMSAA ?? null,
         getDepthMSAA: depth.getMSAA,
     };
 }
@@ -538,5 +555,373 @@ describe("WebGPUEngine single-target MSAA on non-zero 2D array layers", () => {
 
         expect(outputDepth.createView).toHaveBeenCalledWith(expect.objectContaining({ baseArrayLayer: 1, arrayLayerCount: 1 }));
         expect(msaaDepth.createView).toHaveBeenCalledWith(expect.objectContaining({ baseArrayLayer: 0, arrayLayerCount: 1, aspect: "depth-only" }));
+    });
+
+    it("skips the color resolve pass for a depth-only MSAA target even when resolveMSAAColors remains true", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const { rtWrapper, resolveDepthTex, msaaDepthByLayer } = createLayeredRTWrapper(fakeEngine, {
+            samples: 4,
+            noColorAttachment: true,
+            disableAutomaticMSAAResolve: true,
+            resolveMSAAColors: true,
+            resolveMSAADepth: true,
+        });
+
+        expect(rtWrapper.texture).toBeNull();
+        expect(rtWrapper.resolveMSAAColors).toBe(true);
+
+        // Draw depth to layer 1.
+        fakeEngine.bindFramebuffer(rtWrapper, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(rtWrapper, true, null, true, false);
+        fakeEngine.unBindFramebuffer(rtWrapper);
+
+        expect(submittedPasses).toHaveLength(1);
+        expect(Array.from(submittedPasses[0].colorAttachments)).toEqual([null]);
+        expect(submittedPasses[0].depthStencilAttachment).toBeDefined();
+        expect((submittedPasses[0].depthStencilAttachment!.view as any).textureLabel).toBe("depthAMsaaLayer1");
+
+        // Explicit resolve with default resolveMSAAColors = true must NOT submit a [null]-color, no-depth pass;
+        // it must only resolve the rendered MSAA depth layer.
+        rtWrapper.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(msaaDepthByLayer.get(1), resolveDepthTex, (fakeEngine as any)._renderEncoder, 1);
+
+        // With resolveMSAADepth disabled too, explicit resolve does nothing even though resolveMSAAColors is true.
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+        rtWrapper.resolveMSAADepth = false;
+        rtWrapper.resolveMSAATextures();
+        expect(submittedPasses).toHaveLength(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+    });
+
+    it("does not fall back to resolving layer 0 after replacing color or depth attachments without a subsequent draw", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const { rtWrapper, resolveDepthTex, msaaDepthByLayer } = createLayeredRTWrapper(fakeEngine, {
+            samples: 4,
+            disableAutomaticMSAAResolve: true,
+            resolveMSAAColors: true,
+            resolveMSAADepth: true,
+        });
+        const colorB = createFakeInternalColorTexture("colorB", 2);
+        const depthB = createFakeInternalDepthTexture("depthB", 2);
+
+        // Draw layer 1 of A, then swap color to B and resolve immediately without drawing B.
+        fakeEngine.bindFramebuffer(rtWrapper, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(rtWrapper, false, null, false, false);
+        fakeEngine.unBindFramebuffer(rtWrapper);
+
+        rtWrapper.setTexture(colorB.internalTexture, 0, false);
+        rtWrapper.resolveMSAATextures();
+
+        // Color B must NOT resolve an undrawn layer 0; unchanged depth A still resolves layer 1.
+        expect(submittedPasses).toHaveLength(1);
+        expect(colorB.getMSAA).not.toHaveBeenCalled();
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(msaaDepthByLayer.get(1), resolveDepthTex, (fakeEngine as any)._renderEncoder, 1);
+
+        // Now draw layer 1 of color B + depth A, then swap depth to depth B and resolve immediately without drawing depth B.
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(rtWrapper, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(rtWrapper, false, null, false, false);
+        fakeEngine.unBindFramebuffer(rtWrapper);
+
+        rtWrapper.setDepthStencilTexture(depthB.internalTexture, false);
+        rtWrapper.resolveMSAATextures();
+
+        // Unchanged color B resolves layer 1; replaced depth B must NOT resolve an undrawn layer 0.
+        expect(submittedPasses).toHaveLength(2);
+        const resolveColor = Array.from(submittedPasses[1].colorAttachments)[0]!;
+        expect((resolveColor.view as any).textureLabel).toBe("colorBMsaaLayer1");
+        expect((resolveColor.resolveTarget as any).textureLabel).toBe("colorBResolve");
+        expect((resolveColor.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+        expect(depthB.getMSAA).not.toHaveBeenCalled();
+    });
+
+    it("does not fall back to resolving layer 0 when all pending color or depth records are rejected after in-place GPUTexture replacement", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const { rtWrapper, colorTexture, depthTexture, resolveDepthTex, msaaDepthByLayer } = createLayeredRTWrapper(fakeEngine, {
+            samples: 4,
+            disableAutomaticMSAAResolve: true,
+            resolveMSAAColors: true,
+            resolveMSAADepth: true,
+        });
+
+        // Draw layers 0 and 1 so layer 0 MSAA textures exist too before in-place replacement.
+        fakeEngine.bindFramebuffer(rtWrapper, 0, undefined, undefined, true, 0, 0);
+        fakeEngine._startRenderTargetRenderPass(rtWrapper, false, null, false, false);
+        fakeEngine.unBindFramebuffer(rtWrapper);
+
+        fakeEngine.bindFramebuffer(rtWrapper, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(rtWrapper, false, null, false, false);
+        fakeEngine.unBindFramebuffer(rtWrapper);
+
+        // Replace color's underlying GPUTexture in place (as updateWrappedWebGPUTexture does) and immediately resolve.
+        const replacementColorGpu = createFakeTexture("colorAReplacementResolve", "rgba8unorm", 2);
+        colorTexture._hardwareTexture.underlyingResource = replacementColorGpu;
+
+        rtWrapper.resolveMSAATextures();
+        // A second immediate resolve must also stay a no-op for the undrawn color replacement.
+        rtWrapper.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(2);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(msaaDepthByLayer.get(0), resolveDepthTex, (fakeEngine as any)._renderEncoder, 0);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(msaaDepthByLayer.get(1), resolveDepthTex, (fakeEngine as any)._renderEncoder, 1);
+
+        // Now draw layer 1 with the replacement color + depth A, then replace depth's underlying GPUTexture in place and resolve immediately.
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(rtWrapper, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(rtWrapper, false, null, false, false);
+        fakeEngine.unBindFramebuffer(rtWrapper);
+
+        const replacementDepthGpu = createFakeTexture("depthAReplacementResolve", "r32float", 2);
+        depthTexture._hardwareTexture.underlyingResource = replacementDepthGpu;
+
+        rtWrapper.resolveMSAATextures();
+        rtWrapper.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(3);
+        const resolveColor = Array.from(submittedPasses[1].colorAttachments)[0]!;
+        expect((resolveColor.resolveTarget as any).textureLabel).toBe("colorAReplacementResolve");
+        expect((resolveColor.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+    });
+
+    it("preserves another target's deferred depth clear flushed while resolveFramebuffer binds its own target", () => {
+        RegisterAbstractEngineLazyClear();
+        vi.stubGlobal("navigator", { userAgent: "", gpu: { getPreferredCanvasFormat: () => "bgra8unorm" } });
+        const canvas = { width: 64, height: 64, clientWidth: 64, clientHeight: 64, style: {}, addEventListener: () => {}, removeEventListener: () => {}, setAttribute: () => {} };
+        const engine = new WebGPUEngine(canvas as unknown as HTMLCanvasElement, { antialias: false });
+        try {
+            const internals = engine as any;
+            engine.lazyClear = true;
+            const submittedPasses: GPURenderPassDescriptor[] = [];
+            internals._renderEncoder = {
+                beginRenderPass: vi.fn((descriptor: GPURenderPassDescriptor) => {
+                    submittedPasses.push(descriptor);
+                    return {
+                        setViewport: vi.fn(),
+                        setScissorRect: vi.fn(),
+                        end: vi.fn(),
+                    };
+                }),
+                pushDebugGroup: vi.fn(),
+                popDebugGroup: vi.fn(),
+            };
+            internals._cacheTextureViews = new WebGPUCacheTextureView();
+            internals._cacheRenderPipeline = new Proxy({}, { get: () => () => {} });
+            internals._timestampQuery = { startPass: vi.fn(), endPass: vi.fn() };
+            internals._snapshotRendering = { enabled: false, play: false, record: false, endRenderPass: () => false };
+            internals._textureHelper = {
+                resolveMSAADepthTexture: vi.fn(),
+                releaseTexture: vi.fn(),
+            };
+
+            const targetA = createLayeredRTWrapper(engine, {
+                label: "A",
+                samples: 4,
+                disableAutomaticMSAAResolve: true,
+                resolveMSAAColors: true,
+                resolveMSAADepth: false,
+            });
+            const targetB = createLayeredRTWrapper(engine, {
+                label: "B",
+                samples: 4,
+                colorLayers: 1,
+                depthLayers: 1,
+                disableAutomaticMSAAResolve: false,
+                resolveMSAAColors: true,
+                resolveMSAADepth: false,
+            });
+
+            // Draw layer 1 on target A with automatic resolve disabled.
+            engine.bindFramebuffer(targetA.rtWrapper, 0, undefined, undefined, true, 0, 1);
+            engine._startRenderTargetRenderPass(targetA.rtWrapper, false, null, false, false);
+            engine.unBindFramebuffer(targetA.rtWrapper);
+
+            // Bind target B and record a deferred depth clear on it, then enable depth resolve so unbinding B flushes the clear.
+            engine.bindFramebuffer(targetB.rtWrapper, 0, undefined, undefined, true, 0, 0);
+            engine._deferClears = true;
+            engine.clear(null, false, true, false);
+            engine._deferClears = false;
+            expect(internals._lazyClearPending).toBe(true);
+            expect(internals._lazyClearTarget).toBe(targetB.rtWrapper);
+            targetB.rtWrapper.resolveMSAADepth = true;
+
+            // Resolving target A binds A (unbinding B and flushing B's deferred depth clear), then runs A's color-only resolve pass.
+            targetA.rtWrapper.resolveMSAATextures();
+
+            expect(submittedPasses).toHaveLength(3);
+            // Pass 1 is B's flushed deferred depth clear: it must keep B's depth attachment and depth clear op.
+            const targetBClearPass = submittedPasses[1];
+            expect(targetBClearPass.depthStencilAttachment).toBeDefined();
+            expect(targetBClearPass.depthStencilAttachment!.depthLoadOp).toBe("clear");
+            expect((targetBClearPass.depthStencilAttachment!.view as any).textureLabel).toBe("depthBMsaaLayer0");
+            expect(internals._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+            expect(internals._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(targetB.msaaDepthByLayer.get(0), targetB.resolveDepthTex, internals._renderEncoder, 0);
+
+            // Pass 2 is A's color-resolve pass: it must omit depth and resolve A's layer 1.
+            const targetAResolvePass = submittedPasses[2];
+            expect(targetAResolvePass.depthStencilAttachment).toBeUndefined();
+            const resolveColor = Array.from(targetAResolvePass.colorAttachments)[0]!;
+            expect((resolveColor.view as any).textureLabel).toBe("colorAMsaaLayer1");
+            expect((resolveColor.resolveTarget as any).textureLabel).toBe("colorAResolve");
+            expect((resolveColor.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        } finally {
+            (engine as any)._device = undefined;
+            const idx = EngineStore.Instances.indexOf(engine);
+            if (idx !== -1) {
+                EngineStore.Instances.splice(idx, 1);
+            }
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it("derives the depth array layer from the bound subresource when shared depth is swapped for layered depth before the first draw", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const { rtWrapper } = createLayeredRTWrapper(fakeEngine, {
+            samples: 4,
+            disableAutomaticMSAAResolve: true,
+            resolveMSAAColors: true,
+            resolveMSAADepth: true,
+            colorLayers: 2,
+            depthLayers: 1,
+        });
+        const depthLayered = createFakeInternalDepthTexture("depthLayered", 2);
+
+        // Bind layer 1 while the target still has a single-layer shared depth texture (descriptor baseArrayLayer is normalized to 0).
+        fakeEngine.bindFramebuffer(rtWrapper, 0, undefined, undefined, true, 0, 1);
+        expect((fakeEngine as any)._rttRenderPassWrapper.depthAttachmentViewDescriptor.baseArrayLayer).toBe(0);
+
+        // Swap to a 2-layer depth texture before the lazy render pass starts.
+        rtWrapper.setDepthStencilTexture(depthLayered.internalTexture, false);
+        fakeEngine._startRenderTargetRenderPass(rtWrapper, false, null, false, false);
+        fakeEngine.unBindFramebuffer(rtWrapper);
+
+        expect(depthLayered.getMSAA).toHaveBeenCalledWith(4, 1);
+        expect(depthLayered.getMSAA).not.toHaveBeenCalledWith(4, 0);
+        expect((submittedPasses[0].depthStencilAttachment!.view as any).textureLabel).toBe("depthLayeredMsaaLayer1");
+        expect((submittedPasses[0].depthStencilAttachment!.view as any).descriptor.baseArrayLayer).toBe(0);
+
+        rtWrapper.resolveMSAATextures();
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(
+            depthLayered.msaaByLayer.get(1),
+            depthLayered.resolveTex,
+            (fakeEngine as any)._renderEncoder,
+            1
+        );
+
+        // Same swap for a non-MSAA target must bind the layered depth view at baseArrayLayer 1.
+        submittedPasses.length = 0;
+        const singleSample = createLayeredRTWrapper(fakeEngine, {
+            label: "Single",
+            samples: 1,
+            colorLayers: 2,
+            depthLayers: 1,
+        });
+        const depthLayeredSingle = createFakeInternalDepthTexture("depthLayeredSingle", 2);
+
+        fakeEngine.bindFramebuffer(singleSample.rtWrapper, 0, undefined, undefined, true, 0, 1);
+        singleSample.rtWrapper.setDepthStencilTexture(depthLayeredSingle.internalTexture, false);
+        fakeEngine._startRenderTargetRenderPass(singleSample.rtWrapper, false, null, false, false);
+        fakeEngine.unBindFramebuffer(singleSample.rtWrapper);
+
+        expect((submittedPasses[0].depthStencilAttachment!.view as any).textureLabel).toBe("depthLayeredSingleResolve");
+        expect((submittedPasses[0].depthStencilAttachment!.view as any).descriptor.baseArrayLayer).toBe(1);
+    });
+
+    it("returns early from resolveFramebuffer without reading attachment identities or depth topology when neither aspect needs resolving, while still allowing later resolves", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const { rtWrapper, colorTexture, depthTexture, resolveColorTex, resolveDepthTex, msaaDepthByLayer } = createLayeredRTWrapper(fakeEngine, {
+            samples: 4,
+            disableAutomaticMSAAResolve: false,
+            resolveMSAAColors: false,
+            resolveMSAADepth: false,
+        });
+
+        let colorResourceReads = 0;
+        let depthResourceReads = 0;
+        let countReads = false;
+        Object.defineProperty(colorTexture._hardwareTexture, "underlyingResource", {
+            configurable: true,
+            get: () => {
+                if (countReads) {
+                    colorResourceReads++;
+                }
+                return resolveColorTex;
+            },
+        });
+        Object.defineProperty(depthTexture._hardwareTexture, "underlyingResource", {
+            configurable: true,
+            get: () => {
+                if (countReads) {
+                    depthResourceReads++;
+                }
+                return resolveDepthTex;
+            },
+        });
+
+        const depthLayerSpy = vi.spyOn(fakeEngine as any, "_getDepthAttachmentBaseArrayLayer");
+
+        // Render layers 0 and 1; each automatic unbind calls resolveFramebuffer(rtWrapper, false) while resolveMSAADepth is false.
+        for (let layer = 0; layer < 2; layer++) {
+            fakeEngine.bindFramebuffer(rtWrapper, 0, undefined, undefined, true, 0, layer);
+            fakeEngine._startRenderTargetRenderPass(rtWrapper, false, null, false, false);
+            depthLayerSpy.mockClear();
+            colorResourceReads = 0;
+            depthResourceReads = 0;
+            countReads = true;
+            fakeEngine.unBindFramebuffer(rtWrapper);
+            countReads = false;
+
+            expect(depthLayerSpy).not.toHaveBeenCalled();
+            expect(colorResourceReads).toBe(0);
+            expect(depthResourceReads).toBe(0);
+        }
+
+        // Explicit resolve while both resolve flags are off also returns early without touching identities or topology.
+        depthLayerSpy.mockClear();
+        colorResourceReads = 0;
+        depthResourceReads = 0;
+        countReads = true;
+        rtWrapper.resolveMSAATextures();
+        countReads = false;
+
+        expect(depthLayerSpy).not.toHaveBeenCalled();
+        expect(colorResourceReads).toBe(0);
+        expect(depthResourceReads).toBe(0);
+        expect(submittedPasses).toHaveLength(2);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+
+        // Enabling both resolve flags later still resolves both recorded layers because dirty tracking remained active during pass setup.
+        rtWrapper.resolveMSAAColors = true;
+        rtWrapper.resolveMSAADepth = true;
+        rtWrapper.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(4);
+        expect((Array.from(submittedPasses[2].colorAttachments)[0]!.resolveTarget as any).descriptor.baseArrayLayer).toBe(0);
+        expect((Array.from(submittedPasses[3].colorAttachments)[0]!.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(2);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenNthCalledWith(
+            1,
+            msaaDepthByLayer.get(0),
+            resolveDepthTex,
+            (fakeEngine as any)._renderEncoder,
+            0
+        );
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenNthCalledWith(
+            2,
+            msaaDepthByLayer.get(1),
+            resolveDepthTex,
+            (fakeEngine as any)._renderEncoder,
+            1
+        );
     });
 });

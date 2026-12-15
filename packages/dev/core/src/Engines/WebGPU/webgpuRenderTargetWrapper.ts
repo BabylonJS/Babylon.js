@@ -52,28 +52,40 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
     public _disableEngineYFlip = false;
 
     /** @internal */
-    public _lastBoundFaceIndex = 0;
+    public _lastRenderedColorFaceIndex = 0;
 
     /** @internal */
-    public _lastBoundLodLevel = 0;
+    public _lastRenderedColorLodLevel = 0;
 
     /** @internal */
-    public _lastBoundLayer = 0;
+    public _lastRenderedColorLayer = 0;
 
     /** @internal */
-    public _lastBoundDepthLayer = 0;
+    public _lastRenderedColorTexture: Nullable<InternalTexture> = null;
 
     /** @internal */
-    public _lastBoundColorTexture: Nullable<InternalTexture> = null;
+    public _lastRenderedColorGpuTexture: Nullable<GPUTexture> = null;
 
     /** @internal */
-    public _lastBoundColorGpuTexture: Nullable<GPUTexture> = null;
+    public _lastRenderedColorMsaaTexture: Nullable<GPUTexture> = null;
 
     /** @internal */
-    public _lastBoundDepthTexture: Nullable<InternalTexture> = null;
+    public _colorResolveInvalidated = false;
 
     /** @internal */
-    public _lastBoundDepthGpuTexture: Nullable<GPUTexture> = null;
+    public _lastRenderedDepthLayer = 0;
+
+    /** @internal */
+    public _lastRenderedDepthTexture: Nullable<InternalTexture> = null;
+
+    /** @internal */
+    public _lastRenderedDepthGpuTexture: Nullable<GPUTexture> = null;
+
+    /** @internal */
+    public _lastRenderedDepthMsaaTexture: Nullable<GPUTexture> = null;
+
+    /** @internal */
+    public _depthResolveInvalidated = false;
 
     /** @internal */
     public _unresolvedColorSubresources?: IWebGPUUnresolvedColorSubresource[];
@@ -110,7 +122,8 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
     }
 
     /** @internal */
-    public _clearPendingColorResolves(): void {
+    public _clearPendingColorResolves(forceInvalidate = false): void {
+        const hadRenderedColor = forceInvalidate || this._unresolvedColorSubresourceCount > 0 || !!this._lastRenderedColorTexture;
         if (this._unresolvedColorSubresources) {
             for (let i = 0; i < this._unresolvedColorSubresourceCount; i++) {
                 const entry = this._unresolvedColorSubresources[i];
@@ -120,15 +133,20 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
             }
         }
         this._unresolvedColorSubresourceCount = 0;
-        this._lastBoundFaceIndex = 0;
-        this._lastBoundLodLevel = 0;
-        this._lastBoundLayer = 0;
-        this._lastBoundColorTexture = null;
-        this._lastBoundColorGpuTexture = null;
+        this._lastRenderedColorFaceIndex = 0;
+        this._lastRenderedColorLodLevel = 0;
+        this._lastRenderedColorLayer = 0;
+        this._lastRenderedColorTexture = null;
+        this._lastRenderedColorGpuTexture = null;
+        this._lastRenderedColorMsaaTexture = null;
+        if (hadRenderedColor) {
+            this._colorResolveInvalidated = true;
+        }
     }
 
     /** @internal */
-    public _clearPendingDepthResolves(): void {
+    public _clearPendingDepthResolves(forceInvalidate = false): void {
+        const hadRenderedDepth = forceInvalidate || this._unresolvedDepthLayerCount > 0 || !!this._lastRenderedDepthTexture;
         if (this._unresolvedDepthLayers) {
             for (let i = 0; i < this._unresolvedDepthLayerCount; i++) {
                 const entry = this._unresolvedDepthLayers[i];
@@ -138,9 +156,13 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
             }
         }
         this._unresolvedDepthLayerCount = 0;
-        this._lastBoundDepthLayer = 0;
-        this._lastBoundDepthTexture = null;
-        this._lastBoundDepthGpuTexture = null;
+        this._lastRenderedDepthLayer = 0;
+        this._lastRenderedDepthTexture = null;
+        this._lastRenderedDepthGpuTexture = null;
+        this._lastRenderedDepthMsaaTexture = null;
+        if (hadRenderedDepth) {
+            this._depthResolveInvalidated = true;
+        }
     }
 
     /**
@@ -228,17 +250,17 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
 
     /** @internal */
     public override _rebuild(): void {
+        super._rebuild();
         this._clearPendingColorResolves();
         this._clearPendingDepthResolves();
-        super._rebuild();
     }
 
     /**
      * Releases the internal render textures
      */
     public override releaseTextures(): void {
-        this._clearPendingColorResolves();
         super.releaseTextures();
+        this._clearPendingColorResolves();
     }
 
     /**
@@ -246,8 +268,10 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
      * @param disposeOnlyFramebuffers true if only the frame buffers should be released (used for the WebGL engine). If false, all the textures will also be released
      */
     public override dispose(disposeOnlyFramebuffers = false): void {
+        super.dispose(disposeOnlyFramebuffers);
         this._clearPendingColorResolves();
         this._clearPendingDepthResolves();
-        super.dispose(disposeOnlyFramebuffers);
+        this._unresolvedColorSubresources = undefined;
+        this._unresolvedDepthLayers = undefined;
     }
 }
