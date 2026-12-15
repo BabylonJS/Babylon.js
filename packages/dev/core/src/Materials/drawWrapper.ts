@@ -18,8 +18,8 @@ export class DrawWrapper {
      */
     public effect: Nullable<Effect>;
     /**
-     * @internal The effects other than its current one that the wrapper holds a reference to until it is disposed (see _takeEffect and
-     * _holdEffect)
+     * @internal The effects the wrapper took a reference to (see _takeEffect and _holdEffect), one each: it releases them when disposed,
+     * whatever its current effect is
      */
     public _heldEffects: Nullable<Effect[]> = null;
     // forgets the held effects when the engine releases its cache (see _hold)
@@ -184,12 +184,14 @@ export class DrawWrapper {
 
     /**
      * @internal
-     * Releases the references the wrapper holds to its effect and to the effects it replaced
+     * Releases the references the wrapper took, and the one of its current effect if it did not take it (a caller of setEffect gives
+     * the wrapper its reference, as before the wrapper took references)
      * @param immediate if the effects should be released immediately or at the end of the next frame
+     * @param releaseCurrent false to release only the references the wrapper took
      */
-    public _releaseEffects(immediate = false): void {
+    public _releaseEffects(immediate = false, releaseCurrent = true): void {
         const effects = this._heldEffects ?? [];
-        if (this.effect) {
+        if (releaseCurrent && this.effect && !effects.includes(this.effect)) {
             effects.push(this.effect);
         }
         this._forgetHeldEffects();
@@ -216,33 +218,29 @@ export class DrawWrapper {
 
     /**
      * @internal
-     * Sets an effect the caller got from engine.createEffect, and gives the wrapper that reference. The wrapper keeps the effect it
-     * replaces, so that switching back to it (like a material shared by meshes with and without instances) does not compile it again,
-     * and releases every effect it holds when disposed.
+     * Sets an effect the caller got from engine.createEffect, and gives the wrapper that reference. The wrapper keeps the effects it
+     * took until it is disposed, so that switching back to one (like a material shared by meshes with and without instances) does not
+     * compile it again.
      * @param effect The effect to associate with this wrapper, with a reference the caller got for it
      * @param defines The defines to associate with this wrapper.
      * @param resetContext If true, resets the draw context (default is true).
      */
     public _takeEffect(effect: Nullable<Effect>, defines?: Nullable<string | MaterialDefines>, resetContext = true): void {
-        const current = this.effect;
-        if (effect && (effect === current || this._unholdEffect(effect))) {
-            // the wrapper already holds a reference to the effect: release the one the caller got
-            effect.dispose();
-        }
-        if (current && current !== effect && !current.isDisposed) {
-            this._hold(current);
+        if (effect) {
+            this._holdEffect(effect);
         }
         this.setEffect(effect, defines, resetContext);
     }
 
     /**
      * @internal
-     * Takes the reference the caller got from engine.createEffect to an effect the wrapper does not draw with yet: a variant a material
+     * Takes the reference the caller got from engine.createEffect, without drawing with the effect yet: like a variant a material
      * compiles while it keeps drawing with the previous one (allowShaderHotSwapping), which it requests again until it is ready
      * @param effect The effect to hold
      */
     public _holdEffect(effect: Effect): void {
-        if (effect === this.effect || this._heldEffects?.includes(effect)) {
+        if (this._heldEffects?.includes(effect)) {
+            // the wrapper already holds a reference to the effect: release the one the caller got
             effect.dispose();
         } else {
             this._hold(effect);
@@ -266,16 +264,5 @@ export class DrawWrapper {
         this._heldEffects = null;
         this._releaseEffectsObserver?.remove();
         this._releaseEffectsObserver = null;
-    }
-
-    private _unholdEffect(effect: Effect): boolean {
-        const held = this._heldEffects;
-        const index = held ? held.indexOf(effect) : -1;
-        if (index === -1) {
-            return false;
-        }
-        held![index] = held![held!.length - 1];
-        held!.pop();
-        return true;
     }
 }

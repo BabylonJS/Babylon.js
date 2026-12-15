@@ -542,9 +542,9 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         // switched back: the reference the cache added is given back
         expect(await variantOf(plain)).toBe(variants[0]);
         expect(variants.map((effect) => effect._refCount)).toEqual([1, 1]);
-        // the draw wrapper of the material holds the variant it replaced
+        // the draw wrapper of the material holds one reference to each variant
         const drawWrapper = material._getDrawWrapper();
-        expect(drawWrapper._heldEffects).toEqual([variants[1]]);
+        expect(drawWrapper._heldEffects).toEqual(variants);
 
         // the NullEngine releases nothing: flush the cache as ThinEngine.releaseEffects does, the effects disposing themselves
         (engine as unknown as { _compiledEffects: object })._compiledEffects = {};

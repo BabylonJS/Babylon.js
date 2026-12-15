@@ -2323,10 +2323,9 @@ export class Material implements IAnimatable, IClipPlanesHolder {
 
         this._uniformBuffer.dispose();
 
-        // A material keeping its effect itself releases the effects of its draw wrapper (the sub meshes release theirs)
-        if (!this._storeEffectOnSubMeshes) {
-            this._drawWrapper._releaseEffects(true);
-        }
+        // The material releases the effects its draw wrapper took (like ShaderMaterial.isReady without a sub mesh), and its current
+        // effect when it keeps its effect itself (the sub meshes release theirs)
+        this._drawWrapper._releaseEffects(true, !this._storeEffectOnSubMeshes);
         this._drawWrapper.effect = null;
 
         this.metadata = null;

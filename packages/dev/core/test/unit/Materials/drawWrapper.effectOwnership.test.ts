@@ -8,6 +8,7 @@ import { Vector3 } from "core/Maths/math.vector";
 import { DrawWrapper } from "core/Materials/drawWrapper";
 import { Effect } from "core/Materials/effect";
 import { Material } from "core/Materials/material";
+import { ShaderMaterial } from "core/Materials/shaderMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import "core/Meshes/instancedMesh";
@@ -133,6 +134,46 @@ describe("DrawWrapper effect ownership", () => {
         expect(effect.isDisposed).toBe(true);
     });
 
+    it("releases each effect it took once, even when setEffect makes one it holds current again", async () => {
+        const box = MeshBuilder.CreateBox("box", {}, scene);
+        const material = new StandardMaterial("standard", scene);
+        box.material = material;
+        await renderReady();
+        const subMesh = box.subMeshes[0];
+        const a = subMesh.effect!;
+        // A is shared with another owner, which got its own reference from engine.createEffect
+        const other = new DrawWrapper(engine);
+        a._refCount++;
+        other._takeEffect(a);
+        // A -> B
+        material.disableLighting = true;
+        await renderReady();
+        const b = subMesh.effect!;
+        expect(b).not.toBe(a);
+        expect([a._refCount, b._refCount]).toEqual([2, 1]);
+
+        subMesh.setEffect(a, subMesh.materialDefines);
+        subMesh._getDrawWrapper()!.dispose(true);
+
+        expect([a.isDisposed, a._refCount]).toEqual([false, 1]);
+        expect(b.isDisposed).toBe(true);
+        other.dispose(true);
+        expect(a.isDisposed).toBe(true);
+    });
+
+    it("releases the effect a ShaderMaterial keeps on its own draw wrapper when made ready without a sub mesh", async () => {
+        const material = new ShaderMaterial("shader", scene, { vertexSource: "void main() {}", fragmentSource: "void main() {}" }, { attributes: ["position"] });
+        // the material stores its effects on the sub meshes, but isReady without a sub mesh keeps the effect on the material
+        expect(material._storeEffectOnSubMeshes).toBe(true);
+        await vi.waitFor(() => expect(material.isReady()).toBe(true));
+        const effect = material._getDrawWrapper().effect!;
+        expect(effect._refCount).toBe(1);
+
+        material.dispose();
+
+        expect(effect.isDisposed).toBe(true);
+    });
+
     it("forgets the variants it holds when the engine releases its cache, used again or not", async () => {
         const material = new StandardMaterial("standard", scene);
         const box = MeshBuilder.CreateBox("box", {}, scene);
@@ -145,10 +186,10 @@ describe("DrawWrapper effect ownership", () => {
             engine.onReleaseEffectsObservable.notifyObservers(engine);
         };
         for (let flush = 0; flush < 4; flush++) {
-            // A/B: the wrapper holds the variant it replaced
+            // A/B: the wrapper holds both variants
             material.disableLighting = !material.disableLighting;
             await renderReady();
-            expect(drawWrapper._heldEffects?.length).toBe(1);
+            expect(drawWrapper._heldEffects?.length).toBe(2);
             expect(drawWrapper._heldEffects!.every((effect) => !effect.isDisposed)).toBe(true);
 
             releaseEffects();
