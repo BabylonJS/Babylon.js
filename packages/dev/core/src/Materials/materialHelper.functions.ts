@@ -1601,7 +1601,8 @@ export function PrepareDefinesForCamera(scene: Scene, defines: any): boolean {
  * @param samplersList The sampler list
  * @param projectedLightTexture defines if projected texture must be used
  * @param uniformBuffersList defines an optional list of uniform buffers
- * @param updateOnlyBuffersList True to only update the uniformBuffersList array
+ * @param updateOnlyBuffersList True if the lists already hold the uniforms and samplers of this light slot, from an earlier effect: only the
+ * uniform buffers, and the uniforms and samplers of the light's kind that the lists lack, are then added
  * @param iesLightTexture defines if IES texture must be used
  * @param clusteredLightTextures defines if the clustered light textures must be used
  * @param rectAreaLightTexture defines if rect area light is using a emission texture.
@@ -1629,53 +1630,59 @@ export function PrepareUniformsAndSamplersForLight(
         }
     }
 
-    if (updateOnlyBuffersList) {
-        return;
+    if (!updateOnlyBuffersList) {
+        uniformsList.push(
+            "vLightData" + lightIndex,
+            "vLightDiffuse" + lightIndex,
+            "vLightSpecular" + lightIndex,
+            "vLightDirection" + lightIndex,
+            "vLightWidth" + lightIndex,
+            "vLightHeight" + lightIndex,
+            "vLightFalloff" + lightIndex,
+            "vLightGround" + lightIndex,
+            "vSliceData" + lightIndex,
+            "vSliceRanges" + lightIndex,
+            "lightMatrix" + lightIndex,
+            "shadowsInfo" + lightIndex,
+            "depthValues" + lightIndex
+        );
+
+        samplersList.push("shadowTexture" + lightIndex);
+        samplersList.push("depthTexture" + lightIndex);
+
+        uniformsList.push(
+            "viewFrustumZ" + lightIndex,
+            "cascadeBlendFactor" + lightIndex,
+            "lightSizeUVCorrection" + lightIndex,
+            "depthCorrection" + lightIndex,
+            "penumbraDarkness" + lightIndex,
+            "frustumLengths" + lightIndex
+        );
     }
 
-    uniformsList.push(
-        "vLightData" + lightIndex,
-        "vLightDiffuse" + lightIndex,
-        "vLightSpecular" + lightIndex,
-        "vLightDirection" + lightIndex,
-        "vLightWidth" + lightIndex,
-        "vLightHeight" + lightIndex,
-        "vLightFalloff" + lightIndex,
-        "vLightGround" + lightIndex,
-        "vSliceData" + lightIndex,
-        "vSliceRanges" + lightIndex,
-        "lightMatrix" + lightIndex,
-        "shadowsInfo" + lightIndex,
-        "depthValues" + lightIndex
-    );
-
-    samplersList.push("shadowTexture" + lightIndex);
-    samplersList.push("depthTexture" + lightIndex);
-
-    uniformsList.push(
-        "viewFrustumZ" + lightIndex,
-        "cascadeBlendFactor" + lightIndex,
-        "lightSizeUVCorrection" + lightIndex,
-        "depthCorrection" + lightIndex,
-        "penumbraDarkness" + lightIndex,
-        "frustumLengths" + lightIndex
-    );
-
+    // The resources of the light's kind. Lists that already hold the slot's resources (updateOnlyBuffersList) were filled for the
+    // light the slot had then, which may have been of another kind, so only the missing ones are added.
     if (projectedLightTexture) {
-        samplersList.push("projectionLightTexture" + lightIndex);
-        uniformsList.push("textureProjectionMatrix" + lightIndex);
+        AddIfMissing(samplersList, "projectionLightTexture" + lightIndex);
+        AddIfMissing(uniformsList, "textureProjectionMatrix" + lightIndex);
     }
     if (iesLightTexture) {
-        samplersList.push("iesLightTexture" + lightIndex);
+        AddIfMissing(samplersList, "iesLightTexture" + lightIndex);
     }
     if (rectAreaLightTexture) {
-        samplersList.push("rectAreaLightEmissionTexture" + lightIndex);
+        AddIfMissing(samplersList, "rectAreaLightEmissionTexture" + lightIndex);
     }
     if (clusteredLightTextures) {
-        samplersList.push("lightDataTexture" + lightIndex);
+        AddIfMissing(samplersList, "lightDataTexture" + lightIndex);
         if (!clusteredLightStorageBuffer) {
-            samplersList.push("tileMaskTexture" + lightIndex);
+            AddIfMissing(samplersList, "tileMaskTexture" + lightIndex);
         }
+    }
+}
+
+function AddIfMissing(list: string[], name: string): void {
+    if (list.indexOf(name) === -1) {
+        list.push(name);
     }
 }
 

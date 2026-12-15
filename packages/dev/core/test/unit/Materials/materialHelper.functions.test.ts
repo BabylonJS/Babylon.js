@@ -33,6 +33,27 @@ describe("PrepareUniformsAndSamplersForLight", () => {
         expect(samplers).toContain("lightDataTexture0");
         expect(samplers).not.toContain("tileMaskTexture0");
     });
+
+    it("adds the resources of the light's kind to lists that already hold the slot's resources, once", () => {
+        const uniforms: string[] = [];
+        const samplers: string[] = [];
+        // A plain light first fills the slot's resources
+        PrepareUniformsAndSamplersForLight(0, uniforms, samplers);
+        const uniformBuffers: string[] = [];
+
+        // Then the lists are updated for a light of another kind in the slot, twice
+        for (let update = 0; update < 2; update++) {
+            PrepareUniformsAndSamplersForLight(0, uniforms, samplers, true, uniformBuffers, true, true, true, true);
+        }
+
+        expect(uniformBuffers).toEqual(["Light0", "Light0"]);
+        for (const sampler of ["shadowTexture0", "projectionLightTexture0", "iesLightTexture0", "lightDataTexture0", "tileMaskTexture0", "rectAreaLightEmissionTexture0"]) {
+            expect(samplers.filter((entry) => entry === sampler)).toHaveLength(1);
+        }
+        for (const uniform of ["vLightData0", "textureProjectionMatrix0"]) {
+            expect(uniforms.filter((entry) => entry === uniform)).toHaveLength(1);
+        }
+    });
 });
 
 describe("PrepareDefinesForBones uniform-budget warning", () => {

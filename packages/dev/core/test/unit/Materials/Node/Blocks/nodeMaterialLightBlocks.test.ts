@@ -1,0 +1,184 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { NullEngine } from "core/Engines/nullEngine";
+import { SpotLight } from "core/Lights/spotLight";
+import { type IEffectCreationOptions } from "core/Materials/effect";
+import { LightBlock } from "core/Materials/Node/Blocks/Dual/lightBlock";
+import { FragmentOutputBlock } from "core/Materials/Node/Blocks/Fragment/fragmentOutputBlock";
+import { InputBlock } from "core/Materials/Node/Blocks/Input/inputBlock";
+import { PBRMetallicRoughnessBlock } from "core/Materials/Node/Blocks/PBR/pbrMetallicRoughnessBlock";
+import { TransformBlock } from "core/Materials/Node/Blocks/transformBlock";
+import { VertexOutputBlock } from "core/Materials/Node/Blocks/Vertex/vertexOutputBlock";
+import { NodeMaterialSystemValues } from "core/Materials/Node/Enums/nodeMaterialSystemValues";
+import { NodeMaterial } from "core/Materials/Node/nodeMaterial";
+import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { RawTexture } from "core/Materials/Textures/rawTexture";
+import { Vector3 } from "core/Maths/math.vector";
+import { type Mesh } from "core/Meshes/mesh";
+import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
+import { Scene } from "core/scene";
+
+/** What a node material passed to engine.createEffect, copied when the effect was created (the material keeps filling its lists). */
+interface ICreatedEffect {
+    samplers: string[];
+    uniforms: string[];
+    defines: string;
+}
+
+describe("Node material light blocks", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+    let createdEffects: ICreatedEffect[];
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+        new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+        createdEffects = [];
+        const createEffect = engine.createEffect.bind(engine);
+        vi.spyOn(engine, "createEffect").mockImplementation(((baseName: any, options: IEffectCreationOptions, ...rest: any[]) => {
+            // NullEngine effects don't report their samplers (getSamplers), so record the lists the material passes
+            createdEffects.push({ samplers: options.samplers!.slice(), uniforms: options.uniformsNames.slice(), defines: options.defines as string });
+            return (createEffect as any)(baseName, options, ...rest);
+        }) as any);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+        vi.restoreAllMocks();
+    });
+
+    const useShaderLanguage = (shaderLanguage: ShaderLanguage) => {
+        vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(shaderLanguage === ShaderLanguage.WGSL);
+        vi.spyOn(engine, "supportsUniformBuffers", "get").mockReturnValue(shaderLanguage === ShaderLanguage.WGSL);
+    };
+
+    const buildMaterialAsync = async (Block: typeof LightBlock | typeof PBRMetallicRoughnessBlock, shaderLanguage: ShaderLanguage) => {
+        const material = new NodeMaterial("material", scene, { shaderLanguage });
+        const lighting = new Block("lighting");
+
+        const position = new InputBlock("position");
+        position.setAsAttribute("position");
+        const normal = new InputBlock("normal");
+        normal.setAsAttribute("normal");
+        const world = new InputBlock("world");
+        world.setAsSystemValue(NodeMaterialSystemValues.World);
+        const viewProjection = new InputBlock("viewProjection");
+        viewProjection.setAsSystemValue(NodeMaterialSystemValues.ViewProjection);
+
+        const worldPosition = new TransformBlock("world position");
+        position.output.connectTo(worldPosition.vector);
+        world.output.connectTo(worldPosition.transform);
+        worldPosition.output.connectTo(lighting.worldPosition);
+        const worldNormal = new TransformBlock("world normal");
+        normal.output.connectTo(worldNormal.vector);
+        world.output.connectTo(worldNormal.transform);
+        worldNormal.output.connectTo(lighting.worldNormal);
+        const clipPosition = new TransformBlock("clip position");
+        worldPosition.output.connectTo(clipPosition.vector);
+        viewProjection.output.connectTo(clipPosition.transform);
+        const vertexOutput = new VertexOutputBlock("vertex output");
+        clipPosition.output.connectTo(vertexOutput.vector);
+
+        const fragmentOutput = new FragmentOutputBlock("fragment output");
+        if (lighting instanceof PBRMetallicRoughnessBlock) {
+            const metallic = new InputBlock("metallic");
+            metallic.value = 0;
+            metallic.output.connectTo(lighting.metallic);
+            const roughness = new InputBlock("roughness");
+            roughness.value = 0.5;
+            roughness.output.connectTo(lighting.roughness);
+            lighting.lighting.connectTo(fragmentOutput.rgb);
+        } else {
+            lighting.diffuseOutput.connectTo(fragmentOutput.rgb);
+        }
+
+        material.addOutputNode(vertexOutput);
+        material.addOutputNode(fragmentOutput);
+        const built = new Promise<void>((resolve, reject) => {
+            material.onBuildObservable.addOnce(() => resolve());
+            material.onBuildErrorObservable.addOnce((error) => reject(new Error(error)));
+        });
+        material.build();
+        await built;
+
+        return { material, lighting };
+    };
+
+    /** Checks the material for the mesh as a frame would, until it has created the effect for the current lights. */
+    const makeReadyAsync = async (material: NodeMaterial, mesh: Mesh) => {
+        for (let attempt = 0; attempt < 50; attempt++) {
+            scene.incrementRenderId();
+            if (material.isReadyForSubMesh(mesh, mesh.subMeshes[0])) {
+                return;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        throw new Error("The material never got ready");
+    };
+
+    const createProjectionTexture = () => {
+        const texture = RawTexture.CreateRGBATexture(new Uint8Array(4), 1, 1, scene);
+        // NullEngine textures never load; the spot light only projects a ready texture
+        vi.spyOn(texture, "isReady").mockReturnValue(true);
+        return texture;
+    };
+
+    const countOf = (list: string[], name: string) => list.filter((entry) => entry === name).length;
+
+    describe.each([
+        ["LightBlock", LightBlock],
+        ["PBRMetallicRoughnessBlock", PBRMetallicRoughnessBlock],
+    ] as const)("%s", (_name, Block) => {
+        describe.each([ShaderLanguage.GLSL, ShaderLanguage.WGSL])("shader language %s", (shaderLanguage) => {
+            it("registers the samplers of the light that takes over a light slot", async () => {
+                useShaderLanguage(shaderLanguage);
+                const plainSpot = new SpotLight("plain spot", new Vector3(0, 2, 0), new Vector3(0, -1, 0), Math.PI / 2, 1, scene);
+                const { material } = await buildMaterialAsync(Block, shaderLanguage);
+                const mesh = CreatePlane("plane", {}, scene);
+                mesh.material = material;
+
+                await makeReadyAsync(material, mesh);
+                expect(createdEffects).toHaveLength(1);
+                expect(createdEffects[0].samplers).not.toContain("projectionLightTexture0");
+
+                // The slot's light changes to one that projects a texture, without a rebuild of the material
+                plainSpot.dispose();
+                const projectingSpot = new SpotLight("projecting spot", new Vector3(0, 2, 0), new Vector3(0, -1, 0), Math.PI / 2, 1, scene);
+                projectingSpot.projectionTexture = createProjectionTexture();
+                await makeReadyAsync(material, mesh);
+
+                expect(createdEffects).toHaveLength(2);
+                const projecting = createdEffects[1];
+                // The effect is built for the projection texture...
+                expect(projecting.defines).toContain("#define PROJECTEDLIGHTTEXTURE0\n");
+                // ...so it must be able to bind it
+                expect(countOf(projecting.samplers, "projectionLightTexture0")).toBe(1);
+                expect(countOf(projecting.uniforms, "textureProjectionMatrix0")).toBe(1);
+                // The resources every light of the slot uses stay listed once
+                expect(countOf(projecting.samplers, "shadowTexture0")).toBe(1);
+                expect(countOf(projecting.uniforms, "vLightData0")).toBe(1);
+
+                // Back and forth: the slot's resources stay listed once
+                projectingSpot.dispose();
+                const plainSpotAgain = new SpotLight("plain spot again", new Vector3(0, 2, 0), new Vector3(0, -1, 0), Math.PI / 2, 1, scene);
+                await makeReadyAsync(material, mesh);
+                plainSpotAgain.dispose();
+                const projectingSpotAgain = new SpotLight("projecting spot again", new Vector3(0, 2, 0), new Vector3(0, -1, 0), Math.PI / 2, 1, scene);
+                projectingSpotAgain.projectionTexture = createProjectionTexture();
+                await makeReadyAsync(material, mesh);
+
+                expect(createdEffects).toHaveLength(4);
+                const last = createdEffects[3];
+                expect(last.defines).toContain("#define PROJECTEDLIGHTTEXTURE0\n");
+                for (const sampler of ["projectionLightTexture0", "shadowTexture0", "depthTexture0"]) {
+                    expect(countOf(last.samplers, sampler)).toBe(1);
+                }
+                for (const uniform of ["textureProjectionMatrix0", "vLightData0"]) {
+                    expect(countOf(last.uniforms, uniform)).toBe(1);
+                }
+            });
+        });
+    });
+});
