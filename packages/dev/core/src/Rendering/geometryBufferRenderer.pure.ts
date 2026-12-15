@@ -12,6 +12,7 @@ import { MultiRenderTarget } from "../Materials/Textures/multiRenderTarget.pure"
 import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type Scene } from "../scene.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
+import { type Mesh } from "../Meshes/mesh.pure";
 import { Color4 } from "../Maths/math.color.pure";
 import { _WarnImport } from "../Misc/devTools";
 import { type Observer } from "../Misc/observable.pure";
@@ -886,7 +887,7 @@ export class GeometryBufferRenderer {
         let uv2 = false;
         const color = false;
         let microSurfaceMap: Nullable<BaseTexture> = null;
-        // The index in attribs of the UV set the micro-surface texture brings, if it brings one
+        // Where the UV set the micro-surface texture brings, if it brings one, goes in attribs
         let microSurfaceUVIndex = -1;
 
         if (material) {
@@ -1120,11 +1121,11 @@ export class GeometryBufferRenderer {
                     defines.push("#define UV2");
                     uv2 = true;
                 }
-                // The micro-surface texture brings its UV set when it is a later one, which only it reads. Next to the other UV
-                // sets, WebGPU reads it with them when the mesh interleaves them in one buffer.
+                // The micro-surface texture brings its UV set when it is a later one, which only it reads. It goes next to the
+                // other UV sets, so that WebGPU reads it with them when the mesh interleaves them in one buffer, once the other
+                // attributes are known.
                 if (microSurfaceMap && microSurfaceMap.coordinatesIndex > 1) {
                     microSurfaceUVIndex = attribs.length;
-                    attribs.push(UVKinds[microSurfaceMap.coordinatesIndex]);
                 }
             }
         }
@@ -1272,7 +1273,7 @@ export class GeometryBufferRenderer {
 
         // Instances. Their attributes come from buffers of their own: the four rows of the world matrix from one, those of the
         // previous world matrix from another, and the baked vertex animation settings from a third.
-        const meshAttributeCount = attribs.length;
+        let meshAttributeCount = attribs.length;
         let instanceVertexBufferCount = 0;
         if (useInstances) {
             defines.push("#define INSTANCES");
@@ -1307,11 +1308,18 @@ export class GeometryBufferRenderer {
         // can draw with, it is left out with that set, keeping the scalar micro-surface, rather than failing the effect or the draw
         // and dropping the mesh from the G buffer.
         if (microSurfaceMap) {
-            if (microSurfaceUVIndex === -1 || CanDrawWithAttributes(engine, attribs, mesh, meshAttributeCount, instanceVertexBufferCount)) {
+            let fits = true;
+            if (microSurfaceUVIndex !== -1) {
+                attribs.splice(microSurfaceUVIndex, 0, UVKinds[microSurfaceMap.coordinatesIndex]);
+                meshAttributeCount++;
+                fits = CanDrawWithAttributes(engine, attribs, subMesh.getRenderingMesh(), meshAttributeCount, instanceVertexBufferCount);
+                if (!fits) {
+                    attribs.splice(microSurfaceUVIndex, 1);
+                }
+            }
+            if (fits) {
                 defines.push("#define MICROSURFACEMAP");
                 defines.push(`#define MICROSURFACEMAP_UV${microSurfaceMap.coordinatesIndex + 1}`);
-            } else {
-                attribs.splice(microSurfaceUVIndex, 1);
             }
         }
 
@@ -2047,7 +2055,7 @@ function HasUVSet(texture: Nullable<BaseTexture>, mesh: AbstractMesh, count: num
  * @param instanceVertexBufferCount the number of vertex buffers of the instances' attributes, which follow
  * @returns whether the engine can draw with the attributes
  */
-function CanDrawWithAttributes(engine: AbstractEngine, attribs: string[], mesh: AbstractMesh, meshAttributeCount: number, instanceVertexBufferCount: number): boolean {
+function CanDrawWithAttributes(engine: AbstractEngine, attribs: string[], mesh: Mesh, meshAttributeCount: number, instanceVertexBufferCount: number): boolean {
     if (attribs.length > engine.getCaps().maxVertexAttribs) {
         return false;
     }
@@ -2055,9 +2063,13 @@ function CanDrawWithAttributes(engine: AbstractEngine, attribs: string[], mesh: 
         return true;
     }
     const limits = (engine as WebGPUEngine).currentLimits;
+    // The instanced buffers registered on the mesh replace its own buffers of those kinds when it is bound, as buffers of their own,
+    // which the instances may not have allocated yet.
+    const instancedBufferStrides = mesh.hasThinInstances ? undefined : mesh._userInstancedBuffersStorage?.strides;
     const vertexBuffers: Nullable<VertexBuffer>[] = [];
     for (let index = 0; index < meshAttributeCount; index++) {
-        vertexBuffers.push(mesh.getVertexBuffer(attribs[index], true));
+        const kind = attribs[index];
+        vertexBuffers.push(instancedBufferStrides?.[kind] !== undefined ? null : mesh.getVertexBuffer(kind, true));
     }
     return _GetVertexBufferCount(vertexBuffers, limits.maxVertexBufferArrayStride) + instanceVertexBufferCount <= limits.maxVertexBuffers;
 }

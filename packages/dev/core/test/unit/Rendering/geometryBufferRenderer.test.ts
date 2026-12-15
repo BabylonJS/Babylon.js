@@ -24,8 +24,12 @@ import { type MultiRenderTarget } from "core/Materials/Textures/multiRenderTarge
 import { Plane } from "core/Maths/math.plane";
 import { Matrix } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import "core/Meshes/instancedMesh";
 import { type SubMesh } from "core/Meshes/subMesh";
+import { Logger } from "core/Misc/logger";
 import { SmartArray } from "core/Misc/smartArray";
+import { MorphTarget } from "core/Morph/morphTarget";
+import { MorphTargetManager } from "core/Morph/morphTargetManager";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import { Scene } from "core/scene";
 import "core/Shaders/geometry.fragment";
@@ -516,7 +520,9 @@ describe("GeometryBufferRenderer mesh-blending tags", () => {
 describe("GeometryBufferRenderer micro-surface texture", () => {
     // Renders, with the geometry buffer's reflectivity, a box whose PBRMaterial derives its glossiness from its reflectivity
     // texture's color and scales it with a micro-surface texture on the box's third UV set.
-    async function withMicroSurfaceAsync(test: (context: { engine: NullEngine; renderer: GeometryBufferRenderer; material: PBRMaterial; subMesh: SubMesh }) => Promise<void>) {
+    async function withMicroSurfaceAsync(
+        test: (context: { engine: NullEngine; scene: Scene; renderer: GeometryBufferRenderer; material: PBRMaterial; subMesh: SubMesh }) => Promise<void>
+    ) {
         const engine = new NullEngine();
         mockMultipleRenderTargets(engine);
         const scene = new Scene(engine);
@@ -532,7 +538,7 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
             material.microSurfaceTexture = new BaseTexture(scene);
             material.microSurfaceTexture.coordinatesIndex = 2;
             mesh.material = material;
-            await test({ engine, renderer, material, subMesh: mesh.subMeshes[0] });
+            await test({ engine, scene, renderer, material, subMesh: mesh.subMeshes[0] });
         } finally {
             vi.restoreAllMocks();
             renderer.dispose();
@@ -629,6 +635,14 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
             mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.UV3Kind, 2, 2));
             expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: "UV3", attributes: fitting.attributes });
 
+            // An instanced buffer registered for the third UV set replaces the interleaved one when the mesh is bound, in a buffer
+            // of its own: the third UV set doesn't fit any more, whether the instances have allocated that buffer or not.
+            mesh.registerInstancedBuffer(VertexBuffer.UV3Kind, 2);
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: null, attributes: full.attributes });
+            mesh._userInstancedBuffersStorage.vertexBuffers[VertexBuffer.UV3Kind]?.dispose();
+            mesh._userInstancedBuffersStorage.vertexBuffers[VertexBuffer.UV3Kind] = null;
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: null, attributes: full.attributes });
+
             // Back in buffers of their own, it doesn't.
             mesh.setVerticesData(VertexBuffer.UVKind, uvs);
             mesh.setVerticesData(VertexBuffer.UV3Kind, uvs);
@@ -640,6 +654,37 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
             // WebGL has no limit on vertex buffers.
             isWebGPU.mockReturnValue(false);
             expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: "UV3", attributes: fitting.attributes });
+        });
+    });
+
+    it("leaves out a texture whose UV set doesn't fit after the morph targets' attributes, without reporting it as an error", async () => {
+        await withMicroSurfaceAsync(async ({ engine, scene, renderer, subMesh }) => {
+            // Positions, normals, the first two UV sets and six position and normal morph targets fill the 16 vertex attributes.
+            const mesh = subMesh.getRenderingMesh();
+            mesh.setVerticesData(VertexBuffer.UV2Kind, mesh.getVerticesData(VertexBuffer.UVKind)!);
+            const manager = new MorphTargetManager(scene);
+            manager.useTextureToStoreTargets = false;
+            for (let index = 0; index < 6; index++) {
+                const target = new MorphTarget(`target${index}`, 0.5, scene);
+                target.setPositions(mesh.getVerticesData(VertexBuffer.PositionKind));
+                target.setNormals(mesh.getVerticesData(VertexBuffer.NormalKind));
+                manager.addTarget(target);
+            }
+            mesh.morphTargetManager = manager;
+            engine.getCaps().maxVertexAttribs = 16;
+            const error = vi.spyOn(Logger, "Error");
+
+            const sources = await getSourcesAsync(renderer, subMesh);
+            expect(sources.map).toBeNull();
+            expect(sources.attributes).toHaveLength(16);
+            expect(sources.attributes).toEqual(expect.arrayContaining([VertexBuffer.UV2Kind, "position5", "normal5"]));
+            expect(sources.attributes).not.toContain(VertexBuffer.UV3Kind);
+            expect(error).not.toHaveBeenCalled();
+
+            // With room for it, the third UV set is kept.
+            engine.getCaps().maxVertexAttribs = 17;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ map: "UV3" });
+            expect(error).not.toHaveBeenCalled();
         });
     });
 
