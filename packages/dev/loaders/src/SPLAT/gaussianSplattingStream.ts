@@ -797,7 +797,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         const scene = this._scene;
         let stable = 0;
         const isSettled = (): boolean => {
-            if (this._isLoadingIdle() && this._sinkIsDepthSortSettled) {
+            if (this._isLoadingIdle() && !this._hasCooldownPendingSwitch() && this._sinkIsDepthSortSettled) {
                 return ++stable >= required;
             }
             stable = 0;
@@ -854,6 +854,23 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
      */
     private _isLoadingIdle(): boolean {
         return this._baseLayerReady && this._metadataReady && this._decodeQueue.length === 0 && this._loadingFiles.size === 0 && this._downloadManager.isIdle;
+    }
+
+    /**
+     * Whether a node still waits for its LOD cooldown to end before moving to an available target level. Nothing is
+     * downloading for it yet, so the loading work looks idle, but the node requests its target once the cooldown ends.
+     * @returns true when a node will switch LOD once its cooldown expires
+     */
+    private _hasCooldownPendingSwitch(): boolean {
+        for (const node of this._leafNodes) {
+            if (node.lodCooldown && node.lodCooldown > 0) {
+                const target = node.targetLevel ?? node.baseLod!;
+                if (target !== node.activeLod && node.lods![String(target)]) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**

@@ -386,6 +386,8 @@ export const evaluateInitEngineForVisualization = async ({
     window.forceUseNonCompatibilityMode = useNonCompatibilityMode === 1 || useNonCompatibilityMode === "true";
 
     window.canvas = document.getElementById("babylon-canvas") as HTMLCanvasElement;
+    // A test can leave the canvas focused (e.g. to receive keyboard events), and the focus ring would then show in the next screenshots
+    (document.activeElement as HTMLElement | null)?.blur?.();
     if (engineName === "webgpu") {
         const glslangOptions = {
             jsPath: baseUrl + "/glslang/glslang.js",
