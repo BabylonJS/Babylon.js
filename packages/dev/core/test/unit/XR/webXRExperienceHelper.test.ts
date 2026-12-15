@@ -901,5 +901,318 @@ describe("WebXRExperienceHelper", () => {
             expect(endSpies[1]).toHaveBeenCalledTimes(1);
             expect(helper.sessionManager.inXRSession).toBe(false);
         });
+
+        it("does not tear down an independent manager session when an initializeSessionAsync wrapper rejects before acquiring a session", async () => {
+            const nonVRCamera = scene.activeCamera as UniversalCamera;
+            const endHandlers: Array<() => void> = [];
+            const sessionEndSpies: Array<ReturnType<typeof vi.fn>> = [];
+            vi.mocked(helper.sessionManager.initializeSessionAsync).mockRestore();
+            const originalInitializeSessionAsync = helper.sessionManager.initializeSessionAsync.bind(helper.sessionManager);
+            vi.spyOn(helper.sessionManager, "runXRRenderLoop").mockImplementation(() => {});
+            vi.spyOn(helper.sessionManager, "setReferenceSpaceTypeAsync").mockResolvedValue({} as XRReferenceSpace);
+            vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
+
+            const requestSession = vi.fn(async () => {
+                let onEnd: (() => void) | null = null;
+                const end = vi.fn(async () => {
+                    onEnd?.();
+                });
+                sessionEndSpies.push(end);
+                return {
+                    addEventListener: vi.fn((event: string, cb: () => void) => {
+                        if (event === "end") {
+                            onEnd = cb;
+                            endHandlers.push(cb);
+                        }
+                    }),
+                    removeEventListener: vi.fn(),
+                    updateRenderState: vi.fn(),
+                    requestReferenceSpace: vi.fn(async () => ({})),
+                    requestAnimationFrame: vi.fn(() => 1),
+                    cancelAnimationFrame: vi.fn(),
+                    end,
+                    renderState: {},
+                };
+            });
+            (helper.sessionManager as any)._xrNavigator = { xr: { requestSession } };
+
+            let markWrapperStarted!: () => void;
+            const wrapperStarted = new Promise<void>((resolve) => {
+                markWrapperStarted = resolve;
+            });
+            let rejectWrapper!: (reason: unknown) => void;
+            const wrapperSpy = vi.spyOn(helper.sessionManager, "initializeSessionAsync").mockImplementation(() => {
+                markWrapperStarted();
+                return new Promise<XRSession>((_resolve, reject) => {
+                    rejectWrapper = reject;
+                });
+            });
+
+            // Helper entry invokes the initializeSessionAsync wrapper, which pauses before acquiring any session.
+            const wrappedAttempt = helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+            await wrapperStarted;
+
+            // An independent session starts directly on sessionManager while the wrapper is still pending.
+            const independentSession = await originalInitializeSessionAsync("immersive-vr", {});
+            expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.sessionManager.session).toBe(independentSession);
+
+            // Rejecting the wrapper must not infer ownership of or tear down the independent session.
+            const wrapperError = new Error("wrapper failed before acquiring session");
+            rejectWrapper(wrapperError);
+            await expect(wrappedAttempt).rejects.toBe(wrapperError);
+            expect(sessionEndSpies[0]).not.toHaveBeenCalled();
+            expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.sessionManager.session).toBe(independentSession);
+
+            // While the independent session remains active, new helper entries reject without disturbing it.
+            await expect(helper.enterXRAsync("immersive-vr", "local-floor", {} as any)).rejects.toThrow("Already in an XR session");
+            expect(sessionEndSpies[0]).not.toHaveBeenCalled();
+            expect(helper.sessionManager.inXRSession).toBe(true);
+
+            // Ending the independent session and restoring stock initialization allows a clean subsequent entry.
+            wrapperSpy.mockRestore();
+            endHandlers[0]();
+            expect(helper.sessionManager.inXRSession).toBe(false);
+
+            await expect(helper.enterXRAsync("immersive-vr", "local-floor", {} as any)).resolves.toBe(helper.sessionManager);
+            helper.sessionManager.onXRFrameObservable.notifyObservers({ session: helper.sessionManager.session, getViewerPose: vi.fn(() => null) } as unknown as XRFrame);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(scene.activeCamera).toBe(helper.camera);
+
+            endHandlers[1]();
+            expect(helper.sessionManager.inXRSession).toBe(false);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+            expect(scene.activeCamera).toBe(nonVRCamera);
+        });
+    });
+
+    describe("WebGL render target entry", () => {
+        beforeEach(() => {
+            vi.spyOn(helper.sessionManager, "setReferenceSpaceTypeAsync").mockResolvedValue({} as XRReferenceSpace);
+            vi.spyOn(helper.sessionManager, "runXRRenderLoop").mockImplementation(() => {});
+            vi.spyOn(helper as any, "_nonXRToXRCamera").mockImplementation(() => {});
+        });
+
+        it("releases the entry reservation on native session end so a retry with a second target succeeds before the first target settles and preserves the retry's reservation", async () => {
+            const nonVRCamera = scene.activeCamera as UniversalCamera;
+            const endHandlers: Array<() => void> = [];
+            const sessionEndSpies: Array<ReturnType<typeof vi.fn>> = [];
+            const updateRenderStateSpy = vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
+
+            const createFakeSession = () => {
+                let onEnd: (() => void) | null = null;
+                const end = vi.fn(async () => {
+                    onEnd?.();
+                });
+                sessionEndSpies.push(end);
+                return {
+                    addEventListener: vi.fn((event: string, cb: () => void) => {
+                        if (event === "end") {
+                            onEnd = cb;
+                            endHandlers.push(cb);
+                        }
+                    }),
+                    removeEventListener: vi.fn(),
+                    updateRenderState: vi.fn(),
+                    requestReferenceSpace: vi.fn(async () => ({})),
+                    requestAnimationFrame: vi.fn(() => 1),
+                    cancelAnimationFrame: vi.fn(),
+                    end,
+                    renderState: {},
+                };
+            };
+
+            const session1 = createFakeSession();
+            const session2 = createFakeSession();
+            let markRequest2Started!: () => void;
+            const request2Started = new Promise<void>((resolve) => {
+                markRequest2Started = resolve;
+            });
+            let resolveRequest2!: (session: any) => void;
+            let requestCallCount = 0;
+            const requestSession = vi.fn(() => {
+                requestCallCount++;
+                if (requestCallCount === 1) {
+                    return Promise.resolve(session1);
+                }
+                if (requestCallCount === 2) {
+                    markRequest2Started();
+                    return new Promise((resolve) => {
+                        resolveRequest2 = resolve;
+                    });
+                }
+                return Promise.resolve(createFakeSession());
+            });
+            (helper.sessionManager as any)._xrNavigator = { xr: { requestSession } };
+
+            let markTarget1Started!: () => void;
+            const target1Started = new Promise<void>((resolve) => {
+                markTarget1Started = resolve;
+            });
+            let resolveTarget1!: (layer: any) => void;
+            const baseLayer1 = { id: "layer-1" } as unknown as XRWebGLLayer;
+            const baseLayer2 = { id: "layer-2" } as unknown as XRWebGLLayer;
+            const target1 = {
+                canvasContext: {} as WebGLRenderingContext,
+                xrLayer: null,
+                dispose: vi.fn(),
+                initializeXRLayerAsync: vi.fn(() => {
+                    markTarget1Started();
+                    return new Promise<XRWebGLLayer>((resolve) => {
+                        resolveTarget1 = resolve;
+                    });
+                }),
+            };
+            const target2 = {
+                canvasContext: {} as WebGLRenderingContext,
+                xrLayer: null,
+                dispose: vi.fn(),
+                initializeXRLayerAsync: vi.fn(async () => baseLayer2),
+            };
+            const target3 = {
+                canvasContext: {} as WebGLRenderingContext,
+                xrLayer: null,
+                dispose: vi.fn(),
+                initializeXRLayerAsync: vi.fn(async () => ({ id: "layer-3" }) as unknown as XRWebGLLayer),
+            };
+
+            // Attempt 1 acquires session 1 and pauses while target 1 initializes its XR layer.
+            const attempt1 = helper.enterXRAsync("immersive-vr", "local-floor", target1);
+            await target1Started;
+            expect(target1.initializeXRLayerAsync).toHaveBeenCalledWith(session1);
+            expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.sessionManager.session).toBe(session1);
+            expect(helper.state).toBe(WebXRState.ENTERING_XR);
+
+            // Native "end" fires on session 1 before target 1's initializer settles.
+            endHandlers[0]();
+            expect(helper.sessionManager.inXRSession).toBe(false);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+
+            // Immediately retry with target 2 before target 1's initializer settles; attempt 2 pauses in requestSession.
+            const attempt2 = helper.enterXRAsync("immersive-vr", "local-floor", target2);
+            await Promise.race([request2Started, attempt2]);
+            expect(requestSession).toHaveBeenCalledTimes(2);
+            expect(helper.state).toBe(WebXRState.ENTERING_XR);
+
+            // Target 1's old initializer now settles while attempt 2's native request is still outstanding.
+            // Attempt 1 must fail cleanly without releasing attempt 2's entry reservation or clobbering its state.
+            resolveTarget1(baseLayer1);
+            await expect(attempt1).rejects.toThrow("XR session ended before initialization completed.");
+            expect(helper.state).toBe(WebXRState.ENTERING_XR);
+
+            // Because attempt 2 still holds the entry reservation, an overlapping attempt 3 must be rejected.
+            await expect(helper.enterXRAsync("immersive-vr", "local-floor", target3)).rejects.toThrow("Already entering an XR session");
+            expect(requestSession).toHaveBeenCalledTimes(2);
+            expect(target3.initializeXRLayerAsync).not.toHaveBeenCalled();
+
+            // Resolve attempt 2's native session, complete target 2, and advance to IN_XR.
+            resolveRequest2(session2);
+            await expect(attempt2).resolves.toBe(helper.sessionManager);
+            expect(target2.initializeXRLayerAsync).toHaveBeenCalledWith(session2);
+            expect(updateRenderStateSpy).toHaveBeenCalledTimes(1);
+            expect(updateRenderStateSpy).toHaveBeenCalledWith(expect.objectContaining({ baseLayer: baseLayer2 }));
+            expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.sessionManager.session).toBe(session2);
+            expect(scene.activeCamera).toBe(helper.camera);
+
+            helper.sessionManager.onXRFrameObservable.notifyObservers({ session: session2, getViewerPose: vi.fn(() => null) } as unknown as XRFrame);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+
+            // Ending session 2 restores the non-VR camera and NOT_IN_XR cleanly.
+            endHandlers[1]();
+            expect(sessionEndSpies[1]).not.toHaveBeenCalled();
+            expect(helper.sessionManager.inXRSession).toBe(false);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+            expect(scene.activeCamera).toBe(nonVRCamera);
+        });
+
+        it("leaves a retried IN_XR session intact when an earlier target's initializer rejects after the retry completes", async () => {
+            const nonVRCamera = scene.activeCamera as UniversalCamera;
+            const endHandlers: Array<() => void> = [];
+            const sessionEndSpies: Array<ReturnType<typeof vi.fn>> = [];
+            vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
+
+            const createFakeSession = () => {
+                let onEnd: (() => void) | null = null;
+                const end = vi.fn(async () => {
+                    onEnd?.();
+                });
+                sessionEndSpies.push(end);
+                return {
+                    addEventListener: vi.fn((event: string, cb: () => void) => {
+                        if (event === "end") {
+                            onEnd = cb;
+                            endHandlers.push(cb);
+                        }
+                    }),
+                    removeEventListener: vi.fn(),
+                    updateRenderState: vi.fn(),
+                    requestReferenceSpace: vi.fn(async () => ({})),
+                    requestAnimationFrame: vi.fn(() => 1),
+                    cancelAnimationFrame: vi.fn(),
+                    end,
+                    renderState: {},
+                };
+            };
+
+            const session1 = createFakeSession();
+            const session2 = createFakeSession();
+            const requestSession = vi.fn().mockResolvedValueOnce(session1).mockResolvedValueOnce(session2);
+            (helper.sessionManager as any)._xrNavigator = { xr: { requestSession } };
+
+            let markTarget1Started!: () => void;
+            const target1Started = new Promise<void>((resolve) => {
+                markTarget1Started = resolve;
+            });
+            let rejectTarget1!: (reason: unknown) => void;
+            const target1 = {
+                canvasContext: {} as WebGLRenderingContext,
+                xrLayer: null,
+                dispose: vi.fn(),
+                initializeXRLayerAsync: vi.fn(() => {
+                    markTarget1Started();
+                    return new Promise<XRWebGLLayer>((_resolve, reject) => {
+                        rejectTarget1 = reject;
+                    });
+                }),
+            };
+            const target2 = {
+                canvasContext: {} as WebGLRenderingContext,
+                xrLayer: null,
+                dispose: vi.fn(),
+                initializeXRLayerAsync: vi.fn(async () => ({ id: "layer-2" }) as unknown as XRWebGLLayer),
+            };
+
+            // Attempt 1 acquires session 1 and pauses in target 1's initializer.
+            const attempt1 = helper.enterXRAsync("immersive-vr", "local-floor", target1);
+            await target1Started;
+
+            // Session 1 ends natively, and attempt 2 retries with target 2 and reaches IN_XR before target 1 rejects.
+            endHandlers[0]();
+            await expect(helper.enterXRAsync("immersive-vr", "local-floor", target2)).resolves.toBe(helper.sessionManager);
+            helper.sessionManager.onXRFrameObservable.notifyObservers({ session: session2, getViewerPose: vi.fn(() => null) } as unknown as XRFrame);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(helper.sessionManager.session).toBe(session2);
+            expect(scene.activeCamera).toBe(helper.camera);
+
+            // Target 1's stale initializer rejects afterward; session 2 must remain live and in IN_XR.
+            const target1Error = new Error("stale target 1 layer init failed");
+            rejectTarget1(target1Error);
+            await expect(attempt1).rejects.toBe(target1Error);
+
+            expect(sessionEndSpies[1]).not.toHaveBeenCalled();
+            expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.sessionManager.session).toBe(session2);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(scene.activeCamera).toBe(helper.camera);
+
+            // Ending session 2 still tears down cleanly.
+            endHandlers[1]();
+            expect(helper.sessionManager.inXRSession).toBe(false);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+            expect(scene.activeCamera).toBe(nonVRCamera);
+        });
     });
 });

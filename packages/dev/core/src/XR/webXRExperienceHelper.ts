@@ -44,7 +44,7 @@ export class WebXRExperienceHelper implements IDisposable {
     private _spectatorAfterRenderObserver: Nullable<Observer<Camera>> = null;
     private _entryAttemptId = 0;
     private _activeEntryAttemptId = 0;
-    private _enteringXR = false;
+    private _enteringAttemptId = 0;
 
     /**
      * Camera used to render xr content
@@ -118,6 +118,7 @@ export class WebXRExperienceHelper implements IDisposable {
     public dispose() {
         this._supported = false;
         this._activeEntryAttemptId = 0;
+        this._enteringAttemptId = 0;
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
         this.exitXRAsync();
         this._clearSpectatorObservers();
@@ -168,19 +169,20 @@ export class WebXRExperienceHelper implements IDisposable {
         if (this.sessionManager.inXRSession) {
             throw new Error("Already in an XR session");
         }
-        if (this._enteringXR) {
+        if (this._enteringAttemptId !== 0) {
             throw new Error("Already entering an XR session");
         }
         renderTarget ??= this.sessionManager.getWebXRRenderTarget();
         const entryAttemptId = ++this._entryAttemptId;
         this._activeEntryAttemptId = entryAttemptId;
-        this._enteringXR = true;
+        this._enteringAttemptId = entryAttemptId;
         let sessionEndedObserver: Nullable<Observer<any>> = null;
         let firstFrameObserver: Nullable<Observer<XRFrame>> = null;
         let firstFrameSession: Nullable<XRSession> = null;
         let startedSession: Nullable<XRSession> = null;
         let ownsSession = false;
         let sessionEnded = false;
+        let ownSessionEnded = false;
         const removeFirstFrameObserver = () => {
             firstFrameSession = null;
             if (firstFrameObserver) {
@@ -188,6 +190,12 @@ export class WebXRExperienceHelper implements IDisposable {
                 firstFrameObserver = null;
             }
         };
+        const isCurrentAttemptActive = () =>
+            this._supported &&
+            !sessionEnded &&
+            this._activeEntryAttemptId === entryAttemptId &&
+            this.sessionManager.inXRSession &&
+            (!startedSession || this.sessionManager.session === startedSession);
         // make sure that the session mode is supported
         try {
             this._setState(WebXRState.ENTERING_XR);
@@ -220,32 +228,42 @@ export class WebXRExperienceHelper implements IDisposable {
             let sceneStateChanged = false;
             const onSessionEnded = () => {
                 sessionEnded = true;
+                if (!ownsSession) {
+                    return;
+                }
+                ownSessionEnded = true;
                 removeFirstFrameObserver();
-                if (this._activeEntryAttemptId === entryAttemptId) {
-                    this._activeEntryAttemptId = 0;
-                }
-                // when using the back button and not the exit button (default on mobile), the session is ending but the EXITING state was not set
-                if (this.state !== WebXRState.EXITING_XR) {
-                    this._setState(WebXRState.EXITING_XR);
-                }
-                if (sceneStateChanged) {
-                    // Reset camera rigs output render target to ensure sessions render target is not drawn after it ends
-                    for (const c of this.camera.rigCameras) {
-                        c.outputRenderTarget = null;
+                try {
+                    // when using the back button and not the exit button (default on mobile), the session is ending but the EXITING state was not set
+                    if (this.state !== WebXRState.EXITING_XR) {
+                        this._setState(WebXRState.EXITING_XR);
                     }
-
-                    // Restore scene settings
-                    this._scene.autoClear = this._originalSceneAutoClear;
-                    this._scene.activeCamera = this._nonVRCamera;
-                    if (this._attachedToElement && this._nonVRCamera) {
-                        this._nonVRCamera.attachControl(!!this._nonVRCamera.inputs.noPreventDefault);
-                    }
-                    if (sessionMode !== "immersive-ar" && this.camera.compensateOnFirstFrame) {
-                        if ((<any>this._nonVRCamera).setPosition) {
-                            (<any>this._nonVRCamera).setPosition(this.camera.position);
-                        } else {
-                            this._nonVRCamera!.position.copyFrom(this.camera.position);
+                    if (sceneStateChanged) {
+                        // Reset camera rigs output render target to ensure sessions render target is not drawn after it ends
+                        for (const c of this.camera.rigCameras) {
+                            c.outputRenderTarget = null;
                         }
+
+                        // Restore scene settings
+                        this._scene.autoClear = this._originalSceneAutoClear;
+                        this._scene.activeCamera = this._nonVRCamera;
+                        if (this._attachedToElement && this._nonVRCamera) {
+                            this._nonVRCamera.attachControl(!!this._nonVRCamera.inputs.noPreventDefault);
+                        }
+                        if (sessionMode !== "immersive-ar" && this.camera.compensateOnFirstFrame) {
+                            if ((<any>this._nonVRCamera).setPosition) {
+                                (<any>this._nonVRCamera).setPosition(this.camera.position);
+                            } else {
+                                this._nonVRCamera!.position.copyFrom(this.camera.position);
+                            }
+                        }
+                    }
+                } finally {
+                    if (this._activeEntryAttemptId === entryAttemptId) {
+                        this._activeEntryAttemptId = 0;
+                    }
+                    if (this._enteringAttemptId === entryAttemptId) {
+                        this._enteringAttemptId = 0;
                     }
                 }
 
@@ -262,7 +280,6 @@ export class WebXRExperienceHelper implements IDisposable {
                   )
                 : this.sessionManager.onXRSessionEnded.add(onSessionEnded, undefined, true, undefined, true);
 
-            const previousSession = this.sessionManager.session;
             const onSessionAcquired = (session: XRSession) => {
                 startedSession = session;
                 ownsSession = true;
@@ -271,35 +288,24 @@ export class WebXRExperienceHelper implements IDisposable {
             if (hasSessionAcquiredHook) {
                 this.sessionManager._onSessionAcquired = onSessionAcquired;
             }
-            let hookConsumed = false;
             let initializePromise: Promise<XRSession>;
             try {
                 initializePromise = this.sessionManager.initializeSessionAsync(sessionMode, sessionCreationOptions);
             } finally {
-                if (hasSessionAcquiredHook) {
-                    if (this.sessionManager._onSessionAcquired === onSessionAcquired) {
-                        this.sessionManager._onSessionAcquired = null;
-                    } else {
-                        hookConsumed = true;
-                    }
+                if (hasSessionAcquiredHook && this.sessionManager._onSessionAcquired === onSessionAcquired) {
+                    this.sessionManager._onSessionAcquired = null;
                 }
             }
-            try {
-                const initializedSession = await initializePromise;
+            const initializedSession = await initializePromise;
+            if (!ownsSession) {
                 startedSession = initializedSession ?? this.sessionManager.session;
                 ownsSession = true;
-            } catch (e) {
-                if (!ownsSession && !hookConsumed && this.sessionManager.inXRSession && this.sessionManager.session !== previousSession) {
-                    startedSession = this.sessionManager.session;
-                    ownsSession = true;
-                }
-                throw e;
             }
-            if (!this._supported || sessionEnded || this._activeEntryAttemptId !== entryAttemptId || !this.sessionManager.inXRSession) {
+            if (!isCurrentAttemptActive()) {
                 throw new Error("XR session ended before initialization completed.");
             }
             await this.sessionManager.setReferenceSpaceTypeAsync(referenceSpaceType);
-            if (!this._supported || sessionEnded || this._activeEntryAttemptId !== entryAttemptId || !this.sessionManager.inXRSession) {
+            if (!isCurrentAttemptActive()) {
                 throw new Error("XR session ended before initialization completed.");
             }
 
@@ -313,7 +319,7 @@ export class WebXRExperienceHelper implements IDisposable {
             // WebGPU-XR is layers-only, while WebGL can continue to use the legacy base-layer path.
             if (!this._scene.getEngine().isWebGPU && !this.featuresManager.getEnabledFeature(WebXRFeatureName.LAYERS)) {
                 const baseLayer = await renderTarget.initializeXRLayerAsync(this.sessionManager.session);
-                if (!this._supported || sessionEnded || this._activeEntryAttemptId !== entryAttemptId || !this.sessionManager.inXRSession) {
+                if (!isCurrentAttemptActive()) {
                     throw new Error("XR session ended before initialization completed.");
                 }
                 xrRenderState.baseLayer = baseLayer;
@@ -344,12 +350,7 @@ export class WebXRExperienceHelper implements IDisposable {
             AbstractEngine.audioEngine?._resumeAudioContextOnStateChange();
 
             // Wait until the first frame arrives before setting state to in xr
-            if (
-                !sessionEnded &&
-                this._activeEntryAttemptId === entryAttemptId &&
-                this.sessionManager.inXRSession &&
-                (!startedSession || this.sessionManager.session === startedSession)
-            ) {
+            if (isCurrentAttemptActive()) {
                 firstFrameSession = startedSession;
                 firstFrameObserver = this.sessionManager.onXRFrameObservable.addOnce(() => {
                     const expectedSession = firstFrameSession;
@@ -363,7 +364,7 @@ export class WebXRExperienceHelper implements IDisposable {
             return this.sessionManager;
         } catch (e) {
             removeFirstFrameObserver();
-            const ownsCurrentSession = ownsSession && this.sessionManager.inXRSession && (!startedSession || this.sessionManager.session === startedSession);
+            const ownsCurrentSession = !ownSessionEnded && ownsSession && this.sessionManager.inXRSession && (!startedSession || this.sessionManager.session === startedSession);
             if (ownsCurrentSession) {
                 try {
                     await this.sessionManager.exitXRAsync();
@@ -371,7 +372,8 @@ export class WebXRExperienceHelper implements IDisposable {
                     Logger.Warn("Could not exit XR session after initialization failed.");
                 }
             }
-            const stillOwnsCurrentSession = ownsSession && this.sessionManager.inXRSession && (!startedSession || this.sessionManager.session === startedSession);
+            const stillOwnsCurrentSession =
+                !ownSessionEnded && ownsSession && this.sessionManager.inXRSession && (!startedSession || this.sessionManager.session === startedSession);
             if (sessionEndedObserver && !stillOwnsCurrentSession) {
                 this.sessionManager.onXRSessionEnded.remove(sessionEndedObserver);
             }
@@ -395,7 +397,9 @@ export class WebXRExperienceHelper implements IDisposable {
             }
             throw e;
         } finally {
-            this._enteringXR = false;
+            if (this._enteringAttemptId === entryAttemptId) {
+                this._enteringAttemptId = 0;
+            }
         }
     }
 
