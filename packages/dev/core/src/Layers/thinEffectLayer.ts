@@ -772,13 +772,25 @@ export class ThinEffectLayer {
         return false;
     }
 
+    protected _areMultiviewTexturesReady(): boolean {
+        return false;
+    }
+
     /** @internal */
     public _createMultiviewMergeEffect(): Nullable<Effect> {
         return null;
     }
 
+    private _isCurrentTargetMultiview(): boolean {
+        const currentRT = this._engine._currentRenderTarget;
+        if (currentRT) {
+            return !!(currentRT.texture?.isMultiview || (currentRT as { _colorTextureArray?: unknown })._colorTextureArray);
+        }
+        return !!(this._scene.activeCamera?.outputRenderTarget && this._scene.activeCamera.outputRenderTarget.getViewCount() > 1);
+    }
+
     private _isMultiviewCompose(): boolean {
-        return this._supportsMultiviewCompose() && !!(this._scene.activeCamera?.outputRenderTarget && this._scene.activeCamera.outputRenderTarget.getViewCount() > 1);
+        return this._supportsMultiviewCompose() && this._isCurrentTargetMultiview();
     }
 
     /** @internal */
@@ -790,7 +802,11 @@ export class ThinEffectLayer {
         }
 
         const numDraws = this._numInternalDraws();
-        const useMultiview = this._isMultiviewCompose();
+        const targetMultiview = this._isCurrentTargetMultiview();
+        if (targetMultiview && !this._supportsMultiviewCompose()) {
+            return false;
+        }
+        const useMultiview = targetMultiview && this._supportsMultiviewCompose();
         this._mergeDrawWrapper = useMultiview ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {
@@ -834,6 +850,10 @@ export class ThinEffectLayer {
      * @returns true if the rendering was successful
      */
     public compose(): boolean {
+        const targetMultiview = this._isCurrentTargetMultiview();
+        if (targetMultiview && (!this._supportsMultiviewCompose() || !this._areMultiviewTexturesReady())) {
+            return false;
+        }
         if (!this._dontCheckIfReady && !this.isLayerReady()) {
             return false;
         }

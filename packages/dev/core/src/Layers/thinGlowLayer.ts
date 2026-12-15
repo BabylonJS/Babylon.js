@@ -198,13 +198,18 @@ export class ThinGlowLayer extends ThinEffectLayer {
     }
 
     protected override _supportsMultiviewCompose(): boolean {
+        return true;
+    }
+
+    protected override _areMultiviewTexturesReady(): boolean {
         return this._multiviewTexturesAvailable;
     }
 
+    /** @internal */
     public override _createMultiviewMergeEffect(): Effect {
-        let defines = "#define EMISSIVE \n#define MULTIVIEW \n";
+        let defines = "#define EMISSIVE\n#define MULTIVIEW\n";
         if (this._options.ldrMerge) {
-            defines += "#define LDR \n";
+            defines += "#define LDR\n";
         }
 
         return this._engine.createEffect(

@@ -3,6 +3,7 @@
 import { serialize } from "../Misc/decorators";
 import { Scene } from "../scene.pure";
 import { type Camera } from "../Cameras/camera.pure";
+import { Matrix } from "../Maths/math.vector.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { type Mesh } from "../Meshes/mesh.pure";
@@ -112,6 +113,10 @@ export class GlowLayer extends EffectLayer {
     private _blurTextureHeight2 = 0;
     private _blurTextureType = Constants.TEXTURETYPE_UNSIGNED_BYTE;
     private _currentMultiviewEye = 0;
+    private _lastCapturedCamera: Nullable<Camera> = null;
+    private _lastCapturedMultiview = false;
+    private _multiviewEyeViews: [Matrix, Matrix] = [new Matrix(), new Matrix()];
+    private _multiviewEyeProjections: [Matrix, Matrix] = [new Matrix(), new Matrix()];
     private _postProcesses1: PostProcess[];
     private _postProcesses2: PostProcess[];
     /**
@@ -240,6 +245,8 @@ export class GlowLayer extends EffectLayer {
         this._blurTextureType = textureType;
         this._blurTexture1R = null;
         this._blurTexture2R = null;
+        this._lastCapturedCamera = null;
+        this._lastCapturedMultiview = false;
         this._thinEffectLayer._multiviewTexturesAvailable = false;
 
         this._textures = [this._blurTexture1, this._blurTexture2];
@@ -337,11 +344,28 @@ export class GlowLayer extends EffectLayer {
         this._mainTextureCreatedSize.height = this._mainTextureDesiredSize.height;
     }
 
+    /** @internal */
+    public override _supportsMultiview(): boolean {
+        return true;
+    }
+
+    /** @internal */
+    public override _needsCaptureForCamera(camera: Camera, isMultiview: boolean): boolean {
+        return this._lastCapturedCamera !== camera || this._lastCapturedMultiview !== isMultiview || (isMultiview && !this._thinEffectLayer._multiviewTexturesAvailable);
+    }
+
+    /** @internal */
+    public override _beforeMonoCapture(camera: Camera): void {
+        this._lastCapturedCamera = camera;
+        this._lastCapturedMultiview = false;
+        this._thinEffectLayer._multiviewTexturesAvailable = false;
+    }
+
     /**
      * @internal
      * Renders both stereo views of a multiview camera into per-eye blurred glow textures so each eye composites its own parallax-accurate glow.
      */
-    public _renderMultiviewMainTexture(camera: Camera): void {
+    public override _renderMultiviewMainTexture(camera: Camera): void {
         if (!this._blurTexture1R || !this._blurTexture2R) {
             this._blurTexture1R = new RenderTargetTexture(
                 "GlowLayerBlurRTT_R",
@@ -376,20 +400,57 @@ export class GlowLayer extends EffectLayer {
             this._textures.push(this._blurTexture1R, this._blurTexture2R);
         }
 
+        // Capture the scene pass's already-established per-eye view and projection matrices BEFORE eye 0's unbind
+        // switches away from the multiview target (so unfrozen custom-rig projections keep the target aspect ratio).
+        for (let eye = 0; eye < 2; eye++) {
+            const eyeCamera = camera._rigCameras[eye];
+            this._multiviewEyeViews[eye].copyFrom(eyeCamera.getViewMatrix());
+            this._multiviewEyeProjections[eye].copyFrom(eyeCamera.getProjectionMatrix());
+        }
+
         const previousActiveCamera = this._mainTexture.activeCamera;
+        const previousCameraForLOD = this._mainTexture.cameraForLOD;
+        const objectRenderer = this._thinEffectLayer.objectRenderer;
+        const previousDontSetTransformationMatrix = objectRenderer.dontSetTransformationMatrix;
+        const initObserver = objectRenderer.onInitRenderingObservable.add(() => {
+            this._scene.setTransformMatrix(this._multiviewEyeViews[this._currentMultiviewEye], this._multiviewEyeProjections[this._currentMultiviewEye]);
+        });
+        this._thinEffectLayer._multiviewTexturesAvailable = false;
         try {
+            objectRenderer.dontSetTransformationMatrix = true;
+            if (!previousCameraForLOD) {
+                this._mainTexture.cameraForLOD = camera;
+            }
             for (let eye = 0; eye < 2; eye++) {
                 this._currentMultiviewEye = eye;
                 this._mainTexture.activeCamera = camera._rigCameras[eye];
                 this._scene.incrementRenderId();
                 this._mainTexture.render(false, false);
             }
+            this._lastCapturedCamera = camera;
+            this._lastCapturedMultiview = true;
             this._thinEffectLayer._multiviewTexturesAvailable = true;
         } finally {
+            objectRenderer.onInitRenderingObservable.remove(initObserver);
+            objectRenderer.dontSetTransformationMatrix = previousDontSetTransformationMatrix;
             this._currentMultiviewEye = 0;
+            this._mainTexture.cameraForLOD = previousCameraForLOD;
             this._mainTexture.activeCamera = previousActiveCamera;
-            this._scene.updateTransformMatrix();
+            if (camera._renderingMultiview) {
+                this._scene.setTransformMatrix(this._multiviewEyeViews[0], this._multiviewEyeProjections[0], this._multiviewEyeViews[1], this._multiviewEyeProjections[1]);
+            } else {
+                this._scene.updateTransformMatrix();
+            }
         }
+    }
+
+    /**
+     * Disposes the glow layer and releases cached camera references.
+     */
+    public override dispose(): void {
+        this._lastCapturedCamera = null;
+        this._lastCapturedMultiview = false;
+        super.dispose();
     }
 
     /**

@@ -295,7 +295,13 @@ void main() {
     vec4 worldPos = vec4(vPositionW, 1.0);
 #endif
 	#include<clipPlaneVertex>
+#ifdef MULTIVIEW
+	#ifdef FOG
+		vFogDistance = (activeView * worldPos).xyz;
+	#endif
+#else
 	#include<fogVertex>
+#endif
 	#include<logDepthVertex>
 
 #ifdef PREPASS

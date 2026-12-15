@@ -1457,94 +1457,95 @@ export class NodeMaterial extends NodeMaterialBase {
         particleSystem: IParticleSystem,
         blendMode: number,
         onCompiled?: (effect: Effect) => void,
-        onError?: (effect: Effect, errors: string) => void,
-        effect?: Effect,
-        defines?: NodeMaterialDefines,
-        particleSystemDefinesJoined = ""
+        onError?: (effect: Effect, errors: string) => void
     ) {
         let tempName = this.name + this._buildId + "_" + blendMode;
 
-        if (!defines) {
-            defines = new NodeMaterialDefines();
-        }
+        const defines = new NodeMaterialDefines();
 
         let buildId = this._buildId;
-
         const particleSystemDefines: Array<string> = [];
-        let join = particleSystemDefinesJoined;
+        let lastJoin = "";
+        let lastNodeDefinesStr = "";
+        let lastResolved: Nullable<Effect> = null;
+        const effectsByKey = new Map<string, Effect>();
 
-        if (!effect) {
-            const result = this._processDefines(defines);
+        const resolverTarget = particleSystem as {
+            _setCustomEffectResolver?: (blendMode: number, resolver: Nullable<() => Nullable<Effect>>) => void;
+        };
+        const hasPreBindResolver = typeof resolverTarget._setCustomEffectResolver === "function";
 
-            Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, undefined, this.shaderLanguage);
-
-            particleSystem.fillDefines(particleSystemDefines, blendMode, false);
-
-            join = particleSystemDefines.join("\n");
-
-            effect = this.getScene()
-                .getEngine()
-                .createEffectForParticles(
-                    tempName,
-                    this._fragmentCompilationState.uniforms,
-                    this._fragmentCompilationState.samplers,
-                    defines.toString() + "\n" + join,
-                    result?.fallbacks,
-                    onCompiled,
-                    onError,
-                    particleSystem,
-                    this.shaderLanguage
-                );
-
-            particleSystem.setCustomEffect(effect, blendMode);
-        }
-
-        effect.onBindObservable.add((effect) => {
+        const resolveEffect = (): Nullable<Effect> => {
             if (buildId !== this._buildId) {
                 delete Effect.ShadersStore[tempName + "PixelShader"];
-
                 tempName = this.name + this._buildId + "_" + blendMode;
-
                 defines.markAllAsDirty();
-
+                effectsByKey.clear();
+                lastResolved = null;
+                lastNodeDefinesStr = "";
+                lastJoin = "";
                 buildId = this._buildId;
             }
 
             particleSystemDefines.length = 0;
-
             particleSystem.fillDefines(particleSystemDefines, blendMode, false);
+            const currentJoin = particleSystemDefines.join("\n");
 
-            const particleSystemDefinesJoinedCurrent = particleSystemDefines.join("\n");
-
-            if (particleSystemDefinesJoinedCurrent !== join) {
+            const particleDefinesChanged = currentJoin !== lastJoin;
+            if (particleDefinesChanged) {
                 defines.markAllAsDirty();
-                join = particleSystemDefinesJoinedCurrent;
+                lastJoin = currentJoin;
             }
 
             const result = this._processDefines(defines);
+            if (!result && !particleDefinesChanged && lastResolved) {
+                return lastResolved;
+            }
 
-            if (result) {
+            if (result || !lastNodeDefinesStr) {
+                lastNodeDefinesStr = defines.toString();
+            }
+
+            const cacheKey = `${lastNodeDefinesStr}\n---\n${currentJoin}`;
+            let resolved = effectsByKey.get(cacheKey);
+            if (!resolved) {
                 Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, undefined, this.shaderLanguage);
 
-                effect = this.getScene()
+                resolved = this.getScene()
                     .getEngine()
                     .createEffectForParticles(
                         tempName,
                         this._fragmentCompilationState.uniforms,
                         this._fragmentCompilationState.samplers,
-                        defines.toString() + "\n" + join,
+                        lastNodeDefinesStr + "\n" + currentJoin,
                         result?.fallbacks,
                         onCompiled,
                         onError,
-                        particleSystem
+                        particleSystem,
+                        this.shaderLanguage
                     );
-                particleSystem.setCustomEffect(effect, blendMode);
-                this._createEffectForParticles(particleSystem, blendMode, onCompiled, onError, effect, defines, particleSystemDefinesJoined); // add the effect.onBindObservable observer
-                return;
+                resolved.onBindObservable.add((boundEffect) => {
+                    this._checkInternals(boundEffect);
+                    if (!hasPreBindResolver) {
+                        const updated = resolveEffect();
+                        if (updated && updated !== boundEffect) {
+                            particleSystem.setCustomEffect(updated, blendMode);
+                        }
+                    }
+                });
+                effectsByKey.set(cacheKey, resolved);
             }
 
-            this._checkInternals(effect);
-        });
+            lastResolved = resolved;
+            return resolved;
+        };
+
+        const initialEffect = resolveEffect();
+        particleSystem.setCustomEffect(initialEffect, blendMode);
+
+        if (hasPreBindResolver) {
+            resolverTarget._setCustomEffectResolver!(blendMode, resolveEffect);
+        }
     }
 
     private _checkInternals(effect: Effect) {

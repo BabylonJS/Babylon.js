@@ -449,6 +449,40 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
         return this._stopped && this.isAlive();
     }
 
+    private _customEffectResolvers: Nullable<{ [blendMode: number]: () => Nullable<Effect> }> = null;
+    private _resolvedCustomWrappers: Nullable<{ [blendMode: number]: Map<Effect, DrawWrapper> }> = null;
+
+    private _clearResolvedCustomWrappers(blendMode?: number): void {
+        if (!this._resolvedCustomWrappers) {
+            return;
+        }
+        if (blendMode !== undefined) {
+            const wrappers = this._resolvedCustomWrappers[blendMode];
+            if (wrappers) {
+                for (const wrapper of wrappers.values()) {
+                    if (wrapper !== this._customWrappers[blendMode]) {
+                        wrapper.drawContext?.dispose();
+                    }
+                }
+                delete this._resolvedCustomWrappers[blendMode];
+            }
+            return;
+        }
+        for (const key in this._resolvedCustomWrappers) {
+            const slot = Number(key);
+            const wrappers = this._resolvedCustomWrappers[slot];
+            if (!wrappers) {
+                continue;
+            }
+            for (const wrapper of wrappers.values()) {
+                if (wrapper !== this._customWrappers[slot]) {
+                    wrapper.drawContext?.dispose();
+                }
+            }
+        }
+        this._resolvedCustomWrappers = null;
+    }
+
     /**
      * Gets the custom effect used to render the particles
      * @param blendMode Blend mode for which the effect should be retrieved
@@ -468,11 +502,58 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
      * @param blendMode Blend mode for which the effect should be set
      */
     public setCustomEffect(effect: Nullable<Effect>, blendMode: number = 0) {
+        if (this._customEffectResolvers) {
+            delete this._customEffectResolvers[blendMode];
+        }
+        this._clearResolvedCustomWrappers(blendMode);
         this._customWrappers[blendMode] = new DrawWrapper(this._engine);
         this._customWrappers[blendMode].effect = effect;
         if (this._customWrappers[blendMode].drawContext) {
             this._customWrappers[blendMode].drawContext.useInstancing = this._useInstancing;
         }
+    }
+
+    /**
+     * Registers a pre-bind custom effect resolver (used by NodeMaterial) so variant selection runs before readiness and draw.
+     * @internal
+     */
+    public _setCustomEffectResolver(blendMode: number, resolver: Nullable<() => Nullable<Effect>>): void {
+        if (!resolver) {
+            if (this._customEffectResolvers) {
+                delete this._customEffectResolvers[blendMode];
+            }
+            this._clearResolvedCustomWrappers(blendMode);
+            return;
+        }
+        if (!this._customEffectResolvers) {
+            this._customEffectResolvers = {};
+        }
+        this._customEffectResolvers[blendMode] = resolver;
+    }
+
+    private _isMultiviewTarget(): boolean {
+        if (!this._scene) {
+            return false;
+        }
+        const currentRT = this._engine._currentRenderTarget;
+        if (currentRT) {
+            return !!(currentRT.texture?.isMultiview || (currentRT as { _colorTextureArray?: unknown })._colorTextureArray);
+        }
+        if (this._scene._isInIntermediateRendering()) {
+            return false;
+        }
+        const outputRT = this._scene.activeCamera?.outputRenderTarget;
+        if (!outputRT || outputRT.getViewCount() <= 1) {
+            return false;
+        }
+        if (
+            this._engine._features.supportRenderPasses &&
+            this._engine.currentRenderPassId !== Constants.RENDERPASS_MAIN &&
+            this._engine.currentRenderPassId !== outputRT.renderPassId
+        ) {
+            return false;
+        }
+        return true;
     }
 
     /** @internal */
@@ -1925,7 +2006,7 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
             if (this.applyFog && this._scene.fogEnabled && this._scene.fogMode !== Constants.FOGMODE_NONE) {
                 defines.push("#define FOG");
             }
-            if (this._scene.activeCamera?.outputRenderTarget && this._scene.activeCamera.outputRenderTarget.getViewCount() > 1) {
+            if (this._isMultiviewTarget()) {
                 defines.push("#define MULTIVIEW");
             }
         }
@@ -2009,6 +2090,39 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
      * @internal
      */
     private _getWrapper(blendMode: number): DrawWrapper {
+        const customResolver = this._customEffectResolvers?.[blendMode] ?? this._customEffectResolvers?.[0];
+        if (customResolver) {
+            const resolvedEffect = customResolver();
+            if (resolvedEffect) {
+                const targetSlot = this._customEffectResolvers?.[blendMode] ? blendMode : 0;
+                const existingWrapper = this._customWrappers[targetSlot];
+                if (existingWrapper && existingWrapper.effect === resolvedEffect) {
+                    return existingWrapper;
+                }
+                if (!this._resolvedCustomWrappers) {
+                    this._resolvedCustomWrappers = {};
+                }
+                let wrappersForSlot = this._resolvedCustomWrappers[targetSlot];
+                if (!wrappersForSlot) {
+                    wrappersForSlot = this._resolvedCustomWrappers[targetSlot] = new Map<Effect, DrawWrapper>();
+                    if (existingWrapper?.effect) {
+                        wrappersForSlot.set(existingWrapper.effect, existingWrapper);
+                    }
+                }
+                let resolvedWrapper = wrappersForSlot.get(resolvedEffect);
+                if (!resolvedWrapper) {
+                    resolvedWrapper = new DrawWrapper(this._engine);
+                    resolvedWrapper.effect = resolvedEffect;
+                    if (resolvedWrapper.drawContext) {
+                        resolvedWrapper.drawContext.useInstancing = this._useInstancing;
+                    }
+                    wrappersForSlot.set(resolvedEffect, resolvedWrapper);
+                }
+                this._customWrappers[targetSlot] = resolvedWrapper;
+                return resolvedWrapper;
+            }
+        }
+
         const customWrapper = this._getCustomDrawWrapper(blendMode);
 
         if (customWrapper?.effect) {
@@ -2361,9 +2475,14 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
 
         if (this._isBillboardBased && this._scene) {
             const camera = this._scene.activeCamera!;
-            if (isMultiview && camera._rigCameras.length >= 2) {
-                effect.setVector3("eyePosition", camera._rigCameras[0].globalPosition);
-                effect.setVector3("eyePositionR", camera._rigCameras[1].globalPosition);
+            if (isMultiview) {
+                if (camera._rigCameras.length >= 2) {
+                    effect.setVector3("eyePosition", camera._rigCameras[0].globalPosition);
+                    effect.setVector3("eyePositionR", camera._rigCameras[1].globalPosition);
+                } else {
+                    effect.setVector3("eyePosition", camera.globalPosition);
+                    effect.setVector3("eyePositionR", camera.globalPosition);
+                }
             } else {
                 effect.setVector3("eyePosition", camera.globalPosition);
             }
@@ -2505,6 +2624,8 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
      * @param disposeEndSubEmitters defines if the end type sub-emitters must be disposed as well (false by default)
      */
     public dispose(disposeTexture = true, disposeAttachedSubEmitters = false, disposeEndSubEmitters = false): void {
+        this._customEffectResolvers = null;
+        this._clearResolvedCustomWrappers();
         this._engine._onReleaseRenderPassObservable?.remove(this._renderPassObserver);
         this._renderPassObserver = null;
         this.resetDrawCache();
