@@ -133,28 +133,13 @@ export abstract class Light extends Node implements ISortableLight {
     @serialize()
     public falloffType = Light.FALLOFF_DEFAULT;
 
-    private _intensity = 1.0;
     /**
      * Strength of the light.
      * Note: By default it is define in the framework own unit.
      * Note: In PBR materials the intensityMode can be use to chose what unit the intensity is defined in.
      */
     @serialize()
-    public get intensity(): number {
-        return this._intensity;
-    }
-    /**
-     * Strength of the light.
-     * Note: By default it is define in the framework own unit.
-     * Note: In PBR materials the intensityMode can be use to chose what unit the intensity is defined in.
-     */
-    public set intensity(value: number) {
-        if (value !== this._intensity) {
-            // The next bind writes the new intensity, even within the render that last bound the light.
-            this._renderId = -1;
-        }
-        this._intensity = value;
-    }
+    public intensity = 1.0;
 
     private _range = Number.MAX_VALUE;
     /** @internal */
@@ -393,6 +378,9 @@ export abstract class Light extends Node implements ISortableLight {
 
     private _lastUseSpecular: boolean;
 
+    // The intensity the light data was last written with: intensity is a plain field, so its changes are found when the light is bound.
+    private _lastIntensity: number;
+
     /**
      * Used internally by ClusteredLight to sort lights
      * @internal
@@ -464,9 +452,11 @@ export abstract class Light extends Node implements ISortableLight {
 
         this._uniformBuffer.bindToEffect(effect, "Light" + iAsString);
 
-        if (this._renderId !== scene.getRenderId() || this._lastUseSpecular !== useSpecular || !this._uniformBuffer.useUbo) {
+        // The data is written again when the intensity changes, even within the render that last bound the light.
+        if (this._renderId !== scene.getRenderId() || this._lastUseSpecular !== useSpecular || this._lastIntensity !== this.intensity || !this._uniformBuffer.useUbo) {
             this._renderId = scene.getRenderId();
             this._lastUseSpecular = useSpecular;
+            this._lastIntensity = this.intensity;
 
             const scaledIntensity = this.getScaledIntensity();
 

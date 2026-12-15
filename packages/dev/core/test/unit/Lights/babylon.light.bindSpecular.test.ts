@@ -164,12 +164,40 @@ describe("Light uniform buffer updates", () => {
         draw(1);
         expect(transferToEffect).toHaveBeenCalledTimes(2);
         expect(lastUploaded("vLightDiffuse")).toEqual([2, 2, 2, Number.MAX_VALUE]);
-        // Setting the same intensity again keeps the data of the render.
+        // Setting the same intensity again, or another one and back before the next draw, keeps the data of the render.
         light.intensity = 2;
         draw(0);
+        light.intensity = 3;
+        light.intensity = 2;
         draw(1);
         expect(bindLight).toHaveBeenCalledTimes(4);
         expect(transferToEffect).toHaveBeenCalledTimes(2);
+        // Back to the intensity of the first draw, which the data no longer holds.
+        light.intensity = 1;
+        draw(0);
+        expect(transferToEffect).toHaveBeenCalledTimes(3);
+        expect(lastUploaded("vLightDiffuse")).toEqual([1, 1, 1, Number.MAX_VALUE]);
+        // The next render writes the data once, with the intensity set before it.
+        scene.incrementRenderId();
+        light.intensity = 4;
+        draw(1);
+        draw(0);
+        expect(bindLight).toHaveBeenCalledTimes(7);
+        expect(transferToEffect).toHaveBeenCalledTimes(4);
+        expect(lastUploaded("vLightDiffuse")).toEqual([4, 4, 4, Number.MAX_VALUE]);
+    });
+
+    // A subclass can give intensity its own initial value (an accessor in Light would make this TS2610).
+    class BrightPointLight extends PointLight {
+        public override intensity = 2;
+    }
+
+    it("keeps intensity a field of the light, which a subclass can override", () => {
+        expect(Object.keys(hemisphericLight())).toContain("intensity");
+        const { light, lastUploaded } = createLight(true, new BrightPointLight("bright", new Vector3(0, 1, 0), scene));
+        expect(Object.keys(light)).toContain("intensity");
+        light._bindLight(0, scene, effect, true);
+        expect(lastUploaded("vLightDiffuse")).toEqual([2, 2, 2, Number.MAX_VALUE]);
     });
 
     const lightChanges: [string, string, (light: Light) => void, (light: Light) => number[]][] = [
