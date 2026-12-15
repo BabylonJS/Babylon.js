@@ -1135,7 +1135,7 @@ export class ObjectRenderer {
 
                         this.enableBoundingBoxRendering && boundingBoxRenderer && boundingBoxRenderer._preActiveMesh(mesh);
 
-                        if (mesh._activate(sceneRenderId, true) && mesh.subMeshes.length) {
+                        if (mesh._activate(sceneRenderId, true, meshToRender !== mesh ? meshToRender : undefined) && mesh.subMeshes.length) {
                             if (!mesh.isAnInstance) {
                                 meshToRender._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = false;
                             } else {
