@@ -689,7 +689,11 @@ export class WebXRLayers extends WebXRAbstractFeature {
         this._validateLayerCount(this._renderStateLayerCount + 1);
 
         const projLayer = this._xrWebGLBinding.createProjectionLayer(extendedParams);
-        const layer = new WebXRProjectionLayerWrapper(projLayer, multiview, this._xrWebGLBinding);
+        const effectiveMultiview = multiview && !(typeof projLayer.textureArrayLength === "number" && projLayer.textureArrayLength < 2);
+        if (!this._projectionLayerInitialized && !effectiveMultiview) {
+            this._isMultiviewEnabled = false;
+        }
+        const layer = new WebXRProjectionLayerWrapper(projLayer, effectiveMultiview, this._xrWebGLBinding, extendedParams.textureType === "texture-array");
         this._ownedLayers.add(layer);
         // The projection layer of an attach is not returned to anyone: if the session rejects it, release it now.
         this._addXRSessionLayer(layer, !this._projectionLayerInitialized);

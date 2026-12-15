@@ -2,11 +2,19 @@
  * @vitest-environment happy-dom
  */
 
-import { NullEngine } from "core/Engines";
+import "core/Engines/Extensions/engine.multiview";
+import { Engine, NullEngine } from "core/Engines";
+import { ThinEngine } from "core/Engines/thinEngine";
+import { WebGLHardwareTexture } from "core/Engines/WebGL/webGLHardwareTexture";
+import { WebGLRenderTargetWrapper } from "core/Engines/WebGL/webGLRenderTargetWrapper";
+import { PrepareDefinesForMultiview } from "core/Materials/materialHelper.functions";
+import { MaterialDefines } from "core/Materials/materialDefines";
 import { Scene } from "core/scene";
 import { WebXRCamera } from "core/XR/webXRCamera";
+import { WebXRLayers } from "core/XR/features/WebXRLayers.pure";
 import { WebXRTrackingState } from "core/XR/webXRTypes";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
+import { type Nullable } from "core/types";
 import { Vector3, Quaternion, Matrix } from "core/Maths/math.vector";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Camera } from "core/Cameras/camera";
@@ -365,16 +373,309 @@ describe("WebXRCamera", () => {
                 expect(converted.m[k]).toBeCloseTo(reference.m[k], 6);
             }
         });
+    });
 
-        it("disables multiview rendering when the XR pose only exposes a single view", () => {
-            const multiviewTarget = { _texture: { isMultiview: true } } as unknown as ReturnType<WebXRSessionManager["getRenderTargetTextureForView"]>;
-            vi.spyOn(sessionManager, "getRenderTargetTextureForView").mockReturnValue(multiviewTarget);
+    describe("multiview projection layer mono / one-view pose fallback", () => {
+        const testGlobals = globalThis as typeof globalThis & { XRWebGLBinding?: unknown };
+        let savedXRWebGLBinding: unknown;
 
-            driveViewUpdate(buildXRProjection(true));
+        beforeEach(() => {
+            savedXRWebGLBinding = testGlobals.XRWebGLBinding;
+        });
 
-            expect((xrCamera as any)._renderingMultiview).toBe(false);
-            expect(xrCamera.rigCameras[0].outputRenderTarget).toBe(multiviewTarget);
-            expect(xrCamera.outputRenderTarget).toBeNull();
+        afterEach(() => {
+            if (savedXRWebGLBinding === undefined) {
+                delete testGlobals.XRWebGLBinding;
+            } else {
+                testGlobals.XRWebGLBinding = savedXRWebGLBinding;
+            }
+            vi.restoreAllMocks();
+        });
+
+        function setupWebGLMultiviewXRSession(textureArrayLength: number) {
+            const multiviewExt = {
+                framebufferTextureMultiviewOVR: vi.fn(),
+                framebufferTextureMultisampleMultiviewOVR: vi.fn(),
+            };
+            const gl = {
+                FRAMEBUFFER: 0x8d40,
+                DRAW_FRAMEBUFFER: 0x8ca9,
+                COLOR_ATTACHMENT0: 0x8ce0,
+                DEPTH_ATTACHMENT: 0x8d00,
+                DEPTH_STENCIL_ATTACHMENT: 0x821a,
+                TEXTURE_2D: 0x0de1,
+                TEXTURE_2D_ARRAY: 0x8c1a,
+                RGBA8: 0x8058,
+                DEPTH24_STENCIL8: 0x88f0,
+                bindFramebuffer: vi.fn(),
+                createFramebuffer: vi.fn(() => ({ name: "shellFb" }) as WebGLFramebuffer),
+                deleteFramebuffer: vi.fn(),
+                createTexture: vi.fn(() => ({ name: "shellTex" }) as WebGLTexture),
+                deleteTexture: vi.fn(),
+                bindTexture: vi.fn(),
+                texStorage3D: vi.fn(),
+                framebufferTexture2D: vi.fn(),
+                framebufferTextureLayer: vi.fn(),
+                viewport: vi.fn(),
+            };
+
+            const mvEngine = new NullEngine({
+                renderHeight: 256,
+                renderWidth: 256,
+                textureSize: 256,
+                deterministicLockstep: false,
+                lockstepMaxSteps: 1,
+                enableMultiview: true,
+            });
+            mvEngine._webGLVersion = 2.0;
+            (mvEngine as any)._gl = gl;
+            mvEngine.getCaps().multiview = multiviewExt;
+            mvEngine.getCaps().oculusMultiview = null;
+            mvEngine.getCaps().maxSamples = 1;
+            vi.spyOn(mvEngine, "_releaseTexture").mockImplementation((texture) => (texture._hardwareTexture as Nullable<WebGLHardwareTexture>)?.release());
+            vi.spyOn(mvEngine, "_createHardwareRenderTargetWrapper").mockImplementation(
+                (multi, cube, size) => new WebGLRenderTargetWrapper(multi, cube, size, mvEngine, gl as unknown as WebGLRenderingContext)
+            );
+            // Exercise the real ThinEngine/Engine WebGL framebuffer binding paths.
+            (mvEngine as any).bindFramebuffer = ThinEngine.prototype.bindFramebuffer.bind(mvEngine);
+            (mvEngine as any).createMultiviewRenderTargetTexture = Engine.prototype.createMultiviewRenderTargetTexture.bind(mvEngine);
+            (mvEngine as any).bindMultiviewFramebuffer = Engine.prototype.bindMultiviewFramebuffer.bind(mvEngine);
+            (mvEngine as any)._bindUnboundFramebuffer = vi.fn((fb: Nullable<WebGLFramebuffer>) => {
+                (mvEngine as any)._currentFramebuffer = fb;
+                gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+            });
+            (mvEngine as any)._viewport = vi.fn();
+
+            const mvScene = new Scene(mvEngine);
+            const mvSessionManager = new WebXRSessionManager(mvScene);
+            vi.spyOn(mvSessionManager, "isNative", "get").mockReturnValue(false);
+            const mvCamera = new WebXRCamera("mvXRCamera", mvScene, mvSessionManager);
+
+            let currentSubImage: any = null;
+            const projLayer = {
+                textureWidth: 1170,
+                textureHeight: 2532,
+                textureArrayLength,
+                destroy: vi.fn(),
+            } as unknown as XRProjectionLayer;
+            const createProjectionLayer = vi.fn(() => projLayer);
+            const getViewSubImage = vi.fn(() => currentSubImage);
+            const bindingCtor = vi.fn(function (this: any) {
+                this.createProjectionLayer = createProjectionLayer;
+                this.getViewSubImage = getViewSubImage;
+            });
+            bindingCtor.prototype.createProjectionLayer = createProjectionLayer;
+            testGlobals.XRWebGLBinding = bindingCtor;
+
+            const renderState: any = { depthNear: 0.1, depthFar: 1000 };
+            mvSessionManager.session = Object.assign(new EventTarget(), {
+                enabledFeatures: ["layers"],
+                renderState,
+                updateRenderState: vi.fn((state: any) => Object.assign(renderState, state)),
+                end: vi.fn(),
+            }) as unknown as XRSession;
+            mvSessionManager.inXRSession = true;
+            mvSessionManager.referenceSpace = { name: "ref" } as unknown as XRReferenceSpace;
+            mvSessionManager.baseReferenceSpace = mvSessionManager.referenceSpace;
+            mvSessionManager.viewerReferenceSpace = { name: "viewer" } as unknown as XRReferenceSpace;
+
+            const layersFeature = new WebXRLayers(mvSessionManager, { preferMultiviewOnInit: true });
+            expect(layersFeature.attach()).toBe(true);
+            expect(createProjectionLayer).toHaveBeenCalledWith(expect.objectContaining({ textureType: "texture-array" }));
+
+            const buildView = (eye: XREye): XRView =>
+                ({
+                    eye,
+                    projectionMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -0.2, 0]),
+                    transform: {
+                        position: { x: 0, y: 0, z: 0, w: 1 },
+                        orientation: { x: 0, y: 0, z: 0, w: 1 },
+                    },
+                }) as unknown as XRView;
+
+            const driveFrame = (views: XRView[], subImage: any) => {
+                currentSubImage = subImage;
+                const frame = {
+                    getViewerPose: () => ({
+                        transform: {
+                            position: { x: 0, y: 0, z: 0, w: 1 },
+                            orientation: { x: 0, y: 0, z: 0, w: 1 },
+                        },
+                        views,
+                    }),
+                } as unknown as XRFrame;
+                mvSessionManager.currentFrame = frame;
+                mvSessionManager.onXRFrameObservable.notifyObservers(frame);
+            };
+
+            return {
+                gl,
+                multiviewExt,
+                mvEngine,
+                mvScene,
+                mvSessionManager,
+                mvCamera,
+                layersFeature,
+                buildView,
+                driveFrame,
+                dispose: () => {
+                    layersFeature.dispose();
+                    mvSessionManager.dispose();
+                    mvScene.dispose();
+                    mvEngine.dispose();
+                },
+            };
+        }
+
+        it("returns a single-view texture-array target with mono shaders and framebufferTextureLayer for a mono 1-layer WebGL projection layer", () => {
+            const harness = setupWebGLMultiviewXRSession(1);
+            try {
+                // Mono session: projection layer reports textureArrayLength = 1, so base layer is not multiview.
+                expect((harness.mvSessionManager._getBaseLayerWrapper() as any).isMultiview).toBe(false);
+
+                const xrColor0 = { name: "monoColorArray0" } as WebGLTexture;
+                const xrDepth0 = { name: "monoDepthArray0" } as WebGLTexture;
+                const subImage = {
+                    colorTexture: xrColor0,
+                    depthStencilTexture: xrDepth0,
+                    imageIndex: 0,
+                    colorTextureWidth: 1170,
+                    colorTextureHeight: 2532,
+                    viewport: { x: 0, y: 0, width: 1170, height: 2532 },
+                };
+
+                harness.driveFrame([harness.buildView("none")], subImage);
+
+                expect((harness.mvCamera as any)._renderingMultiview).toBe(false);
+                expect(harness.mvCamera.outputRenderTarget).toBeNull();
+                const target = harness.mvCamera.rigCameras[0].outputRenderTarget!;
+                expect(target).not.toBeNull();
+                expect(target.getViewCount()).toBe(1);
+                expect(target._texture!.isMultiview).toBe(false);
+                expect(target.renderTarget!.is2DArray).toBe(true);
+
+                // Shader mode agrees: MULTIVIEW define stays false for the lone rig camera.
+                const defines = new MaterialDefines();
+                harness.mvScene._activeCamera = harness.mvCamera.rigCameras[0];
+                PrepareDefinesForMultiview(harness.mvScene, defines);
+                expect(defines.MULTIVIEW).toBe(false);
+
+                // Transform update succeeds cleanly in mono mode without accessing rigCameras[1].
+                expect(() => harness.mvScene.updateTransformMatrix()).not.toThrow();
+
+                // Framebuffer binding attaches slice 0 via framebufferTextureLayer (never multiview, never TEXTURE_2D).
+                harness.gl.framebufferTextureLayer.mockClear();
+                harness.gl.framebufferTexture2D.mockClear();
+                target._bindFrameBuffer();
+                expect(harness.multiviewExt.framebufferTextureMultiviewOVR).not.toHaveBeenCalled();
+                expect(harness.multiviewExt.framebufferTextureMultisampleMultiviewOVR).not.toHaveBeenCalled();
+                expect(harness.gl.framebufferTexture2D).not.toHaveBeenCalled();
+                expect(harness.gl.framebufferTextureLayer).toHaveBeenCalledWith(harness.gl.FRAMEBUFFER, harness.gl.COLOR_ATTACHMENT0, xrColor0, 0, 0);
+                expect(harness.gl.framebufferTextureLayer).toHaveBeenCalledWith(harness.gl.FRAMEBUFFER, harness.gl.DEPTH_ATTACHMENT, xrDepth0, 0, 0);
+
+                // Swapchain rotation reuses the target and re-attaches via framebufferTextureLayer without deleting XR textures.
+                const xrColor1 = { name: "monoColorArray1" } as WebGLTexture;
+                const xrDepth1 = { name: "monoDepthArray1" } as WebGLTexture;
+                harness.gl.framebufferTextureLayer.mockClear();
+                harness.driveFrame([harness.buildView("none")], { ...subImage, colorTexture: xrColor1, depthStencilTexture: xrDepth1 });
+                expect(harness.mvCamera.rigCameras[0].outputRenderTarget).toBe(target);
+                expect(harness.gl.framebufferTextureLayer).toHaveBeenCalledWith(harness.gl.FRAMEBUFFER, harness.gl.COLOR_ATTACHMENT0, xrColor1, 0, 0);
+                expect(harness.gl.framebufferTexture2D).not.toHaveBeenCalled();
+
+                harness.dispose();
+                const deleted = harness.gl.deleteTexture.mock.calls.map((c) => c[0]);
+                expect(deleted).not.toContain(xrColor0);
+                expect(deleted).not.toContain(xrDepth0);
+                expect(deleted).not.toContain(xrColor1);
+                expect(deleted).not.toContain(xrDepth1);
+            } finally {
+                if (!harness.mvEngine.isDisposed) {
+                    harness.dispose();
+                }
+            }
+        });
+
+        it("switches a 2-layer multiview WebGL projection layer cleanly between 1-view single-view and 2-view multiview poses", () => {
+            const harness = setupWebGLMultiviewXRSession(2);
+            try {
+                expect((harness.mvSessionManager._getBaseLayerWrapper() as any).isMultiview).toBe(true);
+
+                const xrColor = { name: "stereoColorArray" } as WebGLTexture;
+                const xrDepth = { name: "stereoDepthArray" } as WebGLTexture;
+                const subImage = {
+                    colorTexture: xrColor,
+                    depthStencilTexture: xrDepth,
+                    imageIndex: 0,
+                    colorTextureWidth: 1170,
+                    colorTextureHeight: 2532,
+                    viewport: { x: 0, y: 0, width: 1170, height: 2532 },
+                };
+
+                // Frame 1: one-view pose (even with eye === "left") gets a genuinely single-view target.
+                harness.driveFrame([harness.buildView("left")], subImage);
+                expect((harness.mvCamera as any)._renderingMultiview).toBe(false);
+                expect(harness.mvCamera.outputRenderTarget).toBeNull();
+                const singleTarget = harness.mvCamera.rigCameras[0].outputRenderTarget!;
+                expect(singleTarget.getViewCount()).toBe(1);
+                expect(singleTarget._texture!.isMultiview).toBe(false);
+
+                const defines = new MaterialDefines();
+                harness.mvScene._activeCamera = harness.mvCamera.rigCameras[0];
+                PrepareDefinesForMultiview(harness.mvScene, defines);
+                expect(defines.MULTIVIEW).toBe(false);
+
+                harness.gl.framebufferTextureLayer.mockClear();
+                singleTarget._bindFrameBuffer();
+                expect(harness.multiviewExt.framebufferTextureMultiviewOVR).not.toHaveBeenCalled();
+                expect(harness.gl.framebufferTextureLayer).toHaveBeenCalledWith(harness.gl.FRAMEBUFFER, harness.gl.COLOR_ATTACHMENT0, xrColor, 0, 0);
+                expect(harness.gl.framebufferTextureLayer).toHaveBeenCalledWith(harness.gl.FRAMEBUFFER, harness.gl.DEPTH_ATTACHMENT, xrDepth, 0, 0);
+
+                // Frame 2: two-view stereo pose upgrades to a real 2-view MultiviewRenderTarget.
+                harness.driveFrame([harness.buildView("left"), harness.buildView("right")], subImage);
+                expect((harness.mvCamera as any)._renderingMultiview).toBe(true);
+                const stereoTarget = harness.mvCamera.outputRenderTarget!;
+                expect(stereoTarget).not.toBeNull();
+                expect(stereoTarget.getViewCount()).toBe(2);
+                expect(stereoTarget._texture!.isMultiview).toBe(true);
+                expect(harness.mvCamera.rigCameras[0].outputRenderTarget).toBeNull();
+
+                harness.mvScene._activeCamera = harness.mvCamera;
+                PrepareDefinesForMultiview(harness.mvScene, defines);
+                expect(defines.MULTIVIEW).toBe(true);
+
+                stereoTarget._bindFrameBuffer();
+                expect(harness.multiviewExt.framebufferTextureMultiviewOVR).toHaveBeenCalledWith(harness.gl.DRAW_FRAMEBUFFER, harness.gl.COLOR_ATTACHMENT0, xrColor, 0, 0, 2);
+                expect(harness.multiviewExt.framebufferTextureMultiviewOVR).toHaveBeenCalledWith(
+                    harness.gl.DRAW_FRAMEBUFFER,
+                    harness.gl.DEPTH_STENCIL_ATTACHMENT,
+                    xrDepth,
+                    0,
+                    0,
+                    2
+                );
+
+                // Frame 3: returning to a 1-view pose clears parent outputRenderTarget and binds slice imageIndex = 1 via single-view attachment.
+                harness.multiviewExt.framebufferTextureMultiviewOVR.mockClear();
+                harness.gl.framebufferTextureLayer.mockClear();
+                harness.driveFrame([harness.buildView("left")], { ...subImage, imageIndex: 1 });
+                expect((harness.mvCamera as any)._renderingMultiview).toBe(false);
+                expect(harness.mvCamera.outputRenderTarget).toBeNull();
+                const singleTargetSlice1 = harness.mvCamera.rigCameras[0].outputRenderTarget!;
+                expect(singleTargetSlice1.getViewCount()).toBe(1);
+                expect(singleTargetSlice1._texture!.isMultiview).toBe(false);
+
+                harness.mvScene._activeCamera = harness.mvCamera.rigCameras[0];
+                PrepareDefinesForMultiview(harness.mvScene, defines);
+                expect(defines.MULTIVIEW).toBe(false);
+
+                harness.gl.framebufferTextureLayer.mockClear();
+                singleTargetSlice1._bindFrameBuffer();
+                expect(harness.multiviewExt.framebufferTextureMultiviewOVR).not.toHaveBeenCalled();
+                expect(harness.gl.framebufferTextureLayer).toHaveBeenCalledWith(harness.gl.FRAMEBUFFER, harness.gl.COLOR_ATTACHMENT0, xrColor, 0, 1);
+                expect(harness.gl.framebufferTextureLayer).toHaveBeenCalledWith(harness.gl.FRAMEBUFFER, harness.gl.DEPTH_ATTACHMENT, xrDepth, 0, 1);
+            } finally {
+                harness.dispose();
+            }
         });
     });
 });

@@ -62,25 +62,17 @@ export class WebXRWebGPUCompositionLayerRenderTargetTextureProvider<
     }
 
     protected _getRenderTargetForSubImage(subImage: XRGPUSubImage, eye: XREye = "none") {
-        const colorTexture = subImage.colorTexture;
-        const layerCount = colorTexture.depthOrArrayLayers;
-        // Mono XR sessions (e.g. handheld ARKit/ARCore on multiview-capable GPUs) provide 1-layer
-        // textures and eye === "none" even when the layer requested multiview on init.
-        const isMultiview = this.layerWrapper.isMultiview && eye !== "none" && (layerCount === undefined || layerCount >= 2);
         const lastSubImage = this._lastSubImages.get(eye);
-        const eyeIndex = isMultiview ? 0 : eye == "right" ? 1 : 0;
+        const eyeIndex = eye == "right" ? 1 : 0;
 
+        const colorTexture = subImage.colorTexture;
         const colorTextureWidth = colorTexture.width;
         const colorTextureHeight = colorTexture.height;
 
         const depthStencilTexture = subImage.depthStencilTexture ?? null;
 
         const existingRenderTarget = this._renderTargetTexturesByEye[eyeIndex];
-        const sizeChanged =
-            !existingRenderTarget ||
-            Boolean(existingRenderTarget.getInternalTexture()?.isMultiview) !== isMultiview ||
-            lastSubImage?.colorTexture.width !== colorTextureWidth ||
-            lastSubImage?.colorTexture.height !== colorTextureHeight;
+        const sizeChanged = !existingRenderTarget || lastSubImage?.colorTexture.width !== colorTextureWidth || lastSubImage?.colorTexture.height !== colorTextureHeight;
 
         if (sizeChanged) {
             if (existingRenderTarget) {
@@ -95,7 +87,7 @@ export class WebXRWebGPUCompositionLayerRenderTargetTextureProvider<
                 colorTexture,
                 depthStencilTexture,
                 this._depthStencilFormat,
-                isMultiview
+                this.layerWrapper.isMultiview
             );
 
             this._framebufferDimensions = {

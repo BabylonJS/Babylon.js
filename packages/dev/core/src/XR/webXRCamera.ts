@@ -292,6 +292,7 @@ export class WebXRCamera extends FreeCamera {
 
         // Update camera rigs
         const views = pose.views;
+        this._xrSessionManager._setCurrentFrameViewCount?.(this._xrSessionManager.currentFrame, views.length);
         // The frame's active near plane, read from the render state at most once per update (it only changes between frames)
         let activeNear: number | undefined;
         if (this.rigCameras.length !== views.length) {
@@ -370,15 +371,20 @@ export class WebXRCamera extends FreeCamera {
             }
 
             const renderTargetTexture = this._xrSessionManager.getRenderTargetTextureForView(view);
-            this._renderingMultiview = views.length >= 2 && (renderTargetTexture?._texture?.isMultiview || false);
+            const wasRenderingMultiview = this._renderingMultiview;
+            this._renderingMultiview = renderTargetTexture?._texture?.isMultiview || false;
             if (this._renderingMultiview) {
                 // For multiview, the render target texture is the same per-view (just the slice index is different),
                 // so we only need to set the output render target once for the rig parent.
+                currentRig.outputRenderTarget = null;
                 if (i == 0) {
                     this._xrSessionManager.trySetViewportForView(this.viewport, view);
                     this.outputRenderTarget = renderTargetTexture;
                 }
             } else {
+                if (wasRenderingMultiview) {
+                    this.outputRenderTarget = null;
+                }
                 // Update viewport
                 this._xrSessionManager.trySetViewportForView(currentRig.viewport, view);
 
