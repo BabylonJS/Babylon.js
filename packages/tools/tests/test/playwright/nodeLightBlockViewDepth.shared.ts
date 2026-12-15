@@ -24,7 +24,7 @@ type LightBlockResult = {
     samplers: string[];
     /** Whether the view input of the block is connected */
     viewConnected: boolean;
-    /** The green channel at the center of the plane (the clear color has no green) */
+    /** The green channel at the center of the plane */
     green: number;
     gpuErrors: string[];
 };
@@ -56,7 +56,9 @@ const renderAsync = async (page: Page, engineName: "webgl2" | "webgpu", lightBlo
 
             const scene = new B.Scene(engine);
             scene.useRightHandedSystem = useRightHandedSystem;
-            scene.clearColor = new B.Color4(0, 0, 1, 1);
+            // A green that neither the lit nor the dark plane has (the same in RGBA and BGRA readbacks), so that the plane must cover the
+            // center of the canvas
+            scene.clearColor = new B.Color4(0.25, 0.75, 0.25, 1);
             // In front of the plane, which faces -z, in both handednesses
             const camera = new B.FreeCamera("camera", new B.Vector3(0, 0, -4), scene);
             camera.setTarget(B.Vector3.Zero());
@@ -76,6 +78,14 @@ const renderAsync = async (page: Page, engineName: "webgl2" | "webgpu", lightBlo
             const nearZ = nearLight ? -0.3 : -3;
             const point = assign === "point" ? createLight(nearZ) : null;
             const container = assign === "point" ? null : new B.ClusteredLightContainer("clustered lights", [createLight(nearZ), createLight(-3)], scene);
+            if (assign !== "none") {
+                // A light of the scene that the block must not light with: as close to the plane as the near light, it would add to the
+                // green of the plane what the near light gives it
+                const unassigned = new B.PointLight("unassigned", new B.Vector3(0, 0, -0.3), scene);
+                unassigned.range = 0.6;
+                unassigned.diffuse = new B.Color3(0, 1, 0);
+                unassigned.specular = new B.Color3(0, 0, 0);
+            }
             if (container && !container.isSupported) {
                 return { supported: false, defines: "", samplers: [], viewConnected: false, green: 0, gpuErrors };
             }
@@ -198,7 +208,8 @@ export const testNodeLightBlockViewDepth = (engineName: "webgl2" | "webgpu") => 
                     expect(result.samplers).toContain("tileMaskTexture0");
                 }
             }
-            // The near light lights the plane with half its color, and nothing else does (the clear color has no green)
+            // The near light lights the plane with half its color, and nothing else does: neither another light of the scene, nor the
+            // clear color (green 191), which an undrawn plane would leave
             if (lightBlockCase.nearLight) {
                 expect(Math.abs(result.green - 128)).toBeLessThanOrEqual(4);
             } else {
