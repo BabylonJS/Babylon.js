@@ -43,6 +43,9 @@ describe("WebXRLayers lifecycle", () => {
     let saved: Record<string, unknown>;
 
     beforeEach(() => {
+        // flush() runs the timers Babylon defers work to (deferred observer removal, TimingTools.SetImmediate) without
+        // waiting for the clock: a real setTimeout(0) takes a millisecond, and the cases below flush about 28,000 times.
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
         RegisterWebXRLayers();
         engine = new NullEngine({ renderHeight: 256, renderWidth: 256, textureSize: 256, deterministicLockstep: false, lockstepMaxSteps: 1 });
         scene = new Scene(engine);
@@ -68,9 +71,10 @@ describe("WebXRLayers lifecycle", () => {
         vi.restoreAllMocks();
         scene.dispose();
         engine.dispose();
+        vi.useRealTimers();
     });
 
-    const flush = async () => await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const flush = async () => await vi.advanceTimersByTimeAsync(1);
 
     // reportsLayers: whether `session.renderState` names the layers the runtime composes. The harness's own `renderState`
     // always holds them.

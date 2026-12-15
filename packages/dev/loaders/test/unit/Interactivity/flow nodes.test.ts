@@ -77,6 +77,13 @@ describe("Flow Nodes", () => {
         vi.useRealTimers();
     });
 
+    // Drives the render loop with fake timers, so that a test waits for its delays without waiting for the clock.
+    function useFakeRenderLoop() {
+        clearInterval(renderInterval);
+        vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+        renderInterval = setInterval(() => scene.render(), 16);
+    }
+
     test("flow/sequence with proper IDs", async () => {
         await generateSimpleNodeGraph(
             [{ op: "flow/sequence" }, { op: "flow/log", extension: "BABYLON" }],
@@ -548,6 +555,7 @@ describe("Flow Nodes", () => {
 
     // flow/setDelay
     test("flow/setDelay with predefined delay", async () => {
+        useFakeRenderLoop();
         const duration = 1; // in seconds
         await generateSimpleNodeGraph(
             [{ op: "flow/setDelay" }, { op: "flow/log", extension: "BABYLON" }],
@@ -582,7 +590,7 @@ describe("Flow Nodes", () => {
 
         expect(log).not.toHaveBeenCalled();
         // wait for the delay to pass
-        await new Promise((resolve) => setTimeout(resolve, duration * 1000 + 100));
+        await vi.advanceTimersByTimeAsync(duration * 1000 + 100);
         expect(log).toHaveBeenCalledTimes(1);
         expect(log).toHaveBeenCalledWith({ value: 0 });
     });
@@ -639,6 +647,7 @@ describe("Flow Nodes", () => {
 
     //flow/setDelay canceled after activation
     test("flow/setDelay canceled after activation", async () => {
+        useFakeRenderLoop();
         const duration = 1; // in seconds
         // sequence triggers two delays - the 2nd cancels the first
         await generateSimpleNodeGraph(
@@ -701,7 +710,7 @@ describe("Flow Nodes", () => {
         );
 
         expect(log).not.toHaveBeenCalled();
-        await new Promise((resolve) => setTimeout(resolve, duration * 1000 + 100));
+        await vi.advanceTimersByTimeAsync(duration * 1000 + 100);
         expect(log).not.toHaveBeenCalled();
     });
 
@@ -762,6 +771,7 @@ describe("Flow Nodes", () => {
     });
 
     test("variable/interpolate with float", async () => {
+        useFakeRenderLoop();
         // linear interpolation from 1 to 5 in 1 second
         await generateSimpleNodeGraph(
             [{ op: "variable/interpolate" }, { op: "flow/log", extension: "BABYLON" }, { op: "event/onTick" }, { op: "variable/get" }],
@@ -827,7 +837,7 @@ describe("Flow Nodes", () => {
         );
 
         // wait 1 second
-        await new Promise((resolve) => setTimeout(resolve, 1000 + 100));
+        await vi.advanceTimersByTimeAsync(1000 + 100);
         // flatten the calls
         const logs = log.mock.calls.map((c) => c[0]);
         // expect each value to be bigger than the last one, and lower than 5
@@ -836,9 +846,7 @@ describe("Flow Nodes", () => {
     });
 
     test("variable/interpolate with float - colliding, cancel 1st", async () => {
-        clearInterval(renderInterval);
-        vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
-        renderInterval = setInterval(() => scene.render(), 16);
+        useFakeRenderLoop();
         // linear interpolation from 1 to 5 in 1 second
         await generateSimpleNodeGraph(
             [{ op: "variable/interpolate" }, { op: "flow/log", extension: "BABYLON" }, { op: "variable/get" }, { op: "flow/sequence" }, { op: "flow/setDelay" }],
@@ -958,6 +966,7 @@ describe("Flow Nodes", () => {
 
     // variable/interpolate with a vector3 and easing function
     test("variable/interpolate with vector3 and easing function", async () => {
+        useFakeRenderLoop();
         await generateSimpleNodeGraph(
             [{ op: "variable/interpolate" }, { op: "flow/log", extension: "BABYLON" }, { op: "event/onTick" }, { op: "variable/get" }],
             [
@@ -1038,7 +1047,7 @@ describe("Flow Nodes", () => {
         });
 
         // wait 1 second
-        await new Promise((resolve) => setTimeout(resolve, 1000 + 100));
+        await vi.advanceTimersByTimeAsync(1000 + 100);
         // expect the log to be called with approximately 1,1,1 (closeTo handles minor floating-point imprecision from bezier easing under load)
         expect(log).toHaveBeenCalledWith(
             expect.objectContaining({
@@ -1504,6 +1513,7 @@ describe("Flow Nodes", () => {
 
     // flow/waitAll
     test("flow/waitAll - standard", async () => {
+        useFakeRenderLoop();
         // a waitAll that will trigger the logging node 3 times
         await generateSimpleNodeGraph(
             [{ op: "flow/waitAll" }, { op: "flow/log", extension: "BABYLON" }, { op: "flow/sequence" }, { op: "flow/setDelay" }],
@@ -1606,7 +1616,7 @@ describe("Flow Nodes", () => {
         );
 
         // wait for 1 second
-        await new Promise((resolve) => setTimeout(resolve, 1000 + 100));
+        await vi.advanceTimersByTimeAsync(1000 + 100);
         const values = log.mock.calls.map((c) => c[0].value);
         // expect log to be called 3 times - after the first was triggered (2 remaining), then after the second (1 remaining), and then after the last one (0 remaining - completed.)
         expect(log).toHaveBeenCalledTimes(3);
@@ -1616,6 +1626,7 @@ describe("Flow Nodes", () => {
 
     // flow throttle
     test("flow/throttle", async () => {
+        useFakeRenderLoop();
         // a throttle that will trigger the logging node 3 times
         await generateSimpleNodeGraph(
             [{ op: "flow/throttle" }, { op: "flow/log", extension: "BABYLON" }, { op: "flow/sequence" }, { op: "flow/setDelay" }],
@@ -1768,7 +1779,7 @@ describe("Flow Nodes", () => {
         );
 
         // wait for 1 second
-        await new Promise((resolve) => setTimeout(resolve, 1000 + 100));
+        await vi.advanceTimersByTimeAsync(1000 + 100);
         const values = log.mock.calls.map((c) => c[0]);
         // expect log to be called 8 times - 5 times from the delays, and 3 executions from the throttle
         expect(log).toHaveBeenCalledTimes(8);
@@ -1787,6 +1798,7 @@ describe("Flow Nodes", () => {
 
     // flow/cancelDelay
     test("flow/cancelDelay", async () => {
+        useFakeRenderLoop();
         // a cancelDelay that will trigger the logging node 3 times
         await generateSimpleNodeGraph(
             [{ op: "flow/setDelay" }, { op: "flow/cancelDelay" }, { op: "flow/log", extension: "BABYLON" }, { op: "flow/sequence" }],
@@ -1862,7 +1874,7 @@ describe("Flow Nodes", () => {
         );
 
         // wait for 1 second + 100 ,s buffer
-        await new Promise((resolve) => setTimeout(resolve, 1000 + 100));
+        await vi.advanceTimersByTimeAsync(1000 + 100);
         // expect log to be not have been called
         expect(log).not.toHaveBeenCalled();
     });

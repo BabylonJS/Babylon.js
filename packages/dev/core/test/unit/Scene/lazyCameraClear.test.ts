@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
@@ -187,7 +187,7 @@ async function RenderFrameAsync(world: IWorld): Promise<IFrame> {
     engine.endFrame();
     // the effects compile (a reflection probe never gets ready with NullEngine)
     for (let index = 0; index < 20 && (index < 3 || !scene.isReady()); index++) {
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await vi.advanceTimersByTimeAsync(1);
         engine.beginFrame();
         scene.render();
         engine.endFrame();
@@ -453,6 +453,12 @@ function IndexOf(events: string[], pattern: RegExp): number {
 }
 
 describe("Lazy clear of a camera's target", () => {
+    // Rendering a frame flushes the timers Babylon defers work to without waiting for the clock: a real setTimeout(0)
+    // takes a millisecond, and the cases below flush about 12,000 times.
+    beforeEach(() => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    });
+
     afterEach(() => {
         for (const engine of Engines.splice(0)) {
             for (const scene of engine.scenes.slice()) {
@@ -461,6 +467,7 @@ describe("Lazy clear of a camera's target", () => {
             engine.dispose();
         }
         vi.restoreAllMocks();
+        vi.useRealTimers();
     });
 
     describe.each(Object.keys(Targets))("of a camera that renders into %s", (target) => {
