@@ -90,7 +90,7 @@ async function prepareAreaLightPageAsync(page: Page, engineName: "webgl2" | "web
     await page.waitForSelector("#babylon-canvas");
     // Check the version first: a published build without the fix would fail the checks below.
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
-    await skipOnPublishedBuildsUpToAsync(page, "9.39.0");
+    await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
     await page.evaluate(evaluateInitEngine, { engineName });
     return releaseLTC;
