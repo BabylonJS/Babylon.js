@@ -1,7 +1,7 @@
 import { Observable } from "core/Misc/observable";
 import { type IToastService } from "shared-ui-components/modularTool/services/toastService";
 
-import { type DeepReadonly, type IPlaygroundDocument, type IResolutionSnapshot } from "../contracts/document";
+import { type DeepReadonly, type IPlaygroundDocument, type IResolutionSnapshot, type RuntimeProfile } from "../contracts/document";
 import { type IExecutionSnapshot, type IRunError, type RunState } from "../contracts/runner";
 import { type IDocumentService, type IResolverService, type IRunService, type ResolveSaveSnapshot } from "../contracts/services";
 
@@ -305,7 +305,7 @@ export function MakeWorkspaceActions(
                 reportError("Could not copy the snippet link", error);
             }
         },
-        newDocumentAsync: async (discardUnsavedChanges = false) => {
+        newDocumentAsync: async (discardUnsavedChanges = false, runtime: RuntimeProfile = documentService.document.runtime) => {
             if (!actions.canChangeDocument) {
                 return;
             }
@@ -313,7 +313,7 @@ export function MakeWorkspaceActions(
                 if (actions.canStop && !(await stopBeforeReplacingAsync("New"))) {
                     return;
                 }
-                documentService.newDocument(documentService.document.runtime, { discardUnsavedChanges });
+                documentService.newDocument(runtime, { discardUnsavedChanges });
                 historyRestoreFailed = false;
                 if (documentService.origin.kind === "local") {
                     toastService.showToast("Resumed your local workspace draft.", { intent: "success" });

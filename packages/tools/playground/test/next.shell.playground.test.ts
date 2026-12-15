@@ -264,6 +264,62 @@ test.describe("Playground next workspace", () => {
         await expect(status.getByText("Not saved", { exact: true })).toBeVisible();
     });
 
+    for (const runtime of ["Babylon.js ESM", "ESM module", "Classic"]) {
+        test(`creates and runs a ${runtime} document from the New menu`, async ({ page }) => {
+            test.setTimeout(60_000);
+            await OpenWorkspaceAsync(page);
+
+            const status = page.getByRole("group", { name: "Playground status" });
+            const chooseRuntime = page.getByRole("button", { name: "Choose new document runtime" });
+            await chooseRuntime.click();
+            await page.getByRole("menuitem", { name: new RegExp(`^${runtime}`) }).click();
+            await expect(status.getByText(runtime, { exact: true })).toBeVisible();
+            await page.getByRole("button", { name: "Run", exact: true }).click();
+            await expect(page.getByTestId("playground-next-scene-pane").getByText("Running", { exact: true })).toBeVisible({ timeout: 55_000 });
+        });
+    }
+
+    test("chooses a runtime with the keyboard from the narrow overflow", async ({ page }) => {
+        await page.setViewportSize({ width: 320, height: 800 });
+        await OpenWorkspaceAsync(page);
+
+        const moreActions = page.getByRole("button", { name: "More actions" });
+        await moreActions.focus();
+        await moreActions.press("Enter");
+        const newRuntime = page.getByRole("menuitem", { name: "New with runtime" });
+        await newRuntime.press("ArrowRight");
+        const classic = page.getByRole("menuitem", { name: /^Classic/ });
+        await expect(classic).toBeFocused();
+        await classic.press("ArrowDown");
+        await page.keyboard.press("ArrowDown");
+        const esmModule = page.getByRole("menuitem", { name: /^ESM module/ });
+        await expect(esmModule).toBeFocused();
+        await esmModule.press("Enter");
+
+        await expect(page.getByRole("group", { name: "Playground status" }).getByText("ESM module", { exact: true })).toBeVisible();
+    });
+
+    test("confirms before creating a selected runtime with dirty edits", async ({ page }) => {
+        await OpenWorkspaceAsync(page);
+
+        const editor = page.getByTestId("playground-next-monaco").getByRole("textbox");
+        await editor.press("ControlOrMeta+a");
+        await page.keyboard.insertText("// Keep this until confirmed");
+        await page.getByRole("button", { name: "Choose new document runtime" }).click();
+        await page.getByRole("menuitem", { name: /^Babylon.js ESM/ }).click();
+
+        const confirmation = page.getByRole("dialog", { name: "Start a new snippet?" });
+        await expect(confirmation).toBeVisible();
+        await confirmation.getByRole("button", { name: "Cancel" }).click();
+        await expect(page.getByRole("group", { name: "Playground status" }).getByText("Classic", { exact: true })).toBeVisible();
+        await expect(page.getByTestId("playground-next-monaco").locator(".view-lines")).toContainText("Keep this until confirmed");
+
+        await page.getByRole("button", { name: "Choose new document runtime" }).click();
+        await page.getByRole("menuitem", { name: /^Babylon.js ESM/ }).click();
+        await confirmation.getByRole("button", { name: "Discard and start new" }).click();
+        await expect(page.getByRole("group", { name: "Playground status" }).getByText("Babylon.js ESM", { exact: true })).toBeVisible();
+    });
+
     test("keeps the responsive toolbar controls visible with a long title", async ({ page }) => {
         await page.setViewportSize({ width: 720, height: 800 });
         await OpenWorkspaceAsync(page);

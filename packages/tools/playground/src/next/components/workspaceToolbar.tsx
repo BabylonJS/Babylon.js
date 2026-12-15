@@ -18,6 +18,7 @@ import {
 } from "@fluentui/react-components";
 import {
     AddRegular,
+    ChevronDownRegular,
     CodeRegular,
     MoreHorizontalRegular,
     OpenRegular,
@@ -36,6 +37,7 @@ import { Link } from "shared-ui-components/fluent/primitives/link";
 import { ToggleButton } from "shared-ui-components/fluent/primitives/toggleButton";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 
+import { type RuntimeProfile } from "../contracts/document";
 import { type IDocumentService, type IRunService } from "../contracts/services";
 import { type WorkspaceActions } from "../shell/workspaceActions";
 import { type IWorkspaceController, NarrowWorkspaceQuery } from "./workspace";
@@ -58,6 +60,11 @@ const NarrowStylesMediaQuery = `@media ${NarrowWorkspaceQuery}`;
 const CompactActionsMediaQuery = "@media (max-width: 900px)";
 const CompactIdentityMediaQuery = "@media (max-width: 430px)";
 const CurrentPlaygroundUrl = import.meta.env.DEV ? `${location.protocol}//${location.hostname}:${import.meta.env.PLAYGROUND_LEGACY_PORT}/` : "../index.html";
+const RuntimeOptions: readonly { runtime: RuntimeProfile; label: string; description: string }[] = [
+    { runtime: "classic", label: "Classic", description: "Global BABYLON APIs with one executable file." },
+    { runtime: "babylon-esm", label: "Babylon.js ESM", description: "Package imports with Babylon.js Inspector support." },
+    { runtime: "esm-module", label: "ESM module", description: "A lightweight standard JavaScript module." },
+];
 
 function useCurrentPlaygroundDestination(documentService: IDocumentService) {
     const savedHash = useObservableState(() => {
@@ -155,7 +162,33 @@ const useStyles = makeStyles({
             display: "none",
         },
     },
+    newCommand: {
+        display: "flex",
+        alignItems: "center",
+    },
+    runtimeMenuItem: {
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "flex-start",
+    },
 });
+
+const RuntimeMenuItems: FunctionComponent<{ disabled: boolean; onSelect: (runtime: RuntimeProfile) => void }> = (props) => {
+    const { disabled, onSelect } = props;
+    const classes = useStyles();
+    return (
+        <>
+            {RuntimeOptions.map(({ runtime, label, description }) => (
+                <MenuItem key={runtime} disabled={disabled} onClick={() => onSelect(runtime)}>
+                    <div className={classes.runtimeMenuItem}>
+                        <Body1>{label}</Body1>
+                        <Caption1>{description}</Caption1>
+                    </div>
+                </MenuItem>
+            ))}
+        </>
+    );
+};
 
 /**
  * Displays the Playground brand and current snippet title.
@@ -223,7 +256,7 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
     const canShare = useObservableState(() => actions.canShare, actions.onChanged, documentService.onChanged);
     const isDirty = useObservableState(() => documentService.isDirty, documentService.onChanged);
     const isLegacySnippet = useObservableState(() => documentService.origin.kind === "snippet" && documentService.origin.legacyFormat, documentService.onChanged);
-    const [confirmNew, setConfirmNew] = useState(false);
+    const [confirmNewRuntime, setConfirmNewRuntime] = useState<RuntimeProfile>();
     const [opening, setOpening] = useState<"clean" | "kept" | "unpersisted">();
     const [reference, setReference] = useState("");
     const classicDestination = useCurrentPlaygroundDestination(documentService);
@@ -233,11 +266,11 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
         setOpening(!documentService.isDirty ? "clean" : documentService.flushDraft?.() ? "kept" : "unpersisted");
     };
 
-    const requestNewAsync = async () => {
+    const requestNewAsync = async (runtime = documentService.document.runtime) => {
         if (documentService.isDirty) {
-            setConfirmNew(true);
+            setConfirmNewRuntime(runtime);
         } else {
-            await actions.newDocumentAsync();
+            await actions.newDocumentAsync(false, runtime);
         }
     };
 
@@ -267,7 +300,19 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                     onClick={actions.saveAsync}
                 />
                 <Button className={classes.command} appearance="subtle" icon={SaveCopyRegular} label="Save As" disabled={!canSave} onClick={actions.saveAsAsync} />
-                <Button className={classes.command} appearance="subtle" icon={AddRegular} label="New" disabled={!canChangeDocument} onClick={requestNewAsync} />
+                <div className={classes.newCommand}>
+                    <Button className={classes.command} appearance="subtle" icon={AddRegular} label="New" disabled={!canChangeDocument} onClick={() => void requestNewAsync()} />
+                    <Menu>
+                        <MenuTrigger disableButtonEnhancement>
+                            <Button appearance="subtle" icon={ChevronDownRegular} title="Choose new document runtime" disabled={!canChangeDocument} />
+                        </MenuTrigger>
+                        <MenuPopover>
+                            <MenuList>
+                                <RuntimeMenuItems disabled={!canChangeDocument} onSelect={(runtime) => void requestNewAsync(runtime)} />
+                            </MenuList>
+                        </MenuPopover>
+                    </Menu>
+                </div>
                 <Button className={classes.command} appearance="subtle" icon={OpenRegular} label="Open" disabled={!canChangeDocument} onClick={requestOpen} />
                 <Button className={classes.command} appearance="subtle" icon={ShareRegular} label="Share" disabled={!canShare} onClick={actions.shareAsync} />
             </div>
@@ -287,9 +332,21 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                             <MenuItem icon={<SaveCopyRegular />} disabled={!canSave} onClick={actions.saveAsAsync}>
                                 Save As
                             </MenuItem>
-                            <MenuItem icon={<AddRegular />} disabled={!canChangeDocument} onClick={requestNewAsync}>
+                            <MenuItem icon={<AddRegular />} disabled={!canChangeDocument} onClick={() => void requestNewAsync()}>
                                 New
                             </MenuItem>
+                            <Menu>
+                                <MenuTrigger disableButtonEnhancement>
+                                    <MenuItem icon={<ChevronDownRegular />} disabled={!canChangeDocument}>
+                                        New with runtime
+                                    </MenuItem>
+                                </MenuTrigger>
+                                <MenuPopover>
+                                    <MenuList>
+                                        <RuntimeMenuItems disabled={!canChangeDocument} onSelect={(runtime) => void requestNewAsync(runtime)} />
+                                    </MenuList>
+                                </MenuPopover>
+                            </Menu>
                             <MenuItem icon={<OpenRegular />} disabled={!canChangeDocument} onClick={requestOpen}>
                                 Open
                             </MenuItem>
@@ -305,16 +362,19 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
             </div>
             <Dialog
                 title="Start a new snippet?"
-                open={confirmNew}
-                onDismiss={() => setConfirmNew(false)}
+                open={confirmNewRuntime !== undefined}
+                onDismiss={() => setConfirmNewRuntime(undefined)}
                 actions={[
-                    { label: "Cancel", onClick: () => setConfirmNew(false) },
+                    { label: "Cancel", onClick: () => setConfirmNewRuntime(undefined) },
                     {
                         label: "Discard and start new",
                         appearance: "primary",
                         onClick: () => {
-                            setConfirmNew(false);
-                            void actions.newDocumentAsync(true);
+                            const runtime = confirmNewRuntime;
+                            setConfirmNewRuntime(undefined);
+                            if (runtime) {
+                                void actions.newDocumentAsync(true, runtime);
+                            }
                         },
                     },
                 ]}

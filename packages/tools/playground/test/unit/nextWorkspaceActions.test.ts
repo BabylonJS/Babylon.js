@@ -226,6 +226,21 @@ describe("Playground next workspace actions", () => {
         expect(toastService.showToast).toHaveBeenCalledWith(expect.stringContaining("Choose New again"), { intent: "warning" });
     });
 
+    it("creates the selected runtime without changing plain New behavior", async () => {
+        const { actions, documentService } = CreateWorkspace();
+
+        await actions.newDocumentAsync(false, "babylon-esm");
+        expect(documentService.document.runtime).toBe("babylon-esm");
+        expect(documentService.document.files["index.js"]).toContain('from "@babylonjs/core"');
+
+        await actions.newDocumentAsync();
+        expect(documentService.document.runtime).toBe("babylon-esm");
+
+        await actions.newDocumentAsync(false, "esm-module");
+        expect(documentService.document.runtime).toBe("esm-module");
+        expect(documentService.document.files["index.js"]).toContain("export default function");
+    });
+
     it("keeps Back, Forward, Back routed to history while the preview stops", async () => {
         const { actions, documentService, runService } = CreateWorkspace();
         await actions.openSnippetAsync("A");

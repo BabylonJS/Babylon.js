@@ -1,6 +1,6 @@
 import { type FunctionComponent, useCallback } from "react";
 
-import { Caption1, makeStyles, tokens } from "@fluentui/react-components";
+import { Badge, Caption1, makeStyles, tokens } from "@fluentui/react-components";
 
 import { Button } from "shared-ui-components/fluent/primitives/button";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
@@ -114,7 +114,9 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
 
     return (
         <div className={classes.root} role="group" aria-label="Playground status">
-            <Caption1>{RuntimeLabels[runtime]}</Caption1>
+            <Badge appearance="tint" color="brand" size="small">
+                {RuntimeLabels[runtime]}
+            </Badge>
             {version && <Caption1 className={classes.secondary}>Version {version}</Caption1>}
             {backend && <Caption1 className={classes.secondary}>{BackendLabels[backend]}</Caption1>}
             <Caption1 className={classes.secondary} aria-live="polite">
