@@ -960,6 +960,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     public _materialContext: IMaterialContext | undefined;
 
     protected _drawWrapper: DrawWrapper;
+    // the draw wrapper the material created, which it disposes: _drawWrapper can be one a renderer lends it (see _setDrawWrapper)
+    private _ownDrawWrapper: DrawWrapper;
     /** @internal */
     public _getDrawWrapper(): DrawWrapper {
         return this._drawWrapper;
@@ -1271,7 +1273,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         this.id = name || Tools.RandomId();
         this.uniqueId = this._scene.getUniqueId();
         this._materialContext = this._scene.getEngine().createMaterialContext();
-        this._drawWrapper = new DrawWrapper(this._scene.getEngine(), false);
+        this._drawWrapper = this._ownDrawWrapper = new DrawWrapper(this._scene.getEngine(), false);
         this._drawWrapper.materialContext = this._materialContext;
 
         this._uniformBuffer = new UniformBuffer(this._scene.getEngine(), undefined, undefined, name);
@@ -1969,9 +1971,15 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                     if (tempSubMesh.materialDefines) {
                         tempSubMesh.materialDefines._renderId = -1;
                     }
-                    if (!this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances)) {
-                        if (tempSubMesh.effect && tempSubMesh.effect.getCompilationError() && tempSubMesh.effect.allFallbacksProcessed()) {
-                            lastError = tempSubMesh.effect.getCompilationError();
+                    const isReady = this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances);
+                    const effect = tempSubMesh.effect;
+                    // the material keeps the reference the scratch sub mesh took, so that the first draw finds the effect compiled
+                    for (const drawWrapper of tempSubMesh._drawWrappers) {
+                        drawWrapper?._giveEffectsTo(this._ownDrawWrapper);
+                    }
+                    if (!isReady) {
+                        if (effect && effect.getCompilationError() && effect.allFallbacksProcessed()) {
+                            lastError = effect.getCompilationError();
                         } else {
                             allDone = false;
                             setTimeout(checkReady, 16);
@@ -2323,10 +2331,9 @@ export class Material implements IAnimatable, IClipPlanesHolder {
 
         this._uniformBuffer.dispose();
 
-        // The material releases the effects its draw wrapper took (like ShaderMaterial.isReady without a sub mesh), and its current
-        // effect when it keeps its effect itself (the sub meshes release theirs)
-        this._drawWrapper._releaseEffects(true, !this._storeEffectOnSubMeshes);
-        this._drawWrapper.effect = null;
+        // The material releases the effects its draw wrapper took (like ShaderMaterial.isReady without a sub mesh, or forceCompilation),
+        // and its current effect when it keeps its effect itself (the sub meshes release theirs)
+        this._ownDrawWrapper._releaseEffects(true, !this._storeEffectOnSubMeshes);
 
         this.metadata = null;
 

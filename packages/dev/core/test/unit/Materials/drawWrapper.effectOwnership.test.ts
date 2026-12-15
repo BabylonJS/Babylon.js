@@ -174,7 +174,7 @@ describe("DrawWrapper effect ownership", () => {
         expect(effect.isDisposed).toBe(true);
     });
 
-    it("forgets the variants it holds when the engine releases its cache, used again or not", async () => {
+    it("drops the variants the engine released with its cache once it takes another one, flush after flush", async () => {
         const material = new StandardMaterial("standard", scene);
         const box = MeshBuilder.CreateBox("box", {}, scene);
         box.material = material;
@@ -193,10 +193,85 @@ describe("DrawWrapper effect ownership", () => {
             expect(drawWrapper._heldEffects!.every((effect) => !effect.isDisposed)).toBe(true);
 
             releaseEffects();
-            // a wrapper that is not used again keeps no disposed effect reachable
-            expect(drawWrapper._heldEffects).toBeNull();
+            // disposed, which cleared their code; the wrapper drops them when it takes its next effect, the generations do not add up
+            expect(drawWrapper._heldEffects!.every((effect) => effect.isDisposed)).toBe(true);
             material.markAsDirty(Material.AllDirtyFlag);
             await renderReady();
+            expect(drawWrapper._heldEffects!.length).toBe(1);
         }
+    });
+
+    it("registers nothing on the engine for the draw wrappers holding an effect", async () => {
+        const observers = () => engine.onReleaseEffectsObservable.observers.length;
+        const material = new StandardMaterial("standard", scene);
+        for (let i = 0; i < 20; i++) {
+            MeshBuilder.CreateBox(`box${i}`, {}, scene).material = material;
+        }
+        const before = observers();
+        await renderReady();
+        const compiled = effects("");
+        expect(compiled.length).toBeGreaterThan(0);
+        // each effect watches the release of the cache itself (Effect): the 20 draw wrappers that hold the default effect add nothing
+        expect(observers() - before).toBe(compiled.length);
+    });
+
+    it("releases the variants a material is changed to beyond the last ones it switches between", async () => {
+        const material = new StandardMaterial("standard", scene);
+        const box = MeshBuilder.CreateBox("box", {}, scene);
+        box.material = material;
+        const variants: Effect[] = [];
+        const changes = [
+            () => {},
+            () => (material.disableLighting = true),
+            () => (material.pointsCloud = true),
+            () => (scene.fogMode = Scene.FOGMODE_EXP),
+            () => (material.disableLighting = false),
+        ];
+        for (const change of changes) {
+            change();
+            await renderReady();
+            variants.push(box.subMeshes[0].effect!);
+        }
+        expect(new Set(variants).size).toBe(5);
+        // released at the end of the next frame, as the frame in progress could still draw with them
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        engine.beginFrame();
+        scene.render();
+        engine.endFrame();
+        expect(variants.map((effect) => effect.isDisposed)).toEqual([true, true, false, false, false]);
+        expect(box.subMeshes[0]._getDrawWrapper()!._heldEffects).toEqual(variants.slice(2));
+
+        // switching back to a kept variant compiles nothing
+        material.disableLighting = true;
+        await renderReady();
+        expect(box.subMeshes[0].effect).toBe(variants[3]);
+        expect(effects("default").length).toBe(3);
+    });
+
+    it("keeps one reference to the effect forceCompilationAsync compiled for the first draw, released with the scene", async () => {
+        const observers = () => engine.onReleaseEffectsObservable.observers.length;
+        const material = new StandardMaterial("standard", scene);
+        const box = MeshBuilder.CreateBox("box", {}, scene);
+        box.material = material;
+        const before = observers();
+        for (let i = 0; i < 3; i++) {
+            await material.forceCompilationAsync(box);
+        }
+        const compiled = effects("default");
+        expect(compiled.length).toBe(1);
+        const [effect] = compiled;
+        // the reference of the material: the scratch sub meshes of the attempts gave theirs to it, and the engine keeps none of them
+        expect(effect._refCount).toBe(1);
+        expect(observers() - before).toBe(1);
+
+        // the first draw finds the effect compiled
+        scene.render();
+        expect(box.subMeshes[0].effect).toBe(effect);
+        expect(effect._refCount).toBe(2);
+
+        scene.dispose();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        engine.onEndFrameObservable.notifyObservers(engine);
+        expect(effect.isDisposed).toBe(true);
     });
 });

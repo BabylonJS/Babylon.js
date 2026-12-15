@@ -4,7 +4,6 @@ import { type Nullable } from "../types";
 
 import { type AbstractEngine } from "../Engines/abstractEngine";
 import { type Effect } from "./effect";
-import { type Observer } from "../Misc/observable";
 import { type MaterialDefines } from "./materialDefines";
 import { TimingTools } from "core/Misc/timingTools";
 
@@ -18,12 +17,15 @@ export class DrawWrapper {
      */
     public effect: Nullable<Effect>;
     /**
-     * @internal The effects the wrapper took a reference to (see _takeEffect and _holdEffect), one each: it releases them when disposed,
-     * whatever its current effect is
+     * @internal The effects the wrapper took a reference to (see _takeEffect and _holdEffect), one each, the most recently used last: it
+     * releases them when disposed, whatever its current effect is
      */
     public _heldEffects: Nullable<Effect[]> = null;
-    // forgets the held effects when the engine releases its cache (see _hold)
-    private _releaseEffectsObserver: Nullable<Observer<AbstractEngine>> = null;
+    /**
+     * @internal The number of effects a wrapper keeps when it takes a new one: the variants it switches between are not compiled again,
+     * and older ones are released (like the variants of a material changed over time)
+     */
+    public static _MaxTakenEffects = 3;
     /**
      * The defines associated with this wrapper.
      */
@@ -194,33 +196,23 @@ export class DrawWrapper {
         if (releaseCurrent && this.effect && !effects.includes(this.effect)) {
             effects.push(this.effect);
         }
-        this._forgetHeldEffects();
+        this._heldEffects = null;
         this.effect = null;
         if (!effects.length) {
             return;
         }
-        const release = () => {
-            for (const effect of effects) {
-                // an effect the engine released with its cache (engine.releaseEffects) is not released again
-                if (!effect.isDisposed) {
-                    effect.dispose();
-                }
-            }
-        };
         if (immediate) {
-            release();
+            ReleaseEffects(effects);
         } else {
-            TimingTools.SetImmediate(() => {
-                effects[0].getEngine().onEndFrameObservable.addOnce(release);
-            });
+            ReleaseEffectsLater(effects);
         }
     }
 
     /**
      * @internal
-     * Sets an effect the caller got from engine.createEffect, and gives the wrapper that reference. The wrapper keeps the effects it
-     * took until it is disposed, so that switching back to one (like a material shared by meshes with and without instances) does not
-     * compile it again.
+     * Sets an effect the caller got from engine.createEffect, and gives the wrapper that reference. The wrapper keeps the last effects it
+     * took (see _MaxTakenEffects), so that switching back to one (like a material shared by meshes with and without instances) does not
+     * compile it again, and releases older ones at the end of the next frame.
      * @param effect The effect to associate with this wrapper, with a reference the caller got for it
      * @param defines The defines to associate with this wrapper.
      * @param resetContext If true, resets the draw context (default is true).
@@ -230,6 +222,21 @@ export class DrawWrapper {
             this._holdEffect(effect);
         }
         this.setEffect(effect, defines, resetContext);
+        const held = this._heldEffects;
+        if (!held) {
+            return;
+        }
+        // the effects the engine released with its cache (engine.releaseEffects) are dropped
+        let count = 0;
+        for (const heldEffect of held) {
+            if (!heldEffect.isDisposed) {
+                held[count++] = heldEffect;
+            }
+        }
+        held.length = count;
+        if (count > DrawWrapper._MaxTakenEffects) {
+            ReleaseEffectsLater(held.splice(0, count - DrawWrapper._MaxTakenEffects));
+        }
     }
 
     /**
@@ -239,30 +246,56 @@ export class DrawWrapper {
      * @param effect The effect to hold
      */
     public _holdEffect(effect: Effect): void {
-        if (this._heldEffects?.includes(effect)) {
+        const held = (this._heldEffects ??= []);
+        const index = held.indexOf(effect);
+        if (index !== -1) {
             // the wrapper already holds a reference to the effect: release the one the caller got
             effect.dispose();
+            if (index === held.length - 1) {
+                return;
+            }
+            for (let i = index; i < held.length - 1; i++) {
+                held[i] = held[i + 1];
+            }
+            held[held.length - 1] = effect;
         } else {
-            this._hold(effect);
+            held.push(effect);
         }
     }
 
-    private _hold(effect: Effect): void {
-        if (!this._heldEffects) {
-            this._heldEffects = [];
-            // the engine disposes all its effects when it releases its cache (engine.releaseEffects): the wrapper forgets the ones it holds
-            // then, even when it is not used again
-            this._releaseEffectsObserver = effect.getEngine().onReleaseEffectsObservable.addOnce(() => {
-                this._releaseEffectsObserver = null;
-                this._heldEffects = null;
-            });
-        }
-        this._heldEffects.push(effect);
-    }
-
-    private _forgetHeldEffects(): void {
+    /**
+     * @internal
+     * Gives the references the wrapper took to another wrapper, which keeps one to each effect, and disposes the draw context of this
+     * wrapper (like the scratch sub mesh of Material.forceCompilation, whose effect the material keeps for the draws that follow)
+     * @param target The wrapper that takes the references
+     */
+    public _giveEffectsTo(target: DrawWrapper): void {
+        const effects = this._heldEffects;
         this._heldEffects = null;
-        this._releaseEffectsObserver?.remove();
-        this._releaseEffectsObserver = null;
+        this.effect = null;
+        this.drawContext?.dispose();
+        if (effects) {
+            for (const effect of effects) {
+                if (!effect.isDisposed) {
+                    target._holdEffect(effect);
+                }
+            }
+        }
     }
+}
+
+// an effect the engine released with its cache (engine.releaseEffects) is not released again
+function ReleaseEffects(effects: Effect[]): void {
+    for (const effect of effects) {
+        if (!effect.isDisposed) {
+            effect.dispose();
+        }
+    }
+}
+
+// at the end of the next frame: the frame in progress can still draw with the effects
+function ReleaseEffectsLater(effects: Effect[]): void {
+    TimingTools.SetImmediate(() => {
+        effects[0].getEngine().onEndFrameObservable.addOnce(() => ReleaseEffects(effects));
+    });
 }
