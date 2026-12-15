@@ -6,7 +6,7 @@ import { ThinEngine } from "core/Engines/thinEngine";
 import { WebGPUEngine } from "core/Engines/webgpuEngine";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import type { Effect } from "core/Materials/effect";
-import type { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import type { EventState } from "core/Misc/observable";
 import { PrecisionDate } from "core/Misc/precisionDate";
@@ -1435,6 +1435,9 @@ describe("Scene readiness polling", () => {
             expect(WebGPUEngine.prototype._collectCreatedEffects).toBe(AbstractEngine.prototype._collectCreatedEffects);
             if (engineKind !== "records its effects") {
                 engine._collectCreatedEffects = AbstractEngine.prototype._collectCreatedEffects;
+            } else {
+                // An engine opts in to leaving effects out by saying how it does it
+                engine._areAllEffectsReadyExcept = () => true;
             }
             const holder = engine as unknown as { _compiledEffects: object };
             let listings = 0;
@@ -1453,4 +1456,99 @@ describe("Scene readiness polling", () => {
             scene.customRenderTargets.length = 0;
         }
     );
+
+    // A render target whose own shader stays pending, requested by its probes and by whatever the test makes its renders do
+    const liveRenderTarget = () => {
+        const state: { ready: boolean; effect?: Effect } = { ready: false };
+        engine.areAllEffectsReady = ThinEngine.prototype.areAllEffectsReady;
+        const request = () => (state.effect = requestEffect("renderTargetOnly", () => state.ready));
+        const texture = new RenderTargetTexture("live", 8, scene);
+        texture._objectRenderer._checkReadiness = () => {
+            request();
+            return state.ready;
+        };
+        (texture as unknown as { _render: () => void })._render = request;
+        scene.customRenderTargets.push(texture);
+        return {
+            state,
+            texture,
+            request,
+            release: () => {
+                removeEffect(state.effect);
+                scene.customRenderTargets.length = 0;
+                texture.dispose();
+            },
+        };
+    };
+
+    it.each([
+        ["the render target renders", (texture: RenderTargetTexture) => texture.render()],
+        ["the application checks the whole scene", () => scene.isReady()],
+    ])("keeps the effect of a render target out of the ordinary wait when %s between two polls", (_, retry) => {
+        const target = liveRenderTarget();
+        readyAfter(50);
+        const ordinary = vi.fn();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(20);
+        expect(target.state.effect).toBeDefined();
+        retry(target.texture);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+        target.release();
+    });
+
+    it("holds the ordinary wait back once the scene requests the effect of a render target itself", () => {
+        const target = liveRenderTarget();
+        readyAfter(50);
+        const ordinary = vi.fn();
+
+        scene.executeWhenReady(vi.fn(), true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(20);
+        target.request();
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).not.toHaveBeenCalled();
+        target.release();
+    });
+
+    it.each(["complete", "time out", "are dropped with the scene"])("lets the engine go of the recorded effects when the waits %s", (ending) => {
+        const registry = (engine as unknown as { _effectCollections: Set<Set<Effect>> })._effectCollections;
+        for (let wait = 0; wait < 3; wait++) {
+            const target = liveRenderTarget();
+            scene.executeWhenReady(vi.fn(), true);
+            vi.advanceTimersByTime(20);
+            expect(registry.size).toBe(1);
+
+            if (ending === "complete") {
+                target.state.ready = true;
+                vi.advanceTimersByTime(200);
+            } else if (ending === "time out") {
+                vi.advanceTimersByTime(scene.onReadyTimeoutDuration + 1000);
+            } else {
+                scene.dispose();
+            }
+
+            expect(registry.size).toBe(0);
+            target.release();
+            if (ending === "are dropped with the scene") {
+                scene = new Scene(engine);
+            }
+        }
+    });
+
+    it("registers nothing with an engine whose readiness does not leave effects out", () => {
+        const registry = (engine as unknown as { _effectCollections: Set<Set<Effect>> })._effectCollections;
+        const created = new Set<Effect>();
+
+        engine._collectCreatedEffects(() => requestEffect("probe", () => false), created);
+
+        expect(created.size).toBe(0);
+        expect(registry.size).toBe(0);
+    });
 });

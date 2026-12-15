@@ -1059,7 +1059,18 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      * @param dumpForDebug Define if the rendering result should be dumped (copied) for debugging purpose
      */
     public render(useCameraPostProcess: boolean = false, dumpForDebug: boolean = false): void {
-        this._render(useCameraPostProcess, dumpForDebug);
+        const engine = this.getScene()?.getEngine();
+        if (!engine) {
+            this._render(useCameraPostProcess, dumpForDebug);
+            return;
+        }
+
+        engine._renderTargetWorkDepth++;
+        try {
+            this._render(useCameraPostProcess, dumpForDebug);
+        } finally {
+            engine._renderTargetWorkDepth--;
+        }
     }
 
     private _dumpToolsLoading = false;
@@ -1070,6 +1081,16 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      * @returns true if all required resources are ready
      */
     public isReadyForRendering(): boolean {
+        const engine = this.getScene()!.getEngine();
+        engine._renderTargetWorkDepth++;
+        try {
+            return this._checkReadyForRendering();
+        } finally {
+            engine._renderTargetWorkDepth--;
+        }
+    }
+
+    private _checkReadyForRendering(): boolean {
         if (!this._dumpToolsLoading) {
             this._dumpToolsLoading = true;
             // avoid a static import to allow ignoring the import in some cases

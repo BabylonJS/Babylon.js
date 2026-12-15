@@ -497,13 +497,26 @@ export class ThinEngine extends AbstractEngine {
      * @internal
      */
     public override _collectCreatedEffects(action: () => void, created: Set<Effect>): void {
+        // Nothing to record for an engine whose readiness does not leave effects out
+        if (this.areAllEffectsReady !== ThinEngine.prototype.areAllEffectsReady && this._areAllEffectsReadyExcept === ThinEngine.prototype._areAllEffectsReadyExcept) {
+            action();
+            return;
+        }
+
         this._createdEffectCollectors.push(created);
-        this._effectCollections.add(created);
         try {
             action();
         } finally {
             this._createdEffectCollectors.pop();
         }
+    }
+
+    /**
+     * @internal
+     */
+    public override _releaseCreatedEffects(created: Set<Effect>): void {
+        super._releaseCreatedEffects(created);
+        this._effectCollections.delete(created);
     }
 
     /**
@@ -2124,8 +2137,8 @@ export class ThinEngine extends AbstractEngine {
                 onCompiled(compiledEffect);
             }
             compiledEffect._refCount++;
-            if (!this._createdEffectCollectors.length) {
-                // A request from outside a probe makes the effect count for every check again, whoever created it first
+            if (!this._createdEffectCollectors.length && !this._renderTargetWorkDepth) {
+                // A request from the ordinary scene makes the effect count for every check again, whoever created it first
                 for (const collection of this._effectCollections) {
                     collection.delete(compiledEffect);
                     if (!collection.size) {
@@ -2157,6 +2170,7 @@ export class ThinEngine extends AbstractEngine {
 
         for (const created of this._createdEffectCollectors) {
             created.add(effect);
+            this._effectCollections.add(created);
         }
 
         return effect;

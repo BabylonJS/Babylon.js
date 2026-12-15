@@ -419,6 +419,20 @@ export abstract class AbstractEngine {
     }
 
     /**
+     * Empties a set filled by _collectCreatedEffects and lets go of it
+     * @internal
+     */
+    public _releaseCreatedEffects(created: Set<Effect>): void {
+        created.clear();
+    }
+
+    /**
+     * Number of render target readiness checks and renders in progress. An effect requested from there is not a request of the ordinary scene.
+     * @internal
+     */
+    public _renderTargetWorkDepth = 0;
+
+    /**
      * @internal
      */
     public abstract _executeWhenRenderingStateIsCompiled(pipelineContext: IPipelineContext, action: () => void): void;

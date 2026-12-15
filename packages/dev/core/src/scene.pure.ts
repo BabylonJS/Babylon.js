@@ -2964,7 +2964,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             clearTimeout(this._executeWhenReadyTimeoutId);
         }
         this._timeoutChecksStartTime = 0;
-        this._renderTargetEffects.clear();
+        this.getEngine()._releaseCreatedEffects(this._renderTargetEffects);
         this.onReadyTimeoutObservable.clear();
 
         this.onReadyObservable.clear();
