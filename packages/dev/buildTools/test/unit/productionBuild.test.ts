@@ -1,28 +1,28 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { promisify } from "node:util";
+import { describe, expect, it, type TestContext } from "vitest";
+
+const execFileAsync = promisify(execFile);
 
 describe("production build helpers", () => {
-    let directory: string;
-
-    beforeEach(() => {
-        directory = realpathSync.native(mkdtempSync(join(tmpdir(), "babylon-production-build-")));
-    });
-
-    afterEach(() => {
-        rmSync(directory, { recursive: true, force: true });
-    });
-
-    const write = (file: string, content: string) => {
-        const fullPath = join(directory, file);
-        mkdirSync(resolve(fullPath, ".."), { recursive: true });
-        writeFileSync(fullPath, content);
+    // Every test works in a directory of its own, so that the Nx tests, which mostly wait for Nx processes, run concurrently.
+    const useDirectory = ({ onTestFinished }: TestContext) => {
+        const directory = realpathSync.native(mkdtempSync(join(tmpdir(), "babylon-production-build-")));
+        onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+        const write = (file: string, content: string) => {
+            const fullPath = join(directory, file);
+            mkdirSync(resolve(fullPath, ".."), { recursive: true });
+            writeFileSync(fullPath, content);
+        };
+        return { directory, write };
     };
 
-    it("shares TypeScript emit across entries and preserves const enums, decorators, and source maps", { timeout: 30_000 }, () => {
+    it("shares TypeScript emit across entries and preserves const enums, decorators, and source maps", { timeout: 30_000 }, (context) => {
+        const { directory, write } = useDirectory(context);
         write(
             "tsconfig.json",
             JSON.stringify({
@@ -97,7 +97,8 @@ describe("production build helpers", () => {
         expect(output.missing).toBeNull();
     });
 
-    it("fails explicitly for invalid TypeScript instead of caching an incomplete emit", { timeout: 30_000 }, () => {
+    it("fails explicitly for invalid TypeScript instead of caching an incomplete emit", { timeout: 30_000 }, (context) => {
+        const { write } = useDirectory(context);
         write("tsconfig.json", JSON.stringify({ compilerOptions: { types: [], skipLibCheck: true }, include: ["*.ts"] }));
         write("bad.ts", "export const value: number = 'wrong';");
         const helper = pathToFileURL(resolve("packages/public/rollupTypeScript.mjs")).href;
@@ -108,7 +109,8 @@ describe("production build helpers", () => {
         expect(() => execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: directory, stdio: "pipe" })).toThrow();
     });
 
-    it("recreates complete UMD documentation deterministically from restored package declarations", () => {
+    it("recreates complete UMD documentation deterministically from restored package declarations", (context) => {
+        const { directory, write } = useDirectory(context);
         write("packages/public/glTF2Interface/babylon.glTF2Interface.d.ts", "gltf");
         for (const [name, initialize] of [
             ["babylonjs-gui", false],
@@ -141,7 +143,8 @@ describe("production build helpers", () => {
         expect(readFileSync(file, "utf8")).toBe("gltf\nbabylonjs\nbabylonjs-gui");
     });
 
-    it("builds MCP packaging prerequisites once when an editor shares their outputs", { timeout: 60_000 }, () => {
+    it.concurrent("builds MCP packaging prerequisites once when an editor shares their outputs", { timeout: 60_000 }, async (context) => {
+        const { directory, write } = useDirectory(context);
         write("nx.json", readFileSync(resolve("nx.json"), "utf8"));
         write("scripts/nxCleanCache.mjs", readFileSync(resolve("scripts/nxCleanCache.mjs"), "utf8"));
         const nxPackage = JSON.parse(readFileSync(resolve("node_modules/nx/package.json"), "utf8"));
@@ -192,20 +195,26 @@ describe("production build helpers", () => {
         write("packages/tools/editor/package.json", JSON.stringify({ name: "editor", scripts: { build: "node build.cjs" }, dependencies: { "@tools/mcp-server-core": "1.0.0" } }));
         write("packages/tools/editor/build.cjs", 'require("node:fs").readFileSync("../mcp-server-core/dist/index.js");');
         symlinkSync(resolve("node_modules"), join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir");
-        execFileSync(process.execPath, [resolve("node_modules/nx", nxPackage.bin.nx), "run-many", "--target=build", "--projects=@babylonjs/mcp-servers,editor", "--parallel=2"], {
-            cwd: directory,
-            encoding: "utf8",
-            env: { ...process.env, NX_DAEMON: "false", NX_TUI: "false", NX_ISOLATE_PLUGINS: "false" },
-        });
+        await execFileAsync(
+            process.execPath,
+            [resolve("node_modules/nx", nxPackage.bin.nx), "run-many", "--target=build", "--projects=@babylonjs/mcp-servers,editor", "--parallel=2"],
+            {
+                cwd: directory,
+                encoding: "utf8",
+                env: { ...process.env, NX_DAEMON: "false", NX_TUI: "false", NX_ISOLATE_PLUGINS: "false" },
+            }
+        );
         for (const tool of tools) {
             expect(readFileSync(join(directory, ".counts", tool), "utf8"), tool).toBe("1");
         }
         expect(readFileSync(join(directory, projectRoot, "dist/packaged"), "utf8")).toBe("ready");
     });
 
-    it.each(["default", "shared-ui-components", "smart-filters", "smart-filters-blocks", "viewer", "mcp-servers"] as const)(
+    // The longest case first: at most five tests run at once.
+    it.concurrent.for(["mcp-servers", "default", "shared-ui-components", "smart-filters", "smart-filters-blocks", "viewer"] as const)(
         "restores %s artifacts and invalidates shared configuration, dependencies, and build modes",
-        (outputKind) => {
+        async (outputKind, context) => {
+            const { directory, write } = useDirectory(context);
             write("nx.json", readFileSync(resolve("nx.json"), "utf8"));
             write("scripts/nxCleanCache.mjs", readFileSync(resolve("scripts/nxCleanCache.mjs"), "utf8"));
             const nxPackage = JSON.parse(readFileSync(resolve("node_modules/nx/package.json"), "utf8"));
@@ -294,8 +303,8 @@ describe("production build helpers", () => {
             );
             write(`${projectRoot}/clean.cjs`, `for (const name of ${JSON.stringify([...artifacts, ...obsoleteArtifacts])}) require("node:fs").rmSync(name, { force: true });`);
             symlinkSync(resolve("node_modules"), join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir");
-            const run = (mode = "") =>
-                execFileSync(process.execPath, [resolve("node_modules/nx", nxPackage.bin.nx), "run", "fixture:build"], {
+            const run = async (mode = "") =>
+                await execFileAsync(process.execPath, [resolve("node_modules/nx", nxPackage.bin.nx), "run", "fixture:build"], {
                     cwd: directory,
                     encoding: "utf8",
                     env: {
@@ -309,13 +318,13 @@ describe("production build helpers", () => {
                     },
                 });
             const count = () => Number(readFileSync(join(directory, ".runs"), "utf8"));
-            run();
-            run();
+            await run();
+            await run();
             expect(count()).toBe(1);
             for (const name of artifacts) {
                 rmSync(join(directory, projectRoot, name));
             }
-            run();
+            await run();
             expect(count()).toBe(1);
             for (const name of artifacts) {
                 expect(readFileSync(join(directory, projectRoot, name))).toEqual(
@@ -323,41 +332,41 @@ describe("production build helpers", () => {
                 );
             }
             write("packages/public/helper.mjs", "export const version = 2;");
-            run();
+            await run();
             expect(count()).toBe(2);
             write("tsconfig.build.json", '{"compilerOptions":{"strict":true}}');
-            run();
+            await run();
             expect(count()).toBe(3);
             write("packages/dependency/source.ts", "export const value = 2;");
-            run();
+            await run();
             expect(count()).toBe(4);
             write(`${projectRoot}/source.ts`, "export const value = 2;");
-            run();
+            await run();
             expect(count()).toBe(5);
-            run("production");
+            await run("production");
             expect(count()).toBe(6);
             let expectedRuns = 6;
             for (const file of sourceFiles) {
                 write(file, "export const version = 2;");
-                run("production");
+                await run("production");
                 expect(count(), file).toBe(++expectedRuns);
-                run("production");
+                await run("production");
                 expect(count(), file).toBe(expectedRuns);
             }
             write(`${projectRoot}/revision.txt`, "B");
-            run("production");
+            await run("production");
             expect(count()).toBe(++expectedRuns);
             for (const name of obsoleteArtifacts) {
                 expect(readFileSync(join(directory, projectRoot, name), "utf8")).toBe("obsolete artifact");
             }
             write(`${projectRoot}/revision.txt`, "A");
-            run("production");
+            await run("production");
             expect(count()).toBe(expectedRuns);
             for (const name of obsoleteArtifacts) {
                 expect(() => readFileSync(join(directory, projectRoot, name)), name).toThrow();
             }
             write("packages/tools/rollup.config.mcp.mjs", "export const version = 2;");
-            run("production");
+            await run("production");
             expect(count()).toBe(expectedRuns + 1);
         },
         // The MCP case starts 31 real Nx processes and exceeds 100 seconds on Windows CI.
