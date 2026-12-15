@@ -329,8 +329,9 @@ export class ShadowDepthWrapper {
             };
             const effect = other?.drawWrapper.effect;
             if (effect) {
+                // a reference of its own, which the wrapper releases when disposed, even once it draws with the depth effect it builds
                 effect._refCount++;
-                pass.drawWrapper.setEffect(effect, other.drawWrapper.defines);
+                pass.drawWrapper._takeEffect(effect, other.drawWrapper.defines);
             }
         }
         return pass.drawWrapper;

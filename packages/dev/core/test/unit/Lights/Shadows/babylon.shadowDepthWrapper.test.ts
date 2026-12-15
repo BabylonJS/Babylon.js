@@ -1647,6 +1647,49 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
         engine.endFrame();
     };
 
+    it("releases the depth effect a pass got from another pass once it builds its own and is disposed", async () => {
+        const material = new StandardMaterial("caster", scene);
+        const wrapper = new ShadowDepthWrapper(material, scene);
+        material.shadowDepthWrapper = wrapper;
+        const generator = createGenerator();
+        const renderPassId = generator.getShadowMap()!.renderPassId;
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        sphere.material = material;
+        generator.addShadowCaster(sphere);
+        const subMesh = sphere.subMeshes[0];
+        // the defines the shadow generator checks the wrapper with
+        let defines: string[] = [];
+        const isReadyForSubMesh = wrapper.isReadyForSubMesh.bind(wrapper);
+        vi.spyOn(wrapper, "isReadyForSubMesh").mockImplementation((...args) => {
+            defines = args[1];
+            return isReadyForSubMesh(...args);
+        });
+        await vi.waitFor(() => {
+            frame();
+            expect(wrapper.getEffect(subMesh, generator, renderPassId)?.effect?.isReady()).toBe(true);
+        });
+        const lent = wrapper.getEffect(subMesh, generator, renderPassId)!.effect!;
+        const references = lent._refCount;
+
+        // another pass of the generator, not made ready yet, draws with the depth effect of the first one
+        const otherPassId = engine.createRenderPassId("other pass");
+        expect(wrapper.getEffect(subMesh, generator, otherPassId)!.effect).toBe(lent);
+        expect(lent._refCount).toBe(references + 1);
+        // then builds its own: another normal bias changes the depth defines
+        generator.normalBias = 0.5;
+        await vi.waitFor(() => {
+            frame();
+            expect(isReadyForSubMesh(subMesh, defines, generator, false, otherPassId)).toBe(true);
+        });
+        expect(wrapper.getEffect(subMesh, generator, otherPassId)!.effect).not.toBe(lent);
+
+        sphere.dispose();
+        generator.dispose();
+        material.dispose();
+        frame();
+        expect(lent.isDisposed).toBe(true);
+    });
+
     it("releases the depth effects of each caster sharing a standalone source that keeps its effect itself when the caster is disposed", async () => {
         // the draw contexts alive (WebGPU: each one holds uniform buffer slots), the NullEngine creating none
         const liveDrawContexts = new Set<object>();
