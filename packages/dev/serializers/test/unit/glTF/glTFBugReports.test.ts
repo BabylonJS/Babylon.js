@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AccessorComponentType } from "babylonjs-gltf2interface";
+import { Buffer, VertexBuffer } from "core/Buffers/buffer";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { CreateSphere } from "core/Meshes/Builders/sphereBuilder";
 import { Mesh } from "core/Meshes/mesh";
+import { SubMesh } from "core/Meshes/subMesh";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Quaternion } from "core/Maths/math.vector";
 import { GLTF2Export } from "serializers/glTF/2.0";
@@ -108,5 +111,33 @@ describe("glTF Exporter - bug report regressions", () => {
         const afterNormals = ReadAccessor(after.gltf, after.bin, afterPrimitive.attributes.NORMAL);
         expect(afterNormals).toHaveLength(beforeNormals.length);
         afterNormals.forEach((value, index) => expect(value).toBeCloseTo(beforeNormals[index], 5));
+    });
+
+    it("preserves multiple remapped float joint-index vertex buffers sharing one interleaved Buffer across widths and submesh offset", async () => {
+        const mesh = new Mesh("skinned", testScene.scene);
+        const stride = 11; // 3 pos + 4 MatricesIndices + 4 MatricesIndicesExtra
+        const data = new Float32Array([
+            // Vertex 0 (skipped by submesh)
+            0, 0, 0, 99, 98, 97, 96, 300, 301, 302, 303,
+            // Vertices 1..3 (exported by submesh): JOINTS_0 fits in uint8, JOINTS_1 requires uint16 (>= 256)
+            1, 0, 0, 1, 2, 3, 4, 256, 6, 7, 8, 0, 1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 1, 1, 0, 3, 4, 5, 6, 7, 8, 9, 10,
+        ]);
+        const buffer = new Buffer(testScene.engine, data, false, stride, false, false);
+        mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.PositionKind, 0, 3, stride, false, false));
+        mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.MatricesIndicesKind, 3, 4, stride, false, false));
+        mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.MatricesIndicesExtraKind, 7, 4, stride, false, false));
+        mesh.setIndices([1, 2, 3]);
+        mesh.subMeshes = [];
+        new SubMesh(0, 1, 3, 0, 3, mesh);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene);
+        const primitive = gltf.meshes[0].primitives[0];
+
+        expect(primitive.attributes.JOINTS_0).toBeDefined();
+        expect(primitive.attributes.JOINTS_1).toBeDefined();
+        expect(gltf.accessors[primitive.attributes.JOINTS_0].componentType).toBe(AccessorComponentType.UNSIGNED_BYTE);
+        expect(gltf.accessors[primitive.attributes.JOINTS_1].componentType).toBe(AccessorComponentType.UNSIGNED_SHORT);
+        expect(ReadAccessor(gltf, bin, primitive.attributes.JOINTS_0)).toEqual([1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6]);
+        expect(ReadAccessor(gltf, bin, primitive.attributes.JOINTS_1)).toEqual([256, 6, 7, 8, 6, 7, 8, 9, 7, 8, 9, 10]);
     });
 });

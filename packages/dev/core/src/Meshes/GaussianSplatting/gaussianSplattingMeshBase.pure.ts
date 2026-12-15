@@ -55,7 +55,7 @@ async function _LoadGpuSortDependenciesAsync(): Promise<void> {
 
 /** Internal mirror of ISogTexturePack (defined in loaders) — avoids a circular import. */
 interface ISogPackInternal {
-    version: 1 | 2;
+    version: 1 | 2 | 3;
     splatCount: number;
     shDegree: number;
     meansTextureL: BaseTexture;
@@ -104,6 +104,11 @@ interface IUpdateOptions {
     flipY?: boolean;
     /** @internal When set, skips reprocessing splats [0, previousVertexCount) and copies from cached arrays instead. */
     previousVertexCount?: number;
+    /**
+     * Opacity range of the supplied data, applied after Gaussian falloff (1 for regular splats, 1.5625 for SOG v3).
+     * Defaults to 1: a mesh reused for a new file never keeps the previous file's scale.
+     */
+    opacityScale?: number;
 }
 
 /**
@@ -235,6 +240,8 @@ interface ICameraViewInfo {
     gpuAppliedRevision: number;
     gpuBuffersVersion: number;
     gpuLastSortFrameId: number;
+    // Worker sort only: a pass waits for this view's missing sort, until a sort result is applied to it.
+    missingSortPending: boolean;
 }
 /**
  * Representation of the types
@@ -634,6 +641,8 @@ export class GaussianSplattingMeshBase extends Mesh {
     private _nativeTextureData = new WeakMap<InternalTexture, Uint8Array>();
     protected _useRGBACovariants = false;
     protected _useSog = false;
+    // Type of the MRT atlas colors attachment: half float or float hold full-range opacity, 8-bit cannot
+    protected _colorsRenderType: number = Constants.TEXTURETYPE_UNSIGNED_BYTE;
     protected _sogParams: Nullable<ISogPackInternal> = null;
     private _material: Nullable<Material> = null;
 
@@ -1117,7 +1126,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         this._needsRotationScaleTextures = value;
         if (value && this._covariancesATexture) {
             if (this._splatsData) {
-                this.updateData(this._splatsData, this._shData ?? undefined, { flipY: false }, undefined, this._shDegree);
+                this.updateData(this._splatsData, this._shData ?? undefined, { flipY: false, opacityScale: this.opacityScale }, undefined, this._shDegree);
             } else {
                 Logger.Error(
                     "GaussianSplattingMeshBase: needsRotationScaleTextures was enabled after the mesh was already loaded, but the splat data is not kept in RAM. " +
@@ -1144,6 +1153,13 @@ export class GaussianSplattingMeshBase extends Mesh {
     }
 
     /**
+     * Multiplier applied to the material alpha when rendering. The 8-bit color alpha of the CPU data path is stored relative to this
+     * value, which lets formats whose opacity exceeds 1 (SOG v3, up to 1.5625) keep their full range. The final blended alpha is
+     * still clamped to 1. Defaults to 1.
+     */
+    public opacityScale = 1;
+
+    /**
      * SOG dequantization parameters paired with the raw textures.
      * Set by the splat loader when `useSogTextures: true`. Null otherwise.
      */
@@ -1157,6 +1173,7 @@ export class GaussianSplattingMeshBase extends Mesh {
      * @internal
      */
     public setSogTextureData(pack: ISogPackInternal): void {
+        this.opacityScale = 1;
         this._useSog = true;
         this._sogParams?.codebookTexture?.dispose();
         this._sogParams = pack;
@@ -1415,23 +1432,35 @@ export class GaussianSplattingMeshBase extends Mesh {
             return false;
         }
 
-        // Before the first successful render, require an applied index buffer. A pending refresh can
-        // use the latest completed buffer, otherwise a transform changed every frame would starve the
-        // first render. Once rendered, the render loop continuously re-sorts as the camera/world changes.
-        if (sortRequired && !this._hasRenderedOnce && !this._disableDepthSort) {
-            const cameras = this._scene.activeCameras?.length ? this._scene.activeCameras : [this._scene.activeCamera!];
-            const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameras.filter((camera) => camera !== null).length === 1;
+        // render() draws nothing for a camera without its own applied sort.
+        if (sortRequired && !this._disableDepthSort && this._hasRenderedOnce) {
+            // Once rendered, the render loop re-sorts as the cameras and the world change, so only the camera being
+            // rendered is checked. It waits for a sort when it has none: a render target's own camera before its first
+            // sort, a viewport camera added later, or any camera after a GPU sort output rebuild or a sort mode switch.
+            const camera = this._getRenderingCamera();
+            if (camera && !this._hasAppliedSort(this._cameraViewInfos.get(camera.uniqueId))) {
+                this._requestMissingSort(camera);
+                return false;
+            }
+        } else if (sortRequired && !this._disableDepthSort) {
+            // Before the first successful render, require an applied index buffer. A pending refresh can
+            // use the latest completed buffer, otherwise a transform changed every frame would starve the
+            // first render.
+            // The cameras are the scene's active cameras, then the rendering camera when it is not one of them.
+            const activeCameras = this._scene.activeCameras;
+            const listCount = activeCameras?.length ?? 0;
+            const renderingCamera = this._getRenderingCamera();
+            const extraCamera = renderingCamera && (!listCount || activeCameras!.indexOf(renderingCamera) < 0) ? renderingCamera : null;
+            const cameraCount = listCount + (extraCamera ? 1 : 0);
+            const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameraCount === 1;
             const worldMatrix = this.computeWorldMatrix(true);
             let sortBufferMissing = false;
             let sortRefreshPending = false;
             let worldMatrixDirty = false;
-            for (const camera of cameras) {
-                if (!camera) {
-                    continue;
-                }
-
+            for (let i = 0; i < cameraCount; i++) {
+                const camera = i < listCount ? activeCameras![i] : extraCamera!;
                 const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
-                if (!cameraViewInfo || !cameraViewInfo.splatIndexBufferSet || cameraViewInfo.sortAppliedId === 0) {
+                if (!cameraViewInfo || !this._hasAppliedSort(cameraViewInfo)) {
                     sortBufferMissing = true;
                     continue;
                 }
@@ -1559,6 +1588,36 @@ export class GaussianSplattingMeshBase extends Mesh {
         );
     }
 
+    // Whether a view has its own applied index buffer, i.e. whether render() draws for its camera.
+    private _hasAppliedSort(cameraViewInfo: ICameraViewInfo | undefined): boolean {
+        return !!cameraViewInfo && cameraViewInfo.splatIndexBufferSet && cameraViewInfo.sortAppliedId !== 0;
+    }
+
+    // Requests a sort for the rendering camera's view after the first render, without invalidating the sorted views.
+    private _requestMissingSort(camera: Camera): void {
+        if (!this._gpuMode) {
+            // A never-sorted view is posted before the others. The worker may be busy, or its result may be rejected:
+            // a later pass posts it then.
+            this._postToWorker(true);
+            const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
+            if (cameraViewInfo && !this._hasAppliedSort(cameraViewInfo)) {
+                cameraViewInfo.missingSortPending = true;
+            }
+            return;
+        }
+        // Not forced: a forced GPU sort would re-sort every view.
+        this._postToGpuSort(false);
+        // A screenshot or a render target can poll readiness while the scene does not render, so sort now if possible.
+        if (this._gpuMode && this._canRunGpuSortNow()) {
+            this._runGpuSort();
+        }
+    }
+
+    // Compute work can be dispatched outside the scene's mesh evaluation, with no render target bound.
+    private _canRunGpuSortNow(): boolean {
+        return !this._scene._isInRenderingMeshEvaluation() && !this._scene.getEngine()._currentRenderTarget;
+    }
+
     /** @internal */
     public _postToWorker(forced = false): void {
         if (this._gpuMode) {
@@ -1581,6 +1640,13 @@ export class GaussianSplattingMeshBase extends Mesh {
         // list view infos for active cameras, creating the missing ones
         const activeViewInfos: ICameraViewInfo[] = [];
         this._collectActiveViewInfos(frameId, false, activeViewInfos);
+        // A render target's own camera is collected only during its pass, when another camera's sort may hold the worker.
+        // A view whose missing sort a pass waits for is posted from a later pass.
+        this._cameraViewInfos.forEach((cameraViewInfos) => {
+            if (cameraViewInfos.missingSortPending && activeViewInfos.indexOf(cameraViewInfos) < 0) {
+                activeViewInfos.push(cameraViewInfos);
+            }
+        });
         // Sort view infos: cameras without a completed initial sort come first so they don't get starved
         // by a `forced` re-sort of an already-initialized camera (which would consume `_canPostToWorker`).
         // A camera can already have the shared index buffer bound when another camera's first sort resizes it,
@@ -1658,6 +1724,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                             cameraViewInfos.splatIndexBufferSet = true;
                         }
                         cameraViewInfos.sortAppliedId = cameraViewInfos.sortRequestId;
+                        cameraViewInfos.missingSortPending = false;
                         this._canPostToWorker = true;
                         this._readyToDisplay = true;
                         this._sortIsDirty = false;
@@ -1691,16 +1758,34 @@ export class GaussianSplattingMeshBase extends Mesh {
         }
     }
 
-    // Fills `out` with the view infos of the active cameras, creating the missing ones.
+    // The camera being rendered or checked for rendering, or null. A scene with active cameras renders only them and
+    // their rig cameras, but a render target's own camera is the scene's active camera during its pass (an object renderer
+    // sets _viewPassId from initRender() to finishRender()). Otherwise, the active camera of such a scene may be a parked
+    // camera that never renders.
+    private _getRenderingCamera(): Nullable<Camera> {
+        const scene = this._scene;
+        const camera = scene.activeCamera;
+        const activeCameras = scene.activeCameras;
+        if (!camera || !activeCameras?.length || scene._viewPassId !== Constants.RENDERPASS_MAIN) {
+            return camera;
+        }
+        return activeCameras.indexOf(camera) >= 0 || (camera.rigParent && activeCameras.indexOf(camera.rigParent) >= 0) ? camera : null;
+    }
+
+    // Fills `out` with the view infos of the active cameras and of the rendering camera, creating the missing ones.
     private _collectActiveViewInfos(frameId: number, stampFrame: boolean, out: ICameraViewInfo[]): void {
         out.length = 0;
         const activeCameras = this._scene.activeCameras;
+        const renderingCamera = this._getRenderingCamera();
         if (activeCameras && activeCameras.length) {
             for (let i = 0; i < activeCameras.length; i++) {
                 this._collectCameraViewInfo(activeCameras[i], frameId, stampFrame, out);
             }
+            if (renderingCamera && activeCameras.indexOf(renderingCamera) < 0) {
+                this._collectCameraViewInfo(renderingCamera, frameId, stampFrame, out);
+            }
         } else {
-            this._collectCameraViewInfo(this._scene.activeCamera, frameId, stampFrame, out);
+            this._collectCameraViewInfo(renderingCamera, frameId, stampFrame, out);
         }
     }
 
@@ -1752,6 +1837,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             gpuAppliedRevision: 0,
             gpuBuffersVersion: 0,
             gpuLastSortFrameId: 0,
+            missingSortPending: false,
         };
         out.push(newViewInfos);
         this._cameraViewInfos.set(cameraId, newViewInfos);
@@ -1906,6 +1992,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             info.splatIndexBufferSet = false;
             info.sortAppliedId = 0;
             info.sortRequestId = 0;
+            info.missingSortPending = false;
             info.mesh.forcedInstanceCount = 0;
         });
     }
@@ -1976,7 +2063,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             return;
         }
         // Readiness polling must progress without a render loop. Once rendered, coalesce mutations at scene pre-render.
-        if ((!this._readyToDisplay || !this._hasRenderedOnce) && !this._scene._isInRenderingMeshEvaluation() && !this._scene.getEngine()._currentRenderTarget) {
+        if ((!this._readyToDisplay || !this._hasRenderedOnce) && this._canRunGpuSortNow()) {
             this._runGpuSort();
         }
     }
@@ -3186,6 +3273,7 @@ export class GaussianSplattingMeshBase extends Mesh {
     protected _copyTextures(source: GaussianSplattingMeshBase): void {
         // The texture dimensions are not copied with the underscore-prefixed fields: the sort source and incremental updates read them.
         this._textureSize.copyFrom(source._textureSize);
+        this.opacityScale = source.opacityScale;
         this._covariancesATexture = source.covariancesATexture?.clone()!;
         this._covariancesBTexture = source.covariancesBTexture?.clone()!;
         this._centersTexture = source.centersTexture?.clone()!;
@@ -3425,7 +3513,7 @@ export class GaussianSplattingMeshBase extends Mesh {
     /**
      * Creates (or recreates) the MRT-backed data atlas at the given size and points the four core data
      * textures at its attachments. The attachments use the same decoded GS layout as {@link GaussianSplattingWorkBuffer}
-     * — [centers F32, covA HALF_FLOAT, covB HALF_FLOAT, colors U8], all RGBA — so a streaming engine can render
+     * — [centers F32, covA HALF_FLOAT, covB HALF_FLOAT, colors HALF_FLOAT (U8 without half-float render)], all RGBA — so a streaming engine can render
      * (decode/relayout) directly into the same textures the GS material samples, while static parts CPU-upload
      * into them via {@link _updateSubTextures}. Covariance B is RGBA here (its extra channels unused), so the
      * atlas forces {@link _useRGBACovariants}.
@@ -3441,13 +3529,19 @@ export class GaussianSplattingMeshBase extends Mesh {
             return;
         }
         const covType = engine.getCaps().textureHalfFloatRender ? Constants.TEXTURETYPE_HALF_FLOAT : Constants.TEXTURETYPE_FLOAT;
+        const caps = engine.getCaps();
+        this._colorsRenderType = caps.textureHalfFloatRender
+            ? Constants.TEXTURETYPE_HALF_FLOAT
+            : caps.textureFloatRender
+              ? Constants.TEXTURETYPE_FLOAT
+              : Constants.TEXTURETYPE_UNSIGNED_BYTE;
         const mrt = new MultiRenderTarget(
             this.name + "_gsAtlas",
             { width: textureSize.x, height: textureSize.y },
             4,
             this._scene,
             {
-                types: [Constants.TEXTURETYPE_FLOAT, covType, covType, Constants.TEXTURETYPE_UNSIGNED_BYTE],
+                types: [Constants.TEXTURETYPE_FLOAT, covType, covType, this._colorsRenderType],
                 formats: [Constants.TEXTUREFORMAT_RGBA, Constants.TEXTUREFORMAT_RGBA, Constants.TEXTUREFORMAT_RGBA, Constants.TEXTUREFORMAT_RGBA],
                 samplingModes: [
                     Constants.TEXTURE_NEAREST_SAMPLINGMODE,
@@ -4042,6 +4136,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         const covBUpdates: ITextureDataRect[] = [];
         const centerUpdates: ITextureDataRect[] = [];
         const colorUpdates: ITextureDataRect[] = [];
+        const colorData = this._convertColorsForTexture(colorArray);
         let gi = globalOffset;
         while (gi < end) {
             const row = Math.floor(gi / width);
@@ -4059,7 +4154,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                 height: 1,
             });
             centerUpdates.push({ data: new Float32Array(positions.buffer, gi * 4 * 4, runLen * 4), xOffset: col, yOffset: row, width: runLen, height: 1 });
-            colorUpdates.push({ data: new Uint8Array(colorArray.buffer, li * 4, runLen * 4), xOffset: col, yOffset: row, width: runLen, height: 1 });
+            colorUpdates.push({ data: colorData.subarray(li * 4, (li + runLen) * 4), xOffset: col, yOffset: row, width: runLen, height: 1 });
             gi = runEnd;
         }
         this._updateTextureDataRects(this._covariancesATexture!, covAUpdates);
@@ -4075,11 +4170,14 @@ export class GaussianSplattingMeshBase extends Mesh {
         isAsync: boolean,
         sh?: Uint8Array[],
         partIndices?: Uint8Array,
-        { flipY = false, previousVertexCount = 0 }: IUpdateOptions = {},
+        { flipY = false, previousVertexCount = 0, opacityScale }: IUpdateOptions = {},
         shDegree?: number
     ): Coroutine<void> {
         if (!this._covariancesATexture) {
             this._readyToDisplay = false;
+        }
+        if (opacityScale !== undefined || previousVertexCount <= 0) {
+            this.opacityScale = opacityScale ?? 1;
         }
         this._flipY = flipY;
         this._splatDataRevision++;
@@ -4482,6 +4580,30 @@ export class GaussianSplattingMeshBase extends Mesh {
         this._updateTextureDataRects(texture, updates);
     }
 
+    /**
+     * Converts normalized RGBA bytes to the pixel type of the colors texture. A hosted MRT atlas uses a half-float or float
+     * attachment holding full-range values (the per-part opacity scale is applied in the shader), so bytes must not be uploaded raw.
+     * @param colors RGBA bytes
+     * @returns data matching the colors texture type
+     */
+    protected _convertColorsForTexture(colors: Uint8Array): Uint8Array | Uint16Array | Float32Array {
+        if (!this._mrtAtlas || this._colorsRenderType === Constants.TEXTURETYPE_UNSIGNED_BYTE) {
+            return colors;
+        }
+        if (this._colorsRenderType === Constants.TEXTURETYPE_HALF_FLOAT) {
+            const halfColors = new Uint16Array(colors.length);
+            for (let i = 0; i < colors.length; i++) {
+                halfColors[i] = ToHalfFloat(colors[i] / 255);
+            }
+            return halfColors;
+        }
+        const floatColors = new Float32Array(colors.length);
+        for (let i = 0; i < colors.length; i++) {
+            floatColors[i] = colors[i] / 255;
+        }
+        return floatColors;
+    }
+
     protected _updateSubTextures(centers: Float32Array, covA: Uint16Array, covB: Uint16Array, colors: Uint8Array, lineStart: number, lineCount: number, sh?: Uint8Array[]): void {
         const textureSize = this._getTextureSize(this._vertexCount);
         const covBSItemSize = this._useRGBACovariants ? 4 : 2;
@@ -4489,7 +4611,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         const texelCount = lineCount * textureSize.x;
         const covAView = new Uint16Array(covA.buffer, texelStart * 4 * Uint16Array.BYTES_PER_ELEMENT, texelCount * 4);
         const covBView = new Uint16Array(covB.buffer, texelStart * covBSItemSize * Uint16Array.BYTES_PER_ELEMENT, texelCount * covBSItemSize);
-        const colorsView = new Uint8Array(colors.buffer, texelStart * 4, texelCount * 4);
+        const colorsView = this._convertColorsForTexture(new Uint8Array(colors.buffer, texelStart * 4, texelCount * 4));
         const centersView = new Float32Array(centers.buffer, texelStart * 4 * Float32Array.BYTES_PER_ELEMENT, texelCount * 4);
         this._updateTextureFromData(this._covariancesATexture!, covAView, textureSize.x, lineStart, lineCount);
         this._updateTextureFromData(this._covariancesBTexture!, covBView, textureSize.x, lineStart, lineCount);
@@ -4617,6 +4739,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                     cameraViewInfos.splatIndexBufferSet = true;
                 }
                 cameraViewInfos.sortAppliedId = sortRequestId;
+                cameraViewInfos.missingSortPending = false;
             }
             this._canPostToWorker = true;
             this._readyToDisplay = true;
@@ -4808,7 +4931,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             uBuffer[32 * index + 28 + 3] = Math.round(quaternion.z * 127.5 + 127.5);
         }
 
-        this.updateData(arrayBuffer, this.shData ?? undefined, { flipY: false });
+        this.updateData(arrayBuffer, this.shData ?? undefined, { flipY: false, opacityScale: this.opacityScale });
 
         return this;
     }

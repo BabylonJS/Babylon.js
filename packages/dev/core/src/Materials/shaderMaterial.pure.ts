@@ -2,6 +2,8 @@
 
 import { SerializationHelper } from "../Misc/decorators.serialization";
 import { type Nullable } from "../types";
+import { type Observer } from "../Misc/observable.pure";
+import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { Scene } from "../scene.pure";
 import { Matrix, Quaternion } from "../Maths/math.vector.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
@@ -11,6 +13,7 @@ import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { Texture } from "../Materials/Textures/texture.pure";
 import { type Effect, type IEffectCreationOptions, type IShaderPath } from "./effect.pure";
+import { type DrawWrapper } from "./drawWrapper";
 import { EffectFallbacks } from "./effectFallbacks";
 import { WebRequest } from "../Misc/webRequest";
 import { type ShaderLanguage } from "./shaderLanguage";
@@ -140,6 +143,18 @@ export class ShaderMaterial extends PushMaterial {
     private _textures: { [name: string]: BaseTexture } = {};
     private _internalTextures: { [name: string]: InternalTexture } = {};
     private _textureArrays: { [name: string]: BaseTexture[] } = {};
+    // the effects this material holds in its own draw wrapper, one reference each: meshes sharing the material can need different
+    // defines, and the material switches between their variants. Each switch takes the variant from the cache of the engine, which
+    // adds a reference: the reference is given back when the material already holds that effect. The effects are released when the
+    // material is disposed, or by the engine when it releases its effect cache (engine.releaseEffects)
+    private _heldEffects = new Set<Effect>();
+    // set while the material holds effects: engine.releaseEffects disposes every effect of its cache, the held ones included. The
+    // observer only reaches the held set, not the material: a material removed from its scene without being disposed is not kept by
+    // the engine
+    private _onReleaseEffects: { observer: Nullable<Observer<AbstractEngine>> } = { observer: null };
+    // the draw wrapper the material was created with. A renderer can lend it another one (_setDrawWrapper, EdgesRenderer on WebGPU),
+    // whose effects the renderer releases itself
+    private _ownDrawWrapper: DrawWrapper;
     private _externalTextures: { [name: string]: ExternalTexture } = {};
     private _floats: { [name: string]: number } = {};
     private _ints: { [name: string]: number } = {};
@@ -193,6 +208,7 @@ export class ShaderMaterial extends PushMaterial {
      */
     constructor(name: string, scene: Scene, shaderPath: IShaderPath | string, options: Partial<IShaderMaterialOptions> = {}, storeEffectOnSubMeshes = true) {
         super(name, scene, storeEffectOnSubMeshes);
+        this._ownDrawWrapper = this._drawWrapper;
         this._shaderPath = shaderPath;
 
         this._options = {
@@ -648,6 +664,14 @@ export class ShaderMaterial extends PushMaterial {
     }
 
     /**
+     * @returns the buffer set with setUniformBuffer for the "Material" uniform block, if any
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffers["Material"] ?? null;
+    }
+
+    /**
      * Set a uniform buffer in the shader
      * @param name Define the name of the uniform as defined in the shader
      * @param buffer Define the value to give to the uniform
@@ -1015,6 +1039,9 @@ export class ShaderMaterial extends PushMaterial {
                 subMesh.setEffect(effect, join, this._materialContext);
             } else if (drawWrapper) {
                 drawWrapper.setEffect(effect, join);
+                if (drawWrapper === this._ownDrawWrapper) {
+                    this._holdEffect(effect);
+                }
             }
 
             this._notifyEffectCreated(effect, subMesh ?? mesh?.subMeshes?.[0] ?? null);
@@ -1557,6 +1584,32 @@ export class ShaderMaterial extends PushMaterial {
         return result;
     }
 
+    private _holdEffect(effect: Effect): void {
+        if (this._heldEffects.has(effect)) {
+            effect.dispose();
+            return;
+        }
+        // the effects disposed elsewhere are no longer held
+        for (const held of this._heldEffects) {
+            if (held.isDisposed) {
+                this._heldEffects.delete(held);
+            }
+        }
+        this._heldEffects.add(effect);
+        const release = this._onReleaseEffects;
+        if (!release.observer) {
+            // the engine disposes the effects of its cache itself: forgetting them is enough, a material that is not rendered
+            // again (paused, hidden) no longer keeps them reachable
+            const held = this._heldEffects;
+            release.observer = this.getScene()
+                .getEngine()
+                .onReleaseEffectsObservable.addOnce(() => {
+                    release.observer = null;
+                    held.clear();
+                });
+        }
+    }
+
     /**
      * Disposes the material
      * @param forceDisposeEffect specifies if effects should be forcefully disposed
@@ -1583,6 +1636,18 @@ export class ShaderMaterial extends PushMaterial {
 
         this._textures = {};
         this._internalTextures = {};
+        // Material.dispose releases the current effect of the draw wrapper of a material keeping its effect itself
+        const releasedBySuper = !this._storeEffectOnSubMeshes && this._drawWrapper === this._ownDrawWrapper ? this._drawWrapper.effect : null;
+        for (const effect of this._heldEffects) {
+            if (effect !== releasedBySuper && !effect.isDisposed) {
+                effect.dispose();
+            }
+        }
+        this._heldEffects.clear();
+        if (this._onReleaseEffects.observer) {
+            this.getScene().getEngine().onReleaseEffectsObservable.remove(this._onReleaseEffects.observer);
+            this._onReleaseEffects.observer = null;
+        }
         super.dispose(forceDisposeEffect, forceDisposeTextures, notBoundToMesh);
     }
 

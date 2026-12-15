@@ -24,7 +24,8 @@ export interface ILoadingScreen {
      */
     loadingUIBackgroundColor: string;
     /**
-     * Gets or sets the text to display while loading
+     * Gets or sets the text to display while loading.
+     * The default loading screen renders this value as HTML. Pass only trusted content.
      */
     loadingUIText: string;
 }
@@ -54,7 +55,7 @@ export class DefaultLoadingScreen implements ILoadingScreen {
     /**
      * Creates a new default loading screen
      * @param _renderingCanvas defines the canvas used to render the scene
-     * @param _loadingText defines the default text to display
+     * @param _loadingText defines the initial content to display. The default loading screen renders it as HTML, so pass only trusted content.
      * @param _loadingDivBackgroundColor defines the default background color
      */
     constructor(
@@ -101,11 +102,12 @@ export class DefaultLoadingScreen implements ILoadingScreen {
         this._loadingTextDiv.style.color = "white";
         this._loadingTextDiv.style.textAlign = "center";
         this._loadingTextDiv.style.zIndex = "1";
-        this._loadingTextDiv.innerHTML = "Loading";
+        this._loadingTextDiv.textContent = "Loading";
 
         loadingDiv.appendChild(this._loadingTextDiv);
 
         //set the predefined text
+        // eslint-disable-next-line babylonjs/no-inner-html -- Preserve markup support in the loading screen constructor.
         this._loadingTextDiv.innerHTML = this._loadingText;
 
         // Generating keyframes
@@ -118,7 +120,7 @@ export class DefaultLoadingScreen implements ILoadingScreen {
                             0% { transform: rotate(0deg);}
                             100% { transform: rotate(360deg);}
                         }`;
-        this._style.innerHTML = keyFrames;
+        this._style.textContent = keyFrames;
         document.getElementsByTagName("head")[0].appendChild(this._style);
 
         const svgSupport = !!window.SVGSVGElement;
@@ -261,7 +263,8 @@ export class DefaultLoadingScreen implements ILoadingScreen {
     }
 
     /**
-     * Gets or sets the text to display while loading
+     * Gets or sets the content to display while loading.
+     * The default loading screen renders this value as HTML. Pass only trusted content.
      */
     public set loadingUIText(text: string) {
         this._loadingText = text;
@@ -269,6 +272,7 @@ export class DefaultLoadingScreen implements ILoadingScreen {
         if (this._loadingTextDiv) {
             this._loadingDivToRenderingCanvasMap.forEach((_, loadingDiv) => {
                 // set loadingTextDiv of current loadingDiv
+                // eslint-disable-next-line babylonjs/no-inner-html -- Preserve markup support for existing loadingUIText callers.
                 loadingDiv.children[0].innerHTML = this._loadingText;
             });
         }

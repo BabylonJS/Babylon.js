@@ -338,6 +338,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     #if defined(LIGHT0)
         var aggShadow: f32 = 0.f;
         #include<openpbrDirectLightingInit>[0..maxSimultaneousLights]
+        #include<openpbrDirectLightingShadow>[0..maxSimultaneousLights]
         #include<openpbrDirectLighting>[0..maxSimultaneousLights]
     #endif
 

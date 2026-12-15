@@ -119,8 +119,10 @@ class GaussianSplattingMaterialDefines extends GaussianSplattingMaterialDefinesB
     public MAX_PART_COUNT = GaussianSplattingMaxPartCount;
     /** Defines whether SOG raw-texture in-shader dequantization is enabled */
     public USE_SOG = false;
-    /** Defines whether SOG v2 (codebook) dequantization is enabled */
+    /** Defines whether SOG v2+ (codebook) dequantization is enabled */
     public USE_SOG_V2 = false;
+    /** Defines whether SOG v3 (exponential-map quaternions, squared opacity, 24-bit SH labels) dequantization is enabled */
+    public USE_SOG_V3 = false;
 
     /**
      * Constructor of the defines.
@@ -288,6 +290,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         "partVisibility",
         "sogMeansMin",
         "sogMeansMax",
+        "sogSplatCount",
         "sogScalesMin",
         "sogScalesMax",
         "sogSh0Min",
@@ -413,7 +416,8 @@ export class GaussianSplattingMaterial extends PushMaterial {
             }
         }
         defines["USE_SOG"] = gsMesh.useSog;
-        defines["USE_SOG_V2"] = gsMesh.useSog && gsMesh.sogParams?.version === 2;
+        defines["USE_SOG_V2"] = gsMesh.useSog && (gsMesh.sogParams?.version ?? 1) >= 2;
+        defines["USE_SOG_V3"] = gsMesh.useSog && (gsMesh.sogParams?.version ?? 1) >= 3;
 
         // Compensation
         const splatMaterial = gsMesh.material as GaussianSplattingMaterial;
@@ -546,7 +550,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         GaussianSplattingMaterial._BindViewportAndFocal(effect, camera, renderWidth, renderHeight, renderWidth / numberOfRigs);
         effect.setFloat("kernelSize", gsMaterial?.kernelSize || GaussianSplattingMaterial.KernelSize);
         effect.setFloat("minPixelSize", gsMaterial ? gsMaterial.minPixelSize : GaussianSplattingMaterial.MinPixelSize);
-        effect.setFloat("alpha", material?.alpha ?? 1);
+        effect.setFloat("alpha", (material?.alpha ?? 1) * gsMesh.opacityScale);
         scene.bindEyePosition(effect, "eyePosition", true);
 
         if (gsMesh.covariancesATexture) {
@@ -678,6 +682,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         }
         effect.setFloat3("sogMeansMin", p.meansMin[0], p.meansMin[1], p.meansMin[2]);
         effect.setFloat3("sogMeansMax", p.meansMax[0], p.meansMax[1], p.meansMax[2]);
+        effect.setFloat("sogSplatCount", p.splatCount);
         if (p.scalesMin && p.scalesMax) {
             effect.setFloat3("sogScalesMin", p.scalesMin[0], p.scalesMin[1], p.scalesMin[2]);
             effect.setFloat3("sogScalesMax", p.scalesMax[0], p.scalesMax[1], p.scalesMax[2]);
@@ -761,7 +766,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         GaussianSplattingMaterial._BindViewportAndFocal(effect, camera, renderWidth, renderHeight);
         effect.setFloat("kernelSize", gsMaterial && gsMaterial.kernelSize ? gsMaterial.kernelSize : GaussianSplattingMaterial.KernelSize);
         effect.setFloat("minPixelSize", gsMaterial ? gsMaterial.minPixelSize : GaussianSplattingMaterial.MinPixelSize);
-        effect.setFloat("alpha", gsMaterial.alpha);
+        effect.setFloat("alpha", gsMaterial.alpha * gsMesh.opacityScale);
 
         let minZ: number, maxZ: number;
 
@@ -818,7 +823,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         gsMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
 
         const textureSize = gsMesh.rotationsATexture.getSize();
-        effect.setFloat("alpha", gsMaterial.alpha);
+        effect.setFloat("alpha", gsMaterial.alpha * gsMesh.opacityScale);
         effect.setFloat2("dataTextureSize", textureSize.width, textureSize.height);
         effect.setTexture("rotationsATexture", gsMesh.rotationsATexture);
         effect.setTexture("rotationsBTexture", gsMesh.rotationsBTexture);
@@ -840,7 +845,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
             const partVisibilityData = this._voxelPartVisibilityData;
             partVisibilityData.length = gsMesh.partCount;
             for (let i = 0; i < gsMesh.partCount; i++) {
-                partVisibilityData[i] = gsMesh.partVisibility[i] ?? 1.0;
+                partVisibilityData[i] = (gsMesh.partVisibility[i] ?? 1.0) * gsMesh.getPartOpacityScale(i);
             }
             effect.setArray("partVisibility", partVisibilityData);
         }

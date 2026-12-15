@@ -378,6 +378,8 @@ function EvaluatePreProcessors(
     // Decompose (We keep it in 2 steps so it is easier to maintain and perf hit is insignificant)
     MoveCursor(cursor, rootNode, preProcessorsFromCode);
 
+    options.conditionalsEvaluated = true;
+
     // Recompose
     return rootNode.process(preprocessors, options, preProcessorsFromCode);
 }
@@ -525,6 +527,9 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
         if (options.includesShadersStore[includeFile]) {
             // Substitution
             let includeContent = options.includesShadersStore[includeFile];
+            if (options.includesUsed) {
+                options.includesUsed[includeFile] = includeContent;
+            }
             if (match.replacements !== undefined) {
                 const splits = match.replacements.split(",");
 
@@ -547,7 +552,14 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
                     includeContent = "";
 
                     if (isNaN(maxIndex)) {
-                        maxIndex = options.indexParameters[indexSplits[1]];
+                        const parameterName = indexSplits[1];
+                        const stage = options.isFragment ? "fragment" : "vertex";
+                        // A value recorded for this stage takes precedence, and any other is read from the index parameters themselves.
+                        const recorded = options.recordedIndexParameters?.[stage];
+                        maxIndex = recorded && Object.prototype.hasOwnProperty.call(recorded, parameterName) ? recorded[parameterName] : options.indexParameters[parameterName];
+                        if (options.indexParametersUsed) {
+                            options.indexParametersUsed[stage][parameterName] = maxIndex;
+                        }
                     }
 
                     for (let i = minIndex; i < maxIndex; i++) {
@@ -584,6 +596,8 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
             parts = newParts;
 
             keepProcessing = keepProcessing || includeContent.indexOf("#include<") >= 0 || includeContent.indexOf("#include <") >= 0;
+        } else if (options.failOnMissingInclude) {
+            throw new Error(`Shader include "${includeFile}" is not available.`);
         } else {
             const includeShaderUrl = options.shadersRepository + "ShadersInclude/" + includeFile + ".fx";
 

@@ -34,7 +34,7 @@ export interface SOGDataFile {
     /**
      * palette for indexed data (quantized)
      */
-    codebook?: number[]; // Only for version 2
+    codebook?: number[]; // Only for version 2 and above
     /**
      * type of encoding
      */
@@ -59,7 +59,7 @@ export interface SOGDataFile {
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export interface SOGRootData {
     /**
-     * version of the SOG format
+     * version of the SOG format (1, 2 or 3)
      */
     version?: number;
     /**
@@ -86,6 +86,10 @@ export interface SOGRootData {
      * number of splats (optional, can be inferred from means.shape[0])
      */
     count?: number;
+    /**
+     * How the scene was trained (version 3 and above). Only "antialiased" is acted upon by the loader, other values are ignored.
+     */
+    model?: "antialiased" | "2dgs";
 }
 
 // eslint-disable-next-line @typescript-eslint/naming-convention
@@ -95,6 +99,78 @@ interface IWebPImage {
     height: number;
 }
 const SH_C0 = 0.28209479177387814;
+const MaxSupportedSogVersion = 3;
+
+/**
+ * Largest opacity coefficient a SOG v3 byte decodes to: (255/204)^2.
+ * The CPU splat buffer stores opacity in one byte relative to this range, so the stored value is round(b^2 / 255) for a source byte b.
+ * Source bytes 0 to 11 store 0, and 12 is the first nonzero value.
+ */
+const SogV3MaxOpacity = (255 / 204) * (255 / 204);
+
+/**
+ * Normalizes the version of SOG metadata. An omitted version is the legacy version 1.
+ * @param data the SOG metadata
+ * @returns the validated version (1, 2 or 3)
+ */
+export function GetSogVersion(data: SOGRootData): 1 | 2 | 3 {
+    const version: unknown = data.version ?? 1;
+    if (typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > MaxSupportedSogVersion) {
+        throw new Error(`Unsupported SOG version ${String(version)}. Supported versions are integers from 1 to ${MaxSupportedSogVersion}.`);
+    }
+    return version as 1 | 2 | 3;
+}
+
+function ValidateCodebook(name: string, file: SOGDataFile | undefined, version: number, required: boolean): void {
+    if (!file?.codebook) {
+        // An optional entry that is present (e.g. shN) must still provide its codebook
+        if (required || file) {
+            throw new Error(`Missing codebook in SOG version ${version} ${name} data.`);
+        }
+        return;
+    }
+    const codebook: unknown = file.codebook;
+    // Strict 256-entry validation only applies to v3; v2 keeps its historical lenient contract
+    if (version < 3) {
+        return;
+    }
+    if (!Array.isArray(codebook) || codebook.length < 256 || !codebook.slice(0, 256).every((v) => typeof v === "number" && Number.isFinite(v))) {
+        throw new Error(`Invalid SOG ${name} codebook: 256 finite entries are required.`);
+    }
+}
+
+/**
+ * Validates that the codebooks required by SOG version 2 and above have 256 addressable finite entries.
+ * @param data the SOG metadata
+ * @param version the normalized version, see {@link GetSogVersion}
+ */
+export function ValidateSogCodebooks(data: SOGRootData, version: number = GetSogVersion(data)): void {
+    if (version < 2) {
+        return;
+    }
+    ValidateCodebook("scales", data.scales, version, true);
+    ValidateCodebook("sh0", data.sh0, version, true);
+    ValidateCodebook("shN", data.shN, version, false);
+}
+/**
+ * Decodes a SOG v3 quaternion (24-bit exponential map stored in R,G,B bytes) into (w,x,y,z) components.
+ * @param r red byte (x)
+ * @param g green byte (y)
+ * @param b blue byte (z)
+ * @param result array receiving the unit quaternion
+ */
+function DecodeSogV3Quaternion(r: number, g: number, b: number, result: number[]): void {
+    const px = (r - 128) / 127;
+    const py = (g - 128) / 127;
+    const pz = (b - 128) / 127;
+    const rr = Math.hypot(px, py, pz);
+    const theta = (Math.PI / 2) * rr;
+    const k = rr > 0 ? Math.sin(theta) / rr : 0;
+    result[0] = Math.cos(theta);
+    result[1] = px * k;
+    result[2] = py * k;
+    result[3] = pz * k;
+}
 
 async function LoadWebpImageData(rootUrlOrData: string | Uint8Array, filename: string, engine: AbstractEngine): Promise<IWebPImage> {
     const promise = new Promise<IWebPImage>((resolve, reject) => {
@@ -147,7 +223,10 @@ async function LoadWebpImageData(rootUrlOrData: string | Uint8Array, filename: s
 }
 
 async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], scene: Scene): Promise<IParsedSplat> {
+    const version = GetSogVersion(data);
+    ValidateSogCodebooks(data, version);
     const splatCount = data.count ? data.count : data.means.shape[0];
+    const opacityScale = version >= 3 ? SogV3MaxOpacity : undefined;
     const rowOutputLength = 3 * 4 + 3 * 4 + 4 + 4; // 32
     const buffer = new ArrayBuffer(rowOutputLength * splatCount);
 
@@ -182,9 +261,9 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
 
     // --- Scales
     const scales = imageDataArrays[2].bits;
-    if (data.version === 2) {
+    if (version >= 2) {
         if (!data.scales.codebook) {
-            throw new Error("Missing codebook in SOG version 2 scales data.");
+            throw new Error(`Missing codebook in SOG version ${version} scales data.`);
         }
         for (let i = 0; i < splatCount; i++) {
             const index = i * 4;
@@ -212,9 +291,9 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
 
     // --- Colors/SH0
     const colors = imageDataArrays[4].bits;
-    if (data.version === 2) {
+    if (version >= 2) {
         if (!data.sh0.codebook) {
-            throw new Error("Missing codebook in SOG version 2 sh0 data.");
+            throw new Error(`Missing codebook in SOG version ${version} sh0 data.`);
         }
         for (let i = 0; i < splatCount; i++) {
             const index = i * 4;
@@ -222,7 +301,13 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
                 const component = 0.5 + data.sh0.codebook[colors[index + j]] * SH_C0;
                 rgba[i * 32 + 24 + j] = Math.max(0, Math.min(255, Math.round(255 * component)));
             }
-            rgba[i * 32 + 24 + 3] = colors[index + 3];
+            if (version >= 3) {
+                // Opacity is (a/204)^2 and can reach SogV3MaxOpacity: store it relative to that range, the mesh opacityScale restores it
+                const opacity = colors[index + 3] / 204;
+                rgba[i * 32 + 24 + 3] = Math.round((255 * opacity * opacity) / SogV3MaxOpacity);
+            } else {
+                rgba[i * 32 + 24 + 3] = colors[index + 3];
+            }
         }
     } else {
         if (!Array.isArray(data.sh0.mins) || !Array.isArray(data.sh0.maxs)) {
@@ -250,11 +335,21 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
     }
 
     // --- Rotations
-    // Dequantize the stored three components:
+    // v1/v2: dequantize the stored three components:
     const toComp = (c: number) => ((c / 255 - 0.5) * 2.0) / Math.SQRT2;
 
     const quatArray = imageDataArrays[3].bits;
+    const quatV3 = [0, 0, 0, 0];
     for (let i = 0; i < splatCount; i++) {
+        if (version >= 3) {
+            DecodeSogV3Quaternion(quatArray[i * 4 + 0], quatArray[i * 4 + 1], quatArray[i * 4 + 2], quatV3);
+            rot[i * 32 + 28 + 0] = quatV3[0] * 127.5 + 127.5;
+            rot[i * 32 + 28 + 1] = quatV3[1] * 127.5 + 127.5;
+            rot[i * 32 + 28 + 2] = quatV3[2] * 127.5 + 127.5;
+            rot[i * 32 + 28 + 3] = quatV3[3] * 127.5 + 127.5;
+            continue;
+        }
+
         const quatsr = quatArray[i * 4 + 0];
         const quatsg = quatArray[i * 4 + 1];
         const quatsb = quatArray[i * 4 + 2];
@@ -315,13 +410,17 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
         // sh is an array of uint8array that will be used to create sh textures
         const sh = AllocateShBuffers(textureCount, height * width * 4 * 4);
 
-        if (data.version === 2) {
+        if (version >= 2) {
             if (!data.shN.codebook) {
-                throw new Error("Missing codebook in SOG version 2 shN data.");
+                throw new Error(`Missing codebook in SOG version ${version} shN data.`);
             }
 
             for (let i = 0; i < splatCount; i++) {
-                const n = shLabelsData[i * 4 + 0] + (shLabelsData[i * 4 + 1] << 8);
+                // Labels are 16-bit (r, g) in version 2 and 24-bit (r, g, b) in version 3
+                let n = shLabelsData[i * 4 + 0] + (shLabelsData[i * 4 + 1] << 8);
+                if (version >= 3) {
+                    n += shLabelsData[i * 4 + 2] << 16;
+                }
                 const u = (n % 64) * coeffs;
                 const v = Math.floor(n / 64);
 
@@ -361,17 +460,18 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
             }
         }
         return await new Promise((resolve) => {
-            resolve({ mode: Mode.Splat, data: buffer, hasVertexColors: false, sh: sh, shDegree: shDegree });
+            resolve({ mode: Mode.Splat, data: buffer, hasVertexColors: false, sh: sh, shDegree: shDegree, trainedWithAntialiasing: data.model === "antialiased", opacityScale });
         });
     }
 
     return await new Promise((resolve) => {
-        resolve({ mode: Mode.Splat, data: buffer, hasVertexColors: false });
+        resolve({ mode: Mode.Splat, data: buffer, hasVertexColors: false, trainedWithAntialiasing: data.model === "antialiased", opacityScale });
     });
 }
 
 /**
  * Parse SOG data from either a SOGRootData object (with webp files loaded from rootUrl) or from a Map of filenames to Uint8Array file data (including meta.json)
+ * For SOG v3, opacity is stored in an 8-bit channel as round(b^2 / 255) for source byte b, so source bytes 0 to 11 become fully transparent.
  * @param dataOrFiles Either the SOGRootData or a Map of filenames to Uint8Array file data (including meta.json)
  * @param rootUrl Base URL to load webp files from (if dataOrFiles is SOGRootData)
  * @param scene The Babylon.js scene
@@ -393,6 +493,7 @@ export async function ParseSogMeta(dataOrFiles: SOGRootData | Map<string, Uint8A
     } else {
         data = dataOrFiles;
     }
+    ValidateSogCodebooks(data, GetSogVersion(data));
 
     // Collect all file names
     const urls = [...data.means.files, ...data.scales.files, ...data.quats.files, ...data.sh0.files];
@@ -554,6 +655,8 @@ export async function ParseSogMetaAsTextures(
     } else {
         data = dataOrFiles;
     }
+    const version = GetSogVersion(data);
+    ValidateSogCodebooks(data, version);
 
     // Attribute textures (scales/quats/sh0/shN) are only sampled on the GPU, so they always upload straight
     // from a decoded ImageBitmap (no getImageData readback). means_l/means_u additionally need their CPU bytes
@@ -632,7 +735,7 @@ export async function ParseSogMetaAsTextures(
 
     // Optional codebook packed into a 1D R32F texture: [scales(256) | sh0(256) | shN(256)]
     let codebookTexture: RawTexture | undefined;
-    if (data.version === 2) {
+    if (version >= 2) {
         const codebookSize = 256;
         const packed = new Float32Array(codebookSize * 3);
         if (data.scales.codebook) {
@@ -664,7 +767,7 @@ export async function ParseSogMetaAsTextures(
     const meansMaxs = data.means.maxs as number[];
 
     const pack: ISogTexturePack = {
-        version: (data.version === 2 ? 2 : 1) as 1 | 2,
+        version: (version >= 3 ? 3 : version === 2 ? 2 : 1) as 1 | 2 | 3,
         splatCount,
         shDegree,
         meansTextureL: meansL,
@@ -687,5 +790,5 @@ export async function ParseSogMetaAsTextures(
         positions: meansImages ? DecodeSogPositions(data, meansImages[0].bits, meansImages[1].bits, splatCount) : new Float32Array(0),
     };
 
-    return { mode: Mode.Splat, data: new ArrayBuffer(0), hasVertexColors: false, shDegree, sogTextures: pack };
+    return { mode: Mode.Splat, data: new ArrayBuffer(0), hasVertexColors: false, shDegree, sogTextures: pack, trainedWithAntialiasing: data.model === "antialiased" };
 }

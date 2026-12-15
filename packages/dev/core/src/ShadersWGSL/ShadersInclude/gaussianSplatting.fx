@@ -131,11 +131,15 @@ fn readSplat(splatIndex: f32, dataTextureSize: vec2f) -> Splat {
     let splatUV = getDataUV(splatIndex, dataTextureSize);
     let splatUVi32 = vec2<i32>(i32(splatUV.x), i32(splatUV.y));
 #ifdef USE_SOG
-    let mL = textureLoad(centersTexture, splatUVi32, 0);
-    let mU = textureLoad(covariancesATexture, splatUVi32, 0);
-    let sRaw = textureLoad(covariancesBTexture, splatUVi32, 0);
-    let qRaw = textureLoad(sogQuatsTexture, splatUVi32, 0);
-    let c0 = textureLoad(colorsTexture, splatUVi32, 0);
+    // Padded draw slots point past the texture: out-of-bounds loads are implementation-defined (real texels on some GPUs), so clamp and hide them.
+    let sogSize = vec2<i32>(textureDimensions(centersTexture, 0));
+    let sogOutOfBounds = splatUVi32.x >= sogSize.x || splatUVi32.y >= sogSize.y;
+    let sogUV = min(splatUVi32, sogSize - vec2<i32>(1));
+    let mL = textureLoad(centersTexture, sogUV, 0);
+    let mU = textureLoad(covariancesATexture, sogUV, 0);
+    let sRaw = textureLoad(covariancesBTexture, sogUV, 0);
+    let qRaw = textureLoad(sogQuatsTexture, sogUV, 0);
+    let c0 = textureLoad(colorsTexture, sogUV, 0);
 
     let q16 = (mU.xyz * 256.0 + mL.xyz) * (255.0 / 65535.0);
     let nPos = mix(uniforms.sogMeansMin, uniforms.sogMeansMax, q16);
@@ -152,15 +156,25 @@ fn readSplat(splatIndex: f32, dataTextureSize: vec2f) -> Splat {
     let splatScale = exp(mix(uniforms.sogScalesMin, uniforms.sogScalesMax, sRaw.xyz));
 #endif
 
+    var quat: vec4f;
+#ifdef USE_SOG_V3
+    // v3: 24-bit exponential map in RGB (alpha ignored), quaternion ordered (w,x,y,z)
+    let qp = (floor(qRaw.xyz * 255.0 + 0.5) - vec3f(128.0)) / 127.0;
+    let qr = length(qp);
+    let qTheta = 1.5707963267948966 * qr;
+    var qk = 0.0;
+    if (qr > 0.0) { qk = sin(qTheta) / qr; }
+    quat = vec4f(cos(qTheta), qp * qk);
+#else
     let invSqrt2: f32 = 0.70710678118;
     let qabc = (qRaw.xyz - vec3f(0.5)) * 2.0 * invSqrt2;
     let qMode = i32(qRaw.w * 255.0 + 0.5) - 252;
     let qd = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
-    var quat: vec4f;
     if (qMode == 0) { quat = vec4f(qd, qabc.x, qabc.y, qabc.z); }
     else if (qMode == 1) { quat = vec4f(qabc.x, qd, qabc.y, qabc.z); }
     else if (qMode == 2) { quat = vec4f(qabc.x, qabc.y, qd, qabc.z); }
     else { quat = vec4f(qabc.x, qabc.y, qabc.z, qd); }
+#endif
 
     let qw = quat.x; let qx = quat.y; let qy = quat.z; let qz = quat.w;
     let R = mat3x3<f32>(
@@ -184,13 +198,18 @@ fn readSplat(splatIndex: f32, dataTextureSize: vec2f) -> Splat {
     c3.y = textureLoad(sogCodebookTexture, vec2<i32>(256 + i32(c0.y * 255.0 + 0.5), 0), 0).r;
     c3.z = textureLoad(sogCodebookTexture, vec2<i32>(256 + i32(c0.z * 255.0 + 0.5), 0), 0).r;
     let colRgb = vec3f(0.5) + c3 * SH_C0_SOG;
+#ifdef USE_SOG_V3
+    // v3 opacity is (a/204)^2 and can reach 1.5625: keep it unclamped, the final blend alpha is clamped in the fragment shader
+    let colA = (c0.w * 255.0 / 204.0) * (c0.w * 255.0 / 204.0);
+#else
     let colA = c0.w;
+#endif
 #else
     let cLerp = mix(uniforms.sogSh0Min, uniforms.sogSh0Max, c0);
     let colRgb = vec3f(0.5) + cLerp.xyz * SH_C0_SOG;
     let colA = 1.0 / (1.0 + exp(-cLerp.w));
 #endif
-    splat.color = vec4f(colRgb, colA);
+    splat.color = vec4f(colRgb, select(colA, 0.0, sogOutOfBounds));
     splat.splatIndex = splatIndex;
 #else
     splat.center = textureLoad(centersTexture, splatUVi32, 0);
@@ -251,7 +270,11 @@ fn computeSH(splat: Splat, dir: vec3f) -> vec3f
     let lx = idx - (idx / lw) * lw;
     let ly = idx / lw;
     let labelRaw = textureLoad(sogShNLabelsTexture, vec2<i32>(lx, ly), 0);
-    let n = i32(labelRaw.r * 255.0 + 0.5) + i32(labelRaw.g * 255.0 + 0.5) * 256;
+    var n = i32(labelRaw.r * 255.0 + 0.5) + i32(labelRaw.g * 255.0 + 0.5) * 256;
+#ifdef USE_SOG_V3
+    // v3 labels are 24-bit
+    n = n + i32(labelRaw.b * 255.0 + 0.5) * 65536;
+#endif
 
     let coeffs = i32(uniforms.sogShCoeffCount + 0.5);
     let u = (n - (n / 64) * 64) * coeffs;

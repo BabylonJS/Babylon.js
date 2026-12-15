@@ -299,9 +299,7 @@ export class HighlightLayer extends EffectLayer {
                 height: blurTextureHeight,
             },
             this._scene,
-            false,
-            true,
-            textureType
+            { type: textureType, generateDepthBuffer: false }
         );
         this._blurTexture.wrapU = Texture.CLAMP_ADDRESSMODE;
         this._blurTexture.wrapV = Texture.CLAMP_ADDRESSMODE;

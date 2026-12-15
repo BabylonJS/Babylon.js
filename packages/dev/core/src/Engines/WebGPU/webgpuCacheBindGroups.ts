@@ -40,6 +40,9 @@ export class WebGPUCacheBindGroups {
     public static NumBindGroupsNoLookupLastFrame = 0;
 
     private static _Cache: WebGPUBindGroupCacheNode = new WebGPUBindGroupCacheNode();
+    // A whole-set miss often changes a mesh group but leaves the view group untouched. Two eye passes without
+    // multiview alternate the view buffer, so each layout keeps its two most recently used one-buffer groups.
+    private static _RecentBufferGroups = new WeakMap<GPUBindGroupLayout, (GPUBufferBinding & { group: GPUBindGroup })[]>();
 
     private static _NumBindGroupsCreatedCurrentFrame = 0;
     private static _NumBindGroupsLookupCurrentFrame = 0;
@@ -62,6 +65,7 @@ export class WebGPUCacheBindGroups {
 
     public static ResetCache() {
         WebGPUCacheBindGroups._Cache = new WebGPUBindGroupCacheNode();
+        WebGPUCacheBindGroups._RecentBufferGroups = new WeakMap();
         WebGPUCacheBindGroups.NumBindGroupsCreatedTotal = 0;
         WebGPUCacheBindGroups.NumBindGroupsCreatedLastFrame = 0;
         WebGPUCacheBindGroups.NumBindGroupsLookupLastFrame = 0;
@@ -163,6 +167,7 @@ export class WebGPUCacheBindGroups {
             const setDefinition = webgpuPipelineContext.shaderProcessingContext.bindGroupLayoutEntries[i];
 
             const entries = webgpuPipelineContext.shaderProcessingContext.bindGroupEntries[i];
+            let singleBuffer: GPUBufferBinding | undefined;
             for (let j = 0; j < setDefinition.length; j++) {
                 const entry = webgpuPipelineContext.shaderProcessingContext.bindGroupLayoutEntries[i][j];
                 const entryInfo = webgpuPipelineContext.shaderProcessingContext.bindGroupLayoutEntryInfo[i][entry.binding];
@@ -273,8 +278,13 @@ export class WebGPUCacheBindGroups {
                     const dataBuffer = drawContext.buffers[name];
                     if (dataBuffer) {
                         const webgpuBuffer = dataBuffer.underlyingResource as GPUBuffer;
-                        (entries[j].resource as GPUBufferBinding).buffer = webgpuBuffer;
-                        (entries[j].resource as GPUBufferBinding).size = dataBuffer.capacity;
+                        const resource = entries[j].resource as GPUBufferBinding;
+                        resource.buffer = webgpuBuffer;
+                        resource.size = dataBuffer.capacity;
+                        // A one-buffer group cannot hold an external texture, so it stays reusable when one forces bind group creation.
+                        if (!this.disabled && setDefinition.length === 1) {
+                            singleBuffer = resource;
+                        }
                     } else {
                         Logger.Error(
                             `Can't find buffer "${name}" in the draw context. Make sure you bound it. entry=${JSON.stringify(entry)}, buffers=${JSON.stringify(drawContext.buffers)}, drawContext.uniqueId=${
@@ -286,13 +296,45 @@ export class WebGPUCacheBindGroups {
                 }
             }
 
-            const groupLayout = bindGroupLayouts[i];
-            bindGroups[i] = this._device.createBindGroup({
-                layout: groupLayout,
-                entries,
-            });
+            const layout = bindGroupLayouts[i];
+            bindGroups[i] = singleBuffer ? this._getSingleBufferGroup(layout, entries, singleBuffer) : this._device.createBindGroup({ layout, entries });
         }
 
         return bindGroups;
+    }
+
+    private _getSingleBufferGroup(layout: GPUBindGroupLayout, entries: GPUBindGroupEntry[], resource: GPUBufferBinding): GPUBindGroup {
+        // The layout fixes the binding number, so the buffer range is all that can differ.
+        const { buffer, offset, size } = resource;
+        let recent = WebGPUCacheBindGroups._RecentBufferGroups.get(layout);
+        if (!recent) {
+            recent = [];
+            WebGPUCacheBindGroups._RecentBufferGroups.set(layout, recent);
+        }
+        // The last slot holds the most recently used group, so a third buffer replaces the least recently used one.
+        for (let slot = 0; slot < recent.length; ++slot) {
+            const cached = recent[slot];
+            if (cached.buffer === buffer && cached.offset === offset && cached.size === size) {
+                if (slot === 0 && recent.length === 2) {
+                    recent[0] = recent[1];
+                    recent[1] = cached;
+                }
+                return cached.group;
+            }
+        }
+
+        const group = this._device.createBindGroup({ layout, entries });
+        if (recent.length === 2) {
+            const record = recent[0];
+            recent[0] = recent[1];
+            recent[1] = record;
+            record.buffer = buffer;
+            record.offset = offset;
+            record.size = size;
+            record.group = group;
+        } else {
+            recent.push({ buffer, offset, size, group });
+        }
+        return group;
     }
 }

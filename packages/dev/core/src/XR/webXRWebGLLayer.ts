@@ -86,4 +86,9 @@ export class WebXRWebGLLayerRenderTargetTextureProvider extends WebXRWebGLRender
     public getRenderTargetTextureForView(view: XRView): Nullable<RenderTargetTexture> {
         return this.getRenderTargetTextureForEye(view.eye);
     }
+
+    public override dispose() {
+        this._rtt = null;
+        super.dispose();
+    }
 }

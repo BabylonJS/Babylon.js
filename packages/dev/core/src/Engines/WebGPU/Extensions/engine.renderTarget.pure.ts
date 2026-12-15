@@ -95,6 +95,9 @@ export function RegisterEnginesWebGPUExtensionsEngineRenderTarget(): void {
         options: DepthTextureCreationOptions,
         wrapper: WebGPURenderTargetWrapper
     ): InternalTexture {
+        if (this._lazyClearPending) {
+            this._flushLazyClearOfRenderTarget(wrapper);
+        }
         const internalOptions = {
             bilinearFiltering: false,
             comparisonFunction: 0,
@@ -156,6 +159,10 @@ export function RegisterEnginesWebGPUExtensionsEngineRenderTarget(): void {
     ThinWebGPUEngine.prototype.updateRenderTargetTextureSampleCount = function (rtWrapper: Nullable<RenderTargetWrapper>, samples: number): number {
         if (!rtWrapper || !rtWrapper.texture || rtWrapper.samples === samples) {
             return samples;
+        }
+
+        if (this._lazyClearPending) {
+            this._flushLazyClearOfRenderTarget(rtWrapper);
         }
 
         samples = Math.min(samples, this.getCaps().maxMSAASamples);

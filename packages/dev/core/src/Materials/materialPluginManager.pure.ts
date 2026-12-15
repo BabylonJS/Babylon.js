@@ -39,6 +39,8 @@ export class MaterialPluginManager {
     /** Map a plugin class name to a #define name (used in the vertex/fragment shaders as a marker of the plugin usage) */
     private static _MaterialPluginClassToMainDefine: { [name: string]: string } = {};
     private static _MaterialPluginCounter: number = 0;
+    /** Define whose value is the layout of the uniforms the plugins add to the uniform buffer, part of the identity of the effect in the effect cache */
+    private static readonly _UniformLayoutDefine = "MATERIALPLUGIN_UNIFORMLAYOUT";
 
     protected _material: Material;
     protected _scene: Scene;
@@ -69,6 +71,8 @@ export class MaterialPluginManager {
     protected _uniformList: string[];
     protected _samplerList: string[];
     protected _uboList: string[];
+    /** Value of the layout define: "L" then the name, type, size and array size (when not 0) of each uniform the plugins add to the uniform buffer, in order ("0": none) */
+    protected _uniformLayout = "0";
 
     /**
      * Creates a new instance of the plugin manager
@@ -112,7 +116,9 @@ export class MaterialPluginManager {
 
         this._codeInjectionPoints = {};
 
-        const defineNamesFromPlugins: { [name: string]: { type: string; default: any } } = {};
+        const defineNamesFromPlugins: { [name: string]: { type: string; default: any } } = {
+            [MaterialPluginManager._UniformLayoutDefine]: { type: "string", default: "0" },
+        };
 
         for (const plugin of this._plugins) {
             // Every registered plugin (enabled or not) needs its marker: disabled plugins still add their uniforms to the UBO layout
@@ -287,6 +293,10 @@ export class MaterialPluginManager {
                     eventData.uniformBuffersNames.push(...this._uboList);
                 }
                 eventData.customCode = this._injectCustomCode(eventData, eventData.customCode);
+                // The engine caches the effects by shader names and defines. The plugins declare their uniforms in priority order, and
+                // two plugins can have the same defines in either order (two instances of a plugin class): the defines must tell the
+                // layouts apart, or an effect compiled for another order is reused and reads the uniforms at the wrong offsets
+                eventData.defines[MaterialPluginManager._UniformLayoutDefine] = this._uniformLayout;
                 break;
             }
 
@@ -294,6 +304,7 @@ export class MaterialPluginManager {
                 const eventData = info as MaterialPluginPrepareUniformBuffer;
                 // the declarations are joined: grown with +=, each one would stay a string of many pieces (a rope) as long as the material
                 const uboDeclaration: string[] = [];
+                const uniformLayout: string[] = [];
                 const vertexDeclaration: string[] = [];
                 const fragmentDeclaration: string[] = [];
                 this._uniformList = [];
@@ -308,6 +319,9 @@ export class MaterialPluginManager {
                                 if (uniform.size && uniform.type) {
                                     const arraySize = uniform.arraySize ?? 0;
                                     eventData.ubo.addUniform(uniform.name, uniform.size, arraySize);
+                                    uniformLayout.push(
+                                        arraySize > 0 ? `${uniform.name}:${uniform.type}:${uniform.size}:${arraySize}` : `${uniform.name}:${uniform.type}:${uniform.size}`
+                                    );
                                     if (isWebGPU) {
                                         let type: string;
                                         switch (uniform.type) {
@@ -353,9 +367,37 @@ export class MaterialPluginManager {
                 this._uboDeclaration = uboDeclaration.join("");
                 this._vertexDeclaration = vertexDeclaration.join("");
                 this._fragmentDeclaration = fragmentDeclaration.join("");
+                // the materials whose plugins add the same uniforms to the buffer in the same order, and declare the same uniforms outside
+                // it, share the value, and so their effects. The value is the layout itself (identifiers, numbers, ":" and ","), followed
+                // by the vertex and fragment declarations when there are any (";" then each one encoded, see _EncodeDeclaration), so it
+                // lives in the effect cache with the effects compiled for it; it starts with a letter so that it is never read as a number
+                // (a uniform named "Infinity..." would be by the WGSL processor, which turns numeric defines into constants)
+                const layout = uniformLayout.join(",");
+                if (this._vertexDeclaration || this._fragmentDeclaration) {
+                    this._uniformLayout = `L${layout};${MaterialPluginManager._EncodeDeclaration(this._vertexDeclaration)};${MaterialPluginManager._EncodeDeclaration(this._fragmentDeclaration)}`;
+                } else {
+                    this._uniformLayout = layout ? "L" + layout : "0";
+                }
                 break;
             }
         }
+    }
+
+    // a declaration as letters, digits and "_" only, so that it fits on the line of a define and is read by no preprocessor: any other
+    // character is written "_" and its code in 2 hexadecimal digits, or "_u" and 4 digits past 0xff. The result is cut in pieces of 64
+    // characters, each one after a "D" and separated by ",": the GLSL preprocessor rejects longer tokens (256 characters in WebGL1,
+    // 1024 in WebGL2), and a piece starting with a digit would be read as a number. The encoding is exact, and has no ";", which
+    // separates the parts of the value
+    private static _EncodeDeclaration(declaration: string): string {
+        const encoded = declaration.replace(/[^A-Za-z0-9]/g, (character) => {
+            const code = character.charCodeAt(0);
+            return code < 0x100 ? "_" + code.toString(16).padStart(2, "0") : "_u" + code.toString(16).padStart(4, "0");
+        });
+        const pieces: string[] = [];
+        for (let start = 0; start < encoded.length; start += 64) {
+            pieces.push("D" + encoded.substring(start, start + 64));
+        }
+        return pieces.join(",");
     }
 
     protected _collectPointNames(shaderType: string, customCode: Nullable<{ [pointName: string]: string }> | undefined): void {
@@ -398,6 +440,8 @@ export class MaterialPluginManager {
                         continue;
                     }
                     if (plugin.resolveIncludes) {
+                        // This runs again when an effect prepares its sources again for a define fallback, and resolves the includes from the
+                        // store as it is then: the includes the effect recorded, and its policy for a missing one, do not apply here.
                         if (processorOptions === null) {
                             processorOptions = {
                                 defines: [], // not used by _ProcessIncludes

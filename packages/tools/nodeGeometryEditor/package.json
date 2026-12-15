@@ -24,16 +24,16 @@
     "devDependencies": {
         "@dev/build-tools": "1.0.0",
         "@dev/core": "1.0.0",
-        "@dev/serializers": "^1.0.0",
         "@dev/materials": "^1.0.0",
+        "@dev/serializers": "^1.0.0",
         "@dev/shared-ui-components": "1.0.0",
-        "@tools/mcp-server-core": "1.0.0",
-        "@tools/nge-mcp-common": "1.0.0",
-        "@tools/snippet-loader": "1.0.0",
         "@fortawesome/fontawesome-svg-core": "^7.3.1",
         "@fortawesome/free-solid-svg-icons": "^7.3.1",
         "@fortawesome/react-fontawesome": "^3.5.0",
-        "@types/react": "^18.3.31",
+        "@tools/mcp-server-core": "1.0.0",
+        "@tools/nge-mcp-common": "1.0.0",
+        "@tools/snippet-loader": "1.0.0",
+        "@types/react": "^18.3.32",
         "@types/react-dom": "^18.3.7"
     },
     "sideEffects": true

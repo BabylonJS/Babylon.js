@@ -3,7 +3,7 @@
  * This component renders individual key points on the curve editor canvas.
  * Includes full tangent editing support for feature parity with v1.
  */
-import * as React from "react";
+import type * as React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ClampKeyFrame, MoveSelectedKeyFrames, type CurveData } from "./curveData";
 import { type KeyPoint, type MainKeyPointInfo, type MainKeyPointPosition, useCurveEditor } from "../normalizedCurveEditorContext";

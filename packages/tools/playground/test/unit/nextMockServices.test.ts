@@ -15,7 +15,7 @@ describe("Playground next mock services", () => {
         documentService.setFileContent("other.js", "");
         editorService.reveal("other.js");
 
-        documentService.newDocument("esm-module");
+        documentService.newDocument("esm-module", { discardUnsavedChanges: true });
 
         expect(editorService.activeFile).toBe("index.js");
         expect(documentService.document.files["index.js"]).toContain("export default");
@@ -25,10 +25,37 @@ describe("Playground next mock services", () => {
         const { documentService } = CreateDocumentAndEditor();
         documentService.setMetadata({ name: "Old title", tags: "old" });
 
-        documentService.newDocument("babylon-esm");
+        documentService.newDocument("babylon-esm", { discardUnsavedChanges: true });
 
         expect(documentService.metadata).toEqual({ name: "", description: "", tags: "" });
         expect(documentService.isDirty).toBe(false);
+    });
+
+    it("only increments document generation when replacing the document", async () => {
+        const { documentService } = CreateDocumentAndEditor();
+        const initialGeneration = documentService.documentGeneration;
+        const observed: number[] = [];
+        documentService.onChanged.add(() => observed.push(documentService.documentGeneration));
+
+        documentService.setFileContent("index.js", "edited");
+        documentService.setMetadata({ name: "Title" });
+        await documentService.saveAsync();
+        await documentService.forkAsync();
+        documentService.newDocument("babylon-esm");
+        await documentService.loadSnippetAsync("mock#0");
+        await documentService.loadSnippetAsync("mock#0");
+
+        expect(observed).toEqual([initialGeneration, initialGeneration, initialGeneration, initialGeneration, initialGeneration + 1, initialGeneration + 2, initialGeneration + 3]);
+    });
+
+    it("requires discard confirmation before opening a snippet over edits in the mock editor", async () => {
+        const { documentService } = CreateDocumentAndEditor();
+        documentService.setFileContent("index.js", "edited");
+
+        await expect(documentService.loadSnippetAsync("mock#2")).rejects.toThrow("Confirm before discarding");
+        expect(documentService.document.files["index.js"]).toBe("edited");
+        await documentService.loadSnippetAsync("#mock#2", { discardUnsavedChanges: true });
+        expect(documentService.origin).toMatchObject({ kind: "snippet", id: "mock", revision: "2" });
     });
 
     it("keeps console history for the latest run only and reports the effective backend", async () => {
@@ -46,10 +73,11 @@ describe("Playground next mock services", () => {
     it("copies the framework pin into the execution snapshot", async () => {
         const { documentService } = CreateDocumentAndEditor();
         const resolverService = MockResolverServiceDefinition.factory() as IResolverService;
+        const version = documentService.document.framework.version;
 
         const snapshot = await resolverService.createSnapshotAsync(documentService.document);
         snapshot.framework.version = "changed";
 
-        expect(documentService.document.framework.version).toBe("0.0.0-mock");
+        expect(documentService.document.framework.version).toBe(version);
     });
 });

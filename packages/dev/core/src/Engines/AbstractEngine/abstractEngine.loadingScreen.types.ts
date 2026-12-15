@@ -21,7 +21,8 @@ declare module "../../Engines/abstractEngine.pure" {
         loadingScreen: ILoadingScreen;
 
         /**
-         * Sets the current loading screen text
+         * Sets the current loading screen text.
+         * The default loading screen renders this value as HTML. Pass only trusted content when using it.
          * @see https://doc.babylonjs.com/features/featuresDeepDive/scene/customLoadingScreen
          */
         loadingUIText: string;

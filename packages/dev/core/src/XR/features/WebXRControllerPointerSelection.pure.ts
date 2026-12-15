@@ -544,15 +544,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 if (camera) {
                     camera.viewport.toGlobalToRef(scene.getEngine().getRenderWidth() / camera.rigCameras.length, scene.getEngine().getRenderHeight(), this._viewportRef);
                     Vector3.ProjectToRef(controllerGlobalPosition, this._identityMatrix, camera.getTransformationMatrix(), this._viewportRef, this._screenCoordinatesRef);
-                    // stay safe
-                    if (
-                        typeof this._screenCoordinatesRef.x === "number" &&
-                        typeof this._screenCoordinatesRef.y === "number" &&
-                        !isNaN(this._screenCoordinatesRef.x) &&
-                        !isNaN(this._screenCoordinatesRef.y) &&
-                        this._screenCoordinatesRef.x !== Infinity &&
-                        this._screenCoordinatesRef.y !== Infinity
-                    ) {
+                    // stay safe: a non-finite value (e.g. -Infinity from hand tracking) would make PointerEvent construction throw
+                    if (isFinite(this._screenCoordinatesRef.x) && isFinite(this._screenCoordinatesRef.y)) {
                         scene.pointerX = this._screenCoordinatesRef.x;
                         scene.pointerY = this._screenCoordinatesRef.y;
 
@@ -565,8 +558,17 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             }
 
             let utilityScenePick = null;
-            if (this._utilityLayerScene) {
-                utilityScenePick = this._utilityLayerScene.pickWithRay(controllerData.tmpRay, this._utilityLayerScene.pointerMovePredicate || this.raySelectionPredicate);
+            // Picking should discover utility content, not create a scene to render every frame.
+            // The default layer is shared by every scene: it only counts here while it is the one drawn over this scene.
+            let utilityScene = this._options.customUtilityLayerScene;
+            if (!utilityScene) {
+                const defaultLayer = UtilityLayerRenderer._DefaultUtilityLayer;
+                if (defaultLayer && defaultLayer.originalScene === this._scene) {
+                    utilityScene = defaultLayer.utilityLayerScene;
+                }
+            }
+            if (utilityScene) {
+                utilityScenePick = utilityScene.pickWithRay(controllerData.tmpRay, utilityScene.pointerMovePredicate || this.raySelectionPredicate);
             }
 
             const originalScenePick = this._scene.pickWithRay(controllerData.tmpRay, this._scene.pointerMovePredicate || this.raySelectionPredicate);

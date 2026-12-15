@@ -29,6 +29,8 @@ export interface ISaveResult {
 export interface IDocumentService extends IService<typeof DocumentServiceIdentity> {
     /** The current document. Deeply read-only; change it through the service operations. */
     readonly document: DeepReadonly<IPlaygroundDocument>;
+    /** Increments on new, load, or other wholesale replacement, but not on file edits, metadata changes, saves, or forks. */
+    readonly documentGeneration: number;
     /** Snippet metadata. */
     readonly metadata: Readonly<IDocumentMetadata>;
     /** Where the document came from. */
@@ -38,10 +40,12 @@ export interface IDocumentService extends IService<typeof DocumentServiceIdentit
     /** Fires after any change to the document, metadata, origin, or dirty state. */
     readonly onChanged: IReadonlyObservable<void>;
 
-    /** Starts a new document from the default template for a profile. */
-    newDocument(runtime: RuntimeProfile): void;
-    /** Loads a snippet (`"ID"` or `"ID#revision"`). Never rewrites or republishes it. */
-    loadSnippetAsync(id: string): Promise<void>;
+    /** Starts a new document or resumes the workspace draft. Dirty edits require explicit discard. */
+    newDocument(runtime: RuntimeProfile, options?: { discardUnsavedChanges?: boolean }): void;
+    /** Synchronously writes any pending draft. Returns true only when the latest edits are in local storage. If absent, edits are not recoverable. */
+    flushDraft?(): boolean;
+    /** Loads a snippet (`"ID"` or `"ID#revision"`). Rejects if current edits cannot be kept, unless the user explicitly chose to discard them. */
+    loadSnippetAsync(id: string, options?: { discardUnsavedChanges?: boolean }): Promise<void>;
     /** Replaces one file's content. */
     setFileContent(path: string, content: string): void;
     /** Updates metadata. */

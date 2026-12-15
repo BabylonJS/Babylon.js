@@ -14,6 +14,8 @@ import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaus
 import { Material } from "core/Materials/material";
 import { NodeMaterial } from "core/Materials/Node/nodeMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import type { SubMesh } from "core/Meshes/subMesh";
+import type { UniformBuffer } from "core/Materials/uniformBuffer";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { GaussianSplattingMeshBase } from "core/Meshes/GaussianSplatting/gaussianSplattingMeshBase";
 import { GaussianSplattingCompoundMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingCompoundMesh";
@@ -236,7 +238,9 @@ describe("GaussianSplattingMesh point-splatting settings", () => {
         expect(mesh["_forcedSortPending"]).toBe(false);
         mesh["_readyToDisplay"] = false;
         expect(mesh.isReady(false)).toBe(false);
-        await vi.waitFor(() => expect(depth["_shadersLoaded"]).toBe(true));
+        // Shader loading is cleanup, not a one-second performance requirement on busy CI workers.
+        await vi.dynamicImportSettled();
+        expect(depth["_shadersLoaded"]).toBe(true);
         controller["_renderer"] = null;
         scene.dispose();
         engine.dispose();
@@ -420,6 +424,65 @@ describe("GaussianSplattingMesh point-splatting settings", () => {
         const fractional = debug.getResolvedPartData(1, engine);
         expect(fractional).not.toBe(updated);
         expect(debug.getResolvedPartData(1, engine)).toBe(fractional);
+
+        scene.dispose();
+        engine.dispose();
+    });
+
+    it("stores opacity ranges in raw units and rebuilds them only when a part scale changes", () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxVertexUniformVectors = 1024;
+        const scene = new Scene(engine);
+        const material = new GaussianSplattingMaterial("splat", scene);
+        const debug = new GaussianSplattingDebugMaterialPlugin(material);
+        const scales = [1, 1.5625, 0];
+        const mesh = { isCompound: true, getPartOpacityScale: (i: number) => scales[i] ?? 1 } as unknown as GaussianSplattingMesh;
+        debug["_partCount"] = 3;
+        debug.opacityCulling = { min: 0.25, max: 1 };
+
+        const sync = (): boolean => debug["_syncPartOpacityRangeScales"](mesh, 3);
+        expect(sync()).toBe(true);
+        const data = debug.getResolvedPartData(3, engine, mesh);
+        const maxParts = data.maxPartCount;
+        const range = (part: number) => [data.data[(maxParts + part) * 4 + 2], data.data[(maxParts + part) * 4 + 3]];
+        expect(range(0)).toEqual([0.25, 1]);
+        expect(range(1)[0]).toBeCloseTo(0.25 / 1.5625, 6);
+        expect(range(1)[1]).toBeCloseTo(1 / 1.5625, 6);
+        // Zero scale: final opacity is always 0, which is outside [0.25, 1].
+        expect(range(2)[0]).toBeGreaterThan(range(2)[1]);
+        expect(debug.getResolvedPartData(3, engine, mesh)).toBe(data);
+
+        scales[1] = 2;
+        const updated = debug.getResolvedPartData(3, engine, mesh);
+        expect(updated).not.toBe(data);
+        expect(updated.data[(maxParts + 1) * 4 + 3]).toBeCloseTo(0.5, 6);
+
+        debug.opacityCulling = { min: 0, max: 1 };
+        scales[2] = 1;
+        expect(debug.getResolvedPartData(3, engine, mesh).data[(maxParts + 2) * 4 + 2]).toBe(0);
+
+        scene.dispose();
+        engine.dispose();
+    });
+
+    it("keeps unfiltered parts unbounded and applies a standalone mesh opacity scale to point debug ranges", () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxVertexUniformVectors = 1024;
+        const scene = new Scene(engine);
+        const material = new GaussianSplattingMaterial("splat", scene);
+        const debug = new GaussianSplattingDebugMaterialPlugin(material);
+
+        debug.setPartOptions(0, { opacityCulling: { min: 0.4, max: 0.6 } });
+        const unfiltered = debug.getResolvedPartData(2, engine);
+        const maxParts = unfiltered.maxPartCount;
+        const range = (data: Float32Array, part: number) => [data[(maxParts + part) * 4 + 2], data[(maxParts + part) * 4 + 3]];
+        expect(range(unfiltered.data, 1)).toEqual([-1e9, 1e9]);
+
+        const standalone = { isCompound: false, opacityScale: 0.5 } as unknown as GaussianSplattingMesh;
+        debug.opacityCulling = { min: 0.4, max: 0.6 };
+        const scaled = debug.getResolvedPartData(1, engine, standalone);
+        expect(range(scaled.data, 0)[0]).toBeCloseTo(0.8, 6);
+        expect(range(scaled.data, 0)[1]).toBeCloseTo(1.2, 6);
 
         scene.dispose();
         engine.dispose();
@@ -1060,6 +1123,87 @@ describe("GaussianSplattingMesh point-splatting settings", () => {
         expect(setParts.mock.lastCall![0][13]).toBe(3);
 
         singleController["_renderer"] = null;
+        scene.dispose();
+        engine.dispose();
+    });
+
+    it("rebuilds the classic debug texture after the point path consumed a part scale change", () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxVertexUniformVectors = 1024;
+        const scene = new Scene(engine);
+        const material = new GaussianSplattingMaterial("splat", scene);
+        const debug = new GaussianSplattingDebugMaterialPlugin(material);
+        const scales = [1, 1];
+        const mesh = { isCompound: true, getPartOpacityScale: (i: number) => scales[i] ?? 1 } as unknown as GaussianSplattingMesh;
+        debug["_partCount"] = 2;
+        debug.opacityCulling = { min: 0.25, max: 1 };
+        const rebuild = vi.spyOn(debug as unknown as { _updateOrCreateTexture: () => void }, "_updateOrCreateTexture");
+        const subMesh = {
+            effect: { setTexture: vi.fn() },
+            getMesh: () => ({ material: { _sourceMesh: mesh } }),
+        } as unknown as SubMesh;
+        const bind = () => debug.bindForSubMesh(null as unknown as UniformBuffer, scene, engine, subMesh);
+
+        bind();
+        bind();
+        expect(rebuild).toHaveBeenCalledTimes(1);
+
+        // The point path consumes the change first; the next classic bind must still refresh the texture.
+        scales[0] = 1.5625;
+        debug.getResolvedPartData(2, engine, mesh);
+        bind();
+        expect(rebuild).toHaveBeenCalledTimes(2);
+        bind();
+        expect(rebuild).toHaveBeenCalledTimes(2);
+
+        scene.dispose();
+        engine.dispose();
+    });
+
+    it("converts debug opacity ranges with the current part scales when point data is uploaded", () => {
+        const engine = new NullEngine();
+        (engine.getCaps() as { maxVertexUniformVectors: number }).maxVertexUniformVectors = 256;
+        (engine.getCaps() as { maxTextureSize: number }).maxTextureSize = 16;
+        const scene = new Scene(engine);
+        const renderer = Object.create(GaussianPointSplattingRenderer.prototype) as GaussianPointSplattingRenderer;
+        vi.spyOn(renderer, "updateSplats").mockImplementation(() => {});
+        const setParts = vi.spyOn(renderer, "setPartData").mockImplementation(() => {});
+
+        const mesh = new GaussianSplattingCompoundMesh("splat", null, scene);
+        const controller = CreateController(mesh);
+        mesh.disableDepthSort = true;
+        mesh.addParts(
+            ["first", "second"].map((name) => {
+                const source = new GaussianSplattingMesh(name, null, scene);
+                source.disableDepthSort = true;
+                source.updateData(new ArrayBuffer(32));
+                return source;
+            })
+        );
+        const material = new GaussianSplattingMaterial("material", scene);
+        mesh.material = material;
+        const debug = new GaussianSplattingDebugMaterialPlugin(material);
+        debug.opacityCulling = { min: 0.25, max: 1 };
+        controller["_renderer"] = renderer;
+        controller["_syncData"]();
+
+        // Part 0 is a SOG v3 part; the range is stored in raw units. Rows are 4 floats, row 1 holds min/max opacity in z/w.
+        mesh["_partOpacityScales"][0] = 1.5625;
+        mesh["_partOpacityScales"][1] = 1;
+        controller["_uploadParts"]();
+        let parts = setParts.mock.lastCall![0];
+        expect(parts[24 + 2]).toBeCloseTo(0.25 / 1.5625, 6);
+        expect(parts[24 + 3]).toBeCloseTo(1 / 1.5625, 6);
+        expect(parts[40 + 24 + 2]).toBeCloseTo(0.25, 6);
+
+        // The scale changes without any classic bind in between (e.g. part replaced/compacted while rendering points).
+        mesh["_partOpacityScales"][0] = 1;
+        controller["_uploadParts"]();
+        parts = setParts.mock.lastCall![0];
+        expect(parts[24 + 2]).toBeCloseTo(0.25, 6);
+        expect(parts[24 + 3]).toBeCloseTo(1, 6);
+
+        controller["_renderer"] = null;
         scene.dispose();
         engine.dispose();
     });

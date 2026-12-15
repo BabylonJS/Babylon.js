@@ -207,7 +207,8 @@ export class FrameGraphShadowGeneratorTask extends FrameGraphTask {
 
     private _useOpacityTextureForTransparentShadow = false;
     /**
-     * If this is true, use the opacity texture's alpha channel for transparent shadows instead of the diffuse one
+     * If this is true, use the opacity texture for transparent shadows instead of the diffuse one.
+     * See {@link ShadowGenerator.useOpacityTextureForTransparentShadow} for the texture and channel each material uses.
      */
     public get useOpacityTextureForTransparentShadow() {
         return this._useOpacityTextureForTransparentShadow;

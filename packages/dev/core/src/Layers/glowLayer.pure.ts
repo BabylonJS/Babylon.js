@@ -198,9 +198,7 @@ export class GlowLayer extends EffectLayer {
                 height: blurTextureHeight,
             },
             this._scene,
-            false,
-            true,
-            textureType
+            { type: textureType, generateDepthBuffer: false }
         );
         this._blurTexture1.wrapU = Texture.CLAMP_ADDRESSMODE;
         this._blurTexture1.wrapV = Texture.CLAMP_ADDRESSMODE;
@@ -218,9 +216,7 @@ export class GlowLayer extends EffectLayer {
                 height: blurTextureHeight2,
             },
             this._scene,
-            false,
-            true,
-            textureType
+            { type: textureType, generateDepthBuffer: false }
         );
         this._blurTexture2.wrapU = Texture.CLAMP_ADDRESSMODE;
         this._blurTexture2.wrapV = Texture.CLAMP_ADDRESSMODE;

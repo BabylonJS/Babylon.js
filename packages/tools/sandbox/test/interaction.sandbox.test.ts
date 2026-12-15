@@ -604,3 +604,260 @@ test("inspector is opened when clicking on the button", async ({ page }) => {
     // check snapshot of the page
     await expect(page).toHaveScreenshot({ maxDiffPixels: 15000 });
 });
+
+test("inspector adapts to narrow, short, and fractional container sizes without collapsing content-sized hosts", async ({ page }) => {
+    test.setTimeout(60000);
+    await page.goto(url + (snapshot ? "&" : "?") + "assetUrl=https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Models/main/2.0/Box/glTF-Binary/Box.glb", {
+        waitUntil: "load",
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await waitForSandboxLoad(page);
+
+    await page.getByTitle("Display inspector").click();
+    const inspectorHost = page.locator("#babylon-inspector-container");
+    await expect(inspectorHost).toBeVisible();
+    // Wait for both side panes to mount inside the shell before measuring DOM geometry.
+    await expect(inspectorHost.getByText("Scene Explorer")).toBeVisible();
+    await expect(inspectorHost.getByText("Properties")).toBeVisible();
+
+    // Dismiss the first-run Extensions teaching popover if visible so tab controls are unobstructed.
+    const dismissPopoverButton = page.locator(".fui-TeachingPopoverHeader__dismissButton");
+    if (await dismissPopoverButton.isVisible().catch(() => false)) {
+        await dismissPopoverButton.click();
+    }
+
+    // Dock a second right-hand pane to the bottom so the vertical split slider divider is rendered.
+    const statsTab = inspectorHost.locator('[role="radio"][value="Statistics"]');
+    await expect(statsTab).toBeVisible();
+    await statsTab.click();
+    await expect(inspectorHost.getByText("Statistics")).toBeVisible();
+    await inspectorHost.getByText("Statistics").locator("..").locator("button").click();
+    await page.getByRole("menuitem", { name: "Bottom Right" }).click();
+    const verticalSlider = inspectorHost.getByRole("slider", { name: "Resize side pane height" });
+    await expect(verticalSlider).toBeVisible();
+
+    const setHostBox = async (w: number, h: number) => {
+        await page.evaluate(
+            ({ width, height }) => {
+                const root = document.getElementById("babylon-inspector-container")!;
+                root.style.inset = "auto";
+                root.style.top = "0";
+                root.style.left = "0";
+                root.style.width = `${width}px`;
+                root.style.height = `${height}px`;
+            },
+            { width: w, height: h }
+        );
+    };
+
+    const origHostStyles = await page.evaluate(() => {
+        const root = document.getElementById("babylon-inspector-container")!;
+        return { inset: root.style.inset, width: root.style.width, height: root.style.height, position: root.style.position, containerType: root.style.containerType };
+    });
+
+    const result = await page.evaluate(() => {
+        const root = document.getElementById("babylon-inspector-container")!;
+        const mainView = root.querySelector(".fui-FluentProvider > div") as HTMLElement;
+        const vcc = mainView.children[0] as HTMLElement;
+        const [left, center, right] = Array.from(vcc.children) as HTMLElement[];
+        const leftResizer = left.querySelector("[style*='pointer-events']") as HTMLElement;
+        const rightDivider = right.querySelector('.fui-Divider[role="slider"][aria-orientation="vertical"]') as HTMLElement;
+
+        const desktop = {
+            rootContainerType: getComputedStyle(root).containerType,
+            rootContainerName: getComputedStyle(root).containerName,
+            mainViewContainerType: getComputedStyle(mainView).containerType,
+            leftW: Math.round(left.getBoundingClientRect().width),
+            centerW: Math.round(center.getBoundingClientRect().width),
+            rightW: Math.round(right.getBoundingClientRect().width),
+            resizerDisplay: getComputedStyle(leftResizer).display,
+            dividerDisplay: getComputedStyle(rightDivider).display,
+            dividerCursor: getComputedStyle(rightDivider).cursor,
+        };
+
+        // Measure fractional and responsive container dimensions directly on the sized Inspector host.
+        const measureBox = (w: number, h: number) => {
+            root.style.inset = "auto";
+            root.style.top = "0";
+            root.style.left = "0";
+            root.style.width = `${w}px`;
+            root.style.height = `${h}px`;
+            return {
+                vccDir: getComputedStyle(vcc).flexDirection,
+                leftW: Math.round(left.getBoundingClientRect().width),
+                centerW: Math.round(center.getBoundingClientRect().width),
+                centerH: Math.round(center.getBoundingClientRect().height),
+                rightW: Math.round(right.getBoundingClientRect().width),
+                resizerDisplay: getComputedStyle(leftResizer).display,
+                dividerDisplay: getComputedStyle(rightDivider).display,
+            };
+        };
+
+        const fracWidth = measureBox(560.5, 600);
+        const fracHeight = measureBox(400, 419.5);
+        const portrait = measureBox(560, 600);
+        const shortNarrow = measureBox(390, 252);
+
+        const leftInner = left.querySelector("[style*='--shell-pane-width']") as HTMLElement;
+        const leftTopBarDiv = leftInner.children[0] as HTMLElement;
+        const leftBar = Array.from(leftTopBarDiv.children).find((el) => getComputedStyle(el).overflowX === "auto") as HTMLElement | undefined;
+        const leftCollapseBtn = leftTopBarDiv.querySelector('button[aria-label="Hide Side Pane"]') as HTMLElement;
+        const leftCollapseRect = leftCollapseBtn.getBoundingClientRect();
+        const shortToolbar = {
+            collapseVisible: leftCollapseRect.width > 0 && leftCollapseRect.right <= left.getBoundingClientRect().right + 1,
+            barScrollable: leftBar ? leftBar.scrollWidth > leftBar.clientWidth : false,
+        };
+
+        return { desktop, fracWidth, fracHeight, portrait, shortNarrow, shortToolbar };
+    });
+
+    expect(result.desktop.rootContainerType).toBe("size");
+    expect(result.desktop.rootContainerName).toBe("babylon-shell");
+    expect(result.desktop.mainViewContainerType).toBe("normal");
+    expect(result.desktop.leftW).toBe(350);
+    expect(result.desktop.rightW).toBe(350);
+    expect(result.desktop.resizerDisplay).not.toBe("none");
+    expect(result.desktop.dividerDisplay).not.toBe("none");
+    expect(result.desktop.dividerCursor).toBe("ns-resize");
+
+    // Fractional sizes must not fall into any breakpoint gap.
+    expect(result.fracWidth.vccDir).toBe("row");
+    expect(result.fracWidth.centerW).toBeGreaterThan(150);
+    expect(result.fracWidth.resizerDisplay).toBe("none");
+
+    expect(result.fracHeight.vccDir).toBe("row");
+    expect(result.fracHeight.centerW).toBeGreaterThan(100);
+    expect(result.fracHeight.resizerDisplay).toBe("none");
+
+    // Portrait stacks vertically with canvas on top, panes full width, and vertical slider hidden.
+    expect(result.portrait.vccDir).toBe("column");
+    expect(result.portrait.centerH).toBeGreaterThanOrEqual(250);
+    expect(result.portrait.leftW).toBe(560);
+    expect(result.portrait.resizerDisplay).toBe("none");
+    expect(result.portrait.dividerDisplay).toBe("none");
+
+    // Short narrow embed keeps collapse reachable and toolbar actions scrollable.
+    expect(result.shortNarrow.centerW).toBeGreaterThan(100);
+    expect(result.shortToolbar.collapseVisible).toBe(true);
+    expect(result.shortToolbar.barScrollable).toBe(true);
+
+    // Compact-short clamp (720x450) hides the vertical slider from pointer, keyboard, and assistive technology.
+    await setHostBox(720, 450);
+    await expect(verticalSlider).toBeHidden();
+    await expect(verticalSlider).toHaveCount(0);
+    const shortClampFocusable = await page.evaluate(() => {
+        const slider = document.querySelector('#babylon-inspector-container .fui-Divider[role="slider"][aria-orientation="vertical"]') as HTMLElement;
+        slider.focus();
+        return document.activeElement === slider;
+    });
+    expect(shortClampFocusable).toBe(false);
+
+    // Taller compact layout (720x650) exposes the vertical slider and keeps it operable via keyboard and pointer.
+    await setHostBox(720, 650);
+    await expect(verticalSlider).toBeVisible();
+    await expect(verticalSlider).toHaveCount(1);
+    const beforeResizeHeight = await page.evaluate(() => {
+        const bottomPane = document.querySelector("#babylon-inspector-container [style*='--shell-bottom-pane-height']") as HTMLElement;
+        return Math.round(bottomPane.getBoundingClientRect().height);
+    });
+    await verticalSlider.focus();
+    await expect(verticalSlider).toBeFocused();
+    await page.keyboard.press("ArrowUp");
+    await expect
+        .poll(async () => {
+            return await page.evaluate(() => {
+                const bottomPane = document.querySelector("#babylon-inspector-container [style*='--shell-bottom-pane-height']") as HTMLElement;
+                return Math.round(bottomPane.getBoundingClientRect().height);
+            });
+        })
+        .toBeGreaterThan(beforeResizeHeight);
+    const afterKeyboardHeight = await page.evaluate(() => {
+        const bottomPane = document.querySelector("#babylon-inspector-container [style*='--shell-bottom-pane-height']") as HTMLElement;
+        return Math.round(bottomPane.getBoundingClientRect().height);
+    });
+    const sliderBox = await verticalSlider.boundingBox();
+    expect(sliderBox).not.toBeNull();
+    await page.mouse.move(sliderBox!.x + sliderBox!.width / 2, sliderBox!.y + sliderBox!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(sliderBox!.x + sliderBox!.width / 2, sliderBox!.y + sliderBox!.height / 2 - 20, { steps: 4 });
+    await page.mouse.up();
+    await expect
+        .poll(async () => {
+            return await page.evaluate(() => {
+                const bottomPane = document.querySelector("#babylon-inspector-container [style*='--shell-bottom-pane-height']") as HTMLElement;
+                return Math.round(bottomPane.getBoundingClientRect().height);
+            });
+        })
+        .toBeGreaterThan(afterKeyboardHeight);
+
+    // At an ultra-narrow short embed (240x252 -> ~79px side panes), the action strip must yield space
+    // so both buttons of the right collapse/undock SplitButton remain visible, inside the pane, and clickable.
+    await setHostBox(240, 252);
+    const rightCollapseSplitButton = inspectorHost.locator(".fui-SplitButton").filter({
+        has: page.getByRole("button", { name: "Right side pane options" }),
+    });
+    const rightHideButton = rightCollapseSplitButton.getByRole("button", { name: "Hide Side Pane" });
+    const rightOptionsButton = rightCollapseSplitButton.getByRole("button", { name: "Right side pane options" });
+    await expect(rightHideButton).toBeVisible();
+    await expect(rightOptionsButton).toBeVisible();
+
+    const ultraNarrowSplitMetrics = await page.evaluate(() => {
+        const root = document.getElementById("babylon-inspector-container")!;
+        const mainView = root.querySelector(".fui-FluentProvider > div") as HTMLElement;
+        const vcc = mainView.children[0] as HTMLElement;
+        const right = vcc.children[2] as HTMLElement;
+        const rightPaneRect = right.getBoundingClientRect();
+        const hideBtn = right.querySelector('button[aria-label="Hide Side Pane"]') as HTMLElement;
+        const optionsBtn = right.querySelector('button[aria-label="Right side pane options"]') as HTMLElement;
+        const splitBtn = hideBtn?.closest(".fui-SplitButton");
+        const isHit = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return Boolean(hit && (el === hit || el.contains(hit)));
+        };
+        const inPane = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && r.left >= rightPaneRect.left - 1 && r.right <= rightPaneRect.right + 1;
+        };
+        return {
+            sameSplitButton: Boolean(splitBtn && splitBtn === optionsBtn?.closest(".fui-SplitButton")),
+            hideInPane: Boolean(hideBtn && inPane(hideBtn)),
+            optionsInPane: Boolean(optionsBtn && inPane(optionsBtn)),
+            hideReachable: Boolean(hideBtn && isHit(hideBtn)),
+            optionsReachable: Boolean(optionsBtn && isHit(optionsBtn)),
+        };
+    });
+    expect(ultraNarrowSplitMetrics.sameSplitButton).toBe(true);
+    expect(ultraNarrowSplitMetrics.hideInPane).toBe(true);
+    expect(ultraNarrowSplitMetrics.optionsInPane).toBe(true);
+    expect(ultraNarrowSplitMetrics.hideReachable).toBe(true);
+    expect(ultraNarrowSplitMetrics.optionsReachable).toBe(true);
+
+    // Exercise both buttons of the right collapse/undock SplitButton at 240x252.
+    await rightOptionsButton.click();
+    await expect(page.getByRole("menuitem", { name: "Undock" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menuitem", { name: "Undock" })).toBeHidden();
+    await rightHideButton.click();
+    await expect(rightOptionsButton).toBeHidden();
+
+    // Verify a content-sized auto-height host (no size containment on the host) preserves intrinsic height.
+    const autoHeight = await page.evaluate((orig) => {
+        const root = document.getElementById("babylon-inspector-container")!;
+        const mainView = root.querySelector(".fui-FluentProvider > div") as HTMLElement;
+        root.style.position = "static";
+        root.style.height = "auto";
+        root.style.width = "600px";
+        root.style.containerType = "normal";
+        const measured = Math.round(mainView.getBoundingClientRect().height);
+        root.style.position = orig.position;
+        root.style.inset = orig.inset;
+        root.style.width = orig.width;
+        root.style.height = orig.height;
+        root.style.containerType = orig.containerType;
+        return measured;
+    }, origHostStyles);
+
+    // Content-sized host must keep non-zero intrinsic height.
+    expect(autoHeight).toBeGreaterThan(50);
+});

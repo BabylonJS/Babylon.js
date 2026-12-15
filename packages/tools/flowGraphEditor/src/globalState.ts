@@ -1067,8 +1067,7 @@ export class GlobalState {
             }
 
             // Lightweight update: only refresh the execution time label
-            // instead of the full graphNode.refresh() which touches innerHTML,
-            // display manager, all ports, and all visual properties.
+            // instead of calling graphNode.refresh() to update the entire node.
             const execTime = graphNode.content.executionTime ?? 0;
             if (execTime >= 0 && graphNode.executionTimeElement) {
                 const formatted = `${execTime.toFixed(2)} ms`;

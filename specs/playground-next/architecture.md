@@ -17,6 +17,7 @@ The preview is a second Vite entry in `packages/tools/playground`, built beside 
 Commands, from `packages/tools/playground`:
 
 - `npm run serve:next` serves the preview at `http://localhost:1339/next/`.
+  When testing against this dev server, the [runner browser test](runner-isolation.md#runner-browser-test) also needs `PLAYGROUND_NEXT_DEV=1` alongside `PLAYGROUND_NEXT_URL`.
 - `npm run build:next` builds the preview only. `npm run build` and `npm run build:deployment` build legacy first, then the preview.
 - Run browser tests against a build with `PLAYGROUND_BASE_URL=http://127.0.0.1:1338/ npx playwright test -c ./playwright.config.ts --project=playground` from the repo root while `npx vite preview --port 1338` serves `dist`. That runs the legacy and preview tests together, as CI does against the deployed snapshot.
 - Preview tests are opt-in: without `PLAYGROUND_BASE_URL` or `PLAYGROUND_NEXT_URL` (for example `http://localhost:1339/next/` with `serve:next`) they are skipped, so legacy-only runs need no preview server. Every preview test file must follow this pattern and wait for `#root[data-playground-next-ready="true"]`, which `src/next/readyService.ts` sets once the shell and all core services exist.
@@ -46,6 +47,10 @@ flowchart TB
 ## Document format
 
 Modern documents use format version 3 (see `src/next/contracts/document.ts`), carried inside the existing snippet envelope. Readers (snippet-loader, babylonServer, helper scripts, CLI and MCP consumers) must understand V3 before any writer emits it. Documents without explicit runtime metadata keep their historical meaning. Loading never rewrites or republishes a snippet.
+
+The opt-in preview accepts `#ID` (revision `0`) and `#ID#revision`, and the Open command accepts the same references. Share copies a preview link to the loaded revision, not the current local edits. Drafts are stored separately from the legacy Playground, per snippet revision or in the new-snippet workspace. Open checks for the latest exact-revision draft after the snippet request settles, including when it fails. New from a loaded snippet resumes the workspace draft if one exists. New requires explicit discard of dirty edits; Open requires it if local storage cannot keep the latest edits. Draft cleanup checks that storage still contains the version this tab last restored or wrote. Remote Save is disabled until the V3 readers ship.
+
+Monaco loads Babylon declarations for the document's framework pin. Classic includes the injected `engine` and `canvas` globals; Babylon ESM uses ambient package and deep-import adapters backed by the UMD declarations. These adapters approximate module exports for editing and do not determine what the runtime can import. Generic ESM does not load Babylon declarations.
 
 ## Streams and file ownership
 

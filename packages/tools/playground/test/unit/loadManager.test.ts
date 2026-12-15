@@ -29,7 +29,8 @@ vi.mock(
 const mockFetchSnippet = vi.fn();
 const mockParseSnippetResponse = vi.fn();
 
-vi.mock("@tools/snippet-loader", () => ({
+vi.mock("@tools/snippet-loader", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@tools/snippet-loader")>()),
     FetchSnippet: (...args: unknown[]) => mockFetchSnippet(...args),
     ParseSnippetResponse: (...args: unknown[]) => mockParseSnippetResponse(...args),
 }));
@@ -38,9 +39,9 @@ vi.mock("../../src/tools/localSession", () => ({
     ReadLastLocal: vi.fn(),
 }));
 
-import { Observable } from "@dev/core";
-import { type IPlaygroundSnippetResult, type ISnippetServerResponse, type IV2Manifest, type IRuntimeFeatures } from "@tools/snippet-loader";
+import { PlaygroundDocumentRequiresPreviewError, type IPlaygroundSnippetResult, type ISnippetServerResponse, type IV2Manifest, type IRuntimeFeatures } from "@tools/snippet-loader";
 import { ReadLastLocal } from "../../src/tools/localSession";
+import { GlobalState } from "../../src/globalState";
 import { type Mock } from "vitest";
 
 // ---------------------------------------------------------------------------
@@ -48,34 +49,7 @@ import { type Mock } from "vitest";
 // ---------------------------------------------------------------------------
 
 function createMockGlobalState() {
-    return {
-        SnippetServerUrl: "https://snippet.babylonjs.com",
-        currentCode: "",
-        language: "JS",
-        currentSnippetTitle: "",
-        currentSnippetDescription: "",
-        currentSnippetTags: "",
-        currentSnippetToken: "",
-        currentSnippetRevision: "",
-        files: {} as Record<string, string>,
-        activeFilePath: "index.js",
-        importsMap: {} as Record<string, string>,
-        entryFilePath: "index.js",
-        loadingCodeInProgress: false,
-
-        onLoadRequiredObservable: new Observable<string>(),
-        onLocalLoadRequiredObservable: new Observable<void>(),
-        onDisplayWaitRingObservable: new Observable<boolean>(),
-        onCodeLoaded: new Observable<string>(),
-        onErrorObservable: new Observable<{ message: string }>(),
-        onV2HydrateRequiredObservable: new Observable<IV2Manifest>(),
-        onMetadataUpdatedObservable: new Observable<void>(),
-        onEngineChangedObservable: new Observable<string | void>(),
-        onLanguageChangedObservable: new Observable<void>(),
-        onEngineSwitchDialogRequiredObservable: new Observable<{ currentEngine: string; targetEngine: string; resolve: (val: boolean) => void }>(),
-
-        showEngineSwitchDialogAsync: vi.fn().mockResolvedValue(false),
-    };
+    return Object.assign(new GlobalState(), { showEngineSwitchDialogAsync: vi.fn().mockResolvedValue(false) });
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +111,9 @@ function createLocationMock() {
         },
         search: "",
         pathname: "/",
-        href: "http://localhost:1338/",
+        get href() {
+            return `http://localhost:1338/${hashValue}`;
+        },
     };
 }
 
@@ -228,7 +204,7 @@ describe("LoadManager", () => {
         (globalThis as any).location.hash = hash; // eslint-disable-line @typescript-eslint/no-explicit-any
 
         // Constructor calls _checkHash -> _loadPlayground -> async fetch
-        void new LoadManagerCtor(globalState as never);
+        void new LoadManagerCtor(globalState);
 
         return hydratePromise;
     }
@@ -236,14 +212,14 @@ describe("LoadManager", () => {
     /**
      * Helper that waits for the error observable instead of hydration.
      */
-    async function loadViaHashExpectError(hash: string, globalState: ReturnType<typeof createMockGlobalState>): Promise<{ message: string }> {
-        const errorPromise = new Promise<{ message: string }>((resolve) => {
-            globalState.onErrorObservable.add(resolve);
+    async function loadViaHashExpectError(hash: string, globalState: ReturnType<typeof createMockGlobalState>) {
+        const errorPromise = new Promise((resolve) => {
+            globalState.onErrorObservable.add((error) => resolve(error));
         });
 
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (globalThis as any).location.hash = hash;
-        void new LoadManagerCtor(globalState as never);
+        void new LoadManagerCtor(globalState);
 
         return errorPromise;
     }
@@ -253,6 +229,127 @@ describe("LoadManager", () => {
     // -------------------------------------------------------------------
 
     describe("loading via FetchSnippet", () => {
+        it("rejects V3 without hydrating or retaining a save target", async () => {
+            const globalState = createMockGlobalState();
+            const hydrate = vi.fn();
+            const loadCode = vi.fn();
+            const waitRing = vi.fn();
+            globalState.onV2HydrateRequiredObservable.add(hydrate);
+            globalState.onCodeLoaded.add(loadCode);
+            globalState.onDisplayWaitRingObservable.add(waitRing);
+            mockFetchSnippet.mockResolvedValueOnce({});
+            mockParseSnippetResponse.mockRejectedValueOnce(new PlaygroundDocumentRequiresPreviewError());
+
+            const notice = new Promise((resolve) => globalState.onUnsupportedPlaygroundDocumentChangedObservable.addOnce((message) => resolve(message)));
+            location.hash = "#PREVIEW#7";
+            void new LoadManagerCtor(globalState);
+
+            expect(await notice).toBe("This V3 snippet cannot run in the legacy Playground.");
+            expect(location.hash).toBe("#PREVIEW#7");
+            expect(globalState.currentSnippetToken).toBe("");
+            expect(globalState.unsupportedPlaygroundDocument).toBeTruthy();
+            expect(globalState.loadingCodeInProgress).toBe(false);
+            expect(waitRing).toHaveBeenLastCalledWith(false, expect.anything());
+            expect(hydrate).not.toHaveBeenCalled();
+            expect(loadCode).not.toHaveBeenCalled();
+        });
+
+        it("does not hydrate an older legacy load after the V3 handoff", async () => {
+            const globalState = createMockGlobalState();
+            const hydrate = vi.fn();
+            const dialog = Promise.withResolvers<boolean>();
+            globalState.onV2HydrateRequiredObservable.add(hydrate);
+            globalState.showEngineSwitchDialogAsync.mockReturnValueOnce(dialog.promise);
+            mockFetchSnippet.mockResolvedValue({});
+            mockParseSnippetResponse.mockResolvedValueOnce(makePlaygroundResult({ engineType: "WebGPU" }));
+            mockParseSnippetResponse.mockRejectedValueOnce(new PlaygroundDocumentRequiresPreviewError());
+            location.hash = "#LEGACY#0";
+            void new LoadManagerCtor(globalState as never);
+            await vi.waitFor(() => expect(globalState.showEngineSwitchDialogAsync).toHaveBeenCalledOnce());
+
+            location.hash = "#PREVIEW#7";
+            const error = new Promise((resolve) => globalState.onUnsupportedPlaygroundDocumentChangedObservable.addOnce((message) => resolve(message)));
+            globalState.onLoadRequiredObservable.notifyObservers("#PREVIEW#7");
+            await error;
+            dialog.resolve(true);
+            await dialog.promise;
+
+            expect(globalState.unsupportedPlaygroundDocument).toBeTruthy();
+            expect(hydrate).not.toHaveBeenCalled();
+        });
+
+        it("keeps an imported V3 rejection when an already queued hashchange arrives", async () => {
+            const state = createMockGlobalState();
+            const hydrate = vi.fn();
+            state.onV2HydrateRequiredObservable.add(hydrate);
+            mockFetchSnippet.mockResolvedValue({});
+            mockParseSnippetResponse.mockResolvedValueOnce(makePlaygroundResult());
+            await loadViaHash("#LEGACY#0", state);
+            const hashChange = vi.mocked(window.addEventListener).mock.calls.findLast(([event]) => event === "hashchange")?.[1];
+            expect(hashChange).toBeTypeOf("function");
+            const picker = Object.assign(window, { showOpenFilePicker: vi.fn(async () => [{ getFile: async () => ({ text: async () => "{}" }) }]) });
+            vi.mocked(history.replaceState).mockImplementationOnce(() => {
+                location.hash = "";
+            });
+            mockParseSnippetResponse.mockRejectedValueOnce(new PlaygroundDocumentRequiresPreviewError());
+            try {
+                const notice = new Promise((resolve) => state.onUnsupportedPlaygroundDocumentChangedObservable.addOnce((message) => resolve(message)));
+                state.onLocalLoadRequiredObservable.notifyObservers();
+                await notice;
+                if (typeof hashChange === "function") {
+                    hashChange(new Event("hashchange"));
+                }
+                expect(state.unsupportedPlaygroundDocument).toBeTruthy();
+                expect(state.currentSnippetToken).toBe("");
+                expect(hydrate).toHaveBeenCalledOnce();
+            } finally {
+                Reflect.deleteProperty(picker, "showOpenFilePicker");
+            }
+        });
+
+        it("does not strand the wait ring or hide a newer load when navigation cancels an import", async () => {
+            const state = createMockGlobalState();
+            const waitRing = vi.fn();
+            state.onDisplayWaitRingObservable.add(waitRing);
+            mockFetchSnippet.mockResolvedValueOnce({});
+            mockParseSnippetResponse.mockRejectedValueOnce(new PlaygroundDocumentRequiresPreviewError());
+            const notice = new Promise((resolve) => state.onUnsupportedPlaygroundDocumentChangedObservable.addOnce(resolve));
+            location.hash = "#PREVIEW#7";
+            void new LoadManagerCtor(state);
+            await notice;
+
+            const file = Promise.withResolvers<string>();
+            const read = vi.fn(() => file.promise);
+            Object.assign(window, { showOpenFilePicker: async () => [{ getFile: async () => ({ text: read }) }] });
+            try {
+                const hashChange = vi.mocked(window.addEventListener).mock.calls.findLast(([event]) => event === "hashchange")?.[1];
+                if (typeof hashChange !== "function") {
+                    throw new Error("Expected the hashchange listener to be registered.");
+                }
+                waitRing.mockClear();
+                state.onLocalLoadRequiredObservable.notifyObservers();
+                await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+                location.hash = "";
+                hashChange(new Event("hashchange"));
+                expect(state.unsupportedPlaygroundDocument).toBeNull();
+                expect(waitRing).not.toHaveBeenCalled();
+
+                const next = Promise.withResolvers<ISnippetServerResponse>();
+                mockFetchSnippet.mockReturnValueOnce(next.promise);
+                location.hash = "#NEXT#0";
+                state.onLoadRequiredObservable.notifyObservers("#NEXT#0");
+                expect(waitRing).toHaveBeenLastCalledWith(true, expect.anything());
+
+                file.resolve("{}");
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                expect(mockParseSnippetResponse).toHaveBeenCalledOnce();
+                expect(waitRing).toHaveBeenCalledOnce();
+            } finally {
+                file.resolve("");
+                Reflect.deleteProperty(window, "showOpenFilePicker");
+            }
+        });
+
         it("fetches and processes a V2 multi-file snippet", async () => {
             const globalState = createMockGlobalState();
 

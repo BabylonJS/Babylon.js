@@ -98,6 +98,9 @@ export function RegisterEnginesExtensionsEngineRenderTarget(): void {
 
     ThinEngine.prototype._createDepthStencilTexture = function (size: TextureSize, options: DepthTextureCreationOptions, rtWrapper: WebGLRenderTargetWrapper): InternalTexture {
         const gl = this._gl;
+        if (this._lazyClearPending) {
+            this._flushLazyClearOfRenderTarget(rtWrapper);
+        }
         const layers = (<{ width: number; height: number; depth?: number; layers?: number }>size).layers || 0;
         const depth = (<{ width: number; height: number; depth?: number; layers?: number }>size).depth || 0;
         let target: number = gl.TEXTURE_2D;
@@ -170,6 +173,8 @@ export function RegisterEnginesExtensionsEngineRenderTarget(): void {
         }
 
         this._bindUnboundFramebuffer(rtWrapper._MSAAFramebuffer ?? rtWrapper._framebuffer);
+        // replaces what bindMultiviewFramebuffer attached
+        rtWrapper._attachedMultiviewTextures = null;
 
         rtWrapper._generateStencilBuffer = hasStencil;
         rtWrapper._depthStencilTextureWithStencil = hasStencil;
@@ -191,6 +196,10 @@ export function RegisterEnginesExtensionsEngineRenderTarget(): void {
     ThinEngine.prototype.updateRenderTargetTextureSampleCount = function (rtWrapper: Nullable<WebGLRenderTargetWrapper>, samples: number): number {
         if (this.webGLVersion < 2 || !rtWrapper) {
             return 1;
+        }
+
+        if (this._lazyClearPending) {
+            this._flushLazyClearOfRenderTarget(rtWrapper);
         }
 
         if (rtWrapper.samples === samples) {
@@ -243,6 +252,8 @@ export function RegisterEnginesExtensionsEngineRenderTarget(): void {
         }
 
         this._bindUnboundFramebuffer(rtWrapper._MSAAFramebuffer ?? rtWrapper._framebuffer);
+        // replaces what bindMultiviewFramebuffer attached
+        rtWrapper._attachedMultiviewTextures = null;
 
         if (rtWrapper.texture) {
             rtWrapper.texture.samples = samples;
