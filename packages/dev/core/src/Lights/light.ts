@@ -378,8 +378,9 @@ export abstract class Light extends Node implements ISortableLight {
 
     private _lastUseSpecular: boolean;
 
-    // The intensity the light data was last written with: intensity is a plain field, so its changes are found when the light is bound.
-    private _lastIntensity: number;
+    // The intensity the light data was last written with, as intensity is a plain field that invalidates nothing. Before the first write,
+    // _renderId alone keeps the data from being used.
+    private _lastIntensity = 1.0;
 
     /**
      * Used internally by ClusteredLight to sort lights
@@ -452,8 +453,7 @@ export abstract class Light extends Node implements ISortableLight {
 
         this._uniformBuffer.bindToEffect(effect, "Light" + iAsString);
 
-        // The data is written again when the intensity changes, even within the render that last bound the light.
-        if (this._renderId !== scene.getRenderId() || this._lastUseSpecular !== useSpecular || this._lastIntensity !== this.intensity || !this._uniformBuffer.useUbo) {
+        if (!this._isDataCurrent(scene.getRenderId()) || this._lastUseSpecular !== useSpecular || !this._uniformBuffer.useUbo) {
             this._renderId = scene.getRenderId();
             this._lastUseSpecular = useSpecular;
             this._lastIntensity = this.intensity;
@@ -488,6 +488,17 @@ export abstract class Light extends Node implements ISortableLight {
         } else {
             this._uniformBuffer.bindUniformBuffer();
         }
+    }
+
+    /**
+     * Whether the light's data was written in the given render and still holds its intensity, which changes without invalidating it.
+     * A bind in that render, or a draw recorded with it, can then use it as it is.
+     * @param renderId the ID of the render
+     * @returns true if the data is current
+     * @internal
+     */
+    public _isDataCurrent(renderId: number): boolean {
+        return this._renderId === renderId && this._lastIntensity === this.intensity;
     }
 
     /**
