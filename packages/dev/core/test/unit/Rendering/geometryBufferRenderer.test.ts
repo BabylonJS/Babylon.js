@@ -663,7 +663,20 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
             const mesh = subMesh.getRenderingMesh();
             const limits = { maxVertexBuffers: 8, maxVertexBufferArrayStride: 2048 };
             const isWebGPU = vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
-            Object.defineProperty(engine, "currentLimits", { value: limits, configurable: true });
+            // The limits a readiness check reads: the vertex attributes' before placing the third UV set, and the vertex buffers'
+            // for each place it tries.
+            const caps = engine.getCaps();
+            let maxVertexAttribs = caps.maxVertexAttribs;
+            const readMaxVertexAttribs = vi.fn(() => maxVertexAttribs);
+            Object.defineProperty(caps, "maxVertexAttribs", { get: readMaxVertexAttribs, set: (value: number) => (maxVertexAttribs = value), configurable: true });
+            const readLimits = vi.fn(() => limits);
+            Object.defineProperty(engine, "currentLimits", { get: readLimits, configurable: true });
+            const getChecks = () => {
+                readMaxVertexAttribs.mockClear();
+                readLimits.mockClear();
+                expect(renderer.isReady(subMesh, true)).toBe(true);
+                return { vertexAttributes: readMaxVertexAttribs.mock.calls.length, vertexBuffers: readLimits.mock.calls.length };
+            };
             // Each data buffer stands for a GPU buffer of its own.
             vi.spyOn(DataBuffer.prototype, "underlyingResource", "get").mockImplementation(function (this: DataBuffer) {
                 return this;
@@ -696,6 +709,7 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
             const next = await getEffectAsync();
             expect(next).toMatchObject({ map: "UV3", index: "#define MICROSURFACEMAP_ATTRIBUTE 3" });
             expect(next.attributes).toEqual([...withoutUV3.slice(0, 3), VertexBuffer.UV3Kind, ...withoutUV3.slice(3), ...instanceAttributes]);
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 1 });
 
             // With seven, it goes after the bone weights, which doesn't split it, in an effect of its own.
             limits.maxVertexBuffers = 7;
@@ -703,6 +717,7 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
             expect(after).toMatchObject({ map: "UV3", index: "#define MICROSURFACEMAP_ATTRIBUTE 5" });
             expect(after.attributes).toEqual([...withoutUV3, VertexBuffer.UV3Kind, ...instanceAttributes]);
             expect(after.effect).not.toBe(next.effect);
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 2 });
 
             // Each order keeps its own effect as the limit changes back and forth.
             limits.maxVertexBuffers = 8;
@@ -712,14 +727,29 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
 
             // With six, it fits in neither place.
             limits.maxVertexBuffers = 6;
-            expect(await getEffectAsync()).toMatchObject({ map: null, index: null, attributes: [...withoutUV3, ...instanceAttributes] });
+            const neither = await getEffectAsync();
+            expect(neither).toMatchObject({ map: null, index: null, attributes: [...withoutUV3, ...instanceAttributes] });
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 2 });
             limits.maxVertexBuffers = 7;
+            expect((await getEffectAsync()).effect).toBe(after.effect);
+
+            // When the other attributes fill the vertex attributes, it fits in neither place either, which one check of the
+            // vertex attributes tells, without counting the vertex buffers.
+            const attributeLimit = caps.maxVertexAttribs;
+            caps.maxVertexAttribs = withoutUV3.length + instanceAttributes.length;
+            expect((await getEffectAsync()).effect).toBe(neither.effect);
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 0 });
+            caps.maxVertexAttribs = attributeLimit;
             expect((await getEffectAsync()).effect).toBe(after.effect);
 
             // WebGL has no limit on vertex buffers: the third UV set stays next to the first.
             limits.maxVertexBuffers = 6;
             isWebGPU.mockReturnValue(false);
             expect((await getEffectAsync()).effect).toBe(next.effect);
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 0 });
+            caps.maxVertexAttribs = withoutUV3.length + instanceAttributes.length;
+            expect(await getEffectAsync()).toMatchObject({ map: null, index: null, attributes: [...withoutUV3, ...instanceAttributes] });
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 0 });
         });
     });
 

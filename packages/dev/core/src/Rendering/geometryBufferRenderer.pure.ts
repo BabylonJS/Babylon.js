@@ -2062,23 +2062,17 @@ function HasUVSet(texture: Nullable<BaseTexture>, mesh: AbstractMesh, count: num
 }
 
 /**
- * Tells whether an engine can draw with attributes: within its vertex attributes and, on WebGPU, within its vertex buffers, as its
- * render pipelines group the attributes into them.
+ * Tells whether a WebGPU engine can draw with attributes within its vertex buffers, as its render pipelines group the attributes
+ * into them.
  * @param engine the engine
  * @param attribs the attributes, the mesh's then the instances'
  * @param mesh the mesh rendered, which has the vertex buffers of its attributes
  * @param meshAttributeCount the number of the mesh's attributes, at the start of attribs
  * @param instanceVertexBufferCount the number of vertex buffers of the instances' attributes, which follow
- * @returns whether the engine can draw with the attributes
+ * @returns whether the attributes fit within the engine's vertex buffers
  */
-function CanDrawWithAttributes(engine: AbstractEngine, attribs: string[], mesh: Mesh, meshAttributeCount: number, instanceVertexBufferCount: number): boolean {
-    if (attribs.length > engine.getCaps().maxVertexAttribs) {
-        return false;
-    }
-    if (!engine.isWebGPU) {
-        return true;
-    }
-    const limits = (engine as WebGPUEngine).currentLimits;
+function FitsWithinVertexBuffers(engine: WebGPUEngine, attribs: string[], mesh: Mesh, meshAttributeCount: number, instanceVertexBufferCount: number): boolean {
+    const limits = engine.currentLimits;
     // The instanced buffers registered on the mesh replace its own buffers of those kinds when it is bound, as buffers of their own,
     // which the instances may not have allocated yet.
     const instancedBufferStrides = mesh.hasThinInstances ? undefined : mesh._userInstancedBuffersStorage?.strides;
@@ -2094,9 +2088,9 @@ function CanDrawWithAttributes(engine: AbstractEngine, attribs: string[], mesh: 
 }
 
 /**
- * Adds an attribute of the mesh where the engine can draw with it: at a preferred index, else after the mesh's other attributes.
- * On WebGPU, an attribute between two that its render pipelines read with one vertex buffer splits that buffer in two, which it
- * can't do after them.
+ * Adds an attribute of the mesh where the engine can draw with it: at a preferred index or, on WebGPU, after the mesh's other
+ * attributes. There, an attribute between two that its render pipelines read with one vertex buffer splits that buffer in two,
+ * which it can't do after them.
  * @param engine the engine
  * @param attribs the attributes, the mesh's then the instances'
  * @param kind the kind of the attribute
@@ -2115,23 +2109,27 @@ function AddMeshAttribute(
     meshAttributeCount: number,
     instanceVertexBufferCount: number
 ): number {
-    let index = preferredIndex;
-    attribs.splice(index, 0, kind);
-    let fits = CanDrawWithAttributes(engine, attribs, mesh, meshAttributeCount + 1, instanceVertexBufferCount);
-    if (!fits && index !== meshAttributeCount) {
-        attribs.splice(index, 1);
-        index = meshAttributeCount;
-        attribs.splice(index, 0, kind);
-        fits = CanDrawWithAttributes(engine, attribs, mesh, meshAttributeCount + 1, instanceVertexBufferCount);
-    }
-    if (!fits) {
-        attribs.splice(index, 1);
+    // It is one attribute more wherever it goes, so when that is too many, it is left out without changing the list.
+    if (attribs.length + 1 > engine.getCaps().maxVertexAttribs) {
         return -1;
     }
-    return index;
+    attribs.splice(preferredIndex, 0, kind);
+    // Only WebGPU limits the vertex buffers, which the order of the attributes can change.
+    if (!engine.isWebGPU || FitsWithinVertexBuffers(engine as WebGPUEngine, attribs, mesh, meshAttributeCount + 1, instanceVertexBufferCount)) {
+        return preferredIndex;
+    }
+    attribs.splice(preferredIndex, 1);
+    if (preferredIndex !== meshAttributeCount) {
+        attribs.splice(meshAttributeCount, 0, kind);
+        if (FitsWithinVertexBuffers(engine as WebGPUEngine, attribs, mesh, meshAttributeCount + 1, instanceVertexBufferCount)) {
+            return meshAttributeCount;
+        }
+        attribs.splice(meshAttributeCount, 1);
+    }
+    return -1;
 }
 
-// The vertex buffers CanDrawWithAttributes counts, shared rather than allocated on each readiness check
+// The vertex buffers FitsWithinVertexBuffers counts, shared rather than allocated on each readiness check
 const ScratchVertexBuffers: Nullable<VertexBuffer>[] = [];
 
 // The results of GeometryBufferRenderer._getMicroSurfaceSources, shared rather than allocated on each call
