@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, type ExecFileOptions } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,13 +12,25 @@ describe("production build helpers", () => {
     // Every test works in a directory of its own, so that the Nx tests, which mostly wait for Nx processes, run concurrently.
     const useDirectory = ({ onTestFinished }: TestContext) => {
         const directory = realpathSync.native(mkdtempSync(join(tmpdir(), "babylon-production-build-")));
-        onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+        // A test that times out stops the processes it started, and waits for them to exit before its directory is removed
+        const controller = new AbortController();
+        const exits: Promise<unknown>[] = [];
+        const execAsync = async (file: string, args: string[], options: ExecFileOptions) => {
+            const execution = execFileAsync(file, args, { ...options, signal: controller.signal });
+            exits.push(new Promise((resolve) => execution.child.once("close", resolve)));
+            return await execution;
+        };
+        onTestFinished(async () => {
+            controller.abort();
+            await Promise.all(exits);
+            rmSync(directory, { recursive: true, force: true });
+        });
         const write = (file: string, content: string) => {
             const fullPath = join(directory, file);
             mkdirSync(resolve(fullPath, ".."), { recursive: true });
             writeFileSync(fullPath, content);
         };
-        return { directory, write };
+        return { directory, write, execAsync };
     };
 
     it("shares TypeScript emit across entries and preserves const enums, decorators, and source maps", { timeout: 30_000 }, (context) => {
@@ -144,7 +156,7 @@ describe("production build helpers", () => {
     });
 
     it.concurrent("builds MCP packaging prerequisites once when an editor shares their outputs", { timeout: 60_000 }, async (context) => {
-        const { directory, write } = useDirectory(context);
+        const { directory, write, execAsync } = useDirectory(context);
         write("nx.json", readFileSync(resolve("nx.json"), "utf8"));
         write("scripts/nxCleanCache.mjs", readFileSync(resolve("scripts/nxCleanCache.mjs"), "utf8"));
         const nxPackage = JSON.parse(readFileSync(resolve("node_modules/nx/package.json"), "utf8"));
@@ -195,7 +207,7 @@ describe("production build helpers", () => {
         write("packages/tools/editor/package.json", JSON.stringify({ name: "editor", scripts: { build: "node build.cjs" }, dependencies: { "@tools/mcp-server-core": "1.0.0" } }));
         write("packages/tools/editor/build.cjs", 'require("node:fs").readFileSync("../mcp-server-core/dist/index.js");');
         symlinkSync(resolve("node_modules"), join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir");
-        await execFileAsync(
+        await execAsync(
             process.execPath,
             [resolve("node_modules/nx", nxPackage.bin.nx), "run-many", "--target=build", "--projects=@babylonjs/mcp-servers,editor", "--parallel=2"],
             {
@@ -216,7 +228,7 @@ describe("production build helpers", () => {
         // The MCP case starts 31 real Nx processes and exceeds 100 seconds on Windows CI.
         { timeout: 180_000 },
         async (outputKind, context) => {
-            const { directory, write } = useDirectory(context);
+            const { directory, write, execAsync } = useDirectory(context);
             write("nx.json", readFileSync(resolve("nx.json"), "utf8"));
             write("scripts/nxCleanCache.mjs", readFileSync(resolve("scripts/nxCleanCache.mjs"), "utf8"));
             const nxPackage = JSON.parse(readFileSync(resolve("node_modules/nx/package.json"), "utf8"));
@@ -306,7 +318,7 @@ describe("production build helpers", () => {
             write(`${projectRoot}/clean.cjs`, `for (const name of ${JSON.stringify([...artifacts, ...obsoleteArtifacts])}) require("node:fs").rmSync(name, { force: true });`);
             symlinkSync(resolve("node_modules"), join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir");
             const run = async (mode = "") =>
-                await execFileAsync(process.execPath, [resolve("node_modules/nx", nxPackage.bin.nx), "run", "fixture:build"], {
+                await execAsync(process.execPath, [resolve("node_modules/nx", nxPackage.bin.nx), "run", "fixture:build"], {
                     cwd: directory,
                     encoding: "utf8",
                     env: {

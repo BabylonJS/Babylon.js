@@ -36,4 +36,30 @@ describe("DracoDecoder with workers", () => {
         expect(result).toBe("rejected");
         decoder.dispose();
     });
+
+    it("rejects the decoding when the worker cannot be created, and runs the next one", async () => {
+        const error = new Error("SecurityError");
+        vi.stubGlobal(
+            "Worker",
+            class {
+                constructor() {
+                    throw error;
+                }
+            }
+        );
+        vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:draco");
+
+        const decoder = new DracoDecoder({ numWorkers: 1, fallbackUrl: "https://example.com/draco-decoder.js" });
+        for (let i = 0; i < 2; i++) {
+            const result = await Promise.race([
+                decoder.decodeMeshToMeshDataAsync(new Int8Array(4)).then(
+                    () => "resolved",
+                    (reason) => reason
+                ),
+                new Promise((resolve) => setTimeout(() => resolve("never settled"), 1000)),
+            ]);
+            expect(result).toBe(error);
+        }
+        decoder.dispose();
+    });
 });
