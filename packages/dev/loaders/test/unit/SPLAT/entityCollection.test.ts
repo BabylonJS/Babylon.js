@@ -32,6 +32,31 @@ describe("SPLAT entity collection scopes", () => {
         await expect(new SPLATFileLoader().importMeshAsync(null, scene, data, "")).rejects.toThrow(message);
     });
 
+    it("checks the compressed PLY spherical harmonics rows separately", async () => {
+        const header = new TextEncoder().encode(
+            [
+                "ply",
+                "format binary_little_endian 1.0",
+                "element chunk 1",
+                "property float min_x",
+                "element vertex 1",
+                "property uint packed_position",
+                "element sh 1",
+                ...Array.from({ length: 9 }, (_, i) => `property uchar f_rest_${i}`),
+                "end_header\n",
+            ].join("\n")
+        );
+        const data = new Uint8Array(header.length + 4 + 4 + 9);
+        data.set(header);
+
+        const exact = await GaussianSplattingMeshBase.ConvertPLYWithSHToSplatAsync(data.buffer);
+        expect(exact.buffer.byteLength).toBe(32);
+        expect(exact.shDegree).toBe(1);
+        await expect(GaussianSplattingMeshBase.ConvertPLYWithSHToSplatAsync(data.slice(0, -1).buffer)).rejects.toThrow(
+            "PLY spherical harmonics row count is 1, but only 0 fit in the data."
+        );
+    });
+
     it("does not block normal scene entities while an asset-container PLY conversion is pending", async () => {
         let resolveConversion!: (value: IParsedSplat) => void;
         vi.spyOn(SPLATFileLoader as any, "_ConvertPLYToSplat").mockReturnValue(

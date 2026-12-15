@@ -2712,6 +2712,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         const chunkProperties: PlyProperty[] = [];
         const filtered = header.slice(0, headerEndIndex).split("\n");
         let shDegree = 0;
+        let hasSeparateShRows = false;
         for (const prop of filtered) {
             if (prop.startsWith("property ")) {
                 const [, typeName, name] = prop.split(" ");
@@ -2739,6 +2740,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                 } else if (chunkMode == ElementMode.SH) {
                     // SH doesn't count for vertex row size but its properties are used to retrieve SH
                     vertexProperties.push({ value, type, offset: rowVertexOffset });
+                    hasSeparateShRows ||= type === PLYType.UCHAR && value >= PLYValue.SH_0 && value <= PLYValue.SH_71;
                 }
 
                 if (!offsets[typeName]) {
@@ -2770,16 +2772,17 @@ export class GaussianSplattingMeshBase extends Mesh {
             throw new Error(`PLY vertex count is ${vertexCount}, but only ${availableVertexCount} fit in the data.`);
         }
 
+        const shCoefficientCount = ((shDegree + 1) * (shDegree + 1) - 1) * 3;
+        if (chunkCount && hasSeparateShRows && shCoefficientCount) {
+            const availableShRows = Math.floor((vertexBytes - vertexCount * rowVertexOffset) / shCoefficientCount);
+            if (vertexCount > availableShRows) {
+                throw new Error(`PLY spherical harmonics row count is ${vertexCount}, but only ${availableShRows} fit in the data.`);
+            }
+        }
+
         const dataView = new DataView(data, dataOffset);
         const buffer = new ArrayBuffer(GaussianSplattingMeshBase._RowOutputLength * vertexCount);
-
-        let shBuffer = null;
-        let shCoefficientCount = 0;
-        if (shDegree) {
-            const shVectorCount = (shDegree + 1) * (shDegree + 1) - 1;
-            shCoefficientCount = shVectorCount * 3;
-            shBuffer = new ArrayBuffer(shCoefficientCount * vertexCount);
-        }
+        const shBuffer = shDegree ? new ArrayBuffer(shCoefficientCount * vertexCount) : null;
 
         return {
             vertexCount: vertexCount,
