@@ -1150,6 +1150,17 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
+     * @internal Whether the defines of a sub mesh were prepared for a value of the material that changed since then without marking
+     * them dirty (the light cap of a node material). The readiness check prepares them again, and a recorded draw that was drawn with
+     * them is not encoded again
+     * @param _defines the defines of the sub mesh
+     * @returns true if the defines are outdated
+     */
+    public _areDefinesOutdated(_defines: MaterialDefines): boolean {
+        return false;
+    }
+
+    /**
      * Stores the fill mode state
      */
     private _fillMode = Material.TriangleFillMode;

@@ -4712,6 +4712,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
     }
 
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        if (!rtWrapper.isMulti) {
+            const hardwareTexture = rtWrapper.texture?._hardwareTexture ?? null;
+            if (this._rttRenderPassWrapper.colorAttachmentGPUTextures[0] !== hardwareTexture) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public restoreDefaultFramebuffer(unbindOnly?: boolean): void {
         if (this._currentRenderTarget) {
             this.unBindFramebuffer(this._currentRenderTarget);
