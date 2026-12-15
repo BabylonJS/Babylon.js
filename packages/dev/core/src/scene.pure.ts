@@ -1991,6 +1991,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public _materialsRenderTargets = new SmartArrayNoDuplicate<RenderTargetTexture>(256);
     /** Flat reusable stack for snapshotting activeCameras around onAfterRenderTargetsRenderObservable without per-frame allocation (safe for nested renders). */
     private readonly _postRttCameraSnapshotStack: Camera[] = [];
+    /** Tracks the last `_frameId` in which each camera output RTT had its `_cleared` state prepared or updated. */
+    private readonly _preparedCameraRenderTargetFrames = new WeakMap<RenderTargetTexture, number>();
     /** @internal */
     public _activeParticleSystems = new SmartArray<IParticleSystem>(256);
     private _activeSkeletons = new SmartArrayNoDuplicate<Skeleton>(32);
@@ -5741,6 +5743,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // no clearing
         } else if (camera && effectiveOutput && !camera._renderingMultiview) {
             const rtt = effectiveOutput;
+            this._preparedCameraRenderTargetFrames.set(rtt, this._frameId);
             if (rtt.onClearObservable.hasObservers()) {
                 rtt.onClearObservable.notifyObservers(this._engine, -1, this);
             } else if (!rtt.skipInitialClear && !camera.isRightCamera) {
@@ -6348,15 +6351,23 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
+    private _prepareCameraOutputRenderTarget(rtt: RenderTargetTexture): void {
+        if (this._preparedCameraRenderTargetFrames.get(rtt) === this._frameId) {
+            return;
+        }
+        this._preparedCameraRenderTargetFrames.set(rtt, this._frameId);
+        rtt._cleared = false;
+    }
+
     private _checkCameraRenderTarget(camera: Nullable<Camera>) {
         if (camera?.outputRenderTarget && !camera?.isRigCamera) {
-            camera.outputRenderTarget._cleared = false;
+            this._prepareCameraOutputRenderTarget(camera.outputRenderTarget);
         }
         if (camera?.rigCameras?.length) {
             for (let i = 0; i < camera.rigCameras.length; ++i) {
                 const rtt = camera.rigCameras[i].outputRenderTarget;
                 if (rtt) {
-                    rtt._cleared = false;
+                    this._prepareCameraOutputRenderTarget(rtt);
                 }
             }
         }

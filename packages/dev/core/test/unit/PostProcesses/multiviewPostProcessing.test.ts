@@ -1753,5 +1753,67 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             expect(normalIndexWhenCDrew).not.toBe(-1);
             expect((scene as any)._postRttCameraSnapshotStack).toHaveLength(0);
         });
+
+        it("keeps existing clear state on a shared RTT when a multiview head refreshes prepass between two single-view cameras", async () => {
+            const sharedRtt = new RenderTargetTexture("sharedCameraOutput", 64, scene, false);
+            const camFirst = new FreeCamera("sharedFirst", new Vector3(0, 0, -5), scene);
+            const camSecond = new FreeCamera("sharedSecond", new Vector3(0, 0, -5), scene);
+            camFirst.outputRenderTarget = sharedRtt;
+            camSecond.outputRenderTarget = sharedRtt;
+
+            const head = createHead();
+            const eyes = addEyes(head);
+            renderMultiview(head);
+            // A rig eye referencing the shared RTT must not cause the multiview head's prepass refresh
+            // to reset the shared RTT's clear state after camFirst has already drawn into it this frame.
+            eyes[0].outputRenderTarget = sharedRtt;
+
+            scene.enablePrePassRenderer();
+            scene.activeCameras = [camFirst, head, camSecond];
+
+            const sharedClears: Array<{ camera: string | undefined; clearColor: boolean }> = [];
+            const clearSpy = vi.spyOn(engine, "clear").mockImplementation(function (this: NullEngine, color, backBuffer, depth, stencil) {
+                if (engine._currentRenderTarget === sharedRtt.renderTarget) {
+                    sharedClears.push({ camera: scene.activeCamera?.name, clearColor: backBuffer });
+                }
+                return NullEngine.prototype.clear.call(this, color, backBuffer, depth, stencil);
+            });
+
+            // Frame 1 (prepass renderer attached, disabled): camFirst clears color once; head runs prepass refresh;
+            // camSecond must NOT clear color again.
+            scene.render();
+            expect(sharedClears).toEqual([
+                { camera: "sharedFirst", clearColor: true },
+                { camera: "sharedSecond", clearColor: false },
+            ]);
+
+            // Frame 2: next frame resets clear state once at frame start, so camFirst clears color once and camSecond still does not.
+            sharedClears.length = 0;
+            scene.render();
+            expect(sharedClears).toEqual([
+                { camera: "sharedFirst", clearColor: true },
+                { camera: "sharedSecond", clearColor: false },
+            ]);
+
+            // Frame 3 (prepass actively enabled with post-process composition onto sharedRtt): same single color clear invariant.
+            const passWithPrePass = new PassPostProcess("sharedPrePass", 1, camFirst);
+            passWithPrePass._prePassEffectConfiguration = {
+                name: "sharedNormalsEffect",
+                texturesRequired: [Constants.PREPASS_NORMAL_TEXTURE_TYPE],
+                enabled: true,
+            };
+            new PassPostProcess("sharedSecondPass", 1, camSecond);
+            await renderFrames(2);
+
+            sharedClears.length = 0;
+            scene.render();
+            const firstColorClears = sharedClears.filter((entry) => entry.camera === "sharedFirst" && entry.clearColor);
+            const secondColorClears = sharedClears.filter((entry) => entry.camera === "sharedSecond" && entry.clearColor);
+            expect(firstColorClears.length).toBe(1);
+            expect(secondColorClears.length).toBe(0);
+
+            clearSpy.mockRestore();
+            sharedRtt.dispose();
+        });
     });
 });
