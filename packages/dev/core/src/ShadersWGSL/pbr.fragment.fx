@@ -436,7 +436,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         iridescenceOut = iridescenceBlock(
             uniforms.vIridescenceParams
             , NdotV
-            , specularEnvironmentR0
+            #ifdef METALLICWORKFLOW
+                , interfaceEnvironmentR0
+            #else
+                , specularEnvironmentR0
+            #endif
+            #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                , dielectricEnvironmentR0
+                , conductorEnvironmentR0
+            #endif
             #ifdef IRIDESCENCE_TEXTURE
                 , iridescenceMapData
             #endif
@@ -453,7 +461,16 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         );
 
         var iridescenceIntensity: f32 = iridescenceOut.iridescenceIntensity;
-        specularEnvironmentR0 = iridescenceOut.specularEnvironmentR0;
+        #ifdef METALLICWORKFLOW
+            interfaceEnvironmentR0 = iridescenceOut.specularEnvironmentR0;
+            specularEnvironmentR0 = reflectivityOut.interfaceF0Weight * interfaceEnvironmentR0;
+        #else
+            specularEnvironmentR0 = iridescenceOut.specularEnvironmentR0;
+        #endif
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            dielectricEnvironmentR0 = iridescenceOut.dielectricEnvironmentR0;
+            conductorEnvironmentR0 = iridescenceOut.conductorEnvironmentR0;
+        #endif
     #endif
 
     // _____________________________ Clear Coat ____________________________
@@ -480,7 +497,17 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
             #if defined(CLEARCOAT_TEXTURE_ROUGHNESS) && !defined(CLEARCOAT_USE_ROUGHNESS_FROM_MAINTEXTURE)
                 , clearCoatMapRoughnessData
             #endif
+        #ifdef METALLICWORKFLOW
+            , interfaceEnvironmentR0
+            , reflectivityOut.specularWeight
+            , reflectivityOut.metallic
+        #else
             , specularEnvironmentR0
+        #endif
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            , dielectricEnvironmentR0
+            , conductorEnvironmentR0
+        #endif
         #ifdef CLEARCOAT_TEXTURE
             , clearCoatMapData
         #endif
@@ -531,6 +558,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         );
     #else
         clearcoatOut.specularEnvironmentR0 = specularEnvironmentR0;
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            clearcoatOut.dielectricEnvironmentR0 = reflectivityOut.specularWeight * dielectricEnvironmentR0;
+            clearcoatOut.conductorEnvironmentR0 = conductorEnvironmentR0;
+        #endif
     #endif
 
     // _________________________ Specular Environment Reflectance __________________________

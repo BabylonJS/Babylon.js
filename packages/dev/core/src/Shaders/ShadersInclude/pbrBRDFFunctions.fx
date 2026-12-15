@@ -42,7 +42,8 @@
         // https://academysoftwarefoundation.github.io/OpenPBR/index.html#model/basesubstrate/metal
         vec3 white_minus_F0 = vec3(1.0) - F0;
         vec3 b = (F0 + white_minus_F0 * F82_ONE_MINUS_CTM_POW5) * (vec3(1.0) - edgeTint) * F82_B_DENOMINATOR_RECIP;
-        float cos_theta = max(roughness, NdotV);
+        // NdotV and VdotH can exceed 1 slightly (absEps adds an epsilon), which would give pow a negative base below.
+        float cos_theta = clamp(max(roughness, NdotV), 0.0, 1.0);
         float one_minus_cos_theta = 1.0 - cos_theta;
         vec3 offset_from_F0 = (white_minus_F0 - b * cos_theta * one_minus_cos_theta) * pow(one_minus_cos_theta, 5.0);
         return clamp(F0 + offset_from_F0, 0.0, 1.0);
