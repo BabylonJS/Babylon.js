@@ -5,6 +5,7 @@ import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessi
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
 import { ShaderStore } from "core/Engines/shaderStore";
 import { ClusteredLightContainer } from "core/Lights/Clustered/clusteredLightContainer";
+import { DirectionalLight } from "core/Lights/directionalLight";
 import { PointLight } from "core/Lights/pointLight";
 import { RectAreaLight } from "core/Lights/rectAreaLight";
 import { SpotLight } from "core/Lights/spotLight";
@@ -286,6 +287,27 @@ describe("Node material light blocks", () => {
                 expect(vertex).toMatch(isWGSL ? /vertexOutputs\.vViewDepth=/ : /vViewDepth=/);
                 // from the view matrix the block connected when it configured itself
                 expect(lighting.view.isConnected).toBe(true);
+            });
+
+            it("declares no view depth without clustered lights", async () => {
+                useShaderLanguage(shaderLanguage);
+                new PointLight("point", new Vector3(0, 2, 0), scene);
+                new DirectionalLight("directional", new Vector3(0, -1, 0), scene);
+
+                const { material, lighting } = await buildMaterialAsync(LightBlock, shaderLanguage);
+                const mesh = CreatePlane("plane", {}, scene);
+                mesh.material = material;
+                await makeReadyAsync(material, mesh);
+
+                expect(createdEffects).toHaveLength(1);
+                const defines = createdEffects[0].defines;
+                expect(defines).toContain("#define LIGHT1\n");
+                expect(defines).not.toContain("CLUSTLIGHT_BATCH");
+                // The view stays connected, for cascaded shadow maps...
+                expect(lighting.view.isConnected).toBe(true);
+                // ...but no stage spends an inter-stage location on a view depth that nothing reads
+                expect(preprocess(material, defines, shaderLanguage, false)).not.toContain("vViewDepth");
+                expect(preprocess(material, defines, shaderLanguage, true)).not.toContain("vViewDepth");
             });
 
             it("declares the view matrix that cascaded shadow maps read", async () => {

@@ -24,6 +24,9 @@ import { RegisterClass } from "../../../../Misc/typeStore";
  * Block used to add light in the fragment shader
  */
 export class LightBlock extends NodeMaterialBlock {
+    /** Only clustered lights read the view depth of the fragments, which StandardMaterial and PBRMaterial guard the same way */
+    private static readonly _ClusteredLightsCondition = "defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0";
+
     private _lightId: number = 0;
 
     /**
@@ -384,10 +387,13 @@ export class LightBlock extends NodeMaterialBlock {
             state.compilationString += `${state._declareLocalVar("worldPos", NodeMaterialBlockConnectionPointTypes.Vector4)} = ${worldPos.associatedVariableName};\n`;
             if (this.view.isConnected) {
                 state.compilationString += `${state._declareLocalVar("view", NodeMaterialBlockConnectionPointTypes.Matrix)} = ${this.view.associatedVariableName};\n`;
-                state._emitVaryingFromString("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float);
+                // Without clustered lights, the varying would only take up an inter-stage location
+                state._emitVaryingFromString("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float, LightBlock._ClusteredLightsCondition);
+                state.compilationString += `#if ${LightBlock._ClusteredLightsCondition}\n`;
                 state.compilationString +=
                     (state.shaderLanguage === ShaderLanguage.WGSL ? "vertexOutputs." : "") +
                     `vViewDepth = ${scene.useRightHandedSystem ? "-" : ""}(${this.view.associatedVariableName} * ${worldPos.associatedVariableName}).z;\n`;
+                state.compilationString += `#endif\n`;
             }
             state.compilationString += state._emitCodeFromInclude("shadowsVertex", comments, {
                 repeatKey: "maxSimultaneousLights",
@@ -487,7 +493,9 @@ export class LightBlock extends NodeMaterialBlock {
                 state.compilationString += `${state._declareLocalVar("viewDirectionW", NodeMaterialBlockConnectionPointTypes.Vector3)} = normalize(${this.cameraPosition.associatedVariableName} - ${worldPosVariableName});\n`;
             }
             if (this.generateOnlyFragmentCode && this.view.isConnected) {
+                state.compilationString += `#if ${LightBlock._ClusteredLightsCondition}\n`;
                 state.compilationString += `${state._declareLocalVar("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float)} = (${this.view.associatedVariableName} * ${worldPos.associatedVariableName}).z;\n`;
+                state.compilationString += `#endif\n`;
             }
 
             state.compilationString += isWGSL ? `var info: lightingInfo;\n` : `lightingInfo info;\n`;
