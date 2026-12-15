@@ -2,7 +2,8 @@ import { EventEmitter } from "events";
 import * as path from "path";
 
 const startupTimeout = 30_000;
-type PageFunction<Arg, R> = string | ((arg: Arg) => R | Promise<R>);
+const commandTimeout = 100_000;
+type PageFunction<Arg, R> = (arg: Arg) => R | Promise<R>;
 
 export interface NativePageTransport {
     request(method: string, fields: string[], timeoutMs: number): Promise<Buffer>;
@@ -39,8 +40,6 @@ export class NativeConsoleMessage {
 
 export class NativePage {
     private readonly events = new EventEmitter();
-    private defaultTimeout = 30_000;
-    private closed = false;
     private terminalError?: Error;
     private closePromise?: Promise<void>;
     private transport!: NativePageTransport;
@@ -57,15 +56,10 @@ export class NativePage {
         if (!isTransportModule(transportModule)) {
             throw new Error("BABYLON_NATIVE_TRANSPORT must export createTransport(onConsole, signal).");
         }
-        const timeout = Number(process.env.BABYLON_NATIVE_STARTUP_TIMEOUT_MS || startupTimeout);
-        if (!Number.isSafeInteger(timeout) || timeout <= 0) {
-            throw new Error("BABYLON_NATIVE_STARTUP_TIMEOUT_MS must be a positive integer.");
-        }
-
         const page = new NativePage();
         page.transport = await transportModule.createTransport((level, text) => {
             page.events.emit("console", new NativeConsoleMessage(level, text));
-        }, AbortSignal.timeout(timeout));
+        }, AbortSignal.timeout(startupTimeout));
         return page;
     }
 
@@ -77,8 +71,7 @@ export class NativePage {
             throw new Error("NativePage.evaluate only supports JSON-serializable arguments.");
         }
 
-        const invocation = typeof pageFunction === "string" ? `(0, eval)(${JSON.stringify(pageFunction)})` : `(${pageFunction.toString()})(${serializedArg})`;
-        const source = `(async () => { const value = await ${invocation}; return JSON.stringify({ value }); })()`;
+        const source = `(async () => { const value = await (${pageFunction.toString()})(${serializedArg}); return JSON.stringify({ value }); })()`;
         const payload = await this.request("EVALUATE", [Buffer.from(source).toString("base64")]);
         const envelope = JSON.parse(payload.toString("utf8"));
         return envelope.value;
@@ -89,40 +82,6 @@ export class NativePage {
             throw new Error(`Invalid native viewport size: ${viewportSize.width}x${viewportSize.height}`);
         }
         await this.request("RESIZE", [viewportSize.width.toString(), viewportSize.height.toString()]);
-    }
-
-    public async goto(_url: string, _options?: { timeout?: number }): Promise<null> {
-        return null;
-    }
-
-    public async waitForSelector(selector: string, _options?: { timeout?: number }): Promise<null> {
-        if (selector !== "#babylon-canvas") {
-            throw new Error(`NativePage has no DOM and cannot wait for selector "${selector}".`);
-        }
-        return null;
-    }
-
-    public async waitForFunction<R, Arg>(pageFunction: PageFunction<Arg, R>, arg?: Arg): Promise<void> {
-        const deadline = this.defaultTimeout === 0 ? Number.POSITIVE_INFINITY : Date.now() + this.defaultTimeout;
-        const serializedArg = arg === undefined ? "undefined" : JSON.stringify(arg);
-        if (serializedArg === undefined) {
-            throw new Error("NativePage.waitForFunction only supports JSON-serializable arguments.");
-        }
-        const invocation = typeof pageFunction === "string" ? `(0, eval)(${JSON.stringify(pageFunction)})` : `(${pageFunction.toString()})(${serializedArg})`;
-        const source = `(async () => JSON.stringify({ value: !!(await ${invocation}) }))()`;
-        while (!JSON.parse((await this.request("EVALUATE", [Buffer.from(source).toString("base64")])).toString("utf8")).value) {
-            if (Date.now() >= deadline) {
-                throw new Error(`NativePage.waitForFunction timed out after ${this.defaultTimeout}ms.`);
-            }
-            await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-    }
-
-    public setDefaultTimeout(timeout: number): void {
-        if (!Number.isFinite(timeout) || timeout < 0) {
-            throw new Error(`Invalid native page timeout: ${timeout}`);
-        }
-        this.defaultTimeout = timeout;
     }
 
     public on(event: "console", listener: (message: NativeConsoleMessage) => void): this {
@@ -144,20 +103,15 @@ export class NativePage {
         this.transport.abort(this.terminalError);
     }
 
-    public async close(): Promise<void> {
-        if (this.closed) {
-            return this.closePromise;
-        }
-        this.closed = true;
+    public close(): Promise<void> {
         this.terminalError ??= new Error("BabylonNative is closing.");
-        this.closePromise = this.transport.close();
-        return this.closePromise;
+        return (this.closePromise ??= this.transport.close());
     }
 
     private request(method: string, fields: string[] = []): Promise<Buffer> {
-        if (this.terminalError || this.closed) {
-            return Promise.reject(this.terminalError ?? new Error("BabylonNative is closed."));
+        if (this.terminalError) {
+            return Promise.reject(this.terminalError);
         }
-        return this.transport.request(method, fields, this.defaultTimeout || 100_000);
+        return this.transport.request(method, fields, commandTimeout);
     }
 }

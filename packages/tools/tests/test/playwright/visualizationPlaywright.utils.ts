@@ -3,21 +3,17 @@ import * as fs from "fs";
 
 import { test, expect, Page } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
-import { FetchSnippet, ParseSnippetResponse, PlaygroundDocumentRequiresPreviewError, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
+import { FetchSnippet, ParseSnippetResponse, CreateTypeScriptTranspiler, PlaygroundDocumentRequiresPreviewError, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
+import * as ts from "typescript";
 import { NativePage } from "./nativePage";
-import { getActiveEngineExclusionTags, isEngineExcluded, resolveNativeRunIdentity } from "./engineExclusionTags";
-import { transpileSnippet } from "./snippetTranspiler";
+
+// Reusable TypeScript transpiler for TS→JS conversion on the Node side
+const tsTranspile = CreateTypeScriptTranspiler(ts);
 
 interface VisualizationPage {
-    evaluate<R, Arg>(pageFunction: string | ((arg: Arg) => R | Promise<R>), arg?: Arg): Promise<R>;
-    setViewportSize(viewportSize: { width: number; height: number }): Promise<void>;
-    goto(url: string, options?: { timeout?: number }): Promise<unknown>;
-    waitForSelector(selector: string, options?: { timeout?: number }): Promise<unknown>;
-    waitForFunction<R>(pageFunction: () => R | Promise<R>): Promise<unknown>;
-    setDefaultTimeout(timeout: number): void;
+    evaluate<R, Arg>(pageFunction: (arg: Arg) => R | Promise<R>, arg?: Arg): Promise<R>;
     on(event: "console", listener: (message: any) => void): unknown;
     off(event: "console", listener: (message: any) => void): unknown;
-    screenshot(): Promise<Buffer>;
     close(): Promise<void>;
 }
 
@@ -85,7 +81,7 @@ async function preloadSnippetCode(playgroundId: string, snippetUrl: string): Pro
     const result = await ParseSnippetResponse(response, playgroundId, {
         moduleFormat: "esm",
         // Only transpile TS files; pass JS through unchanged to avoid unnecessary overhead
-        transpile: transpileSnippet,
+        transpile: (source, fileName) => (/\.tsx?$/i.test(fileName) ? tsTranspile(source, fileName) : source),
     });
 
     if (result.type !== "playground") {
@@ -199,28 +195,19 @@ export const evaluatePlaywrightVisTests = async (
 
     let page: VisualizationPage;
     let browserPage: Page | undefined;
+    const viewportSize = { width: dimensions?.width || 600, height: dimensions?.height || 400 };
 
     // test.describe.configure({ mode: "serial" });
-
-    const initializePage = async (newPage: VisualizationPage) => {
-        page = newPage;
-        await page.setViewportSize({ width: dimensions?.width || 600, height: dimensions?.height || 400 });
-        await page.goto(getGlobalConfig({ root: config.root, usesDevHost: false }).baseUrl + `/empty.html`, {
-            // waitUntil: "load",
-            timeout: 0,
-        });
-        await page.waitForSelector("#babylon-canvas", { timeout: 20000 });
-
-        await page.waitForFunction(() => {
-            return window.BABYLON;
-        });
-        page.setDefaultTimeout(0);
-    };
 
     if (engineType !== "native") {
         test.beforeAll(async ({ browser }) => {
             browserPage = await browser.newPage();
-            await initializePage(browserPage);
+            page = browserPage;
+            await browserPage.setViewportSize(viewportSize);
+            await browserPage.goto(getGlobalConfig({ root: config.root, usesDevHost: false }).baseUrl + `/empty.html`, { timeout: 0 });
+            await browserPage.waitForSelector("#babylon-canvas", { timeout: 20000 });
+            await browserPage.waitForFunction(() => window.BABYLON);
+            browserPage.setDefaultTimeout(0);
         });
     }
 
@@ -231,17 +218,17 @@ export const evaluatePlaywrightVisTests = async (
     test.beforeEach(async () => {
         // A native startup failure must fail one test, not skip the rest of the worker's group.
         if (engineType === "native" && !page) {
-            await initializePage(await NativePage.launch());
+            const nativePage = await NativePage.launch();
+            page = nativePage;
+            await nativePage.setViewportSize(viewportSize);
         }
         await page.evaluate(() => {
             if (window.scene && window.scene.dispose) {
                 // run the dispose function here
                 window.scene.dispose();
                 window.scene = null;
-                if (!(globalThis as any).__babylonNativePlaywright) {
-                    window.engine && window.engine.dispose();
-                    window.engine = null;
-                }
+                window.engine && window.engine.dispose();
+                window.engine = null;
             }
         });
     });
@@ -266,13 +253,14 @@ export const evaluatePlaywrightVisTests = async (
                     window.scene.dispose();
                 }
                 window.scene = null;
-                if ((globalThis as any).__babylonNativePlaywright && window.engine) {
-                    window.engine.setHardwareScalingLevel(1);
-                }
-                if (!(globalThis as any).__babylonNativePlaywright && window.engine && window.engine.dispose) {
+                if (window.engine && window.engine.dispose) {
+                    if ((globalThis as any).__babylonNativePlaywright) {
+                        // Scaling lives on the device; a replacement worker checks the viewport before creating an engine.
+                        window.engine.setHardwareScalingLevel(1);
+                    }
                     window.engine.dispose();
-                    window.engine = null;
                 }
+                window.engine = null;
             });
         } catch (error) {
             if (page instanceof NativePage) {
@@ -282,19 +270,11 @@ export const evaluatePlaywrightVisTests = async (
         }
     });
 
-    const nativeIdentity = engineType === "native" ? resolveNativeRunIdentity() : undefined;
-    const activeEngineTags = getActiveEngineExclusionTags(engineType, nativeIdentity);
-    if (engineType === "native") {
-        console.log(`Native exclusion tags: ${activeEngineTags.join(", ")}` + ` (set BABYLON_NATIVE_GRAPHICS_API / BABYLON_NATIVE_PLATFORM for platform and API filtering)`);
-    }
-
     for (const testCase of tests) {
         if (testCase.excludeFromAutomaticTesting) {
             continue;
         }
-        // OR match: skip if any listed tag is active for this run
-        // native | native-android | native-ios | native-gles | native-metal | native-android-gles | native-ios-metal | webgl1 | ...
-        if (isEngineExcluded(testCase.excludedEngines, activeEngineTags)) {
+        if (testCase.excludedEngines && testCase.excludedEngines.indexOf(engineType) !== -1) {
             continue;
         }
         test(testCase.title, async () => {
@@ -307,15 +287,14 @@ export const evaluatePlaywrightVisTests = async (
             test.setTimeout(timeout);
 
             // Initialize engine with per-test options from the test case config
-            const rendererData = await test.step("Initialize engine", () =>
-                page.evaluate(evaluateInitEngineForVisualization, {
-                    engineName: engineType,
-                    useLargeWorldRendering: testCase.useLargeWorldRendering ?? false,
-                    useReverseDepthBuffer: testCase.useReverseDepthBuffer ?? "false",
-                    useNDCHalfZRange: testCase.useNDCHalfZRange,
-                    useNonCompatibilityMode: testCase.useNonCompatibilityMode ?? "false",
-                    baseUrl: getGlobalConfig({ root: config.root, usesDevHost: false }).baseUrl,
-                }));
+            const rendererData = await page.evaluate(evaluateInitEngineForVisualization, {
+                engineName: engineType,
+                useLargeWorldRendering: testCase.useLargeWorldRendering ?? false,
+                useReverseDepthBuffer: testCase.useReverseDepthBuffer ?? "false",
+                useNDCHalfZRange: testCase.useNDCHalfZRange,
+                useNonCompatibilityMode: testCase.useNonCompatibilityMode ?? "false",
+                baseUrl: getGlobalConfig({ root: config.root, usesDevHost: false }).baseUrl,
+            });
             log(rendererData.renderer);
             if (testCase.useNDCHalfZRange) {
                 if (!rendererData.clipControlSupported) {
@@ -352,7 +331,7 @@ export const evaluatePlaywrightVisTests = async (
             if (testCase.playgroundId) {
                 const globalCfg = getGlobalConfig({ root: config.root, usesDevHost: false });
                 try {
-                    const preloaded = await test.step("Fetch snippet", () => preloadSnippetCode(testCase.playgroundId, globalCfg.snippetUrl));
+                    const preloaded = await preloadSnippetCode(testCase.playgroundId, globalCfg.snippetUrl);
                     snippetCode = preloaded.code;
                     snippetSceneCall = preloaded.sceneCall;
                 } catch (e) {
@@ -364,11 +343,10 @@ export const evaluatePlaywrightVisTests = async (
                 }
             }
 
-            await test.step("Prepare scene", () =>
-                page.evaluate(evaluatePrepareScene, {
-                    sceneMetadata: { ...testCase, snippetCode, snippetSceneCall },
-                    globalConfig: getGlobalConfig({ root: config.root, usesDevHost: false }),
-                }));
+            await page.evaluate(evaluatePrepareScene, {
+                sceneMetadata: { ...testCase, snippetCode, snippetSceneCall },
+                globalConfig: getGlobalConfig({ root: config.root, usesDevHost: false }),
+            });
             if (optionalStateChanges?.beforeRender) {
                 if (!browserPage) {
                     throw new Error("Native visualization tests do not support browser-only beforeRender hooks.");
@@ -376,8 +354,7 @@ export const evaluatePlaywrightVisTests = async (
                 await optionalStateChanges.beforeRender(browserPage);
             }
             const renderCount = testCase.renderCount || 1;
-            const renderResult = await test.step("Render scene", () =>
-                page.evaluate(evaluateRenderSceneForVisualization, { renderCount, continueRenderingOnDone: !!testCase.continueRenderingOnDone }));
+            const renderResult = await page.evaluate(evaluateRenderSceneForVisualization, { renderCount, continueRenderingOnDone: !!testCase.continueRenderingOnDone });
             expect(renderResult).toBeTruthy();
             if (engineType.startsWith("webgl")) {
                 const glError = await page.evaluate(evaluateIsGLError);
@@ -389,10 +366,7 @@ export const evaluatePlaywrightVisTests = async (
                 maxDiffPixelRatio: (testCase.errorRatio || (process.env.SCREENSHOT_MAX_PIXEL ? +process.env.SCREENSHOT_MAX_PIXEL : 1.1)) / 100,
             };
             if (page instanceof NativePage) {
-                const screenshot = await test.step("Encode screenshot", () => page.screenshot());
-                await test.step("Compare screenshot", async () => {
-                    expect(screenshot).toMatchSnapshot(screenshotName, screenshotOptions);
-                });
+                expect(await page.screenshot()).toMatchSnapshot(screenshotName, screenshotOptions);
             } else {
                 if (!browserPage) {
                     throw new Error("Browser page was not initialized.");
@@ -427,7 +401,7 @@ export const evaluateInitEngineForVisualization = async ({
 }) => {
     engineName = engineName ? engineName.toLowerCase() : "webgl2";
     const isNative = engineName === "native";
-    if (window.engine && !isNative) {
+    if (window.engine) {
         window.engine.dispose();
         window.engine = null;
     }
@@ -469,9 +443,12 @@ export const evaluateInitEngineForVisualization = async ({
     window.forceUseReverseDepthBuffer = useReverseDepthBuffer === 1 || useReverseDepthBuffer === "true";
     window.forceUseNonCompatibilityMode = useNonCompatibilityMode === 1 || useNonCompatibilityMode === "true";
 
+    if (!isNative) {
+        window.canvas = document.getElementById("babylon-canvas") as HTMLCanvasElement;
+    }
     if (isNative) {
         (window as any).canvas = window;
-        const engine = window.engine || new BABYLON.NativeEngine();
+        const engine = new BABYLON.NativeEngine();
         (engine as any).getRenderingCanvas = () => window;
         (engine as any).getInputElement = () => null;
         engine.enableOfflineSupport = false;
@@ -479,7 +456,6 @@ export const evaluateInitEngineForVisualization = async ({
         engine.compatibilityMode = !window.forceUseNonCompatibilityMode;
         window.engine = engine;
     } else if (engineName === "webgpu") {
-        window.canvas = document.getElementById("babylon-canvas") as HTMLCanvasElement;
         const glslangOptions = {
             jsPath: baseUrl + "/glslang/glslang.js",
             wasmPath: baseUrl + "/glslang/glslang.wasm",
@@ -490,7 +466,7 @@ export const evaluateInitEngineForVisualization = async ({
             wasmPath: baseUrl + "/twgsl/twgsl.wasm",
         };
 
-        const options = {
+        const options: BABYLON.WebGPUEngineOptions = {
             enableAllFeatures: true,
             setMaximumLimits: true,
             antialias: false,
@@ -506,7 +482,6 @@ export const evaluateInitEngineForVisualization = async ({
 
         await engine.initAsync(glslangOptions, twgslOptions);
     } else {
-        window.canvas = document.getElementById("babylon-canvas") as HTMLCanvasElement;
         const engine = new BABYLON.Engine(window.canvas, false, {
             useHighPrecisionFloats: true,
             disableWebGL2Support: engineName === "webgl1" ? true : false,
@@ -766,7 +741,7 @@ export const evaluateRenderSceneForVisualization = async ({ renderCount, continu
                         (window as any).onRenderCallback && (window as any).onRenderCallback();
                         window.scene && window.scene.render();
                         renderCount--;
-                        if ((globalThis as any).__babylonNativePlaywright && renderCount === 0 && !nativeCapturePending) {
+                        if ((globalThis as any).__babylonNativePlaywright && renderCount === 0) {
                             nativeCapturePending = true;
                             TestUtils.getFrameBufferData((data) => {
                                 (globalThis as any).__babylonNativeScreenshot = {
@@ -774,9 +749,7 @@ export const evaluateRenderSceneForVisualization = async ({ renderCount, continu
                                     width: window.engine!.getRenderWidth(),
                                     height: window.engine!.getRenderHeight(),
                                 };
-                                if (!continueRenderingOnDone) {
-                                    window.engine && window.engine.stopRenderLoop();
-                                }
+                                window.engine!.stopRenderLoop();
                                 resolve(true);
                             });
                         }

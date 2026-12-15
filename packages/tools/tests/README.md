@@ -11,27 +11,6 @@ This package contains the Playwright-based test suites for Babylon.js:
 
 ## Running Tests Locally
 
-### BabylonNative visualization tests
-
-`visualization.native.test.ts` runs the shared scene catalog and screenshot assertions against a Babylon Native host. Native mobile runs use the Android/iOS integration documented in the [Babylon Native mobile test guide](https://github.com/BabylonJS/BabylonNative/blob/4861e26d4af2746e571ca2a67b2ef895dcbe52b0/Apps/Playground/Tests/Mobile/README.md).
-
-#### `excludedEngines` for native (combinable, OR)
-
-| Tag | Meaning |
-|---|---|
-| `native` | all native mobile backends/platforms |
-| `native-gles` / `native-metal` | one graphics API |
-| `native-android` / `native-ios` | one platform |
-| `native-android-gles` / `native-ios-metal` | platform and API |
-
-Examples in `config.json`:
-
-```json
-"excludedEngines": ["native"]
-"excludedEngines": ["native-gles", "native-metal"]
-"excludedEngines": ["webgpu", "native-android"]
-"excludedEngines": ["native-android-gles", "native-ios-metal"]
-```
 ### Linting
 
 Run `npm run lint:check` from the repository root to lint production source and

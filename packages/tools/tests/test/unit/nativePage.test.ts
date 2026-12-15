@@ -78,46 +78,37 @@ describe("NativePage external transport", () => {
         await page.close();
     });
 
-    it("passes command deadlines and closes exactly once after abort", async () => {
+    it("closes exactly once after abort and rejects subsequent commands", async () => {
         const page = await NativePage.launch();
-        page.setDefaultTimeout(123);
-        await page.screenshot();
-        expect(fixture().state.requests[0].timeoutMs).toBe(123);
         page.abort(new Error("failed scene"));
         await Promise.all([page.close(), page.close()]);
         expect(fixture().state.aborted).toBe("failed scene");
         expect(fixture().state.closed).toBe(1);
-        await expect(page.evaluate("1")).rejects.toThrow("failed scene");
+        await expect(page.evaluate(() => 1)).rejects.toThrow("failed scene");
     });
 
     it("keeps the transport usable after a remote JavaScript error", async () => {
         const page = await NativePage.launch();
         fixture().state.failNextRequest = "scene failed";
-        await expect(page.evaluate("bad()")).rejects.toThrow("scene failed");
-        await expect(page.evaluate("1")).resolves.toBe(42);
+        await expect(page.evaluate(() => 1)).rejects.toThrow("scene failed");
+        await expect(page.evaluate(() => 1)).resolves.toBe(42);
         await page.close();
     });
 
-    it("rejects invalid viewport and timeout values before sending commands", async () => {
+    it("rejects invalid viewport dimensions before sending commands", async () => {
         const page = await NativePage.launch();
         await expect(page.setViewportSize({ width: 0, height: 400 })).rejects.toThrow("Invalid native viewport");
-        expect(() => page.setDefaultTimeout(-1)).toThrow("Invalid native page timeout");
         expect(fixture().state.requests).toEqual([]);
         await page.close();
     });
 
-    it("rejects an invalid factory or startup deadline", async () => {
+    it("rejects a module without a transport factory", async () => {
         fs.writeFileSync(filename, "module.exports = {};");
         await expect(NativePage.launch()).rejects.toThrow("must export createTransport");
-        delete require.cache[filename];
-        fs.writeFileSync(filename, "module.exports = {createTransport: async () => { throw new Error('must not launch'); }};");
-        vi.stubEnv("BABYLON_NATIVE_STARTUP_TIMEOUT_MS", "-1");
-        await expect(NativePage.launch()).rejects.toThrow("must be a positive integer");
     });
 
-    it("requires an external transport instead of falling back to a local executable", async () => {
+    it("requires an external transport", async () => {
         vi.stubEnv("BABYLON_NATIVE_TRANSPORT", "");
-        vi.stubEnv("BABYLON_NATIVE_PLAYGROUND", process.execPath);
         await expect(NativePage.launch()).rejects.toThrow("BABYLON_NATIVE_TRANSPORT must point to a module");
     });
 });

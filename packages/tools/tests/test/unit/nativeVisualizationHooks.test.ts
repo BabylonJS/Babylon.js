@@ -47,8 +47,18 @@ describe("native visualization startup scope", () => {
         expect(launch).toHaveBeenCalledOnce();
     });
 
-    it("preserves browser beforeAll initialization", async () => {
+    it("loads the browser page and waits for its canvas during beforeAll", async () => {
         await evaluatePlaywrightVisTests("webgl2");
-        expect(registrations.beforeAll).toHaveBeenCalledOnce();
+        const page = {
+            setViewportSize: vi.fn(),
+            goto: vi.fn(),
+            waitForSelector: vi.fn(),
+            waitForFunction: vi.fn(),
+            setDefaultTimeout: vi.fn(),
+        };
+        const before = registrations.beforeAll.mock.calls[0][0];
+        await before({ browser: { newPage: async () => page } });
+        expect(page.goto).toHaveBeenCalledWith(expect.stringMatching(/\/empty\.html$/), { timeout: 0 });
+        expect(page.waitForSelector).toHaveBeenCalledWith("#babylon-canvas", { timeout: 20000 });
     });
 });

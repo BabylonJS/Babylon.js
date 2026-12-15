@@ -49,9 +49,7 @@ describe("native scene construction retries", () => {
     it("retains the five delayed retries for browser scenes", async () => {
         vi.stubGlobal("__babylonNativePlaywright", false);
         const result = evaluatePrepareScene({ sceneMetadata, globalConfig });
-        const assertion = expect(result).rejects.toThrow("permanent scene error");
-        await vi.advanceTimersByTimeAsync(2500);
-        await assertion;
+        await Promise.all([expect(result).rejects.toThrow("permanent scene error"), vi.advanceTimersByTimeAsync(2500)]);
         expect(attempts.count).toBe(6);
         expect(vi.getTimerCount()).toBe(0);
     });
