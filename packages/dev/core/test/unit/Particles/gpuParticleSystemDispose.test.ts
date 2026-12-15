@@ -28,9 +28,10 @@ describe("GPUParticleSystem releases what it creates", () => {
 
     const updateEffectRefs = () => {
         let refs = 0;
-        for (const key in engine._compiledEffects) {
+        const compiledEffects = (engine as unknown as { _compiledEffects: Record<string, { _refCount: number }> })._compiledEffects;
+        for (const key in compiledEffects) {
             if (key.startsWith("gpuUpdateParticles+")) {
-                refs += engine._compiledEffects[key]._refCount;
+                refs += compiledEffects[key]._refCount;
             }
         }
         return refs;

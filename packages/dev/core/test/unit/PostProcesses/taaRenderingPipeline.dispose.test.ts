@@ -13,9 +13,10 @@ describe("TAARenderingPipeline dispose", () => {
         const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
         const taaRefs = () => {
             let refs = 0;
-            for (const key in engine._compiledEffects) {
+            const compiledEffects = (engine as unknown as { _compiledEffects: Record<string, { _refCount: number }> })._compiledEffects;
+            for (const key in compiledEffects) {
                 if (key.startsWith("postprocess+taa@")) {
-                    refs += engine._compiledEffects[key]._refCount;
+                    refs += compiledEffects[key]._refCount;
                 }
             }
             return refs;
