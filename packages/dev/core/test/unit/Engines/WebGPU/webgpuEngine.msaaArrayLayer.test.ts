@@ -924,4 +924,263 @@ describe("WebGPUEngine single-target MSAA on non-zero 2D array layers", () => {
             1
         );
     });
+
+    it("preserves the selected non-zero array layer when explicitly resolving a shared MSAA color source through a second wrapper without drawing", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const {
+            rtWrapper: wrapperA,
+            colorTexture,
+            msaaColorByLayer,
+            getColorMSAA,
+        } = createLayeredRTWrapper(fakeEngine, {
+            label: "SharedColorA",
+            samples: 4,
+            disableAutomaticMSAAResolve: true,
+            resolveMSAAColors: true,
+            resolveMSAADepth: false,
+        });
+
+        // Wrapper A draws only layer 1 with automatic resolve off, so only MSAA slot 1 exists.
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+
+        expect(msaaColorByLayer!.has(0)).toBe(false);
+        expect(msaaColorByLayer!.has(1)).toBe(true);
+
+        // Second wrapper shares the same color attachment, binds layer 1, and resolves without drawing through it.
+        const wrapperB = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SharedColorB");
+        wrapperB._samples = 4;
+        wrapperB.disableAutomaticMSAAResolve = true;
+        wrapperB.resolveMSAAColors = true;
+        wrapperB.resolveMSAADepth = false;
+        wrapperB.setTexture(colorTexture, 0, false);
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 1);
+        wrapperB.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColorB = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColorB.view as any).textureLabel).toBe("colorSharedColorAMsaaLayer1");
+        expect((resolveColorB.view as any).descriptor.baseArrayLayer).toBe(0);
+        expect((resolveColorB.resolveTarget as any).textureLabel).toBe("colorSharedColorAResolve");
+        expect((resolveColorB.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect(msaaColorByLayer!.has(0)).toBe(false);
+        expect(getColorMSAA).not.toHaveBeenCalledWith(4, 0);
+
+        // Also works after unbinding the second wrapper without drawing (even if another target is bound in between).
+        const wrapperC = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SharedColorC");
+        wrapperC._samples = 4;
+        wrapperC.disableAutomaticMSAAResolve = true;
+        wrapperC.resolveMSAAColors = true;
+        wrapperC.resolveMSAADepth = false;
+        wrapperC.setTexture(colorTexture, 0, false);
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(wrapperC, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.unBindFramebuffer(wrapperC);
+        wrapperC.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColorC = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColorC.view as any).textureLabel).toBe("colorSharedColorAMsaaLayer1");
+        expect((resolveColorC.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect(msaaColorByLayer!.has(0)).toBe(false);
+
+        // Selecting layer 0 while only slot 1 exists must skip the resolve without creating slot 0.
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(wrapperC, 0, undefined, undefined, true, 0, 0);
+        wrapperC.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(0);
+        expect(msaaColorByLayer!.has(0)).toBe(false);
+
+        // When slot 0 also exists, binding layer 1 on a fresh wrapper must still resolve layer 1 (not layer 0).
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 0);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+        expect(msaaColorByLayer!.has(0)).toBe(true);
+        expect(msaaColorByLayer!.has(1)).toBe(true);
+
+        const wrapperD = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SharedColorD");
+        wrapperD._samples = 4;
+        wrapperD.disableAutomaticMSAAResolve = true;
+        wrapperD.resolveMSAAColors = true;
+        wrapperD.resolveMSAADepth = false;
+        wrapperD.setTexture(colorTexture, 0, false);
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(wrapperD, 0, undefined, undefined, true, 0, 1);
+        wrapperD.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColorD = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColorD.view as any).textureLabel).toBe("colorSharedColorAMsaaLayer1");
+        expect((resolveColorD.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+
+        // Replacing the bound destination GPUTexture in place on a second wrapper without rebinding must invalidate and skip.
+        const wrapperE = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SharedColorE");
+        wrapperE._samples = 4;
+        wrapperE.disableAutomaticMSAAResolve = true;
+        wrapperE.resolveMSAAColors = true;
+        wrapperE.resolveMSAADepth = false;
+        wrapperE.setTexture(colorTexture, 0, false);
+
+        fakeEngine.bindFramebuffer(wrapperE, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.unBindFramebuffer(wrapperE);
+        const replacementColorGpu = createFakeTexture("colorSharedColorAReplacement", "rgba8unorm", 2);
+        colorTexture._hardwareTexture.underlyingResource = replacementColorGpu;
+
+        submittedPasses.length = 0;
+        wrapperE.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(0);
+        expect(wrapperE._colorResolveInvalidated).toBe(true);
+    });
+
+    it("preserves the selected non-zero array layer when resolving MSAA depth shared via shareDepth() through a second wrapper without drawing", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const {
+            rtWrapper: wrapperA,
+            colorTexture,
+            resolveDepthTex,
+            msaaColorByLayer,
+            msaaDepthByLayer,
+            getDepthMSAA,
+        } = createLayeredRTWrapper(fakeEngine, {
+            label: "SharedDepthA",
+            samples: 4,
+            disableAutomaticMSAAResolve: true,
+            resolveMSAAColors: true,
+            resolveMSAADepth: true,
+        });
+
+        // Wrapper A draws only layer 1 with automatic resolve off, so only color and depth MSAA slot 1 exist.
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+
+        expect(msaaColorByLayer!.has(0)).toBe(false);
+        expect(msaaColorByLayer!.has(1)).toBe(true);
+        expect(msaaDepthByLayer.has(0)).toBe(false);
+        expect(msaaDepthByLayer.has(1)).toBe(true);
+
+        // Second wrapper shares both color and depth (via shareDepth()), binds layer 1, and resolves without drawing through it.
+        const wrapperB = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SharedDepthB");
+        wrapperB._samples = 4;
+        wrapperB.disableAutomaticMSAAResolve = true;
+        wrapperB.resolveMSAAColors = true;
+        wrapperB.resolveMSAADepth = true;
+        wrapperB.setTexture(colorTexture, 0, false);
+        wrapperA.shareDepth(wrapperB);
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 1);
+        wrapperB.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        expect(submittedPasses[0].depthStencilAttachment).toBeUndefined();
+        const resolveColorB = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColorB.view as any).textureLabel).toBe("colorSharedDepthAMsaaLayer1");
+        expect((resolveColorB.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(msaaDepthByLayer.get(1), resolveDepthTex, (fakeEngine as any)._renderEncoder, 1);
+        expect(msaaDepthByLayer.has(0)).toBe(false);
+        expect(getDepthMSAA).not.toHaveBeenCalledWith(4, 0);
+
+        // Selecting layer 0 while only depth slot 1 exists must skip without allocating slot 0.
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+        fakeEngine.bindFramebuffer(wrapperB, 0, undefined, undefined, true, 0, 0);
+        fakeEngine.unBindFramebuffer(wrapperB);
+        wrapperB.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(0);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+        expect(msaaDepthByLayer.has(0)).toBe(false);
+
+        // When depth slot 0 also exists, binding layer 1 on a fresh shared wrapper must still resolve depth layer 1 (not layer 0).
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 0);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+        expect(msaaDepthByLayer.has(0)).toBe(true);
+        expect(msaaDepthByLayer.has(1)).toBe(true);
+
+        const wrapperC = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SharedDepthC");
+        wrapperC._samples = 4;
+        wrapperC.disableAutomaticMSAAResolve = true;
+        wrapperC.resolveMSAAColors = false;
+        wrapperC.resolveMSAADepth = true;
+        wrapperA.shareDepth(wrapperC);
+
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+        fakeEngine.bindFramebuffer(wrapperC, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.unBindFramebuffer(wrapperC);
+        wrapperC.resolveMSAATextures();
+
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(msaaDepthByLayer.get(1), resolveDepthTex, (fakeEngine as any)._renderEncoder, 1);
+    });
+
+    it.each([
+        { label: "recording", record: true, play: false },
+        { label: "playback", record: false, play: true },
+    ])("keeps the snapshot-mode ($label) bind pass out of color-only resolve and leaves a just-replaced undrawn depth attachment clean", ({ record, play }) => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        (fakeEngine as any)._snapshotRendering = { record, play };
+        const { rtWrapper } = createLayeredRTWrapper(fakeEngine, {
+            label: "Snapshot",
+            samples: 4,
+            disableAutomaticMSAAResolve: true,
+            resolveMSAAColors: true,
+            resolveMSAADepth: true,
+        });
+        const replacementDepth = createFakeInternalDepthTexture("depthReplacement", 2);
+
+        // Bind layer 1 in snapshot mode (eagerly starts the draw pass with color + original depth), then unbind.
+        fakeEngine.bindFramebuffer(rtWrapper, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.unBindFramebuffer(rtWrapper);
+
+        expect(submittedPasses).toHaveLength(1);
+        expect(submittedPasses[0].depthStencilAttachment).toBeDefined();
+
+        // Replace depth with a fresh, undrawn depth attachment right before resolving.
+        rtWrapper.setDepthStencilTexture(replacementDepth.internalTexture, false);
+        expect(rtWrapper._unresolvedDepthLayerCount).toBe(0);
+        expect(rtWrapper._depthResolveInvalidated).toBe(true);
+
+        // Resolve (pending color subresource replay path): must submit exactly ONE pass with NO depth attachment
+        // and must NOT allocate or mark the replaced undrawn depth attachment dirty.
+        submittedPasses.length = 0;
+        rtWrapper.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        expect(submittedPasses[0].depthStencilAttachment).toBeUndefined();
+        const resolveColor1 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColor1.view as any).textureLabel).toBe("colorSnapshotMsaaLayer1");
+        expect((resolveColor1.resolveTarget as any).textureLabel).toBe("colorSnapshotResolve");
+        expect((resolveColor1.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect(replacementDepth.getMSAA).not.toHaveBeenCalled();
+        expect(rtWrapper._unresolvedDepthLayerCount).toBe(0);
+        expect(rtWrapper._lastRenderedDepthTexture).toBeNull();
+        expect(rtWrapper._depthResolveInvalidated).toBe(true);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+
+        // A second explicit resolve (fallback path with pending colors already drained) must also stay color-only
+        // and leave the replaced undrawn depth attachment clean.
+        submittedPasses.length = 0;
+        rtWrapper.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        expect(submittedPasses[0].depthStencilAttachment).toBeUndefined();
+        const resolveColor2 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColor2.view as any).textureLabel).toBe("colorSnapshotMsaaLayer1");
+        expect((resolveColor2.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect(replacementDepth.getMSAA).not.toHaveBeenCalled();
+        expect(rtWrapper._unresolvedDepthLayerCount).toBe(0);
+        expect(rtWrapper._lastRenderedDepthTexture).toBeNull();
+        expect(rtWrapper._depthResolveInvalidated).toBe(true);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+    });
 });

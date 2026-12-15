@@ -52,6 +52,30 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
     public _disableEngineYFlip = false;
 
     /** @internal */
+    public _hasBoundSubresource = false;
+
+    /** @internal */
+    public _lastBoundFaceIndex = 0;
+
+    /** @internal */
+    public _lastBoundLodLevel = 0;
+
+    /** @internal */
+    public _lastBoundLayer = 0;
+
+    /** @internal */
+    public _lastBoundColorTexture: Nullable<InternalTexture> = null;
+
+    /** @internal */
+    public _lastBoundColorGpuTexture: Nullable<GPUTexture> = null;
+
+    /** @internal */
+    public _lastBoundDepthTexture: Nullable<InternalTexture> = null;
+
+    /** @internal */
+    public _lastBoundDepthGpuTexture: Nullable<GPUTexture> = null;
+
+    /** @internal */
     public _lastRenderedColorFaceIndex = 0;
 
     /** @internal */
@@ -133,6 +157,8 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
             }
         }
         this._unresolvedColorSubresourceCount = 0;
+        this._lastBoundColorTexture = null;
+        this._lastBoundColorGpuTexture = null;
         this._lastRenderedColorFaceIndex = 0;
         this._lastRenderedColorLodLevel = 0;
         this._lastRenderedColorLayer = 0;
@@ -156,6 +182,8 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
             }
         }
         this._unresolvedDepthLayerCount = 0;
+        this._lastBoundDepthTexture = null;
+        this._lastBoundDepthGpuTexture = null;
         this._lastRenderedDepthLayer = 0;
         this._lastRenderedDepthTexture = null;
         this._lastRenderedDepthGpuTexture = null;
@@ -271,6 +299,10 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
         super.dispose(disposeOnlyFramebuffers);
         this._clearPendingColorResolves();
         this._clearPendingDepthResolves();
+        this._hasBoundSubresource = false;
+        this._lastBoundFaceIndex = 0;
+        this._lastBoundLodLevel = 0;
+        this._lastBoundLayer = 0;
         this._unresolvedColorSubresources = undefined;
         this._unresolvedDepthLayers = undefined;
     }
