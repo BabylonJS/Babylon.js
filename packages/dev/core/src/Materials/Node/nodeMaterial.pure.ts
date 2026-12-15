@@ -18,6 +18,7 @@ import { type SubMesh } from "../../Meshes/subMesh.pure";
 import { MaterialDefines } from "../../Materials/materialDefines";
 import { type NodeMaterialOptimizer } from "./Optimizers/nodeMaterialOptimizer";
 import { type Nullable } from "../../types";
+import { type Light } from "../../Lights/light";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
 import { Tools } from "../../Misc/tools.pure";
 import { SfeModeDefine } from "./Blocks/Fragment/smartFilterFragmentOutputBlock.pure";
@@ -64,7 +65,15 @@ import { type PrePassOutputBlock } from "./Blocks/Fragment/prePassOutputBlock.pu
 import { type NodeMaterialTeleportOutBlock } from "./Blocks/Teleport/teleportOutBlock.pure";
 import { type NodeMaterialTeleportInBlock } from "./Blocks/Teleport/teleportInBlock.pure";
 import { Logger } from "core/Misc/logger";
-import { PrepareDefinesForCamera, PrepareDefinesForPrePass, AreLightsTexturesReady } from "../materialHelper.functions";
+import {
+    PrepareDefinesForCamera,
+    PrepareDefinesForPrePass,
+    AreLightsTexturesReady,
+    AreLightsReady,
+    _GetEffectLightResourceSlots,
+    _IsLightReadyForEffectResourceSlot,
+    _ResetLightSlotDefines,
+} from "../materialHelper.functions";
 import { ImageProcessingDefinesMixin } from "../imageProcessingConfiguration.defines";
 import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { ShaderLanguage } from "../shaderLanguage";
@@ -77,6 +86,9 @@ import { ImageProcessingMixin } from "../imageProcessing";
 // declare NODEEDITOR namespace for compilation issue
 declare let NODEEDITOR: any;
 declare let BABYLON: any;
+
+// The define of a light slot (LIGHTn), with the index of the slot
+const LightSlotDefineRegex = /^LIGHT(\d+)$/;
 
 /**
  * Interface used to configure the node material editor
@@ -207,8 +219,20 @@ export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMateria
     /** Area light no roughness */
     public AREALIGHTNOROUGHTNESS = true;
 
+    // The defines a light sets for any light slot it is in (prepareLightSpecificDefines). Declared, so that the defines emit them even
+    // when a light of another type in the same slot prepared the defines, and so built their keys, first.
+    /** An area light is in a light slot: the shader declares the LTC textures */
+    public AREALIGHTUSED = false;
+    /** The depth slices of the clustered light containers in the light slots, if any */
+    public CLUSTLIGHT_SLICES = 0;
+    /** The batch size of the clustered light containers in the light slots, if any */
+    public CLUSTLIGHT_BATCH = 0;
+
     /** Position W as varying */
     public POSITIONW_AS_VARYING = false;
+
+    /** @internal The light cap of the material the light defines are prepared for (not a define) */
+    public _maxSimultaneousLights = -1;
 
     /**
      * Creates a new NodeMaterialDefines
@@ -1648,8 +1672,44 @@ export class NodeMaterial extends NodeMaterialBase {
             b.initializeDefines(defines);
         }
 
+        // The light blocks prepare the light slots (LIGHTn) they bind, automatic or bound to a block, but nothing removes a slot that no
+        // block prepares any more, such as the slots of the automatic lights after a light is assigned to the block without building
+        // again: the effect would keep it, although nothing binds it. Remove them all before the blocks prepare their lights, so that
+        // the effect has only the slots the blocks prepare now.
+        const preparesLights = !!mesh && defines._areLightsDirty && this._sharedData.lightBlocks.length > 0;
+        if (preparesLights) {
+            for (const key in defines) {
+                const match = defines[key] === true ? LightSlotDefineRegex.exec(key) : null;
+                if (match) {
+                    _ResetLightSlotDefines(defines, Number(match[1]));
+                }
+            }
+        }
+
         for (const b of this._sharedData.blocksWithDefines) {
             b.prepareDefines(defines, this, mesh, useInstances, subMesh);
+        }
+
+        // An area light (AREALIGHTUSED, which declares the LTC textures) or a clustered light container (CLUSTLIGHT_BATCH, which
+        // declares its batches, and CLUSTLIGHT_SLICES, which sizes its uniform buffer) sets these defines for every light slot it is
+        // prepared in, but nothing clears them. Keep them only while a light slot of the effect has such a light.
+        if (preparesLights) {
+            let hasAreaLight = false;
+            let hasClusteredLight = false;
+            for (const key in defines) {
+                const match = defines[key] === true ? LightSlotDefineRegex.exec(key) : null;
+                if (match) {
+                    hasAreaLight ||= !!defines["AREALIGHT" + match[1]];
+                    hasClusteredLight ||= !!defines["CLUSTLIGHT" + match[1]];
+                }
+            }
+            if (!hasAreaLight) {
+                defines.AREALIGHTUSED = false;
+            }
+            if (!hasClusteredLight) {
+                defines.CLUSTLIGHT_BATCH = 0;
+                defines.CLUSTLIGHT_SLICES = 0;
+            }
         }
 
         for (const d in this._sharedData.defines) {
@@ -1715,6 +1775,15 @@ export class NodeMaterial extends NodeMaterialBase {
     }
 
     /**
+     * @internal Whether the light defines of a sub mesh were prepared for another light cap than the material's
+     * @param defines the defines of the sub mesh
+     * @returns true if the defines are outdated
+     */
+    public override _areDefinesOutdated(defines: MaterialDefines): boolean {
+        return (defines as NodeMaterialDefines)._maxSimultaneousLights !== this.maxSimultaneousLights;
+    }
+
+    /**
      * Get if the submesh is ready to be used and all its information available.
      * Child classes can use it to update shaders
      * @param mesh defines the mesh to check
@@ -1755,6 +1824,13 @@ export class NodeMaterial extends NodeMaterialBase {
         const defines = <NodeMaterialDefines>subMesh.materialDefines;
         if (this._isReadyForSubMesh(subMesh)) {
             return true;
+        }
+
+        // The blocks prepare the light defines for the light cap only when the lights are dirty, so prepare them again when the cap
+        // isn't the one they were prepared for.
+        if (this._areDefinesOutdated(defines)) {
+            defines._maxSimultaneousLights = this.maxSimultaneousLights;
+            defines.markAsLightDirty();
         }
 
         const engine = scene.getEngine();
@@ -1818,10 +1894,35 @@ export class NodeMaterial extends NodeMaterialBase {
             }
         }
 
-        // Check if lights are ready
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
+        // Check if the lights in the shader's light slots are ready
+        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, defines["LIGHTCOUNT"] ?? this.maxSimultaneousLights)) {
+            return false;
+        }
+
+        // Check that the effect that draws the submesh can sample the resources of the lights the blocks bind in its light slots, such
+        // as the LTC textures of area lights. While shader hot swapping keeps a previous effect drawing, or after a light is assigned to
+        // a block without building again, they can differ from the lights it was built for, or be missing.
+        const drawingEffect = subMesh.effect;
+        const lightBlocks = this._sharedData.lightBlocks;
+        const resourceSlots = drawingEffect && lightBlocks.length > 0 ? _GetEffectLightResourceSlots(drawingEffect) : null;
+        if (drawingEffect && resourceSlots && resourceSlots.length > 0) {
+            let samplesAreaLights = false;
+            let samplesClusteredLights = false;
+            for (let blockIndex = 0; blockIndex < lightBlocks.length; blockIndex++) {
+                samplesAreaLights ||= lightBlocks[blockIndex]._samplesAreaLightTextures(drawingEffect);
+                samplesClusteredLights ||= lightBlocks[blockIndex]._samplesClusteredLights(drawingEffect);
+            }
+            for (let slotIndex = 0; slotIndex < resourceSlots.length; slotIndex++) {
+                const resourceSlot = resourceSlots[slotIndex];
+                if (!(resourceSlot.kind === "clustered" ? samplesClusteredLights : samplesAreaLights)) {
+                    continue;
+                }
+                // The blocks bind in order, so the last one to bind a light in the slot wins
+                let light: Light | undefined = undefined;
+                for (let blockIndex = 0; blockIndex < lightBlocks.length; blockIndex++) {
+                    light = lightBlocks[blockIndex]._getBoundLight(resourceSlot.slot, mesh, this.maxSimultaneousLights) ?? light;
+                }
+                if (!_IsLightReadyForEffectResourceSlot(light, resourceSlot)) {
                     return false;
                 }
             }

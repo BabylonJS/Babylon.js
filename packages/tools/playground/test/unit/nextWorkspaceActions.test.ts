@@ -101,7 +101,9 @@ describe("Playground next workspace actions", () => {
         Disposers.push(() => service.dispose());
         service.setFileContent("index.js", "first edit");
         const save = actions.saveAsync();
-        expect(writeV3).toHaveBeenCalledWith(expect.objectContaining({ files: { "index.js": "first edit" } }), expect.objectContaining({ name: "" }), undefined);
+        await vi.waitFor(() =>
+            expect(writeV3).toHaveBeenCalledWith(expect.objectContaining({ files: { "index.js": "first edit" } }), expect.objectContaining({ name: "" }), undefined)
+        );
         service.setFileContent("index.js", "later edit");
         pending.resolve({ id: "SAVED", revision: "2" });
         await save;
@@ -195,6 +197,43 @@ describe("Playground next workspace actions", () => {
         expect(documentService.isDirty).toBe(true);
         expect(actions.runState).toBe("stopped");
         expect(toastService.showToast).toHaveBeenCalledWith(expect.stringContaining("Choose New again"), { intent: "warning" });
+    });
+
+    it("keeps Back, Forward, Back routed to history while the preview stops", async () => {
+        const { actions, documentService, runService } = CreateWorkspace();
+        await actions.openSnippetAsync("A");
+        await actions.openSnippetAsync("B");
+        await actions.runAsync();
+        const stop = runService.stopAsync;
+        const previewStop = Promise.withResolvers<void>();
+        const stopping = vi.spyOn(runService, "stopAsync").mockImplementation(async () => {
+            await previewStop.promise;
+            await stop();
+        });
+        const pendingSave = Promise.withResolvers<never>();
+        vi.spyOn(documentService, "forkAsync").mockReturnValueOnce(pendingSave.promise);
+
+        const traverse = (hash: string) => {
+            window.history.replaceState(null, "", hash);
+            window.dispatchEvent(new PopStateEvent("popstate"));
+            window.dispatchEvent(new HashChangeEvent("hashchange"));
+        };
+        const saving = actions.saveAsAsync();
+        traverse("#A");
+        pendingSave.reject(new Error("Save rejected"));
+        await saving;
+        expect(stopping).toHaveBeenCalledOnce();
+        try {
+            traverse("#B");
+            traverse("#A");
+            expect(window.location.hash).toBe("#A");
+            expect(documentService.origin).toMatchObject({ id: "B" });
+        } finally {
+            previewStop.resolve();
+        }
+        await vi.waitFor(() => expect(documentService.origin).toMatchObject({ id: "A" }));
+        expect(window.location.hash).toBe("#A");
+        expect(stopping).toHaveBeenCalledOnce();
     });
 
     it("cancels a queued rerun without stopping the previous preview twice", async () => {

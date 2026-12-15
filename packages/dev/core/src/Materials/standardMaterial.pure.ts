@@ -58,6 +58,7 @@ import {
     PrepareUniformsAndSamplersList,
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
+    AreLightsReady,
 } from "./materialHelper.functions";
 import { SerializationHelper } from "../Misc/decorators.serialization";
 import { _ShaderImportLoader } from "../Misc/shaderImportLoader";
@@ -1030,13 +1031,9 @@ export class StandardMaterial extends StandardMaterialBase {
         // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
         defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
-        // Check if lights are ready
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
+        // Check only the lights in the shader's prepared slots.
+        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, defines["LIGHTCOUNT"], this._disableLighting)) {
+            return false;
         }
 
         // External config
