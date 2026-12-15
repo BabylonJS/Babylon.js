@@ -3127,7 +3127,7 @@
             "title": "GUI Images in Grid",
             "playgroundId": "#8Y0XJL#8",
             "referenceImage": "GUI-Images-in-Grid.png",
-            "replace": "return scene;, return Promise.all(gui.getDescendants().filter(function (c) { return c.getClassName() === \"Image\"; }).map(function (i) { return new Promise(function (r) { if (i.isLoaded) { r(); } else { i.onImageLoadedObservable.addOnce(r); } }); })).then(function () { return scene; });",
+            "replace": "return scene;, return Promise.all(gui.getDescendants().filter(function (c) { return c.getClassName() === \"Image\"; }).map(function (i) { return new Promise(function (r) { if (i.isLoaded) { r(); } else { i.onImageLoadedObservable.addOnce(r); AbortSignal.timeout(10000).onabort = r; } }).then(function () { if (!i.isLoaded) { throw new Error(\"Image did not load: \" + i.source); } }); })).then(function () { return scene; });",
             "dependsOn": ["GUI", "Textures"]
         },
         {
