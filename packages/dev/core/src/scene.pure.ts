@@ -6611,7 +6611,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             while (engineIndex >= 0) {
                 const engine = EngineStore.Instances[engineIndex];
                 if (engine.scenes.length > 0) {
-                    EngineStore._LastCreatedScene = engine.scenes[this._engine.scenes.length - 1];
+                    EngineStore._LastCreatedScene = engine.scenes[engine.scenes.length - 1];
                     break;
                 }
                 engineIndex--;
