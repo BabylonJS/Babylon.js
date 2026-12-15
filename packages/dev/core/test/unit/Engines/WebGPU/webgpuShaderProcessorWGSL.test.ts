@@ -744,6 +744,105 @@ describe("WebGPUShaderProcessorWGSL", () => {
             const resSingleInMv = makeProcessor().finalizeShaders(mvVtx, singleEyeFragMatchingMvUbo);
             expect(resSingleInMv.vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;");
             expect(resSingleInMv.vertexCode).not.toContain("select(scene.vEyePosition, scene.vEyePositionR");
+
+            // 6. Vertex-side shadowing of `select` (fn or local) must skip forwarding rather than calling the shadowed binding.
+            const vtxShadowSelectFn =
+                mvSceneUbo +
+                "fn select(a : vec4<f32>, b : vec4<f32>, c : bool) -> vec4<f32> { return a; }\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
+                "  vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;\n" +
+                "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" +
+                "}\n";
+            const resShadowSelectFn = makeProcessor().finalizeShaders(vtxShadowSelectFn, mvFrag);
+            expect(resShadowSelectFn.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resShadowSelectFn.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+
+            const vtxShadowSelectLocal =
+                mvSceneUbo +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
+                "  let select = 1.0;\n" +
+                "  vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;\n" +
+                "  vertexOutputs.position = vec4<f32>(select, 0.0, 0.0, 1.0);\n" +
+                "}\n";
+            const resShadowSelectLocal = makeProcessor().finalizeShaders(vtxShadowSelectLocal, mvFrag);
+            expect(resShadowSelectLocal.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resShadowSelectLocal.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+        });
+
+        it("handles Object.prototype-named structs, reused nested structs, and shadowed predeclared WGSL type names", () => {
+            const makeProc = () => {
+                const p = new WebGPUShaderProcessorWGSL();
+                const c = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL, true);
+                p.pureMode = true;
+                p.useVertexEyePosition = true;
+                p.initializeShaders(c);
+                return p;
+            };
+
+            // 1. Struct types named after Object.prototype properties (`toString`, `constructor`, `valueOf`) before `vEyePosition`
+            //    must not collide with inherited properties in the alias lookup table and must forward cleanly.
+            for (const structName of ["toString", "constructor", "valueOf"]) {
+                const protoUbo =
+                    `struct ${structName} {\n  pad : vec4<f32>,\n};\n` +
+                    `struct Scene {\n  header : ${structName},\n  vEyePosition : vec4<f32>,\n};\n` +
+                    "var<uniform> scene : Scene;\n";
+                const vtx = protoUbo + "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+                const frag = protoUbo + "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
+                const res = makeProc().finalizeShaders(vtx, frag);
+                expect(res.vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;");
+                expect(res.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_");
+                expect(res.fragmentCode).not.toMatch(/scene\.vEyePosition\b/);
+            }
+
+            // 2. Reusing the same nested struct type multiple times before `vEyePosition` (directly and inside another nested struct)
+            //    must NOT be misclassified as recursion.
+            const reusedNestedUbo =
+                "struct Block {\n  a : vec4<f32>,\n  b : mat4x4f,\n};\n" +
+                "struct Outer {\n  left : Block,\n  right : Block,\n};\n" +
+                "struct Scene {\n  p : Block,\n  q : Block,\n  o : Outer,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n";
+            const reusedVtx = reusedNestedUbo + "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+            const reusedFrag = reusedNestedUbo + "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
+            const resReused = makeProc().finalizeShaders(reusedVtx, reusedFrag);
+            expect(resReused.vertexCode).toContain("vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;");
+            expect(resReused.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_");
+            expect(resReused.fragmentCode).not.toMatch(/scene\.vEyePosition\b/);
+
+            // 3. Malformed cyclic struct declarations must still terminate safely and skip forwarding.
+            const cyclicUbo = "struct Loop {\n  selfRef : Loop,\n};\nstruct Scene {\n  loop : Loop,\n  vEyePosition : vec4<f32>,\n};\nvar<uniform> scene : Scene;\n";
+            const cyclicVtx = cyclicUbo + "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+            const cyclicFrag = cyclicUbo + "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
+            const resCyclic = makeProc().finalizeShaders(cyclicVtx, cyclicFrag);
+            expect(resCyclic.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resCyclic.fragmentCode).toContain("scene.vEyePosition");
+
+            // 4. Stage-local `alias` or `struct` shadowing a predeclared WGSL type name (e.g. `alias mat4x4f = mat2x2<f32>`)
+            //    must skip forwarding rather than assuming the predeclared layout.
+            const aliasShadowVtx =
+                "alias mat4x4f = mat2x2<f32>;\n" +
+                "struct Scene {\n  viewProjection : mat4x4f,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+            const unshadowedFrag =
+                "struct Scene {\n  viewProjection : mat4x4<f32>,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
+            const resAliasShadow = makeProc().finalizeShaders(aliasShadowVtx, unshadowedFrag);
+            expect(resAliasShadow.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resAliasShadow.fragmentCode).toContain("scene.vEyePosition");
+
+            const structShadowFrag =
+                "struct vec4f {\n  x : f32,\n};\n" +
+                "struct Scene {\n  pad : vec4f,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
+            const unshadowedVtx =
+                "struct Scene {\n  pad : vec4<f32>,\n  vEyePosition : vec4<f32>,\n};\n" +
+                "var<uniform> scene : Scene;\n" +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
+            const resStructShadow = makeProc().finalizeShaders(unshadowedVtx, structShadowFrag);
+            expect(resStructShadow.vertexCode).not.toContain("vEyePositionVertex_");
+            expect(resStructShadow.fragmentCode).toContain("scene.vEyePosition");
         });
 
         it("detects Qualcomm Adreno 5xx numeric SKUs and family identifiers without matching newer Adreno or other vendors", () => {

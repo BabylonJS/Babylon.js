@@ -184,38 +184,71 @@ const WGSLBuiltinScalarAndVecMatTypes = /*#__PURE__*/ new Set([
     "mat4x4<f16>",
 ]);
 
-const WGSLTypeAliasMap: { [alias: string]: string } = {
-    vec2f: "vec2<f32>",
-    vec3f: "vec3<f32>",
-    vec4f: "vec4<f32>",
-    vec2i: "vec2<i32>",
-    vec3i: "vec3<i32>",
-    vec4i: "vec4<i32>",
-    vec2u: "vec2<u32>",
-    vec3u: "vec3<u32>",
-    vec4u: "vec4<u32>",
-    vec2h: "vec2<f16>",
-    vec3h: "vec3<f16>",
-    vec4h: "vec4<f16>",
-    mat2x2f: "mat2x2<f32>",
-    mat2x3f: "mat2x3<f32>",
-    mat2x4f: "mat2x4<f32>",
-    mat3x2f: "mat3x2<f32>",
-    mat3x3f: "mat3x3<f32>",
-    mat3x4f: "mat3x4<f32>",
-    mat4x2f: "mat4x2<f32>",
-    mat4x3f: "mat4x3<f32>",
-    mat4x4f: "mat4x4<f32>",
-    mat2x2h: "mat2x2<f16>",
-    mat2x3h: "mat2x3<f16>",
-    mat2x4h: "mat2x4<f16>",
-    mat3x2h: "mat3x2<f16>",
-    mat3x3h: "mat3x3<f16>",
-    mat3x4h: "mat3x4<f16>",
-    mat4x2h: "mat4x2<f16>",
-    mat4x3h: "mat4x3<f16>",
-    mat4x4h: "mat4x4<f16>",
-};
+const WGSLTypeAliasMap = /*#__PURE__*/ new Map<string, string>([
+    ["vec2f", "vec2<f32>"],
+    ["vec3f", "vec3<f32>"],
+    ["vec4f", "vec4<f32>"],
+    ["vec2i", "vec2<i32>"],
+    ["vec3i", "vec3<i32>"],
+    ["vec4i", "vec4<i32>"],
+    ["vec2u", "vec2<u32>"],
+    ["vec3u", "vec3<u32>"],
+    ["vec4u", "vec4<u32>"],
+    ["vec2h", "vec2<f16>"],
+    ["vec3h", "vec3<f16>"],
+    ["vec4h", "vec4<f16>"],
+    ["mat2x2f", "mat2x2<f32>"],
+    ["mat2x3f", "mat2x3<f32>"],
+    ["mat2x4f", "mat2x4<f32>"],
+    ["mat3x2f", "mat3x2<f32>"],
+    ["mat3x3f", "mat3x3<f32>"],
+    ["mat3x4f", "mat3x4<f32>"],
+    ["mat4x2f", "mat4x2<f32>"],
+    ["mat4x3f", "mat4x3<f32>"],
+    ["mat4x4f", "mat4x4<f32>"],
+    ["mat2x2h", "mat2x2<f16>"],
+    ["mat2x3h", "mat2x3<f16>"],
+    ["mat2x4h", "mat2x4<f16>"],
+    ["mat3x2h", "mat3x2<f16>"],
+    ["mat3x3h", "mat3x3<f16>"],
+    ["mat3x4h", "mat3x4<f16>"],
+    ["mat4x2h", "mat4x2<f16>"],
+    ["mat4x3h", "mat4x3<f16>"],
+    ["mat4x4h", "mat4x4<f16>"],
+]);
+
+const WGSLPredeclaredBaseTypeNames = /*#__PURE__*/ new Set([
+    "bool",
+    "f32",
+    "i32",
+    "u32",
+    "f16",
+    "vec2",
+    "vec3",
+    "vec4",
+    "mat2x2",
+    "mat2x3",
+    "mat2x4",
+    "mat3x2",
+    "mat3x3",
+    "mat3x4",
+    "mat4x2",
+    "mat4x3",
+    "mat4x4",
+    "array",
+]);
+
+function HasShadowedWGSLPredeclaredType(wgslNoComments: string): boolean {
+    const declPattern = /\b(?:alias|struct)\s+([A-Za-z_]\w*)\b/g;
+    let match: RegExpExecArray | null;
+    while ((match = declPattern.exec(wgslNoComments)) !== null) {
+        const name = match[1];
+        if (WGSLPredeclaredBaseTypeNames.has(name) || WGSLTypeAliasMap.has(name)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 type ParsedWGSLField = {
     name: string;
@@ -254,8 +287,9 @@ function CanonicalizeWGSLType(rawType: string): string {
         .trim()
         .replace(/\s+/g, " ")
         .replace(/\s*([<>,])\s*/g, "$1");
-    if (trimmed in WGSLTypeAliasMap) {
-        return WGSLTypeAliasMap[trimmed];
+    const mappedAlias = WGSLTypeAliasMap.get(trimmed);
+    if (mappedAlias !== undefined) {
+        return mappedAlias;
     }
     if (trimmed.startsWith("array<") && trimmed.endsWith(">")) {
         const inner = trimmed.slice(6, -1);
@@ -370,7 +404,7 @@ function ParseUniformBinding(wgslNoComments: string, varName: string): Nullable<
     };
 }
 
-function WGSLTypesHaveMatchingLayout(vertexScan: string, fragmentScan: string, vType: string, fType: string, visited: Set<string>): boolean {
+function WGSLTypesHaveMatchingLayout(vertexScan: string, fragmentScan: string, vType: string, fType: string, active: Set<string>, verified: Set<string>): boolean {
     if (vType !== fType) {
         // Two differently named structs could only be compared if both are struct types,
         // but for array elements / nested structs we still validate identical layout.
@@ -386,12 +420,12 @@ function WGSLTypesHaveMatchingLayout(vertexScan: string, fragmentScan: string, v
             if (vArgs.length === 2 && !/^\d+$/.test(vArgs[1])) {
                 return false;
             }
-            return WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vArgs[0], fArgs[0], visited);
+            return WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vArgs[0], fArgs[0], active, verified);
         }
         if (WGSLBuiltinScalarAndVecMatTypes.has(vType) || WGSLBuiltinScalarAndVecMatTypes.has(fType)) {
             return false;
         }
-        return WGSLStructsHaveMatchingFullLayout(vertexScan, fragmentScan, vType, fType, visited);
+        return WGSLStructsHaveMatchingFullLayout(vertexScan, fragmentScan, vType, fType, active, verified);
     }
 
     if (WGSLBuiltinScalarAndVecMatTypes.has(vType)) {
@@ -402,17 +436,20 @@ function WGSLTypesHaveMatchingLayout(vertexScan: string, fragmentScan: string, v
         if (args.length === 2 && !/^\d+$/.test(args[1])) {
             return false;
         }
-        return WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, args[0], args[0], visited);
+        return WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, args[0], args[0], active, verified);
     }
     if (/^[A-Za-z_]\w*$/.test(vType)) {
-        return WGSLStructsHaveMatchingFullLayout(vertexScan, fragmentScan, vType, fType, visited);
+        return WGSLStructsHaveMatchingFullLayout(vertexScan, fragmentScan, vType, fType, active, verified);
     }
     return false;
 }
 
-function WGSLStructsHaveMatchingFullLayout(vertexScan: string, fragmentScan: string, vStruct: string, fStruct: string, visited: Set<string>): boolean {
+function WGSLStructsHaveMatchingFullLayout(vertexScan: string, fragmentScan: string, vStruct: string, fStruct: string, active: Set<string>, verified: Set<string>): boolean {
     const key = `${vStruct}:${fStruct}`;
-    if (visited.has(key)) {
+    if (verified.has(key)) {
+        return true;
+    }
+    if (active.has(key)) {
         return false;
     }
     const vFields = ParseWGSLStructFields(vertexScan, vStruct);
@@ -420,15 +457,20 @@ function WGSLStructsHaveMatchingFullLayout(vertexScan: string, fragmentScan: str
     if (!vFields || !fFields || vFields.length !== fFields.length) {
         return false;
     }
-    visited.add(key);
-    for (let i = 0; i < vFields.length; i++) {
-        if (vFields[i].attrs !== fFields[i].attrs) {
-            return false;
+    active.add(key);
+    try {
+        for (let i = 0; i < vFields.length; i++) {
+            if (vFields[i].attrs !== fFields[i].attrs) {
+                return false;
+            }
+            if (!WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vFields[i].type, fFields[i].type, active, verified)) {
+                return false;
+            }
         }
-        if (!WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vFields[i].type, fFields[i].type, visited)) {
-            return false;
-        }
+    } finally {
+        active.delete(key);
     }
+    verified.add(key);
     return true;
 }
 
@@ -444,6 +486,9 @@ function WGSLStructsHaveMatchingFullLayout(vertexScan: string, fragmentScan: str
  * @returns true when both stages share an identical layout through all requested members
  */
 function HasMatchingUniformVec4Layout(vertexScan: string, fragmentScan: string, varName: string, memberNames: string[]): boolean {
+    if (HasShadowedWGSLPredeclaredType(vertexScan) || HasShadowedWGSLPredeclaredType(fragmentScan)) {
+        return false;
+    }
     const vBind = ParseUniformBinding(vertexScan, varName);
     const fBind = ParseUniformBinding(fragmentScan, varName);
     if (!vBind || !fBind || vBind.group !== fBind.group || vBind.binding !== fBind.binding) {
@@ -470,11 +515,13 @@ function HasMatchingUniformVec4Layout(vertexScan: string, fragmentScan: string, 
         }
     }
 
+    const active = new Set<string>();
+    const verified = new Set<string>();
     for (let i = 0; i <= maxRequiredIndex; i++) {
         if (vFields[i].attrs !== fFields[i].attrs) {
             return false;
         }
-        if (!WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vFields[i].type, fFields[i].type, new Set<string>())) {
+        if (!WGSLTypesHaveMatchingLayout(vertexScan, fragmentScan, vFields[i].type, fFields[i].type, active, verified)) {
             return false;
         }
     }
@@ -482,7 +529,7 @@ function HasMatchingUniformVec4Layout(vertexScan: string, fragmentScan: string, 
 }
 
 function HasLocalOrParamShadow(wgslNoComments: string, varName: string): boolean {
-    if (new RegExp(`\\b(?:let|var|const|fn)\\s+${varName}\\b`).test(wgslNoComments)) {
+    if (new RegExp(`\\b(?:let|var|const|override|fn|alias|struct)\\s+${varName}\\b`).test(wgslNoComments)) {
         return true;
     }
     if (new RegExp(`\\bvar\\s*<\\s*(?:function|private)\\s*>\\s*${varName}\\b`).test(wgslNoComments)) {
@@ -1479,6 +1526,7 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
             !HasMatchingUniformVec4Layout(vertexScan, fragmentScan, "scene", ["vEyePosition", "vEyePositionR"]) ||
             HasLocalOrParamShadow(vertexScan, "scene") ||
             HasLocalOrParamShadow(vertexScan, "vertexOutputs") ||
+            HasLocalOrParamShadow(vertexScan, "select") ||
             HasLocalOrParamShadow(fragmentScan, "scene") ||
             HasLocalOrParamShadow(fragmentScan, "fragmentInputs") ||
             HasLocalOrParamShadow(fragmentScan, "select")
