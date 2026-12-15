@@ -664,6 +664,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
      * Release all resources
      */
     public override dispose(): void {
+        this.unRegisterClipboardEvents();
         const scene = this.getScene();
         if (!scene) {
             return;
