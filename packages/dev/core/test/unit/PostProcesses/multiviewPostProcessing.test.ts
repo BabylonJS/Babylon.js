@@ -1815,5 +1815,261 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             clearSpy.mockRestore();
             sharedRtt.dispose();
         });
+
+        it("selects the head's own scene prepass target for sizing, eye copies, resolve suppression, and composition when a mono RTT camera owns defaultRT at another size", async () => {
+            const monoOutput = new RenderTargetTexture("monoSmallOutput", { width: 32, height: 32 }, scene, false);
+            const mono = new FreeCamera("monoSmall", new Vector3(0, 0, -5), scene);
+            mono.outputRenderTarget = monoOutput;
+            const monoPass = new PassPostProcess("monoDepth", 1, mono);
+            monoPass._prePassEffectConfiguration = {
+                name: "monoDepth",
+                texturesRequired: [Constants.PREPASS_DEPTH_TEXTURE_TYPE],
+                enabled: true,
+            };
+
+            const head = createHead();
+            const prePassRenderer = scene.enablePrePassRenderer()!;
+            prePassRenderer.samples = 4;
+            // Enable subsurface scattering so prepass composition runs alongside each eye's post-process chain.
+            vi.spyOn(scene.meshes[0].material ?? scene.defaultMaterial, "setPrePassRenderer").mockImplementation(() => {
+                scene.enableSubSurfaceForPrePass()!.enabled = true;
+                return true;
+            });
+            const headPass = new PassPostProcess("headPass", 1, head);
+            headPass._prePassEffectConfiguration = {
+                name: "headDepth",
+                texturesRequired: [Constants.PREPASS_DEPTH_TEXTURE_TYPE],
+                enabled: true,
+            };
+            const eyes = addEyes(head);
+            renderMultiview(head, 64);
+
+            scene.activeCameras = [mono, head];
+            for (let frame = 0; frame < 6; frame++) {
+                await vi.dynamicImportSettled();
+                await scene.whenReadyAsync();
+                scene.render();
+            }
+
+            // Mono owns defaultRT at 32x32, while head owns a distinct canvas-sized (128x128) scene prepass target.
+            expect(prePassRenderer.defaultRT.getRenderWidth()).toBe(32);
+            expect(prePassRenderer.defaultRT.getRenderHeight()).toBe(32);
+
+            let headPrePassTarget: ReturnType<typeof prePassRenderer.getRenderTarget> | null = null;
+            scene.onBeforeDrawPhaseObservable.add(() => {
+                if (scene.activeCamera === head) {
+                    headPrePassTarget = prePassRenderer.getRenderTarget();
+                }
+            });
+
+            const copies: Array<{
+                camera: string;
+                layer: number;
+                targets: InternalTexture[];
+                headResolveDisabled: boolean | undefined;
+                defaultResolveDisabled: boolean | undefined;
+            }> = [];
+            vi.spyOn(engine, "_copyMultiviewLayer").mockImplementation((_layers, layer, targets) => {
+                copies.push({
+                    camera: scene.activeCamera!.name,
+                    layer,
+                    targets: targets.slice(),
+                    headResolveDisabled: headPrePassTarget?.renderTarget?.disableAutomaticMSAAResolve,
+                    defaultResolveDisabled: prePassRenderer.defaultRT.renderTarget?.disableAutomaticMSAAResolve,
+                });
+            });
+
+            const afterDrawEyeRecords: Array<{
+                camera: string;
+                currentTarget: ReturnType<typeof prePassRenderer.getRenderTarget>;
+                headResolveDisabled: boolean | undefined;
+                defaultResolveDisabled: boolean | undefined;
+            }> = [];
+            const origAfterDrawEye = prePassRenderer._afterDrawEye;
+            vi.spyOn(prePassRenderer, "_afterDrawEye").mockImplementation((...args: Parameters<typeof origAfterDrawEye>) => {
+                afterDrawEyeRecords.push({
+                    camera: scene.activeCamera!.name,
+                    currentTarget: prePassRenderer.getRenderTarget(),
+                    headResolveDisabled: headPrePassTarget?.renderTarget?.disableAutomaticMSAAResolve,
+                    defaultResolveDisabled: prePassRenderer.defaultRT.renderTarget?.disableAutomaticMSAAResolve,
+                });
+                return origAfterDrawEye.call(prePassRenderer, ...args);
+            });
+
+            const composedInputs: Array<{ camera: string; postProcess: string; input: unknown; prePassTarget: unknown }> = [];
+            const origApply = PostProcess.prototype.apply;
+            vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {
+                const effect = origApply.call(this);
+                if (effect && (scene.activeCamera === eyes[0] || scene.activeCamera === eyes[1])) {
+                    composedInputs.push({
+                        camera: scene.activeCamera.name,
+                        postProcess: this.name,
+                        input: this._forcedOutputTexture ?? this.inputTexture,
+                        prePassTarget: prePassRenderer.getRenderTarget(),
+                    });
+                }
+                return effect;
+            });
+
+            const createMrtSpy = vi.mocked(engine.createMultipleRenderTarget);
+            const createRttSpy = vi.spyOn(engine, "createRenderTargetTexture");
+            createMrtSpy.mockClear();
+            createRttSpy.mockClear();
+
+            scene.render();
+
+            expect(headPrePassTarget).toBeTruthy();
+            expect(headPrePassTarget).not.toBe(prePassRenderer.defaultRT);
+            expect(headPrePassTarget!.getRenderWidth()).toBe(128);
+            expect(headPrePassTarget!.getRenderHeight()).toBe(128);
+
+            // Sizing: multiview scene arrays and framebuffer match the head's scene prepass target (128x128), not defaultRT (32x32).
+            const postProcessing = head._multiviewPostProcessing as unknown as {
+                renderingPrePass: boolean;
+                _sceneColors: RenderTargetWrapper[];
+                _sceneTarget: RenderTargetWrapper;
+            };
+            expect(postProcessing.renderingPrePass).toBe(true);
+            expect(postProcessing._sceneColors.length).toBe(headPrePassTarget!.count);
+            for (const colorArray of postProcessing._sceneColors) {
+                expect(colorArray.width).toBe(128);
+                expect(colorArray.height).toBe(128);
+            }
+            expect(postProcessing._sceneTarget.width).toBe(128);
+            expect(postProcessing._sceneTarget.height).toBe(128);
+
+            // Eye copies: layers copy into head's own scene target textures (never mono's defaultRT textures),
+            // and MSAA auto-resolve is suppressed on head's target (never on mono's defaultRT).
+            const headTextures = headPrePassTarget!.textures.slice(0, headPrePassTarget!.count).map((texture) => texture.getInternalTexture()!);
+            const defaultTextures = prePassRenderer.defaultRT.textures.slice(0, prePassRenderer.defaultRT.count).map((texture) => texture.getInternalTexture()!);
+            expect(copies).toEqual([
+                { camera: "eye0", layer: 0, targets: headTextures, headResolveDisabled: true, defaultResolveDisabled: false },
+                { camera: "eye1", layer: 1, targets: headTextures, headResolveDisabled: true, defaultResolveDisabled: false },
+            ]);
+            expect(copies[0].targets).not.toEqual(defaultTextures);
+
+            // Composition and prepass effects read head's own scene target while resolve suppression stays active on head's target.
+            expect(afterDrawEyeRecords).toEqual([
+                { camera: "eye0", currentTarget: headPrePassTarget, headResolveDisabled: true, defaultResolveDisabled: false },
+                { camera: "eye1", currentTarget: headPrePassTarget, headResolveDisabled: true, defaultResolveDisabled: false },
+            ]);
+            for (let eye = 0; eye < 2; eye++) {
+                const eyeDraws = composedInputs.filter((entry) => entry.camera === eyes[eye].name);
+                expect(eyeDraws.map((entry) => entry.postProcess)).toEqual(["subSurfaceScattering", "headPass"]);
+                expect(eyeDraws[0].input).toBe(headPrePassTarget!.renderTarget);
+                expect(eyeDraws[0].prePassTarget).toBe(headPrePassTarget);
+            }
+
+            // Resolve suppression is restored after renderEyes finishes, and steady frames allocate no new targets.
+            expect(headPrePassTarget!.renderTarget!.disableAutomaticMSAAResolve).toBe(false);
+            expect(prePassRenderer.defaultRT.renderTarget!.disableAutomaticMSAAResolve).toBe(false);
+            expect(createMrtSpy).not.toHaveBeenCalled();
+            expect(createRttSpy).not.toHaveBeenCalled();
+
+            monoOutput.dispose();
+        });
+
+        it.each([
+            ["without prepass", false],
+            ["with prepass", true],
+        ] as const)(
+            "finishes renderEyes onto the settled output target without throwing when onAfterDrawPhaseObservable clears outputRenderTarget (%s)",
+            async (_label, usePrePass) => {
+                const head = createHead();
+                if (usePrePass) {
+                    createPrePassEffect(head);
+                } else {
+                    new PassPostProcess("pass", 1, head);
+                }
+                addEyes(head);
+                const settledOutput = renderMultiview(head, 64);
+                await renderFrames(4);
+
+                const finalized = spyOnPostProcessing();
+                const boundMultiview: RenderTargetWrapper[] = [];
+                const origBindMultiview = engine.bindMultiviewFramebuffer;
+                vi.spyOn(engine, "bindMultiviewFramebuffer").mockImplementation((target) => {
+                    boundMultiview.push(target);
+                    origBindMultiview.call(engine, target);
+                });
+
+                let clearedInAfterDraw = false;
+                const afterDrawObserver = scene.onAfterDrawPhaseObservable.add(() => {
+                    if (scene.activeCamera === head && !clearedInAfterDraw) {
+                        clearedInAfterDraw = true;
+                        head.outputRenderTarget = null;
+                    }
+                });
+
+                expect(() => scene.render()).not.toThrow();
+                scene.onAfterDrawPhaseObservable.remove(afterDrawObserver);
+
+                expect(clearedInAfterDraw).toBe(true);
+                expect(head.outputRenderTarget).toBeNull();
+                expect(head._multiviewPostProcessing!.isRenderingScene).toBe(false);
+                expect(finalized.map(({ camera, layer }) => ({ camera, layer }))).toEqual([
+                    { camera: "eye0", layer: 0 },
+                    { camera: "eye1", layer: 1 },
+                ]);
+                expect(boundMultiview[boundMultiview.length - 1]).toBe(settledOutput.renderTarget);
+            }
+        );
+
+        it.each([
+            ["without prepass", false],
+            ["with prepass", true],
+        ] as const)("writes renderEyes to the original settled output target when onAfterDrawPhaseObservable swaps outputRenderTarget (%s)", async (_label, usePrePass) => {
+            const head = createHead();
+            if (usePrePass) {
+                createPrePassEffect(head);
+            } else {
+                new PassPostProcess("pass", 1, head);
+            }
+            addEyes(head);
+            const settledOutput = renderMultiview(head, 64);
+            const swappedOutput = new MultiviewRenderTarget(scene, { width: 96, height: 96 });
+            await renderFrames(4);
+
+            const postProcessing = head._multiviewPostProcessing as unknown as {
+                isRenderingScene: boolean;
+                _eyeOutputs: RenderTargetWrapper;
+            };
+            const settledEyeOutputs = postProcessing._eyeOutputs;
+            expect(settledEyeOutputs.width).toBe(64);
+
+            const finalized = spyOnPostProcessing();
+            const boundMultiview: RenderTargetWrapper[] = [];
+            const origBindMultiview = engine.bindMultiviewFramebuffer;
+            vi.spyOn(engine, "bindMultiviewFramebuffer").mockImplementation((target) => {
+                boundMultiview.push(target);
+                origBindMultiview.call(engine, target);
+            });
+
+            let swappedInAfterDraw = false;
+            const afterDrawObserver = scene.onAfterDrawPhaseObservable.add(() => {
+                if (scene.activeCamera === head && !swappedInAfterDraw) {
+                    swappedInAfterDraw = true;
+                    head.outputRenderTarget = swappedOutput;
+                }
+            });
+
+            scene.render();
+            scene.onAfterDrawPhaseObservable.remove(afterDrawObserver);
+
+            expect(swappedInAfterDraw).toBe(true);
+            expect(head.outputRenderTarget).toBe(swappedOutput);
+            expect(postProcessing.isRenderingScene).toBe(false);
+            expect(finalized.map(({ camera, layer }) => ({ camera, layer }))).toEqual([
+                { camera: "eye0", layer: 0 },
+                { camera: "eye1", layer: 1 },
+            ]);
+            // Final presentation went to the settled output (64x64), never to the swapped output (96x96).
+            expect(boundMultiview[boundMultiview.length - 1]).toBe(settledOutput.renderTarget);
+            expect(boundMultiview).not.toContain(swappedOutput.renderTarget);
+            expect(postProcessing._eyeOutputs).toBe(settledEyeOutputs);
+            expect(postProcessing._eyeOutputs.width).toBe(64);
+
+            swappedOutput.dispose();
+        });
     });
 });

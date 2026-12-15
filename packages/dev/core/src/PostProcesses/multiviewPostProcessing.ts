@@ -5,6 +5,8 @@ import { type RenderTargetWrapper } from "../Engines/renderTargetWrapper";
 import { type WebGLRenderTargetWrapper } from "../Engines/WebGL/webGLRenderTargetWrapper";
 import { type Effect } from "../Materials/effect.pure";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
+import { type PrePassRenderTarget } from "../Materials/Textures/prePassRenderTarget";
+import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { type Observer } from "../Misc/observable";
 import { Constants } from "../Engines/constants";
 import { EffectRenderer, EffectWrapper } from "../Materials/effectRenderer.pure";
@@ -87,6 +89,8 @@ export class MultiviewPostProcessing {
     // context loss.
     private _borrowedColorArray: Nullable<WebGLTexture> = null;
     private _borrowedDepthStencilArray: Nullable<WebGLTexture> = null;
+    // the scene prepass target selected for the camera in prepare(), used for sizing, eye copies and resolve suppression
+    private _prePassTarget: Nullable<PrePassRenderTarget> = null;
     // the textures of the prepass the layers of the eyes are copied to, when the scene renders the prepass
     private readonly _prePassTextures: InternalTexture[] = [];
     // the views of the eyes after their post-processes, the target of the last pass of each eye: they are drawn into the output of the camera
@@ -158,11 +162,13 @@ export class MultiviewPostProcessing {
     public prepare(): boolean {
         this.isRenderingScene = false;
         this.renderingPrePass = false;
+        this._prePassTarget = null;
         const camera = this._camera;
         const scene = camera.getScene();
-        const output = camera.outputRenderTarget?.renderTarget as Nullable<WebGLRenderTargetWrapper>;
+        const outputRenderTarget = camera.outputRenderTarget;
+        const output = outputRenderTarget?.renderTarget as Nullable<WebGLRenderTargetWrapper>;
         const firstPostProcess = this._getFirstEyePostProcess();
-        if (!firstPostProcess || !scene.postProcessesEnabled || !output || camera.outputRenderTarget!.getViewCount() !== 2) {
+        if (!firstPostProcess || !scene.postProcessesEnabled || !outputRenderTarget || !output || outputRenderTarget.getViewCount() !== 2) {
             // nothing to run: the textures are not kept
             this._releaseTargets();
             return false;
@@ -178,7 +184,7 @@ export class MultiviewPostProcessing {
         // when it renders a single view (same type and format)
         const prePassTextures = this._prePassTextures;
         prePassTextures.length = 0;
-        const prePassTarget = scene.prePass ? scene.prePassRenderer!.defaultRT : null;
+        const prePassTarget = scene.prePass ? scene.prePassRenderer!._getSceneTarget(camera) : null;
         let width = output.width;
         let height = output.height;
         let key: string;
@@ -243,6 +249,7 @@ export class MultiviewPostProcessing {
         }
         this._sceneTarget!._samples = samples;
 
+        this._prePassTarget = prePassTarget;
         this.renderingPrePass = !!prePassTarget;
         this.isRenderingScene = true;
         return true;
@@ -296,21 +303,27 @@ export class MultiviewPostProcessing {
     /**
      * Runs the post-processes of each eye, once the scene rendered the views of the eyes into the scene target. Each eye is the active
      * camera of the scene while its post-processes run.
+     * @param outputRenderTarget the settled output render target of the camera for this frame
      */
-    public renderEyes(): void {
+    public renderEyes(outputRenderTarget: Nullable<RenderTargetTexture>): void {
         this.isRenderingScene = false;
+        const prePassRenderTarget = this._prePassTarget;
+        this._prePassTarget = null;
+        const output = outputRenderTarget?.renderTarget;
+        if (!output || outputRenderTarget.getViewCount() !== 2) {
+            return;
+        }
         const camera = this._camera;
         const scene = camera.getScene();
         const engine = scene.getEngine() as Engine;
         const manager = scene.postProcessManager;
-        const output = camera.outputRenderTarget!.renderTarget!;
         const eyeOutputs = this._getEyeOutputs(engine, output);
         const eyes = camera._rigCameras;
         // the textures the post-processes sample in screen space (geometry buffer, depth maps) hold the view of each eye
         const eyeTargetTextures = scene._eyeTargetTextures;
         const prePassRenderer = this.renderingPrePass ? scene.prePassRenderer : null;
         // the layers of the eyes are copied into the textures of a multisampled prepass, not into its multisampled buffers: they are not resolved
-        const prePassTarget = prePassRenderer?.defaultRT.renderTarget;
+        const prePassTarget = prePassRenderer ? (prePassRenderTarget?.renderTarget ?? null) : null;
         const prePassAutomaticResolve = prePassTarget ? !prePassTarget.disableAutomaticMSAAResolve : false;
         if (prePassTarget) {
             prePassTarget.disableAutomaticMSAAResolve = true;
@@ -331,12 +344,16 @@ export class MultiviewPostProcessing {
                 // the layer of the eye is presented only if every pass of the eye wrote its output in this frame: a post-process whose shader
                 // compiles (an effect enabled while the session runs, for e.g.) skips its draw, which would present the cleared or stale layer
                 let written: boolean;
-                if (prePassRenderer) {
+                if (prePassRenderer && prePassRenderTarget) {
                     // The prepass of the eye, then the post-processes of the prepass (its composition), with a destination of the eye: the
                     // input of the first post-process of the eye, or the layer of the eye when it has none (the eyes can have different
                     // chains, and the camera none). Without destination of the eye they would write the canvas.
-                    engine._copyMultiviewLayer(this._sceneColors, eye, this._prePassTextures);
-                    written = prePassRenderer._afterDrawEye(eyeCamera, camera, eyeOutputs, eye);
+                    if (prePassRenderer.enabled && prePassRenderTarget.enabled && prePassRenderTarget.renderTarget) {
+                        engine._copyMultiviewLayer(this._sceneColors, eye, this._prePassTextures);
+                        written = prePassRenderer._afterDrawEye(eyeCamera, camera, eyeOutputs, eye, prePassRenderTarget);
+                    } else {
+                        written = false;
+                    }
                 } else {
                     written = manager._prepareFrame(output.texture, postProcesses);
                     if (written) {
@@ -424,6 +441,7 @@ export class MultiviewPostProcessing {
         }
         this._sceneColors.length = 0;
         this._sceneTargetKey = "";
+        this._prePassTarget = null;
         this._eyeOutputs?.dispose();
         this._eyeOutputs = null;
     }
@@ -434,6 +452,7 @@ export class MultiviewPostProcessing {
     public dispose(): void {
         this._releaseTargets();
         this.isRenderingScene = false;
+        this._prePassTarget = null;
         this._prePassTextures.length = 0;
         this._layerPostProcess?.dispose();
         this._layerPostProcess = null;

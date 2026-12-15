@@ -5802,6 +5802,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._settledOutputCamera = null;
 
         let prePassRendererToRestore: typeof this.prePassRenderer = null;
+        let multiviewPostProcessing: ReturnType<NonNullable<typeof this._prepareMultiviewPostProcessing>> = null;
 
         try {
             // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged
@@ -5835,7 +5836,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             // A camera rendering both eyes at once (multiview) renders them into a target of its own when they have post-processes, which then
             // run for each eye
-            const multiviewPostProcessing = camera._renderingMultiview ? (this._prepareMultiviewPostProcessing?.(camera) ?? null) : null;
+            multiviewPostProcessing = camera._renderingMultiview ? (this._prepareMultiviewPostProcessing?.(camera) ?? null) : null;
             // Such a camera renders the prepass of the scene through the path of its eyes only: until that path renders the scene, the camera
             // renders without the prepass (framebuffer, material defines and composition alike)
             const prePassRenderer = this.prePassRenderer;
@@ -6055,7 +6056,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
                 // Finalize frame
                 if (multiviewPostProcessing && !settledOutputDisposed()) {
-                    multiviewPostProcessing.renderEyes();
+                    multiviewPostProcessing.renderEyes(settledOutputRenderTarget);
                     // what renders after the post-processes renders both eyes again, in the output of the camera
                     if (this._afterCameraPostProcessStage.length) {
                         this._bindFrameBuffer(camera, false, settledOutputRenderTarget);
@@ -6090,6 +6091,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             this.onAfterCameraRenderObservable.notifyObservers(this.activeCamera);
         } finally {
+            if (multiviewPostProcessing) {
+                multiviewPostProcessing.isRenderingScene = false;
+            }
             if (prePassRendererToRestore) {
                 prePassRendererToRestore._sceneTargetSuspended = false;
             }

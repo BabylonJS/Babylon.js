@@ -427,9 +427,7 @@ export class PrePassRenderer {
                 this._onTextureRender(prePassRenderTarget, this._plan);
             }
         } else if (camera) {
-            this._engine.currentRenderPassId = this._scene._getColorRenderPassId
-                ? this._scene._getColorRenderPassId(camera)
-                : this._scene._getCameraRenderPassId(camera);
+            this._engine.currentRenderPassId = this._scene._getColorRenderPassId ? this._scene._getColorRenderPassId(camera) : this._scene._getCameraRenderPassId(camera);
             // (the target is selected for the up to date state of the prepass)
             if (this._isDirty) {
                 this._update();
@@ -995,12 +993,13 @@ export class PrePassRenderer {
     }
 
     /**
+     * @internal
      * Gets the target of the scene for a camera: the one that has the size of the camera's output. Cameras whose outputs have different
      * sizes each keep their target from frame to frame, instead of resizing (reallocating) a shared one at each camera.
      * @param camera the camera about to render the scene
      * @returns the target the scene renders this camera in
      */
-    private _getSceneTarget(camera: Camera): PrePassRenderTarget {
+    public _getSceneTarget(camera: Camera): PrePassRenderTarget {
         const defaultRT = this.defaultRT;
         const canvasWidth = this._engine.getRenderWidth(true);
         const canvasHeight = this._engine.getRenderHeight(true);
@@ -1014,6 +1013,7 @@ export class PrePassRenderer {
             last &&
             !camera.isRigCamera &&
             !camera._multiviewTexture &&
+            !camera._renderingMultiview &&
             this._scene.getFrameId() === this._lastCameraFrame &&
             (GetCameraOutput(this._scene, camera)?.uniqueId ?? -1) === this._lastCameraOutputId
         ) {
@@ -1023,11 +1023,12 @@ export class PrePassRenderer {
             return last;
         }
 
-        let output = camera.outputRenderTarget;
+        let output = this._scene._getSettledCameraOutputRenderTarget ? this._scene._getSettledCameraOutputRenderTarget(camera) : camera.outputRenderTarget;
         let wrapper = output ? output.renderTarget : null;
         if (
             wrapper &&
             (camera._multiviewTexture ||
+                camera._renderingMultiview ||
                 output!.getViewCount() !== 1 ||
                 ((wrapper.width !== canvasWidth || wrapper.height !== canvasHeight) && this._outputRequiresCanvasSize(output!, camera)))
         ) {
@@ -1650,13 +1651,15 @@ export class PrePassRenderer {
      * @param head the camera rendering both eyes, whose place among the active cameras selects the composition
      * @param eyeTarget the texture array the eyes end in
      * @param layer the layer of the eye in it
+     * @param prePassRenderTarget the scene prepass target selected for the head camera (defaults to the current target)
      * @returns true if the input of the first post-process of the eye, or the layer of the eye when it has none, holds the view of the eye
      * (false if a post-process of the prepass was not ready, or if the eye has no post-process and the prepass none)
      */
-    public _afterDrawEye(eye: Camera, head: Camera, eyeTarget: RenderTargetWrapper, layer: number): boolean {
-        if (!this.enabled || !this._currentTarget.enabled) {
+    public _afterDrawEye(eye: Camera, head: Camera, eyeTarget: RenderTargetWrapper, layer: number, prePassRenderTarget: PrePassRenderTarget = this._currentTarget): boolean {
+        if (!this._enabled || (this._sceneTargetSuspended && !prePassRenderTarget.renderTargetTexture) || !prePassRenderTarget.enabled) {
             return false;
         }
+        this._currentTarget = prePassRenderTarget;
         this._setupOutputForThisPass(this._currentTarget, eye, head);
         return this._renderPostProcesses(this._currentTarget, undefined, undefined, eyeTarget, layer);
     }
