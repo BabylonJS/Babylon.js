@@ -6,8 +6,14 @@ import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { AssetContainer } from "core/assetContainer";
 import { NullEngine } from "core/Engines/nullEngine";
 import { LoadAssetContainerFromSerializedScene } from "core/Loading/Plugins/babylonFileLoader";
-import "core/Materials/standardMaterial";
-import { beforeEach, describe, expect, it } from "vitest";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { MultiMaterial } from "core/Materials/multiMaterial";
+import { Texture } from "core/Materials/Textures/texture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { MorphTargetManager } from "core/Morph/morphTargetManager";
+import { MorphTarget } from "core/Morph/morphTarget";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * Describes the test suite.
@@ -218,5 +224,89 @@ describe("Babylon AssetContainer", () => {
         expect(scene.meshes.length).toBe(0);
         expect(scene.materials.length).toBe(0);
         expect(spyObserver).toHaveBeenCalledOnce();
+    });
+
+    describe("instantiateModelsToScene", () => {
+        // A root with two boxes sharing a textured PBR material (with a render target texture, which clones share), and a
+        // morphed box using a multi material, all moved from the scene into a container
+        function createContainer() {
+            const root = new TransformNode("root", scene);
+
+            const pbr = new PBRMaterial("pbr", scene);
+            pbr.albedoTexture = new Texture("albedo.png", scene);
+            pbr.reflectionTexture = new RenderTargetTexture("renderTarget", 16, scene);
+
+            const multi = new MultiMaterial("multi", scene);
+            for (let i = 0; i < 2; i++) {
+                const subMaterial = new StandardMaterial(`sub${i}`, scene);
+                subMaterial.diffuseTexture = new Texture(`sub${i}.png`, scene);
+                multi.subMaterials.push(subMaterial);
+            }
+
+            for (const name of ["box0", "box1"]) {
+                const box = CreateBox(name, {}, scene);
+                box.parent = root;
+                box.material = pbr;
+            }
+
+            const morphed = CreateBox("morphed", {}, scene);
+            morphed.parent = root;
+            morphed.material = multi;
+            morphed.morphTargetManager = new MorphTargetManager(scene);
+            morphed.morphTargetManager.addTarget(new MorphTarget("target", 0, scene));
+
+            const container = new AssetContainer(scene);
+            container.moveAllFromScene();
+
+            const containerAssets = [...container.materials, ...container.multiMaterials, ...container.textures, ...container.morphTargetManagers];
+            const disposeSpies = containerAssets.map((asset) => vi.spyOn(asset, "dispose"));
+
+            return { container, multi, subMaterials: multi.subMaterials.slice(), disposeSpies };
+        }
+
+        it("disposes the cloned materials, textures and morph target managers but not the container ones", () => {
+            const { container, multi, subMaterials, disposeSpies } = createContainer();
+            expect(scene.materials.length).toBe(0);
+            expect(scene.textures.length).toBe(0);
+
+            // Instantiate twice to check the container is left intact
+            for (let i = 0; i < 2; i++) {
+                const entries = container.instantiateModelsToScene(undefined, true);
+
+                // pbr + two sub materials, the multi material, their three textures (not the render target), the morph target manager
+                expect(scene.materials.length).toBe(3);
+                expect(scene.multiMaterials.length).toBe(1);
+                expect(scene.textures.length).toBe(3);
+                expect(scene.morphTargetManagers.length).toBe(1);
+                expect(scene.multiMaterials[0].subMaterials.every((subMaterial) => scene.materials.includes(subMaterial!))).toBe(true);
+                expect(multi.subMaterials.every((subMaterial, index) => subMaterial === subMaterials[index])).toBe(true);
+
+                entries.dispose();
+
+                expect(scene.materials.length).toBe(0);
+                expect(scene.multiMaterials.length).toBe(0);
+                expect(scene.textures.length).toBe(0);
+                expect(scene.morphTargetManagers.length).toBe(0);
+            }
+
+            for (const spy of disposeSpies) {
+                expect(spy).not.toHaveBeenCalled();
+            }
+        });
+
+        it("does not dispose the shared materials and textures when materials are not cloned", () => {
+            const { container, disposeSpies } = createContainer();
+
+            const entries = container.instantiateModelsToScene(undefined, false);
+            expect(scene.textures.length).toBe(0);
+            expect(scene.morphTargetManagers.length).toBe(1);
+
+            entries.dispose();
+
+            expect(scene.morphTargetManagers.length).toBe(0);
+            for (const spy of disposeSpies) {
+                expect(spy).not.toHaveBeenCalled();
+            }
+        });
     });
 });
