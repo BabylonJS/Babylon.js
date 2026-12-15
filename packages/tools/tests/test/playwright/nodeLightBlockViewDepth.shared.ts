@@ -79,11 +79,11 @@ const renderAsync = async (page: Page, engineName: "webgl2" | "webgpu", lightBlo
             const point = assign === "point" ? createLight(nearZ) : null;
             const container = assign === "point" ? null : new B.ClusteredLightContainer("clustered lights", [createLight(nearZ), createLight(-3)], scene);
             if (assign !== "none") {
-                // A light of the scene that the block must not light with: as close to the plane as the near light, it would add to the
-                // green of the plane what the near light gives it
+                // A light of the scene that the block must not light with: as close to the plane as the near light, with half its green,
+                // it would give the plane 64 alone or 192 with the assigned light, so the assigned light alone is the only way to 128
                 const unassigned = new B.PointLight("unassigned", new B.Vector3(0, 0, -0.3), scene);
                 unassigned.range = 0.6;
-                unassigned.diffuse = new B.Color3(0, 1, 0);
+                unassigned.diffuse = new B.Color3(0, 0.5, 0);
                 unassigned.specular = new B.Color3(0, 0, 0);
             }
             if (container && !container.isSupported) {
