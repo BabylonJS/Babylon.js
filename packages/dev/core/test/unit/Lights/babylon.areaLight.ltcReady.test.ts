@@ -471,6 +471,13 @@ describe("Area light LTC textures", () => {
         normal.output.connectTo(worldNormal.vector);
         world.output.connectTo(worldNormal.transform);
         worldNormal.output.connectTo(block.worldNormal);
+        if (block instanceof LightBlock) {
+            // The view depth of the fragments, which the clustered lighting reads, comes from the view matrix (the PBR block connects
+            // it when it configures itself).
+            const view = new InputBlock("view");
+            view.setAsSystemValue(NodeMaterialSystemValues.View);
+            view.output.connectTo(block.view);
+        }
         const clipPosition = new TransformBlock("clip position");
         worldPosition.output.connectTo(clipPosition.vector);
         viewProjection.output.connectTo(clipPosition.transform);
@@ -868,6 +875,8 @@ describe("Area light LTC textures", () => {
                     expect(/#define CLUSTLIGHT_SLICES [1-9]/.test(effect.defines)).toBe(kind === "clustered");
                     expect(/#define CLUSTLIGHT_BATCH [1-9]/.test(effect.defines)).toBe(kind === "clustered");
                     expect(/\bvSliceRanges0\b/.test(code)).toBe(kind === "clustered");
+                    // The clustered lighting reads the view depth, which the graph declares
+                    expect(!/\bvViewDepth\b/.test(code) || /\b(varying|in)\s+float\s+vViewDepth\b/.test(code)).toBe(true);
                 }
             }
         );
