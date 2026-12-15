@@ -42,6 +42,8 @@ export class WebXRExperienceHelper implements IDisposable {
     private _spectatorStateChangedObserver: Nullable<Observer<WebXRState>> = null;
     private _spectatorXRFrameObserver: Nullable<Observer<XRFrame>> = null;
     private _spectatorAfterRenderObserver: Nullable<Observer<Camera>> = null;
+    private _entryAttemptId = 0;
+    private _activeEntryAttemptId = 0;
 
     /**
      * Camera used to render xr content
@@ -160,9 +162,16 @@ export class WebXRExperienceHelper implements IDisposable {
                 optionalFeatures: sessionCreationOptions.optionalFeatures ? [...sessionCreationOptions.optionalFeatures] : undefined,
             };
         }
+        if (this.sessionManager.inXRSession) {
+            throw new Error("Already in an XR session");
+        }
         renderTarget ??= this.sessionManager.getWebXRRenderTarget();
+        const entryAttemptId = ++this._entryAttemptId;
+        this._activeEntryAttemptId = entryAttemptId;
         this._setState(WebXRState.ENTERING_XR);
         let sessionEndedObserver: Nullable<Observer<any>> = null;
+        let startedSession: Nullable<XRSession> = null;
+        let ownsSession = false;
         // make sure that the session mode is supported
         try {
             if (referenceSpaceType !== "viewer" && referenceSpaceType !== "local") {
@@ -170,6 +179,9 @@ export class WebXRExperienceHelper implements IDisposable {
                 sessionCreationOptions.optionalFeatures.push(referenceSpaceType);
             }
             sessionCreationOptions = await this.featuresManager._extendXRSessionInitObject(sessionCreationOptions);
+            if (this._activeEntryAttemptId !== entryAttemptId || this.sessionManager.inXRSession) {
+                throw new Error("XR entry was superseded by another XR session.");
+            }
             if (this._scene.getEngine().isWebGPU) {
                 const requiredFeatures = sessionCreationOptions.requiredFeatures ? [...sessionCreationOptions.requiredFeatures] : [];
                 if (!requiredFeatures.includes("layers")) {
@@ -228,7 +240,9 @@ export class WebXRExperienceHelper implements IDisposable {
                   )
                 : this.sessionManager.onXRSessionEnded.add(onSessionEnded, undefined, true, undefined, true);
 
-            await this.sessionManager.initializeSessionAsync(sessionMode, sessionCreationOptions);
+            const initializedSession = await this.sessionManager.initializeSessionAsync(sessionMode, sessionCreationOptions);
+            startedSession = initializedSession ?? this.sessionManager.session;
+            ownsSession = true;
             await this.sessionManager.setReferenceSpaceTypeAsync(referenceSpaceType);
 
             const xrRenderState: XRRenderStateInit = {
@@ -270,19 +284,35 @@ export class WebXRExperienceHelper implements IDisposable {
 
             // Wait until the first frame arrives before setting state to in xr
             this.sessionManager.onXRFrameObservable.addOnce(() => {
-                this._setState(WebXRState.IN_XR);
+                if (this._activeEntryAttemptId === entryAttemptId && this.sessionManager.inXRSession && (!startedSession || this.sessionManager.session === startedSession)) {
+                    this._setState(WebXRState.IN_XR);
+                }
             });
             return this.sessionManager;
         } catch (e) {
-            if (this.sessionManager.inXRSession) {
+            const ownsCurrentSession = ownsSession && this.sessionManager.inXRSession && (!startedSession || this.sessionManager.session === startedSession);
+            if (ownsCurrentSession) {
                 await this.sessionManager.exitXRAsync();
             }
-            if (!this.sessionManager.inXRSession && sessionEndedObserver) {
+            const stillOwnsCurrentSession = ownsSession && this.sessionManager.inXRSession && (!startedSession || this.sessionManager.session === startedSession);
+            if (sessionEndedObserver && !stillOwnsCurrentSession) {
                 this.sessionManager.onXRSessionEnded.remove(sessionEndedObserver);
             }
-            Logger.Log(e);
-            Logger.Log(e?.message);
-            this._setState(this.sessionManager.inXRSession ? WebXRState.ENTERING_XR : WebXRState.NOT_IN_XR);
+            try {
+                Logger.Log(typeof e === "symbol" ? String(e) : e);
+                if (e !== null && e !== undefined && typeof e !== "symbol") {
+                    Logger.Log(e.message);
+                }
+            } catch {
+                // Keep logging failures from interrupting recovery or masking the original thrown value.
+            }
+            if (this._activeEntryAttemptId === entryAttemptId) {
+                if (!this.sessionManager.inXRSession) {
+                    this._setState(WebXRState.NOT_IN_XR);
+                } else if (stillOwnsCurrentSession) {
+                    this._setState(WebXRState.ENTERING_XR);
+                }
+            }
             throw e;
         }
     }

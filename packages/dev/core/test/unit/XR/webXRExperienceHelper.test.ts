@@ -382,7 +382,21 @@ describe("WebXRExperienceHelper", () => {
             expect(helper.state).toBe(WebXRState.NOT_IN_XR);
         });
 
-        it("rolls back mandatory end-observer registration and restores NOT_IN_XR so entry can retry if a nested public replay throws", async () => {
+        it.each([
+            ["Error", () => new Error("nested public replay failed")],
+            ["Symbol", () => Symbol("nested public replay failed")],
+            [
+                "object with throwing message getter and toString",
+                () => ({
+                    get message(): string {
+                        throw new Error("message getter threw");
+                    },
+                    toString(): string {
+                        throw new Error("toString threw");
+                    },
+                }),
+            ],
+        ])("rolls back mandatory end-observer registration and restores NOT_IN_XR so entry can retry if a nested public replay throws %s", async (_label, createFailure) => {
             const nonVRCamera = scene.activeCamera as UniversalCamera;
             const endHandlers: Array<() => void> = [];
             vi.mocked(helper.sessionManager.initializeSessionAsync).mockRestore();
@@ -412,7 +426,7 @@ describe("WebXRExperienceHelper", () => {
             });
             (helper.sessionManager as any)._xrNavigator = { xr: { requestSession } };
 
-            const replayError = new Error("nested public replay failed");
+            const replayError = createFailure();
             let shouldInstallThrowingListener = false;
             const nestedPublicOneShot = vi.fn(() => {
                 throw replayError;
@@ -458,6 +472,151 @@ describe("WebXRExperienceHelper", () => {
             expect(nestedPublicOneShot).toHaveBeenCalledTimes(1);
             expect(scene.activeCamera).toBe(nonVRCamera);
             expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+        });
+
+        it("keeps an active session running when an earlier entry attempt fails during async feature-init preparation", async () => {
+            const nonVRCamera = scene.activeCamera as UniversalCamera;
+            const endHandlers: Array<() => void> = [];
+            const sessionEndSpies: Array<ReturnType<typeof vi.fn>> = [];
+            vi.mocked(helper.sessionManager.initializeSessionAsync).mockRestore();
+            vi.spyOn(helper.sessionManager, "runXRRenderLoop").mockImplementation(() => {});
+            vi.spyOn(helper.sessionManager, "setReferenceSpaceTypeAsync").mockResolvedValue({} as XRReferenceSpace);
+            vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
+            const requestSession = vi.fn(async () => {
+                let onEnd: (() => void) | null = null;
+                const end = vi.fn(async () => {
+                    onEnd?.();
+                });
+                sessionEndSpies.push(end);
+                const session: any = {
+                    addEventListener: vi.fn((event: string, cb: () => void) => {
+                        if (event === "end") {
+                            onEnd = cb;
+                            endHandlers.push(cb);
+                        }
+                    }),
+                    removeEventListener: vi.fn(),
+                    updateRenderState: vi.fn(),
+                    requestReferenceSpace: vi.fn(async () => ({})),
+                    requestAnimationFrame: vi.fn(() => 1),
+                    cancelAnimationFrame: vi.fn(),
+                    end,
+                    renderState: {},
+                };
+                return session;
+            });
+            (helper.sessionManager as any)._xrNavigator = { xr: { requestSession } };
+
+            let rejectFirstExtend!: (reason: unknown) => void;
+            let extendCallCount = 0;
+            vi.spyOn(helper.featuresManager, "_extendXRSessionInitObject").mockImplementation((options) => {
+                extendCallCount++;
+                if (extendCallCount === 1) {
+                    return new Promise<XRSessionInit>((_resolve, reject) => {
+                        rejectFirstExtend = reject;
+                    });
+                }
+                return Promise.resolve(options);
+            });
+
+            // Attempt 1 pauses while extending the session init object.
+            const firstAttempt = helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+
+            // Attempt 2 enters XR and transitions to IN_XR while Attempt 1 is still preparing.
+            await helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+            const activeSession = helper.sessionManager.session;
+            helper.sessionManager.onXRFrameObservable.notifyObservers({ session: activeSession, getViewerPose: vi.fn(() => null) } as unknown as XRFrame);
+            expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(scene.activeCamera).toBe(helper.camera);
+
+            // Attempt 1's preparation rejects: Attempt 2's working session must stay active and IN_XR.
+            const prepError = new Error("feature init preparation failed");
+            rejectFirstExtend(prepError);
+            await expect(firstAttempt).rejects.toBe(prepError);
+
+            expect(sessionEndSpies[0]).not.toHaveBeenCalled();
+            expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.sessionManager.session).toBe(activeSession);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(scene.activeCamera).toBe(helper.camera);
+
+            // A third overlapping call while already in XR also rejects without touching the live session.
+            await expect(helper.enterXRAsync("immersive-vr", "local-floor", {} as any)).rejects.toThrow("Already in an XR session");
+            expect(sessionEndSpies[0]).not.toHaveBeenCalled();
+            expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+
+            // Ending the active session still restores the scene cleanly.
+            endHandlers[0]();
+            expect(helper.sessionManager.inXRSession).toBe(false);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+            expect(scene.activeCamera).toBe(nonVRCamera);
+        });
+
+        it("releases a retired layer wrapper and its frame observer on session end with no intervening frame even if the public end-observer hook throws", async () => {
+            const endHandlers: Array<() => void> = [];
+            vi.mocked(helper.sessionManager.initializeSessionAsync).mockRestore();
+            vi.spyOn(helper.sessionManager, "runXRRenderLoop").mockImplementation(() => {});
+            vi.spyOn(helper.sessionManager, "setReferenceSpaceTypeAsync").mockResolvedValue({} as XRReferenceSpace);
+            vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
+            (helper.sessionManager as any)._xrNavigator = {
+                xr: {
+                    requestSession: vi.fn(async () => {
+                        let onEnd: (() => void) | null = null;
+                        const session: any = {
+                            addEventListener: vi.fn((event: string, cb: () => void) => {
+                                if (event === "end") {
+                                    onEnd = cb;
+                                    endHandlers.push(cb);
+                                }
+                            }),
+                            removeEventListener: vi.fn(),
+                            updateRenderState: vi.fn(),
+                            requestReferenceSpace: vi.fn(async () => ({})),
+                            requestAnimationFrame: vi.fn(() => 1),
+                            cancelAnimationFrame: vi.fn(),
+                            end: vi.fn(async () => {
+                                onEnd?.();
+                            }),
+                            renderState: {},
+                        };
+                        return session;
+                    }),
+                },
+            };
+
+            const hookError = new Error("public onObserverAdded hook failed");
+            let shouldThrowOnEndObserverAdded = false;
+            helper.sessionManager.onXRSessionEnded = new Observable<any>(() => {
+                if (shouldThrowOnEndObserverAdded) {
+                    throw hookError;
+                }
+            });
+
+            await helper.enterXRAsync("immersive-vr", "local-floor", {} as any);
+            const activeFrameObserversBeforeRetire = helper.sessionManager.onXRFrameObservable.observers.filter((o) => !o._willBeUnregistered).length;
+            const activeCleanupObserversBeforeRetire = helper.sessionManager._onSessionCleanupObservable.observers.filter((o) => !o._willBeUnregistered).length;
+
+            const retiredLayer: any = { destroy: vi.fn() };
+            const retiredLayerWrapper: any = {
+                layer: retiredLayer,
+                dispose: vi.fn(),
+                renderTargetTextureProvider: null,
+            };
+
+            // Retiring the layer triggers _observeFrameStarts; the public onXRSessionEnded hook throws and rolls back its observer.
+            shouldThrowOnEndObserverAdded = true;
+            expect(() => helper.sessionManager._retireLayerWrapper(retiredLayerWrapper)).toThrow(hookError);
+            expect(retiredLayerWrapper.dispose).not.toHaveBeenCalled();
+
+            // Ending the session with no intervening XR frame must still dispose the retired wrapper and release the frame and cleanup observers.
+            shouldThrowOnEndObserverAdded = false;
+            endHandlers[0]();
+
+            expect(retiredLayerWrapper.dispose).toHaveBeenCalledTimes(1);
+            expect(helper.sessionManager.onXRFrameObservable.observers.filter((o) => !o._willBeUnregistered)).toHaveLength(activeFrameObserversBeforeRetire);
+            expect(helper.sessionManager._onSessionCleanupObservable.observers.filter((o) => !o._willBeUnregistered)).toHaveLength(activeCleanupObserversBeforeRetire);
         });
     });
 });

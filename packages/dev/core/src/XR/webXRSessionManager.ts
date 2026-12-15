@@ -137,6 +137,9 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     private _retiredLayers: Array<{ wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>; frame: Nullable<XRFrame>; timestamp: number }> = [];
     private _removeRetirementObservers: Nullable<() => void> = null;
+    private _retirementFrameObserver: Nullable<Observer<XRFrame>> = null;
+    private _retirementSessionEndedObserver: Nullable<Observer<any>> = null;
+    private _retirementCleanupObserver: Nullable<Observer<void>> = null;
     /**
      * Whether the session manager confirmed that the session it cleaned up has ended. It is false while cleaning up after
      * `session.end()` failed, when the runtime may still be running the session.
@@ -1076,21 +1079,33 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * end of the session, while a base layer switch is pending or a layer is retired.
      */
     private _observeFrameStarts(): void {
+        if (this._removeRetirementObservers && this._retirementFrameObserver && this._retirementSessionEndedObserver) {
+            return;
+        }
+        const disposeAll = () => {
+            this._pendingBaseLayer = null;
+            this._baseLayerNotInEffect = false;
+            this._disposeRetiredLayers(null);
+        };
         if (!this._removeRetirementObservers) {
-            const disposeAll = () => {
-                this._pendingBaseLayer = null;
-                this._baseLayerNotInEffect = false;
-                this._disposeRetiredLayers(null);
-            };
-            const frameObserver = this.onXRFrameObservable.add((frame) => this._onFrameStart(frame), undefined, true);
-            const sessionEndedObserver = this._addMandatorySessionEndedObserver(disposeAll);
             // dispose() clears the public observables before the session it ends has ended; this one survives that.
-            const sessionCleanupObserver = this._onSessionCleanupObservable.add(disposeAll);
+            // Install guaranteed cleanup and the remover before invoking public observable hooks so retired layers
+            // and any already-installed frame observer are still released at session end if a public hook throws.
+            this._retirementCleanupObserver = this._onSessionCleanupObservable.add(disposeAll);
             this._removeRetirementObservers = () => {
-                this.onXRFrameObservable.remove(frameObserver);
-                this.onXRSessionEnded.remove(sessionEndedObserver);
-                this._onSessionCleanupObservable.remove(sessionCleanupObserver);
+                this.onXRFrameObservable.remove(this._retirementFrameObserver);
+                this.onXRSessionEnded.remove(this._retirementSessionEndedObserver);
+                this._onSessionCleanupObservable.remove(this._retirementCleanupObserver);
+                this._retirementFrameObserver = null;
+                this._retirementSessionEndedObserver = null;
+                this._retirementCleanupObserver = null;
             };
+        }
+        if (!this._retirementFrameObserver) {
+            this._retirementFrameObserver = this.onXRFrameObservable.add((frame) => this._onFrameStart(frame), undefined, true);
+        }
+        if (!this._retirementSessionEndedObserver) {
+            this._retirementSessionEndedObserver = this._addMandatorySessionEndedObserver(disposeAll);
         }
     }
 
