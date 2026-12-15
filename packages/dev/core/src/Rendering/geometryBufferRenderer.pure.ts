@@ -2066,13 +2066,19 @@ function CanDrawWithAttributes(engine: AbstractEngine, attribs: string[], mesh: 
     // The instanced buffers registered on the mesh replace its own buffers of those kinds when it is bound, as buffers of their own,
     // which the instances may not have allocated yet.
     const instancedBufferStrides = mesh.hasThinInstances ? undefined : mesh._userInstancedBuffersStorage?.strides;
-    const vertexBuffers: Nullable<VertexBuffer>[] = [];
+    const vertexBuffers = ScratchVertexBuffers;
     for (let index = 0; index < meshAttributeCount; index++) {
         const kind = attribs[index];
         vertexBuffers.push(instancedBufferStrides?.[kind] !== undefined ? null : mesh.getVertexBuffer(kind, true));
     }
-    return _GetVertexBufferCount(vertexBuffers, limits.maxVertexBufferArrayStride) + instanceVertexBufferCount <= limits.maxVertexBuffers;
+    const vertexBufferCount = _GetVertexBufferCount(vertexBuffers, limits.maxVertexBufferArrayStride);
+    // Emptied so the scratch array doesn't keep the mesh's vertex buffers alive.
+    vertexBuffers.length = 0;
+    return vertexBufferCount + instanceVertexBufferCount <= limits.maxVertexBuffers;
 }
+
+// The vertex buffers CanDrawWithAttributes counts, shared rather than allocated on each readiness check
+const ScratchVertexBuffers: Nullable<VertexBuffer>[] = [];
 
 // The results of GeometryBufferRenderer._getMicroSurfaceSources, shared rather than allocated on each call
 const NoMicroSurfaceSources = { automatic: false, map: false };
