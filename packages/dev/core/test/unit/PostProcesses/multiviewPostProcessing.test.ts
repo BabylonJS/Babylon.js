@@ -1771,10 +1771,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             scene.enablePrePassRenderer();
             scene.activeCameras = [camFirst, head, camSecond];
 
-            const sharedClears: Array<{ camera: string | undefined; clearColor: boolean }> = [];
+            const sharedClears: Array<{ camera: string | undefined; clearColor: boolean; target: Nullable<RenderTargetWrapper> }> = [];
             const clearSpy = vi.spyOn(engine, "clear").mockImplementation(function (this: NullEngine, color, backBuffer, depth, stencil) {
                 if (engine._currentRenderTarget === sharedRtt.renderTarget) {
-                    sharedClears.push({ camera: scene.activeCamera?.name, clearColor: backBuffer });
+                    sharedClears.push({ camera: scene.activeCamera?.name, clearColor: backBuffer, target: engine._currentRenderTarget });
                 }
                 return NullEngine.prototype.clear.call(this, color, backBuffer, depth, stencil);
             });
@@ -1782,7 +1782,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             // Frame 1 (prepass renderer attached, disabled): camFirst clears color once; head runs prepass refresh;
             // camSecond must NOT clear color again.
             scene.render();
-            expect(sharedClears).toEqual([
+            expect(sharedClears.map(({ camera, clearColor }) => ({ camera, clearColor }))).toEqual([
                 { camera: "sharedFirst", clearColor: true },
                 { camera: "sharedSecond", clearColor: false },
             ]);
@@ -1790,12 +1790,69 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             // Frame 2: next frame resets clear state once at frame start, so camFirst clears color once and camSecond still does not.
             sharedClears.length = 0;
             scene.render();
-            expect(sharedClears).toEqual([
+            expect(sharedClears.map(({ camera, clearColor }) => ({ camera, clearColor }))).toEqual([
                 { camera: "sharedFirst", clearColor: true },
                 { camera: "sharedSecond", clearColor: false },
             ]);
 
-            // Frame 3 (prepass actively enabled with post-process composition onto sharedRtt): same single color clear invariant.
+            // Frame 3 (resize between camFirst and head): replacing the backing wrapper must invalidate clear state
+            // so camSecond gets a color clear on the replacement allocation, while a third camera on the same
+            // replacement allocation does not re-clear it.
+            const camThird = new FreeCamera("sharedThird", new Vector3(0, 0, -5), scene);
+            camThird.outputRenderTarget = sharedRtt;
+            scene.activeCameras = [camFirst, head, camSecond, camThird];
+            const wrapperBeforeResize = sharedRtt.renderTarget;
+            let resizedBetweenFirstAndHead = false;
+            const resizeAfterFirstObserver = scene.onAfterRenderCameraObservable.add((camera) => {
+                if (camera === camFirst && !resizedBetweenFirstAndHead) {
+                    resizedBetweenFirstAndHead = true;
+                    sharedRtt.resize(96);
+                }
+            });
+            sharedClears.length = 0;
+            scene.render();
+            scene.onAfterRenderCameraObservable.remove(resizeAfterFirstObserver);
+
+            const wrapperAfterFirstResize = sharedRtt.renderTarget;
+            expect(resizedBetweenFirstAndHead).toBe(true);
+            expect(wrapperAfterFirstResize).not.toBe(wrapperBeforeResize);
+            expect(sharedClears.map(({ camera, clearColor }) => ({ camera, clearColor }))).toEqual([
+                { camera: "sharedFirst", clearColor: true },
+                { camera: "sharedSecond", clearColor: true },
+                { camera: "sharedThird", clearColor: false },
+            ]);
+            expect(sharedClears[0].target).toBe(wrapperBeforeResize);
+            expect(sharedClears[1].target).toBe(wrapperAfterFirstResize);
+            expect(sharedClears[2].target).toBe(wrapperAfterFirstResize);
+
+            // Frame 4 (resize after head, directly before camSecond without an intervening _checkCameraRenderTarget):
+            // camSecond still gets a color clear on the new replacement allocation.
+            let resizedAfterHead = false;
+            const resizeAfterHeadObserver = scene.onAfterRenderCameraObservable.add((camera) => {
+                if (camera === head && !resizedAfterHead) {
+                    resizedAfterHead = true;
+                    sharedRtt.resize(112);
+                }
+            });
+            sharedClears.length = 0;
+            scene.render();
+            scene.onAfterRenderCameraObservable.remove(resizeAfterHeadObserver);
+
+            const wrapperAfterSecondResize = sharedRtt.renderTarget;
+            expect(resizedAfterHead).toBe(true);
+            expect(wrapperAfterSecondResize).not.toBe(wrapperAfterFirstResize);
+            expect(sharedClears.map(({ camera, clearColor }) => ({ camera, clearColor }))).toEqual([
+                { camera: "sharedFirst", clearColor: true },
+                { camera: "sharedSecond", clearColor: true },
+                { camera: "sharedThird", clearColor: false },
+            ]);
+            expect(sharedClears[0].target).toBe(wrapperAfterFirstResize);
+            expect(sharedClears[1].target).toBe(wrapperAfterSecondResize);
+            expect(sharedClears[2].target).toBe(wrapperAfterSecondResize);
+
+            // Frame 5 (prepass actively enabled with post-process composition onto sharedRtt): same single color clear
+            // invariant without resize, and replacement gets a color clear when resized between camFirst and camSecond.
+            scene.activeCameras = [camFirst, head, camSecond];
             const passWithPrePass = new PassPostProcess("sharedPrePass", 1, camFirst);
             passWithPrePass._prePassEffectConfiguration = {
                 name: "sharedNormalsEffect",
@@ -1812,8 +1869,143 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             expect(firstColorClears.length).toBe(1);
             expect(secondColorClears.length).toBe(0);
 
+            const prePassWrapperBeforeResize = sharedRtt.renderTarget;
+            let resizedWithPrePass = false;
+            const resizeWithPrePassObserver = scene.onAfterRenderCameraObservable.add((camera) => {
+                if (camera === camFirst && !resizedWithPrePass) {
+                    resizedWithPrePass = true;
+                    sharedRtt.resize(80);
+                }
+            });
+            sharedClears.length = 0;
+            scene.render();
+            scene.onAfterRenderCameraObservable.remove(resizeWithPrePassObserver);
+
+            const prePassWrapperAfterResize = sharedRtt.renderTarget;
+            expect(resizedWithPrePass).toBe(true);
+            expect(prePassWrapperAfterResize).not.toBe(prePassWrapperBeforeResize);
+            expect(sharedClears.filter((entry) => entry.camera === "sharedFirst" && entry.clearColor && entry.target === prePassWrapperBeforeResize).length).toBe(1);
+            expect(sharedClears.filter((entry) => entry.camera === "sharedSecond" && entry.clearColor && entry.target === prePassWrapperAfterResize).length).toBe(1);
+
             clearSpy.mockRestore();
             sharedRtt.dispose();
+        });
+
+        it("keeps scene prepass MRT attachments unchanged and composites both eyes when an exhausted render-once RTT is added in the head's before-camera observer", async () => {
+            const head = createHead();
+            // Render a render-once RTT before PrePassRenderer is enabled so it is already exhausted (currentRefreshId !== -1)
+            // and has no _prePassRenderTarget yet.
+            const exhaustedRtt = new RenderTargetTexture("exhaustedRenderOnce", { width: 32, height: 32 }, scene, false);
+            exhaustedRtt.renderList = [scene.meshes[0]];
+            exhaustedRtt.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
+            scene.customRenderTargets.push(exhaustedRtt);
+            scene.render();
+            scene.customRenderTargets.length = 0;
+            expect(exhaustedRtt.currentRefreshId).not.toBe(-1);
+
+            // Attach a prepass-requiring post-process that demands an additional MRT attachment (normals)
+            // if the RTT were erroneously planned or allocated a PrePassRenderTarget.
+            const rttNormalPass = new PassPostProcess("exhaustedNormals", 1, null, undefined, engine);
+            rttNormalPass._prePassEffectConfiguration = {
+                name: "exhaustedNormalsEffect",
+                texturesRequired: [Constants.PREPASS_NORMAL_TEXTURE_TYPE],
+                enabled: true,
+            };
+            exhaustedRtt.addPostProcess(rttNormalPass);
+
+            const { prePassRenderer } = createPrePassEffect(head);
+            addEyes(head);
+            const settledOutput = renderMultiview(head, 64);
+            await renderFrames(4);
+
+            expect(exhaustedRtt._prePassRenderTarget).toBeFalsy();
+            const headPrePassTarget = prePassRenderer._getSceneTarget(head);
+            const countBefore = headPrePassTarget.count;
+            const attachmentsBefore = headPrePassTarget.textures.slice(0, countBefore).map((texture) => texture.getInternalTexture()!);
+
+            let rttDrawCount = 0;
+            exhaustedRtt.onBeforeBindObservable.add(() => {
+                rttDrawCount++;
+            });
+
+            const copies: Array<{ camera: string; layer: number; targets: InternalTexture[] }> = [];
+            vi.spyOn(engine, "_copyMultiviewLayer").mockImplementation((_layers, layer, targets) => {
+                copies.push({ camera: scene.activeCamera!.name, layer, targets: targets.slice() });
+            });
+            const finalized = spyOnPostProcessing();
+            const boundMultiview: RenderTargetWrapper[] = [];
+            const origBindMultiview = engine.bindMultiviewFramebuffer;
+            vi.spyOn(engine, "bindMultiviewFramebuffer").mockImplementation((target) => {
+                boundMultiview.push(target);
+                origBindMultiview.call(engine, target);
+            });
+
+            let addedInBeforeCamera = false;
+            const beforeCameraObserver = scene.onBeforeCameraRenderObservable.add((camera) => {
+                if (camera === head && !addedInBeforeCamera) {
+                    addedInBeforeCamera = true;
+                    head.customRenderTargets.push(exhaustedRtt);
+                }
+            });
+
+            // Frame 1: exhausted render-once RTT is added in head's before-camera observer.
+            scene.render();
+            scene.onBeforeCameraRenderObservable.remove(beforeCameraObserver);
+
+            expect(addedInBeforeCamera).toBe(true);
+            expect(rttDrawCount).toBe(0);
+            expect(exhaustedRtt._prePassRenderTarget).toBeFalsy();
+            expect(headPrePassTarget.count).toBe(countBefore);
+            const attachmentsAfter = headPrePassTarget.textures.slice(0, headPrePassTarget.count).map((texture) => texture.getInternalTexture()!);
+            expect(attachmentsAfter.length).toBe(attachmentsBefore.length);
+            for (let i = 0; i < attachmentsBefore.length; i++) {
+                expect(attachmentsAfter[i]).toBe(attachmentsBefore[i]);
+            }
+            expect(copies).toEqual([
+                { camera: "eye0", layer: 0, targets: attachmentsBefore },
+                { camera: "eye1", layer: 1, targets: attachmentsBefore },
+            ]);
+            expect(finalized.map(({ camera, layer }) => ({ camera, layer }))).toEqual([
+                { camera: "eye0", layer: 0 },
+                { camera: "eye1", layer: 1 },
+            ]);
+            expect(boundMultiview[boundMultiview.length - 1]).toBe(settledOutput.renderTarget);
+
+            // Frame 2: keeping the exhausted render-once RTT listed on head still does not allocate, rebuild, or skip camera draws.
+            copies.length = 0;
+            finalized.length = 0;
+            boundMultiview.length = 0;
+            scene.render();
+
+            expect(rttDrawCount).toBe(0);
+            expect(exhaustedRtt._prePassRenderTarget).toBeFalsy();
+            expect(headPrePassTarget.count).toBe(countBefore);
+            const attachmentsFrame2 = headPrePassTarget.textures.slice(0, headPrePassTarget.count).map((texture) => texture.getInternalTexture()!);
+            for (let i = 0; i < attachmentsBefore.length; i++) {
+                expect(attachmentsFrame2[i]).toBe(attachmentsBefore[i]);
+            }
+            expect(copies).toEqual([
+                { camera: "eye0", layer: 0, targets: attachmentsBefore },
+                { camera: "eye1", layer: 1, targets: attachmentsBefore },
+            ]);
+            expect(finalized.map(({ camera, layer }) => ({ camera, layer }))).toEqual([
+                { camera: "eye0", layer: 0 },
+                { camera: "eye1", layer: 1 },
+            ]);
+            expect(boundMultiview[boundMultiview.length - 1]).toBe(settledOutput.renderTarget);
+
+            // Frame 3: resetting the refresh counter makes it eligible again, so it allocates, draws once, and both eyes still composite.
+            exhaustedRtt.resetRefreshCounter();
+            finalized.length = 0;
+            scene.render();
+            expect(rttDrawCount).toBe(1);
+            expect(exhaustedRtt._prePassRenderTarget).toBeTruthy();
+            expect(finalized.map(({ camera, layer }) => ({ camera, layer }))).toEqual([
+                { camera: "eye0", layer: 0 },
+                { camera: "eye1", layer: 1 },
+            ]);
+
+            exhaustedRtt.dispose();
         });
 
         it("selects the head's own scene prepass target for sizing, eye copies, resolve suppression, and composition when a mono RTT camera owns defaultRT at another size", async () => {

@@ -82,6 +82,7 @@ import { type AbstractMesh } from "./Meshes/abstractMesh.pure";
 import { type MultiMaterial } from "./Materials/multiMaterial.pure";
 import { type Effect } from "./Materials/effect.pure";
 import { type RenderTargetTexture } from "./Materials/Textures/renderTargetTexture.pure";
+import { type RenderTargetWrapper } from "./Engines/renderTargetWrapper";
 import { type Mesh } from "./Meshes/mesh.pure";
 import { type InstancedMesh } from "./Meshes/instancedMesh.pure";
 import { type SubMesh } from "./Meshes/subMesh.pure";
@@ -1991,8 +1992,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public _materialsRenderTargets = new SmartArrayNoDuplicate<RenderTargetTexture>(256);
     /** Flat reusable stack for snapshotting activeCameras around onAfterRenderTargetsRenderObservable without per-frame allocation (safe for nested renders). */
     private readonly _postRttCameraSnapshotStack: Camera[] = [];
-    /** Tracks the last `_frameId` in which each camera output RTT had its `_cleared` state prepared or updated. */
-    private readonly _preparedCameraRenderTargetFrames = new WeakMap<RenderTargetTexture, number>();
+    /** Tracks the last `_frameId` and backing `RenderTargetWrapper` for which each camera output RTT had its `_cleared` state prepared or updated. */
+    private readonly _preparedCameraRenderTargets = new WeakMap<RenderTargetTexture, { frameId: number; renderTarget: Nullable<RenderTargetWrapper> }>();
     /** @internal */
     public _activeParticleSystems = new SmartArray<IParticleSystem>(256);
     private _activeSkeletons = new SmartArrayNoDuplicate<Skeleton>(32);
@@ -5743,7 +5744,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // no clearing
         } else if (camera && effectiveOutput && !camera._renderingMultiview) {
             const rtt = effectiveOutput;
-            this._preparedCameraRenderTargetFrames.set(rtt, this._frameId);
+            const renderTarget = rtt.renderTarget;
+            const prepared = this._preparedCameraRenderTargets.get(rtt);
+            if (prepared) {
+                if (prepared.frameId !== this._frameId || prepared.renderTarget !== renderTarget) {
+                    rtt._cleared = false;
+                    prepared.frameId = this._frameId;
+                    prepared.renderTarget = renderTarget;
+                }
+            } else {
+                this._preparedCameraRenderTargets.set(rtt, { frameId: this._frameId, renderTarget });
+            }
             if (rtt.onClearObservable.hasObservers()) {
                 rtt.onClearObservable.notifyObservers(this._engine, -1, this);
             } else if (!rtt.skipInitialClear && !camera.isRightCamera) {
@@ -6356,10 +6367,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     }
 
     private _prepareCameraOutputRenderTarget(rtt: RenderTargetTexture): void {
-        if (this._preparedCameraRenderTargetFrames.get(rtt) === this._frameId) {
+        const renderTarget = rtt.renderTarget;
+        const prepared = this._preparedCameraRenderTargets.get(rtt);
+        if (prepared && prepared.frameId === this._frameId && prepared.renderTarget === renderTarget) {
             return;
         }
-        this._preparedCameraRenderTargetFrames.set(rtt, this._frameId);
+        if (prepared) {
+            prepared.frameId = this._frameId;
+            prepared.renderTarget = renderTarget;
+        } else {
+            this._preparedCameraRenderTargets.set(rtt, { frameId: this._frameId, renderTarget });
+        }
         rtt._cleared = false;
     }
 

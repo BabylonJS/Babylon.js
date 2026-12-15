@@ -379,6 +379,7 @@ export class MultiRenderTarget extends RenderTargetTexture {
     private _createInternalTextures(): void {
         this._renderTarget = this._getEngine()!.createMultipleRenderTarget(this._size, this._multiRenderTargetOptions, !this._drawOnlyOnFirstAttachmentByDefault);
         this._texture = this._renderTarget.texture;
+        this._cleared = false;
     }
 
     private _releaseTextures(): void {

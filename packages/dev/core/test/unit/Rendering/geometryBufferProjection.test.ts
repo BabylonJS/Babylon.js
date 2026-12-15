@@ -68,8 +68,8 @@ import "core/ShadersWGSL/pbr.vertex";
 // center. These tests compare, statement by statement, everything each output depends on.
 
 const Languages = [
-    ["GLSL", () => ShaderStore.ShadersStore, () => ShaderStore.IncludesShadersStore, "WEBGL2"],
-    ["WGSL", () => ShaderStore.ShadersStoreWGSL, () => ShaderStore.IncludesShadersStoreWGSL, "WEBGPU"],
+    ["GLSL", () => ShaderStore.ShadersStore, () => ShaderStore.IncludesShadersStore, "WEBGL2", /gl_ViewID_OVR/],
+    ["WGSL", () => ShaderStore.ShadersStoreWGSL, () => ShaderStore.IncludesShadersStoreWGSL, "WEBGPU", /vertexInputs\.viewIndex/],
 ] as const;
 
 const Bones = ["NUM_BONE_INFLUENCERS 4", "BonesPerMesh 2"];
@@ -202,7 +202,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         return found;
     }
 
-    describe.each(Languages)("%s", (_language, getShaders, getIncludes, platformName) => {
+    describe.each(Languages)("%s", (_language, getShaders, getIncludes, platformName, viewIdPattern) => {
         const run = (shader: string, defines: string[]) => preprocess(getShaders()[shader], defines, getIncludes(), platformName);
         const runRaw = (shader: string, defines: string[]) => preprocessRaw(getShaders()[shader], defines, getIncludes(), platformName);
         const projection = new RegExp(`^${ProjectionTarget}=`);
@@ -229,7 +229,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 const geometry = outputs(run("geometryVertexShader", [...defines, ...geometryDefines]), projection);
                 const rawColor = runRaw(shader, [...defines, "MULTIVIEW"]);
 
-                const multiviewBlock = /if\s*\(\s*gl_ViewID_OVR\s*==\s*0u\s*\)\s*\{([^{}]*)\}\s*else\s*\{([^{}]*)\}/.exec(rawColor);
+                const multiviewBlock = new RegExp(`if\\s*\\(\\s*${viewIdPattern.source}\\s*==\\s*0u\\s*\\)\\s*\\{([^{}]*)\\}\\s*else\\s*\\{([^{}]*)\\}`).exec(rawColor);
                 expect(multiviewBlock).not.toBeNull();
 
                 const prefix = toStatements(rawColor.slice(0, multiviewBlock!.index));

@@ -1143,6 +1143,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         this._disposeEyeTargets();
         this._renderTarget?.dispose();
         this._renderTarget = null;
+        this._cleared = false;
         this._cubeMipMapsDirty = false;
         this._disposeEyeLayers();
 

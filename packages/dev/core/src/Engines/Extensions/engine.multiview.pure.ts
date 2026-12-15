@@ -13,6 +13,7 @@ import { Engine } from "../../Engines/engine.pure";
 import { UniformBuffer } from "../../Materials/uniformBuffer";
 import { AddSceneUboUniforms } from "../../Materials/sceneUniformBuffer.functions";
 import { MultiviewPostProcessing } from "../../PostProcesses/multiviewPostProcessing";
+import { type Observer } from "../../Misc/observable.pure";
 import { type Nullable } from "../../types";
 
 let _Registered = false;
@@ -154,8 +155,31 @@ export function RegisterEngineMultiview(): void {
         let framebuffers = this._multiviewLayerCopyFramebuffers;
         if (!framebuffers) {
             framebuffers = this._multiviewLayerCopyFramebuffers = [gl.createFramebuffer()!, gl.createFramebuffer()!];
+            let contextLostObserver: Nullable<Observer<AbstractEngine>> = null;
+            let disposeObserver: Nullable<Observer<AbstractEngine>> = null;
             // created again in the new context
-            this.onContextLostObservable.addOnce(() => (this._multiviewLayerCopyFramebuffers = undefined));
+            contextLostObserver = this.onContextLostObservable.addOnce(() => {
+                this._multiviewLayerCopyFramebuffers = undefined;
+                if (disposeObserver) {
+                    this.onDisposeObservable.remove(disposeObserver);
+                    disposeObserver = null;
+                }
+            });
+            disposeObserver = this.onDisposeObservable.addOnce(() => {
+                if (contextLostObserver) {
+                    this.onContextLostObservable.remove(contextLostObserver);
+                    contextLostObserver = null;
+                }
+                const cached = this._multiviewLayerCopyFramebuffers;
+                this._multiviewLayerCopyFramebuffers = undefined;
+                if (cached && this._gl && !this._gl.isContextLost?.()) {
+                    for (const framebuffer of cached) {
+                        if (framebuffer) {
+                            this._gl.deleteFramebuffer(framebuffer);
+                        }
+                    }
+                }
+            });
         }
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, framebuffers[0]);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffers[1]);

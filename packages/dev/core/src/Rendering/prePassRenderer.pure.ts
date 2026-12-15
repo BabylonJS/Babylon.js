@@ -588,19 +588,20 @@ export class PrePassRenderer {
         return listedCount !== this._plannedCameraListCount;
     }
 
+    private _isExhaustedRenderOnceTexture(texture: RenderTargetTexture): boolean {
+        return texture.refreshRate <= 0 && texture.currentRefreshId !== -1 && !this._engine.snapshotRendering;
+    }
+
     private _countMatchingCameraListedTextures(textures: RenderTargetTexture[], camera: Camera, plan: Nullable<IPrePassTexturePlan>): number {
         let count = 0;
         for (let i = 0; i < textures.length; i++) {
             const texture = textures[i];
-            if (texture.noPrePassRenderer) {
+            if (texture.noPrePassRenderer || this._isExhaustedRenderOnceTexture(texture)) {
                 continue;
             }
             const target = texture._prePassRenderTarget;
             if (!target) {
                 return -1;
-            }
-            if (texture.refreshRate === 0 && texture.currentRefreshId !== -1 && !this._engine.snapshotRendering) {
-                continue;
             }
             if (!plan || !HasCameraListedEntry(plan, target, this._sceneRenderId, camera, this._cameraListScanId)) {
                 return -1;
@@ -682,7 +683,9 @@ export class PrePassRenderer {
     }
 
     private _planTexture(texture: RenderTargetTexture, camera: Nullable<Camera>, last: number, gathered: boolean): boolean {
-        if (texture.noPrePassRenderer) {
+        if (texture.noPrePassRenderer || this._isExhaustedRenderOnceTexture(texture)) {
+            // A texture rendered once that has rendered keeps its result without rendering again until its refresh counter is reset: it no
+            // longer takes part (read without advancing its scheduler). Under snapshot rendering, the recorded frame renders it every frame.
             return false;
         }
         let target = texture._prePassRenderTarget;
@@ -690,10 +693,6 @@ export class PrePassRenderer {
             // (as the scene component creates it at the first render of the texture, but before it, with the cameras scheduling it)
             target = texture._prePassRenderTarget = this._newRenderTarget(texture.name + "_prePassRTT", texture);
             this._plan!.changed = true;
-        } else if (texture.refreshRate === 0 && texture.currentRefreshId !== -1 && !this._engine.snapshotRendering) {
-            // A texture rendered once that has rendered keeps its result without rendering again until its refresh counter is reset: it no
-            // longer takes part (read without advancing its scheduler). Under snapshot rendering, the recorded frame renders it every frame.
-            return false;
         }
         PlanPrePassTexture(this._plan!, target, camera, last, gathered, true, this._sceneTextureCamera, gathered ? 0 : this._cameraListScanId);
         return true;
