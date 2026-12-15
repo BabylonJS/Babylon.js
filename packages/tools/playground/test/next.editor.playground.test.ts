@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { BuildPlaygroundDocumentEnvelope } from "@tools/snippet-loader";
+import { BuildPlaygroundDocumentEnvelope, ParsePlaygroundDocumentResponse } from "@tools/snippet-loader";
 
 import { CreateDefaultDocument } from "../src/next/document/templates";
 
@@ -43,6 +43,74 @@ const GuiDeclarations = `declare namespace BABYLON.GUI {
 
 test.describe("Playground next editor", () => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+
+    test("completes Lite GL exports and diagnoses misuse with the same pin that Save captures", async ({ page }) => {
+        const packageName = "@babylonjs/lite-gl";
+        const base = `https://esm.sh/${packageName}@1.26.0`;
+        const requests: string[] = [];
+        let registryRequests = 0;
+        let savedPayload: string | undefined;
+        await page.route("https://snippet.babylonjs.com/TYPEDGL/0", (route) => route.fulfill({ json: BuildPlaygroundDocumentEnvelope(CreateDefaultDocument("esm-module")) }));
+        await page.route("https://snippet.babylonjs.com/TYPEDGL", async (route) => {
+            savedPayload = route.request().postDataJSON().payload;
+            await route.fulfill({ json: { id: "TYPEDGL", version: 1 } });
+        });
+        await page.route(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`, (route) => {
+            registryRequests++;
+            return route.fulfill({ json: { version: registryRequests === 1 ? "1.26.0" : "99.0.0" } });
+        });
+        await page.route(`${base}/**`, async (route) => {
+            const url = route.request().url();
+            requests.push(url);
+            switch (url) {
+                case `${base}/package.json`:
+                    await route.fulfill({ json: { exports: { ".": { types: "./index.d.ts" } } } });
+                    break;
+                case `${base}/index.d.ts`:
+                    await route.fulfill({
+                        body: 'export { createGLEngine, disposeGLEngine } from "./context.d.ts"; export declare function clearEngine(engine: WebGL2RenderingContext, options: object): void;',
+                    });
+                    break;
+                case `${base}/context.d.ts`:
+                    await route.fulfill({
+                        body: "export declare function createGLEngine(canvas: HTMLCanvasElement): WebGL2RenderingContext; export declare function disposeGLEngine(engine: WebGL2RenderingContext): void;",
+                    });
+                    break;
+                default:
+                    await route.fulfill({ status: 404 });
+                    break;
+            }
+        });
+        const url = new URL(nextUrl!);
+        url.hash = "TYPEDGL";
+        await page.goto(url.href);
+        await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30_000 });
+        const editor = page.getByTestId("playground-next-monaco");
+        const input = editor.getByRole("textbox");
+        await expect(editor.locator(".view-lines")).toContainText("const engine = createGLEngine(canvas)");
+        const pinnedRequests = [`${base}/package.json`, `${base}/index.d.ts`, `${base}/context.d.ts`];
+        await expect.poll(() => requests).toEqual(pinnedRequests);
+
+        await input.press("Control+End");
+        await page.keyboard.insertText(`\nimport * as LiteGL from "${packageName}";\nLiteGL`);
+        await page.keyboard.type(".");
+        await expect(editor.getByRole("listitem", { name: /createGLEngine/ })).toBeVisible({ timeout: 15_000 });
+        await input.press("Escape");
+        await page.keyboard.insertText('createGLEngine("not a canvas");');
+        const errors = editor.locator(".squiggly-error");
+        await expect(errors).toHaveCount(1, { timeout: 15_000 });
+        await input.press("Shift+Home");
+        await page.keyboard.insertText('LiteGL.createGLEngine(document.createElement("canvas"));');
+        await expect(editor.locator(".view-lines")).toContainText('LiteGL.createGLEngine(document.createElement("canvas"));');
+        await expect(errors).toHaveCount(0, { timeout: 15_000 });
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await expect(page).toHaveURL(/#TYPEDGL#1$/);
+        expect(ParsePlaygroundDocumentResponse({ payload: savedPayload! })).toMatchObject({
+            resolution: { dependencies: { [packageName]: { version: "1.26.0", url: base } } },
+        });
+        expect(registryRequests).toBe(1);
+        expect(requests).toEqual(pinnedRequests);
+    });
 
     for (const [runtime, version, rootShim] of [
         ["classic", "9.37.0", false],

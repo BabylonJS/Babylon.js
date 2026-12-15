@@ -3,8 +3,15 @@ import * as ts from "typescript";
 import { IsRelativeImport, ResolveLocalSpecifier } from "./localModules";
 
 interface ICompileRequest {
+    kind: "compile";
     id: number;
     files: Record<string, string>;
+}
+
+interface IDeclarationRequest {
+    kind: "declaration";
+    id: number;
+    source: string;
 }
 
 interface ICompileResponse {
@@ -53,9 +60,18 @@ function ResolveModuleSpecifiers(file: string, hasModule: (path: string) => bool
     };
 }
 
-self.onmessage = (event: MessageEvent<ICompileRequest>) => {
+self.onmessage = (event: MessageEvent<ICompileRequest | IDeclarationRequest>) => {
     // Dedicated worker messages can have an empty origin.
     if (event.origin !== "" && event.origin !== self.location.origin) {
+        return;
+    }
+    if (event.data.kind === "declaration") {
+        const { id, source } = event.data;
+        const { importedFiles, referencedFiles } = ts.preProcessFile(source, true, true);
+        self.postMessage({
+            id,
+            references: [...importedFiles.filter(({ fileName }) => IsRelativeImport(fileName)), ...referencedFiles].map(({ fileName }) => fileName),
+        });
         return;
     }
     const { id, files } = event.data;

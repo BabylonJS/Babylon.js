@@ -77,7 +77,12 @@ export interface IResolutionOptions {
 
 export type PackageVersionResolver = (packageName: string, signal?: AbortSignal) => Promise<string>;
 
-function PackageNameFromSpecifier(specifier: string): string {
+/**
+ * @internal
+ * @param specifier The bare package import, optionally with a subpath.
+ * @returns The package name including its scope, if any.
+ */
+export function PackageNameFromSpecifier(specifier: string): string {
     if (specifier.startsWith("@")) {
         return specifier.split("/").slice(0, 2).join("/");
     }
@@ -137,7 +142,13 @@ function FrameworkBaseUrl(framework: Readonly<IFrameworkPin>, options: Readonly<
     }
 }
 
-function CreateThirdPartyCdnUrl(specifier: string, version: string): string {
+/**
+ * @internal
+ * @param specifier The bare package import.
+ * @param version The exact package version.
+ * @returns The package or subpath URL on the ESM CDN.
+ */
+export function CreateThirdPartyCdnUrl(specifier: string, version: string): string {
     const packageName = PackageNameFromSpecifier(specifier);
     const subpath = PackageSubpath(specifier, packageName);
     return `${EsmCdnBase}${packageName}@${version}${subpath}`;

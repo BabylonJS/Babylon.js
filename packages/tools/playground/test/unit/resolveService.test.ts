@@ -24,6 +24,33 @@ describe("Playground resolver", () => {
         vi.unstubAllGlobals();
     });
 
+    it("shares a pending generic ESM package pin across edits and honors a reopened document's saved pin", async () => {
+        const source = 'import "pkg";';
+        const resolveVersion = vi.fn(async () => "1.2.3");
+        const compiler = { compileAsync: async (files: Readonly<Record<string, string>>) => ({ modules: files, sourceMaps: {} }), dispose: () => {} };
+        const service = new ResolverService(compiler, resolveVersion);
+        const original = document({ runtime: "esm-module", files: { "index.ts": source } });
+        const edited = { ...original, files: { "index.ts": `${source}\n// edit` } };
+        const [first, second] = await Promise.all([service.createSnapshotAsync(original), service.createSnapshotAsync(edited)]);
+        expect(first.resolution).toEqual(second.resolution);
+        expect(resolveVersion).toHaveBeenCalledTimes(1);
+
+        const reopened = document({
+            ...edited,
+            imports: {},
+            resolution: {
+                policyVersion: 3,
+                dependencies: { pkg: { specifier: "pkg", url: "https://esm.sh/pkg@2.0.0", version: "2.0.0", immutable: true } },
+            },
+        });
+        expect((await service.createSnapshotAsync(reopened)).importMap.pkg).toBe("https://esm.sh/pkg@2.0.0");
+        expect(resolveVersion).toHaveBeenCalledTimes(1);
+
+        resolveVersion.mockResolvedValue("3.0.0");
+        expect((await service.createSnapshotAsync({ ...original, imports: {} })).importMap.pkg).toBe("https://esm.sh/pkg@3.0.0");
+        expect(resolveVersion).toHaveBeenCalledTimes(2);
+    });
+
     it("pins Babylon packages to one exact framework version", async () => {
         const source = [
             'import { Scene } from "@babylonjs/core";',
