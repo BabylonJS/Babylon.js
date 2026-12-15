@@ -812,6 +812,66 @@ describe("Area light LTC textures", () => {
             }
         );
 
+        it.each([
+            { sequence: "point light, area light", kinds: ["point", "area"], lighting: "specular" },
+            { sequence: "point light, area light", kinds: ["point", "area"], lighting: "pbr" },
+            { sequence: "point light, clustered light container", kinds: ["point", "clustered"], lighting: "specular" },
+            { sequence: "point light, clustered light container", kinds: ["point", "clustered"], lighting: "pbr" },
+            { sequence: "area light, point light, area light", kinds: ["area", "point", "area"], lighting: "specular" },
+            { sequence: "area light, point light, area light", kinds: ["area", "point", "area"], lighting: "pbr" },
+            { sequence: "clustered light container, point light, clustered light container", kinds: ["clustered", "point", "clustered"], lighting: "specular" },
+            { sequence: "clustered light container, point light, clustered light container", kinds: ["clustered", "point", "clustered"], lighting: "pbr" },
+        ] as const)(
+            "emits the area and clustered light defines of the light in its light slot, as it takes the $sequence in turn ($lighting output)",
+            async ({ kinds, lighting }) => {
+                readyRawTexturesOnUpdate();
+                // As in the test of the light cap with a clustered light container, which NullEngine supports once it reports the caps.
+                Object.assign(engine.getCaps(), { texelFetch: true, colorBufferFloat: true, blendFloat: true, shaderFloatPrecision: 24 });
+                vi.spyOn(engine, "version", "get").mockReturnValue(2);
+                const material = await createLitNodeMaterialAsync({ lighting });
+                const plane = CreatePlane("plane", {}, scene);
+                plane.material = material;
+
+                let light: Light | undefined;
+                let previousEffect: Effect | undefined;
+                for (const kind of kinds) {
+                    // The light takes light slot 0, the only one, in place of the previous one.
+                    light?.dispose();
+                    if (kind === "area") {
+                        light = new RectAreaLight("area", new Vector3(0, 0, -2), 1, 1, scene);
+                        if (vi.mocked(Tools.LoadFileAsync).mock.calls.length === 1) {
+                            resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+                        }
+                    } else if (kind === "clustered") {
+                        light = new ClusteredLightContainer("cluster", [new PointLight("clustered", new Vector3(0, -1, 0), scene)], scene);
+                        // NullEngine never readies the container's proxy mesh: take the container as ready.
+                        vi.spyOn(light, "_isReady").mockReturnValue(true);
+                    } else {
+                        light = new PointLight("point", new Vector3(0, 1, 0), scene);
+                    }
+                    await waitForAsync(() => {
+                        scene.incrementRenderId();
+                        return isReady(material, plane) && plane.subMeshes[0].effect !== previousEffect;
+                    }, `the material is ready with the effect for the ${kind} light`);
+                    expect(plane.lightSources).toEqual([light]);
+                    const effect = plane.subMeshes[0].effect!;
+                    previousEffect = effect;
+                    const code = preprocessFragmentCode(effect);
+                    expect(effect.defines).toContain("#define LIGHT0\n");
+                    expect(code).toMatch(/\bvLightData0\b/);
+                    // The area light's LTC textures
+                    expect(effect.defines.includes("#define AREALIGHT0\n")).toBe(kind === "area");
+                    expect(effect.defines.includes("#define AREALIGHTUSED\n")).toBe(kind === "area");
+                    expect(/\bareaLightsLTC1Sampler\b/.test(code)).toBe(kind === "area");
+                    // The container's slices, which size its uniforms, and its batches
+                    expect(effect.defines.includes("#define CLUSTLIGHT0\n")).toBe(kind === "clustered");
+                    expect(/#define CLUSTLIGHT_SLICES [1-9]/.test(effect.defines)).toBe(kind === "clustered");
+                    expect(/#define CLUSTLIGHT_BATCH [1-9]/.test(effect.defines)).toBe(kind === "clustered");
+                    expect(/\bvSliceRanges0\b/.test(code)).toBe(kind === "clustered");
+                }
+            }
+        );
+
         it.each(["specular", "pbr"] as const)(
             "keeps waiting for the LTC table of an area light assigned to the block without building again, while shader hot swapping keeps the lit effect that samples it (%s output)",
             async (lighting) => {

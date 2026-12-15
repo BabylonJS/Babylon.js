@@ -219,6 +219,15 @@ export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMateria
     /** Area light no roughness */
     public AREALIGHTNOROUGHTNESS = true;
 
+    // The defines a light sets for any light slot it is in (prepareLightSpecificDefines). Declared, so that the defines emit them even
+    // when a light of another type in the same slot prepared the defines, and so built their keys, first.
+    /** An area light is in a light slot: the shader declares the LTC textures */
+    public AREALIGHTUSED = false;
+    /** The depth slices of the clustered light containers in the light slots, if any */
+    public CLUSTLIGHT_SLICES = 0;
+    /** The batch size of the clustered light containers in the light slots, if any */
+    public CLUSTLIGHT_BATCH = 0;
+
     /** Position W as varying */
     public POSITIONW_AS_VARYING = false;
 
@@ -1693,11 +1702,11 @@ export class NodeMaterial extends NodeMaterialBase {
                 }
             }
             if (!hasAreaLight) {
-                defines["AREALIGHTUSED"] = false;
+                defines.AREALIGHTUSED = false;
             }
             if (!hasClusteredLight) {
-                defines["CLUSTLIGHT_BATCH"] = false;
-                defines["CLUSTLIGHT_SLICES"] = false;
+                defines.CLUSTLIGHT_BATCH = 0;
+                defines.CLUSTLIGHT_SLICES = 0;
             }
         }
 
