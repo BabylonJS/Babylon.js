@@ -1166,6 +1166,7 @@ export class ParticleSystem extends ThinParticleSystem {
         result.name = name;
         result.customShader = program;
         result._customWrappers = custom;
+        result._copyCustomEffectResolversFrom(this, program != null);
 
         if (clonedTexture) {
             result.particleTexture = clonedTexture;

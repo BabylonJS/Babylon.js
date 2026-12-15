@@ -14,6 +14,7 @@ import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
 import "core/Engines/Extensions/engine.multiview";
 import "core/Layers/effectLayerSceneComponent";
+import "core/Materials/standardMaterial";
 
 function createMultiviewRig(scene: Scene, width = 64, height = 64, freezeProjection = true) {
     const parent = new FreeCamera("rigParent", Vector3.Zero(), scene);
@@ -105,6 +106,10 @@ describe("GlowLayer multiview support", () => {
             hlAttached.addMesh(box, Color3.Red());
             const hlDefault = new HighlightLayer("hlDefault", scene);
             hlDefault.addMesh(box, Color3.Green());
+
+            // HighlightLayer skipped in multiview must NOT block scene readiness (whenReadyAsync / isReady).
+            await expect(scene.whenReadyAsync()).resolves.toBeUndefined();
+            expect(scene.isReady()).toBe(true);
 
             const hlAttachedRenderSpy = vi.spyOn(hlAttached, "render");
             const hlDefaultRenderSpy = vi.spyOn(hlDefault, "render");
@@ -235,6 +240,32 @@ describe("GlowLayer multiview support", () => {
             layer._renderMultiviewMainTexture(parent);
             expect(seenLodCameras).toEqual([customLodCam, customLodCam]);
             expect(layer.mainTexture.cameraForLOD).toBe(customLodCam);
+
+            // Second GlowLayer running after the default framebuffer was rebound (e.g. by an earlier RTT or GlowLayer)
+            // must still snapshot the 1:1 multiview target projection rather than the 2:1 canvas aspect.
+            engine.unBindFramebuffer(output.renderTarget!);
+            expect(engine._currentRenderTarget).toBeNull();
+            const secondLayer = new GlowLayer("glow2", scene);
+            const secondLayerProjections: number[] = [];
+            secondLayer.mainTexture.onBeforeRenderObservable.add(() => {
+                secondLayerProjections.push(scene.getProjectionMatrix().m[0]);
+            });
+            const addObserverSpy = vi.spyOn((secondLayer as any)._thinEffectLayer.objectRenderer.onInitRenderingObservable, "add");
+            const removeObserverSpy = vi.spyOn((secondLayer as any)._thinEffectLayer.objectRenderer.onInitRenderingObservable, "remove");
+
+            secondLayer._renderMultiviewMainTexture(parent);
+            secondLayer._renderMultiviewMainTexture(parent);
+
+            expect(secondLayerProjections.length).toBe(4);
+            for (const m0 of secondLayerProjections) {
+                expect(m0).toBeCloseTo(expectedLeftProj.m[0], 5);
+            }
+            // Persistent observer is registered once across multiple stereo captures and removed only on dispose().
+            expect(addObserverSpy).toHaveBeenCalledTimes(1);
+            expect(removeObserverSpy).not.toHaveBeenCalled();
+
+            secondLayer.dispose();
+            expect(removeObserverSpy).toHaveBeenCalledTimes(1);
         } finally {
             await vi.dynamicImportSettled();
             scene.dispose();

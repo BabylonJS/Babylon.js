@@ -451,20 +451,24 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         return "GPUParticleSystem";
     }
 
-    private _customEffectResolvers: Nullable<{ [blendMode: number]: () => Nullable<Effect> }> = null;
+    private _customEffectResolvers: Nullable<{ [blendMode: number]: (particleSystem: IParticleSystem) => Nullable<Effect> }> = null;
     private _resolvedCustomWrappers: Nullable<{ [blendMode: number]: Map<Effect, DrawWrapper> }> = null;
 
-    private _clearResolvedCustomWrappers(blendMode?: number): void {
+    private _clearResolvedCustomWrappers(blendMode?: number, disposeActive = false): void {
         if (!this._resolvedCustomWrappers) {
             return;
         }
         if (blendMode !== undefined) {
             const wrappers = this._resolvedCustomWrappers[blendMode];
             if (wrappers) {
+                const activeWrapper = this._customWrappers[blendMode];
                 for (const wrapper of wrappers.values()) {
-                    if (wrapper !== this._customWrappers[blendMode]) {
+                    if (disposeActive || wrapper !== activeWrapper) {
                         wrapper.drawContext?.dispose();
                     }
+                }
+                if (disposeActive && activeWrapper && activeWrapper.effect && wrappers.get(activeWrapper.effect) === activeWrapper) {
+                    this._customWrappers[blendMode] = null;
                 }
                 delete this._resolvedCustomWrappers[blendMode];
             }
@@ -476,13 +480,30 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             if (!wrappers) {
                 continue;
             }
+            const activeWrapper = this._customWrappers[slot];
             for (const wrapper of wrappers.values()) {
-                if (wrapper !== this._customWrappers[slot]) {
+                if (disposeActive || wrapper !== activeWrapper) {
                     wrapper.drawContext?.dispose();
                 }
             }
+            if (disposeActive && activeWrapper && activeWrapper.effect && wrappers.get(activeWrapper.effect) === activeWrapper) {
+                this._customWrappers[slot] = null;
+            }
         }
         this._resolvedCustomWrappers = null;
+    }
+
+    /**
+     * Evicts cached resolved DrawWrappers for a blend mode when a NodeMaterial rebuild invalidates its effects.
+     * @internal
+     */
+    public _invalidateResolvedCustomWrappers(blendMode: number): void {
+        const previousActive = this._customWrappers[blendMode];
+        this._clearResolvedCustomWrappers(blendMode, true);
+        if (previousActive && this._customWrappers[blendMode] === previousActive) {
+            previousActive.drawContext?.dispose();
+            this._customWrappers[blendMode] = null;
+        }
     }
 
     /**
@@ -494,10 +515,6 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         return this._customWrappers[blendMode]?.effect ?? this._customWrappers[0]!.effect;
     }
 
-    private _getCustomDrawWrapper(blendMode: number = 0): Nullable<DrawWrapper> {
-        return this._customWrappers[blendMode] ?? this._customWrappers[0];
-    }
-
     /**
      * Sets the custom effect used to render the particles
      * @param effect The effect to set
@@ -507,7 +524,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         if (this._customEffectResolvers) {
             delete this._customEffectResolvers[blendMode];
         }
-        this._clearResolvedCustomWrappers(blendMode);
+        this._clearResolvedCustomWrappers(blendMode, true);
         this._customWrappers[blendMode] = new DrawWrapper(this._engine);
         this._customWrappers[blendMode].effect = effect;
     }
@@ -516,7 +533,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * Registers a pre-bind custom effect resolver (used by NodeMaterial) so variant selection runs before readiness and draw.
      * @internal
      */
-    public _setCustomEffectResolver(blendMode: number, resolver: Nullable<() => Nullable<Effect>>): void {
+    public _setCustomEffectResolver(blendMode: number, resolver: Nullable<(particleSystem: IParticleSystem) => Nullable<Effect>>): void {
         if (!resolver) {
             if (this._customEffectResolvers) {
                 delete this._customEffectResolvers[blendMode];
@@ -524,10 +541,40 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             this._clearResolvedCustomWrappers(blendMode);
             return;
         }
+        this._clearResolvedCustomWrappers(blendMode);
         if (!this._customEffectResolvers) {
             this._customEffectResolvers = {};
         }
         this._customEffectResolvers[blendMode] = resolver;
+    }
+
+    private _resolveCustomEffectWrapper(targetSlot: number, resolver: (particleSystem: IParticleSystem) => Nullable<Effect>): Nullable<DrawWrapper> {
+        const resolvedEffect = resolver(this);
+        if (!resolvedEffect) {
+            return null;
+        }
+        const existingWrapper = this._customWrappers[targetSlot];
+        if (existingWrapper && existingWrapper.effect === resolvedEffect) {
+            return existingWrapper;
+        }
+        if (!this._resolvedCustomWrappers) {
+            this._resolvedCustomWrappers = {};
+        }
+        let wrappersForSlot = this._resolvedCustomWrappers[targetSlot];
+        if (!wrappersForSlot) {
+            wrappersForSlot = this._resolvedCustomWrappers[targetSlot] = new Map<Effect, DrawWrapper>();
+            if (existingWrapper?.effect) {
+                wrappersForSlot.set(existingWrapper.effect, existingWrapper);
+            }
+        }
+        let resolvedWrapper = wrappersForSlot.get(resolvedEffect);
+        if (!resolvedWrapper) {
+            resolvedWrapper = new DrawWrapper(this._engine);
+            resolvedWrapper.effect = resolvedEffect;
+            wrappersForSlot.set(resolvedEffect, resolvedWrapper);
+        }
+        this._customWrappers[targetSlot] = resolvedWrapper;
+        return resolvedWrapper;
     }
 
     private _isMultiviewTarget(): boolean {
@@ -1674,40 +1721,31 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @internal
      */
     public _getWrapper(blendMode: number): DrawWrapper {
-        const customResolver = this._customEffectResolvers?.[blendMode] ?? this._customEffectResolvers?.[0];
-        if (customResolver) {
-            const resolvedEffect = customResolver();
-            if (resolvedEffect) {
-                const targetSlot = this._customEffectResolvers?.[blendMode] ? blendMode : 0;
-                const existingWrapper = this._customWrappers[targetSlot];
-                if (existingWrapper && existingWrapper.effect === resolvedEffect) {
-                    return existingWrapper;
-                }
-                if (!this._resolvedCustomWrappers) {
-                    this._resolvedCustomWrappers = {};
-                }
-                let wrappersForSlot = this._resolvedCustomWrappers[targetSlot];
-                if (!wrappersForSlot) {
-                    wrappersForSlot = this._resolvedCustomWrappers[targetSlot] = new Map<Effect, DrawWrapper>();
-                    if (existingWrapper?.effect) {
-                        wrappersForSlot.set(existingWrapper.effect, existingWrapper);
-                    }
-                }
-                let resolvedWrapper = wrappersForSlot.get(resolvedEffect);
-                if (!resolvedWrapper) {
-                    resolvedWrapper = new DrawWrapper(this._engine);
-                    resolvedWrapper.effect = resolvedEffect;
-                    wrappersForSlot.set(resolvedEffect, resolvedWrapper);
-                }
-                this._customWrappers[targetSlot] = resolvedWrapper;
+        const slotResolver = this._customEffectResolvers?.[blendMode];
+        if (slotResolver) {
+            const resolvedWrapper = this._resolveCustomEffectWrapper(blendMode, slotResolver);
+            if (resolvedWrapper) {
                 return resolvedWrapper;
             }
         }
 
-        const customWrapper = this._getCustomDrawWrapper(blendMode);
-
-        if (customWrapper?.effect) {
-            return customWrapper;
+        const explicitSlotWrapper = this._customWrappers[blendMode];
+        if (explicitSlotWrapper != null) {
+            if (explicitSlotWrapper.effect) {
+                return explicitSlotWrapper;
+            }
+        } else if (blendMode !== 0) {
+            const defaultResolver = this._customEffectResolvers?.[0];
+            if (defaultResolver) {
+                const resolvedWrapper = this._resolveCustomEffectWrapper(0, defaultResolver);
+                if (resolvedWrapper) {
+                    return resolvedWrapper;
+                }
+            }
+            const defaultWrapper = this._customWrappers[0];
+            if (defaultWrapper?.effect) {
+                return defaultWrapper;
+            }
         }
 
         const defines: Array<string> = [];
@@ -2757,6 +2795,21 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         for (const blendMode in this._customWrappers) {
             this._customWrappers[blendMode]?._recreateDrawContext(this._engine);
         }
+        if (this._resolvedCustomWrappers) {
+            for (const key in this._resolvedCustomWrappers) {
+                const slot = Number(key);
+                const wrappers = this._resolvedCustomWrappers[slot];
+                if (!wrappers) {
+                    continue;
+                }
+                const activeWrapper = this._customWrappers[slot];
+                for (const wrapper of wrappers.values()) {
+                    if (wrapper !== activeWrapper) {
+                        wrapper._recreateDrawContext(this._engine);
+                    }
+                }
+            }
+        }
 
         checkUpdateEffect();
     }
@@ -2928,6 +2981,22 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         result.name = name;
         result.customShader = program;
         result._customWrappers = custom;
+        if (this._customEffectResolvers) {
+            const copied = { ...this._customEffectResolvers };
+            if (program != null) {
+                delete copied[0];
+            }
+            result._customEffectResolvers = copied;
+            for (const key in copied) {
+                const slot = Number(key);
+                const sourceWrapper = result._customWrappers[slot];
+                if (sourceWrapper) {
+                    const cloneWrapper = new DrawWrapper(this._engine);
+                    cloneWrapper.effect = sourceWrapper.effect;
+                    result._customWrappers[slot] = cloneWrapper;
+                }
+            }
+        }
 
         if (clonedTexture) {
             result.particleTexture = clonedTexture;

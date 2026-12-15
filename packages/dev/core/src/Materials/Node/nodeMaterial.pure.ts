@@ -1460,54 +1460,74 @@ export class NodeMaterial extends NodeMaterialBase {
         onError?: (effect: Effect, errors: string) => void
     ) {
         let tempName = this.name + this._buildId + "_" + blendMode;
+        let registeredBuildId = this._buildId;
 
-        const defines = new NodeMaterialDefines();
-
-        let buildId = this._buildId;
-        const particleSystemDefines: Array<string> = [];
-        let lastJoin = "";
-        let lastNodeDefinesStr = "";
-        let lastResolved: Nullable<Effect> = null;
-        const effectsByKey = new Map<string, Effect>();
+        type ParticleResolverState = {
+            defines: NodeMaterialDefines;
+            particleSystemDefines: Array<string>;
+            buildId: number;
+            lastJoin: string;
+            lastNodeDefinesStr: string;
+            lastResolved: Nullable<Effect>;
+            effectsByKey: Map<string, Effect>;
+        };
+        const stateBySystem = new WeakMap<IParticleSystem, ParticleResolverState>();
 
         const resolverTarget = particleSystem as {
-            _setCustomEffectResolver?: (blendMode: number, resolver: Nullable<() => Nullable<Effect>>) => void;
+            _setCustomEffectResolver?: (blendMode: number, resolver: Nullable<(targetSystem: IParticleSystem) => Nullable<Effect>>) => void;
         };
         const hasPreBindResolver = typeof resolverTarget._setCustomEffectResolver === "function";
 
-        const resolveEffect = (): Nullable<Effect> => {
-            if (buildId !== this._buildId) {
+        const resolveEffect = (targetSystem: IParticleSystem): Nullable<Effect> => {
+            if (registeredBuildId !== this._buildId) {
                 delete Effect.ShadersStore[tempName + "PixelShader"];
                 tempName = this.name + this._buildId + "_" + blendMode;
-                defines.markAllAsDirty();
-                effectsByKey.clear();
-                lastResolved = null;
-                lastNodeDefinesStr = "";
-                lastJoin = "";
-                buildId = this._buildId;
+                registeredBuildId = this._buildId;
             }
 
-            particleSystemDefines.length = 0;
-            particleSystem.fillDefines(particleSystemDefines, blendMode, false);
-            const currentJoin = particleSystemDefines.join("\n");
+            let state = stateBySystem.get(targetSystem);
+            if (!state) {
+                state = {
+                    defines: new NodeMaterialDefines(),
+                    particleSystemDefines: [],
+                    buildId: this._buildId,
+                    lastJoin: "",
+                    lastNodeDefinesStr: "",
+                    lastResolved: null,
+                    effectsByKey: new Map<string, Effect>(),
+                };
+                stateBySystem.set(targetSystem, state);
+            } else if (state.buildId !== this._buildId) {
+                state.defines.markAllAsDirty();
+                state.effectsByKey.clear();
+                state.lastResolved = null;
+                state.lastNodeDefinesStr = "";
+                state.lastJoin = "";
+                state.buildId = this._buildId;
+                (targetSystem as { _invalidateResolvedCustomWrappers?: (blendMode: number) => void })._invalidateResolvedCustomWrappers?.(blendMode);
+            }
 
-            const particleDefinesChanged = currentJoin !== lastJoin;
+            state.particleSystemDefines.length = 0;
+            targetSystem.fillDefines(state.particleSystemDefines, blendMode, false);
+            const currentJoin = state.particleSystemDefines.join("\n");
+
+            const particleDefinesChanged = currentJoin !== state.lastJoin;
             if (particleDefinesChanged) {
-                defines.markAllAsDirty();
-                lastJoin = currentJoin;
+                state.defines.markAllAsDirty();
+                state.lastJoin = currentJoin;
             }
 
-            const result = this._processDefines(defines);
-            if (!result && !particleDefinesChanged && lastResolved) {
-                return lastResolved;
+            const result = this._processDefines(state.defines);
+            if (!result && !particleDefinesChanged && state.lastResolved) {
+                return state.lastResolved;
             }
 
-            if (result || !lastNodeDefinesStr) {
-                lastNodeDefinesStr = defines.toString();
+            if (result || !state.lastNodeDefinesStr) {
+                state.lastNodeDefinesStr = state.defines.toString();
             }
 
-            const cacheKey = `${lastNodeDefinesStr}\n---\n${currentJoin}`;
-            let resolved = effectsByKey.get(cacheKey);
+            const cacheKey = `${state.lastNodeDefinesStr}\n---\n${currentJoin}`;
+            let resolved = state.effectsByKey.get(cacheKey);
             if (!resolved) {
                 Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, undefined, this.shaderLanguage);
 
@@ -1517,30 +1537,30 @@ export class NodeMaterial extends NodeMaterialBase {
                         tempName,
                         this._fragmentCompilationState.uniforms,
                         this._fragmentCompilationState.samplers,
-                        lastNodeDefinesStr + "\n" + currentJoin,
+                        state.lastNodeDefinesStr + "\n" + currentJoin,
                         result?.fallbacks,
                         onCompiled,
                         onError,
-                        particleSystem,
+                        targetSystem,
                         this.shaderLanguage
                     );
                 resolved.onBindObservable.add((boundEffect) => {
                     this._checkInternals(boundEffect);
                     if (!hasPreBindResolver) {
-                        const updated = resolveEffect();
+                        const updated = resolveEffect(targetSystem);
                         if (updated && updated !== boundEffect) {
-                            particleSystem.setCustomEffect(updated, blendMode);
+                            targetSystem.setCustomEffect(updated, blendMode);
                         }
                     }
                 });
-                effectsByKey.set(cacheKey, resolved);
+                state.effectsByKey.set(cacheKey, resolved);
             }
 
-            lastResolved = resolved;
+            state.lastResolved = resolved;
             return resolved;
         };
 
-        const initialEffect = resolveEffect();
+        const initialEffect = resolveEffect(particleSystem);
         particleSystem.setCustomEffect(initialEffect, blendMode);
 
         if (hasPreBindResolver) {

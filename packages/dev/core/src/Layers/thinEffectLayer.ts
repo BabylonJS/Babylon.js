@@ -802,11 +802,7 @@ export class ThinEffectLayer {
         }
 
         const numDraws = this._numInternalDraws();
-        const targetMultiview = this._isCurrentTargetMultiview();
-        if (targetMultiview && !this._supportsMultiviewCompose()) {
-            return false;
-        }
-        const useMultiview = targetMultiview && this._supportsMultiviewCompose();
+        const useMultiview = this._isMultiviewCompose();
         this._mergeDrawWrapper = useMultiview ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {

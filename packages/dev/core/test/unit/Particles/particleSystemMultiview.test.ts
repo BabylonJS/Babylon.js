@@ -14,6 +14,7 @@ import { ParticleSystem } from "core/Particles/particleSystem";
 import { ThinParticleSystem } from "core/Particles/thinParticleSystem";
 import { Scene } from "core/scene";
 import "core/Particles/particleSystemComponent";
+import "core/Particles/webgl2ParticleSystem";
 
 const sourceDir = join(fileURLToPath(new URL(".", import.meta.url)), "../../../src");
 
@@ -22,6 +23,9 @@ describe("ParticleSystem and GPUParticleSystem multiview support", () => {
         const engine = new NullEngine({ enableMultiview: true });
         const scene = new Scene(engine);
         try {
+            vi.spyOn(engine, "recordVertexArrayObject").mockReturnValue({} as any);
+            vi.spyOn(engine, "releaseVertexArrayObject").mockImplementation(() => {});
+            vi.spyOn(engine, "bindArrayBuffer").mockImplementation(() => {});
             const xrCamera = new FreeCamera("xrRig", Vector3.Zero(), scene);
             xrCamera.cameraRigMode = Camera.RIG_MODE_CUSTOM;
             const multiviewOutput = new MultiviewRenderTarget(scene, { width: 64, height: 64 });
@@ -79,6 +83,9 @@ describe("ParticleSystem and GPUParticleSystem multiview support", () => {
         const engine = new NullEngine({ enableMultiview: true });
         const scene = new Scene(engine);
         try {
+            vi.spyOn(engine, "recordVertexArrayObject").mockReturnValue({} as any);
+            vi.spyOn(engine, "releaseVertexArrayObject").mockImplementation(() => {});
+            vi.spyOn(engine, "bindArrayBuffer").mockImplementation(() => {});
             const xrCamera = new FreeCamera("xrRig", Vector3.Zero(), scene);
             const multiviewOutput = new MultiviewRenderTarget(scene, { width: 64, height: 64 });
             xrCamera.outputRenderTarget = multiviewOutput;
@@ -127,6 +134,108 @@ describe("ParticleSystem and GPUParticleSystem multiview support", () => {
             // Explicit setCustomEffect clears the resolver.
             ps.setCustomEffect(null, ParticleSystem.BLENDMODE_ONEONE);
             expect((ps as any)._customEffectResolvers?.[ParticleSystem.BLENDMODE_ONEONE]).toBeUndefined();
+        } finally {
+            await vi.dynamicImportSettled();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("preserves blend-specific setCustomEffect precedence, cloning, NodeMaterial rebuild eviction, and rebuild() drawContext recreation for CPU and GPU particles", async () => {
+        const engine = new NullEngine({ enableMultiview: true });
+        const scene = new Scene(engine);
+        try {
+            vi.spyOn(engine, "recordVertexArrayObject").mockReturnValue({} as any);
+            vi.spyOn(engine, "releaseVertexArrayObject").mockImplementation(() => {});
+            vi.spyOn(engine, "bindArrayBuffer").mockImplementation(() => {});
+            const xrCamera = new FreeCamera("xrRig", Vector3.Zero(), scene);
+            const multiviewOutput = new MultiviewRenderTarget(scene, { width: 64, height: 64 });
+            xrCamera.outputRenderTarget = null;
+            scene.activeCamera = xrCamera;
+
+            const nodeMaterial = new NodeMaterial("particleNodeMat2", scene);
+            nodeMaterial.setToDefaultParticle();
+            nodeMaterial.build(false);
+            if (nodeMaterial.buildIsInProgress) {
+                await new Promise<void>((resolve) => nodeMaterial.onBuildObservable.addOnce(() => resolve()));
+            }
+
+            const systems = [
+                { label: "CPU", system: new ParticleSystem("cpuPs", 16, scene) },
+                { label: "GPU", system: new GPUParticleSystem("gpuPs", { capacity: 16 }, scene) },
+            ];
+
+            for (const { system } of systems) {
+                // Install NodeMaterial resolvers in mono (installs ONEONE = 0 and MULTIPLY = 2).
+                xrCamera.outputRenderTarget = null;
+                nodeMaterial.createEffectForParticles(system);
+
+                // 1. Blend-specific setCustomEffect(custom, BLENDMODE_STANDARD) takes precedence over slot-0 resolver.
+                const explicitStdEffect = engine.createEffectForParticles("particles", [], [], "#define CUSTOM_STD", undefined, undefined, undefined, system);
+                system.setCustomEffect(explicitStdEffect, ParticleSystem.BLENDMODE_STANDARD);
+                const stdWrapper = (system as any)._getWrapper(ParticleSystem.BLENDMODE_STANDARD);
+                expect(stdWrapper.effect).toBe(explicitStdEffect);
+
+                // Un-overridden blend mode (BLENDMODE_ADD = 3) still falls back to slot-0 resolver.
+                const addWrapper = (system as any)._getWrapper(ParticleSystem.BLENDMODE_ADD);
+                expect(addWrapper.effect.name.fragmentElement).toContain("particleNodeMat2");
+
+                // Explicitly clearing BLENDMODE_STANDARD with setCustomEffect(null, STANDARD) falls back to built-in shader (not slot 0).
+                system.setCustomEffect(null, ParticleSystem.BLENDMODE_STANDARD);
+                const builtinStdWrapper = (system as any)._getWrapper(ParticleSystem.BLENDMODE_STANDARD);
+                const builtinName = String(builtinStdWrapper.effect.name?.fragmentElement ?? builtinStdWrapper.effect.name);
+                expect(builtinName).not.toContain("particleNodeMat2");
+
+                // 2. Clone created in mono switches cleanly to MULTIVIEW when rendered on a multiview target.
+                const cloned = system.clone(`${system.name}_clone`, Vector3.Zero());
+                xrCamera.outputRenderTarget = multiviewOutput;
+                engine.bindMultiviewFramebuffer(multiviewOutput.renderTarget!);
+
+                const origMvWrapper = (system as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+                const cloneMvWrapper = (cloned as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+                expect(origMvWrapper.effect.defines).toContain("#define MULTIVIEW");
+                expect(cloneMvWrapper.effect.defines).toContain("#define MULTIVIEW");
+                expect(cloneMvWrapper).not.toBe(origMvWrapper);
+
+                // Cache both mono and multiview variants on original, then switch back to mono so multiview is inactive.
+                engine.unBindFramebuffer(multiviewOutput.renderTarget!);
+                xrCamera.outputRenderTarget = null;
+                const origMonoWrapper = (system as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+                expect(origMonoWrapper.effect.defines).not.toContain("#define MULTIVIEW");
+                expect((system as any)._resolvedCustomWrappers[ParticleSystem.BLENDMODE_ONEONE].size).toBe(2);
+
+                // 3. rebuild() recreates drawContext for BOTH active (mono) and inactive (multiview) cached wrappers.
+                const activeRecreateSpy = vi.spyOn(origMonoWrapper, "_recreateDrawContext");
+                const inactiveRecreateSpy = vi.spyOn(origMvWrapper, "_recreateDrawContext");
+                system.rebuild();
+                expect(activeRecreateSpy).toHaveBeenCalledTimes(1);
+                expect(inactiveRecreateSpy).toHaveBeenCalledTimes(1);
+
+                // 4. Rebuilding NodeMaterial in place evicts stale resolved wrappers from BOTH original and clone.
+                const oldEffect = origMonoWrapper.effect;
+                const oldCloneEffect = cloneMvWrapper.effect;
+                nodeMaterial.build(false);
+                if (nodeMaterial.buildIsInProgress) {
+                    await new Promise<void>((resolve) => nodeMaterial.onBuildObservable.addOnce(() => resolve()));
+                }
+
+                const rebuiltOrigWrapper = (system as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+                expect(rebuiltOrigWrapper.effect).not.toBe(oldEffect);
+                const origCacheAfterRebuild: Map<unknown, unknown> | undefined = (system as any)._resolvedCustomWrappers?.[ParticleSystem.BLENDMODE_ONEONE];
+                expect(origCacheAfterRebuild?.has(oldEffect)).toBeFalsy();
+                expect(origCacheAfterRebuild?.has(origMvWrapper.effect)).toBeFalsy();
+
+                xrCamera.outputRenderTarget = multiviewOutput;
+                engine.bindMultiviewFramebuffer(multiviewOutput.renderTarget!);
+                const rebuiltCloneWrapper = (cloned as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+                expect(rebuiltCloneWrapper.effect).not.toBe(oldCloneEffect);
+                expect(rebuiltCloneWrapper.effect.defines).toContain("#define MULTIVIEW");
+                const cloneCacheAfterRebuild: Map<unknown, unknown> | undefined = (cloned as any)._resolvedCustomWrappers?.[ParticleSystem.BLENDMODE_ONEONE];
+                expect(cloneCacheAfterRebuild?.has(oldCloneEffect)).toBeFalsy();
+                engine.unBindFramebuffer(multiviewOutput.renderTarget!);
+
+                cloned.dispose();
+            }
         } finally {
             await vi.dynamicImportSettled();
             scene.dispose();
