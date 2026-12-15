@@ -425,7 +425,9 @@ export class PrePassRenderer {
                 this._onTextureRender(prePassRenderTarget, this._plan);
             }
         } else if (camera) {
-            this._engine.currentRenderPassId = this._scene._getCameraRenderPassId(camera);
+            this._engine.currentRenderPassId = this._scene._getColorRenderPassId
+                ? this._scene._getColorRenderPassId(camera)
+                : this._scene._getCameraRenderPassId(camera);
             // (the target is selected for the up to date state of the prepass)
             if (this._isDirty) {
                 this._update();
