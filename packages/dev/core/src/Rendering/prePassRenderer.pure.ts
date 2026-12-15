@@ -1414,6 +1414,27 @@ export class PrePassRenderer {
     }
 
     /**
+     * Reports whether the last prepass update was already prepared for the given primary camera and active camera list.
+     * @param camera The primary camera for the scene prepass
+     * @param cameras The active camera list
+     * @returns true if both match the last update
+     * @internal
+     */
+    public _isPreparedFor(camera: Nullable<Camera>, cameras: Nullable<Camera[]>): boolean {
+        return this._cameraForUpdate === camera && this._areCamerasForUpdate(cameras);
+    }
+
+    /**
+     * Gets the inherited RTT camera recorded by the frame's prepass update when still live, else the given fallback.
+     * @param fallback The fallback camera when no live inherited camera is recorded
+     * @returns the inherited camera to preserve during a mid-frame refresh
+     * @internal
+     */
+    public _getInheritedCameraForRefresh(fallback: Nullable<Camera>): Nullable<Camera> {
+        return this._inheritedCameraForUpdate && !this._inheritedCameraForUpdate.isDisposed() ? this._inheritedCameraForUpdate : fallback;
+    }
+
+    /**
      * Checks prepass requirements for a render where a single camera is active, such as a screenshot.
      * @internal
      * @param camera The camera used for the scene prepass and by render targets without a camera of their own

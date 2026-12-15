@@ -7,7 +7,7 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { type ThinEngine } from "core/Engines/thinEngine";
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
-import { Color4 } from "core/Maths/math.color";
+import { Color3, Color4 } from "core/Maths/math.color";
 import { TAARenderingPipeline } from "core/PostProcesses/RenderPipeline/Pipelines/taaRenderingPipeline";
 import { PostProcessRenderPipelineManager } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManager";
 import { RegisterPostProcessRenderPipelineManagerSceneComponent } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.pure";
@@ -15,8 +15,7 @@ import { Logger } from "core/Misc/logger";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { ImageProcessingPostProcess } from "core/PostProcesses/imageProcessingPostProcess";
 import { PostProcess } from "core/PostProcesses/postProcess";
-import { type AbstractMesh } from "core/Meshes/abstractMesh";
-import { type SubMesh } from "core/Meshes/subMesh";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import "core/Meshes/instancedMesh";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -1208,7 +1207,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
 
             // Add a hardware-instanced mesh using per-render-pass instance storage (as on WebGPU) so we verify
             // instance registration and drawing stay on the same pass ID in both modes.
-            const sourceMesh = CreateBox("instancedBox", { size: 1 }, scene) as any;
+            const sourceMesh = CreateBox("instancedBox", { size: 1 }, scene);
             sourceMesh.position.set(0, 0, 3);
             sourceMesh._instanceDataStorage.useMonoDataStorageRenderPass = false;
             const baseMaterial = new StandardMaterial("baseMat", scene);
@@ -1259,25 +1258,26 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
                 }
             });
             const origOverrideBind = overrideMaterial.bindForSubMesh;
-            vi.spyOn(overrideMaterial, "bindForSubMesh").mockImplementation(function (this: StandardMaterial, world: Matrix, mesh: AbstractMesh, subMesh: SubMesh) {
-                if (currentRecord && mesh === sourceMesh) {
+            vi.spyOn(overrideMaterial, "bindForSubMesh").mockImplementation(function (this: StandardMaterial, ...args: Parameters<typeof origOverrideBind>) {
+                if (currentRecord && args[1] === sourceMesh) {
                     currentRecord.boundMaterial = overrideMaterial;
                 }
-                return origOverrideBind.call(this, world, mesh, subMesh);
+                return origOverrideBind.call(this, ...args);
             });
             const origBaseBind = baseMaterial.bindForSubMesh;
-            vi.spyOn(baseMaterial, "bindForSubMesh").mockImplementation(function (this: StandardMaterial, world: Matrix, mesh: AbstractMesh, subMesh: SubMesh) {
-                if (currentRecord && mesh === sourceMesh) {
+            vi.spyOn(baseMaterial, "bindForSubMesh").mockImplementation(function (this: StandardMaterial, ...args: Parameters<typeof origBaseBind>) {
+                if (currentRecord && args[1] === sourceMesh) {
                     currentRecord.boundMaterial = baseMaterial;
                 }
-                return origBaseBind.call(this, world, mesh, subMesh);
+                return origBaseBind.call(this, ...args);
             });
             const origRenderWithInstances = sourceMesh._renderWithInstances;
-            vi.spyOn(sourceMesh, "_renderWithInstances").mockImplementation(function (this: typeof sourceMesh, subMesh: SubMesh, fillMode: number, batch, effect, eng) {
+            vi.spyOn(sourceMesh, "_renderWithInstances").mockImplementation(function (this: typeof sourceMesh, ...args: Parameters<typeof origRenderWithInstances>) {
+                const [subMesh, , batch] = args;
                 if (currentRecord) {
                     currentRecord.renderedInstances += (batch?.visibleInstances?.[subMesh._id]?.length ?? 0) + 1;
                 }
-                return origRenderWithInstances.call(this, subMesh, fillMode, batch, effect, eng);
+                return origRenderWithInstances.call(this, ...args);
             });
 
             scene.onBeforeDrawPhaseObservable.add(() => {
@@ -1341,11 +1341,11 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             // Setting an explicit companion override must take precedence over the inherited base override in getter, draw, and dirtying.
             const companionOverrideMaterial = new StandardMaterial("companionOverrideMat", scene);
             const origCompanionBind = companionOverrideMaterial.bindForSubMesh;
-            vi.spyOn(companionOverrideMaterial, "bindForSubMesh").mockImplementation(function (this: StandardMaterial, world: Matrix, mesh: AbstractMesh, subMesh: SubMesh) {
-                if (currentRecord && mesh === sourceMesh) {
+            vi.spyOn(companionOverrideMaterial, "bindForSubMesh").mockImplementation(function (this: StandardMaterial, ...args: Parameters<typeof origCompanionBind>) {
+                if (currentRecord && args[1] === sourceMesh) {
                     currentRecord.boundMaterial = companionOverrideMaterial;
                 }
-                return origCompanionBind.call(this, world, mesh, subMesh);
+                return origCompanionBind.call(this, ...args);
             });
             sourceMesh.setMaterialForRenderPass(companionPassId, companionOverrideMaterial);
             expect(sourceMesh.getMaterialForRenderPass(companionPassId)).toBe(companionOverrideMaterial);
@@ -1573,6 +1573,185 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             expect(prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE)).not.toBe(-1);
 
             inheritingRtt.dispose();
+        });
+
+        it("refreshes prepass before preparing the head multiview target when a preceding spectator observer enables PBR subsurface scattering in the same frame", async () => {
+            const spectator = new FreeCamera("spectatorFirst", new Vector3(0, 0, -5), scene);
+            const head = createHead();
+            new PassPostProcess("ofHead", 1, head);
+            const eyes = addEyes(head);
+            renderMultiview(head);
+
+            const pbrMat = new PBRMaterial("sssPbrMat", scene);
+            pbrMat.subSurface.scatteringDiffusionProfile = new Color3(1, 0.2, 0.1);
+            pbrMat.subSurface.isScatteringEnabled = true;
+            scene.meshes[0].material = pbrMat;
+
+            // Warm up the SubSurfaceScatteringPostProcess shader once, then disable SSS so prepass is OFF
+            // and head renders into a color-only multiview target in steady frames.
+            scene.activeCameras = [spectator, head];
+            await renderFrames(6);
+            pbrMat.subSurface.isScatteringEnabled = false;
+            scene.prePassRenderer!.markAsDirty();
+            await renderFrames(3);
+            const postProcessing = head._multiviewPostProcessing as any;
+            expect(postProcessing.renderingPrePass).toBe(false);
+            expect(scene.prePass).toBe(false);
+
+            let headBoundAttachmentCount = 0;
+            vi.mocked(engine.bindAttachments).mockImplementation((attachments) => {
+                if (scene.activeCamera === head) {
+                    headBoundAttachmentCount = Math.max(headBoundAttachmentCount, attachments.length);
+                }
+            });
+            const composedDraws: { camera: string; postProcess: string }[] = [];
+            const origApply = PostProcess.prototype.apply;
+            vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {
+                const effect = origApply.call(this);
+                if (effect && scene.activeCamera) {
+                    composedDraws.push({ camera: scene.activeCamera.name, postProcess: this.name });
+                }
+                return effect;
+            });
+
+            // Re-enable PBR subsurface scattering inside spectator's after-camera observer on the SAME frame before head draws.
+            let enabledInSpectatorObserver = false;
+            const afterSpectatorObserver = scene.onAfterCameraRenderObservable.add((cam) => {
+                if (cam === spectator && !enabledInSpectatorObserver) {
+                    enabledInSpectatorObserver = true;
+                    pbrMat.subSurface.isScatteringEnabled = true;
+                    scene.prePassRenderer!.markAsDirty();
+                }
+            });
+
+            scene.render();
+            scene.onAfterCameraRenderObservable.remove(afterSpectatorObserver);
+
+            expect(enabledInSpectatorObserver).toBe(true);
+            const prePassRenderer = scene.prePassRenderer!;
+            expect(prePassRenderer.enabled).toBe(true);
+            expect(postProcessing.renderingPrePass).toBe(true);
+            expect(prePassRenderer.getIndex(Constants.PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE)).not.toBe(-1);
+            expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
+            expect(prePassRenderer.getIndex(Constants.PREPASS_ALBEDO_SQRT_TEXTURE_TYPE)).not.toBe(-1);
+            expect(postProcessing._sceneColors.length).toBe(prePassRenderer.mrtCount);
+            expect(headBoundAttachmentCount).toBeGreaterThan(1);
+
+            // Both eyes must compose subSurfaceScattering and the head's eye pass in that same frame.
+            for (let eye = 0; eye < 2; eye++) {
+                const eyePostProcesses = composedDraws.filter((draw) => draw.camera === eyes[eye].name).map((draw) => draw.postProcess);
+                expect(eyePostProcesses).toEqual(["subSurfaceScattering", "ofHead"]);
+            }
+
+            pbrMat.dispose();
+        });
+
+        it("does not capture multiview compositor resources when a pre-multiview prepass refresh observer disposes the head camera", async () => {
+            const spectator = new FreeCamera("spectatorBeforeDispose", new Vector3(0, 0, -5), scene);
+            // An ImageProcessingPostProcess on the primary camera makes prepass update flip applyByPostProcess and notify onUpdateParameters.
+            new ImageProcessingPostProcess("spectatorDisposeIpp", 1, spectator);
+            const head = createHead();
+            new PassPostProcess("ofHeadDispose", 1, head);
+            addEyes(head);
+            renderMultiview(head);
+
+            const pbrMat = new PBRMaterial("sssDisposePbrMat", scene);
+            pbrMat.subSurface.isScatteringEnabled = false;
+            scene.meshes[0].material = pbrMat;
+            scene.activeCameras = [spectator, head];
+            await renderFrames(3);
+
+            const prepareSpy = vi.spyOn(head._multiviewPostProcessing!, "prepare");
+            let triggered = false;
+            let disposedDuringUpdate = false;
+            const afterSpectatorObserver = scene.onAfterCameraRenderObservable.add((cam) => {
+                if (cam === spectator && !triggered) {
+                    triggered = true;
+                    pbrMat.subSurface.scatteringDiffusionProfile = new Color3(1, 0.2, 0.1);
+                    pbrMat.subSurface.isScatteringEnabled = true;
+                }
+            });
+            const updateObserver = scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+                if (triggered && !disposedDuringUpdate && !head.isDisposed()) {
+                    disposedDuringUpdate = true;
+                    head.dispose();
+                }
+            });
+
+            expect(() => scene.render()).not.toThrow();
+            scene.onAfterCameraRenderObservable.remove(afterSpectatorObserver);
+            scene.imageProcessingConfiguration.onUpdateParameters.remove(updateObserver);
+
+            expect(triggered).toBe(true);
+            expect(disposedDuringUpdate).toBe(true);
+            expect(head.isDisposed()).toBe(true);
+            expect(prepareSpy).not.toHaveBeenCalled();
+
+            pbrMat.dispose();
+        });
+
+        it("avoids per-frame activeCameras array copies in steady split-screen frames and handles in-place edits and nested renders without allocating", async () => {
+            const camA = new FreeCamera("splitA", new Vector3(0, 0, -5), scene);
+            const camB = new FreeCamera("splitB", new Vector3(0, 0, -5), scene);
+            const camC = new FreeCamera("splitC", new Vector3(0, 0, -5), scene);
+            const prePassRenderer = scene.enablePrePassRenderer()!;
+            const passC = new PassPostProcess("passCNormals", 1, camC);
+            passC._prePassEffectConfiguration = {
+                name: "splitNormals",
+                texturesRequired: [Constants.PREPASS_NORMAL_TEXTURE_TYPE],
+                enabled: true,
+            };
+
+            const activeCameras = [camA, camB];
+            scene.activeCameras = activeCameras;
+            await renderFrames(3);
+            expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).toBe(-1);
+
+            const sliceSpy = vi.spyOn(activeCameras, "slice");
+
+            // 1. Steady split-screen frame with NO onAfterRenderTargetsRenderObservable observer: zero snapshot/copy.
+            expect(scene.onAfterRenderTargetsRenderObservable.hasObservers()).toBe(false);
+            scene.render();
+            scene.render();
+            expect(sliceSpy).not.toHaveBeenCalled();
+            expect((scene as any)._postRttCameraSnapshotStack).toHaveLength(0);
+
+            // 2. Steady frames WITH an after-RTT observer: reuses snapshot stack with zero activeCameras.slice() copies.
+            const noopObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {});
+            scene.render();
+            scene.render();
+            expect(sliceSpy).not.toHaveBeenCalled();
+            expect((scene as any)._postRttCameraSnapshotStack).toHaveLength(0);
+            scene.onAfterRenderTargetsRenderObservable.remove(noopObserver);
+
+            // 3. Nested scene.render() + in-place edit of activeCameras[0] inside outer after-RTT observer:
+            //    inner render preserves outer snapshot and outer frame detects the in-place edit without slicing.
+            let nestedRan = false;
+            let outerEditRan = false;
+            let normalIndexWhenCDrew = -1;
+            const nestedObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {
+                if (!nestedRan && !scene._intermediateRendering) {
+                    nestedRan = true;
+                    scene.render();
+                    outerEditRan = true;
+                    activeCameras[0] = camC;
+                }
+            });
+            const drawObserver = scene.onBeforeDrawPhaseObservable.add(() => {
+                if (outerEditRan && scene.activeCamera === camC) {
+                    normalIndexWhenCDrew = prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE);
+                }
+            });
+
+            scene.render();
+            scene.onAfterRenderTargetsRenderObservable.remove(nestedObserver);
+            scene.onBeforeDrawPhaseObservable.remove(drawObserver);
+
+            expect(nestedRan).toBe(true);
+            expect(outerEditRan).toBe(true);
+            expect(sliceSpy).not.toHaveBeenCalled();
+            expect(normalIndexWhenCDrew).not.toBe(-1);
+            expect((scene as any)._postRttCameraSnapshotStack).toHaveLength(0);
         });
     });
 });

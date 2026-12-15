@@ -1986,6 +1986,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      */
     public readonly _eyeTargetTextures: RenderTargetTexture[] = [];
     private _materialsRenderTargets = new SmartArrayNoDuplicate<RenderTargetTexture>(256);
+    /** Flat reusable stack for snapshotting activeCameras around onAfterRenderTargetsRenderObservable without per-frame allocation (safe for nested renders). */
+    private readonly _postRttCameraSnapshotStack: Camera[] = [];
     /** @internal */
     public _activeParticleSystems = new SmartArray<IParticleSystem>(256);
     private _activeSkeletons = new SmartArrayNoDuplicate<Skeleton>(32);
@@ -5567,6 +5569,21 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.resetCachedMaterial();
         this._renderId++;
 
+        // If a previous camera's observer invalidated or changed prepass requirements between camera draws,
+        // refresh the prepass and revalidate this camera before capturing multiview compositor resources.
+        if (camera._renderingMultiview && this.prePassRenderer) {
+            this._refreshPrePassBeforeMultiview(camera);
+            if (!this._isCameraInScene(camera) || camera._skipRendering) {
+                return;
+            }
+            this._activeCamera = camera;
+            engine.setViewport(camera.viewport);
+            this._checkCameraRenderTarget(camera);
+            if (camera._multiviewPostProcessing && !camera._renderingMultiview) {
+                camera._multiviewPostProcessing.dispose();
+            }
+        }
+
         // A camera rendering both eyes at once (multiview) renders them into a target of its own when they have post-processes, which then
         // run for each eye
         const multiviewPostProcessing = camera._renderingMultiview ? (this._prepareMultiviewPostProcessing?.(camera) ?? null) : null;
@@ -5858,6 +5875,21 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     private _isCameraInScene(camera: Nullable<Camera>): camera is Camera {
         return !!camera && !camera.isDisposed() && this.cameras.indexOf(camera) !== -1;
+    }
+
+    private _refreshPrePassBeforeMultiview(camera: Camera): void {
+        for (let check = 0; check < 4; check++) {
+            const prePass = this.prePassRenderer;
+            if (!prePass || !this._isCameraInScene(camera) || camera._skipRendering || !camera._renderingMultiview) {
+                return;
+            }
+            const firstCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+            if (!prePass._hasPendingFrameUpdate && prePass._isPreparedFor(firstCamera, this.activeCameras)) {
+                return;
+            }
+            const inheritedCamera = prePass._getInheritedCameraForRefresh(this._activeCamera || firstCamera);
+            prePass._updateForFrame(firstCamera, inheritedCamera);
+        }
     }
 
     private _processSubCameras(camera: Camera, bindFrameBuffer = true): void {
@@ -6415,30 +6447,51 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(drawCamera, false);
             }
+            const hasAfterRttObservers = this.onAfterRenderTargetsRenderObservable.hasObservers();
             const prePassBeforeAfterRtt = this.prePassRenderer;
-            const camerasBeforeAfterRtt = this.activeCameras?.length ? this.activeCameras.slice() : null;
-            this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
+            const snapshotStack = this._postRttCameraSnapshotStack;
+            const snapshotStart = snapshotStack.length;
+            let snapshotLength = 0;
+            if (drawsCameras && hasAfterRttObservers && this.activeCameras?.length) {
+                const activeCameras = this.activeCameras;
+                snapshotLength = activeCameras.length;
+                for (let i = 0; i < snapshotLength; i++) {
+                    snapshotStack.push(activeCameras[i]);
+                }
+            }
+            let activeCamerasChanged = false;
+            try {
+                this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
-            // Revalidate camera selection and prepass setup before drawing if onAfterRenderTargetsRenderObservable
-            // switched cameras or invalidated the prepass, keeping the original RTT inherited camera (`defaultCamera`).
-            if (drawsCameras) {
-                const postRttCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
-                const postRttCameras = this.activeCameras?.length ? this.activeCameras : null;
-                let activeCamerasChanged = (postRttCameras?.length ?? 0) !== (camerasBeforeAfterRtt?.length ?? 0);
-                if (!activeCamerasChanged && postRttCameras && camerasBeforeAfterRtt) {
-                    for (let i = 0; i < postRttCameras.length; i++) {
-                        if (postRttCameras[i] !== camerasBeforeAfterRtt[i]) {
-                            activeCamerasChanged = true;
-                            break;
+                if (drawsCameras && hasAfterRttObservers) {
+                    const postRttCameras = this.activeCameras?.length ? this.activeCameras : null;
+                    const postRttLength = postRttCameras?.length ?? 0;
+                    activeCamerasChanged = postRttLength !== snapshotLength;
+                    if (!activeCamerasChanged && postRttCameras) {
+                        for (let i = 0; i < snapshotLength; i++) {
+                            if (postRttCameras[i] !== snapshotStack[snapshotStart + i]) {
+                                activeCamerasChanged = true;
+                                break;
+                            }
                         }
                     }
                 }
+            } finally {
+                snapshotStack.length = snapshotStart;
+            }
+
+            // Revalidate camera selection and prepass setup before drawing if onAfterRenderTargetsRenderObservable
+            // switched cameras or invalidated the prepass, keeping the original RTT inherited camera (`defaultCamera`).
+            if (drawsCameras && hasAfterRttObservers) {
+                const postRttCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
                 const needsPostRttRecheck =
                     postRttCamera !== drawCamera || activeCamerasChanged || this.prePassRenderer !== prePassBeforeAfterRtt || !!this.prePassRenderer?._hasPendingFrameUpdate;
                 if (needsPostRttRecheck) {
                     const boundCamera = drawCamera;
                     const boundPrePass = this.prePass;
-                    deferredCameraSelection = null;
+                    if (postRttCamera !== drawCamera || activeCamerasChanged) {
+                        deferredCameraSelection = null;
+                    }
                     drawCamera = postRttCamera;
                     this._activeCamera = drawCamera;
                     if (drawCamera !== boundCamera) {
@@ -6467,6 +6520,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                                 preparedCameraList: this.activeCameras ? this.activeCameras.slice() : [],
                             };
                             break;
+                        }
+                        if (selectedCamera !== drawCamera) {
+                            deferredCameraSelection = null;
                         }
                         drawCamera = selectedCamera;
                         this._activeCamera = drawCamera;
@@ -6666,6 +6722,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._softwareSkinnedMeshes.dispose();
         this._renderTargets.dispose();
         this._materialsRenderTargets.dispose();
+        this._postRttCameraSnapshotStack.length = 0;
         this._registeredForLateAnimationBindings.dispose();
         this._animationWrites.length = 0;
         this._animationWriteCount = 0;
