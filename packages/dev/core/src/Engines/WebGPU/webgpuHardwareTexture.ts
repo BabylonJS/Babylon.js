@@ -51,6 +51,11 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
         return this._webgpuMSAATexture[index];
     }
 
+    /** @internal */
+    public _hasMSAATexture(texture: GPUTexture, index = 0): boolean {
+        return this._webgpuMSAATexture[index] === texture;
+    }
+
     public releaseMSAATextures(): void {
         for (const texture of this._webgpuMSAATexture) {
             if (texture) {

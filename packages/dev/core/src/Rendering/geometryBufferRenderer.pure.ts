@@ -41,6 +41,8 @@ import {
     type GeometryRenderingObjectIdProvider,
 } from "../Materials/materialHelper.geometryrendering";
 
+const TempDimensions = { width: 0, height: 0 };
+
 /** @internal */
 interface ISavedTransformationMatrix {
     world: Matrix;
@@ -1901,18 +1903,19 @@ export class GeometryBufferRenderer {
             return;
         }
 
-        const dimensions = this._getRenderTargetDimensions();
-        if (this._multiRenderTarget.getRenderWidth() !== dimensions.width || this._multiRenderTarget.getRenderHeight() !== dimensions.height) {
-            this._multiRenderTarget.resize(dimensions);
+        this._getRenderTargetDimensions(TempDimensions);
+        const width = TempDimensions.width;
+        const height = TempDimensions.height;
+        if (this._multiRenderTarget.getRenderWidth() !== width || this._multiRenderTarget.getRenderHeight() !== height) {
+            this._multiRenderTarget.resize({ width, height });
         }
     }
 
-    private _getRenderTargetDimensions(): { width: number; height: number } {
+    private _getRenderTargetDimensions(result: { width: number; height: number } = { width: 0, height: 0 }): { width: number; height: number } {
         if (typeof this._ratioOrDimensions === "object") {
-            return {
-                width: Math.max(1, Math.floor(this._ratioOrDimensions.width)),
-                height: Math.max(1, Math.floor(this._ratioOrDimensions.height)),
-            };
+            result.width = Math.max(1, Math.floor(this._ratioOrDimensions.width));
+            result.height = Math.max(1, Math.floor(this._ratioOrDimensions.height));
+            return result;
         }
 
         const engine = this._scene.getEngine();
@@ -1920,10 +1923,9 @@ export class GeometryBufferRenderer {
         const outputTarget = activeCamera?.outputRenderTarget ?? activeCamera?.rigCameras?.[0]?.outputRenderTarget;
         const baseWidth = outputTarget ? outputTarget.getRenderWidth() : engine.getRenderWidth(true);
         const baseHeight = outputTarget ? outputTarget.getRenderHeight() : engine.getRenderHeight(true);
-        return {
-            width: Math.max(1, Math.floor(baseWidth * this._ratioOrDimensions)),
-            height: Math.max(1, Math.floor(baseHeight * this._ratioOrDimensions)),
-        };
+        result.width = Math.max(1, Math.floor(baseWidth * this._ratioOrDimensions));
+        result.height = Math.max(1, Math.floor(baseHeight * this._ratioOrDimensions));
+        return result;
     }
 
     // Copies the bones transformation matrices into the target array and returns the target's reference

@@ -421,8 +421,20 @@ describe("GeometryBufferRenderer sizing", () => {
             expect(bindSpy.mock.lastCall![0]).toMatchObject({ width: 38, height: 38 });
 
             // Steady-state render back on canvas does not rebuild.
+            const getDimensionsSpy = vi.spyOn(renderer as any, "_getRenderTargetDimensions");
+            gBuffer.render();
             gBuffer.render();
             expect(resizeSpy).toHaveBeenCalledTimes(2);
+            expect(getDimensionsSpy).toHaveBeenCalledTimes(2);
+            // Both unchanged-size checks reuse the same scratch dimensions object without allocating a new one.
+            expect(getDimensionsSpy.mock.calls[0][0]).toBeDefined();
+            expect(getDimensionsSpy.mock.calls[0][0]).toBe(getDimensionsSpy.mock.calls[1][0]);
+            expect(getDimensionsSpy.mock.results[0].value).toBe(getDimensionsSpy.mock.calls[0][0]);
+            expect(getDimensionsSpy.mock.results[1].value).toBe(getDimensionsSpy.mock.calls[0][0]);
+            // Resize calls received distinct owned size objects (never aliasing the scratch object).
+            expect(resizeSpy.mock.calls[0][0]).not.toBe(getDimensionsSpy.mock.calls[0][0]);
+            expect(resizeSpy.mock.calls[1][0]).not.toBe(getDimensionsSpy.mock.calls[0][0]);
+            expect(resizeSpy.mock.calls[0][0]).not.toBe(resizeSpy.mock.calls[1][0]);
         } finally {
             explicitRenderer.dispose();
             renderer.dispose();

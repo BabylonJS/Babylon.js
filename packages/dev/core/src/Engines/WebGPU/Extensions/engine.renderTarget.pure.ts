@@ -178,8 +178,15 @@ export function RegisterEnginesWebGPUExtensionsEngineRenderTarget(): void {
         }
 
         const webgpuRtWrapper = rtWrapper as WebGPURenderTargetWrapper;
-        webgpuRtWrapper._unresolvedColorSubresources = undefined;
-        webgpuRtWrapper._unresolvedDepthLayers = undefined;
+        if (webgpuRtWrapper._clearPendingColorResolves) {
+            webgpuRtWrapper._clearPendingColorResolves();
+            webgpuRtWrapper._clearPendingDepthResolves();
+        } else {
+            webgpuRtWrapper._unresolvedColorSubresources = undefined;
+            webgpuRtWrapper._unresolvedColorSubresourceCount = 0;
+            webgpuRtWrapper._unresolvedDepthLayers = undefined;
+            webgpuRtWrapper._unresolvedDepthLayerCount = 0;
+        }
 
         rtWrapper._samples = samples;
         rtWrapper.texture.samples = samples;
