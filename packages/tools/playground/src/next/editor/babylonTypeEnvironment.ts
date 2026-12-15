@@ -37,6 +37,7 @@ export class BabylonTypeEnvironment {
     private _esmController: AbortController | undefined;
     private _esmTimer: ReturnType<typeof setTimeout> | undefined;
     private _esmKey: string | undefined;
+    private _esmPending: { key: string; controller: AbortController } | undefined;
     private _abortController: AbortController | undefined;
     private _disposables: monaco.IDisposable[] = [];
     private _generation = 0;
@@ -171,21 +172,33 @@ export class BabylonTypeEnvironment {
 
         const pins = EsmPackageTypings.Select(snapshot.resolution);
         const key = JSON.stringify(pins);
+        if (this._esmPending?.key === key) {
+            return;
+        }
+        this._esmPending?.controller.abort();
+        this._esmPending = undefined;
         if (key === this._esmKey) {
             return;
         }
+        const pending = { key, controller: new AbortController() };
+        this._esmPending = pending;
+        const typingSignal = pending.controller.signal;
         try {
-            const { paths, libraries } = await this._esmTypings.loadAsync(pins, readReferencesAsync);
-            if (signal.aborted) {
+            const { paths, libraries, retry } = await this._esmTypings.loadAsync(pins, readReferencesAsync, typingSignal);
+            if (typingSignal.aborted) {
                 return;
             }
             this._disposeLibraries();
             this._setCompilerOptions({ ...CompilerOptions, paths });
             this._addLibraries(libraries);
-            this._esmKey = key;
+            this._esmKey = retry ? undefined : key;
         } catch (error) {
-            if (!signal.aborted) {
+            if (!typingSignal.aborted) {
                 Logger.Warn(`Playground IntelliSense declarations could not be loaded: ${error instanceof Error ? error.message : String(error)}`);
+            }
+        } finally {
+            if (this._esmPending === pending) {
+                this._esmPending = undefined;
             }
         }
     }
@@ -197,7 +210,9 @@ export class BabylonTypeEnvironment {
 
     private _clearEsm(): void {
         this._stopEsmRequest();
-        if (this._esmKey !== undefined) {
+        this._esmPending?.controller.abort();
+        this._esmPending = undefined;
+        if (this._esmDocumentGeneration !== undefined) {
             this._disposeLibraries();
             this._setCompilerOptions(CompilerOptions);
             this._esmKey = undefined;

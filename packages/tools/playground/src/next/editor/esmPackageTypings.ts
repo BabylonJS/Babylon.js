@@ -6,53 +6,70 @@ import { CreateThirdPartyCdnUrl, IsReplayablePackagePin, PackageNameFromSpecifie
 
 const DeclarationExtension = /\.d\.(?:ts|mts|cts)$/;
 const PackageSpecifier = /^(?:@[\w.-]+\/)?[\w.-]+(?:\/[\w.-]+)*$/;
+const MaxConcurrentReads = 4;
+const MaxPackageFiles = 128;
+const MaxPackageBytes = 2 * 1024 * 1024;
+const FetchTimeoutMs = 10_000;
 
 function AsRecord(value: unknown): Record<string, unknown> | undefined {
     return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-function GetTypesCondition(value: unknown): string | undefined {
+function GetExportTarget(value: unknown, typesOnly: boolean): string | undefined {
+    if (typeof value === "string") {
+        return typesOnly ? undefined : value;
+    }
     const conditions = AsRecord(value);
     if (!conditions) {
         return undefined;
     }
-    if (typeof conditions.types === "string") {
-        return conditions.types;
+    if (typesOnly) {
+        const target = GetExportTarget(conditions.types, false);
+        if (target !== undefined) {
+            return target;
+        }
     }
     for (const condition of ["browser", "import", "default"]) {
-        const types = GetTypesCondition(conditions[condition]);
-        if (types !== undefined) {
-            return types;
+        const target = GetExportTarget(conditions[condition], typesOnly);
+        if (target !== undefined) {
+            return target;
         }
     }
     return undefined;
 }
 
-function GetEntry(metadata: Record<string, unknown> | undefined, subpath: string): string | undefined {
-    if (!metadata) {
-        return undefined;
-    }
+function GetEntry(metadata: Record<string, unknown>, subpath: string): string | undefined {
     const exports = AsRecord(metadata.exports);
     const key = `.${subpath}`;
     const hasExactExport = exports !== undefined && Object.prototype.hasOwnProperty.call(exports, key);
-    const exact = hasExactExport ? GetTypesCondition(exports[key]) : key === "." ? GetTypesCondition(exports) : undefined;
-    if (exact !== undefined) {
-        return exact;
-    }
-    if (key === ".") {
-        return typeof metadata.types === "string" ? metadata.types : typeof metadata.typings === "string" ? metadata.typings : undefined;
-    }
-    if (hasExactExport) {
-        return undefined;
-    }
-    const patterns = Object.keys(exports ?? {}).filter((pattern) => pattern.startsWith("./") && pattern.split("*").length === 2);
-    for (const pattern of patterns.sort((left, right) => right.indexOf("*") - left.indexOf("*") || right.length - left.length)) {
-        const [prefix, suffix] = pattern.split("*");
-        if (key.startsWith(prefix) && key.endsWith(suffix) && key.length > prefix.length + suffix.length) {
-            return GetTypesCondition(exports?.[pattern])?.replaceAll("*", key.slice(prefix.length, key.length - suffix.length));
+    let target: unknown = hasExactExport ? exports[key] : key === "." ? metadata.exports : undefined;
+    let wildcard: string | undefined;
+    if (!hasExactExport && key !== ".") {
+        const patterns = Object.keys(exports ?? {}).filter((pattern) => pattern.startsWith("./") && pattern.split("*").length === 2);
+        for (const pattern of patterns.sort((left, right) => right.indexOf("*") - left.indexOf("*") || right.length - left.length)) {
+            const [prefix, suffix] = pattern.split("*");
+            if (key.startsWith(prefix) && key.endsWith(suffix) && key.length > prefix.length + suffix.length) {
+                target = exports?.[pattern];
+                wildcard = key.slice(prefix.length, key.length - suffix.length);
+                break;
+            }
         }
     }
-    return undefined;
+    const expand = (path: string | undefined) => (wildcard === undefined ? path : path?.replaceAll("*", wildcard));
+    const types = expand(GetExportTarget(target, true));
+    if (types !== undefined) {
+        return types;
+    }
+    if (key === ".") {
+        if (typeof metadata.types === "string") {
+            return metadata.types;
+        }
+        if (typeof metadata.typings === "string") {
+            return metadata.typings;
+        }
+    }
+    const runtime = expand(GetExportTarget(target, false));
+    return runtime && (DeclarationExtension.test(runtime) ? runtime : GetDeclarationSibling(runtime));
 }
 
 function ResolveDeclarationPath(path: string, from: URL, packageBase: URL): URL | undefined {
@@ -63,116 +80,228 @@ function ResolveDeclarationPath(path: string, from: URL, packageBase: URL): URL 
     return undefined;
 }
 
+function GetDeclarationSibling(path: string): string | undefined {
+    if (/\.[mc]js$/.test(path)) {
+        return path.replace(/\.([mc])js$/, ".d.$1ts");
+    }
+    if (/\.jsx?$/.test(path)) {
+        return path.replace(/\.jsx?$/, ".d.ts");
+    }
+    return undefined;
+}
+
 function GetReferencePaths(reference: string): string[] {
-    if (DeclarationExtension.test(reference)) {
-        return [reference];
-    }
-    if (/\.[mc]js$/.test(reference)) {
-        return [reference.replace(/\.([mc])js$/, ".d.$1ts")];
-    }
-    if (/\.jsx?$/.test(reference)) {
-        return [reference.replace(/\.jsx?$/, ".d.ts")];
-    }
-    return [`${reference}.d.ts`, `${reference.replace(/\/$/, "")}/index.d.ts`];
+    const declaration = DeclarationExtension.test(reference) ? reference : GetDeclarationSibling(reference);
+    return declaration ? [declaration] : [`${reference}.d.ts`, `${reference.replace(/\/$/, "")}/index.d.ts`];
 }
 
 type DeclarationFile = { readonly uri: string; readonly content: string };
+type LoadedFile = { readonly content: string; readonly bytes: number; readonly metadata?: Record<string, unknown> };
+type DeclarationJob = { readonly urls: URL[]; readonly subpaths: string[] };
 type ReadDeclarationReferences = NonNullable<IResolverService["readDeclarationReferencesAsync"]>;
 
-class PinnedPackageTypings {
-    private readonly _metadata: Promise<Record<string, unknown> | undefined>;
-    private readonly _files = new Map<string, Promise<DeclarationFile | undefined>>();
-    private readonly _entries = new Map<string, Promise<readonly DeclarationFile[]>>();
-
-    public constructor(
-        private readonly _base: URL,
-        private readonly _readReferencesAsync: ReadDeclarationReferences
-    ) {
-        this._metadata = this._readAsync(new URL("package.json", _base), async (response) => AsRecord(await response.json()));
+async function CancelBodyAsync(body: Pick<ReadableStream, "cancel"> | null): Promise<void> {
+    try {
+        await body?.cancel();
+    } catch {
+        // The response may already be aborted or errored. Preserve the original failure.
     }
+}
+
+class PackageBudgetExceeded extends Error {}
+
+class PinnedPackageTypings {
+    private readonly _cache = new Map<string, LoadedFile | null>();
+    private _cachedBytes = 0;
+
+    public constructor(private readonly _base: URL) {}
 
     /**
-     * @param subpath The imported path relative to the package name.
-     * @returns The entry declaration followed by its local dependencies.
+     * @param subpaths The imported paths relative to this package name.
+     * @param readReferencesAsync Reads local declaration references in the compiler worker.
+     * @param callerSignal Cancels the graph when the editor no longer needs it.
+     * @returns The entry declarations and their shared graph, or no typings if the budget was exhausted.
      */
-    public async getAsync(subpath: string): Promise<readonly DeclarationFile[]> {
-        const cached = this._entries.get(subpath);
-        if (cached) {
-            return await cached;
-        }
-        const entry = this._loadAsync(subpath);
-        this._entries.set(subpath, entry);
-        return await entry;
-    }
+    public async loadAsync(subpaths: readonly string[], readReferencesAsync: ReadDeclarationReferences, callerSignal: AbortSignal) {
+        const controller = new AbortController();
+        const signal = AbortSignal.any([callerSignal, controller.signal]);
+        const reads = new Map<string, Promise<LoadedFile | null>>();
+        let bytes = 0;
+        const consume = (size: number) => {
+            signal.throwIfAborted();
+            bytes += size;
+            if (bytes > MaxPackageBytes) {
+                throw new PackageBudgetExceeded();
+            }
+        };
+        const readAsync = async (url: URL) => {
+            signal.throwIfAborted();
+            let read = reads.get(url.href);
+            if (!read) {
+                if (reads.size >= MaxPackageFiles) {
+                    throw new PackageBudgetExceeded();
+                }
+                const cached = this._cache.get(url.href);
+                if (cached !== undefined) {
+                    consume(cached?.bytes ?? 0);
+                    read = Promise.resolve(cached);
+                } else {
+                    read = this._fetchAsync(url, consume, signal);
+                }
+                reads.set(url.href, read);
+            }
+            return await read;
+        };
 
-    private async _loadAsync(subpath: string): Promise<readonly DeclarationFile[]> {
-        const path = GetEntry(await this._metadata, subpath);
-        const entry = path && ResolveDeclarationPath(path, this._base, this._base);
-        if (!entry || !DeclarationExtension.test(entry.pathname)) {
-            return [];
-        }
-        const root = await this._getFileAsync(entry);
-        if (!root) {
-            return [];
-        }
+        const paths = new Map<string, string>();
+        const libraries = new Map<string, DeclarationFile>();
+        const queued = new Map<string, DeclarationJob>();
+        const jobs: DeclarationJob[] = [];
+        const enqueue = (candidates: string[], from: URL, subpath?: string) => {
+            const urls = candidates.flatMap((candidate) => {
+                const url = ResolveDeclarationPath(candidate, from, this._base);
+                return url && DeclarationExtension.test(url.pathname) ? [url] : [];
+            });
+            if (!urls.length) {
+                return;
+            }
+            const key = urls.map((url) => url.href).join("\n");
+            let job = queued.get(key);
+            if (!job) {
+                // Bound queued probes as well as requests: a single barrel can declare a huge fan-out.
+                if (queued.size >= MaxPackageFiles) {
+                    throw new PackageBudgetExceeded();
+                }
+                job = { urls, subpaths: [] };
+                queued.set(key, job);
+                jobs.push(job);
+            }
+            if (subpath !== undefined) {
+                job.subpaths.push(subpath);
+            }
+        };
 
-        const declarations = new Map([[root.uri, root]]);
-        const visitAsync = async (url: URL, file: DeclarationFile): Promise<void> => {
-            const references = await this._readReferencesAsync(file.content);
-            await Promise.all(
-                references.map(async (referencePath) => {
-                    for (const path of GetReferencePaths(referencePath)) {
-                        const reference = ResolveDeclarationPath(path, url, this._base);
-                        if (!reference) {
-                            return;
-                        }
-                        // Match Node module resolution: prefer a declaration file to a directory index.
+        const visitAsync = async ({ urls, subpaths }: DeclarationJob) => {
+            for (const url of urls) {
+                // Prefer a declaration sibling before probing a directory index.
+                // eslint-disable-next-line no-await-in-loop
+                const file = await readAsync(url);
+                signal.throwIfAborted();
+                if (file) {
+                    const uri = `file:///playground-next/packages${url.pathname}`;
+                    for (const subpath of subpaths) {
+                        paths.set(subpath, uri);
+                    }
+                    if (!libraries.has(uri)) {
+                        libraries.set(uri, { uri, content: file.content });
                         // eslint-disable-next-line no-await-in-loop
-                        const file = await this._getFileAsync(reference);
-                        if (file) {
-                            if (!declarations.has(file.uri)) {
-                                declarations.set(file.uri, file);
-                                // eslint-disable-next-line no-await-in-loop
-                                await visitAsync(reference, file);
-                            }
-                            return;
+                        const references = await readReferencesAsync(file.content, signal);
+                        signal.throwIfAborted();
+                        for (const reference of references) {
+                            enqueue(GetReferencePaths(reference), url);
                         }
                     }
-                })
-            );
+                    return;
+                }
+            }
         };
-        await visitAsync(entry, root);
-        return [...declarations.values()];
-    }
 
-    private async _getFileAsync(url: URL): Promise<DeclarationFile | undefined> {
-        let file = this._files.get(url.href);
-        if (!file) {
-            file = this._readAsync(url, async (response) => ({ uri: `file:///playground-next/packages${url.pathname}`, content: await response.text() }));
-            this._files.set(url.href, file);
-        }
-        return await file;
-    }
-
-    private async _readAsync<T>(url: URL, readAsync: (response: Response) => Promise<T>): Promise<T | undefined> {
         try {
-            const response = await fetch(url, { credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10_000) });
-            if (response.ok) {
-                return await readAsync(response);
+            const metadata = (await readAsync(new URL("package.json", this._base)))?.metadata;
+            if (metadata) {
+                for (const subpath of subpaths) {
+                    const path = GetEntry(metadata, subpath);
+                    if (path) {
+                        enqueue([path], this._base, subpath);
+                    }
+                }
             }
-            if (response.status !== 404) {
-                Logger.Warn(`Playground IntelliSense could not load ${url.href} (${response.status}).`);
+            for (let cursor = 0; cursor < jobs.length;) {
+                const batch = jobs.slice(cursor, cursor + MaxConcurrentReads);
+                cursor += batch.length;
+                const pending = batch.map(visitAsync);
+                try {
+                    // eslint-disable-next-line no-await-in-loop
+                    await Promise.all(pending);
+                } catch (error) {
+                    controller.abort();
+                    // eslint-disable-next-line no-await-in-loop
+                    await Promise.allSettled(pending);
+                    throw error;
+                }
             }
+            return { paths, libraries };
         } catch (error) {
-            Logger.Warn(`Playground IntelliSense could not load ${url.href}: ${error instanceof Error ? error.message : String(error)}`);
+            if (error instanceof PackageBudgetExceeded) {
+                return undefined;
+            }
+            throw error;
         }
-        return undefined;
+    }
+
+    private async _fetchAsync(url: URL, consume: (size: number) => void, signal: AbortSignal): Promise<LoadedFile | null> {
+        const fetchSignal = AbortSignal.any([signal, AbortSignal.timeout(FetchTimeoutMs)]);
+        const response = await fetch(url, { credentials: "omit", redirect: "error", signal: fetchSignal });
+        fetchSignal.throwIfAborted();
+        let file: LoadedFile | null = null;
+        if (response.status === 404) {
+            void CancelBodyAsync(response.body);
+        } else {
+            if (!response.ok || !response.body) {
+                void CancelBodyAsync(response.body);
+                throw new Error(`Could not load ${url.href} (${response.status}).`);
+            }
+            const decoder = new TextDecoder();
+            let content = "";
+            let bytes = 0;
+            // Count decoded response bytes before retaining them, even without a Content-Length header.
+            const reader = response.body.getReader();
+            try {
+                while (true) {
+                    // eslint-disable-next-line no-await-in-loop
+                    const { done, value } = await reader.read();
+                    fetchSignal.throwIfAborted();
+                    if (done) {
+                        break;
+                    }
+                    consume(value.byteLength);
+                    bytes += value.byteLength;
+                    content += decoder.decode(value, { stream: true });
+                }
+            } catch (error) {
+                void CancelBodyAsync(reader);
+                throw error;
+            } finally {
+                reader.releaseLock();
+            }
+            content += decoder.decode();
+            if (url.pathname === `${this._base.pathname}package.json`) {
+                const metadata = AsRecord(JSON.parse(content));
+                if (!metadata) {
+                    throw new Error(`Invalid package metadata at ${url.href}.`);
+                }
+                file = { content: "", bytes, metadata };
+            } else {
+                file = { content, bytes };
+            }
+        }
+        this._cache.set(url.href, file);
+        this._cachedBytes += file?.bytes ?? 0;
+        for (const [key, cached] of this._cache) {
+            if (this._cache.size <= MaxPackageFiles && this._cachedBytes <= MaxPackageBytes) {
+                break;
+            }
+            this._cache.delete(key);
+            this._cachedBytes -= cached?.bytes ?? 0;
+        }
+        return file;
     }
 }
 
 /** Selects and caches declarations for immutable package pins produced by the generic ESM resolver. */
 export class EsmPackageTypings {
     private readonly _packages = new Map<string, PinnedPackageTypings>();
+    private _pending = Promise.resolve();
 
     /**
      * Selects only canonical pins, never authored overrides or arbitrary URLs.
@@ -191,42 +320,77 @@ export class EsmPackageTypings {
      * Gets the declaration files and maps bare imports to their exact pinned entry.
      * @param pins The selected pins for the active document.
      * @param readReferencesAsync Reads local declaration references in the compiler worker.
-     * @returns The Monaco paths and extra libraries for those pins.
+     * @param signal Cancels declaration reads when the typing selection changes.
+     * @returns The Monaco paths and extra libraries, with a retry flag for transient failures.
      */
     public async loadAsync(
         pins: ReturnType<typeof EsmPackageTypings.Select>,
-        readReferencesAsync: ReadDeclarationReferences
-    ): Promise<{ paths: Record<string, string[]>; libraries: readonly DeclarationFile[] }> {
-        const entries = await Promise.all(
-            pins.map(async ({ specifier, version }) => {
-                const name = PackageNameFromSpecifier(specifier);
-                const base = `${CreateThirdPartyCdnUrl(name, version)}/`;
-                let typings = this._packages.get(base);
-                if (!typings) {
-                    typings = new PinnedPackageTypings(new URL(base), readReferencesAsync);
-                    this._packages.set(base, typings);
-                }
-                return { specifier, files: await typings.getAsync(specifier.slice(name.length)) };
-            })
-        );
+        readReferencesAsync: ReadDeclarationReferences,
+        signal: AbortSignal
+    ): Promise<{ paths: Record<string, string[]>; libraries: readonly DeclarationFile[]; retry: boolean }> {
+        const previous = this._pending;
+        let release: (() => void) | undefined;
+        this._pending = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        try {
+            await previous;
+            return await this._loadAsync(pins, readReferencesAsync, signal);
+        } finally {
+            release?.();
+        }
+    }
+
+    private async _loadAsync(pins: ReturnType<typeof EsmPackageTypings.Select>, readReferencesAsync: ReadDeclarationReferences, signal: AbortSignal) {
+        const packages = new Map<string, Map<string, string>>();
+        for (const { specifier, version } of pins) {
+            const name = PackageNameFromSpecifier(specifier);
+            const base = `${CreateThirdPartyCdnUrl(name, version)}/`;
+            let subpaths = packages.get(base);
+            if (!subpaths) {
+                subpaths = new Map<string, string>();
+                packages.set(base, subpaths);
+            }
+            subpaths.set(specifier.slice(name.length), specifier);
+        }
         const paths: Record<string, string[]> = Object.create(null);
         const libraries = new Map<string, DeclarationFile>();
         const untyped: string[] = [];
-        for (const { specifier, files } of entries) {
-            const [root] = files;
-            if (root) {
-                paths[specifier] = [root.uri];
-                for (const file of files) {
-                    libraries.set(file.uri, file);
+        let retry = false;
+        signal.throwIfAborted();
+        for (const [base, subpaths] of packages) {
+            let typings = this._packages.get(base);
+            if (!typings) {
+                typings = new PinnedPackageTypings(new URL(base));
+                this._packages.set(base, typings);
+            }
+            let result: Awaited<ReturnType<PinnedPackageTypings["loadAsync"]>>;
+            try {
+                // Process one package at a time so many imports cannot multiply the fetch concurrency.
+                // eslint-disable-next-line no-await-in-loop
+                result = await typings.loadAsync([...subpaths.keys()], readReferencesAsync, signal);
+            } catch (error) {
+                signal.throwIfAborted();
+                retry = true;
+                Logger.Warn(`Playground IntelliSense could not load declarations for ${base}: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            for (const [subpath, specifier] of subpaths) {
+                const uri = result?.paths.get(subpath);
+                if (uri) {
+                    paths[specifier] = [uri];
+                } else {
+                    untyped.push(`declare module ${JSON.stringify(specifier)};`);
                 }
-            } else {
-                untyped.push(`declare module ${JSON.stringify(specifier)};`);
+            }
+            for (const [uri, file] of result?.libraries ?? []) {
+                libraries.set(uri, file);
             }
         }
+        signal.throwIfAborted();
         if (untyped.length) {
             const uri = "file:///playground-next/packages/untyped.d.ts";
             libraries.set(uri, { uri, content: untyped.join("\n") });
         }
-        return { paths, libraries: [...libraries.values()] };
+        return { paths, libraries: [...libraries.values()], retry };
     }
 }

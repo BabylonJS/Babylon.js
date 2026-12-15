@@ -100,13 +100,14 @@ export class ResolverService implements IResolverService, IDisposable {
     /**
      * Reads declaration references in the compiler worker.
      * @param source The declaration file contents.
+     * @param signal Cancels the pending worker request.
      * @returns The local declaration references found in the file.
      */
-    public async readDeclarationReferencesAsync(source: string): Promise<readonly string[]> {
+    public async readDeclarationReferencesAsync(source: string, signal?: AbortSignal): Promise<readonly string[]> {
         if (!this._compiler.readDeclarationReferencesAsync) {
             throw new Error("The Playground compiler does not support declaration references.");
         }
-        return await this._compiler.readDeclarationReferencesAsync(source);
+        return await this._compiler.readDeclarationReferencesAsync(source, signal);
     }
 
     private _getDocumentVersionResolver(imports: Readonly<IPlaygroundDocument["imports"]>): PackageVersionResolver {

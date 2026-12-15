@@ -88,8 +88,9 @@ test.describe("Playground next editor", () => {
         const editor = page.getByTestId("playground-next-monaco");
         const input = editor.getByRole("textbox");
         await expect(editor.locator(".view-lines")).toContainText("const engine = createGLEngine(canvas)");
-        const pinnedRequests = [`${base}/package.json`, `${base}/index.d.ts`, `${base}/context.d.ts`];
-        await expect.poll(() => requests).toEqual(pinnedRequests);
+        const pinnedRequests = [`${base}/package.json`, `${base}/index.d.ts`, `${base}/context.d.ts`].sort();
+        await expect.poll(() => [...requests].sort()).toEqual(pinnedRequests);
+        expect(requests).toHaveLength(pinnedRequests.length);
 
         await input.press("Control+End");
         await page.keyboard.insertText(`\nimport * as LiteGL from "${packageName}";\nLiteGL`);
@@ -109,7 +110,60 @@ test.describe("Playground next editor", () => {
             resolution: { dependencies: { [packageName]: { version: "1.26.0", url: base } } },
         });
         expect(registryRequests).toBe(1);
-        expect(requests).toEqual(pinnedRequests);
+        expect([...requests].sort()).toEqual(pinnedRequests);
+        expect(requests).toHaveLength(pinnedRequests.length);
+    });
+
+    test("retries a transient declaration failure on the next edit to unchanged pins", async ({ page }) => {
+        const packageName = "nanoid";
+        const base = `https://esm.sh/${packageName}@5.1.5`;
+        const source = 'import { nanoid } from "nanoid/non-secure";\nexport default function () { nanoid("wrong"); }\n';
+        const document = CreateDefaultDocument("esm-module");
+        let declarationRequests = 0;
+        await page.route("https://snippet.babylonjs.com/TYPERETRY/0", (route) =>
+            route.fulfill({ json: BuildPlaygroundDocumentEnvelope({ ...document, files: { [document.entry]: source } }) })
+        );
+        await page.route(`https://registry.npmjs.org/${packageName}/latest`, (route) => route.fulfill({ json: { version: "5.1.5" } }));
+        await page.route(`${base}/package.json`, (route) => route.fulfill({ json: { exports: { "./non-secure": "./non-secure/index.js" } } }));
+        await page.route(`${base}/non-secure/index.d.ts`, (route) =>
+            route.fulfill(++declarationRequests === 1 ? { status: 503 } : { body: "export declare function nanoid(size?: number): string;" })
+        );
+        const failed = page.waitForEvent("console", (message) => message.text().includes(`could not load declarations for ${base}`));
+        const url = new URL(nextUrl!);
+        url.hash = "TYPERETRY";
+        await page.goto(url.href);
+        const editor = page.getByTestId("playground-next-monaco");
+        await expect(editor.locator(".view-lines")).toContainText('nanoid("wrong")');
+        await failed;
+        await editor.getByRole("textbox").press("Control+End");
+        await page.keyboard.insertText("\n// Retry without changing imports.");
+        await expect(editor.locator(".squiggly-error")).toHaveCount(1, { timeout: 15_000 });
+        expect(declarationRequests).toBe(2);
+    });
+
+    test("cancels the outgoing declaration fetch when switching documents", async ({ page }) => {
+        const packageName = "@babylonjs/lite-gl";
+        const base = `https://esm.sh/${packageName}@1.26.0`;
+        const declaration = `${base}/index.d.ts`;
+        const releaseFetch = Promise.withResolvers<void>();
+        await page.route("https://snippet.babylonjs.com/SLOWTYPES/0", (route) => route.fulfill({ json: BuildPlaygroundDocumentEnvelope(CreateDefaultDocument("esm-module")) }));
+        await page.route("https://snippet.babylonjs.com/NEWTYPES/0", (route) => route.fulfill({ json: BuildPlaygroundDocumentEnvelope(CreateDefaultDocument("classic")) }));
+        await page.route(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`, (route) => route.fulfill({ json: { version: "1.26.0" } }));
+        await page.route(`${base}/package.json`, (route) => route.fulfill({ json: { types: "./index.d.ts" } }));
+        await page.route(declaration, async () => {
+            await releaseFetch.promise;
+        });
+        const url = new URL(nextUrl!);
+        url.hash = "SLOWTYPES";
+        try {
+            await Promise.all([page.waitForRequest(declaration), page.goto(url.href)]);
+            const cancelled = page.waitForEvent("requestfailed", { predicate: (request) => request.url() === declaration, timeout: 5_000 });
+            await page.evaluate(() => (location.hash = "NEWTYPES"));
+            const [request] = await Promise.all([cancelled, expect(page.getByTestId("playground-next-monaco").locator(".view-lines")).toContainText("BABYLON.ArcRotateCamera")]);
+            expect(request.failure()?.errorText).toMatch(/abort|cancel/i);
+        } finally {
+            releaseFetch.resolve();
+        }
     });
 
     for (const [runtime, version, rootShim] of [

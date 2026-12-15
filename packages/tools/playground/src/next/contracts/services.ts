@@ -120,7 +120,7 @@ export interface IResolverService extends IService<typeof ResolverServiceIdentit
      */
     createSnapshotAsync(document: DeepReadonly<IPlaygroundDocument>, signal?: AbortSignal): Promise<IExecutionSnapshot>;
     /** Collects relative imports and file references from a package declaration without compiling it. */
-    readDeclarationReferencesAsync?(source: string): Promise<readonly string[]>;
+    readDeclarationReferencesAsync?(source: string, signal?: AbortSignal): Promise<readonly string[]>;
 }
 
 // ---------------------------------------------------------------------------

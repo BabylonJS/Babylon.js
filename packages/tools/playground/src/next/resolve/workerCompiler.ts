@@ -13,7 +13,7 @@ type CompilerRequest = { kind: "compile"; files: Readonly<Record<string, string>
 
 export interface IModuleCompiler {
     compileAsync(files: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<ICompileResult>;
-    readDeclarationReferencesAsync?(source: string): Promise<readonly string[]>;
+    readDeclarationReferencesAsync?(source: string, signal?: AbortSignal): Promise<readonly string[]>;
     dispose(): void;
 }
 
@@ -96,8 +96,8 @@ export function CreateWorkerCompiler(): IModuleCompiler {
             }
             return { modules, sourceMaps };
         },
-        readDeclarationReferencesAsync: async (source) => {
-            const { references } = await requestAsync({ kind: "declaration", source });
+        readDeclarationReferencesAsync: async (source, signal) => {
+            const { references } = await requestAsync({ kind: "declaration", source }, signal);
             if (!references) {
                 throw new Error("Resolver compiler worker did not return declaration references.");
             }
