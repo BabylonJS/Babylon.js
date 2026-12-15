@@ -54,6 +54,17 @@ Share copies a preview link to the saved revision, not the current local edits. 
 
 Monaco loads Babylon declarations for the document's framework pin. Classic includes the injected `engine` and `canvas` globals; Babylon ESM uses ambient package and deep-import adapters backed by the UMD declarations. These adapters approximate module exports for editing and do not determine what the runtime can import. Generic ESM does not load Babylon declarations.
 
+### Generic browser ESM
+
+Set `runtime` to `"esm-module"` in a V3 document. Its `entry` file must default-export a function receiving `{ canvas, signal }`. The function can be async and may return a cleanup function (also optionally async). The runner reports **Running** after initialization finishes, even if the module does not draw. Stop or rerun aborts `signal` and gives the runner a short window to call and await cleanup before removing the frame. Use the signal to cancel pending work, and clean up partially allocated resources before throwing during initialization.
+
+The module owns its rendering, sizing, and render loop. The runner does not inject Babylon globals or create an engine, and Inspector, backend selection, and FPS reporting do not apply. Console output and errors use the same runner bridge as the other profiles. Bare package imports use the existing resolver and saved exact-version pins; browser modules must be loadable via CORS from the runner's opaque origin.
+
+Example V3 documents (use as the document in a V3 snippet envelope, then open the snippet in Next):
+
+- [Babylon Lite GL](examples/lite-gl.json) uses the pinned `@babylonjs/lite-gl` WebGL2 engine to clear the canvas and disposes it on Stop.
+- [gl-matrix](examples/gl-matrix.json) uses a non-Babylon package to position a rectangle on a 2D canvas. Save captures the resolved package version.
+
 ## Streams and file ownership
 
 Each stream works in its own branch and lands one small PR at a time (about 600 non-generated lines or fewer). File ownership is exclusive. To change files outside your area, ask the coordinator.
@@ -68,7 +79,7 @@ Each stream works in its own branch and lands one small PR at a time (about 600 
 
 The coordinator owns `src/next/contracts/**`, `src/next/main.tsx`, `src/next/readyService.ts`, `vite.next.config.ts`, `test/next.playground.test.ts`, `package.json`, and `package-lock.json`. Each stream owns its own browser test file, `test/next.<stream>.playground.test.ts` (for example `next.shell.playground.test.ts`), which the `playground` Playwright project picks up. When a stream's real service lands, that stream's PR swaps its mock for the real service in `main.tsx`; that one-line edit is allowed. Stream-specific Vite plugins live in the stream's own folder and are imported by the config through a coordinator-reviewed change.
 
-Later streams: G (Babylon.js ESM adapter), H (workflow wiring), I (classic compatibility), J (generic ESM module and `@babylonjs/lite-gl`).
+Runtime streams: G (Babylon.js ESM adapter), H (workflow wiring), I (classic compatibility), J (generic ESM module and `@babylonjs/lite-gl`).
 
 ## Per-PR checklist
 
