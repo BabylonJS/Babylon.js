@@ -426,6 +426,31 @@ describe("GaussianSplattingStream budget-driven LOD", () => {
         expect(node.activeLod).toBe(0); // untouched — the cooldown was respected
     });
 
+    it("whenSettledAsync waits for a node whose cooldown delays its switch to an available level", async () => {
+        const node: any = {
+            bound: { min: [2, -1, -1], max: [4, 1, 1] },
+            lods: { "0": { file: 0, offset: 0, count: 1000 }, "1": { file: 1, offset: 0, count: 100 }, "2": { file: 2, offset: 0, count: 10 } },
+            availableLevels: [0, 1, 2],
+            baseLod: 2,
+            inFrustum: true,
+            activeLod: 2,
+            activeFile: 2,
+            targetLevel: 1, // nothing is loading yet: the node requests level 1 once its cooldown ends
+            lodCooldown: 3,
+        };
+        const s = makeStream(undefined, [node]);
+        s._metadataReady = true;
+        Object.defineProperty(s, "_sinkIsDepthSortSettled", { get: () => true });
+        // Stands in for the LOD loop: the node switches to its target when the cooldown ends
+        scene.onBeforeRenderObservable.add(() => {
+            if (node.lodCooldown > 0 && --node.lodCooldown === 0) {
+                node.activeLod = node.targetLevel;
+            }
+        });
+        await s.whenSettledAsync(1);
+        expect(node.activeLod).toBe(1);
+    });
+
     it("enforces the cap even before the exact target downloads: falls back to the resident base", () => {
         const node: any = {
             bound: { min: [2, -1, -1], max: [4, 1, 1] },
