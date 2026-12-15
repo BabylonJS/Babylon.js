@@ -17,8 +17,9 @@ export class DrawWrapper {
      */
     public effect: Nullable<Effect>;
     /**
-     * @internal The other effects set on the wrapper (see setEffect): it holds a reference to each until it is disposed, so that it can
-     * switch back to one (like a material shared by meshes with and without instances) without compiling it again
+     * @internal The other effects the wrapper holds a reference to until it is disposed: the ones setEffect replaced, so that it can switch
+     * back to one (like a material shared by meshes with and without instances) without compiling it again, and a variant compiling
+     * (see _holdEffect)
      */
     public _heldEffects: Nullable<Effect[]> = null;
     /**
@@ -144,8 +145,7 @@ export class DrawWrapper {
             this.drawContext?._releaseUniformBufferSlots?.();
         }
         if (effect && (effect === current || this._unholdEffect(effect))) {
-            // the wrapper already holds a reference to the effect: release the one the caller got
-            effect.dispose();
+            this._releaseExtraReference(effect);
         }
         if (current && current !== effect && !current.isDisposed) {
             (this._heldEffects ??= []).push(current);
@@ -218,6 +218,28 @@ export class DrawWrapper {
             TimingTools.SetImmediate(() => {
                 effects[0].getEngine().onEndFrameObservable.addOnce(release);
             });
+        }
+    }
+
+    /**
+     * @internal
+     * Takes the reference the caller got to an effect the wrapper does not draw with yet: a variant a material compiles while it keeps
+     * drawing with the previous one (allowShaderHotSwapping), which it requests again from the engine cache until it is ready
+     * @param effect The effect to hold
+     */
+    public _holdEffect(effect: Effect): void {
+        if (effect === this.effect || this._heldEffects?.includes(effect)) {
+            this._releaseExtraReference(effect);
+        } else {
+            (this._heldEffects ??= []).push(effect);
+        }
+    }
+
+    // The wrapper already holds a reference to the effect: gives back the one the caller got from engine.createEffect (never the one
+    // of the wrapper, should a caller pass an effect it did not request again)
+    private _releaseExtraReference(effect: Effect): void {
+        if (effect._refCount > 1) {
+            effect.dispose();
         }
     }
 

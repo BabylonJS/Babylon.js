@@ -1880,6 +1880,8 @@ export class NodeMaterial extends NodeMaterialBase {
 
                 // Use previous effect while new one is compiling
                 if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+                    // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                    drawWrapper._holdEffect(effect);
                     defines.markAsUnprocessed();
 
                     if (result.lightDisposed) {

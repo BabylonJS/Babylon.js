@@ -5,14 +5,14 @@ import { DirectionalLight } from "core/Lights/directionalLight";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
 import "core/Lights/Shadows/shadowGeneratorSceneComponent";
 import { Vector3 } from "core/Maths/math.vector";
-import { type Effect } from "core/Materials/effect";
+import { Effect } from "core/Materials/effect";
 import { Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import "core/Meshes/instancedMesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A draw wrapper holds one reference to its effect and to each effect it replaced (DrawWrapper.setEffect), and releases them when
 // it is disposed: an effect a material or a renderer compiled again with other defines leaves the cache of the engine with the scene
@@ -61,6 +61,32 @@ describe("DrawWrapper effect ownership", () => {
         scene.dispose();
         expect(effects(prefix)).toEqual([]);
         expect(compiled.every((effect) => effect.isDisposed)).toBe(true);
+    });
+
+    it("holds one reference to a variant compiled while the material keeps drawing with the previous one (allowShaderHotSwapping)", async () => {
+        const material = new StandardMaterial("standard", scene);
+        MeshBuilder.CreateBox("box", {}, scene).material = material;
+        await renderReady();
+        const [previous] = effects("default");
+
+        // the new variant takes a few frames to compile: the material requests it again from the engine cache on each of them
+        const isReady = Effect.prototype.isReady;
+        let compilingFrames = 3;
+        const spy = vi.spyOn(Effect.prototype, "isReady").mockImplementation(function (this: Effect) {
+            return this === previous || compilingFrames <= 0 ? isReady.call(this) : false;
+        });
+        material.disableLighting = true;
+        for (; compilingFrames > 0; compilingFrames--) {
+            scene.render();
+        }
+        spy.mockRestore();
+        await renderReady();
+
+        const compiled = effects("default");
+        expect(compiled.length).toBe(2);
+        expect(compiled.map((effect) => effect._refCount)).toEqual([1, 1]);
+        scene.dispose();
+        expect(effects("default")).toEqual([]);
     });
 
     it("releases the shadow map effects of a caster whose instances come and go once its scene is disposed", async () => {
