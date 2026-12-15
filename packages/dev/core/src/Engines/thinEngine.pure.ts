@@ -1319,6 +1319,28 @@ export class ThinEngine extends AbstractEngine {
         return this._currentFramebuffer === null;
     }
 
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, isMultiview: boolean): boolean {
+        const webglRtWrapper = rtWrapper as WebGLRenderTargetWrapper;
+        const expectedFramebuffer = isMultiview ? webglRtWrapper._framebuffer : webglRtWrapper._MSAAFramebuffer || webglRtWrapper._framebuffer;
+        if (this._currentFramebuffer !== expectedFramebuffer) {
+            return false;
+        }
+        if (isMultiview && webglRtWrapper._colorTextureArray && webglRtWrapper._depthStencilTextureArray) {
+            const attached = webglRtWrapper._attachedMultiviewTextures;
+            if (
+                !attached ||
+                attached.framebuffer !== webglRtWrapper._framebuffer ||
+                attached.color !== webglRtWrapper._colorTextureArray ||
+                attached.depthStencil !== webglRtWrapper._depthStencilTextureArray ||
+                attached.samples !== webglRtWrapper.samples
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Generates the mipmaps for a texture
      * @param texture texture to generate the mipmaps for

@@ -35,6 +35,9 @@ export interface IPrePassTexturePlan {
     readonly live: number[];
     /** The position of each entry in use in `live` */
     readonly slots: number[];
+    /** Scratch buffers reused by ReleasePrePassTextures when checking whether released direct draws need manual promotion */
+    readonly pendingDirectTargets: PrePassRenderTarget[];
+    readonly pendingDirectCameras: Nullable<Camera>[];
     /** The number of entries, free ones included */
     count: number;
     /** The first free entry (-1: none) */
@@ -61,6 +64,8 @@ export function CreatePrePassTexturePlan(): IPrePassTexturePlan {
         next: [],
         live: [],
         slots: [],
+        pendingDirectTargets: [],
+        pendingDirectCameras: [],
         count: 0,
         free: -1,
         changed: false,
@@ -260,11 +265,21 @@ export function ReleasePrePassTextures(plan: IPrePassTexturePlan, renderId: numb
                 plan.changed ||= ChangesPrePassLayout(plan, i, sceneCamera);
                 Release(plan, i);
                 if (hadDirectDraw) {
-                    PlanPrePassTexture(plan, target, directCamera, Infinity, false, true, sceneCamera);
+                    plan.pendingDirectTargets.push(target);
+                    plan.pendingDirectCameras.push(directCamera);
                 }
             }
         }
     }
+    for (let d = 0; d < plan.pendingDirectTargets.length; d++) {
+        const target = plan.pendingDirectTargets[d];
+        const directCamera = plan.pendingDirectCameras[d];
+        if (!IsPlannedWith(plan, target, renderId, directCamera, sceneCamera, true)) {
+            PlanPrePassTexture(plan, target, directCamera, Infinity, false, true, sceneCamera);
+        }
+    }
+    plan.pendingDirectTargets.length = 0;
+    plan.pendingDirectCameras.length = 0;
 }
 
 /**

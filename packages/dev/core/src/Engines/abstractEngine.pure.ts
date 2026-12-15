@@ -1394,6 +1394,52 @@ export abstract class AbstractEngine {
     public abstract _currentFrameBufferIsDefaultFrameBuffer(): boolean;
 
     /**
+     * @internal
+     * Reports whether the underlying backend framebuffer for the currently bound render target wrapper is still active.
+     * Subclasses override this to verify backend-specific framebuffer or attachment state.
+     * @param _rtWrapper the render target wrapper expected to be bound
+     * @param _isMultiview whether multiview attachments are required
+     * @returns true if the backend framebuffer matches the wrapper
+     */
+    protected _isRenderTargetFramebufferBound(_rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     * Reports whether the given render target wrapper, subresource, and resulting viewport are already bound,
+     * allowing callers to skip a redundant physical bind (and any MSAA resolve or mipmap generation it triggers).
+     * @param rtWrapper the render target wrapper expected to be bound
+     * @param faceIndex the cube face index (0 for non-cube)
+     * @param lodLevel the mip level
+     * @param layer the array layer or 3D slice
+     * @param forceFullscreenViewport whether bindFramebuffer uses the full render target viewport
+     * @param isMultiview whether multiview attachments are required
+     * @returns true if framebuffer, subresource, and viewport already match
+     */
+    public _isRenderTargetBound(rtWrapper: RenderTargetWrapper, faceIndex = 0, lodLevel = 0, layer = 0, forceFullscreenViewport = false, isMultiview = false): boolean {
+        if (this._currentRenderTarget !== rtWrapper) {
+            return false;
+        }
+        if (this._currentSubTarget !== AbstractEngine._GetSubTarget(faceIndex, lodLevel, layer)) {
+            return false;
+        }
+        if (!this._isRenderTargetFramebufferBound(rtWrapper, isMultiview)) {
+            return false;
+        }
+        const width = lodLevel ? rtWrapper.width / Math.pow(2, lodLevel) : rtWrapper.width;
+        const height = lodLevel ? rtWrapper.height / Math.pow(2, lodLevel) : rtWrapper.height;
+        const vp = this._cachedViewport && !forceFullscreenViewport ? this._cachedViewport : null;
+        const expectedX = vp ? (vp.x || 0) * width : 0;
+        const expectedY = vp ? (vp.y || 0) * height : 0;
+        const expectedWidth = vp ? width * vp.width : width;
+        const expectedHeight = vp ? height * vp.height : height;
+        return (
+            this._viewportCached.x === expectedX && this._viewportCached.y === expectedY && this._viewportCached.z === expectedWidth && this._viewportCached.w === expectedHeight
+        );
+    }
+
+    /**
      * Creates an internal texture without binding it to a framebuffer
      * @internal
      * @param size defines the size of the texture

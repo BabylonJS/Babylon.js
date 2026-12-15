@@ -497,8 +497,9 @@ export class PrePassRenderer {
      * exist from then on (the layout they add is in place before the first camera draws), and they count in exactly the renders they are
      * listed in. Once per render of the scene: loops over these lists (empty for most cameras), allocating nothing once the targets exist.
      * @param update whether to apply a changed plan immediately via _updateForPlan
+     * @param cameraRenderTargetsOnly when true, preserve the completed scene.customRenderTargets plan and only rescan camera-local customRenderTargets
      */
-    private _planRenderTargets(update = true): void {
+    private _planRenderTargets(update = true, cameraRenderTargetsOnly = false): void {
         const scene = this._scene;
         if (scene.frameGraph) {
             // (the frame graph renders the cameras: the scene schedules nothing for them)
@@ -511,7 +512,9 @@ export class PrePassRenderer {
         this._cameraListScanId++;
         this._plannedCameraListCount = 0;
         if (scene.renderTargetsEnabled) {
-            this._planRenderTargetList(scene.customRenderTargets, null);
+            if (!cameraRenderTargetsOnly) {
+                this._planRenderTargetList(scene.customRenderTargets, null);
+            }
             this._scanCameraListedRenderTargets(false);
         }
         if (this._plan) {
@@ -646,12 +649,24 @@ export class PrePassRenderer {
      * @param renderTargets the render target textures the scene renders for this camera
      */
     public _gatherRenderTargets(camera: Camera, renderTargets: SmartArrayNoDuplicate<RenderTargetTexture>): void {
-        for (let i = 0; this._scene.renderTargetsEnabled && i < renderTargets.length; i++) {
-            const texture = renderTargets.data[i];
-            const target = texture._prePassRenderTarget;
-            // (a listed texture counts in exactly the renders it is listed in, see _planRenderTargets: found among the entries of its target)
-            if (!target || !this._plan || !IsListedBy(this._plan, target, this._sceneRenderId, camera)) {
-                this._planTexture(texture, camera, this._sceneRenderId + 1, true);
+        if (this._scene.renderTargetsEnabled) {
+            // Record non-list participation (materials and scene environmentTexture) even while the texture is also
+            // listed in camera.customRenderTargets, so removing the list entry on a later frame preserves the live gather lifetime.
+            const materialRenderTargets = this._scene._materialsRenderTargets;
+            for (let i = 0; i < materialRenderTargets.length; i++) {
+                this._planTexture(materialRenderTargets.data[i], camera, this._sceneRenderId + 1, true);
+            }
+            const environmentTexture = this._scene.environmentTexture;
+            if (environmentTexture && environmentTexture.isRenderTarget) {
+                this._planTexture(environmentTexture as RenderTargetTexture, camera, this._sceneRenderId + 1, true);
+            }
+            for (let i = 0; i < renderTargets.length; i++) {
+                const texture = renderTargets.data[i];
+                const target = texture._prePassRenderTarget;
+                // (a listed-only texture counts in exactly the renders it is listed in, see _planRenderTargets: found among the entries of its target)
+                if (!target || !this._plan || !IsListedBy(this._plan, target, this._sceneRenderId, camera)) {
+                    this._planTexture(texture, camera, this._sceneRenderId + 1, true);
+                }
             }
         }
         if (this._plan) {
@@ -1889,14 +1904,15 @@ export class PrePassRenderer {
      * @internal
      * @param camera The camera that draws first, which determines the scene prepass
      * @param inheritedCamera The camera used by the scene's render targets without a camera of their own
+     * @param cameraRenderTargetsOnly When true, preserve the already-planned scene.customRenderTargets and only rescan camera-local customRenderTargets
      */
-    public _updateForFrame(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): void {
+    public _updateForFrame(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameraRenderTargetsOnly = false): void {
         if (this._sceneRenderFrameId !== this._scene.getFrameId()) {
             this._sceneRenderId++;
             this._sceneRenderFrameId = this._scene.getFrameId();
             this._sweepSceneTargets();
         }
-        this._planRenderTargets(false);
+        this._planRenderTargets(false, cameraRenderTargetsOnly);
         this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras, true);
     }
 

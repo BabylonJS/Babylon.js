@@ -3938,4 +3938,281 @@ describe("PrePassRenderer targets of the scene", () => {
             offscreenOutput.dispose();
         }
     );
+
+    it.each([
+        { when: "before the frame", removeInCallback: false },
+        { when: "in onAfterRenderTargetsRenderObservable", removeInCallback: true },
+    ])(
+        "records material participation for a cameraless RTT visible only to the second camera while also listed, preserving velocity and live color on list removal ($when)",
+        async ({ removeInCallback }) => {
+            const output = new RenderTargetTexture("overlapGatherOutput", { width: 64, height: 32 }, scene);
+            const first = camera("firstOverlap");
+            const second = camera("secondOverlap");
+            first.outputRenderTarget = output;
+            second.outputRenderTarget = output;
+            first.layerMask = 0x1;
+            second.layerMask = 0x2;
+            scene.activeCameras = [first, second];
+            new SSAO2RenderingPipeline("ssaoOverlap", scene, 1, [first]);
+            new TAARenderingPipeline("taaOverlap", scene, [second]).reprojectHistory = true;
+            await settle();
+
+            // Cameraless RTT referenced by a material visible ONLY to `second`, and simultaneously listed on `second` for multiple frames.
+            const texture = cameraless();
+            const material = new StandardMaterial("secondOnlyMirror", scene);
+            material.reflectionTexture = texture;
+            const mesh = CreateBox("secondOnlyBox", {}, scene);
+            mesh.material = material;
+            mesh.layerMask = 0x2;
+            second.customRenderTargets.push(texture);
+
+            // Overlap listed + material-gathered for at least two full frames.
+            await settle();
+            frames(2);
+            expect(boundSizes()).toEqual([
+                ["firstOverlap", ...CanvasSize],
+                ["secondOverlap", ...CanvasSize],
+            ]);
+
+            const prePass = scene.prePassRenderer!;
+            const clearColor = vi.spyOn(scene, "_clear");
+            const drawn: { color: Nullable<InternalTexture>; allocated: boolean; hasVelocity: boolean; mrtCount: number; clears: number }[] = [];
+            const drawObserver = scene.onBeforeDrawPhaseObservable.add(() => {
+                const bound = engine._currentRenderTarget!;
+                drawn.push({
+                    color: bound.texture,
+                    allocated: alive.has(bound),
+                    hasVelocity: prePass.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE) !== -1,
+                    mrtCount: prePass.mrtCount,
+                    clears: clearColor.mock.calls.length,
+                });
+            });
+
+            const removeListEntry = () => {
+                const index = second.customRenderTargets.indexOf(texture);
+                if (index !== -1) {
+                    second.customRenderTargets.splice(index, 1);
+                }
+            };
+            let removeObserver: ReturnType<typeof scene.onAfterRenderTargetsRenderObservable.addOnce> = null;
+            if (removeInCallback) {
+                removeObserver = scene.onAfterRenderTargetsRenderObservable.addOnce(removeListEntry);
+            } else {
+                removeListEntry();
+            }
+
+            frame();
+
+            scene.onBeforeDrawPhaseObservable.remove(drawObserver);
+            if (removeObserver) {
+                scene.onAfterRenderTargetsRenderObservable.remove(removeObserver);
+            }
+            clearColor.mockRestore();
+
+            expect(drawn).toHaveLength(2);
+            expect(drawn[0].hasVelocity).toBe(true);
+            expect(drawn[1].hasVelocity).toBe(true);
+            expect(drawn[1].color).toBe(drawn[0].color);
+            expect(drawn[1].color).toBeTruthy();
+            expect(drawn.map((draw) => draw.allocated)).toEqual([true, true]);
+            expect(drawn.map((draw) => draw.mrtCount)).toEqual([drawn[0].mrtCount, drawn[0].mrtCount]);
+            expect(drawn.map((draw) => draw.clears)).toEqual([1, 1]);
+            expect(boundSizes()).toEqual([
+                ["firstOverlap", ...CanvasSize],
+                ["secondOverlap", ...CanvasSize],
+            ]);
+
+            // Removing the material dependency afterwards releases the entry cleanly.
+            mesh.setEnabled(false);
+            frames(2);
+            expect(boundSizes()).toEqual([
+                ["firstOverlap", 64, 32],
+                ["secondOverlap", 64, 32],
+            ]);
+
+            mesh.dispose();
+            material.dispose();
+            texture.dispose();
+            output.dispose();
+        }
+    );
+
+    it("does not promote a direct draw to a permanent manual dependency while another list owner still schedules the shared RTT across separate frames", async () => {
+        const offscreenCam = camera("sharedDirectOffscreen", [64, 32]);
+        const ownerA = camera("sharedDirectOwnerA");
+        const ownerB = camera("sharedDirectOwnerB");
+        scene.activeCameras = [offscreenCam, ownerA, ownerB];
+
+        const taa = new TAARenderingPipeline("taaSharedDirect", scene, [offscreenCam]);
+        taa.reprojectHistory = true;
+
+        const sharedRtt = auxiliary(offscreenCam);
+        ownerA.customRenderTargets.push(sharedRtt);
+        ownerB.customRenderTargets.push(sharedRtt);
+
+        await settle();
+        expect(boundSizes()).toEqual([
+            ["sharedDirectOffscreen", ...CanvasSize],
+            ["sharedDirectOwnerA", ...CanvasSize],
+            ["sharedDirectOwnerB", ...CanvasSize],
+        ]);
+
+        // Frame N: direct draw followed by removing ownerA only (ownerB still lists sharedRtt).
+        const removeAObs = scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+            sharedRtt.render();
+            const index = ownerA.customRenderTargets.indexOf(sharedRtt);
+            if (index !== -1) {
+                ownerA.customRenderTargets.splice(index, 1);
+            }
+        });
+        frame();
+        scene.onAfterRenderTargetsRenderObservable.remove(removeAObs);
+        expect(boundSizes()[0]).toEqual(["sharedDirectOffscreen", ...CanvasSize]);
+
+        // Frame N+1 (no direct draw): removing the remaining ownerB must return offscreenCam to its 64x32 output size.
+        ownerB.customRenderTargets.length = 0;
+        frame();
+        expect(boundSizes()[0]).toEqual(["sharedDirectOffscreen", 64, 32]);
+
+        taa.dispose();
+        sharedRtt.dispose();
+        offscreenCam.outputRenderTarget!.dispose();
+    });
+
+    it("keeps the late post-RTT recheck scoped to camera-local RTTs so adding to scene.customRenderTargets does not resize TAA a frame early", async () => {
+        const offscreenCam = camera("scopedLateOffscreen", [64, 32]);
+        scene.activeCamera = offscreenCam;
+        const taa = new TAARenderingPipeline("taaScopedLate", scene, [offscreenCam]);
+        taa.reprojectHistory = true;
+
+        // Warm up at offscreen size [64, 32].
+        await settle();
+        frames(3);
+        const warmedWatch = watchTaa();
+        frames(2);
+        const warmedHistoryTextures = new Set(warmedWatch.textures());
+        expect(warmedHistoryTextures.size).toBe(2);
+        for (const tex of warmedHistoryTextures) {
+            expect([tex!.width, tex!.height]).toEqual([64, 32]);
+        }
+        expect(boundSizes()).toEqual([["scopedLateOffscreen", 64, 32]]);
+        warmedWatch.restore();
+
+        // A plain camera-local RTT (no TAA) and a scene-listed RTT that shares offscreenCam's TAA.
+        const camRtt = new RenderTargetTexture("plainLateCamRtt", { width: 32, height: 32 }, scene, false);
+        camRtt.renderList = [];
+        const sceneRtt = auxiliary(offscreenCam);
+
+        const transitionWatch = watchTaa();
+        const addBothObs = scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+            offscreenCam.customRenderTargets.push(camRtt);
+            scene.customRenderTargets.push(sceneRtt);
+        });
+
+        // Frame N: sceneRtt cannot draw until frame N+1; offscreenCam must stay at [64, 32] with its warmed TAA history intact.
+        frame();
+        scene.onAfterRenderTargetsRenderObservable.remove(addBothObs);
+        expect(boundSizes()).toEqual([["scopedLateOffscreen", 64, 32]]);
+        expect(transitionWatch.histories.length).toBeGreaterThanOrEqual(1);
+        for (const entry of transitionWatch.histories) {
+            expect([entry.texture!.width, entry.texture!.height]).toEqual([64, 32]);
+            expect(warmedHistoryTextures.has(entry.texture)).toBe(true);
+        }
+        expect(transitionWatch.weights().every((w) => w === taa.factor)).toBe(true);
+        transitionWatch.restore();
+
+        // Frame N+1: sceneRtt now actually draws in scene.customRenderTargets and resizes offscreenCam to CanvasSize.
+        frame();
+        expect(boundSizes()).toEqual([["scopedLateOffscreen", ...CanvasSize]]);
+
+        offscreenCam.customRenderTargets.length = 0;
+        const sceneIndex = scene.customRenderTargets.indexOf(sceneRtt);
+        if (sceneIndex !== -1) {
+            scene.customRenderTargets.splice(sceneIndex, 1);
+        }
+        taa.dispose();
+        camRtt.dispose();
+        sceneRtt.dispose();
+        offscreenCam.outputRenderTarget!.dispose();
+    });
+
+    it("skips a redundant physical framebuffer rebind on a list-only late RTT update, while still rebinding when a callback invalidates framebuffer, subresource, or viewport", async () => {
+        const offscreenCam = camera("noRebindCam");
+        const offscreenOutput = new RenderTargetTexture("noRebindOutput", { width: 64, height: 32 }, scene, true);
+        offscreenOutput.samples = 4;
+        offscreenCam.outputRenderTarget = offscreenOutput;
+        scene.enablePrePassRenderer();
+        scene.activeCamera = offscreenCam;
+        await settle();
+        expect(scene.prePass).toBe(false);
+
+        const lateRtt = new RenderTargetTexture("listOnlyLateRtt", { width: 32, height: 32 }, scene, false);
+        lateRtt.renderList = [];
+
+        const bindSpy = vi.spyOn(engine, "bindFramebuffer");
+        const unbindSpy = vi.spyOn(engine, "unBindFramebuffer");
+        const countOutputBindsBeforeClear = (mutateInCallback: () => void) => {
+            let bindsBeforeClear = 0;
+            let unbindsBeforeClear = 0;
+            let currentTargetAtClear: Nullable<RenderTargetWrapper> = null;
+            let currentSubTargetAtClear = -1;
+            let viewportAtClear = { x: -1, y: -1, z: -1, w: -1 };
+            bindSpy.mockClear();
+            unbindSpy.mockClear();
+            const obs = scene.onAfterRenderTargetsRenderObservable.addOnce(mutateInCallback);
+            const clearSpy = vi.spyOn(engine, "clear").mockImplementationOnce(() => {
+                bindsBeforeClear = bindSpy.mock.calls.filter((call) => call[0] === offscreenOutput.renderTarget).length;
+                unbindsBeforeClear = unbindSpy.mock.calls.filter((call) => call[0] === offscreenOutput.renderTarget).length;
+                currentTargetAtClear = engine._currentRenderTarget;
+                currentSubTargetAtClear = engine._currentSubTarget;
+                const vp = (engine as any)._viewportCached;
+                viewportAtClear = { x: vp.x, y: vp.y, z: vp.z, w: vp.w };
+            });
+            frame();
+            scene.onAfterRenderTargetsRenderObservable.remove(obs);
+            clearSpy.mockRestore();
+            return { bindsBeforeClear, unbindsBeforeClear, currentTargetAtClear, currentSubTargetAtClear, viewportAtClear };
+        };
+
+        // 1. List-only update leaving framebuffer, subresource, and viewport intact: exactly 1 physical bind and 0 unbinds/resolves before clear.
+        const listOnly = countOutputBindsBeforeClear(() => {
+            offscreenCam.customRenderTargets.push(lateRtt);
+        });
+        expect(listOnly.bindsBeforeClear).toBe(1);
+        expect(listOnly.unbindsBeforeClear).toBe(0);
+        expect(listOnly.currentTargetAtClear).toBe(offscreenOutput.renderTarget);
+        expect(listOnly.currentSubTargetAtClear).toBe(0);
+
+        // 2. Callback invalidates framebuffer (unbinds to default framebuffer) + removes list entry: rebinds before clear.
+        const unbound = countOutputBindsBeforeClear(() => {
+            offscreenCam.customRenderTargets.length = 0;
+            engine.restoreDefaultFramebuffer();
+        });
+        expect(unbound.bindsBeforeClear).toBe(2);
+        expect(unbound.currentTargetAtClear).toBe(offscreenOutput.renderTarget);
+        expect(unbound.currentSubTargetAtClear).toBe(0);
+
+        // 3. Callback binds a different subresource (layer 1) of the same wrapper + adds list entry: rebinds subresource 0 before clear.
+        const wrongSubresource = countOutputBindsBeforeClear(() => {
+            offscreenCam.customRenderTargets.push(lateRtt);
+            engine.bindFramebuffer(offscreenOutput.renderTarget!, 0, undefined, undefined, false, 0, 1);
+        });
+        expect(wrongSubresource.bindsBeforeClear).toBe(3); // initial bind + callback layer-1 bind + restoring layer-0 bind
+        expect(wrongSubresource.currentTargetAtClear).toBe(offscreenOutput.renderTarget);
+        expect(wrongSubresource.currentSubTargetAtClear).toBe(0);
+
+        // 4. Callback invalidates viewport via setDirectViewport + removes list entry: rebinds to restore full viewport before clear.
+        const wrongViewport = countOutputBindsBeforeClear(() => {
+            offscreenCam.customRenderTargets.length = 0;
+            engine.setDirectViewport(0, 0, 16, 16);
+        });
+        expect(wrongViewport.bindsBeforeClear).toBe(2);
+        expect(wrongViewport.currentTargetAtClear).toBe(offscreenOutput.renderTarget);
+        expect(wrongViewport.viewportAtClear).toEqual({ x: 0, y: 0, z: 64, w: 32 });
+
+        bindSpy.mockRestore();
+        unbindSpy.mockRestore();
+        lateRtt.dispose();
+        offscreenOutput.dispose();
+    });
 });
