@@ -923,7 +923,7 @@ export class PrePassRenderer {
             !camera.isRigCamera &&
             !camera._multiviewTexture &&
             this._scene.getFrameId() === this._lastCameraFrame &&
-            (GetCameraOutput(camera)?.uniqueId ?? -1) === this._lastCameraOutputId
+            (GetCameraOutput(this._scene, camera)?.uniqueId ?? -1) === this._lastCameraOutputId
         ) {
             // This camera overlays its image on the one the previous camera drew to the same output in this frame, whose color _beforeDraw
             // does not clear: it renders through the same target, whatever changed since (a texture first rendered between the two cameras)
