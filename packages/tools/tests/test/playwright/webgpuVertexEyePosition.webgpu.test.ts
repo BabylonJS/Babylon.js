@@ -20,7 +20,7 @@ test("WebGPU vertex-forwarded vEyePosition compiles and renders distinct left an
             const engine = window.engine as WebGPUEngine;
             const device = engine._device;
 
-            const runEyeSelectionCase = async (includeRightEyeInVertex: boolean) => {
+            const runEyeSelectionCase = async (includeRightEyeInVertex: boolean, swizzledXyzOnly: boolean) => {
                 const processor = engine._getShaderProcessor(BABYLON.ShaderLanguage.WGSL) as any;
                 const context = engine._getShaderProcessingContext(BABYLON.ShaderLanguage.WGSL, true);
                 const prevPureMode = processor.pureMode;
@@ -50,12 +50,17 @@ test("WebGPU vertex-forwarded vEyePosition compiles and renders distinct left an
                         "  vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;\n" +
                         "  vertexOutputs.position = vec4<f32>(p, 0.0, 1.0);\n" +
                         "}\n";
-                    const fragmentSource =
-                        fragUbo +
-                        "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
-                        "  let eye = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u);\n" +
-                        "  fragmentOutputs.color = vec4<f32>(eye.xyz, scene.vEyePosition.w);\n" +
-                        "}\n";
+                    const fragmentSource = swizzledXyzOnly
+                        ? fragUbo +
+                          "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
+                          "  let eye = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
+                          "  fragmentOutputs.color = vec4<f32>(eye, scene.vEyePosition.w);\n" +
+                          "}\n"
+                        : fragUbo +
+                          "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
+                          "  let eye = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u);\n" +
+                          "  fragmentOutputs.color = vec4<f32>(eye.x, eye.y, eye.w, scene.vEyePosition.w);\n" +
+                          "}\n";
 
                     ({ vertexCode, fragmentCode } = processor.finalizeShaders(vertexSource, fragmentSource));
                 } finally {
@@ -74,8 +79,9 @@ test("WebGPU vertex-forwarded vEyePosition compiles and renders distinct left an
                     size: 32,
                     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
                 });
-                // Left eye: red (1, 0, 0, 1), Right eye: green (0, 1, 0, 1).
-                device.queue.writeBuffer(uniformBuffer, 0, new Float32Array([1, 0, 0, 1, 0, 1, 0, 1]));
+                // Left eye: (1, 0, 0, 0.8), Right eye: (0, 1, 0, 0.2) so `.w` differs between eyes while
+                // explicit `scene.vEyePosition.w` must stay 0.8 (~204) for BOTH eyes.
+                device.queue.writeBuffer(uniformBuffer, 0, new Float32Array([1, 0, 0, 0.8, 0, 1, 0, 0.2]));
 
                 const target = device.createTexture({
                     size: [4, 2, 1],
@@ -139,24 +145,31 @@ test("WebGPU vertex-forwarded vEyePosition compiles and renders distinct left an
                 }
             };
 
-            const forwardedCase = await runEyeSelectionCase(true);
-            const fallbackCase = await runEyeSelectionCase(false);
+            const packedCase = await runEyeSelectionCase(true, true);
+            const fullVec4Case = await runEyeSelectionCase(true, false);
+            const fallbackCase = await runEyeSelectionCase(false, false);
             return {
                 useVertexEyePosition: engine.useVertexEyePosition,
-                forwardedCase,
+                packedCase,
+                fullVec4Case,
                 fallbackCase,
             };
         });
 
         expect(result.useVertexEyePosition).toBe(true);
-        // Matched multiview vertex + fragment: forwards via flat varying and preserves distinct left/right eye values.
-        expect(result.forwardedCase.forwarded).toBe(true);
-        expect(result.forwardedCase.leftEyePixel).toEqual([255, 0, 0, 255]);
-        expect(result.forwardedCase.rightEyePixel).toEqual([0, 255, 0, 255]);
-        // Mismatched vertex (missing vEyePositionR): leaves fragment select untouched and still preserves distinct left/right eyes.
+        // Swizzled `.xyz` select + explicit `scene.vEyePosition.w`: both eyes preserve left-eye `.w` (~204).
+        expect(result.packedCase.forwarded).toBe(true);
+        expect(result.packedCase.leftEyePixel).toEqual([255, 0, 0, 204]);
+        expect(result.packedCase.rightEyePixel).toEqual([0, 255, 0, 204]);
+        // Full-vec4 select + explicit `scene.vEyePosition.w`: B channel tracks per-eye `select(...).w` (204 vs 51)
+        // while A channel preserves explicit left-eye `scene.vEyePosition.w` (204) in both eyes.
+        expect(result.fullVec4Case.forwarded).toBe(true);
+        expect(result.fullVec4Case.leftEyePixel).toEqual([255, 0, 204, 204]);
+        expect(result.fullVec4Case.rightEyePixel).toEqual([0, 255, 51, 204]);
+        // Mismatched vertex (missing vEyePositionR): leaves fragment select untouched and still preserves both eyes + left-eye alpha.
         expect(result.fallbackCase.forwarded).toBe(false);
-        expect(result.fallbackCase.leftEyePixel).toEqual([255, 0, 0, 255]);
-        expect(result.fallbackCase.rightEyePixel).toEqual([0, 255, 0, 255]);
+        expect(result.fallbackCase.leftEyePixel).toEqual([255, 0, 204, 204]);
+        expect(result.fallbackCase.rightEyePixel).toEqual([0, 255, 51, 204]);
     } finally {
         await page.evaluate(evaluateDisposeEngine);
     }

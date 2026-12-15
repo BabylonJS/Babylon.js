@@ -844,13 +844,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._compatibilityMode = mode;
     }
 
+    private readonly _useVertexEyePositionOption: boolean | undefined;
+
     /**
      * Gets whether WGSL shaders forward `vEyePosition` from the vertex stage via a `flat` varying
      * instead of reading it from uniform buffers in the fragment stage.
      * Configured at creation time via `WebGPUEngineOptions.useVertexEyePosition` (or auto-detected from `adapter.info`).
      */
     public get useVertexEyePosition(): boolean {
-        return (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition;
+        return (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL | undefined)?.useVertexEyePosition ?? this._useVertexEyePositionOption ?? false;
     }
 
     /**
@@ -906,6 +908,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         options.enableGPUDebugMarkers = options.enableGPUDebugMarkers ?? false;
 
         this._enableGPUDebugMarkers = options.enableGPUDebugMarkers;
+        this._useVertexEyePositionOption = options.useVertexEyePosition;
 
         Logger.Log(`Babylon.js v${AbstractEngine.Version} - ${this.description} engine`);
         if (!navigator.gpu) {
@@ -931,8 +934,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         this._shaderProcessor = new WebGPUShaderProcessorGLSL();
         const shaderProcessorWGSL = new WebGPUShaderProcessorWGSL();
-        if (options.useVertexEyePosition !== undefined) {
-            shaderProcessorWGSL.useVertexEyePosition = options.useVertexEyePosition;
+        if (this._useVertexEyePositionOption !== undefined) {
+            shaderProcessorWGSL.useVertexEyePosition = this._useVertexEyePositionOption;
         }
         this._shaderProcessorWGSL = shaderProcessorWGSL;
     }
@@ -994,7 +997,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         this._adapterSupportedLimits = this._adapter.limits;
                         this._adapterInfo = this._adapter.info;
                         (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition =
-                            this._options.useVertexEyePosition ?? ShouldUseVertexEyePosition(this._adapterInfo);
+                            this._useVertexEyePositionOption ?? ShouldUseVertexEyePosition(this._adapterInfo);
 
                         const deviceDescriptor = this._options.deviceDescriptor ?? {};
                         const requiredFeatures = deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
