@@ -10,7 +10,7 @@ const globalConfig = {
     pgRoot: "https://playground.babylonjs.com",
 };
 
-describe("native scene construction retries", () => {
+describe("visualization scene construction retries", () => {
     const attempts = { count: 0 };
     const testWindow = { seed: 0, Math: { random: Math.random }, scene: undefined };
     const sceneMetadata = {
@@ -38,28 +38,26 @@ describe("native scene construction retries", () => {
         vi.useRealTimers();
     });
 
-    it("reports a native construction error after one attempt with no retry timers", async () => {
-        vi.stubGlobal("__babylonNativePlaywright", true);
-        await expect(evaluatePrepareScene({ sceneMetadata, globalConfig })).rejects.toThrow("permanent scene error");
+    it("reports a construction error immediately when retries are disabled", async () => {
+        await expect(evaluatePrepareScene({ sceneMetadata, globalConfig, maxSnippetRetries: 0 })).rejects.toThrow("permanent scene error");
         expect(attempts.count).toBe(1);
         expect(console.error).toHaveBeenCalledOnce();
         expect(vi.getTimerCount()).toBe(0);
     });
 
     it("retains the five delayed retries for browser scenes", async () => {
-        vi.stubGlobal("__babylonNativePlaywright", false);
         const result = evaluatePrepareScene({ sceneMetadata, globalConfig });
         await Promise.all([expect(result).rejects.toThrow("permanent scene error"), vi.advanceTimersByTimeAsync(2500)]);
         expect(attempts.count).toBe(6);
         expect(vi.getTimerCount()).toBe(0);
     });
 
-    it("still awaits asynchronous native scene creation", async () => {
-        vi.stubGlobal("__babylonNativePlaywright", true);
+    it("still awaits asynchronous scene creation when retries are disabled", async () => {
         await expect(
             evaluatePrepareScene({
                 sceneMetadata: { ...sceneMetadata, snippetCode: "async function createScene() { return { ready: true }; }" },
                 globalConfig,
+                maxSnippetRetries: 0,
             })
         ).resolves.toBe(true);
         expect(testWindow.scene).toEqual({ ready: true });
