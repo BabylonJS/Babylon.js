@@ -259,7 +259,8 @@ export class MaterialHelper {
      * @param samplersList The sampler list
      * @param projectedLightTexture defines if projected texture must be used
      * @param uniformBuffersList defines an optional list of uniform buffers
-     * @param updateOnlyBuffersList True to only update the uniformBuffersList array
+     * @param updateOnlyBuffersList True if the lists already hold the uniforms and samplers of this light slot, from an earlier effect: only the
+     * uniform buffers, and the uniforms and samplers of the light's kind that the lists lack, are then added
      */
     public static PrepareUniformsAndSamplersForLight: (
         lightIndex: number,
