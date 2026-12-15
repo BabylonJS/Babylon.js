@@ -1139,17 +1139,13 @@ export class ParticleSystem extends ThinParticleSystem {
     public override clone(name: string, newEmitter: any, cloneTexture = false): ParticleSystem {
         const custom = { ...this._customWrappers };
         let program: any = null;
+        let customShaderEffect: Nullable<Effect> = null;
         const engine = this._engine;
         if (_IsSideEffectImplemented(engine.createEffectForParticles)) {
             if (this.customShader != null) {
                 program = this.customShader;
                 const defines: string = program.shaderOptions.defines.length > 0 ? program.shaderOptions.defines.join("\n") : "";
-                const effect = engine.createEffectForParticles(program.shaderPath.fragmentElement, program.shaderOptions.uniforms, program.shaderOptions.samplers, defines);
-                if (!custom[0]) {
-                    this.setCustomEffect(effect, 0);
-                } else {
-                    custom[0].effect = effect;
-                }
+                customShaderEffect = engine.createEffectForParticles(program.shaderPath.fragmentElement, program.shaderOptions.uniforms, program.shaderOptions.samplers, defines);
             }
         }
 
@@ -1166,6 +1162,9 @@ export class ParticleSystem extends ThinParticleSystem {
         result.name = name;
         result.customShader = program;
         result._customWrappers = custom;
+        if (customShaderEffect) {
+            result._customWrappers[0] = result._createOwnedCustomWrapper(customShaderEffect);
+        }
         result._copyCustomEffectResolversFrom(this, program != null);
 
         if (clonedTexture) {

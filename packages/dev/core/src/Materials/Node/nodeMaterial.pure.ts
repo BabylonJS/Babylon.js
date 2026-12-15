@@ -281,6 +281,7 @@ export class NodeMaterial extends NodeMaterialBase {
     private _animationFrame = -1;
     private _buildIsInProgress = false;
     private _particleInternalBindEffects = new WeakSet<Effect>();
+    private _particleEffectCaches: Nullable<Array<Map<string, Effect>>> = null;
 
     /** Define the Url to load node editor script */
     public static EditorURL = `${Tools._DefaultCdnUrl}/v${AbstractEngine.Version}/nodeEditor/babylon.nodeEditor.js`;
@@ -1462,6 +1463,11 @@ export class NodeMaterial extends NodeMaterialBase {
     ) {
         let tempName = this.name + this._buildId + "_" + blendMode;
         let registeredBuildId = this._buildId;
+        const effectsByVariantKey = new Map<string, Effect>();
+        if (!this._particleEffectCaches) {
+            this._particleEffectCaches = [];
+        }
+        this._particleEffectCaches.push(effectsByVariantKey);
 
         type ParticleResolverState = {
             defines: NodeMaterialDefines;
@@ -1470,11 +1476,13 @@ export class NodeMaterial extends NodeMaterialBase {
             lastJoin: string;
             lastNodeDefinesStr: string;
             lastResolved: Nullable<Effect>;
-            effectsByKey: Map<string, Effect>;
             fallbackBindObservers?: Map<Effect, Observer<Effect>>;
             fallbackDisposeObserverRegistered?: boolean;
         };
         const stateBySystem = new WeakMap<IParticleSystem, ParticleResolverState>();
+        const scratchUniforms: Array<string> = [];
+        const scratchAttributes: Array<string> = [];
+        const scratchSamplers: Array<string> = [];
 
         const resolverTarget = particleSystem as {
             _setCustomEffectResolver?: (blendMode: number, resolver: Nullable<(targetSystem: IParticleSystem) => Nullable<Effect>>) => void;
@@ -1492,13 +1500,19 @@ export class NodeMaterial extends NodeMaterialBase {
         };
 
         const resolveEffect = (targetSystem: IParticleSystem): Nullable<Effect> => {
+            let staleBuildEffects: Nullable<Array<Effect>> = null;
             if (registeredBuildId !== this._buildId) {
                 delete Effect.ShadersStore[tempName + "PixelShader"];
                 tempName = this.name + this._buildId + "_" + blendMode;
                 registeredBuildId = this._buildId;
+                if (effectsByVariantKey.size > 0) {
+                    staleBuildEffects = Array.from(effectsByVariantKey.values());
+                    effectsByVariantKey.clear();
+                }
             }
 
             let state = stateBySystem.get(targetSystem);
+            let needsWrapperEviction = false;
             if (!state) {
                 state = {
                     defines: new NodeMaterialDefines(),
@@ -1507,18 +1521,16 @@ export class NodeMaterial extends NodeMaterialBase {
                     lastJoin: "",
                     lastNodeDefinesStr: "",
                     lastResolved: null,
-                    effectsByKey: new Map<string, Effect>(),
                 };
                 stateBySystem.set(targetSystem, state);
             } else if (state.buildId !== this._buildId) {
                 clearFallbackBindObservers(state);
                 state.defines.markAllAsDirty();
-                state.effectsByKey.clear();
                 state.lastResolved = null;
                 state.lastNodeDefinesStr = "";
                 state.lastJoin = "";
                 state.buildId = this._buildId;
-                (targetSystem as { _invalidateResolvedCustomWrappers?: (blendMode: number) => void })._invalidateResolvedCustomWrappers?.(blendMode);
+                needsWrapperEviction = true;
             }
 
             state.particleSystemDefines.length = 0;
@@ -1540,8 +1552,19 @@ export class NodeMaterial extends NodeMaterialBase {
                 state.lastNodeDefinesStr = state.defines.toString();
             }
 
-            const cacheKey = `${state.lastNodeDefinesStr}\n---\n${currentJoin}`;
-            let resolved = state.effectsByKey.get(cacheKey);
+            let systemLayoutKey: string;
+            if (typeof targetSystem.fillUniformsAttributesAndSamplerNames === "function") {
+                scratchUniforms.length = 0;
+                scratchAttributes.length = 0;
+                scratchSamplers.length = 0;
+                targetSystem.fillUniformsAttributesAndSamplerNames(scratchUniforms, scratchAttributes, scratchSamplers);
+                systemLayoutKey = `${targetSystem.vertexShaderName ?? "particles"}|${targetSystem.isAnimationSheetEnabled ? 1 : 0}|${scratchAttributes.join(",")}|${scratchUniforms.join(",")}|${scratchSamplers.join(",")}`;
+            } else {
+                systemLayoutKey = `${targetSystem.vertexShaderName ?? "particles"}|${targetSystem.isAnimationSheetEnabled ? 1 : 0}`;
+            }
+
+            const cacheKey = `${systemLayoutKey}\n---\n${state.lastNodeDefinesStr}\n---\n${currentJoin}`;
+            let resolved = effectsByVariantKey.get(cacheKey);
             if (!resolved) {
                 Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, undefined, this.shaderLanguage);
 
@@ -1566,33 +1589,48 @@ export class NodeMaterial extends NodeMaterialBase {
                         this._checkInternals(boundEffect);
                     });
                 }
-                if (!hasPreBindResolver) {
-                    if (!state.fallbackBindObservers) {
-                        state.fallbackBindObservers = new Map<Effect, Observer<Effect>>();
-                    }
-                    if (!state.fallbackBindObservers.has(resolved)) {
-                        const fallbackObserver = resolved.onBindObservable.add((boundEffect) => {
-                            const updated = resolveEffect(targetSystem);
-                            if (updated && updated !== boundEffect) {
-                                targetSystem.setCustomEffect(updated, blendMode);
-                            }
-                        });
-                        if (fallbackObserver) {
-                            state.fallbackBindObservers.set(resolved, fallbackObserver);
+                effectsByVariantKey.set(cacheKey, resolved);
+            }
+
+            // Release previous build's effect references AFTER acquiring the new build's effect so
+            // warm effect-cache hits stay alive through synchronous onCompiled and stay balanced.
+            if (staleBuildEffects) {
+                for (const staleEffect of staleBuildEffects) {
+                    staleEffect.dispose?.();
+                }
+            }
+
+            // Evict old resolved drawContexts AFTER createEffectForParticles so synchronous onCompiled
+            // callbacks never see an empty/null custom wrapper slot.
+            if (needsWrapperEviction) {
+                (targetSystem as { _invalidateResolvedCustomWrappers?: (blendMode: number) => void })._invalidateResolvedCustomWrappers?.(blendMode);
+            }
+
+            if (!hasPreBindResolver) {
+                if (!state.fallbackBindObservers) {
+                    state.fallbackBindObservers = new Map<Effect, Observer<Effect>>();
+                }
+                if (!state.fallbackBindObservers.has(resolved)) {
+                    const fallbackObserver = resolved.onBindObservable.add((boundEffect) => {
+                        const updated = resolveEffect(targetSystem);
+                        if (updated && updated !== boundEffect) {
+                            targetSystem.setCustomEffect(updated, blendMode);
                         }
-                    }
-                    if (!state.fallbackDisposeObserverRegistered) {
-                        const disposeObservable = (targetSystem as { onDisposeObservable?: Observable<unknown> }).onDisposeObservable;
-                        if (disposeObservable) {
-                            state.fallbackDisposeObserverRegistered = true;
-                            const capturedState = state;
-                            disposeObservable.addOnce(() => {
-                                clearFallbackBindObservers(capturedState);
-                            });
-                        }
+                    });
+                    if (fallbackObserver) {
+                        state.fallbackBindObservers.set(resolved, fallbackObserver);
                     }
                 }
-                state.effectsByKey.set(cacheKey, resolved);
+                if (!state.fallbackDisposeObserverRegistered) {
+                    const disposeObservable = (targetSystem as { onDisposeObservable?: Observable<unknown> }).onDisposeObservable;
+                    if (disposeObservable) {
+                        state.fallbackDisposeObserverRegistered = true;
+                        const capturedState = state;
+                        disposeObservable.addOnce(() => {
+                            clearFallbackBindObservers(capturedState);
+                        });
+                    }
+                }
             }
 
             state.lastResolved = resolved;
@@ -2134,6 +2172,16 @@ export class NodeMaterial extends NodeMaterialBase {
 
         this.onBuildObservable.clear();
         this.onBuildErrorObservable.clear();
+
+        if (this._particleEffectCaches) {
+            for (const cache of this._particleEffectCaches) {
+                for (const effect of cache.values()) {
+                    effect.dispose?.();
+                }
+                cache.clear();
+            }
+            this._particleEffectCaches = null;
+        }
 
         if (this._imageProcessingObserver) {
             this._imageProcessingConfiguration.onUpdateParameters.remove(this._imageProcessingObserver);

@@ -463,6 +463,20 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
         this._ownedCustomWrappers.add(wrapper);
     }
 
+    /**
+     * Creates and tracks a DrawWrapper exclusively owned by this particle system so dispose() releases its drawContext exactly once.
+     * @internal
+     */
+    protected _createOwnedCustomWrapper(effect: Nullable<Effect>): DrawWrapper {
+        const wrapper = new DrawWrapper(this._engine);
+        wrapper.effect = effect;
+        if (wrapper.drawContext) {
+            wrapper.drawContext.useInstancing = this._useInstancing;
+        }
+        this._trackOwnedCustomWrapper(wrapper);
+        return wrapper;
+    }
+
     private _disposeOwnedCustomWrapper(wrapper: Nullable<DrawWrapper>): void {
         if (wrapper && this._ownedCustomWrappers?.delete(wrapper)) {
             wrapper.drawContext?.dispose();
@@ -549,13 +563,7 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
             const slot = Number(key);
             const sourceWrapper = this._customWrappers[slot];
             if (sourceWrapper) {
-                const cloneWrapper = new DrawWrapper(this._engine);
-                cloneWrapper.effect = sourceWrapper.effect;
-                if (cloneWrapper.drawContext) {
-                    cloneWrapper.drawContext.useInstancing = this._useInstancing;
-                }
-                this._customWrappers[slot] = cloneWrapper;
-                this._trackOwnedCustomWrapper(cloneWrapper);
+                this._customWrappers[slot] = this._createOwnedCustomWrapper(sourceWrapper.effect);
             }
         }
     }
@@ -566,7 +574,11 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
      * @returns The effect
      */
     public getCustomEffect(blendMode: number = 0): Nullable<Effect> {
-        return this._customWrappers[blendMode]?.effect ?? this._customWrappers[0]!.effect;
+        const customWrapper = this._customWrappers[blendMode];
+        if (customWrapper != null) {
+            return customWrapper.effect;
+        }
+        return this._customWrappers[0]?.effect ?? null;
     }
 
     /**

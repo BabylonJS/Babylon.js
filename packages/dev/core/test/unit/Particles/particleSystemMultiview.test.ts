@@ -5,6 +5,7 @@ import { fileURLToPath } from "url";
 import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { Effect } from "core/Materials/effect";
 import { NodeMaterial } from "core/Materials/Node/nodeMaterial";
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -175,13 +176,17 @@ describe("ParticleSystem and GPUParticleSystem multiview support", () => {
                 system.setCustomEffect(explicitStdEffect, ParticleSystem.BLENDMODE_STANDARD);
                 const stdWrapper = (system as any)._getWrapper(ParticleSystem.BLENDMODE_STANDARD);
                 expect(stdWrapper.effect).toBe(explicitStdEffect);
+                expect(system.getCustomEffect(ParticleSystem.BLENDMODE_STANDARD)).toBe(explicitStdEffect);
 
                 // Un-overridden blend mode (BLENDMODE_ADD = 3) still falls back to slot-0 resolver.
                 const addWrapper = (system as any)._getWrapper(ParticleSystem.BLENDMODE_ADD);
                 expect(addWrapper.effect.name.fragmentElement).toContain("particleNodeMat2");
+                expect(system.getCustomEffect(ParticleSystem.BLENDMODE_ADD)).toBe(addWrapper.effect);
 
-                // Explicitly clearing BLENDMODE_STANDARD with setCustomEffect(null, STANDARD) falls back to built-in shader (not slot 0).
+                // Explicitly clearing BLENDMODE_STANDARD with setCustomEffect(null, STANDARD) falls back to built-in shader (not slot 0)
+                // and getCustomEffect(BLENDMODE_STANDARD) returns null rather than slot 0.
                 system.setCustomEffect(null, ParticleSystem.BLENDMODE_STANDARD);
+                expect(system.getCustomEffect(ParticleSystem.BLENDMODE_STANDARD)).toBeNull();
                 const builtinStdWrapper = (system as any)._getWrapper(ParticleSystem.BLENDMODE_STANDARD);
                 const builtinName = String(builtinStdWrapper.effect.name?.fragmentElement ?? builtinStdWrapper.effect.name);
                 expect(builtinName).not.toContain("particleNodeMat2");
@@ -300,12 +305,20 @@ describe("ParticleSystem and GPUParticleSystem multiview support", () => {
                 expect(origOneOneCtx.dispose).not.toHaveBeenCalled();
                 expect(origMultCtx.dispose).not.toHaveBeenCalled();
 
-                // 2. Repeated clone/resolve/dispose cycles do not accumulate onBindObservable observers or leak clones.
+                // 2. Repeated clone/resolve/dispose cycles do not accumulate onBindObservable observers,
+                // leak clones, or increment Effect._refCount.
+                const sharedMonoEffect = (system as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+                expect(sharedMonoEffect._refCount).toBe(1);
+
                 let sharedMvEffect: any = null;
                 for (let i = 0; i < 4; i++) {
                     const c = system.clone(`${system.name}_cycle_${i}`, Vector3.Zero());
                     const monoCtx = (c as any)._customWrappers[ParticleSystem.BLENDMODE_ONEONE].drawContext;
                     const multCtx = (c as any)._customWrappers[ParticleSystem.BLENDMODE_MULTIPLY].drawContext;
+
+                    // Resolve mono first, then multiview.
+                    expect((c as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect).toBe(sharedMonoEffect);
+                    expect(sharedMonoEffect._refCount).toBe(1);
 
                     xrCamera.outputRenderTarget = multiviewOutput;
                     engine.bindMultiviewFramebuffer(multiviewOutput.renderTarget!);
@@ -316,10 +329,13 @@ describe("ParticleSystem and GPUParticleSystem multiview support", () => {
                     xrCamera.outputRenderTarget = null;
 
                     expect(sharedMvEffect.onBindObservable.observers.length).toBe(1);
+                    expect(sharedMvEffect._refCount).toBe(1);
                     c.dispose();
                     expect(monoCtx.dispose).toHaveBeenCalledTimes(1);
                     expect(mvCtx.dispose).toHaveBeenCalledTimes(1);
                     expect(multCtx.dispose).toHaveBeenCalledTimes(1);
+                    expect(sharedMonoEffect._refCount).toBe(1);
+                    expect(sharedMvEffect._refCount).toBe(1);
                 }
 
                 // Binding the shared multiview effect runs _checkInternals exactly once regardless of prior clones.
@@ -327,7 +343,136 @@ describe("ParticleSystem and GPUParticleSystem multiview support", () => {
                 sharedMvEffect.onBindObservable.notifyObservers(sharedMvEffect);
                 expect(checkInternalsSpy).toHaveBeenCalledTimes(1);
             }
+
+            // 3. Rebuilding NodeMaterial with a synchronous warm effect-cache hit keeps getCustomEffect valid
+            // inside onCompiled, evicts old drawContexts, and keeps Effect._refCount balanced.
+            const rebuildMat = new NodeMaterial("particleWarmRebuildMat", scene);
+            rebuildMat.setToDefaultParticle();
+            rebuildMat.build(false);
+            if (rebuildMat.buildIsInProgress) {
+                await new Promise<void>((resolve) => rebuildMat.onBuildObservable.addOnce(() => resolve()));
+            }
+            const rebuildPs = new ParticleSystem("warmRebuildPs", 16, scene);
+            const seenCustomEffectsInOnCompiled: Array<unknown> = [];
+            let onCompiledCalls = 0;
+            rebuildMat.createEffectForParticles(rebuildPs, () => {
+                onCompiledCalls++;
+                seenCustomEffectsInOnCompiled.push(rebuildPs.getCustomEffect(ParticleSystem.BLENDMODE_ONEONE));
+            });
+            const initialBuildId = rebuildMat.buildId;
+            const initialWrapper = (rebuildPs as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+            const initialEffect = initialWrapper.effect;
+            const initialCtx = initialWrapper.drawContext;
+            expect(initialEffect._refCount).toBe(1);
+
+            // Rebuild in place -> old build's effect is evicted (_refCount -> 0).
+            rebuildMat.build(false);
+            if (rebuildMat.buildIsInProgress) {
+                await new Promise<void>((resolve) => rebuildMat.onBuildObservable.addOnce(() => resolve()));
+            }
+            const secondBuildId = rebuildMat.buildId;
+            const secondWrapper = (rebuildPs as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+            const secondEffect = secondWrapper.effect;
+            const secondCtx = secondWrapper.drawContext;
+            expect(secondEffect).not.toBe(initialEffect);
+            expect(initialEffect._refCount).toBe(0);
+            expect(initialEffect.isDisposed).toBe(true);
+            expect(initialCtx.dispose).toHaveBeenCalledTimes(1);
+            expect(secondEffect._refCount).toBe(1);
+
+            // Now force a warm effect-cache hit by pre-warming buildId + 1 in the engine cache (isReady() === true)
+            // so createEffectForParticles invokes onCompiled synchronously during rebuild resolution.
+            const warmBuildId = secondBuildId + 100;
+            const warmShaderName = `${rebuildMat.name}${warmBuildId}_${ParticleSystem.BLENDMODE_ONEONE}`;
+            const prewarmedEffect = engine.createEffectForParticles(
+                warmShaderName,
+                (rebuildMat as any)._fragmentCompilationState.uniforms,
+                (rebuildMat as any)._fragmentCompilationState.samplers,
+                secondEffect.defines,
+                undefined,
+                undefined,
+                undefined,
+                rebuildPs,
+                rebuildMat.shaderLanguage
+            );
+            vi.spyOn(prewarmedEffect, "isReady").mockReturnValue(true);
+            const prewarmRefBefore = prewarmedEffect._refCount;
+
+            onCompiledCalls = 0;
+            seenCustomEffectsInOnCompiled.length = 0;
+            rebuildMat.buildId = warmBuildId;
+            const warmWrapper = (rebuildPs as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+            expect(warmWrapper.effect).toBe(prewarmedEffect);
+            expect(onCompiledCalls).toBe(1);
+            expect(seenCustomEffectsInOnCompiled[0]).toBe(secondEffect);
+            expect(secondCtx.dispose).toHaveBeenCalledTimes(1);
+            expect(secondEffect._refCount).toBe(0);
+            expect(prewarmedEffect._refCount).toBe(prewarmRefBefore + 1);
+            expect(warmBuildId).not.toBe(initialBuildId);
+
+            // Disposing the NodeMaterial releases its acquired variant effect reference cleanly.
+            rebuildMat.dispose();
+            expect(prewarmedEffect._refCount).toBe(prewarmRefBefore);
+            prewarmedEffect.dispose();
+
+            // 4. Legacy customShader clone gets its own DrawWrapper/drawContext (never overwriting or sharing the source's
+            // NodeMaterial slot-0 wrapper) and keeps working after the source system is disposed (both CPU & GPU).
+            const legacyMat = new NodeMaterial("particleLegacyCloneMat", scene);
+            legacyMat.setToDefaultParticle();
+            legacyMat.build(false);
+            if (legacyMat.buildIsInProgress) {
+                await new Promise<void>((resolve) => legacyMat.onBuildObservable.addOnce(() => resolve()));
+            }
+            const legacySources = [new ParticleSystem("cpuLegacySrc", 16, scene), new GPUParticleSystem("gpuLegacySrc", { capacity: 16 }, scene)];
+            for (const src of legacySources) {
+                legacyMat.createEffectForParticles(src);
+                const srcWrapperBefore = (src as any)._customWrappers[ParticleSystem.BLENDMODE_ONEONE];
+                const srcEffectBefore = src.getCustomEffect(ParticleSystem.BLENDMODE_ONEONE);
+                const srcCtxBefore = srcWrapperBefore.drawContext;
+
+                src.customShader = {
+                    shaderPath: { fragmentElement: "legacyCustomClone" },
+                    shaderOptions: { uniforms: [], samplers: [], defines: ["#define LEGACY_CUSTOM"] },
+                };
+                Effect.ShadersStore["legacyCustomClonePixelShader"] = "void main(void) { gl_FragColor = vec4(1.0); }";
+
+                const legacyClone = src.clone(`${src.name}_legacyClone`, Vector3.Zero());
+                // Source's slot-0 NodeMaterial wrapper and effect were NOT overwritten by cloning.
+                expect((src as any)._customWrappers[ParticleSystem.BLENDMODE_ONEONE]).toBe(srcWrapperBefore);
+                expect(src.getCustomEffect(ParticleSystem.BLENDMODE_ONEONE)).toBe(srcEffectBefore);
+
+                const cloneWrapper = (legacyClone as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+                const cloneCtx = cloneWrapper.drawContext;
+                expect(cloneWrapper).not.toBe(srcWrapperBefore);
+                expect(cloneCtx).not.toBe(srcCtxBefore);
+                expect(cloneWrapper.effect.defines).toContain("#define LEGACY_CUSTOM");
+
+                // Disposing the source disposes source's drawContext but leaves the clone's drawContext intact and renderable.
+                src.dispose();
+                expect(srcCtxBefore.dispose).toHaveBeenCalledTimes(1);
+                expect(cloneCtx.dispose).not.toHaveBeenCalled();
+                expect((legacyClone as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE)).toBe(cloneWrapper);
+                expect(legacyClone.getCustomEffect(ParticleSystem.BLENDMODE_ONEONE)).toBe(cloneWrapper.effect);
+
+                const enableEffectSpy = vi.spyOn(engine, "enableEffect");
+                await vi.dynamicImportSettled();
+                scene.updateTransformMatrix();
+                if (legacyClone instanceof GPUParticleSystem) {
+                    vi.spyOn((legacyClone as any)._platform, "bindDrawBuffers").mockImplementation(() => {});
+                    (legacyClone as any)._render(0, scene.getViewMatrix());
+                } else {
+                    (legacyClone as any)._render(ParticleSystem.BLENDMODE_ONEONE);
+                }
+                expect(enableEffectSpy).toHaveBeenCalledWith(cloneWrapper);
+                expect(cloneCtx.dispose).not.toHaveBeenCalled();
+                enableEffectSpy.mockRestore();
+
+                // Disposing the clone disposes its own legacy customShader drawContext exactly once.
+                legacyClone.dispose();
+                expect(cloneCtx.dispose).toHaveBeenCalledTimes(1);
+            }
         } finally {
+            delete Effect.ShadersStore["legacyCustomClonePixelShader"];
             await vi.dynamicImportSettled();
             scene.dispose();
             engine.dispose();

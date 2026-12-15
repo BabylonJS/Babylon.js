@@ -540,7 +540,11 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @returns The effect
      */
     public getCustomEffect(blendMode: number = 0): Nullable<Effect> {
-        return this._customWrappers[blendMode]?.effect ?? this._customWrappers[0]!.effect;
+        const customWrapper = this._customWrappers[blendMode];
+        if (customWrapper != null) {
+            return customWrapper.effect;
+        }
+        return this._customWrappers[0]?.effect ?? null;
     }
 
     /**
@@ -2983,12 +2987,13 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
     public clone(name: string, newEmitter: any, cloneTexture = false): GPUParticleSystem {
         const custom = { ...this._customWrappers };
         let program: any = null;
+        let customShaderWrapper: Nullable<DrawWrapper> = null;
         const engine = this._engine as any;
         if (_IsSideEffectImplemented(engine.createEffectForParticles)) {
             if (this.customShader != null) {
                 program = this.customShader;
                 const defines: string = program.shaderOptions.defines.length > 0 ? program.shaderOptions.defines.join("\n") : "";
-                custom[0] = engine.createEffectForParticles(
+                const effect = engine.createEffectForParticles(
                     program.shaderPath.fragmentElement,
                     program.shaderOptions.uniforms,
                     program.shaderOptions.samplers,
@@ -2998,6 +3003,9 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
                     undefined,
                     this
                 );
+                customShaderWrapper = new DrawWrapper(this._engine);
+                customShaderWrapper.effect = effect;
+                custom[0] = customShaderWrapper;
             }
         }
 
@@ -3014,6 +3022,9 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         result.name = name;
         result.customShader = program;
         result._customWrappers = custom;
+        if (customShaderWrapper) {
+            result._trackOwnedCustomWrapper(customShaderWrapper);
+        }
         if (this._customEffectResolvers) {
             const copied = { ...this._customEffectResolvers };
             if (program != null) {
