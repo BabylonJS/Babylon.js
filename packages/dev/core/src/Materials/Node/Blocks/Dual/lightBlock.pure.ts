@@ -16,7 +16,14 @@ import { type Nullable } from "../../../../types";
 import { type Scene } from "../../../../scene.pure";
 import { editableInPropertyPage, PropertyTypeForEdition } from "../../../../Decorators/nodeDecorator";
 import { Logger } from "../../../../Misc/logger";
-import { BindLight, BindLights, PrepareDefinesForLight, PrepareDefinesForLights, PrepareUniformsAndSamplersForLight } from "../../../materialHelper.functions";
+import {
+    AddMissingUniformsAndSamplersOfLightKind,
+    BindLight,
+    BindLights,
+    PrepareDefinesForLight,
+    PrepareDefinesForLights,
+    PrepareUniformsAndSamplersForLight,
+} from "../../../materialHelper.functions";
 import { ShaderLanguage } from "../../../../Materials/shaderLanguage";
 import { RegisterClass } from "../../../../Misc/typeStore";
 
@@ -309,6 +316,18 @@ export class LightBlock extends NodeMaterialBlock {
                 state.shaderLanguage === ShaderLanguage.WGSL,
                 !!defines["SHADOWCSMUBO" + lightIndex]
             );
+            if (onlyUpdateBuffersList) {
+                AddMissingUniformsAndSamplersOfLightKind(
+                    lightIndex,
+                    state.uniforms,
+                    state.samplers,
+                    defines["PROJECTEDLIGHTTEXTURE" + lightIndex],
+                    defines["IESLIGHTTEXTURE" + lightIndex],
+                    defines["CLUSTLIGHT" + lightIndex],
+                    defines["RECTAREALIGHTEMISSIONTEXTURE" + lightIndex],
+                    state.shaderLanguage === ShaderLanguage.WGSL
+                );
+            }
         }
     }
 

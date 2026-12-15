@@ -32,6 +32,7 @@ import { Constants } from "../../../../Engines/constants";
 import { Color3 } from "../../../../Maths/math.color.pure";
 import { Logger } from "core/Misc/logger";
 import {
+    AddMissingUniformsAndSamplersOfLightKind,
     BindLight,
     BindLights,
     PrepareDefinesForLight,
@@ -890,6 +891,18 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
                 state.shaderLanguage === ShaderLanguage.WGSL,
                 !!defines["SHADOWCSMUBO" + lightIndex]
             );
+            if (onlyUpdateBuffersList) {
+                AddMissingUniformsAndSamplersOfLightKind(
+                    lightIndex,
+                    state.uniforms,
+                    state.samplers,
+                    defines["PROJECTEDLIGHTTEXTURE" + lightIndex],
+                    defines["IESLIGHTTEXTURE" + lightIndex],
+                    defines["CLUSTLIGHT" + lightIndex],
+                    defines["RECTAREALIGHTEMISSIONTEXTURE" + lightIndex],
+                    state.shaderLanguage === ShaderLanguage.WGSL
+                );
+            }
         }
     }
 

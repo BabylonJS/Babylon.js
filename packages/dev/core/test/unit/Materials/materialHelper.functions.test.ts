@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import {
+    AddMissingUniformsAndSamplersOfLightKind,
     PrepareUniformsAndSamplersForLight,
     PrepareDefinesForBones,
     PrepareDefinesForLights,
@@ -8,6 +9,7 @@ import {
     AreLightsTexturesReady,
     PrepareAttributesForInstances,
 } from "core/Materials/materialHelper.functions";
+import { MaterialHelper } from "core/Materials/materialHelper";
 import { Logger } from "core/Misc/logger";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { type Scene } from "core/scene";
@@ -34,25 +36,52 @@ describe("PrepareUniformsAndSamplersForLight", () => {
         expect(samplers).not.toContain("tileMaskTexture0");
     });
 
+    it("only adds the uniform buffers with updateOnlyBuffersList", () => {
+        for (const prepare of [PrepareUniformsAndSamplersForLight, MaterialHelper.PrepareUniformsAndSamplersForLight]) {
+            // A plain light first fills the slot's resources
+            const uniforms: string[] = [];
+            const samplers: string[] = [];
+            prepare(0, uniforms, samplers);
+            const uniformsBefore = uniforms.slice();
+            const samplersBefore = samplers.slice();
+            const uniformBuffers: string[] = [];
+
+            // The lists of a fixed layout, for a light of every kind
+            prepare(0, uniforms, samplers, true, uniformBuffers, true, true, true, true);
+
+            expect(uniformBuffers).toEqual(["Light0"]);
+            expect(uniforms).toEqual(uniformsBefore);
+            expect(samplers).toEqual(samplersBefore);
+        }
+    });
+});
+
+describe("AddMissingUniformsAndSamplersOfLightKind", () => {
     it("adds the resources of the light's kind to lists that already hold the slot's resources, once", () => {
         const uniforms: string[] = [];
         const samplers: string[] = [];
         // A plain light first fills the slot's resources
         PrepareUniformsAndSamplersForLight(0, uniforms, samplers);
-        const uniformBuffers: string[] = [];
+        const plainUniforms = uniforms.length;
 
         // Then the lists are updated for a light of another kind in the slot, twice
         for (let update = 0; update < 2; update++) {
-            PrepareUniformsAndSamplersForLight(0, uniforms, samplers, true, uniformBuffers, true, true, true, true);
+            AddMissingUniformsAndSamplersOfLightKind(0, uniforms, samplers, true, true, true, true);
         }
 
-        expect(uniformBuffers).toEqual(["Light0", "Light0"]);
         for (const sampler of ["shadowTexture0", "projectionLightTexture0", "iesLightTexture0", "lightDataTexture0", "tileMaskTexture0", "rectAreaLightEmissionTexture0"]) {
             expect(samplers.filter((entry) => entry === sampler)).toHaveLength(1);
         }
-        for (const uniform of ["vLightData0", "textureProjectionMatrix0"]) {
-            expect(uniforms.filter((entry) => entry === uniform)).toHaveLength(1);
-        }
+        expect(uniforms.filter((entry) => entry === "textureProjectionMatrix0")).toHaveLength(1);
+        expect(uniforms).toHaveLength(plainUniforms + 1);
+    });
+
+    it("adds no tile mask texture for a tile mask in a storage buffer", () => {
+        const samplers: string[] = [];
+
+        AddMissingUniformsAndSamplersOfLightKind(0, [], samplers, false, false, true, false, true);
+
+        expect(samplers).toEqual(["lightDataTexture0"]);
     });
 });
 
