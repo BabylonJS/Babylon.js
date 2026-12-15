@@ -58,7 +58,8 @@ export class ResolverService implements IResolverService, IDisposable {
             const [imports, exports] = parse(compiled.modules[document.entry], document.entry);
             if (Object.keys(compiled.modules).length !== 1 || imports.some(({ d }) => d < 0) || exports.length > 0) {
                 throw RunError("compile", {
-                    message: "Classic Playground execution does not support module imports or exports yet. Open this snippet in the existing Playground.",
+                    message:
+                        "Classic Playground execution does not support module imports or exports yet. For a saved legacy snippet, use the Classic link to open its saved revision. Local edits stay in the preview.",
                     file: document.entry,
                 });
             }
