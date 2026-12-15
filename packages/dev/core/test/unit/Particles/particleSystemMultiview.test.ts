@@ -10,6 +10,8 @@ import { NodeMaterial } from "core/Materials/Node/nodeMaterial";
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
+import { Observable } from "core/Misc/observable";
+import { type IParticleSystem } from "core/Particles/IParticleSystem";
 import { GPUParticleSystem } from "core/Particles/gpuParticleSystem";
 import { ParticleSystem } from "core/Particles/particleSystem";
 import { ThinParticleSystem } from "core/Particles/thinParticleSystem";
@@ -550,6 +552,282 @@ describe("ParticleSystem and GPUParticleSystem multiview support", () => {
         for (const shaderName of ["particles.vertex.fx", "gpuRenderParticles.vertex.fx"]) {
             const src = readFileSync(join(sourceDir, "Shaders", shaderName), "utf8");
             expect(src).toMatch(/#ifdef MULTIVIEW[\s\S]*#ifdef FOG[\s\S]*vFogDistance\s*=\s*\(activeView\s*\*\s*worldPos\)\.xyz;[\s\S]*#else[\s\S]*#include<fogVertex>/);
+        }
+    });
+
+    it("releases NodeMaterial particle variant caches and Effect references when sequential systems, clones, or resolvers are gone", async () => {
+        const engine = new NullEngine({ enableMultiview: true });
+        const scene = new Scene(engine);
+        const getCacheCount = (mat: NodeMaterial): number => {
+            const caches = (mat as any)._particleEffectCaches;
+            if (!caches) {
+                return 0;
+            }
+            return typeof caches.size === "number" ? caches.size : caches.length;
+        };
+        try {
+            vi.spyOn(engine, "recordVertexArrayObject").mockReturnValue({} as any);
+            vi.spyOn(engine, "releaseVertexArrayObject").mockImplementation(() => {});
+            vi.spyOn(engine, "bindArrayBuffer").mockImplementation(() => {});
+
+            const xrCamera = new FreeCamera("xrRig", Vector3.Zero(), scene);
+            const multiviewOutput = new MultiviewRenderTarget(scene, { width: 64, height: 64 });
+            xrCamera.outputRenderTarget = null;
+            scene.activeCamera = xrCamera;
+
+            const nodeMaterial = new NodeMaterial("particleSequentialCacheMat", scene);
+            nodeMaterial.setToDefaultParticle();
+            nodeMaterial.build(false);
+            if (nodeMaterial.buildIsInProgress) {
+                await new Promise<void>((resolve) => nodeMaterial.onBuildObservable.addOnce(() => resolve()));
+            }
+
+            const factories = [
+                {
+                    label: "CPU",
+                    create: (name: string) => new ParticleSystem(name, 16, scene),
+                },
+                {
+                    label: "GPU",
+                    create: (name: string) => new GPUParticleSystem(name, { capacity: 16 }, scene),
+                },
+            ];
+
+            // 1. Sequential short-lived systems on one long-lived NodeMaterial (both CPU & GPU):
+            // disposing each system releases its variant cache, drops Effect._refCount back to 0, and leaves no caches on the material.
+            for (const { label, create } of factories) {
+                const acquiredEffects: Array<Effect> = [];
+                for (let i = 0; i < 4; i++) {
+                    const ps = create(`${label}_seq_${i}`);
+                    xrCamera.outputRenderTarget = null;
+                    nodeMaterial.createEffectForParticles(ps);
+
+                    const monoEffect: Effect = (ps as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+                    const multEffect: Effect = (ps as any)._getWrapper(ParticleSystem.BLENDMODE_MULTIPLY).effect;
+
+                    xrCamera.outputRenderTarget = multiviewOutput;
+                    engine.bindMultiviewFramebuffer(multiviewOutput.renderTarget!);
+                    const mvEffect: Effect = (ps as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+                    engine.unBindFramebuffer(multiviewOutput.renderTarget!);
+                    xrCamera.outputRenderTarget = null;
+
+                    expect(getCacheCount(nodeMaterial)).toBe(2);
+                    expect(monoEffect._refCount).toBe(1);
+                    expect(mvEffect._refCount).toBe(1);
+                    expect(multEffect._refCount).toBe(1);
+                    acquiredEffects.push(monoEffect, mvEffect, multEffect);
+
+                    ps.dispose();
+
+                    expect(getCacheCount(nodeMaterial)).toBe(0);
+                    expect((nodeMaterial as any)._particleEffectCaches?.size ?? 0).toBe(0);
+                    expect(monoEffect._refCount).toBe(0);
+                    expect(monoEffect.isDisposed).toBe(true);
+                    expect(mvEffect._refCount).toBe(0);
+                    expect(mvEffect.isDisposed).toBe(true);
+                    expect(multEffect._refCount).toBe(0);
+                    expect(multEffect.isDisposed).toBe(true);
+                }
+
+                for (const effect of acquiredEffects) {
+                    expect(effect._refCount).toBe(0);
+                    expect(effect.isDisposed).toBe(true);
+                }
+
+                // Material remains reusable after all prior systems are disposed.
+                const reusedPs = create(`${label}_reused`);
+                nodeMaterial.createEffectForParticles(reusedPs);
+                const reusedEffect: Effect = (reusedPs as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+                expect(reusedEffect._refCount).toBe(1);
+                expect(getCacheCount(nodeMaterial)).toBe(2);
+                reusedPs.dispose();
+                expect(getCacheCount(nodeMaterial)).toBe(0);
+                expect(reusedEffect._refCount).toBe(0);
+                expect(reusedEffect.isDisposed).toBe(true);
+            }
+
+            // 2. Clone outliving source (both CPU & GPU):
+            // disposing source keeps the shared cache alive while clone renders; disposing clone releases the cache and effects.
+            for (const { label, create } of factories) {
+                const src = create(`${label}_cloneSrc`);
+                xrCamera.outputRenderTarget = null;
+                nodeMaterial.createEffectForParticles(src);
+
+                const monoEffect: Effect = (src as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+                const multEffect: Effect = (src as any)._getWrapper(ParticleSystem.BLENDMODE_MULTIPLY).effect;
+                xrCamera.outputRenderTarget = multiviewOutput;
+                engine.bindMultiviewFramebuffer(multiviewOutput.renderTarget!);
+                const mvEffect: Effect = (src as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+                engine.unBindFramebuffer(multiviewOutput.renderTarget!);
+                xrCamera.outputRenderTarget = null;
+
+                const clone = src.clone(`${label}_cloneSurviving`, Vector3.Zero());
+                expect(getCacheCount(nodeMaterial)).toBe(2);
+
+                // Disposing source keeps cache & effects alive for the surviving clone.
+                src.dispose();
+                expect(getCacheCount(nodeMaterial)).toBe(2);
+                expect(monoEffect._refCount).toBe(1);
+                expect(mvEffect._refCount).toBe(1);
+                expect(multEffect._refCount).toBe(1);
+
+                // Clone still resolves mono and multiview cleanly after source is gone.
+                expect((clone as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect).toBe(monoEffect);
+                xrCamera.outputRenderTarget = multiviewOutput;
+                engine.bindMultiviewFramebuffer(multiviewOutput.renderTarget!);
+                expect((clone as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect).toBe(mvEffect);
+                engine.unBindFramebuffer(multiviewOutput.renderTarget!);
+                xrCamera.outputRenderTarget = null;
+                expect(monoEffect._refCount).toBe(1);
+                expect(mvEffect._refCount).toBe(1);
+
+                // Disposing clone drops the last reference and releases caches and effects.
+                clone.dispose();
+                expect(getCacheCount(nodeMaterial)).toBe(0);
+                expect(monoEffect._refCount).toBe(0);
+                expect(monoEffect.isDisposed).toBe(true);
+                expect(mvEffect._refCount).toBe(0);
+                expect(mvEffect.isDisposed).toBe(true);
+                expect(multEffect._refCount).toBe(0);
+                expect(multEffect.isDisposed).toBe(true);
+            }
+
+            // 3. Resolver replaced without disposing the system (both CPU & GPU):
+            // re-applying createEffectForParticles repeatedly and calling setCustomEffect(null, blendMode) release old caches immediately.
+            for (const { label, create } of factories) {
+                const ps = create(`${label}_replaceResolver`);
+                xrCamera.outputRenderTarget = null;
+                nodeMaterial.createEffectForParticles(ps);
+
+                const firstMono: Effect = (ps as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+                const firstMult: Effect = (ps as any)._getWrapper(ParticleSystem.BLENDMODE_MULTIPLY).effect;
+                xrCamera.outputRenderTarget = multiviewOutput;
+                engine.bindMultiviewFramebuffer(multiviewOutput.renderTarget!);
+                const firstMv: Effect = (ps as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+                engine.unBindFramebuffer(multiviewOutput.renderTarget!);
+                xrCamera.outputRenderTarget = null;
+
+                // Re-applying createEffectForParticles replaces prior resolvers without growing caches or leaking effects.
+                nodeMaterial.createEffectForParticles(ps);
+                nodeMaterial.createEffectForParticles(ps);
+                expect(getCacheCount(nodeMaterial)).toBe(2);
+                const latestMono: Effect = (ps as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+                const latestMult: Effect = (ps as any)._getWrapper(ParticleSystem.BLENDMODE_MULTIPLY).effect;
+                expect(latestMono).toBe(firstMono);
+                expect(latestMono._refCount).toBe(1);
+                expect(latestMult).toBe(firstMult);
+                expect(latestMult._refCount).toBe(1);
+                expect(firstMv._refCount).toBe(0);
+                expect(firstMv.isDisposed).toBe(true);
+
+                // Clearing slot 0 releases only slot 0's cache immediately (before ps.dispose() or nodeMaterial.dispose()).
+                ps.setCustomEffect(null, ParticleSystem.BLENDMODE_ONEONE);
+                expect(getCacheCount(nodeMaterial)).toBe(1);
+                expect(latestMono._refCount).toBe(0);
+                expect(latestMono.isDisposed).toBe(true);
+                expect(latestMult._refCount).toBe(1);
+
+                // Clearing slot 2 releases the remaining cache immediately.
+                ps.setCustomEffect(null, ParticleSystem.BLENDMODE_MULTIPLY);
+                expect(getCacheCount(nodeMaterial)).toBe(0);
+                expect(latestMult._refCount).toBe(0);
+                expect(latestMult.isDisposed).toBe(true);
+
+                // Subsequent dispose is idempotent.
+                ps.dispose();
+                expect(getCacheCount(nodeMaterial)).toBe(0);
+                expect(latestMono._refCount).toBe(0);
+                expect(latestMult._refCount).toBe(0);
+            }
+
+            // 4. Two concurrent systems on the same NodeMaterial: disposing one preserves the other's registered shader and effects.
+            const concurrentA = new ParticleSystem("concurrentA", 16, scene);
+            const concurrentB = new ParticleSystem("concurrentB", 16, scene);
+            nodeMaterial.createEffectForParticles(concurrentA);
+            nodeMaterial.createEffectForParticles(concurrentB);
+            const sharedEffectA: Effect = (concurrentA as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+            const sharedEffectB: Effect = (concurrentB as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+            expect(sharedEffectB).toBe(sharedEffectA);
+            expect(sharedEffectA._refCount).toBe(2);
+            expect(getCacheCount(nodeMaterial)).toBe(4);
+            const shaderKey0 = `${nodeMaterial.name}${nodeMaterial.buildId}_${ParticleSystem.BLENDMODE_ONEONE}PixelShader`;
+            expect(Effect.ShadersStore[shaderKey0]).toBeDefined();
+
+            concurrentA.dispose();
+            expect(getCacheCount(nodeMaterial)).toBe(2);
+            expect(sharedEffectB._refCount).toBe(1);
+            expect(sharedEffectB.isDisposed).toBe(false);
+            expect(Effect.ShadersStore[shaderKey0]).toBeDefined();
+
+            // concurrentB can still resolve a new variant cleanly.
+            xrCamera.outputRenderTarget = multiviewOutput;
+            engine.bindMultiviewFramebuffer(multiviewOutput.renderTarget!);
+            const mvB: Effect = (concurrentB as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+            engine.unBindFramebuffer(multiviewOutput.renderTarget!);
+            xrCamera.outputRenderTarget = null;
+            expect(mvB.defines).toContain("#define MULTIVIEW");
+            expect(mvB._refCount).toBe(1);
+
+            concurrentB.dispose();
+            expect(getCacheCount(nodeMaterial)).toBe(0);
+            expect(sharedEffectB._refCount).toBe(0);
+            expect(sharedEffectB.isDisposed).toBe(true);
+            expect(mvB._refCount).toBe(0);
+            expect(mvB.isDisposed).toBe(true);
+            expect(Effect.ShadersStore[shaderKey0]).toBeUndefined();
+
+            // 5. Fallback IParticleSystem without _setCustomEffectResolver releases its cache on onDisposeObservable.
+            const fallbackDisposeObservable = new Observable<IParticleSystem>();
+            const fallbackEffects: Record<number, Effect | null> = {};
+            const fallbackPs = {
+                fillDefines: (defines: string[]) => {
+                    defines.push("#define FALLBACK_CUSTOM_PS");
+                },
+                fillUniformsAttributesAndSamplerNames: () => {},
+                setCustomEffect: (effect: Effect | null, blendMode: number) => {
+                    fallbackEffects[blendMode] = effect;
+                },
+                onDisposeObservable: fallbackDisposeObservable,
+            } as unknown as IParticleSystem;
+            nodeMaterial.createEffectForParticles(fallbackPs);
+            expect(getCacheCount(nodeMaterial)).toBe(2);
+            const fb0 = fallbackEffects[ParticleSystem.BLENDMODE_ONEONE]!;
+            const fb2 = fallbackEffects[ParticleSystem.BLENDMODE_MULTIPLY]!;
+            expect(fb0._refCount).toBe(1);
+            expect(fb2._refCount).toBe(1);
+
+            fallbackDisposeObservable.notifyObservers(fallbackPs);
+            expect(getCacheCount(nodeMaterial)).toBe(0);
+            expect(fb0._refCount).toBe(0);
+            expect(fb0.isDisposed).toBe(true);
+            expect(fb2._refCount).toBe(0);
+            expect(fb2.isDisposed).toBe(true);
+
+            // 6. Disposing a particle system while an async NodeMaterial build is pending cancels deferred attachment,
+            // and disposing a NodeMaterial before its attached system is idempotent when the system later disposes.
+            const asyncMat = new NodeMaterial("particleAsyncDisposeMat", scene);
+            asyncMat.setToDefaultParticle();
+            const disposedBeforeBuild = new ParticleSystem("disposedBeforeBuild", 16, scene);
+            asyncMat.createEffectForParticles(disposedBeforeBuild);
+            expect(asyncMat.buildIsInProgress).toBe(true);
+            disposedBeforeBuild.dispose();
+            await new Promise<void>((resolve) => asyncMat.onBuildObservable.addOnce(() => resolve()));
+            expect(getCacheCount(asyncMat)).toBe(0);
+
+            const matDisposedFirstPs = new ParticleSystem("matDisposedFirstPs", 16, scene);
+            asyncMat.createEffectForParticles(matDisposedFirstPs);
+            const matFirstEffect: Effect = (matDisposedFirstPs as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE).effect;
+            expect(matFirstEffect._refCount).toBe(1);
+            asyncMat.dispose();
+            expect(getCacheCount(asyncMat)).toBe(0);
+            expect(matFirstEffect._refCount).toBe(0);
+            expect(matFirstEffect.isDisposed).toBe(true);
+            matDisposedFirstPs.dispose();
+            expect(matFirstEffect._refCount).toBe(0);
+        } finally {
+            await vi.dynamicImportSettled();
+            scene.dispose();
+            engine.dispose();
         }
     });
 });

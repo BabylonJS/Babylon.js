@@ -69,6 +69,7 @@ import { ImageProcessingDefinesMixin } from "../imageProcessingConfiguration.def
 import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { ShaderLanguage } from "../shaderLanguage";
 import { AbstractEngine } from "../../Engines/abstractEngine.pure";
+import { ShaderStore } from "../../Engines/shaderStore";
 import { type LoopBlock } from "./Blocks/loopBlock.pure";
 import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrendering";
 import { UVDefinesMixin } from "../uv.defines";
@@ -281,7 +282,7 @@ export class NodeMaterial extends NodeMaterialBase {
     private _animationFrame = -1;
     private _buildIsInProgress = false;
     private _particleInternalBindEffects = new WeakSet<Effect>();
-    private _particleEffectCaches: Nullable<Array<Map<string, Effect>>> = null;
+    private _particleEffectCaches: Nullable<Set<{ getTempName: () => string; release: () => void }>> = null;
 
     /** Define the Url to load node editor script */
     public static EditorURL = `${Tools._DefaultCdnUrl}/v${AbstractEngine.Version}/nodeEditor/babylon.nodeEditor.js`;
@@ -1464,10 +1465,10 @@ export class NodeMaterial extends NodeMaterialBase {
         let tempName = this.name + this._buildId + "_" + blendMode;
         let registeredBuildId = this._buildId;
         const effectsByVariantKey = new Map<string, Effect>();
-        if (!this._particleEffectCaches) {
-            this._particleEffectCaches = [];
-        }
-        this._particleEffectCaches.push(effectsByVariantKey);
+        const attachedSlotsBySystem = new WeakMap<IParticleSystem, number>();
+        let attachedCount = 0;
+        let disposedByMaterial = false;
+        let fallbackBindObserverSets: Nullable<Set<Map<Effect, Observer<Effect>>>> = null;
 
         type ParticleResolverState = {
             defines: NodeMaterialDefines;
@@ -1484,8 +1485,13 @@ export class NodeMaterial extends NodeMaterialBase {
         const scratchAttributes: Array<string> = [];
         const scratchSamplers: Array<string> = [];
 
+        type ParticleEffectResolver = ((targetSystem: IParticleSystem) => Nullable<Effect>) & {
+            _attachSystem?: (targetSystem: IParticleSystem) => void;
+            _detachSystem?: (targetSystem: IParticleSystem) => void;
+        };
+
         const resolverTarget = particleSystem as {
-            _setCustomEffectResolver?: (blendMode: number, resolver: Nullable<(targetSystem: IParticleSystem) => Nullable<Effect>>) => void;
+            _setCustomEffectResolver?: (blendMode: number, resolver: Nullable<ParticleEffectResolver>) => void;
         };
         const hasPreBindResolver = typeof resolverTarget._setCustomEffectResolver === "function";
 
@@ -1494,17 +1500,99 @@ export class NodeMaterial extends NodeMaterialBase {
                 return;
             }
             for (const [boundEffect, observer] of state.fallbackBindObservers) {
-                boundEffect.onBindObservable.remove(observer);
+                boundEffect.onBindObservable?.remove?.(observer);
             }
             state.fallbackBindObservers.clear();
         };
 
-        const resolveEffect = (targetSystem: IParticleSystem): Nullable<Effect> => {
+        const deleteShaderIfUnused = (shaderTempName: string): void => {
+            if (this._particleEffectCaches) {
+                for (const entry of this._particleEffectCaches) {
+                    if (entry.getTempName() === shaderTempName) {
+                        return;
+                    }
+                }
+            }
+            delete ShaderStore.GetShadersStore(this.shaderLanguage)[shaderTempName + "PixelShader"];
+        };
+
+        const releaseCache = (fromMaterialDispose = false): void => {
+            if (fromMaterialDispose) {
+                disposedByMaterial = true;
+            }
+            if (this._particleEffectCaches) {
+                this._particleEffectCaches.delete(cacheEntry);
+                if (this._particleEffectCaches.size === 0) {
+                    this._particleEffectCaches = null;
+                }
+            }
+            if (fallbackBindObserverSets) {
+                for (const observers of fallbackBindObserverSets) {
+                    for (const [boundEffect, observer] of observers) {
+                        boundEffect.onBindObservable?.remove?.(observer);
+                    }
+                    observers.clear();
+                }
+                fallbackBindObserverSets.clear();
+            }
+            if (effectsByVariantKey.size > 0) {
+                for (const effect of effectsByVariantKey.values()) {
+                    effect.dispose?.();
+                }
+                effectsByVariantKey.clear();
+            }
+            deleteShaderIfUnused(tempName);
+        };
+
+        const cacheEntry = {
+            getTempName: () => tempName,
+            release: () => releaseCache(true),
+        };
+
+        const registerCache = (): void => {
+            if (disposedByMaterial) {
+                return;
+            }
+            if (!this._particleEffectCaches) {
+                this._particleEffectCaches = new Set();
+            }
+            this._particleEffectCaches.add(cacheEntry);
+        };
+
+        const attachSystem = (targetSystem: IParticleSystem): void => {
+            if (disposedByMaterial) {
+                return;
+            }
+            const previousSlots = attachedSlotsBySystem.get(targetSystem) ?? 0;
+            attachedSlotsBySystem.set(targetSystem, previousSlots + 1);
+            attachedCount++;
+            registerCache();
+        };
+
+        const detachSystem = (targetSystem: IParticleSystem): void => {
+            const previousSlots = attachedSlotsBySystem.get(targetSystem) ?? 0;
+            if (previousSlots <= 0) {
+                return;
+            }
+            if (previousSlots === 1) {
+                attachedSlotsBySystem.delete(targetSystem);
+            } else {
+                attachedSlotsBySystem.set(targetSystem, previousSlots - 1);
+            }
+            attachedCount--;
+            if (attachedCount <= 0) {
+                attachedCount = 0;
+                releaseCache();
+            }
+        };
+
+        const resolveEffect: ParticleEffectResolver = (targetSystem: IParticleSystem): Nullable<Effect> => {
             let staleBuildEffects: Nullable<Array<Effect>> = null;
             if (registeredBuildId !== this._buildId) {
-                delete Effect.ShadersStore[tempName + "PixelShader"];
+                const previousTempName = tempName;
                 tempName = this.name + this._buildId + "_" + blendMode;
                 registeredBuildId = this._buildId;
+                deleteShaderIfUnused(previousTempName);
                 if (effectsByVariantKey.size > 0) {
                     staleBuildEffects = Array.from(effectsByVariantKey.values());
                     effectsByVariantKey.clear();
@@ -1581,6 +1669,15 @@ export class NodeMaterial extends NodeMaterialBase {
                         targetSystem,
                         this.shaderLanguage
                     );
+                if (disposedByMaterial) {
+                    resolved.dispose?.();
+                    if (staleBuildEffects) {
+                        for (const staleEffect of staleBuildEffects) {
+                            staleEffect.dispose?.();
+                        }
+                    }
+                    return null;
+                }
                 // Register exactly one target-independent internal-binding observer per shared Effect
                 // so cloning/disposing particle systems never accumulates duplicate callbacks or leaks systems.
                 if (!this._particleInternalBindEffects.has(resolved)) {
@@ -1610,6 +1707,10 @@ export class NodeMaterial extends NodeMaterialBase {
                 if (!state.fallbackBindObservers) {
                     state.fallbackBindObservers = new Map<Effect, Observer<Effect>>();
                 }
+                if (!fallbackBindObserverSets) {
+                    fallbackBindObserverSets = new Set<Map<Effect, Observer<Effect>>>();
+                }
+                fallbackBindObserverSets.add(state.fallbackBindObservers);
                 if (!state.fallbackBindObservers.has(resolved)) {
                     const fallbackObserver = resolved.onBindObservable.add((boundEffect) => {
                         const updated = resolveEffect(targetSystem);
@@ -1628,6 +1729,7 @@ export class NodeMaterial extends NodeMaterialBase {
                         const capturedState = state;
                         disposeObservable.addOnce(() => {
                             clearFallbackBindObservers(capturedState);
+                            detachSystem(targetSystem);
                         });
                     }
                 }
@@ -1637,11 +1739,27 @@ export class NodeMaterial extends NodeMaterialBase {
             return resolved;
         };
 
-        const initialEffect = resolveEffect(particleSystem);
-        particleSystem.setCustomEffect(initialEffect, blendMode);
+        resolveEffect._attachSystem = attachSystem;
+        resolveEffect._detachSystem = detachSystem;
 
-        if (hasPreBindResolver) {
-            resolverTarget._setCustomEffectResolver!(blendMode, resolveEffect);
+        registerCache();
+        try {
+            if (!hasPreBindResolver) {
+                attachSystem(particleSystem);
+            }
+            const initialEffect = resolveEffect(particleSystem);
+            if (disposedByMaterial) {
+                releaseCache(true);
+                return;
+            }
+            particleSystem.setCustomEffect(initialEffect, blendMode);
+
+            if (hasPreBindResolver) {
+                resolverTarget._setCustomEffectResolver!(blendMode, resolveEffect);
+            }
+        } catch (error) {
+            releaseCache();
+            throw error;
         }
     }
 
@@ -1689,13 +1807,27 @@ export class NodeMaterial extends NodeMaterialBase {
         // ParticleTextureBlock loads shader includes asynchronously. Wait for the build to produce
         // shader code instead of registering an empty fragment shader that falls back to a URL.
         if (!this._buildWasSuccessful) {
+            const disposeObservable = (particleSystem as { onDisposeObservable?: Observable<unknown> }).onDisposeObservable;
+            let disposeObserver: Nullable<Observer<unknown>> = null;
             const buildObserver = this.onBuildObservable.addOnce(() => {
                 this.onBuildErrorObservable.remove(errorObserver);
+                if (disposeObserver) {
+                    disposeObservable?.remove(disposeObserver);
+                }
                 this.createEffectForParticles(particleSystem, onCompiled, onError);
             });
             const errorObserver = this.onBuildErrorObservable.addOnce(() => {
                 this.onBuildObservable.remove(buildObserver);
+                if (disposeObserver) {
+                    disposeObservable?.remove(disposeObserver);
+                }
             });
+            if (disposeObservable) {
+                disposeObserver = disposeObservable.addOnce(() => {
+                    this.onBuildObservable.remove(buildObserver);
+                    this.onBuildErrorObservable.remove(errorObserver);
+                });
+            }
 
             if (!this._buildIsInProgress) {
                 this.build();
@@ -2174,11 +2306,9 @@ export class NodeMaterial extends NodeMaterialBase {
         this.onBuildErrorObservable.clear();
 
         if (this._particleEffectCaches) {
-            for (const cache of this._particleEffectCaches) {
-                for (const effect of cache.values()) {
-                    effect.dispose?.();
-                }
-                cache.clear();
+            const caches = Array.from(this._particleEffectCaches);
+            for (const cache of caches) {
+                cache.release();
             }
             this._particleEffectCaches = null;
         }

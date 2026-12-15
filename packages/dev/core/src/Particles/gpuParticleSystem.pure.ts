@@ -451,7 +451,12 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         return "GPUParticleSystem";
     }
 
-    private _customEffectResolvers: Nullable<{ [blendMode: number]: (particleSystem: IParticleSystem) => Nullable<Effect> }> = null;
+    private _customEffectResolvers: Nullable<{
+        [blendMode: number]: ((particleSystem: IParticleSystem) => Nullable<Effect>) & {
+            _attachSystem?: (particleSystem: IParticleSystem) => void;
+            _detachSystem?: (particleSystem: IParticleSystem) => void;
+        };
+    }> = null;
     private _resolvedCustomWrappers: Nullable<{ [blendMode: number]: Map<Effect, DrawWrapper> }> = null;
     private _ownedCustomWrappers: Nullable<Set<DrawWrapper>> = null;
 
@@ -553,12 +558,14 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @param blendMode Blend mode for which the effect should be set
      */
     public setCustomEffect(effect: Nullable<Effect>, blendMode: number = 0) {
+        const previousResolver = this._customEffectResolvers?.[blendMode];
         if (this._customEffectResolvers) {
             delete this._customEffectResolvers[blendMode];
         }
         const previousActive = this._customWrappers[blendMode];
         this._clearResolvedCustomWrappers(blendMode, true);
         this._disposeOwnedCustomWrapper(previousActive);
+        previousResolver?._detachSystem?.(this);
         this._customWrappers[blendMode] = new DrawWrapper(this._engine);
         this._customWrappers[blendMode].effect = effect;
     }
@@ -567,12 +574,22 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * Registers a pre-bind custom effect resolver (used by NodeMaterial) so variant selection runs before readiness and draw.
      * @internal
      */
-    public _setCustomEffectResolver(blendMode: number, resolver: Nullable<(particleSystem: IParticleSystem) => Nullable<Effect>>): void {
+    public _setCustomEffectResolver(
+        blendMode: number,
+        resolver: Nullable<
+            ((particleSystem: IParticleSystem) => Nullable<Effect>) & {
+                _attachSystem?: (particleSystem: IParticleSystem) => void;
+                _detachSystem?: (particleSystem: IParticleSystem) => void;
+            }
+        >
+    ): void {
+        const previousResolver = this._customEffectResolvers?.[blendMode];
         if (!resolver) {
             if (this._customEffectResolvers) {
                 delete this._customEffectResolvers[blendMode];
             }
             this._clearResolvedCustomWrappers(blendMode);
+            previousResolver?._detachSystem?.(this);
             return;
         }
         this._clearResolvedCustomWrappers(blendMode);
@@ -580,6 +597,10 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             this._customEffectResolvers = {};
         }
         this._customEffectResolvers[blendMode] = resolver;
+        if (previousResolver !== resolver) {
+            resolver._attachSystem?.(this);
+            previousResolver?._detachSystem?.(this);
+        }
         this._trackOwnedCustomWrapper(this._customWrappers[blendMode]);
     }
 
@@ -2878,7 +2899,13 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @param disposeTexture defines if the particule texture must be disposed as well (true by default)
      */
     public dispose(disposeTexture = true): void {
-        this._customEffectResolvers = null;
+        if (this._customEffectResolvers) {
+            const resolvers = this._customEffectResolvers;
+            this._customEffectResolvers = null;
+            for (const key in resolvers) {
+                resolvers[Number(key)]?._detachSystem?.(this);
+            }
+        }
         this._resolvedCustomWrappers = null;
         this._disposeAllOwnedCustomWrappers();
         // A rebuild waiting for the update effect would recreate the particle buffers after the disposal
@@ -3033,6 +3060,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             result._customEffectResolvers = copied;
             for (const key in copied) {
                 const slot = Number(key);
+                copied[slot]?._attachSystem?.(result);
                 const sourceWrapper = result._customWrappers[slot];
                 if (sourceWrapper) {
                     const cloneWrapper = new DrawWrapper(this._engine);
