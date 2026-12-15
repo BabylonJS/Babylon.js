@@ -29,7 +29,7 @@ export function evaluateOpenPBRCoatNormalTangentsTests(engineName: "webgl2" | "w
         await page.waitForSelector("#babylon-canvas");
         // Check the version first: a published build older than OpenPBRMaterial would never pass the wait below.
         await page.waitForFunction(() => !!window.BABYLON?.Engine);
-        await skipOnPublishedBuildsUpToAsync(page, "9.39.0");
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
         await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
         await page.evaluate(evaluateInitEngine, { engineName });
 
