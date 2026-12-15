@@ -1,0 +1,13 @@
+{
+    "formatVersion": 3,
+    "executionContract": 1,
+    "runtime": "esm-module",
+    "language": "JS",
+    "entry": "index.js",
+    "files": {
+        "index.js": "import { vec2 } from \"gl-matrix\";\n\nexport default function run({ canvas }) {\n    const context = canvas.getContext(\"2d\");\n    const position = vec2.scale(vec2.create(), [canvas.width, canvas.height], 0.25);\n    context.fillStyle = \"#4269cc\";\n    context.fillRect(position[0], position[1], canvas.width / 2, canvas.height / 2);\n}\n"
+    },
+    "backend": "auto",
+    "framework": { "channel": "preview" },
+    "imports": {}
+}
