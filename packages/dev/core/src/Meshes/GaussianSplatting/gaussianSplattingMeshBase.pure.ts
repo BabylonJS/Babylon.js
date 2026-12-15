@@ -2758,7 +2758,19 @@ export class GaussianSplattingMeshBase extends Mesh {
             }
         }
 
-        const dataView = new DataView(data, headerEndIndex + headerEnd.length);
+        const dataOffset = headerEndIndex + headerEnd.length;
+        const availableBytes = data.byteLength - dataOffset;
+        const availableChunkCount = rowChunkOffset > 0 ? Math.floor(availableBytes / rowChunkOffset) : 0;
+        if (chunkCount > availableChunkCount) {
+            throw new Error(`PLY chunk count is ${chunkCount}, but only ${availableChunkCount} fit in the data.`);
+        }
+        const vertexBytes = availableBytes - (chunkCount ? chunkCount * rowChunkOffset : 0);
+        const availableVertexCount = rowVertexOffset > 0 ? Math.floor(vertexBytes / rowVertexOffset) : 0;
+        if (vertexCount > availableVertexCount) {
+            throw new Error(`PLY vertex count is ${vertexCount}, but only ${availableVertexCount} fit in the data.`);
+        }
+
+        const dataView = new DataView(data, dataOffset);
         const buffer = new ArrayBuffer(GaussianSplattingMeshBase._RowOutputLength * vertexCount);
 
         let shBuffer = null;

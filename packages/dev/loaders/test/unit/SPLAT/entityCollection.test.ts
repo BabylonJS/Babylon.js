@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Mesh } from "core/Meshes/mesh";
+import { GaussianSplattingMeshBase } from "core/Meshes/GaussianSplatting/gaussianSplattingMeshBase.pure";
 import { Scene } from "core/scene";
 import { SPLATFileLoader } from "loaders/SPLAT/splatFileLoader.pure";
 import { Mode, type IParsedSplat } from "loaders/SPLAT/splatDefs";
@@ -19,6 +20,16 @@ describe("SPLAT entity collection scopes", () => {
         vi.restoreAllMocks();
         scene.dispose();
         engine.dispose();
+    });
+
+    it("rejects a PLY vertex count that does not match the data", async () => {
+        const header = new TextEncoder().encode("ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n");
+        const data = new ArrayBuffer(header.length + 12);
+        new Uint8Array(data).set(header);
+        const message = "PLY vertex count is 2, but only 1 fit in the data.";
+
+        await expect(GaussianSplattingMeshBase.ConvertPLYToSplatAsync(data)).rejects.toThrow(message);
+        await expect(new SPLATFileLoader().importMeshAsync(null, scene, data, "")).rejects.toThrow(message);
     });
 
     it("does not block normal scene entities while an asset-container PLY conversion is pending", async () => {

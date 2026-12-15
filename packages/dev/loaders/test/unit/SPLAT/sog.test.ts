@@ -2,6 +2,7 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { Scene } from "core/scene";
 import { type ICanvas } from "core/Engines/ICanvas";
 import { GetSogVersion, ParseSogMeta, ParseSogMetaAsTextures, ValidateSogCodebooks, type SOGDataFile, type SOGRootData } from "loaders/SPLAT/sog.pure";
+import { SPLATFileLoader } from "loaders/SPLAT/splatFileLoader.pure";
 import { describe, expect, it, vi } from "vitest";
 
 // Each image is 1 pixel wide with one RGBA texel per splat (row).
@@ -56,6 +57,22 @@ function CreateMeta(version: number, count = 2): SOGRootData {
 describe("SOG format versions", () => {
     it("rejects versions above the maximum supported one", async () => {
         await expect(ParseSogMeta(CreateMeta(4), "", CreateScene({}))).rejects.toThrow(/Unsupported SOG version 4/);
+    });
+
+    it.each(["means_l.webp", "means_u.webp"])("rejects a splat count greater than the decoded texel count of %s", async (fileName) => {
+        const texel = [0, 0, 0, 255];
+        const scene = CreateScene({
+            "means_l.webp": [...texel, ...texel],
+            "means_u.webp": [...texel, ...texel],
+            "scales.webp": [...texel, ...texel],
+            "quats.webp": [...texel, ...texel],
+            "sh0.webp": [...texel, ...texel],
+            [fileName]: texel,
+        });
+
+        await expect(new SPLATFileLoader().importMeshAsync(null, scene, JSON.stringify(CreateMeta(3)), "")).rejects.toThrow(
+            "SOG texture contains 1 texels, but metadata references 2 splats."
+        );
     });
 
     it("decodes version 3 exponential-map quaternions and squared opacity", async () => {
