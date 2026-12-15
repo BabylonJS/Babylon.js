@@ -1020,9 +1020,9 @@ export class ShaderMaterial extends PushMaterial {
             );
 
             if (storeEffectOnSubMeshes) {
-                subMesh.setEffect(effect, join, this._materialContext);
+                subMesh._takeEffect(effect, join, this._materialContext);
             } else if (drawWrapper) {
-                drawWrapper.setEffect(effect, join);
+                drawWrapper._takeEffect(effect, join);
             }
 
             this._notifyEffectCreated(effect, subMesh ?? mesh?.subMeshes?.[0] ?? null);

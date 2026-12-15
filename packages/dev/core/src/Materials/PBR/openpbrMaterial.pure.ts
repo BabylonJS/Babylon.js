@@ -2706,7 +2706,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
             } else {
                 scene.resetCachedMaterial();
-                subMesh.setEffect(effect, defines, this._materialContext);
+                subMesh._takeEffect(effect, defines, this._materialContext);
             }
         }
 

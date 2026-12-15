@@ -623,7 +623,7 @@ export class ShadowDepthWrapper {
         if (!pass) {
             pass = passes[passId] = { drawWrapper: new DrawWrapper(this._scene.getEngine()), sourceEffect, depthDefines };
         }
-        pass.drawWrapper.setEffect(effect, materialDefines);
+        pass.drawWrapper._takeEffect(effect, materialDefines);
         pass.sourceEffect = sourceEffect;
         pass.depthDefines = depthDefines;
 

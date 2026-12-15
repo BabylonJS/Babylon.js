@@ -246,8 +246,8 @@ describe("WebGPUEngine.createRenderPipelineAsync front face", () => {
 
         expect(device.createRenderPipelineAsync.mock.calls[0][0].primitive!.frontFace).toBe("cw");
         expect(device.createRenderPipeline).not.toHaveBeenCalled();
-        // the effect here has no engine to dispose it on when the scene is: the draw wrapper forgets it without releasing it
-        second._getDrawWrapper().effect = null;
+        // the effect here has no engine to dispose it on when the scene is
+        second.setEffect(null);
     });
 
     it("prewarms the front face of the material a render pass draws the mesh with", async () => {
@@ -313,9 +313,9 @@ describe("WebGPUEngine.createRenderPipelineAsync front face", () => {
 
         expect(device.createRenderPipelineAsync.mock.calls[0][0].primitive!.frontFace).toBe("cw");
         expect(device.createRenderPipeline).not.toHaveBeenCalled();
-        // the effect here has no engine to dispose it on when the scene is: the draw wrappers forget it without releasing it
+        // the effect here has no engine to dispose it on when the scene is
         for (const subMesh of mesh.subMeshes) {
-            subMesh._getDrawWrapper().effect = null;
+            subMesh.setEffect(null);
         }
     });
 

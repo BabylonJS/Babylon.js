@@ -1644,7 +1644,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             }
 
             const shaderLanguage = this._engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL;
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this._engine.createEffect(
                     "gpuRenderParticles",
                     <IEffectCreationOptions>{

@@ -79,9 +79,9 @@ describe("PBRCustomMaterial", () => {
         );
 
         material.onEffectCreatedObservable.notifyObservers({ effect: firstEffect, subMesh });
-        subMesh.setEffect(firstEffect);
+        subMesh._takeEffect(firstEffect);
         material.onEffectCreatedObservable.notifyObservers({ effect: secondEffect, subMesh });
-        subMesh.setEffect(secondEffect);
+        subMesh._takeEffect(secondEffect);
 
         // the draw wrapper of the submesh holds the first variant (one reference), which it can switch back to
         expect(firstEffect.isDisposed).toBe(false);
@@ -149,9 +149,9 @@ describe("PBRCustomMaterial", () => {
         expect(cachedSecondEffect).toBe(secondEffect);
         expect(secondEffect._refCount).toBe(2);
 
-        subMesh.setEffect(firstEffect);
+        subMesh._takeEffect(firstEffect);
         material.onEffectCreatedObservable.notifyObservers({ effect: secondEffect, subMesh });
-        subMesh.setEffect(secondEffect);
+        subMesh._takeEffect(secondEffect);
         material.dispose(true, true);
 
         expect(firstEffect.isDisposed).toBe(true);

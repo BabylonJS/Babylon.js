@@ -1236,7 +1236,7 @@ export class GeometryBufferRenderer {
         const cachedDefines = drawWrapper.defines;
         const join = defines.join("\n");
         if (cachedDefines !== join) {
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 engine.createEffect(
                     "geometry",
                     {

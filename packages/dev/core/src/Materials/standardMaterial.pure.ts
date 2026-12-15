@@ -1330,7 +1330,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     }
                 } else {
                     scene.resetCachedMaterial();
-                    subMesh.setEffect(effect, defines, this._materialContext);
+                    subMesh._takeEffect(effect, defines, this._materialContext);
                 }
             }
         }

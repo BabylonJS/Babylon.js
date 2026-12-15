@@ -89,7 +89,7 @@ describe("owner slot lifecycle through real draw/pipeline entry points", () => {
     it("preserves a reservation when the same effect is set without resetting", () => {
         const { engine, make, draw } = setup();
         const wrapper = new DrawWrapper(engine as any, false);
-        const effect = { dispose: () => {} } as any;
+        const effect = {} as any;
         wrapper.setEffect(effect);
         const buffer = make();
         draw(buffer, wrapper.drawContext as WebGPUDrawContext);

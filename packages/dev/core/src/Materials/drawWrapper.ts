@@ -4,6 +4,7 @@ import { type Nullable } from "../types";
 
 import { type AbstractEngine } from "../Engines/abstractEngine";
 import { type Effect } from "./effect";
+import { type Observer } from "../Misc/observable";
 import { type MaterialDefines } from "./materialDefines";
 import { TimingTools } from "core/Misc/timingTools";
 
@@ -17,11 +18,12 @@ export class DrawWrapper {
      */
     public effect: Nullable<Effect>;
     /**
-     * @internal The other effects the wrapper holds a reference to until it is disposed: the ones setEffect replaced, so that it can switch
-     * back to one (like a material shared by meshes with and without instances) without compiling it again, and a variant compiling
-     * (see _holdEffect)
+     * @internal The effects other than its current one that the wrapper holds a reference to until it is disposed (see _takeEffect and
+     * _holdEffect)
      */
     public _heldEffects: Nullable<Effect[]> = null;
+    // forgets the held effects when the engine releases its cache (see _hold)
+    private _releaseEffectsObserver: Nullable<Observer<AbstractEngine>> = null;
     /**
      * The defines associated with this wrapper.
      */
@@ -133,22 +135,13 @@ export class DrawWrapper {
 
     /**
      * Sets the effect and its associated defines for this wrapper.
-     * The wrapper takes the reference to the effect the caller got from engine.createEffect, and releases it when disposed, along with
-     * the effects it replaced.
      * @param effect The effect to associate with this wrapper.
      * @param defines The defines to associate with this wrapper.
      * @param resetContext If true, resets the draw context (default is true).
      */
     public setEffect(effect: Nullable<Effect>, defines?: Nullable<string | MaterialDefines>, resetContext = true): void {
-        const current = this.effect;
-        if (!resetContext && current !== effect) {
+        if (!resetContext && this.effect !== effect) {
             this.drawContext?._releaseUniformBufferSlots?.();
-        }
-        if (effect && (effect === current || this._unholdEffect(effect))) {
-            this._releaseExtraReference(effect);
-        }
-        if (current && current !== effect && !current.isDisposed) {
-            (this._heldEffects ??= []).push(current);
         }
         this.effect = effect;
         if (defines !== undefined) {
@@ -199,7 +192,7 @@ export class DrawWrapper {
         if (this.effect) {
             effects.push(this.effect);
         }
-        this._heldEffects = null;
+        this._forgetHeldEffects();
         this.effect = null;
         if (!effects.length) {
             return;
@@ -223,24 +216,56 @@ export class DrawWrapper {
 
     /**
      * @internal
-     * Takes the reference the caller got to an effect the wrapper does not draw with yet: a variant a material compiles while it keeps
-     * drawing with the previous one (allowShaderHotSwapping), which it requests again from the engine cache until it is ready
+     * Sets an effect the caller got from engine.createEffect, and gives the wrapper that reference. The wrapper keeps the effect it
+     * replaces, so that switching back to it (like a material shared by meshes with and without instances) does not compile it again,
+     * and releases every effect it holds when disposed.
+     * @param effect The effect to associate with this wrapper, with a reference the caller got for it
+     * @param defines The defines to associate with this wrapper.
+     * @param resetContext If true, resets the draw context (default is true).
+     */
+    public _takeEffect(effect: Nullable<Effect>, defines?: Nullable<string | MaterialDefines>, resetContext = true): void {
+        const current = this.effect;
+        if (effect && (effect === current || this._unholdEffect(effect))) {
+            // the wrapper already holds a reference to the effect: release the one the caller got
+            effect.dispose();
+        }
+        if (current && current !== effect && !current.isDisposed) {
+            this._hold(current);
+        }
+        this.setEffect(effect, defines, resetContext);
+    }
+
+    /**
+     * @internal
+     * Takes the reference the caller got from engine.createEffect to an effect the wrapper does not draw with yet: a variant a material
+     * compiles while it keeps drawing with the previous one (allowShaderHotSwapping), which it requests again until it is ready
      * @param effect The effect to hold
      */
     public _holdEffect(effect: Effect): void {
         if (effect === this.effect || this._heldEffects?.includes(effect)) {
-            this._releaseExtraReference(effect);
+            effect.dispose();
         } else {
-            (this._heldEffects ??= []).push(effect);
+            this._hold(effect);
         }
     }
 
-    // The wrapper already holds a reference to the effect: gives back the one the caller got from engine.createEffect (never the one
-    // of the wrapper, should a caller pass an effect it did not request again)
-    private _releaseExtraReference(effect: Effect): void {
-        if (effect._refCount > 1) {
-            effect.dispose();
+    private _hold(effect: Effect): void {
+        if (!this._heldEffects) {
+            this._heldEffects = [];
+            // the engine disposes all its effects when it releases its cache (engine.releaseEffects): the wrapper forgets the ones it holds
+            // then, even when it is not used again
+            this._releaseEffectsObserver = effect.getEngine().onReleaseEffectsObservable.addOnce(() => {
+                this._releaseEffectsObserver = null;
+                this._heldEffects = null;
+            });
         }
+        this._heldEffects.push(effect);
+    }
+
+    private _forgetHeldEffects(): void {
+        this._heldEffects = null;
+        this._releaseEffectsObserver?.remove();
+        this._releaseEffectsObserver = null;
     }
 
     private _unholdEffect(effect: Effect): boolean {

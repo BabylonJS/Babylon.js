@@ -5,6 +5,7 @@ import { DirectionalLight } from "core/Lights/directionalLight";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
 import "core/Lights/Shadows/shadowGeneratorSceneComponent";
 import { Vector3 } from "core/Maths/math.vector";
+import { DrawWrapper } from "core/Materials/drawWrapper";
 import { Effect } from "core/Materials/effect";
 import { Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
@@ -14,7 +15,7 @@ import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// A draw wrapper holds one reference to its effect and to each effect it replaced (DrawWrapper.setEffect), and releases them when
+// A draw wrapper holds one reference to its effect and to each effect it replaced (DrawWrapper._takeEffect), and releases them when
 // it is disposed: an effect a material or a renderer compiled again with other defines leaves the cache of the engine with the scene
 describe("DrawWrapper effect ownership", () => {
     let engine: NullEngine;
@@ -109,5 +110,52 @@ describe("DrawWrapper effect ownership", () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
         engine.endFrame();
         expect(effects("shadowMap")).toEqual([]);
+    });
+
+    it("keeps the reference of another owner when an effect is set again without a new reference (setEffect)", async () => {
+        const box = MeshBuilder.CreateBox("box", {}, scene);
+        box.material = new StandardMaterial("standard", scene);
+        await renderReady();
+        const drawWrapper = box.subMeshes[0]._getDrawWrapper()!;
+        const effect = drawWrapper.effect!;
+        // another owner of the cached effect, with the reference it got from engine.createEffect
+        const other = new DrawWrapper(engine);
+        effect._refCount++;
+        other._takeEffect(effect);
+        expect(effect._refCount).toBe(2);
+
+        drawWrapper.setEffect(drawWrapper.effect, drawWrapper.defines);
+        expect(effect._refCount).toBe(2);
+
+        scene.dispose();
+        expect(effect.isDisposed).toBe(false);
+        other.dispose(true);
+        expect(effect.isDisposed).toBe(true);
+    });
+
+    it("forgets the variants it holds when the engine releases its cache, used again or not", async () => {
+        const material = new StandardMaterial("standard", scene);
+        const box = MeshBuilder.CreateBox("box", {}, scene);
+        box.material = material;
+        await renderReady();
+        const drawWrapper = box.subMeshes[0]._getDrawWrapper()!;
+        // what ThinEngine.releaseEffects does (it is a no-op on the NullEngine): every effect disposes itself on the notification
+        const releaseEffects = () => {
+            (engine as unknown as { _compiledEffects: object })._compiledEffects = {};
+            engine.onReleaseEffectsObservable.notifyObservers(engine);
+        };
+        for (let flush = 0; flush < 4; flush++) {
+            // A/B: the wrapper holds the variant it replaced
+            material.disableLighting = !material.disableLighting;
+            await renderReady();
+            expect(drawWrapper._heldEffects?.length).toBe(1);
+            expect(drawWrapper._heldEffects!.every((effect) => !effect.isDisposed)).toBe(true);
+
+            releaseEffects();
+            // a wrapper that is not used again keeps no disposed effect reachable
+            expect(drawWrapper._heldEffects).toBeNull();
+            material.markAsDirty(Material.AllDirtyFlag);
+            await renderReady();
+        }
     });
 });
