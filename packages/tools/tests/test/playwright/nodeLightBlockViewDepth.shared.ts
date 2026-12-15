@@ -8,6 +8,10 @@ type LightBlockCase = {
     useRightHandedSystem: boolean;
     /** Whether the block computes the lighting in the fragment shader only */
     generateOnlyFragmentCode: boolean;
+    /** The light assigned to the block: none (it lights with every light of the scene), the clustered light container, or a point light */
+    assign: "none" | "container" | "point";
+    /** Whether a light is close enough to the plane to light it: without one, the plane stays dark */
+    nearLight: boolean;
 };
 
 /** What a LightBlock without a view input, lit by clustered lights, drew. */
@@ -16,6 +20,8 @@ type LightBlockResult = {
     supported: boolean;
     /** The defines of the effect that drew the plane */
     defines: string;
+    /** The samplers of that effect, which the engine keeps only for those the compiled shaders declare */
+    samplers: string[];
     /** Whether the view input of the block is connected */
     viewConnected: boolean;
     /** The green channel at the center of the plane (the clear color has no green) */
@@ -25,8 +31,8 @@ type LightBlockResult = {
 
 /**
  * Render a white plane with a node material whose LightBlock has no view input, lit by a clustered light container of point lights
- * at several depths between the camera and the plane, and read back the center of the plane. Only a light of the right depth slice
- * reaches the plane, so the lighting depends on the view depth the block computes.
+ * at several depths between the camera and the plane (or by a single point light), and read back the center of the plane. Only a
+ * light of the right depth slice reaches the plane, so the lighting depends on the view depth the block computes.
  * @param page the page whose engine renders
  * @param engineName "webgl2" or "webgpu"
  * @param lightBlockCase how the LightBlock is set up
@@ -41,7 +47,7 @@ const renderAsync = async (page: Page, engineName: "webgl2" | "webgpu", lightBlo
     await page.evaluate(evaluateInitEngine, { engineName, baseUrl });
 
     try {
-        return await page.evaluate(async ({ useRightHandedSystem, generateOnlyFragmentCode }) => {
+        return await page.evaluate(async ({ useRightHandedSystem, generateOnlyFragmentCode, assign, nearLight }) => {
             const B = window.BABYLON;
             const engine = window.engine!;
             const gpuErrors: string[] = [];
@@ -57,19 +63,21 @@ const renderAsync = async (page: Page, engineName: "webgl2" | "webgpu", lightBlo
             camera.minZ = 0.1;
             camera.maxZ = 100;
 
-            // Lights close to the plane, which light it, and lights far from it, which don't: the depth slice of a fragment holds
-            // only the lights whose range reaches its depth, so a wrong view depth picks a slice without the lights of the plane
-            const lights = [];
-            for (const z of [-0.3, -3]) {
+            // A light close to the plane, which lights it, and one far from it, which doesn't: the depth slice of a fragment holds
+            // only the lights whose range reaches its depth, so a wrong view depth picks a slice without the light of the plane. At
+            // 0.3 from the plane, half its range, the near light lights it with half its color.
+            const createLight = (z: number) => {
                 const light = new B.PointLight("point " + z, new B.Vector3(0, 0, z), scene);
                 light.range = 0.6;
                 light.diffuse = new B.Color3(1, 1, 1);
                 light.specular = new B.Color3(0, 0, 0);
-                lights.push(light);
-            }
-            const container = new B.ClusteredLightContainer("clustered lights", lights, scene);
-            if (!container.isSupported) {
-                return { supported: false, defines: "", viewConnected: false, green: 0, gpuErrors };
+                return light;
+            };
+            const nearZ = nearLight ? -0.3 : -3;
+            const point = assign === "point" ? createLight(nearZ) : null;
+            const container = assign === "point" ? null : new B.ClusteredLightContainer("clustered lights", [createLight(nearZ), createLight(-3)], scene);
+            if (container && !container.isSupported) {
+                return { supported: false, defines: "", samplers: [], viewConnected: false, green: 0, gpuErrors };
             }
 
             const material = new B.NodeMaterial("lighting", scene, { shaderLanguage: engine.isWebGPU ? B.ShaderLanguage.WGSL : B.ShaderLanguage.GLSL });
@@ -95,6 +103,7 @@ const renderAsync = async (page: Page, engineName: "webgl2" | "webgpu", lightBlo
             clipPosition.output.connectTo(vertexOutput.vector);
 
             const lighting = new B.LightBlock("lighting");
+            lighting.light = assign === "container" ? container : point;
             if (generateOnlyFragmentCode) {
                 // As the property page of the editor does
                 lighting.generateOnlyFragmentCode = true;
@@ -143,7 +152,8 @@ const renderAsync = async (page: Page, engineName: "webgl2" | "webgpu", lightBlo
             // The same in RGBA and BGRA readbacks
             const green = ((await read!) as Uint8Array)[1];
 
-            return { supported: true, defines: plane.subMeshes[0].effect!.defines, viewConnected: lighting.view.isConnected, green, gpuErrors };
+            const effect = plane.subMeshes[0].effect!;
+            return { supported: true, defines: effect.defines, samplers: effect.getSamplers().slice(), viewConnected: lighting.view.isConnected, green, gpuErrors };
         }, lightBlockCase);
     } finally {
         await page.evaluate(evaluateDisposeEngine);
@@ -151,28 +161,49 @@ const renderAsync = async (page: Page, engineName: "webgl2" | "webgpu", lightBlo
 };
 
 /**
- * The tests of the view depth that a LightBlock without a view input computes for clustered lights.
+ * The tests of the view depth that a LightBlock without a view input computes for clustered lights, and of the lights assigned to
+ * the block.
  * @param engineName "webgl2" or "webgpu"
  */
 export const testNodeLightBlockViewDepth = (engineName: "webgl2" | "webgpu") => {
+    const lit = { assign: "none", nearLight: true } as const;
     const cases: [string, LightBlockCase][] = [
-        ["left-handed", { useRightHandedSystem: false, generateOnlyFragmentCode: false }],
-        ["right-handed", { useRightHandedSystem: true, generateOnlyFragmentCode: false }],
-        ["left-handed, fragment only", { useRightHandedSystem: false, generateOnlyFragmentCode: true }],
-        ["right-handed, fragment only", { useRightHandedSystem: true, generateOnlyFragmentCode: true }],
+        ["left-handed", { useRightHandedSystem: false, generateOnlyFragmentCode: false, ...lit }],
+        ["right-handed", { useRightHandedSystem: true, generateOnlyFragmentCode: false, ...lit }],
+        ["left-handed, fragment only", { useRightHandedSystem: false, generateOnlyFragmentCode: true, ...lit }],
+        ["right-handed, fragment only", { useRightHandedSystem: true, generateOnlyFragmentCode: true, ...lit }],
+        ["no light near the plane", { useRightHandedSystem: false, generateOnlyFragmentCode: false, assign: "none", nearLight: false }],
+        ["assigned the container", { useRightHandedSystem: false, generateOnlyFragmentCode: false, assign: "container", nearLight: true }],
+        ["assigned the container, right-handed, fragment only", { useRightHandedSystem: true, generateOnlyFragmentCode: true, assign: "container", nearLight: true }],
+        ["assigned the container, no light near the plane", { useRightHandedSystem: false, generateOnlyFragmentCode: false, assign: "container", nearLight: false }],
+        ["assigned a point light", { useRightHandedSystem: false, generateOnlyFragmentCode: false, assign: "point", nearLight: true }],
     ];
     for (const [name, lightBlockCase] of cases) {
-        test(`A LightBlock without a view input lights a plane with clustered lights (${name})`, async ({ page }) => {
+        test(`A LightBlock without a view input lights a plane with its lights (${name})`, async ({ page }) => {
             const result = await renderAsync(page, engineName, lightBlockCase);
             test.skip(!result.supported, "Clustered lights are not supported");
 
             expect(result.gpuErrors).toEqual([]);
             expect(result.viewConnected).toBe(false);
-            // The effect reads the view depth for its clustered lights...
-            expect(result.defines).toContain("#define CLUSTLIGHT0\n");
-            expect(result.defines).toMatch(/#define CLUSTLIGHT_BATCH [1-9]/);
-            // ...and the lights of the plane's depth slice light it (the clear color has no green)
-            expect(result.green).toBeGreaterThan(64);
+            if (lightBlockCase.assign === "point") {
+                expect(result.defines).toContain("#define POINTLIGHT0\n");
+                expect(result.defines).not.toContain("CLUSTLIGHT");
+            } else {
+                // The effect reads the view depth for its clustered lights...
+                expect(result.defines).toContain("#define CLUSTLIGHT0\n");
+                expect(result.defines).toMatch(/#define CLUSTLIGHT_BATCH [1-9]/);
+                // ...and the engine binds the container's light data and tile masks (a storage buffer on WebGPU, which binds it by name)
+                expect(result.samplers).toContain("lightDataTexture0");
+                if (engineName === "webgl2") {
+                    expect(result.samplers).toContain("tileMaskTexture0");
+                }
+            }
+            // The near light lights the plane with half its color, and nothing else does (the clear color has no green)
+            if (lightBlockCase.nearLight) {
+                expect(Math.abs(result.green - 128)).toBeLessThanOrEqual(4);
+            } else {
+                expect(result.green).toBeLessThanOrEqual(2);
+            }
         });
     }
 };
