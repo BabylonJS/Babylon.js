@@ -107,4 +107,12 @@ describe("CreateGroundFromHeightMap height range", () => {
     it("defaults maxHeight to 1 when it is not set", () => {
         expect(getMaxY({ minHeight: -10 })).toBeCloseTo(1);
     });
+
+    it("falls back to the default maxHeight when it is NaN", () => {
+        expect(getMaxY({ minHeight: -10, maxHeight: NaN })).toBeCloseTo(1);
+    });
+
+    it("falls back to the default minHeight when it is NaN", () => {
+        expect(getMaxY({ minHeight: NaN, maxHeight: 5 })).toBeCloseTo(5);
+    });
 });
