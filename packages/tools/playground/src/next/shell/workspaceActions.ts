@@ -1,8 +1,9 @@
 import { Observable } from "core/Misc/observable";
 import { type IToastService } from "shared-ui-components/modularTool/services/toastService";
 
-import { type RunState } from "../contracts/runner";
-import { type IDocumentService, type IResolverService, type IRunService } from "../contracts/services";
+import { type DeepReadonly, type IPlaygroundDocument, type IResolutionSnapshot } from "../contracts/document";
+import { type IExecutionSnapshot, type RunState } from "../contracts/runner";
+import { type IDocumentService, type IResolverService, type IRunService, type ResolveSaveSnapshot } from "../contracts/services";
 
 export type WorkspaceActions = ReturnType<typeof MakeWorkspaceActions>;
 export type WorkspaceAvailability = {
@@ -35,6 +36,11 @@ export function MakeWorkspaceActions(
     let activeRun: AbortController | undefined;
     let runStateOverride: Extract<RunState, "preparing" | "failed"> | undefined;
     let frameworkVersion: string | undefined;
+    let lastResolution: { document: DeepReadonly<IPlaygroundDocument>; resolution: IResolutionSnapshot | undefined } | undefined;
+    let saveNavigation: { changed: boolean } | undefined;
+    let historyLoad: { hash: string; abort: AbortController } | undefined;
+    let historyStop: Promise<boolean> | undefined;
+    let historyRestoreFailed = false;
     let isSaving = false;
     let isLoading = false;
     let isStopping = false;
@@ -98,6 +104,44 @@ export function MakeWorkspaceActions(
         }
     };
 
+    const saveResolution = (snapshot: IExecutionSnapshot) => (snapshot.hasUnverifiedImports ? undefined : snapshot.resolution);
+
+    const persistAsync = async (saveAs: boolean) => {
+        if (!actions.canSave) {
+            return;
+        }
+        const startUrl = ownerWindow?.location.href;
+        const navigation = { changed: false };
+        saveNavigation = navigation;
+        const leftSaveEntry = () => navigation.changed || ownerWindow?.location.href !== startUrl;
+        const resolveSnapshotAsync: ResolveSaveSnapshot = async (document, signal) =>
+            lastResolution?.document === document ? lastResolution.resolution : saveResolution(await resolverService.createSnapshotAsync(document, signal));
+        isSaving = true;
+        onChanged.notifyObservers();
+        try {
+            const result = await (saveAs || (documentService.origin.kind === "snippet" && documentService.origin.legacyFormat)
+                ? documentService.forkAsync(resolveSnapshotAsync)
+                : documentService.saveAsync(resolveSnapshotAsync));
+            if (!disposed) {
+                if (leftSaveEntry()) {
+                    toastService.showToast(`Snippet saved as ${result.id}#${result.revision}.`, { intent: "success" });
+                } else {
+                    updateHash();
+                }
+            }
+        } catch (error) {
+            reportError("Could not save the snippet", error);
+        } finally {
+            isSaving = false;
+            saveNavigation = undefined;
+            if (!disposed && ownerWindow && leftSaveEntry()) {
+                void restoreHistoryAsync(ownerWindow.location.hash);
+            } else {
+                onChanged.notifyObservers();
+            }
+        }
+    };
+
     const actions = {
         onChanged,
         availability,
@@ -110,17 +154,20 @@ export function MakeWorkspaceActions(
         get isSaving() {
             return isSaving;
         },
+        get historyRestoreFailed() {
+            return historyRestoreFailed;
+        },
         get canChangeDocument() {
-            return !disposed && !isSaving && !isLoading && !isStopping;
+            return !disposed && !isSaving && !isLoading && !historyLoad && !isStopping;
         },
         get canSave() {
-            return availability.save && actions.canChangeDocument;
+            return availability.save && actions.canChangeDocument && !historyRestoreFailed;
         },
         get canShare() {
-            return actions.canChangeDocument && !documentService.isDirty && documentService.origin.kind === "snippet";
+            return actions.canChangeDocument && !historyRestoreFailed && !documentService.isDirty && documentService.origin.kind === "snippet";
         },
         get canRun() {
-            return availability.run && !disposed && !activeRun && !isLoading && !isStopping && runService.state !== "preparing";
+            return availability.run && !disposed && !activeRun && !isLoading && !historyLoad && !historyRestoreFailed && !isStopping && runService.state !== "preparing";
         },
         get canStop() {
             return (
@@ -142,10 +189,12 @@ export function MakeWorkspaceActions(
                 runStateOverride = "preparing";
                 frameworkVersion = undefined;
                 onChanged.notifyObservers();
-                const snapshot = await resolverService.createSnapshotAsync(documentService.document, request.signal);
+                const document = documentService.document;
+                const snapshot = await resolverService.createSnapshotAsync(document, request.signal);
                 if (request.signal.aborted) {
                     return;
                 }
+                lastResolution = { document, resolution: saveResolution(snapshot) };
                 frameworkVersion = snapshot.framework.version ?? snapshot.resolution.dependencies["@babylonjs/core"]?.version;
                 runStateOverride = undefined;
                 const running = runService.runAsync(snapshot);
@@ -181,28 +230,8 @@ export function MakeWorkspaceActions(
                 onChanged.notifyObservers();
             }
         },
-        saveAsync: async () => {
-            if (!actions.canSave) {
-                return;
-            }
-            isSaving = true;
-            onChanged.notifyObservers();
-            try {
-                if (documentService.origin.kind === "snippet" && documentService.origin.legacyFormat) {
-                    await documentService.forkAsync();
-                } else {
-                    await documentService.saveAsync();
-                }
-                if (!disposed) {
-                    updateHash();
-                }
-            } catch (error) {
-                reportError("Could not save the snippet", error);
-            } finally {
-                isSaving = false;
-                onChanged.notifyObservers();
-            }
-        },
+        saveAsync: async () => await persistAsync(false),
+        saveAsAsync: async () => await persistAsync(true),
         openSnippetAsync: async (reference: string, discardUnpersisted = false) => {
             if (!actions.canChangeDocument) {
                 return;
@@ -221,6 +250,7 @@ export function MakeWorkspaceActions(
                 if (generation !== documentService.documentGeneration) {
                     runStateOverride = undefined;
                     frameworkVersion = undefined;
+                    historyRestoreFailed = false;
                     updateHash();
                 } else {
                     toastService.showToast("The snippet changed while loading. Choose Open again to continue.", { intent: "warning" });
@@ -259,6 +289,7 @@ export function MakeWorkspaceActions(
                     return;
                 }
                 documentService.newDocument(documentService.document.runtime, { discardUnsavedChanges });
+                historyRestoreFailed = false;
                 if (documentService.origin.kind === "local") {
                     toastService.showToast("Resumed your local workspace draft.", { intent: "success" });
                 }
@@ -270,14 +301,80 @@ export function MakeWorkspaceActions(
                 reportError("Could not create a new snippet", error);
             }
         },
+        retryHistoryAsync: async () => {
+            if (historyRestoreFailed && actions.canChangeDocument && ownerWindow) {
+                await restoreHistoryAsync(ownerWindow.location.hash);
+            }
+        },
         dispose: () => {
             disposed = true;
             ownerDocument.removeEventListener("keydown", onKeyDown, true);
             ownerWindow?.removeEventListener("hashchange", onHashChange);
+            ownerWindow?.removeEventListener("popstate", onPopState);
+            historyLoad?.abort.abort();
             activeRun?.abort();
             activeRun = undefined;
             onChanged.clear();
         },
+    };
+
+    const stopForHistoryAsync = async () => {
+        try {
+            return await stopBeforeReplacingAsync("Open");
+        } finally {
+            historyStop = undefined;
+        }
+    };
+
+    const restoreHistoryAsync = async (hash: string) => {
+        if (historyLoad?.hash === hash) {
+            return;
+        }
+        historyLoad?.abort.abort();
+        historyRestoreFailed = false;
+        if (hash === snippetHash()) {
+            historyLoad = undefined;
+            onChanged.notifyObservers();
+            return;
+        }
+        const load = { hash, abort: new AbortController() };
+        historyLoad = load;
+        onChanged.notifyObservers();
+        try {
+            if (actions.canStop || historyStop) {
+                const stopped = await (historyStop ??= stopForHistoryAsync());
+                if (!stopped) {
+                    throw new Error("The current preview could not be replaced.");
+                }
+            }
+            if (load.abort.signal.aborted) {
+                return;
+            }
+            if (hash) {
+                const generation = documentService.documentGeneration;
+                await documentService.loadSnippetAsync(hash, { signal: load.abort.signal });
+                if (load.abort.signal.aborted) {
+                    return;
+                }
+                if (generation === documentService.documentGeneration) {
+                    throw new Error("The snippet changed while loading.");
+                }
+            } else {
+                documentService.newDocument(documentService.document.runtime, { keepSnippetDraft: true });
+            }
+            runStateOverride = undefined;
+            frameworkVersion = undefined;
+        } catch (error) {
+            if (!load.abort.signal.aborted) {
+                historyRestoreFailed = true;
+                reportError("Could not restore the workspace", error);
+            }
+        } finally {
+            if (historyLoad === load) {
+                historyLoad = undefined;
+                onChanged.notifyObservers();
+            }
+        }
     };
 
     const openFromHashAsync = async (hash: string, initial = false) => {
@@ -287,9 +384,18 @@ export function MakeWorkspaceActions(
         }
     };
 
+    const isRestoringHistory = () => !!(historyLoad || historyStop || historyRestoreFailed);
+
     const onHashChange = () => {
+        if (saveNavigation) {
+            return;
+        }
         const hash = ownerWindow?.location.hash;
-        if (hash === "") {
+        if (hash !== undefined && isRestoringHistory()) {
+            if (!isLoading) {
+                void restoreHistoryAsync(hash);
+            }
+        } else if (hash === "") {
             updateHash();
         } else if (hash && hash !== snippetHash()) {
             if (!actions.canChangeDocument) {
@@ -301,6 +407,14 @@ export function MakeWorkspaceActions(
             } else {
                 void openFromHashAsync(hash);
             }
+        }
+    };
+
+    const onPopState = () => {
+        if (saveNavigation) {
+            saveNavigation.changed = true;
+        } else if (ownerWindow && !isLoading && isRestoringHistory()) {
+            void restoreHistoryAsync(ownerWindow.location.hash);
         }
     };
 
@@ -322,6 +436,7 @@ export function MakeWorkspaceActions(
     ownerDocument.addEventListener("keydown", onKeyDown, true);
     if (ownerWindow) {
         ownerWindow.addEventListener("hashchange", onHashChange);
+        ownerWindow.addEventListener("popstate", onPopState);
         if (ownerWindow.location.hash) {
             void openFromHashAsync(ownerWindow.location.hash, true);
         }
