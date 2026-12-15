@@ -75,14 +75,7 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
     );
     const saveState = useObservableState(
         useCallback(
-            () =>
-                actions.isSaving
-                    ? "Saving"
-                    : documentService.isDirty
-                      ? "Unsaved changes"
-                      : actions.availability.save && documentService.origin.kind === "snippet"
-                        ? "Saved"
-                        : "Not saved",
+            () => (actions.isSaving ? "Saving" : documentService.isDirty ? "Unsaved changes" : documentService.origin.kind === "snippet" ? "Saved" : "Not saved"),
             [actions, documentService]
         ),
         actions.onChanged,

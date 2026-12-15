@@ -48,6 +48,10 @@ flowchart TB
 
 Modern documents use format version 3 (see `src/next/contracts/document.ts`), carried inside the existing snippet envelope. Readers (snippet-loader, babylonServer, helper scripts, CLI and MCP consumers) must understand V3 before any writer emits it. Documents without explicit runtime metadata keep their historical meaning. Loading never rewrites or republishes a snippet.
 
+The opt-in preview accepts `#ID` (revision `0`) and `#ID#revision`, and the Open command accepts the same references. Share copies a preview link to the loaded revision, not the current local edits. Drafts are stored separately from the legacy Playground, per snippet revision or in the new-snippet workspace. Open checks for the latest exact-revision draft after the snippet request settles, including when it fails. New from a loaded snippet resumes the workspace draft if one exists. New requires explicit discard of dirty edits; Open requires it if local storage cannot keep the latest edits. Draft cleanup checks that storage still contains the version this tab last restored or wrote. Remote Save is disabled until the V3 readers ship.
+
+Monaco loads Babylon declarations for the document's framework pin. Classic includes the injected `engine` and `canvas` globals; Babylon ESM uses ambient package and deep-import adapters backed by the UMD declarations. These adapters approximate module exports for editing and do not determine what the runtime can import. Generic ESM does not load Babylon declarations.
+
 ## Streams and file ownership
 
 Each stream works in its own branch and lands one small PR at a time (about 600 non-generated lines or fewer). File ownership is exclusive. To change files outside your area, ask the coordinator.

@@ -78,7 +78,7 @@ describe("OpenPBR metal specular weight", () => {
         });
 
         it(`in ${language}, weights the F82 Fresnel of an area light once`, () => {
-            const fresnel = statements(directLighting, ["LIGHT0", "AREALIGHT0", "AREALIGHTUSED", "AREALIGHTSUPPORTED"], platformName).filter((statement) =>
+            const fresnel = statements(directLighting, ["LIGHT0", "AREALIGHT0", "AREALIGHTUSED", "AREALIGHTSUPPORTED", "SPECULARTERM"], platformName).filter((statement) =>
                 statement.startsWith("slab_metal=")
             );
             expect(fresnel).toEqual([

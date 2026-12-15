@@ -117,6 +117,7 @@ export class ComputeShader {
     /**
      * Gets the GPU time spent running the compute shader for the last frame rendered (in nanoseconds).
      * You have to enable the "timestamp-query" extension in the engine constructor options and set engine.enableGPUTimingMeasurements = true.
+     * Unavailable (`undefined`) when the engine was created with `gpuTimingScope: "frame"`.
      */
     public readonly gpuTimeInFrame?: WebGPUPerfCounter;
 
@@ -144,7 +145,7 @@ export class ComputeShader {
         this.name = name;
         this._engine = engine;
         this.uniqueId = UniqueIdGenerator.UniqueId;
-        if ((engine as WebGPUEngine).enableGPUTimingMeasurements) {
+        if ((engine as WebGPUEngine)._enableGPUPassTimingMeasurements) {
             this.gpuTimeInFrame = new WebGPUPerfCounter();
         }
 
