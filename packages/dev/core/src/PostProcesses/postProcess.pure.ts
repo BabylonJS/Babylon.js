@@ -477,6 +477,12 @@ export class PostProcess {
 
     protected readonly _effectWrapper: EffectWrapper;
     protected readonly _useExistingThinPostProcess: boolean;
+    /**
+     * Whether the effect wrapper belongs to this post process and must be disposed with it.
+     * Subclasses that create their own wrapper and pass it in `options.effectWrapper` set this to true after calling super.
+     * @internal
+     */
+    protected _ownsEffectWrapper: boolean;
 
     /**
      * Creates a new instance PostProcess
@@ -583,6 +589,7 @@ export class PostProcess {
         }
 
         this._useExistingThinPostProcess = !!effectWrapper;
+        this._ownsEffectWrapper = !effectWrapper;
 
         this._effectWrapper =
             effectWrapper ??
@@ -1078,7 +1085,7 @@ export class PostProcess {
     public dispose(camera?: Camera): void {
         camera = camera || this._camera;
 
-        if (!this._useExistingThinPostProcess) {
+        if (this._ownsEffectWrapper) {
             this._effectWrapper.dispose();
         }
 
