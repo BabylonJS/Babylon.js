@@ -86,6 +86,8 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
     /**
      * Enables or disables GPU timing measurements.
      * Note that this is only supported if the "timestamp-query" extension is enabled in the options.
+     * Before engine initialization completes (for example, before awaiting `initAsync()`), the getter returns `false`
+     * and writes are ignored rather than deferred, so callers must set this property to `true` after `initAsync()` resolves.
      */
     public get enableGPUTimingMeasurements(): boolean {
         return this._timestampQuery?.enable ?? false;
