@@ -423,6 +423,37 @@ describe("glTF Exporter - animations", () => {
         expect(midpoint.isApprox(Quaternion.Slerp(start, end, 0.5), 1e-6)).toBe(true);
     });
 
+    it("preserves the left-handed rotation arc into a pre-jump sample", async () => {
+        testScene.scene.useRightHandedSystem = false;
+        const node = new TransformNode("animated", testScene.scene);
+        node.rotationQuaternion = Quaternion.Identity();
+        const animation = new Animation("rotate", "rotationQuaternion", 1, Animation.ANIMATIONTYPE_QUATERNION);
+        const start = new Quaternion(-4, 0, 5, -1).normalize();
+        const end = new Quaternion(6, -5, 5, 1).normalize().add(start.scale(1e-12)).normalize();
+        // The jump rounds up to 1 second, and packing the sample just before it reverses the endpoint-only arc.
+        const jumpFrame = 1 - 2 ** -25 + 2 ** -45;
+        const postJump = Quaternion.Slerp(start, end, 0.5);
+        animation.setKeys([
+            { frame: 0, value: start },
+            { frame: jumpFrame, value: end, easingFunction: new PowerEase(0) },
+            { frame: 2, value: postJump },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene, { animationSampleRate: 0.5 });
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        testScene.scene.useRightHandedSystem = true;
+        await ImportGltfAsync(testScene.scene, gltf);
+        const { animation: loaded } = testScene.scene.animationGroups[0].targetedAnimations[0];
+        for (const time of [0.5, 0.99]) {
+            const expected = Quaternion.Slerp(start, end, time / jumpFrame);
+            expected.y *= -1;
+            expected.z *= -1;
+            const rotation = loaded.evaluate(time * loaded.framePerSecond) as Quaternion;
+            expect(rotation.isApprox(expected, 1e-6)).toBe(true);
+        }
+    });
+
     it.each([false, true])("round trips a quaternion hold before discontinuous easing (custom interpolation: %s)", async (custom) => {
         testScene.scene.useRightHandedSystem = true;
         const node = new TransformNode("animated", testScene.scene);

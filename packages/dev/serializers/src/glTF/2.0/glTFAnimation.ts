@@ -706,9 +706,7 @@ export class _GLTFAnimation {
             animation.quaternionInterpolateFunction === Animation.prototype.quaternionInterpolateFunction;
         const isUnitQuaternion = (value: unknown): value is Quaternion => value instanceof Quaternion && Math.abs(value.lengthSquared() - 1) <= 1e-6;
         const isCamera = babylonTransformNode instanceof Camera;
-        const getInteriorTime = (startFrame: number, endFrame: number) => {
-            const startTime = Math.fround(startFrame / fps);
-            const endTime = Math.fround(endFrame / fps);
+        const getInteriorTime = (startTime: number, endTime: number) => {
             const time = Math.fround(startTime + (endTime - startTime) / 2);
             return time > startTime && time < endTime ? time : undefined;
         };
@@ -737,7 +735,7 @@ export class _GLTFAnimation {
             if (hasSphericalInterpolation && isUnitQuaternion(startKey.value) && isUnitQuaternion(endKey.value)) {
                 const dot = Quaternion.Dot(startKey.value, endKey.value);
                 // Near a half-turn, rounding or substituting an adjacent key can change the shortest arc.
-                if (Math.abs(dot) <= 1e-6 && getInteriorTime(startKey.frame, endKey.frame) !== undefined) {
+                if (Math.abs(dot) <= 1e-6 && getInteriorTime(Math.fround(startKey.frame / fps), Math.fround(endKey.frame / fps)) !== undefined) {
                     if (sharesPackedTime(index, index - 1) || sharesPackedTime(index + 1, index + 2)) {
                         return "midpoint";
                     }
@@ -775,6 +773,26 @@ export class _GLTFAnimation {
 
         const quaternionCache = Quaternion.Identity();
         const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode, useIndependentKeyLookup: true };
+        const getPreJumpFrame = (index: number, value: number | Vector3 | Quaternion, previousTime: number): number | undefined => {
+            const frame = keyFrames[index].frame;
+            // Linear spans have a known endpoint. For other spans, probe just before the boundary.
+            const exactLinearEndpoint = isVectorTrack && getSparseSpan(index - 1) === "endpoints";
+            const leftFrame = frame - Math.max(Number.MIN_VALUE, Math.abs(frame) * Number.EPSILON);
+            const leftValue: number | Vector3 | Quaternion = exactLinearEndpoint ? keyFrames[index].value : animation._interpolate(leftFrame, state);
+            let startsWithJump = false;
+            if (typeof value === "number" && typeof leftValue === "number") {
+                startsWithJump = exactLinearEndpoint
+                    ? Math.fround(value) !== Math.fround(leftValue)
+                    : Math.abs(value - leftValue) > 1e-7 * Math.max(1, Math.abs(value), Math.abs(leftValue));
+            } else if (value instanceof Quaternion && leftValue instanceof Quaternion) {
+                startsWithJump = !value.isApprox(leftValue, 1e-7);
+            } else if (value instanceof Vector3 && leftValue instanceof Vector3) {
+                startsWithJump = exactLinearEndpoint
+                    ? Math.fround(value.x) !== Math.fround(leftValue.x) || Math.fround(value.y) !== Math.fround(leftValue.y) || Math.fround(value.z) !== Math.fround(leftValue.z)
+                    : !value.equalsWithEpsilon(leftValue, 1e-7);
+            }
+            return startsWithJump ? Math.min(previousTime * fps, leftFrame) : undefined;
+        };
         const writeSample = (value: number | Vector3 | Quaternion, time: number) => {
             _GLTFAnimation._SetInterpolatedValue(
                 babylonTransformNode,
@@ -794,27 +812,40 @@ export class _GLTFAnimation {
         for (let i = 0; i < keyFrames.length; ++i) {
             const startFrame = keyFrames[i].frame;
             const endFrame = keyFrames[i + 1]?.frame ?? startFrame;
+            const startTime = Math.fround(startFrame / fps);
+            const endTime = Math.fround(endFrame / fps);
             const boundary = nextBoundary;
             nextBoundary = undefined;
             let sparseSpan = getSparseSpan(i);
+            let interiorTime = sparseSpan === "midpoint" ? getInteriorTime(startTime, endTime) : undefined;
+            let preJump: { time: number; value: Quaternion } | undefined;
             if (sparseSpan === "checkEasedEnd") {
                 const start: Quaternion = keyFrames[i].value;
                 const end: Quaternion = keyFrames[i + 1].value;
                 const emittedEnd: Quaternion = animation._interpolate(endFrame, state);
                 // Reuse the evaluated boundary when writing the next span, even if a callback reuses its result.
                 nextBoundary = emittedEnd.clone();
+                const preJumpTime = _GLTFAnimation._PreviousFloat32(endTime);
+                if (preJumpTime > startTime) {
+                    const preJumpFrame = getPreJumpFrame(i + 1, nextBoundary, preJumpTime);
+                    if (preJumpFrame !== undefined) {
+                        const value: Quaternion = animation._interpolate(preJumpFrame, state);
+                        preJump = { time: preJumpTime, value: value.clone() };
+                    }
+                }
+                const incomingEnd = preJump?.value ?? nextBoundary;
                 // Align the emitted endpoint with the authored endpoint before comparing arc signs.
                 const sourceFlip = Quaternion.Dot(start, end) < 0;
-                const endNegated = Quaternion.Dot(end, emittedEnd) < 0;
-                const flip = sourceFlip !== endNegated;
-                if (_GLTFAnimation._PackedQuaternionChangesArc(start, emittedEnd, flip, convertToRightHanded, isCamera)) {
-                    reserveSamples(1);
-                    sparseSpan = "midpoint";
+                const endNegated = Quaternion.Dot(end, incomingEnd) < 0;
+                if (_GLTFAnimation._PackedQuaternionChangesArc(start, incomingEnd, sourceFlip !== endNegated, convertToRightHanded, isCamera)) {
+                    interiorTime = getInteriorTime(startTime, preJump?.time ?? endTime);
+                    if (interiorTime !== undefined) {
+                        reserveSamples(1);
+                        sparseSpan = "midpoint";
+                    }
                 }
             }
             const sampleCount = getSampleCount(i, sparseSpan);
-            const interiorTime = sparseSpan === "midpoint" ? getInteriorTime(startFrame, endFrame) : undefined;
-            const endTime = Tools.FloatRound(endFrame / fps);
             for (let sample = 0; sample < sampleCount; ++sample) {
                 const frame = sample === 0 ? startFrame : interiorTime !== undefined ? interiorTime * fps : startFrame + sample * frameStep;
                 const time = sample > 0 && interiorTime !== undefined ? interiorTime : Tools.FloatRound(frame / fps);
@@ -826,38 +857,23 @@ export class _GLTFAnimation {
                     continue;
                 }
                 let value: number | Vector3 | Quaternion = (sample === 0 ? boundary : undefined) ?? animation._interpolate(frame, state);
-                if (sample === 0 && mayStartWithJump(i)) {
+                if (sample === 0 && !boundary && mayStartWithJump(i)) {
                     const previousTime = _GLTFAnimation._PreviousFloat32(time);
                     if (previousTime > inputs[inputs.length - 1]) {
                         // Custom interpolators may reuse their result object.
                         if (typeof value !== "number") {
                             value = value.clone();
                         }
-                        // Linear spans have a known endpoint. For other spans, probe just before the boundary.
-                        const exactLinearEndpoint = isVectorTrack && getSparseSpan(i - 1) === "endpoints";
-                        const leftFrame = frame - Math.max(Number.MIN_VALUE, Math.abs(frame) * Number.EPSILON);
-                        const leftValue: number | Vector3 | Quaternion = exactLinearEndpoint ? keyFrames[i].value : animation._interpolate(leftFrame, state);
-                        let startsWithJump = false;
-                        if (typeof value === "number" && typeof leftValue === "number") {
-                            startsWithJump = exactLinearEndpoint
-                                ? Math.fround(value) !== Math.fround(leftValue)
-                                : Math.abs(value - leftValue) > 1e-7 * Math.max(1, Math.abs(value), Math.abs(leftValue));
-                        } else if (value instanceof Quaternion && leftValue instanceof Quaternion) {
-                            startsWithJump = !value.isApprox(leftValue, 1e-7);
-                        } else if (value instanceof Vector3 && leftValue instanceof Vector3) {
-                            startsWithJump = exactLinearEndpoint
-                                ? Math.fround(value.x) !== Math.fround(leftValue.x) ||
-                                  Math.fround(value.y) !== Math.fround(leftValue.y) ||
-                                  Math.fround(value.z) !== Math.fround(leftValue.z)
-                                : !value.equalsWithEpsilon(leftValue, 1e-7);
-                        }
-                        if (startsWithJump) {
-                            // Finish the preceding span at the last representable glTF timestamp.
-                            writeSample(animation._interpolate(Math.min(previousTime * fps, leftFrame), state), previousTime);
+                        const preJumpFrame = getPreJumpFrame(i, value, previousTime);
+                        if (preJumpFrame !== undefined) {
+                            writeSample(animation._interpolate(preJumpFrame, state), previousTime);
                         }
                     }
                 }
                 writeSample(value, time);
+            }
+            if (preJump) {
+                writeSample(preJump.value, preJump.time);
             }
             if (needsStepHold(i)) {
                 // Hold until the last representable time before the jump in the LINEAR sampler.
