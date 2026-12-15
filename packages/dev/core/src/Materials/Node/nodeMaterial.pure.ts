@@ -1775,6 +1775,15 @@ export class NodeMaterial extends NodeMaterialBase {
     }
 
     /**
+     * @internal Whether the light defines of a sub mesh were prepared for another light cap than the material's
+     * @param defines the defines of the sub mesh
+     * @returns true if the defines are outdated
+     */
+    public override _areDefinesOutdated(defines: MaterialDefines): boolean {
+        return (defines as NodeMaterialDefines)._maxSimultaneousLights !== this.maxSimultaneousLights;
+    }
+
+    /**
      * Get if the submesh is ready to be used and all its information available.
      * Child classes can use it to update shaders
      * @param mesh defines the mesh to check
@@ -1819,7 +1828,7 @@ export class NodeMaterial extends NodeMaterialBase {
 
         // The blocks prepare the light defines for the light cap only when the lights are dirty, so prepare them again when the cap
         // isn't the one they were prepared for.
-        if (defines._maxSimultaneousLights !== this.maxSimultaneousLights) {
+        if (this._areDefinesOutdated(defines)) {
             defines._maxSimultaneousLights = this.maxSimultaneousLights;
             defines.markAsLightDirty();
         }

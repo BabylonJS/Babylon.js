@@ -2942,10 +2942,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     ): boolean {
         const recordedVertexBuffers = drawWrapper._recordedVertexBuffers;
         const recordedLights = drawWrapper._recordedLights;
+        const defines = subMesh.materialDefines;
         if (
             !recordedVertexBuffers ||
             !recordedLights ||
-            subMesh.materialDefines?.isDirty ||
+            (defines && (defines.isDirty || material._areDefinesOutdated(defines))) ||
             drawWrapper._recordedMaterial !== material ||
             drawWrapper._recordedMaterialVersion !== material._drawCacheVersion ||
             drawWrapper._recordedTexturesVersion !== material._getTexturesVersion() ||
