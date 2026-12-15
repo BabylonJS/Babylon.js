@@ -373,6 +373,19 @@ export class NullEngine extends Engine {
         return this._options.renderHeight;
     }
 
+    /** @internal */
+    public override _viewport(x: number, y: number, width: number, height: number): void {
+        this._viewportCached.x = x;
+        this._viewportCached.y = y;
+        this._viewportCached.z = width;
+        this._viewportCached.w = height;
+    }
+
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        return this._currentFramebuffer === this._getFramebuffer(rtWrapper);
+    }
+
     /**
      * Set the WebGL's viewport
      * @param viewport defines the viewport element to be used
@@ -380,14 +393,13 @@ export class NullEngine extends Engine {
      * @param requiredHeight defines the height required for rendering. If not provided the rendering canvas' height is used
      */
     public override setViewport(viewport: IViewportLike, requiredWidth?: number, requiredHeight?: number): void {
-        this._cachedViewport = viewport;
-        // the viewport in pixels, as a graphics API would set it
         const width = requiredWidth || this.getRenderWidth();
         const height = requiredHeight || this.getRenderHeight();
-        this._viewportCached.x = (viewport.x || 0) * width;
-        this._viewportCached.y = (viewport.y || 0) * height;
-        this._viewportCached.z = viewport.width * width;
-        this._viewportCached.w = viewport.height * height;
+        const x = viewport.x || 0;
+        const y = viewport.y || 0;
+
+        this._cachedViewport = viewport;
+        this._viewport(x * width, y * height, width * viewport.width, height * viewport.height);
     }
 
     /**
@@ -1204,10 +1216,19 @@ export class NullEngine extends Engine {
         if (this._cachedViewport && !forceFullscreenViewport) {
             this.setViewport(this._cachedViewport, requiredWidth, requiredHeight);
         } else {
-            this._viewportCached.x = 0;
-            this._viewportCached.y = 0;
-            this._viewportCached.z = requiredWidth || rtWrapper.width;
-            this._viewportCached.w = requiredHeight || rtWrapper.height;
+            if (!requiredWidth) {
+                requiredWidth = rtWrapper.width;
+                if (lodLevel) {
+                    requiredWidth = requiredWidth / Math.pow(2, lodLevel);
+                }
+            }
+            if (!requiredHeight) {
+                requiredHeight = rtWrapper.height;
+                if (lodLevel) {
+                    requiredHeight = requiredHeight / Math.pow(2, lodLevel);
+                }
+            }
+            this._viewport(0, 0, requiredWidth, requiredHeight);
         }
     }
 

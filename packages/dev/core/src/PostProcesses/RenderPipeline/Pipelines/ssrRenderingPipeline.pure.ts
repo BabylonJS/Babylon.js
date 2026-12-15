@@ -780,6 +780,10 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
                 camera.customRenderTargets.push(this._depthRenderer.getDepthMap());
             }
         }
+        // The back depth map is shared by the cameras of the pipeline and resized to the size of the input of the SSR post process
+        if (this._ssrPostProcess) {
+            this._ssrPostProcess._prePassSizedState = this._depthRenderer ? "shared" : undefined;
+        }
 
         this.addEffect(
             new PostProcessRenderEffect(

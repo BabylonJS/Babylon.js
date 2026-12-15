@@ -1235,6 +1235,13 @@ export class GeometryBufferRenderer {
 
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);
 
+        const camera = this._multiRenderTarget.activeCamera ?? this._scene.activeCamera;
+        const colorPassId = this._scene._getColorRenderPassId(camera);
+        const colorMaterial = subMesh.getMaterial(true, colorPassId) ?? material;
+        if (colorMaterial?._usesWorldViewProjectionForGeometryPass?.(subMesh, colorPassId, useInstances)) {
+            defines.push("#define PROJECT_WORLD_VIEW_PROJECTION");
+        }
+
         // Get correct effect
         const engine = this._scene.getEngine();
         const drawWrapper = subMesh._getDrawWrapper(undefined, true)!;

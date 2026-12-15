@@ -296,9 +296,12 @@ export class ObjectRenderer {
     public _waitingRenderList?: string[];
     protected _currentRefreshId = -1;
     protected _refreshRate = 1;
-    // from a shouldRender() that returned true to the end of that rendering (finishRender): a rendering its scheduler asked for (the
-    // scene's frame, the frame graph), which asks again in the next frames
-    private _renderScheduled = false;
+    /**
+     * From a shouldRender() that returned true to the end of that rendering (finishRender): a rendering its scheduler asked for (the
+     * scene's frame, the frame graph), which asks again in the next frames
+     * @internal
+     */
+    public _renderScheduled = false;
     protected _currentApplyByPostProcessSetting = false;
     protected _activeMeshes = new SmartArray<AbstractMesh>(256);
     protected _activeBoundingBoxes = new SmartArray<BoundingBox>(32);
@@ -1129,7 +1132,7 @@ export class ObjectRenderer {
 
                         this.enableBoundingBoxRendering && boundingBoxRenderer && boundingBoxRenderer._preActiveMesh(mesh);
 
-                        if (mesh._activate(sceneRenderId, true) && mesh.subMeshes.length) {
+                        if (mesh._activate(sceneRenderId, true, meshToRender !== mesh ? meshToRender : undefined) && mesh.subMeshes.length) {
                             if (!mesh.isAnInstance) {
                                 meshToRender._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = false;
                             } else {

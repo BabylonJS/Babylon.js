@@ -750,6 +750,13 @@ export class ClusteredLightContainer extends Light {
     }
 
     /**
+     * @internal
+     */
+    public override _getSlotResourceKind(): "area" | "clustered" | null {
+        return "clustered";
+    }
+
+    /**
      * Returns whether this light is ready to be used
      * @returns true if the light is ready
      */

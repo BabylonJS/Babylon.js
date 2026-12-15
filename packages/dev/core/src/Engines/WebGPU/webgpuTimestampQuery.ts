@@ -30,7 +30,12 @@ export class WebGPUTimestampQuery {
         return this._gpuFrameTimeCounter;
     }
 
-    constructor(engine: WebGPUEngine, device: GPUDevice, bufferManager: WebGPUBufferManager) {
+    constructor(
+        engine: WebGPUEngine,
+        device: GPUDevice,
+        bufferManager: WebGPUBufferManager,
+        private readonly _measurePasses = true
+    ) {
         this._engine = engine;
         this._device = device;
         this._bufferManager = bufferManager;
@@ -38,6 +43,10 @@ export class WebGPUTimestampQuery {
 
     public get enable(): boolean {
         return this._enabled;
+    }
+
+    public get passTimingEnabled(): boolean {
+        return this._enabled && this._measurePasses;
     }
 
     public set enable(value: boolean) {
@@ -49,7 +58,7 @@ export class WebGPUTimestampQuery {
         this._measureDurationState = 0;
         if (value) {
             try {
-                this._measureDuration = new WebGPUDurationMeasure(this._engine, this._device, this._bufferManager, 2000, "QuerySet_TimestampQuery");
+                this._measureDuration = new WebGPUDurationMeasure(this._engine, this._device, this._bufferManager, this._measurePasses ? 2000 : 2, "QuerySet_TimestampQuery");
             } catch (e) {
                 this._enabled = false;
                 Logger.Error("Could not create a WebGPUDurationMeasure!\nError: " + e.message + "\nMake sure timestamp query is supported and enabled in your browser.");
@@ -96,7 +105,7 @@ export class WebGPUTimestampQuery {
     }
 
     public startPass(descriptor: GPURenderPassDescriptor | GPUComputePassDescriptor, index: number): void {
-        if (this._enabled) {
+        if (this._enabled && this._measurePasses) {
             this._measureDuration.startPass(descriptor, index);
         } else {
             descriptor.timestampWrites = undefined;
@@ -104,7 +113,7 @@ export class WebGPUTimestampQuery {
     }
 
     public endPass(index: number, gpuPerfCounter?: WebGPUPerfCounter): void {
-        if (!this._enabled || !gpuPerfCounter) {
+        if (!this._enabled || !this._measurePasses || !gpuPerfCounter) {
             return;
         }
 
