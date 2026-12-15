@@ -98,7 +98,7 @@ describe("production build helpers", () => {
     });
 
     it("fails explicitly for invalid TypeScript instead of caching an incomplete emit", { timeout: 30_000 }, (context) => {
-        const { write } = useDirectory(context);
+        const { directory, write } = useDirectory(context);
         write("tsconfig.json", JSON.stringify({ compilerOptions: { types: [], skipLibCheck: true }, include: ["*.ts"] }));
         write("bad.ts", "export const value: number = 'wrong';");
         const helper = pathToFileURL(resolve("packages/public/rollupTypeScript.mjs")).href;
@@ -106,7 +106,7 @@ describe("production build helpers", () => {
             import { createTypeScriptEmitPlugins } from ${JSON.stringify(helper)};
             createTypeScriptEmitPlugins("tsconfig.json")().buildStart.call({ error(message) { throw new Error(message); } });
         `;
-        expect(() => execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: directory, stdio: "pipe" })).toThrow();
+        expect(() => execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: directory, stdio: "pipe" })).toThrow(/TS2322/);
     });
 
     it("recreates complete UMD documentation deterministically from restored package declarations", (context) => {
@@ -213,6 +213,8 @@ describe("production build helpers", () => {
     // The longest case first: at most five tests run at once.
     it.concurrent.for(["mcp-servers", "default", "shared-ui-components", "smart-filters", "smart-filters-blocks", "viewer"] as const)(
         "restores %s artifacts and invalidates shared configuration, dependencies, and build modes",
+        // The MCP case starts 31 real Nx processes and exceeds 100 seconds on Windows CI.
+        { timeout: 180_000 },
         async (outputKind, context) => {
             const { directory, write } = useDirectory(context);
             write("nx.json", readFileSync(resolve("nx.json"), "utf8"));
@@ -368,8 +370,6 @@ describe("production build helpers", () => {
             write("packages/tools/rollup.config.mcp.mjs", "export const version = 2;");
             await run("production");
             expect(count()).toBe(expectedRuns + 1);
-        },
-        // The MCP case starts 31 real Nx processes and exceeds 100 seconds on Windows CI.
-        180_000
+        }
     );
 });
