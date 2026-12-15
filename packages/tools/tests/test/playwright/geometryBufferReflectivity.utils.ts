@@ -67,7 +67,7 @@ async function preparePageAsync(page: Page, engineName: "webgl2" | "webgpu"): Pr
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
-    await skipOnPublishedBuildsUpToAsync(page, "9.39.0");
+    await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
     await page.evaluate(evaluateInitEngine, { engineName });
     // Collect the errors once the page is set up, so a failure of an optional script it loads doesn't count.
     const errors: string[] = [];
