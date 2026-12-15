@@ -1198,13 +1198,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Note for subclasses overriding `initAsync`: if an override awaits asynchronous work before calling
      * `super.initAsync(...)` and drops both incoming option parameters, context-lost recovery will hang on
      * device loss because the untagged `super.initAsync()` call cannot be distinguished from a concurrent
-     * public call and waits on the active recovery promise that is waiting on the override. Forward or
-     * shallow-spread at least one incoming options object so recovery ownership is preserved across the
-     * `await`:
+     * public call and waits on the active recovery promise that is waiting on the override. Forward the
+     * incoming option parameters (or shallow-spread a defined incoming options object while preserving the
+     * other parameter) so both compiler options and recovery ownership are preserved across the `await`:
      * ```ts
      * public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
      *     await this._loadCustomSetupAsync();
-     *     await super.initAsync(glslangOptions, twgslOptions); // or: await super.initAsync({ ...glslangOptions });
+     *     await super.initAsync(glslangOptions, twgslOptions);
      * }
      * ```
      * @param glslangOptions Defines the GLSLang compiler options if necessary
@@ -1269,15 +1269,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             return;
         }
         this._validateOrApplyRecoveryCompilerOptions(initialRecovery, glslangOptions, twgslOptions, false);
-
-        const activeAttempt = initialRecovery.activeAttempt;
-        if (activeAttempt && !activeAttempt.baseInitPromise) {
-            Logger.Warn(
-                "WebGPUEngine.initAsync() joined an active context-lost recovery while a subclass initAsync() override has not yet started base initialization. " +
-                    "If your subclass awaits before calling super.initAsync(), forward or spread at least one incoming option object " +
-                    "(e.g. super.initAsync(glslangOptions, twgslOptions) or super.initAsync({ ...glslangOptions })) so recovery does not hang waiting on itself."
-            );
-        }
 
         if (initialRecovery.waiterGeneration === 0) {
             initialRecovery.waiterGeneration = ++this._publicInitWaiterGeneration;

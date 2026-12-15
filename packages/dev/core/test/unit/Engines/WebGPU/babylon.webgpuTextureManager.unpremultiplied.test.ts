@@ -2929,8 +2929,8 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
 
             // Second loss with two independent gates in public-first order while `Error.prepareStackTrace` throws:
             // overlapping public calls (both normal virtual dispatch and a pre-loss retained reference) resume BEFORE
-            // recovery, must not reject when stack formatting throws, must stay pending until full restoration, and
-            // must settle cleanly with restoration once recovery completes.
+            // recovery, must not reject when stack formatting throws, must stay pending until full restoration without
+            // emitting warnings, and must settle cleanly with restoration once recovery completes.
             normRecoveryGate = new Promise<void>((resolve) => {
                 resolveNormRecoveryGate = resolve;
             });
@@ -2939,27 +2939,34 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             });
             resolveNormBLost({ reason: "destroyed", message: "lost normB" } as GPUDeviceLostInfo);
             await vi.waitFor(() => expect(normInitCalls).toBe(3));
+            const normWarnSpy = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
             let normPublicSettled = false;
             let normSavedPublicSettled = false;
-            const normOverlappingPublic = normEngine.initAsync().then(() => {
-                normPublicSettled = true;
-            });
-            const normSavedOverlappingPublic = savedNormInitAsync.call(normEngine).then(() => {
-                normSavedPublicSettled = true;
-            });
-            await vi.waitFor(() => expect(normInitCalls).toBe(5));
-            await withThrowingPrepareStackTrace(async (prepareStackTraceSpy) => {
-                resolveNormPublicGate();
-                await new Promise((resolve) => setTimeout(resolve, 20));
-                expect(normPublicSettled).toBe(false);
-                expect(normSavedPublicSettled).toBe(false);
-                expect(normIdx).toBe(2);
-                expect(normRebuildSpy).toHaveBeenCalledTimes(1);
+            try {
+                const normOverlappingPublic = normEngine.initAsync().then(() => {
+                    normPublicSettled = true;
+                });
+                const normSavedOverlappingPublic = savedNormInitAsync.call(normEngine).then(() => {
+                    normSavedPublicSettled = true;
+                });
+                await vi.waitFor(() => expect(normInitCalls).toBe(5));
+                await withThrowingPrepareStackTrace(async (prepareStackTraceSpy) => {
+                    resolveNormPublicGate();
+                    await new Promise((resolve) => setTimeout(resolve, 20));
+                    expect(normPublicSettled).toBe(false);
+                    expect(normSavedPublicSettled).toBe(false);
+                    expect(normIdx).toBe(2);
+                    expect(normRebuildSpy).toHaveBeenCalledTimes(1);
+                    expect(normWarnSpy).not.toHaveBeenCalled();
 
-                resolveNormRecoveryGate();
-                await Promise.all([normOverlappingPublic, normSavedOverlappingPublic, normCRestoredPromise]);
-                expect(prepareStackTraceSpy).not.toHaveBeenCalled();
-            });
+                    resolveNormRecoveryGate();
+                    await Promise.all([normOverlappingPublic, normSavedOverlappingPublic, normCRestoredPromise]);
+                    expect(prepareStackTraceSpy).not.toHaveBeenCalled();
+                });
+                expect(normWarnSpy.mock.calls).toEqual([["WebGPU context successfully restored."]]);
+            } finally {
+                normWarnSpy.mockRestore();
+            }
             expect(normPublicSettled).toBe(true);
             expect(normSavedPublicSettled).toBe(true);
             expect(normRestored).toEqual([normB, normC]);
@@ -3308,76 +3315,12 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             expect((omitEngine as any)._glslang).not.toBe(omitInitGlslangB);
             omitEngine.dispose();
 
-            // 17i. Diagnostic warning on deferred drop-both-args subclass override vs silence on normal overlapping public calls:
-            // - A subclass override that awaits before `super.initAsync()` and drops both incoming option parameters
-            //   joins active recovery while its override attempt has not yet started base init -> must emit Logger.Warn
-            //   with actionable guidance instead of hanging silently.
-            // - Normal overlapping public `initAsync()` calls when `initAsync` is not overridden OR when an override's
-            //   base init has already started must NOT emit that warning.
+            // 17i. Silent overlapping public `initAsync()` joins during active recovery:
+            // Normal overlapping public `initAsync()` calls wait for restoration without emitting `Logger.Warn`,
+            // both when `initAsync` is not overridden and when a forwarding override has already started base init.
             const warnSpy = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
-            const getOverrideJoinWarnings = () => warnSpy.mock.calls.filter(([msg]) => /context-lost recovery.*super\.initAsync/i.test(String(msg)));
             try {
-                // (a) Deferred drop-both-args subclass override -> warns when joining recovery before base init starts.
-                let resolveDropALost!: (info: GPUDeviceLostInfo) => void;
-                let resolveDropGate!: () => void;
-                const dropA = makeMockDevice(
-                    "dropA",
-                    new Promise<GPUDeviceLostInfo>((resolve) => {
-                        resolveDropALost = resolve;
-                    }),
-                    200
-                );
-                const dropB = makeMockDevice("dropB", new Promise(() => {}), 200);
-                const dropDevices = [dropA, dropB];
-                let dropIdx = 0;
-                vi.stubGlobal("navigator", {
-                    gpu: {
-                        getPreferredCanvasFormat: () => "bgra8unorm",
-                        requestAdapter: vi.fn(async () => ({
-                            features: new Set<string>(),
-                            limits: dropA.limits,
-                            info: {},
-                            requestDevice: vi.fn(async () => dropDevices[dropIdx++]),
-                        })),
-                    },
-                });
-                let dropCalls = 0;
-                class DeferredDroppingWebGPUEngine extends WebGPUEngine {
-                    public override async initAsync(): Promise<void> {
-                        const call = ++dropCalls;
-                        if (call === 2) {
-                            await new Promise<void>((resolve) => {
-                                resolveDropGate = resolve;
-                            });
-                        }
-                        await super.initAsync();
-                    }
-                }
-                const dropEngine = new DeferredDroppingWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
-                stubEngineHooks(dropEngine);
-                let dropRestored = false;
-                dropEngine.onContextRestoredObservable.add(() => {
-                    dropRestored = true;
-                });
-
-                await dropEngine.initAsync();
-                expect((dropEngine as any)._device).toBe(dropA);
-                expect(getOverrideJoinWarnings()).toHaveLength(0);
-
-                resolveDropALost({ reason: "destroyed", message: "lost dropA" } as GPUDeviceLostInfo);
-                await vi.waitFor(() => expect(dropCalls).toBe(2));
-                expect(getOverrideJoinWarnings()).toHaveLength(0);
-
-                // Resuming the deferred override calls `super.initAsync()` with neither option forwarded.
-                resolveDropGate();
-                await vi.waitFor(() => expect(getOverrideJoinWarnings()).toHaveLength(1));
-                expect(dropRestored).toBe(false);
-                // Dispose cleanly settles the hanging recovery promise so no pending promise leaks.
-                dropEngine.dispose();
-                await new Promise((resolve) => setTimeout(resolve, 0));
-
-                // (b) Normal overlapping public `engine.initAsync()` when `initAsync` is NOT overridden -> no warning.
-                warnSpy.mockClear();
+                // (a) Normal overlapping public `engine.initAsync()` when `initAsync` is NOT overridden -> waits cleanly without warning.
                 let resolvePlainALost!: (info: GPUDeviceLostInfo) => void;
                 let resolvePlainDeviceB!: (device: unknown) => void;
                 const plainA = makeMockDevice(
@@ -3418,17 +3361,22 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 await plainEngine.initAsync();
                 resolvePlainALost({ reason: "destroyed", message: "lost plainA" } as GPUDeviceLostInfo);
                 await vi.waitFor(() => expect(plainRequestCount).toBe(2));
-                const plainOverlap = plainEngine.initAsync();
+                warnSpy.mockClear();
+                let plainOverlapSettled = false;
+                const plainOverlap = plainEngine.initAsync().then(() => {
+                    plainOverlapSettled = true;
+                });
                 await new Promise((resolve) => setTimeout(resolve, 0));
-                expect(getOverrideJoinWarnings()).toHaveLength(0);
+                expect(plainOverlapSettled).toBe(false);
+                expect(warnSpy).not.toHaveBeenCalled();
                 resolvePlainDeviceB(plainB);
                 await plainOverlap;
+                expect(plainOverlapSettled).toBe(true);
                 expect(plainRestored).toEqual([plainB]);
-                expect(getOverrideJoinWarnings()).toHaveLength(0);
+                expect(warnSpy.mock.calls).toEqual([["WebGPU context successfully restored."]]);
                 plainEngine.dispose();
 
-                // (c) Normal overlapping public `engine.initAsync()` when `initAsync` IS overridden and base init already started -> no warning.
-                warnSpy.mockClear();
+                // (b) Normal overlapping public `engine.initAsync()` when `initAsync` IS overridden and base init already started -> waits cleanly without warning.
                 let resolveSubALost!: (info: GPUDeviceLostInfo) => void;
                 let resolveSubDeviceB!: (device: unknown) => void;
                 const subA = makeMockDevice(
@@ -3474,13 +3422,19 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 await subEngine.initAsync();
                 resolveSubALost({ reason: "destroyed", message: "lost subA" } as GPUDeviceLostInfo);
                 await vi.waitFor(() => expect(subRequestCount).toBe(2));
-                const subOverlap = subEngine.initAsync();
+                warnSpy.mockClear();
+                let subOverlapSettled = false;
+                const subOverlap = subEngine.initAsync().then(() => {
+                    subOverlapSettled = true;
+                });
                 await new Promise((resolve) => setTimeout(resolve, 0));
-                expect(getOverrideJoinWarnings()).toHaveLength(0);
+                expect(subOverlapSettled).toBe(false);
+                expect(warnSpy).not.toHaveBeenCalled();
                 resolveSubDeviceB(subB);
                 await subOverlap;
+                expect(subOverlapSettled).toBe(true);
                 expect(subRestored).toEqual([subB]);
-                expect(getOverrideJoinWarnings()).toHaveLength(0);
+                expect(warnSpy.mock.calls).toEqual([["WebGPU context successfully restored."]]);
                 subEngine.dispose();
             } finally {
                 warnSpy.mockRestore();
