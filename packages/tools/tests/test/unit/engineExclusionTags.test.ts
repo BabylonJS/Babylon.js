@@ -1,36 +1,37 @@
 import { getActiveEngineExclusionTags, isEngineExcluded, resolveNativeRunIdentity } from "../playwright/engineExclusionTags";
 
 describe("native exclusion tags", () => {
-    const windows = getActiveEngineExclusionTags("native", { platform: "win32", graphicsApi: "d3d11" });
-    const linux = getActiveEngineExclusionTags("native", { platform: "unix", graphicsApi: "vk" });
+    const android = getActiveEngineExclusionTags("native", { platform: "android", graphicsApi: "gles" });
+    const ios = getActiveEngineExclusionTags("native", { platform: "ios", graphicsApi: "metal" });
 
-    it("combines all-native, API, platform and compound identity", () => {
-        expect(windows).toEqual(["native", "native-d3d11", "native-win32", "native-win32-d3d11"]);
+    it("combines all-native, mobile platform, API and compound identity", () => {
+        expect(android).toEqual(["native", "native-gles", "native-android", "native-android-gles"]);
+        expect(ios).toEqual(["native", "native-metal", "native-ios", "native-ios-metal"]);
     });
 
     it("matches exclusions with OR semantics", () => {
-        expect(isEngineExcluded(["native-d3d11", "native-vk"], windows)).toBe(true);
-        expect(isEngineExcluded(["native-d3d11", "native-vk"], linux)).toBe(true);
-        expect(isEngineExcluded(["native"], linux)).toBe(true);
-        expect(isEngineExcluded(["webgpu", "native-gl"], windows)).toBe(false);
+        expect(isEngineExcluded(["native-gles", "native-metal"], android)).toBe(true);
+        expect(isEngineExcluded(["native-gles", "native-metal"], ios)).toBe(true);
+        expect(isEngineExcluded(["native"], ios)).toBe(true);
+        expect(isEngineExcluded(["webgpu", "native-ios"], android)).toBe(false);
     });
 
     it("keeps compound exclusions specific to their platform and API", () => {
-        expect(isEngineExcluded(["native-win32-d3d11"], windows)).toBe(true);
-        expect(isEngineExcluded(["native-win32-d3d11"], linux)).toBe(false);
-        expect(isEngineExcluded(["native-win32-vk"], windows)).toBe(false);
+        expect(isEngineExcluded(["native-android-gles"], android)).toBe(true);
+        expect(isEngineExcluded(["native-android-gles"], ios)).toBe(false);
+        expect(isEngineExcluded(["native-android-metal"], android)).toBe(false);
     });
 
     it("normalizes declared platform and API aliases", () => {
-        expect(resolveNativeRunIdentity({ BABYLON_NATIVE_PLATFORM: "Windows", BABYLON_NATIVE_GRAPHICS_API: "DX11" })).toEqual({
-            platform: "win32",
-            graphicsApi: "d3d11",
+        expect(resolveNativeRunIdentity({ BABYLON_NATIVE_PLATFORM: "Android", BABYLON_NATIVE_GRAPHICS_API: "OpenGLES" })).toEqual({
+            platform: "android",
+            graphicsApi: "gles",
         });
     });
 
     it("does not invent backend identity when none was supplied", () => {
         expect(getActiveEngineExclusionTags("native", resolveNativeRunIdentity({}))).toEqual(["native"]);
-        expect(isEngineExcluded(undefined, windows)).toBe(false);
+        expect(isEngineExcluded(undefined, android)).toBe(false);
     });
 
     it("does not apply native exclusions to browser projects", () => {

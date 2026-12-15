@@ -9,13 +9,7 @@ const browserType = process.env.BROWSER || (isCI ? "Firefox" : "Chrome");
 const browserStackBrowser = process.env.BROWSERSTACK_BROWSER || "chrome@latest:OSX Sonoma";
 
 export function getBabylonServerTestsList() {
-    const projects: Array<{
-        name: string;
-        testMatch: string | string[];
-        use: ReturnType<typeof getUseDefinition> | {};
-        snapshotPathTemplate?: string;
-        retries?: number;
-    }> = [
+    return [
         {
             name: "webgl2",
             testMatch: "**/*webgl2.test.ts",
@@ -121,19 +115,6 @@ export function getBabylonServerTestsList() {
             use: getUseDefinition("WebGPU", "Chrome", false, true),
         },
     ];
-
-    if (process.env.BABYLON_NATIVE_PLAYGROUND || process.env.BABYLON_NATIVE_TRANSPORT) {
-        projects.push({
-            name: "native",
-            testMatch: "**/*native.test.ts",
-            use: {},
-            retries: 0,
-            // Same goldens as browser visualization tests — native must match web.
-            snapshotPathTemplate: "packages/tools/tests/test/visualization/ReferenceImages/{arg}{ext}",
-        });
-    }
-
-    return projects;
 }
 
 function getUseDefinition(title: string, browser = browserType, noBrowserStack = false, forceChromeInsteadOfChromium = forceChrome) {

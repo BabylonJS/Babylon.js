@@ -285,7 +285,7 @@ export const evaluatePlaywrightVisTests = async (
     const nativeIdentity = engineType === "native" ? resolveNativeRunIdentity() : undefined;
     const activeEngineTags = getActiveEngineExclusionTags(engineType, nativeIdentity);
     if (engineType === "native") {
-        console.log(`Native exclusion tags: ${activeEngineTags.join(", ")}` + ` (set BABYLON_NATIVE_GRAPHICS_API / BABYLON_NATIVE_PLATFORM for backend/platform granularity)`);
+        console.log(`Native exclusion tags: ${activeEngineTags.join(", ")}` + ` (set BABYLON_NATIVE_GRAPHICS_API / BABYLON_NATIVE_PLATFORM for platform and API filtering)`);
     }
 
     for (const testCase of tests) {
@@ -293,7 +293,7 @@ export const evaluatePlaywrightVisTests = async (
             continue;
         }
         // OR match: skip if any listed tag is active for this run
-        // native | native-d3d11 | native-vk | native-gl | native-win32 | native-win32-d3d11 | webgl1 | ...
+        // native | native-android | native-ios | native-gles | native-metal | native-android-gles | native-ios-metal | webgl1 | ...
         if (isEngineExcluded(testCase.excludedEngines, activeEngineTags)) {
             continue;
         }

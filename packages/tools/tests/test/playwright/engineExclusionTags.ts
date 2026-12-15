@@ -3,26 +3,21 @@
  *
  * Web (unchanged): "webgl1" | "webgl2" | "webgpu" | ...
  *
- * Native (granular, combinable — OR semantics like today):
- *   "native"              → every native backend/platform
- *   "native-d3d11"        → D3D11 only
- *   "native-d3d12"        → D3D12 only
- *   "native-vk"           → Vulkan only
- *   "native-gl"           → desktop OpenGL only
- *   "native-gles"         → OpenGL ES only
- *   "native-metal"        → Metal only
- *   "native-win32" | "native-uwp" | "native-android" | "native-ios" | "native-osx" | "native-unix"
- *   optional compounds    → "native-win32-d3d11" (platform + backend both active)
+ * Native mobile tags (combinable — OR semantics):
+ *   "native"                         → every native mobile backend/platform
+ *   "native-gles" | "native-metal"    → one graphics API
+ *   "native-android" | "native-ios"   → one platform
+ *   compounds                         → "native-android-gles" or "native-ios-metal"
  *
  * Examples:
  *   excludedEngines: ["native"]
- *   excludedEngines: ["native-d3d11", "native-vk"]
- *   excludedEngines: ["webgpu", "native-gles"]
+ *   excludedEngines: ["native-gles", "native-metal"]
+ *   excludedEngines: ["webgpu", "native-android"]
  *   excludedEngines: ["native-android-gles", "native-ios-metal"]
  */
 
-export type NativeGraphicsApi = "d3d11" | "d3d12" | "vk" | "gl" | "gles" | "metal" | "webgpu" | "noop" | "unknown";
-export type NativePlatform = "win32" | "uwp" | "android" | "ios" | "osx" | "unix" | "unknown";
+export type NativeGraphicsApi = "gles" | "metal" | "unknown";
+export type NativePlatform = "android" | "ios" | "unknown";
 
 export interface NativeRunIdentity {
     graphicsApi: NativeGraphicsApi;
@@ -30,41 +25,16 @@ export interface NativeRunIdentity {
 }
 
 const graphicsApiAliases: Record<string, NativeGraphicsApi> = {
-    d3d11: "d3d11",
-    dx11: "d3d11",
-    direct3d11: "d3d11",
-    d3d12: "d3d12",
-    dx12: "d3d12",
-    direct3d12: "d3d12",
-    vk: "vk",
-    vulkan: "vk",
-    gl: "gl",
-    opengl: "gl",
     gles: "gles",
     opengles: "gles",
     es: "gles",
     metal: "metal",
     mtl: "metal",
-    webgpu: "webgpu",
-    wgpu: "webgpu",
-    noop: "noop",
-    none: "noop",
 };
 
 const platformAliases: Record<string, NativePlatform> = {
-    win32: "win32",
-    windows: "win32",
-    win: "win32",
-    uwp: "uwp",
-    winrt: "uwp",
     android: "android",
     ios: "ios",
-    osx: "osx",
-    macos: "osx",
-    mac: "osx",
-    unix: "unix",
-    linux: "unix",
-    x11: "unix",
 };
 
 function normalizeToken(value: string | undefined | null): string {
@@ -73,18 +43,18 @@ function normalizeToken(value: string | undefined | null): string {
 
 export function normalizeNativeGraphicsApi(value: string | undefined | null): NativeGraphicsApi {
     const key = normalizeToken(value).replace(/^native-/, "");
-    return graphicsApiAliases[key] ?? (key ? "unknown" : "unknown");
+    return graphicsApiAliases[key] ?? "unknown";
 }
 
 export function normalizeNativePlatform(value: string | undefined | null): NativePlatform {
     const key = normalizeToken(value).replace(/^native-/, "");
-    return platformAliases[key] ?? (key ? "unknown" : "unknown");
+    return platformAliases[key] ?? "unknown";
 }
 
 /**
  * Resolve native run identity from env (CI/local).
- *   BABYLON_NATIVE_GRAPHICS_API = d3d11 | d3d12 | vk | gl | gles | metal | ...
- *   BABYLON_NATIVE_PLATFORM     = win32 | uwp | android | ios | osx | unix | ...
+ *   BABYLON_NATIVE_GRAPHICS_API = gles | metal
+ *   BABYLON_NATIVE_PLATFORM     = android | ios
  */
 export function resolveNativeRunIdentity(env: NodeJS.ProcessEnv = process.env): NativeRunIdentity {
     return {

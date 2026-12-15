@@ -761,7 +761,6 @@ export default defineConfig(
             "packages/dev/addons/test/unit/atmosphere/sampling.test.ts",
             "packages/dev/loaders/test/unit/USD/usdFileLoader.test.ts",
             "packages/dev/loaders/test/unit/USD/usdSceneMaterializer.test.ts",
-            "packages/tools/tests/test/unit/nativePage.test.ts",
             "packages/tools/tests/test/unit/nativeScenePreparation.test.ts",
         ],
         rules: {
