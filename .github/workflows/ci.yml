@@ -70,9 +70,10 @@ jobs:
         env:
           GIT_CHANGES_COMMAND: git diff --name-only --relative HEAD^1 HEAD
 
+  # The test jobs do not wait for format-lint: the Windows compatibility legs are
+  # the longest jobs, so starting them at once shortens the whole run.
   unit-tests:
     name: Unit tests
-    needs: format-lint
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -97,7 +98,6 @@ jobs:
     # Exercise both supported Node minimums on Windows, plus Node 22 on Linux.
     # The other jobs cover Node 24 on Linux.
     name: Dependency compatibility (${{ matrix.name }})
-    needs: format-lint
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
