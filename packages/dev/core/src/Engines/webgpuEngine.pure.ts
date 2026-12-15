@@ -2662,7 +2662,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @internal
      */
     public _releaseBuffer(buffer: DataBuffer): boolean {
-        return this._bufferManager.releaseBuffer(buffer);
+        if (!this._bufferManager.releaseBuffer(buffer)) {
+            return false;
+        }
+        WebGPUCacheBindGroups.ReleaseBuffer(buffer);
+        return true;
     }
 
     //------------------------------------------------------------------------------
@@ -3208,6 +3212,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         this._textureHelper.releaseTexture(texture);
+        WebGPUCacheBindGroups.ReleaseTexture(texture.uniqueId);
     }
 
     /**
@@ -3563,6 +3568,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         // WebGPUMaterialContext and WebGPUCacheBindGroups key on InternalTexture.uniqueId; bump it so caches detect
         // the new resource and re-resolve bind groups against the new GPUTexture / GPUTextureView.
+        WebGPUCacheBindGroups.ReleaseTexture(internalTexture.uniqueId);
         internalTexture._setUniqueId(InternalTexture._Counter++);
     }
 
