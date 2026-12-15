@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
+import { PreProcess } from "core/Engines/Processors/shaderProcessor";
+import { ShaderStore } from "core/Engines/shaderStore";
+import { ClusteredLightContainer } from "core/Lights/Clustered/clusteredLightContainer";
+import { PointLight } from "core/Lights/pointLight";
 import { RectAreaLight } from "core/Lights/rectAreaLight";
 import { SpotLight } from "core/Lights/spotLight";
 import { type IEffectCreationOptions } from "core/Materials/effect";
@@ -18,6 +23,8 @@ import { Vector3 } from "core/Maths/math.vector";
 import { type Mesh } from "core/Meshes/mesh";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import { Scene } from "core/scene";
+
+import "core/Lights/Clustered/clusteredLightingSceneComponent";
 
 /** What a node material passed to engine.createEffect, copied when the effect was created (the material keeps filling its lists). */
 interface ICreatedEffect {
@@ -213,6 +220,83 @@ describe("Node material light blocks", () => {
                 for (const sampler of ["areaLightsLTC1Sampler", "areaLightsLTC2Sampler"]) {
                     expect(countOf(createdEffects[1].samplers, sampler)).toBe(1);
                 }
+            });
+        });
+    });
+
+    describe("LightBlock without a connected view", () => {
+        /** The shader code a node material compiles for its effect, preprocessed with the effect's defines */
+        const preprocess = (material: NodeMaterial, defines: string, shaderLanguage: ShaderLanguage, isFragment: boolean) => {
+            const options: _IProcessingOptions = {
+                defines: defines.split("\n").filter((line) => line.length > 0),
+                indexParameters: { maxSimultaneousLights: material.maxSimultaneousLights },
+                isFragment,
+                shouldUseHighPrecisionShader: true,
+                supportsUniformBuffers: engine.supportsUniformBuffers,
+                shadersRepository: "",
+                includesShadersStore: ShaderStore.GetIncludesShadersStore(shaderLanguage),
+                processor: null,
+                version: "300",
+                platformName: shaderLanguage === ShaderLanguage.WGSL ? "WEBGPU" : "WEBGL2",
+                processingContext: null,
+                isNDCHalfZRange: shaderLanguage === ShaderLanguage.WGSL,
+                useReverseDepthBuffer: false,
+            };
+            const [vertexShader, fragmentShader] = material.compiledShaders.split("// Fragment shader");
+            let processed = "";
+            PreProcess(isFragment ? fragmentShader : vertexShader, options, (code) => (processed = code.replace(/\s+/g, "")), engine);
+            return processed;
+        };
+
+        describe.each([ShaderLanguage.GLSL, ShaderLanguage.WGSL])("shader language %s", (shaderLanguage) => {
+            it("declares and writes the view depth that clustered lights read", async () => {
+                useShaderLanguage(shaderLanguage);
+                // NullEngine doesn't support clustered lighting
+                vi.spyOn(ClusteredLightContainer, "IsLightSupported").mockReturnValue(true);
+                Object.assign(engine.getCaps(), { texelFetch: true, colorBufferFloat: true, blendFloat: true, shaderFloatPrecision: 24 });
+                vi.spyOn(engine, "version", "get").mockReturnValue(2);
+                if (shaderLanguage === ShaderLanguage.WGSL) {
+                    // The WebGPU container keeps its tile masks in a storage buffer
+                    Object.assign(engine, { createStorageBuffer: () => ({}), updateStorageBuffer: () => {} });
+                }
+                const container = new ClusteredLightContainer("clustered lights", [new PointLight("point", new Vector3(0, 2, 0), scene)], scene);
+                expect(container.isSupported).toBe(true);
+                // Its light proxy mesh never gets ready on NullEngine
+                vi.spyOn(container, "_isReady").mockReturnValue(true);
+
+                const { material, lighting } = await buildMaterialAsync(LightBlock, shaderLanguage);
+                const mesh = CreatePlane("plane", {}, scene);
+                mesh.material = material;
+                await makeReadyAsync(material, mesh);
+
+                expect(createdEffects).toHaveLength(1);
+                const defines = createdEffects[0].defines;
+                expect(defines).toContain("#define CLUSTLIGHT0\n");
+                expect(defines).toMatch(/#define CLUSTLIGHT_BATCH [1-9]/);
+
+                const isWGSL = shaderLanguage === ShaderLanguage.WGSL;
+                const fragment = preprocess(material, defines, shaderLanguage, true);
+                const vertex = preprocess(material, defines, shaderLanguage, false);
+                // The clustered lighting reads the view depth...
+                expect(fragment).toMatch(isWGSL ? /getClusteredSliceIndex\(light0\.vSliceData,fragmentInputs\.vViewDepth\)/ : /getClusteredSliceIndex\(vSliceData0,vViewDepth\)/);
+                // ...which both stages declare and the vertex shader writes
+                const declaration = isWGSL ? "varyingvViewDepth:f32;" : "varyingfloatvViewDepth;";
+                expect(fragment).toContain(declaration);
+                expect(vertex).toContain(declaration);
+                expect(vertex).toMatch(isWGSL ? /vertexOutputs\.vViewDepth=/ : /vViewDepth=/);
+                // from the view matrix the block connected when it configured itself
+                expect(lighting.view.isConnected).toBe(true);
+            });
+
+            it("declares the view matrix that cascaded shadow maps read", async () => {
+                useShaderLanguage(shaderLanguage);
+                const { material, lighting } = await buildMaterialAsync(LightBlock, shaderLanguage);
+
+                const vertex = preprocess(material, "#define LIGHT0\n#define SHADOWS\n#define SHADOWCSM0\n#define SHADOWCSMNUM_CASCADES0 4\n", shaderLanguage, false);
+                expect(vertex).toContain("vPositionFromCamera0=view*worldPos;");
+                const declaration = shaderLanguage === ShaderLanguage.WGSL ? "varview:mat4x4f=" : "mat4view=";
+                expect(vertex).toContain(declaration);
+                expect(vertex).toContain(`${declaration}${lighting.view.connectedPoint?.associatedVariableName};`);
             });
         });
     });
