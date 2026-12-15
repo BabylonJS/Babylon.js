@@ -115,4 +115,25 @@ describe("CreateGroundFromHeightMap height range", () => {
     it("falls back to the default minHeight when it is NaN", () => {
         expect(getMaxY({ minHeight: NaN, maxHeight: 5 })).toBeCloseTo(5);
     });
+
+    it("reads maxHeight only once", () => {
+        const values = [5, 9];
+        let reads = 0;
+        const options = {
+            minHeight: -10,
+            subdivisions: 1,
+            get maxHeight() {
+                return values[Math.min(reads++, values.length - 1)];
+            },
+        };
+        const data = new Uint8Array(16).fill(255);
+        const ground = CreateGroundFromHeightMap("ground", { data, width: 2, height: 2 }, options, scene);
+        const positions = ground.getVerticesData(VertexBuffer.PositionKind)!;
+        let maxY = -Infinity;
+        for (let i = 1; i < positions.length; i += 3) {
+            maxY = Math.max(maxY, positions[i]);
+        }
+        expect(reads).toBe(1);
+        expect(maxY).toBeCloseTo(5);
+    });
 });
