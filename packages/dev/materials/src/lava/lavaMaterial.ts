@@ -512,6 +512,11 @@ export class LavaMaterial extends PushMaterial {
         return "LavaMaterial";
     }
 
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(): boolean {
+        return true;
+    }
+
     // Statics
     public static override Parse(source: any, scene: Scene, rootUrl: string): LavaMaterial {
         return SerializationHelper.Parse(() => new LavaMaterial(source.name, scene), source, scene, rootUrl);

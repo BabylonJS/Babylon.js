@@ -16,7 +16,18 @@ import {
     mergeClasses,
     tokens,
 } from "@fluentui/react-components";
-import { AddRegular, CodeRegular, MoreHorizontalRegular, OpenRegular, PlayRegular, SaveRegular, ShareRegular, StopRegular, WindowDevToolsRegular } from "@fluentui/react-icons";
+import {
+    AddRegular,
+    CodeRegular,
+    MoreHorizontalRegular,
+    OpenRegular,
+    PlayRegular,
+    SaveCopyRegular,
+    SaveRegular,
+    ShareRegular,
+    StopRegular,
+    WindowDevToolsRegular,
+} from "@fluentui/react-icons";
 
 import { BabylonLogo } from "shared-ui-components/fluent/icons";
 import { Button } from "shared-ui-components/fluent/primitives/button";
@@ -211,6 +222,7 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
     );
     const canShare = useObservableState(() => actions.canShare, actions.onChanged, documentService.onChanged);
     const isDirty = useObservableState(() => documentService.isDirty, documentService.onChanged);
+    const isLegacySnippet = useObservableState(() => documentService.origin.kind === "snippet" && documentService.origin.legacyFormat, documentService.onChanged);
     const [confirmNew, setConfirmNew] = useState(false);
     const [opening, setOpening] = useState<"clean" | "kept" | "unpersisted">();
     const [reference, setReference] = useState("");
@@ -250,10 +262,11 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                     appearance="subtle"
                     icon={SaveRegular}
                     label="Save"
-                    title={actions.availability.save ? "Save (Ctrl+S or Cmd+S)" : "Save unavailable"}
+                    title={!actions.availability.save ? "Save unavailable" : isLegacySnippet ? "Save a new preview snippet (Ctrl+S or Cmd+S)" : "Save (Ctrl+S or Cmd+S)"}
                     disabled={!canSave}
                     onClick={actions.saveAsync}
                 />
+                <Button className={classes.command} appearance="subtle" icon={SaveCopyRegular} label="Save As" disabled={!canSave} onClick={actions.saveAsAsync} />
                 <Button className={classes.command} appearance="subtle" icon={AddRegular} label="New" disabled={!canChangeDocument} onClick={requestNewAsync} />
                 <Button className={classes.command} appearance="subtle" icon={OpenRegular} label="Open" disabled={!canChangeDocument} onClick={requestOpen} />
                 <Button className={classes.command} appearance="subtle" icon={ShareRegular} label="Share" disabled={!canShare} onClick={actions.shareAsync} />
@@ -270,6 +283,9 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                             </MenuItem>
                             <MenuItem icon={<SaveRegular />} disabled={!canSave} onClick={actions.saveAsync}>
                                 Save
+                            </MenuItem>
+                            <MenuItem icon={<SaveCopyRegular />} disabled={!canSave} onClick={actions.saveAsAsync}>
+                                Save As
                             </MenuItem>
                             <MenuItem icon={<AddRegular />} disabled={!canChangeDocument} onClick={requestNewAsync}>
                                 New

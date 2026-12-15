@@ -131,6 +131,12 @@ test.describe("Playground next workspace", () => {
         await expect(page.getByRole("button", { name: "Run", exact: true })).toBeInViewport({ ratio: 0.9 });
         await expect(fullscreenButton).toBeInViewport({ ratio: 1 });
         await expect(page.getByRole("link", { name: "Classic" })).toBeHidden();
+        await page.getByRole("button", { name: "More actions" }).click();
+        await expect(page.getByRole("menuitem", { name: "Stop" })).toBeEnabled();
+        await expect(page.getByRole("menuitem", { name: "Save", exact: true })).toBeEnabled();
+        await expect(page.getByRole("menuitem", { name: "Save As", exact: true })).toBeEnabled();
+        await expect(page.getByRole("menuitem", { name: "Open Classic Playground" })).toBeVisible();
+        await page.keyboard.press("Escape");
 
         await codeButton.click();
         await expect(originalEditor).toBeVisible();
@@ -217,25 +223,43 @@ test.describe("Playground next workspace", () => {
         await expect(editor).toBeFocused();
     });
 
-    test("keeps the existing command and unsaved-change flows", async ({ page }) => {
+    test("keeps local edits when a run fails in the deployed preview", async ({ page }) => {
         await OpenWorkspaceAsync(page);
 
         const status = page.getByRole("group", { name: "Playground status" });
         await expect(status.getByText("Classic", { exact: true })).toBeVisible();
         await expect(page.getByRole("button", { name: "Run", exact: true })).toBeEnabled();
-        await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+        await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
 
         const editor = page.getByTestId("playground-next-monaco").getByRole("textbox");
         await editor.press("ControlOrMeta+a");
         await page.keyboard.insertText("// Keep this until confirmed");
         await expect(status.getByText("Unsaved changes")).toBeVisible();
+        await editor.press("Alt+Enter");
+        await expect(status.getByText("Run failed")).toBeVisible();
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
+        await expect(status.getByText(/WebGL|WebGPU|FPS/)).toHaveCount(0);
 
         await page.getByRole("button", { name: "New", exact: true }).click();
+        await expect(page.getByRole("dialog", { name: "Start a new snippet?" })).toBeVisible();
+    });
+
+    test("confirms before replacing a snippet with unsaved edits", async ({ page }) => {
+        await OpenWorkspaceAsync(page);
+
+        const editor = page.getByTestId("playground-next-monaco").getByRole("textbox");
+        const status = page.getByRole("group", { name: "Playground status" });
+        await editor.press("ControlOrMeta+a");
+        await page.keyboard.insertText("// Keep this until confirmed");
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
         const confirmation = page.getByRole("dialog", { name: "Start a new snippet?" });
+        const newSnippet = page.getByRole("button", { name: "New", exact: true });
+
+        await newSnippet.click();
         await confirmation.getByRole("button", { name: "Cancel" }).click();
         await expect(status.getByText("Unsaved changes")).toBeVisible();
 
-        await page.getByRole("button", { name: "New", exact: true }).click();
+        await newSnippet.click();
         await confirmation.getByRole("button", { name: "Discard and start new" }).click();
         await expect(status.getByText("Not saved", { exact: true })).toBeVisible();
     });

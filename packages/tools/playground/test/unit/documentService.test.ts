@@ -118,7 +118,7 @@ describe("Playground preview document service", () => {
 
         await service.loadSnippetAsync("#ABC123#2");
 
-        expect(fetchSnippet).toHaveBeenCalledWith("ABC123#2");
+        expect(fetchSnippet).toHaveBeenCalledWith("ABC123#2", expect.any(AbortSignal));
         expect(service.document).toMatchObject({ runtime: "classic", backend: "webgl1", language: "TS", entry: "index.ts", files: { "index.ts": code } });
         expect(service.origin).toEqual({ kind: "snippet", id: "ABC123", revision: "2", legacyFormat: true });
         expect(service.metadata.name).toBe("Example");
@@ -292,6 +292,20 @@ describe("Playground preview document service", () => {
         await online.loadSnippetAsync("ABC123#2");
         online.setFileContent(entry, files[entry]);
         expect(online.isDirty).toBe(false);
+    });
+
+    it("refuses to merge colliding legacy paths when saving a copy", async () => {
+        const entry = "./index.js";
+        const files = { [entry]: "original", "index.js": "other" };
+        const response = Snippet(JSON.stringify({ v: 2, language: "JS", entry, files, imports: {} }), { version: 2 });
+        const writeV3 = vi.fn(async () => ({ id: "COPY", revision: "0" }));
+        const service = CreateDocumentService({ fetchSnippet: async () => response, writeV3 });
+        await service.loadSnippetAsync("ABC123#2");
+
+        await expect(service.forkAsync()).rejects.toThrow("both become 'index.js'");
+        expect(writeV3).not.toHaveBeenCalled();
+        expect(service.document.files).toEqual(files);
+        expect(service.origin).toMatchObject({ id: "ABC123", revision: "2", legacyFormat: true });
     });
 
     it("resumes the separate workspace draft on New from a clean snippet", async () => {
