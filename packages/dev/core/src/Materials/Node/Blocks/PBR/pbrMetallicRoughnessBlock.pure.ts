@@ -1051,10 +1051,12 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             state.compilationString += `${state._declareLocalVar("worldPos", NodeMaterialBlockConnectionPointTypes.Vector4)} = ${worldPos.associatedVariableName};\n`;
             if (this.view.isConnected) {
                 state.compilationString += `${state._declareLocalVar("view", NodeMaterialBlockConnectionPointTypes.Matrix)} = ${this.view.associatedVariableName};\n`;
-                state._emitVaryingFromString("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float);
-                state.compilationString +=
-                    (state.shaderLanguage === ShaderLanguage.WGSL ? "vertexOutputs." : "") +
-                    `vViewDepth = ${scene.useRightHandedSystem ? "-" : ""}(${this.view.associatedVariableName} * ${worldPos.associatedVariableName}).z;\n`;
+                // A LightBlock can have declared it first, only for clustered lights, and then writes it
+                if (state._emitVaryingFromString("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float)) {
+                    state.compilationString +=
+                        (state.shaderLanguage === ShaderLanguage.WGSL ? "vertexOutputs." : "") +
+                        `vViewDepth = ${scene.useRightHandedSystem ? "-" : ""}(${this.view.associatedVariableName} * ${worldPos.associatedVariableName}).z;\n`;
+                }
             }
             state.compilationString += state._emitCodeFromInclude("shadowsVertex", comments, {
                 repeatKey: "maxSimultaneousLights",
