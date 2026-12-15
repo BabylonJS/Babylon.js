@@ -1,10 +1,10 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { type Scene } from "../scene";
-import { Vector2 } from "../Maths/math.vector.pure";
+import { Matrix, Vector2 } from "../Maths/math.vector.pure";
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type SubMesh } from "../Meshes/subMesh";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
-import { type Mesh } from "../Meshes/mesh";
+import { type Mesh, type _InstancesBatch } from "../Meshes/mesh";
 import { type Texture } from "../Materials/Textures/texture";
 import { type Effect } from "../Materials/effect";
 import { Material } from "../Materials/material";
@@ -108,6 +108,15 @@ export class ThinGlowLayer extends ThinEffectLayer {
     private _horizontalBlurPostprocess2: ThinBlurPostProcess;
     private _verticalBlurPostprocess2: ThinBlurPostProcess;
 
+    private _hasTrackedMergeBounds = false;
+    private _hasVisibleEmissiveBounds = false;
+    private _mergeBoundsFallback = false;
+    private _mergeMinX = Infinity;
+    private _mergeMinY = Infinity;
+    private _mergeMaxX = -Infinity;
+    private _mergeMaxY = -Infinity;
+    private readonly _mergeBoundsMatrix = new Matrix();
+
     /** @internal */
     public _includedOnlyMeshes: number[] = [];
     /** @internal */
@@ -205,7 +214,7 @@ export class ThinGlowLayer extends ThinEffectLayer {
         return this._engine.createEffect(
             "glowMapMerge",
             [VertexBuffer.PositionKind],
-            ["offset"],
+            ["offset", "mergeBounds"],
             ["textureSampler", "textureSampler2"],
             defines,
             undefined,
@@ -253,10 +262,285 @@ export class ThinGlowLayer extends ThinEffectLayer {
         return true;
     }
 
+    protected override _createObjectRenderer(): void {
+        super._createObjectRenderer();
+
+        this._objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => {
+            this._resetMergeBoundsTracking();
+        });
+    }
+
+    private _resetMergeBoundsTracking(): void {
+        this._hasTrackedMergeBounds = true;
+        this._hasVisibleEmissiveBounds = false;
+        this._mergeMinX = Infinity;
+        this._mergeMinY = Infinity;
+        this._mergeMaxX = -Infinity;
+        this._mergeMaxY = -Infinity;
+        this._mergeBoundsFallback =
+            (this._objectRenderer.renderParticles && this._scene.particlesEnabled) ||
+            (this._objectRenderer.renderSprites && this._scene.spritesEnabled) ||
+            (!this.disableBoundingBoxesFromEffectLayer && this._scene.forceShowBoundingBoxes);
+    }
+
+    protected override _onSubMeshRenderedToEffect(subMesh: SubMesh, renderingMesh: Mesh, effectiveMesh: AbstractMesh, batch: _InstancesBatch, usesCustomMaterial: boolean): void {
+        if (this._mergeBoundsFallback) {
+            return;
+        }
+
+        const ownerMesh = subMesh.getMesh();
+        if (!this.disableBoundingBoxesFromEffectLayer && (ownerMesh.showBoundingBox || renderingMesh.showBoundingBox)) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        if (usesCustomMaterial) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        const glowIntensity = this.getEffectIntensity(renderingMesh);
+        const color = this._emissiveTextureAndColor.color;
+        if (glowIntensity === 0 || (color.r === 0 && color.g === 0 && color.b === 0)) {
+            return;
+        }
+
+        if (
+            subMesh.getReplacementMesh() !== null ||
+            renderingMesh.infiniteDistance ||
+            effectiveMesh.infiniteDistance ||
+            renderingMesh.hasThinInstances ||
+            renderingMesh._instanceDataStorage.manualUpdate ||
+            renderingMesh.useBones ||
+            (renderingMesh.morphTargetManager !== null && renderingMesh.morphTargetManager.numInfluencers > 0) ||
+            !!ownerMesh.bakedVertexAnimationManager?.isEnabled ||
+            !!subMesh._indirectDrawBuffers?.get(this._engine.currentRenderPassId)
+        ) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        const visibleInstances = batch.visibleInstances[subMesh._id];
+        if (visibleInstances && visibleInstances.length > 32) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        const boundingInfo = subMesh.getBoundingInfo() ?? renderingMesh.getBoundingInfo();
+        if (!boundingInfo) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        const min = boundingInfo.boundingBox.minimum;
+        const max = boundingInfo.boundingBox.maximum;
+        if (
+            !isFinite(min.x) ||
+            !isFinite(min.y) ||
+            !isFinite(min.z) ||
+            !isFinite(max.x) ||
+            !isFinite(max.y) ||
+            !isFinite(max.z) ||
+            min.x > max.x ||
+            min.y > max.y ||
+            min.z > max.z
+        ) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        const viewProjection = this._scene.getTransformMatrix();
+        if (batch.renderSelf[subMesh._id]) {
+            if (!this._accumulateProjectedBounds(min.x, min.y, min.z, max.x, max.y, max.z, effectiveMesh.getWorldMatrix(), viewProjection)) {
+                this._mergeBoundsFallback = true;
+                return;
+            }
+        }
+
+        if (visibleInstances) {
+            for (let i = 0; i < visibleInstances.length; i++) {
+                const instance = visibleInstances[i];
+                if (!this._accumulateProjectedBounds(min.x, min.y, min.z, max.x, max.y, max.z, instance._getWorldMatrixForLOD(renderingMesh), viewProjection)) {
+                    this._mergeBoundsFallback = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    private _accumulateProjectedBounds(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, world: Matrix, viewProjection: Matrix): boolean {
+        world.multiplyToRef(viewProjection, this._mergeBoundsMatrix);
+        const m = this._mergeBoundsMatrix.m;
+
+        let boxMinX = Infinity;
+        let boxMinY = Infinity;
+        let boxMaxX = -Infinity;
+        let boxMaxY = -Infinity;
+
+        for (let i = 0; i < 8; i++) {
+            const x = (i & 1) === 0 ? minX : maxX;
+            const y = (i & 2) === 0 ? minY : maxY;
+            const z = (i & 4) === 0 ? minZ : maxZ;
+
+            const w = x * m[3] + y * m[7] + z * m[11] + m[15];
+            if (!(w > 1e-4)) {
+                return false;
+            }
+
+            const invW = 1 / w;
+            const ndcX = (x * m[0] + y * m[4] + z * m[8] + m[12]) * invW;
+            const ndcY = (x * m[1] + y * m[5] + z * m[9] + m[13]) * invW;
+            if (!isFinite(ndcX) || !isFinite(ndcY)) {
+                return false;
+            }
+
+            if (ndcX < boxMinX) {
+                boxMinX = ndcX;
+            }
+            if (ndcX > boxMaxX) {
+                boxMaxX = ndcX;
+            }
+            if (ndcY < boxMinY) {
+                boxMinY = ndcY;
+            }
+            if (ndcY > boxMaxY) {
+                boxMaxY = ndcY;
+            }
+        }
+
+        if (boxMaxX < -1.0001 || boxMinX > 1.0001 || boxMaxY < -1.0001 || boxMinY > 1.0001) {
+            return true;
+        }
+
+        const clampedMinX = boxMinX < -1 ? -1 : boxMinX;
+        const clampedMaxX = boxMaxX > 1 ? 1 : boxMaxX;
+        const clampedMinY = boxMinY < -1 ? -1 : boxMinY;
+        const clampedMaxY = boxMaxY > 1 ? 1 : boxMaxY;
+
+        if (clampedMinX < this._mergeMinX) {
+            this._mergeMinX = clampedMinX;
+        }
+        if (clampedMaxX > this._mergeMaxX) {
+            this._mergeMaxX = clampedMaxX;
+        }
+        if (clampedMinY < this._mergeMinY) {
+            this._mergeMinY = clampedMinY;
+        }
+        if (clampedMaxY > this._mergeMaxY) {
+            this._mergeMaxY = clampedMaxY;
+        }
+        this._hasVisibleEmissiveBounds = true;
+        // Once the unpadded bounds already cover >= 90% of NDC area (4.0), _setTightMergeBounds will snap
+        // back to fullscreen anyway — stop projecting remaining emitters in dense scenes.
+        if ((this._mergeMaxX - this._mergeMinX) * (this._mergeMaxY - this._mergeMinY) >= 3.6) {
+            return false;
+        }
+        return true;
+    }
+
+    private _isAdditiveNoOpOnZero(): boolean {
+        const mode = this._engine.getAlphaMode();
+        if (mode !== Constants.ALPHA_ADD && mode !== Constants.ALPHA_ONEONE) {
+            return false;
+        }
+
+        const alphaState = this._engine.alphaState;
+        const rgbEq = alphaState._blendEquationParameters[0];
+        const alphaEq = alphaState._blendEquationParameters[1];
+        if (
+            (rgbEq !== null && rgbEq !== undefined && rgbEq !== Constants.GL_ALPHA_EQUATION_ADD) ||
+            (alphaEq !== null && alphaEq !== undefined && alphaEq !== Constants.GL_ALPHA_EQUATION_ADD)
+        ) {
+            return false;
+        }
+
+        const srcRGB = alphaState._blendFunctionParameters[0];
+        const dstRGB = alphaState._blendFunctionParameters[1];
+        const srcA = alphaState._blendFunctionParameters[2];
+        const dstA = alphaState._blendFunctionParameters[3];
+        if (srcRGB !== null && srcRGB !== undefined && ((srcRGB !== 1 && srcRGB !== Constants.GL_ALPHA_FUNCTION_SRC_ALPHA) || dstRGB !== 1 || srcA !== 0 || dstA !== 1)) {
+            return false;
+        }
+
+        // ThinNativeEngine tracks blend equations in _alphaEquation without populating alphaState._blendEquationParameters.
+        if ((rgbEq === null || rgbEq === undefined) && (alphaEq === null || alphaEq === undefined)) {
+            const eq = this._engine._alphaEquation[0];
+            if (eq !== -1 && eq !== Constants.ALPHA_EQUATION_ADD) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private _setTightMergeBounds(effect: Effect): boolean {
+        const hbp1 = this._horizontalBlurPostprocess1;
+        const vbp1 = this._verticalBlurPostprocess1;
+        const hbp2 = this._horizontalBlurPostprocess2;
+        const vbp2 = this._verticalBlurPostprocess2;
+        if (!hbp1 || !vbp1 || !hbp2 || !vbp2) {
+            return false;
+        }
+
+        const w1 = hbp1.textureWidth;
+        const h1 = vbp1.textureHeight;
+        const w2 = hbp2.textureWidth;
+        const h2 = vbp2.textureHeight;
+        if (!(w1 > 0 && h1 > 0 && w2 > 0 && h2 > 0)) {
+            return false;
+        }
+
+        // ThinBlurPostProcess._nearestBestKernel(ideal) is bounded above by max(round(ideal) + 2, 3),
+        // so (maxKernel - 1) * 0.5 upper-bounds the farthest blur sample offset in texels.
+        const r1x = (Math.max(Math.round(hbp1.kernel) + 2, 3) - 1) * 0.5 * Math.abs(hbp1.direction.x);
+        const r1y = (Math.max(Math.round(vbp1.kernel) + 2, 3) - 1) * 0.5 * Math.abs(vbp1.direction.y);
+        const r2x = (Math.max(Math.round(hbp2.kernel) + 2, 3) - 1) * 0.5 * Math.abs(hbp2.direction.x);
+        const r2y = (Math.max(Math.round(vbp2.kernel) + 2, 3) - 1) * 0.5 * Math.abs(vbp2.direction.y);
+
+        // Conservative UV support radius across main rasterization + 2 blur levels + bilinear taps.
+        // Multiply by 2 to convert UV [0, 1] radius to NDC [-1, 1] radius.
+        const padNdcX = 2 * ((r1x + 3) / w1 + (r2x + 1.5) / w2);
+        const padNdcY = 2 * ((r1y + 3) / h1 + (r2y + 1.5) / h2);
+
+        const minX = Math.max(-1, this._mergeMinX - padNdcX);
+        const maxX = Math.min(1, this._mergeMaxX + padNdcX);
+        const minY = Math.max(-1, this._mergeMinY - padNdcY);
+        const maxY = Math.min(1, this._mergeMaxY + padNdcY);
+
+        const halfW = (maxX - minX) * 0.5;
+        const halfH = (maxY - minY) * 0.5;
+        if (!(halfW > 0 && halfH > 0) || halfW * halfH >= 0.9) {
+            return false;
+        }
+
+        effect.setFloat4("mergeBounds", halfW - 1, halfH - 1, (minX + maxX) * 0.5, (minY + maxY) * 0.5);
+        return true;
+    }
+
     public override _internalCompose(effect: Effect): void {
         // Texture
         this.bindTexturesForCompose(effect);
         effect.setFloat("offset", this._intensity);
+
+        const canUseTightBounds =
+            this._hasTrackedMergeBounds &&
+            !this._engine.snapshotRendering &&
+            this.neutralColor.r === 0 &&
+            this.neutralColor.g === 0 &&
+            this.neutralColor.b === 0 &&
+            this._isAdditiveNoOpOnZero();
+
+        if (canUseTightBounds && !this._mergeBoundsFallback) {
+            if (!this._hasVisibleEmissiveBounds) {
+                return;
+            }
+
+            if (!this._setTightMergeBounds(effect)) {
+                effect.setFloat4("mergeBounds", 0, 0, 0, 0);
+            }
+        } else {
+            effect.setFloat4("mergeBounds", 0, 0, 0, 0);
+        }
 
         // Cache
         const engine = this._engine;

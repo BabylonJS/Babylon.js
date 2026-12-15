@@ -9,7 +9,7 @@ import { EngineStore } from "../Engines/engineStore";
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type SubMesh } from "../Meshes/subMesh";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
-import { type Mesh } from "../Meshes/mesh";
+import { type Mesh, type _InstancesBatch } from "../Meshes/mesh";
 import { type EffectWrapperCreationOptions, EffectWrapper } from "core/Materials/effectRenderer.pure";
 import { type BaseTexture } from "../Materials/Textures/baseTexture";
 import { type Effect } from "../Materials/effect";
@@ -932,9 +932,13 @@ export class ThinEffectLayer {
         this.onBeforeRenderMeshToEffect.notifyObservers(ownerMesh);
 
         if (this._useMeshMaterial(renderingMesh)) {
+            const currentColorWrite = engine.getColorWrite();
             subMesh.getMaterial()!._glowModeEnabled = true;
             renderingMesh.render(subMesh, enableAlphaMode, replacementMesh || undefined);
             subMesh.getMaterial()!._glowModeEnabled = false;
+            if (currentColorWrite && !material.disableColorWrite) {
+                this._onSubMeshRenderedToEffect(subMesh, renderingMesh, effectiveMesh, batch, true);
+            }
         } else if (this._isSubMeshReady(subMesh, hardwareInstancedRendering, this._emissiveTextureAndColor.texture)) {
             const renderingMaterial = effectiveMesh._internalAbstractMeshDataInfo._materialForRenderPass?.[engine.currentRenderPassId];
 
@@ -1050,6 +1054,9 @@ export class ThinEffectLayer {
             renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, world) =>
                 effect.setMatrix("world", world)
             );
+            if (engine.getColorWrite()) {
+                this._onSubMeshRenderedToEffect(subMesh, renderingMesh, effectiveMesh, batch, !!renderingMaterial);
+            }
 
             if (material.disableDepthWrite || material.forceDepthWrite) {
                 engine.setDepthWrite(currentDepthWrite);
@@ -1067,6 +1074,8 @@ export class ThinEffectLayer {
 
         this.onAfterRenderMeshToEffect.notifyObservers(ownerMesh);
     }
+
+    protected _onSubMeshRenderedToEffect(_subMesh: SubMesh, _renderingMesh: Mesh, _effectiveMesh: AbstractMesh, _batch: _InstancesBatch, _usesCustomMaterial: boolean): void {}
 
     /** @internal */
     public _useMeshMaterial(_mesh: AbstractMesh): boolean {
