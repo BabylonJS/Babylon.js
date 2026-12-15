@@ -243,6 +243,97 @@ describe("ParticleSystem and GPUParticleSystem multiview support", () => {
         }
     });
 
+    it("keeps one target-independent onBind observer per shared NodeMaterial effect and disposes clone-owned drawContexts exactly once", async () => {
+        const engine = new NullEngine({ enableMultiview: true });
+        // Give every DrawWrapper a trackable drawContext (mirroring WebGPU indirect-buffer contexts).
+        vi.spyOn(engine, "createDrawContext").mockImplementation(
+            () =>
+                ({
+                    uniqueId: Math.random(),
+                    useInstancing: false,
+                    reset: vi.fn(),
+                    dispose: vi.fn(),
+                }) as any
+        );
+        const scene = new Scene(engine);
+        try {
+            vi.spyOn(engine, "recordVertexArrayObject").mockReturnValue({} as any);
+            vi.spyOn(engine, "releaseVertexArrayObject").mockImplementation(() => {});
+            vi.spyOn(engine, "bindArrayBuffer").mockImplementation(() => {});
+
+            const xrCamera = new FreeCamera("xrRig", Vector3.Zero(), scene);
+            const multiviewOutput = new MultiviewRenderTarget(scene, { width: 64, height: 64 });
+            xrCamera.outputRenderTarget = null;
+            scene.activeCamera = xrCamera;
+
+            const nodeMaterial = new NodeMaterial("particleCloneLifecycleMat", scene);
+            nodeMaterial.setToDefaultParticle();
+            nodeMaterial.build(false);
+            if (nodeMaterial.buildIsInProgress) {
+                await new Promise<void>((resolve) => nodeMaterial.onBuildObservable.addOnce(() => resolve()));
+            }
+            const checkInternalsSpy = vi.spyOn(nodeMaterial as any, "_checkInternals");
+
+            const systems = [new ParticleSystem("cpuLifecycle", 16, scene), new GPUParticleSystem("gpuLifecycle", { capacity: 16 }, scene)];
+
+            for (const system of systems) {
+                xrCamera.outputRenderTarget = null;
+                nodeMaterial.createEffectForParticles(system);
+
+                const origOneOneCtx = (system as any)._customWrappers[ParticleSystem.BLENDMODE_ONEONE].drawContext;
+                const origMultCtx = (system as any)._customWrappers[ParticleSystem.BLENDMODE_MULTIPLY].drawContext;
+
+                // 1. Clone disposed BEFORE its first variant switch disposes its clone-owned drawContexts exactly once.
+                const shortLivedClone = system.clone(`${system.name}_short`, Vector3.Zero());
+                const shortOneOneCtx = (shortLivedClone as any)._customWrappers[ParticleSystem.BLENDMODE_ONEONE].drawContext;
+                const shortMultCtx = (shortLivedClone as any)._customWrappers[ParticleSystem.BLENDMODE_MULTIPLY].drawContext;
+                expect(shortOneOneCtx).not.toBe(origOneOneCtx);
+                expect(shortMultCtx).not.toBe(origMultCtx);
+
+                shortLivedClone.dispose();
+                expect(shortOneOneCtx.dispose).toHaveBeenCalledTimes(1);
+                expect(shortMultCtx.dispose).toHaveBeenCalledTimes(1);
+                // Re-disposing does not double-dispose, and original drawContexts are untouched.
+                shortLivedClone.dispose();
+                expect(shortOneOneCtx.dispose).toHaveBeenCalledTimes(1);
+                expect(shortMultCtx.dispose).toHaveBeenCalledTimes(1);
+                expect(origOneOneCtx.dispose).not.toHaveBeenCalled();
+                expect(origMultCtx.dispose).not.toHaveBeenCalled();
+
+                // 2. Repeated clone/resolve/dispose cycles do not accumulate onBindObservable observers or leak clones.
+                let sharedMvEffect: any = null;
+                for (let i = 0; i < 4; i++) {
+                    const c = system.clone(`${system.name}_cycle_${i}`, Vector3.Zero());
+                    const monoCtx = (c as any)._customWrappers[ParticleSystem.BLENDMODE_ONEONE].drawContext;
+                    const multCtx = (c as any)._customWrappers[ParticleSystem.BLENDMODE_MULTIPLY].drawContext;
+
+                    xrCamera.outputRenderTarget = multiviewOutput;
+                    engine.bindMultiviewFramebuffer(multiviewOutput.renderTarget!);
+                    const mvWrapper = (c as any)._getWrapper(ParticleSystem.BLENDMODE_ONEONE);
+                    sharedMvEffect = mvWrapper.effect;
+                    const mvCtx = mvWrapper.drawContext;
+                    engine.unBindFramebuffer(multiviewOutput.renderTarget!);
+                    xrCamera.outputRenderTarget = null;
+
+                    expect(sharedMvEffect.onBindObservable.observers.length).toBe(1);
+                    c.dispose();
+                    expect(monoCtx.dispose).toHaveBeenCalledTimes(1);
+                    expect(mvCtx.dispose).toHaveBeenCalledTimes(1);
+                    expect(multCtx.dispose).toHaveBeenCalledTimes(1);
+                }
+
+                // Binding the shared multiview effect runs _checkInternals exactly once regardless of prior clones.
+                checkInternalsSpy.mockClear();
+                sharedMvEffect.onBindObservable.notifyObservers(sharedMvEffect);
+                expect(checkInternalsSpy).toHaveBeenCalledTimes(1);
+            }
+        } finally {
+            await vi.dynamicImportSettled();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
     it("initializes eyePositionR to the fallback camera position when a two-view shader has fewer than 2 rig cameras", async () => {
         const engine = new NullEngine({ enableMultiview: true });
         const scene = new Scene(engine);

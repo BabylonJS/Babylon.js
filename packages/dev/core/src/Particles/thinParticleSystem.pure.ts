@@ -451,6 +451,34 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
 
     private _customEffectResolvers: Nullable<{ [blendMode: number]: (particleSystem: IParticleSystem) => Nullable<Effect> }> = null;
     private _resolvedCustomWrappers: Nullable<{ [blendMode: number]: Map<Effect, DrawWrapper> }> = null;
+    private _ownedCustomWrappers: Nullable<Set<DrawWrapper>> = null;
+
+    private _trackOwnedCustomWrapper(wrapper: Nullable<DrawWrapper>): void {
+        if (!wrapper) {
+            return;
+        }
+        if (!this._ownedCustomWrappers) {
+            this._ownedCustomWrappers = new Set<DrawWrapper>();
+        }
+        this._ownedCustomWrappers.add(wrapper);
+    }
+
+    private _disposeOwnedCustomWrapper(wrapper: Nullable<DrawWrapper>): void {
+        if (wrapper && this._ownedCustomWrappers?.delete(wrapper)) {
+            wrapper.drawContext?.dispose();
+        }
+    }
+
+    private _disposeAllOwnedCustomWrappers(): void {
+        if (!this._ownedCustomWrappers) {
+            return;
+        }
+        for (const wrapper of this._ownedCustomWrappers) {
+            wrapper.drawContext?.dispose();
+        }
+        this._ownedCustomWrappers.clear();
+        this._ownedCustomWrappers = null;
+    }
 
     private _clearResolvedCustomWrappers(blendMode?: number, disposeActive = false): void {
         if (!this._resolvedCustomWrappers) {
@@ -462,7 +490,7 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
                 const activeWrapper = this._customWrappers[blendMode];
                 for (const wrapper of wrappers.values()) {
                     if (disposeActive || wrapper !== activeWrapper) {
-                        wrapper.drawContext?.dispose();
+                        this._disposeOwnedCustomWrapper(wrapper);
                     }
                 }
                 if (disposeActive && activeWrapper && activeWrapper.effect && wrappers.get(activeWrapper.effect) === activeWrapper) {
@@ -481,7 +509,7 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
             const activeWrapper = this._customWrappers[slot];
             for (const wrapper of wrappers.values()) {
                 if (disposeActive || wrapper !== activeWrapper) {
-                    wrapper.drawContext?.dispose();
+                    this._disposeOwnedCustomWrapper(wrapper);
                 }
             }
             if (disposeActive && activeWrapper && activeWrapper.effect && wrappers.get(activeWrapper.effect) === activeWrapper) {
@@ -499,7 +527,7 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
         const previousActive = this._customWrappers[blendMode];
         this._clearResolvedCustomWrappers(blendMode, true);
         if (previousActive && this._customWrappers[blendMode] === previousActive) {
-            previousActive.drawContext?.dispose();
+            this._disposeOwnedCustomWrapper(previousActive);
             this._customWrappers[blendMode] = null;
         }
     }
@@ -527,6 +555,7 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
                     cloneWrapper.drawContext.useInstancing = this._useInstancing;
                 }
                 this._customWrappers[slot] = cloneWrapper;
+                this._trackOwnedCustomWrapper(cloneWrapper);
             }
         }
     }
@@ -549,7 +578,9 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
         if (this._customEffectResolvers) {
             delete this._customEffectResolvers[blendMode];
         }
+        const previousActive = this._customWrappers[blendMode];
         this._clearResolvedCustomWrappers(blendMode, true);
+        this._disposeOwnedCustomWrapper(previousActive);
         this._customWrappers[blendMode] = new DrawWrapper(this._engine);
         this._customWrappers[blendMode].effect = effect;
         if (this._customWrappers[blendMode].drawContext) {
@@ -574,6 +605,7 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
             this._customEffectResolvers = {};
         }
         this._customEffectResolvers[blendMode] = resolver;
+        this._trackOwnedCustomWrapper(this._customWrappers[blendMode]);
     }
 
     private _resolveCustomEffectWrapper(targetSlot: number, resolver: (particleSystem: IParticleSystem) => Nullable<Effect>): Nullable<DrawWrapper> {
@@ -603,6 +635,7 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
                 resolvedWrapper.drawContext.useInstancing = this._useInstancing;
             }
             wrappersForSlot.set(resolvedEffect, resolvedWrapper);
+            this._trackOwnedCustomWrapper(resolvedWrapper);
         }
         this._customWrappers[targetSlot] = resolvedWrapper;
         return resolvedWrapper;
@@ -2705,7 +2738,8 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
      */
     public dispose(disposeTexture = true, disposeAttachedSubEmitters = false, disposeEndSubEmitters = false): void {
         this._customEffectResolvers = null;
-        this._clearResolvedCustomWrappers();
+        this._resolvedCustomWrappers = null;
+        this._disposeAllOwnedCustomWrappers();
         this._engine._onReleaseRenderPassObservable?.remove(this._renderPassObserver);
         this._renderPassObserver = null;
         this.resetDrawCache();

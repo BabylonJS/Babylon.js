@@ -453,6 +453,34 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
 
     private _customEffectResolvers: Nullable<{ [blendMode: number]: (particleSystem: IParticleSystem) => Nullable<Effect> }> = null;
     private _resolvedCustomWrappers: Nullable<{ [blendMode: number]: Map<Effect, DrawWrapper> }> = null;
+    private _ownedCustomWrappers: Nullable<Set<DrawWrapper>> = null;
+
+    private _trackOwnedCustomWrapper(wrapper: Nullable<DrawWrapper>): void {
+        if (!wrapper) {
+            return;
+        }
+        if (!this._ownedCustomWrappers) {
+            this._ownedCustomWrappers = new Set<DrawWrapper>();
+        }
+        this._ownedCustomWrappers.add(wrapper);
+    }
+
+    private _disposeOwnedCustomWrapper(wrapper: Nullable<DrawWrapper>): void {
+        if (wrapper && this._ownedCustomWrappers?.delete(wrapper)) {
+            wrapper.drawContext?.dispose();
+        }
+    }
+
+    private _disposeAllOwnedCustomWrappers(): void {
+        if (!this._ownedCustomWrappers) {
+            return;
+        }
+        for (const wrapper of this._ownedCustomWrappers) {
+            wrapper.drawContext?.dispose();
+        }
+        this._ownedCustomWrappers.clear();
+        this._ownedCustomWrappers = null;
+    }
 
     private _clearResolvedCustomWrappers(blendMode?: number, disposeActive = false): void {
         if (!this._resolvedCustomWrappers) {
@@ -464,7 +492,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
                 const activeWrapper = this._customWrappers[blendMode];
                 for (const wrapper of wrappers.values()) {
                     if (disposeActive || wrapper !== activeWrapper) {
-                        wrapper.drawContext?.dispose();
+                        this._disposeOwnedCustomWrapper(wrapper);
                     }
                 }
                 if (disposeActive && activeWrapper && activeWrapper.effect && wrappers.get(activeWrapper.effect) === activeWrapper) {
@@ -483,7 +511,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             const activeWrapper = this._customWrappers[slot];
             for (const wrapper of wrappers.values()) {
                 if (disposeActive || wrapper !== activeWrapper) {
-                    wrapper.drawContext?.dispose();
+                    this._disposeOwnedCustomWrapper(wrapper);
                 }
             }
             if (disposeActive && activeWrapper && activeWrapper.effect && wrappers.get(activeWrapper.effect) === activeWrapper) {
@@ -501,7 +529,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         const previousActive = this._customWrappers[blendMode];
         this._clearResolvedCustomWrappers(blendMode, true);
         if (previousActive && this._customWrappers[blendMode] === previousActive) {
-            previousActive.drawContext?.dispose();
+            this._disposeOwnedCustomWrapper(previousActive);
             this._customWrappers[blendMode] = null;
         }
     }
@@ -524,7 +552,9 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         if (this._customEffectResolvers) {
             delete this._customEffectResolvers[blendMode];
         }
+        const previousActive = this._customWrappers[blendMode];
         this._clearResolvedCustomWrappers(blendMode, true);
+        this._disposeOwnedCustomWrapper(previousActive);
         this._customWrappers[blendMode] = new DrawWrapper(this._engine);
         this._customWrappers[blendMode].effect = effect;
     }
@@ -546,6 +576,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             this._customEffectResolvers = {};
         }
         this._customEffectResolvers[blendMode] = resolver;
+        this._trackOwnedCustomWrapper(this._customWrappers[blendMode]);
     }
 
     private _resolveCustomEffectWrapper(targetSlot: number, resolver: (particleSystem: IParticleSystem) => Nullable<Effect>): Nullable<DrawWrapper> {
@@ -572,6 +603,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             resolvedWrapper = new DrawWrapper(this._engine);
             resolvedWrapper.effect = resolvedEffect;
             wrappersForSlot.set(resolvedEffect, resolvedWrapper);
+            this._trackOwnedCustomWrapper(resolvedWrapper);
         }
         this._customWrappers[targetSlot] = resolvedWrapper;
         return resolvedWrapper;
@@ -2843,7 +2875,8 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      */
     public dispose(disposeTexture = true): void {
         this._customEffectResolvers = null;
-        this._clearResolvedCustomWrappers();
+        this._resolvedCustomWrappers = null;
+        this._disposeAllOwnedCustomWrappers();
         // A rebuild waiting for the update effect would recreate the particle buffers after the disposal
         this._cancelRebuildRetry();
         this._engine._onReleaseRenderPassObservable?.remove(this._renderPassObserver);
@@ -2994,6 +3027,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
                     const cloneWrapper = new DrawWrapper(this._engine);
                     cloneWrapper.effect = sourceWrapper.effect;
                     result._customWrappers[slot] = cloneWrapper;
+                    result._trackOwnedCustomWrapper(cloneWrapper);
                 }
             }
         }

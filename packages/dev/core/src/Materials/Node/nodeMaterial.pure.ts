@@ -11,7 +11,7 @@ import { type Mesh } from "../../Meshes/mesh.pure";
 import { NodeMaterialBuildState } from "./nodeMaterialBuildState";
 import { type IEffectCreationOptions, Effect } from "../effect.pure";
 import { type BaseTexture } from "../../Materials/Textures/baseTexture.pure";
-import { Observable } from "../../Misc/observable.pure";
+import { Observable, type Observer } from "../../Misc/observable.pure";
 import { NodeMaterialBlockTargets } from "./Enums/nodeMaterialBlockTargets";
 import { NodeMaterialBuildStateSharedData } from "./nodeMaterialBuildStateSharedData";
 import { type SubMesh } from "../../Meshes/subMesh.pure";
@@ -280,6 +280,7 @@ export class NodeMaterial extends NodeMaterialBase {
     private _optimizers = new Array<NodeMaterialOptimizer>();
     private _animationFrame = -1;
     private _buildIsInProgress = false;
+    private _particleInternalBindEffects = new WeakSet<Effect>();
 
     /** Define the Url to load node editor script */
     public static EditorURL = `${Tools._DefaultCdnUrl}/v${AbstractEngine.Version}/nodeEditor/babylon.nodeEditor.js`;
@@ -1470,6 +1471,8 @@ export class NodeMaterial extends NodeMaterialBase {
             lastNodeDefinesStr: string;
             lastResolved: Nullable<Effect>;
             effectsByKey: Map<string, Effect>;
+            fallbackBindObservers?: Map<Effect, Observer<Effect>>;
+            fallbackDisposeObserverRegistered?: boolean;
         };
         const stateBySystem = new WeakMap<IParticleSystem, ParticleResolverState>();
 
@@ -1477,6 +1480,16 @@ export class NodeMaterial extends NodeMaterialBase {
             _setCustomEffectResolver?: (blendMode: number, resolver: Nullable<(targetSystem: IParticleSystem) => Nullable<Effect>>) => void;
         };
         const hasPreBindResolver = typeof resolverTarget._setCustomEffectResolver === "function";
+
+        const clearFallbackBindObservers = (state: ParticleResolverState): void => {
+            if (!state.fallbackBindObservers) {
+                return;
+            }
+            for (const [boundEffect, observer] of state.fallbackBindObservers) {
+                boundEffect.onBindObservable.remove(observer);
+            }
+            state.fallbackBindObservers.clear();
+        };
 
         const resolveEffect = (targetSystem: IParticleSystem): Nullable<Effect> => {
             if (registeredBuildId !== this._buildId) {
@@ -1498,6 +1511,7 @@ export class NodeMaterial extends NodeMaterialBase {
                 };
                 stateBySystem.set(targetSystem, state);
             } else if (state.buildId !== this._buildId) {
+                clearFallbackBindObservers(state);
                 state.defines.markAllAsDirty();
                 state.effectsByKey.clear();
                 state.lastResolved = null;
@@ -1544,15 +1558,40 @@ export class NodeMaterial extends NodeMaterialBase {
                         targetSystem,
                         this.shaderLanguage
                     );
-                resolved.onBindObservable.add((boundEffect) => {
-                    this._checkInternals(boundEffect);
-                    if (!hasPreBindResolver) {
-                        const updated = resolveEffect(targetSystem);
-                        if (updated && updated !== boundEffect) {
-                            targetSystem.setCustomEffect(updated, blendMode);
+                // Register exactly one target-independent internal-binding observer per shared Effect
+                // so cloning/disposing particle systems never accumulates duplicate callbacks or leaks systems.
+                if (!this._particleInternalBindEffects.has(resolved)) {
+                    this._particleInternalBindEffects.add(resolved);
+                    resolved.onBindObservable.add((boundEffect) => {
+                        this._checkInternals(boundEffect);
+                    });
+                }
+                if (!hasPreBindResolver) {
+                    if (!state.fallbackBindObservers) {
+                        state.fallbackBindObservers = new Map<Effect, Observer<Effect>>();
+                    }
+                    if (!state.fallbackBindObservers.has(resolved)) {
+                        const fallbackObserver = resolved.onBindObservable.add((boundEffect) => {
+                            const updated = resolveEffect(targetSystem);
+                            if (updated && updated !== boundEffect) {
+                                targetSystem.setCustomEffect(updated, blendMode);
+                            }
+                        });
+                        if (fallbackObserver) {
+                            state.fallbackBindObservers.set(resolved, fallbackObserver);
                         }
                     }
-                });
+                    if (!state.fallbackDisposeObserverRegistered) {
+                        const disposeObservable = (targetSystem as { onDisposeObservable?: Observable<unknown> }).onDisposeObservable;
+                        if (disposeObservable) {
+                            state.fallbackDisposeObserverRegistered = true;
+                            const capturedState = state;
+                            disposeObservable.addOnce(() => {
+                                clearFallbackBindObservers(capturedState);
+                            });
+                        }
+                    }
+                }
                 state.effectsByKey.set(cacheKey, resolved);
             }
 
