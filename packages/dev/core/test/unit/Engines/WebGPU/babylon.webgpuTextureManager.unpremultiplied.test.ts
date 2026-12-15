@@ -16,6 +16,7 @@ import { DrawWrapper } from "core/Materials/drawWrapper";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { Mesh } from "core/Meshes/mesh";
 import { VertexData } from "core/Meshes/mesh.vertexData";
+import { Logger } from "core/Misc/logger";
 import { Scene } from "core/scene";
 
 // 1x1 RGBA PNG (colorType = 6) with pixel [200, 100, 50, 0]
@@ -3306,6 +3307,184 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             expect((omitEngine as any)._glslang).toBe(omitCtorGlslangA);
             expect((omitEngine as any)._glslang).not.toBe(omitInitGlslangB);
             omitEngine.dispose();
+
+            // 17i. Diagnostic warning on deferred drop-both-args subclass override vs silence on normal overlapping public calls:
+            // - A subclass override that awaits before `super.initAsync()` and drops both incoming option parameters
+            //   joins active recovery while its override attempt has not yet started base init -> must emit Logger.Warn
+            //   with actionable guidance instead of hanging silently.
+            // - Normal overlapping public `initAsync()` calls when `initAsync` is not overridden OR when an override's
+            //   base init has already started must NOT emit that warning.
+            const warnSpy = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            const getOverrideJoinWarnings = () => warnSpy.mock.calls.filter(([msg]) => /context-lost recovery.*super\.initAsync/i.test(String(msg)));
+            try {
+                // (a) Deferred drop-both-args subclass override -> warns when joining recovery before base init starts.
+                let resolveDropALost!: (info: GPUDeviceLostInfo) => void;
+                let resolveDropGate!: () => void;
+                const dropA = makeMockDevice(
+                    "dropA",
+                    new Promise<GPUDeviceLostInfo>((resolve) => {
+                        resolveDropALost = resolve;
+                    }),
+                    200
+                );
+                const dropB = makeMockDevice("dropB", new Promise(() => {}), 200);
+                const dropDevices = [dropA, dropB];
+                let dropIdx = 0;
+                vi.stubGlobal("navigator", {
+                    gpu: {
+                        getPreferredCanvasFormat: () => "bgra8unorm",
+                        requestAdapter: vi.fn(async () => ({
+                            features: new Set<string>(),
+                            limits: dropA.limits,
+                            info: {},
+                            requestDevice: vi.fn(async () => dropDevices[dropIdx++]),
+                        })),
+                    },
+                });
+                let dropCalls = 0;
+                class DeferredDroppingWebGPUEngine extends WebGPUEngine {
+                    public override async initAsync(): Promise<void> {
+                        const call = ++dropCalls;
+                        if (call === 2) {
+                            await new Promise<void>((resolve) => {
+                                resolveDropGate = resolve;
+                            });
+                        }
+                        await super.initAsync();
+                    }
+                }
+                const dropEngine = new DeferredDroppingWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+                stubEngineHooks(dropEngine);
+                let dropRestored = false;
+                dropEngine.onContextRestoredObservable.add(() => {
+                    dropRestored = true;
+                });
+
+                await dropEngine.initAsync();
+                expect((dropEngine as any)._device).toBe(dropA);
+                expect(getOverrideJoinWarnings()).toHaveLength(0);
+
+                resolveDropALost({ reason: "destroyed", message: "lost dropA" } as GPUDeviceLostInfo);
+                await vi.waitFor(() => expect(dropCalls).toBe(2));
+                expect(getOverrideJoinWarnings()).toHaveLength(0);
+
+                // Resuming the deferred override calls `super.initAsync()` with neither option forwarded.
+                resolveDropGate();
+                await vi.waitFor(() => expect(getOverrideJoinWarnings()).toHaveLength(1));
+                expect(dropRestored).toBe(false);
+                // Dispose cleanly settles the hanging recovery promise so no pending promise leaks.
+                dropEngine.dispose();
+                await new Promise((resolve) => setTimeout(resolve, 0));
+
+                // (b) Normal overlapping public `engine.initAsync()` when `initAsync` is NOT overridden -> no warning.
+                warnSpy.mockClear();
+                let resolvePlainALost!: (info: GPUDeviceLostInfo) => void;
+                let resolvePlainDeviceB!: (device: unknown) => void;
+                const plainA = makeMockDevice(
+                    "plainA",
+                    new Promise<GPUDeviceLostInfo>((resolve) => {
+                        resolvePlainALost = resolve;
+                    }),
+                    200
+                );
+                const plainB = makeMockDevice("plainB", new Promise(() => {}), 200);
+                let plainRequestCount = 0;
+                vi.stubGlobal("navigator", {
+                    gpu: {
+                        getPreferredCanvasFormat: () => "bgra8unorm",
+                        requestAdapter: vi.fn(async () => ({
+                            features: new Set<string>(),
+                            limits: plainA.limits,
+                            info: {},
+                            requestDevice: vi.fn(async () => {
+                                plainRequestCount++;
+                                if (plainRequestCount === 1) {
+                                    return plainA;
+                                }
+                                return await new Promise((resolve) => {
+                                    resolvePlainDeviceB = resolve;
+                                });
+                            }),
+                        })),
+                    },
+                });
+                const plainEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+                stubEngineHooks(plainEngine);
+                const plainRestored: unknown[] = [];
+                plainEngine.onContextRestoredObservable.add(() => {
+                    plainRestored.push((plainEngine as any)._device);
+                });
+
+                await plainEngine.initAsync();
+                resolvePlainALost({ reason: "destroyed", message: "lost plainA" } as GPUDeviceLostInfo);
+                await vi.waitFor(() => expect(plainRequestCount).toBe(2));
+                const plainOverlap = plainEngine.initAsync();
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                expect(getOverrideJoinWarnings()).toHaveLength(0);
+                resolvePlainDeviceB(plainB);
+                await plainOverlap;
+                expect(plainRestored).toEqual([plainB]);
+                expect(getOverrideJoinWarnings()).toHaveLength(0);
+                plainEngine.dispose();
+
+                // (c) Normal overlapping public `engine.initAsync()` when `initAsync` IS overridden and base init already started -> no warning.
+                warnSpy.mockClear();
+                let resolveSubALost!: (info: GPUDeviceLostInfo) => void;
+                let resolveSubDeviceB!: (device: unknown) => void;
+                const subA = makeMockDevice(
+                    "subA",
+                    new Promise<GPUDeviceLostInfo>((resolve) => {
+                        resolveSubALost = resolve;
+                    }),
+                    200
+                );
+                const subB = makeMockDevice("subB", new Promise(() => {}), 200);
+                let subRequestCount = 0;
+                vi.stubGlobal("navigator", {
+                    gpu: {
+                        getPreferredCanvasFormat: () => "bgra8unorm",
+                        requestAdapter: vi.fn(async () => ({
+                            features: new Set<string>(),
+                            limits: subA.limits,
+                            info: {},
+                            requestDevice: vi.fn(async () => {
+                                subRequestCount++;
+                                if (subRequestCount === 1) {
+                                    return subA;
+                                }
+                                return await new Promise((resolve) => {
+                                    resolveSubDeviceB = resolve;
+                                });
+                            }),
+                        })),
+                    },
+                });
+                class ForwardingSubclassWebGPUEngine extends WebGPUEngine {
+                    public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+                        await super.initAsync(glslangOptions, twgslOptions);
+                    }
+                }
+                const subEngine = new ForwardingSubclassWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+                stubEngineHooks(subEngine);
+                const subRestored: unknown[] = [];
+                subEngine.onContextRestoredObservable.add(() => {
+                    subRestored.push((subEngine as any)._device);
+                });
+
+                await subEngine.initAsync();
+                resolveSubALost({ reason: "destroyed", message: "lost subA" } as GPUDeviceLostInfo);
+                await vi.waitFor(() => expect(subRequestCount).toBe(2));
+                const subOverlap = subEngine.initAsync();
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                expect(getOverrideJoinWarnings()).toHaveLength(0);
+                resolveSubDeviceB(subB);
+                await subOverlap;
+                expect(subRestored).toEqual([subB]);
+                expect(getOverrideJoinWarnings()).toHaveLength(0);
+                subEngine.dispose();
+            } finally {
+                warnSpy.mockRestore();
+            }
         } finally {
             (WebGPUTintWASM as any)._Twgsl = savedSharedTwgsl17f;
             (WebGPUTintWASM as any)._LoadedTwgslOptions = savedSharedTwgslOptions17f;
