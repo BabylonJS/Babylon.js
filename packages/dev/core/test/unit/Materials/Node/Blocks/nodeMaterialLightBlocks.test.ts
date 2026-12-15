@@ -36,6 +36,7 @@ import "core/Materials/colorCurves";
 interface ICreatedEffect {
     samplers: string[];
     uniforms: string[];
+    uniformBuffers: string[];
     defines: string;
 }
 
@@ -54,7 +55,12 @@ describe("Node material light blocks", () => {
             // NullEngine effects don't report their samplers (getSamplers), so record the lists the material passes in its options
             const options = args[1];
             if (!Array.isArray(options)) {
-                createdEffects.push({ samplers: options.samplers?.slice() ?? [], uniforms: options.uniformsNames.slice(), defines: options.defines });
+                createdEffects.push({
+                    samplers: options.samplers?.slice() ?? [],
+                    uniforms: options.uniformsNames.slice(),
+                    uniformBuffers: options.uniformBuffersNames?.slice() ?? [],
+                    defines: options.defines,
+                });
             }
             return createEffect.call(engine, ...args);
         });
@@ -66,9 +72,10 @@ describe("Node material light blocks", () => {
         vi.restoreAllMocks();
     });
 
-    const useShaderLanguage = (shaderLanguage: ShaderLanguage) => {
+    /** Uniform buffers are always on with WGSL, and with GLSL on WebGL2 unless disabled (WebGL1, disableUniformBuffers) */
+    const useShaderLanguage = (shaderLanguage: ShaderLanguage, uniformBuffers = shaderLanguage === ShaderLanguage.WGSL) => {
         vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(shaderLanguage === ShaderLanguage.WGSL);
-        vi.spyOn(engine, "supportsUniformBuffers", "get").mockReturnValue(shaderLanguage === ShaderLanguage.WGSL);
+        vi.spyOn(engine, "supportsUniformBuffers", "get").mockReturnValue(uniformBuffers);
     };
 
     /** Builds a graph without a view input on its lighting block, configured by the callback */
@@ -308,24 +315,33 @@ describe("Node material light blocks", () => {
             return setMatrix.mock.calls.filter(([name]) => name === "u_view").map(([, matrix]) => matrix);
         };
 
-        describe.each([ShaderLanguage.GLSL, ShaderLanguage.WGSL])("shader language %s", (shaderLanguage) => {
+        describe.each([
+            [ShaderLanguage.GLSL, false],
+            [ShaderLanguage.GLSL, true],
+            [ShaderLanguage.WGSL, true],
+        ])("shader language %s, uniform buffers %s", (shaderLanguage, uniformBuffers) => {
             const isWGSL = shaderLanguage === ShaderLanguage.WGSL;
             const fallbackView = isWGSL ? "uniforms.u_view" : "u_view";
             const fallbackViewDeclaration = isWGSL ? "uniformu_view:mat4x4f;" : "uniformmat4u_view;";
             const viewDepthDeclaration = isWGSL ? "varyingvViewDepth:f32;" : "varyingfloatvViewDepth;";
             const viewDepthOutput = isWGSL ? "vertexOutputs.vViewDepth=" : "vViewDepth=";
-            // (GLSL without uniform buffers names the light data of a repeated include vSliceData0, and that of a single light light0.vSliceData)
-            const clusteredLookup = isWGSL
-                ? /getClusteredSliceIndex\(light0\.vSliceData,fragmentInputs\.vViewDepth\)/
-                : /getClusteredSliceIndex\((light0\.)?vSliceData0?,vViewDepth\)/;
+            // The depth slices of light 0, a member of its uniform block, or a uniform of its own without uniform buffers
+            const sliceData = uniformBuffers ? "light0.vSliceData" : "vSliceData0";
+            const sliceDataDeclaration = isWGSL
+                ? /structLight0\{[^}]*vSliceData:vec2f/
+                : uniformBuffers
+                  ? /uniformLight0\{[^}]*vec2vSliceData;[^}]*\}light0;/
+                  : /uniformvec2vSliceData0;/;
+            const clusteredLookup = `getClusteredSliceIndex(${sliceData},${isWGSL ? "fragmentInputs." : ""}vViewDepth)`;
 
             /** Checks that the effect reads the view depth of clustered lights, which the vertex shader writes from the view matrix */
             const expectClusteredViewDepth = (material: NodeMaterial, viewMatrix: string) => {
                 const { defines, vertex, fragment } = lastShaders(material, shaderLanguage);
                 expect(defines).toContain("#define CLUSTLIGHT0\n");
                 expect(defines).toMatch(/#define CLUSTLIGHT_BATCH [1-9]/);
-                // The clustered lighting reads the view depth...
-                expect(fragment).toMatch(clusteredLookup);
+                // The clustered lighting reads the view depth, and the depth slices of light 0 as they are declared...
+                expect(fragment).toContain(clusteredLookup);
+                expect(fragment).toMatch(sliceDataDeclaration);
                 // ...which both stages declare and the vertex shader writes
                 expect(fragment).toContain(viewDepthDeclaration);
                 expect(vertex).toContain(viewDepthDeclaration);
@@ -333,7 +349,7 @@ describe("Node material light blocks", () => {
             };
 
             it("reads the scene's view matrix for clustered lights", async () => {
-                useShaderLanguage(shaderLanguage);
+                useShaderLanguage(shaderLanguage, uniformBuffers);
                 createClusteredLights(shaderLanguage);
                 const { material, lighting } = await buildMaterialAsync(LightBlock, shaderLanguage);
                 const mesh = await createMeshAsync(material);
@@ -346,7 +362,7 @@ describe("Node material light blocks", () => {
             });
 
             it("reads the view depth for a clustered light container assigned to the block", async () => {
-                useShaderLanguage(shaderLanguage);
+                useShaderLanguage(shaderLanguage, uniformBuffers);
                 const container = createClusteredLights(shaderLanguage);
                 const { material, lighting } = await buildMaterialAsync(LightBlock, shaderLanguage, (lighting) => (lighting.light = container));
                 const mesh = await createMeshAsync(material);
@@ -355,10 +371,46 @@ describe("Node material light blocks", () => {
                 expect(createdEffects).toHaveLength(1);
                 expectClusteredViewDepth(material, fallbackView);
                 expect(bindFallbackViews(material, mesh)).toEqual([scene.getViewMatrix()]);
+                // The effect lists the resources of the container's slot, so that the engine binds them: its light data texture, and its tile
+                // mask texture (a storage buffer on WebGPU, which binds it by its name in the shader)
+                const { samplers, uniformBuffers: buffers } = createdEffects[0];
+                expect(countOf(buffers, "Light0")).toBe(1);
+                expect(countOf(samplers, "lightDataTexture0")).toBe(1);
+                expect(countOf(samplers, "tileMaskTexture0")).toBe(isWGSL ? 0 : 1);
+            });
+
+            it("registers the resources of the slot of an ordinary light assigned to the block", async () => {
+                useShaderLanguage(shaderLanguage, uniformBuffers);
+                const point = new PointLight("point", new Vector3(0, 2, 0), scene);
+                // Another light of the scene, which the block doesn't light with
+                new SpotLight("spot", new Vector3(0, 2, 0), new Vector3(0, -1, 0), Math.PI / 2, 1, scene);
+                const { material } = await buildMaterialAsync(LightBlock, shaderLanguage, (lighting) => (lighting.light = point));
+                await createMeshAsync(material);
+
+                expect(createdEffects).toHaveLength(1);
+                const { defines, samplers, uniforms, uniformBuffers: buffers } = createdEffects[0];
+                expect(defines).toContain("#define POINTLIGHT0\n");
+                expect(defines).not.toContain("#define LIGHT1\n");
+                // The uniforms of its slot, and only those...
+                expect(buffers).toEqual(["Light0"]);
+                expect(countOf(uniforms, "vLightData0")).toBe(1);
+                expect(uniforms).not.toContain("vLightData1");
+                // ...without the resources of other kinds of lights, nor a view matrix that nothing reads
+                for (const sampler of ["projectionLightTexture0", "iesLightTexture0", "lightDataTexture0", "tileMaskTexture0", "rectAreaLightEmissionTexture0"]) {
+                    expect(samplers).not.toContain(sampler);
+                }
+                const { vertex, fragment } = lastShaders(material, shaderLanguage);
+                for (const stage of [vertex, fragment]) {
+                    expect(stage).not.toMatch(/u_view\W/);
+                }
+                // The fragment shader reads the light data as it is declared
+                expect(fragment).toContain(uniformBuffers ? "light0.vLightData" : "vLightData0");
+                expect(fragment).toMatch(isWGSL ? /var<uniform>light0:Light0;/ : uniformBuffers ? /\}light0;/ : /uniformvec4vLightData0;/);
+                expect(fragment.includes("light0.")).toBe(uniformBuffers);
             });
 
             it("reads the view input when it is connected", async () => {
-                useShaderLanguage(shaderLanguage);
+                useShaderLanguage(shaderLanguage, uniformBuffers);
                 const container = createClusteredLights(shaderLanguage);
                 for (const light of [null, container]) {
                     createdEffects = [];
@@ -377,7 +429,7 @@ describe("Node material light blocks", () => {
             });
 
             it("reads the scene's view matrix after a graph without the view input is parsed into a built material", async () => {
-                useShaderLanguage(shaderLanguage);
+                useShaderLanguage(shaderLanguage, uniformBuffers);
                 createClusteredLights(shaderLanguage);
                 // The graph of an older material, without the view input of its LightBlock (and not built, so no block configured itself)
                 const source = new NodeMaterial("source", scene, { shaderLanguage });
@@ -407,7 +459,7 @@ describe("Node material light blocks", () => {
             });
 
             it("reads the scene's view matrix for cascaded shadow maps", async () => {
-                useShaderLanguage(shaderLanguage);
+                useShaderLanguage(shaderLanguage, uniformBuffers);
                 engine._features.supportCSM = true;
                 // NullEngine cannot allocate the depth texture of the shadow map
                 vi.spyOn(engine, "_createDepthStencilTexture").mockImplementation(() => new InternalTexture(engine, InternalTextureSource.DepthStencil));
@@ -437,7 +489,7 @@ describe("Node material light blocks", () => {
             });
 
             it.each([false, true])("writes the view depth once, where it declares it, next to a PBRMetallicRoughnessBlock (clustered lights %s)", async (clustered) => {
-                useShaderLanguage(shaderLanguage);
+                useShaderLanguage(shaderLanguage, uniformBuffers);
                 if (clustered) {
                     createClusteredLights(shaderLanguage);
                 } else {
@@ -474,7 +526,7 @@ describe("Node material light blocks", () => {
             });
 
             it("declares and binds no view matrix nor view depth without clustered lights or cascaded shadow maps", async () => {
-                useShaderLanguage(shaderLanguage);
+                useShaderLanguage(shaderLanguage, uniformBuffers);
                 new PointLight("point", new Vector3(0, 2, 0), scene);
                 new DirectionalLight("directional", new Vector3(0, -1, 0), scene);
                 const { material } = await buildMaterialAsync(LightBlock, shaderLanguage);
@@ -498,7 +550,7 @@ describe("Node material light blocks", () => {
                 const sign = useRightHandedSystem ? "-" : "";
 
                 it("writes the view depth, positive in front of the camera", async () => {
-                    useShaderLanguage(shaderLanguage);
+                    useShaderLanguage(shaderLanguage, uniformBuffers);
                     scene.useRightHandedSystem = useRightHandedSystem;
                     createClusteredLights(shaderLanguage);
                     const { material } = await buildMaterialAsync(LightBlock, shaderLanguage);
@@ -508,7 +560,7 @@ describe("Node material light blocks", () => {
                 });
 
                 it("computes the view depth of fragment-only code, positive in front of the camera", async () => {
-                    useShaderLanguage(shaderLanguage);
+                    useShaderLanguage(shaderLanguage, uniformBuffers);
                     scene.useRightHandedSystem = useRightHandedSystem;
                     createClusteredLights(shaderLanguage);
                     const { material } = await buildMaterialAsync(LightBlock, shaderLanguage, (lighting) => {
@@ -523,7 +575,8 @@ describe("Node material light blocks", () => {
                     expect(vertex).not.toContain("vViewDepth");
                     expect(fragment).not.toContain(viewDepthDeclaration);
                     expect(fragment).toContain(isWGSL ? `varvViewDepth:f32=${sign}(${fallbackView}*` : `floatvViewDepth=${sign}(${fallbackView}*`);
-                    expect(fragment).toContain(isWGSL ? "getClusteredSliceIndex(light0.vSliceData,vViewDepth)" : "getClusteredSliceIndex(vSliceData0,vViewDepth)");
+                    expect(fragment).toContain(`getClusteredSliceIndex(${sliceData},vViewDepth)`);
+                    expect(fragment).toMatch(sliceDataDeclaration);
                     expect(fragment).toContain(fallbackViewDeclaration);
                     expect(bindFallbackViews(material, mesh)).toEqual([scene.getViewMatrix()]);
                 });

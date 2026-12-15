@@ -322,7 +322,10 @@ export class LightBlock extends NodeMaterialBlock {
      * @param uniformBuffers - the uniform buffers
      */
     public override updateUniformsAndSamples(state: NodeMaterialBuildState, nodeMaterial: NodeMaterial, defines: NodeMaterialDefines, uniformBuffers: string[]) {
-        for (let lightIndex = 0; lightIndex < nodeMaterial.maxSimultaneousLights; lightIndex++) {
+        // The slot of the block's light, or those of all the lights of the mesh
+        const firstLightIndex = this.light ? this._lightId : 0;
+        const lightIndexEnd = this.light ? this._lightId + 1 : nodeMaterial.maxSimultaneousLights;
+        for (let lightIndex = firstLightIndex; lightIndex < lightIndexEnd; lightIndex++) {
             if (!defines["LIGHT" + lightIndex]) {
                 break;
             }
@@ -427,6 +430,22 @@ export class LightBlock extends NodeMaterialBlock {
         return `${scene.useRightHandedSystem ? "-" : ""}(${viewMatrix} * ${worldPosition}).z`;
     }
 
+    /**
+     * Gets the replacements that make an include written for any light slot the code of the slot of the block's light, as the shader
+     * processor does for the includes it repeats over the light slots
+     * @param state defines the build state
+     * @returns the replacements
+     */
+    private _getLightSlotReplaceStrings(state: NodeMaterialBuildState): { search: RegExp; replace: string }[] {
+        const replaceStrings: { search: RegExp; replace: string }[] = [];
+        if (!state.supportUniformBuffers) {
+            // Without uniform buffers, the members of the light's uniform block (light{X}.vLightData) are declared as uniforms (vLightData{X})
+            replaceStrings.push({ search: /light\{X\}\.(\w*)/g, replace: "$1{X}" });
+        }
+        replaceStrings.push({ search: /{X}/g, replace: this._lightId.toString() });
+        return replaceStrings;
+    }
+
     private _injectVertexCode(state: NodeMaterialBuildState) {
         const worldPos = this.worldPosition;
         const comments = `//${this.name}`;
@@ -438,8 +457,6 @@ export class LightBlock extends NodeMaterialBlock {
                 repeatKey: "maxSimultaneousLights",
             });
             this._lightId = 0;
-
-            state.sharedData.dynamicUniformBlocks.push(this);
         } else {
             this._lightId = (state.counters["lightCounter"] !== undefined ? state.counters["lightCounter"] : -1) + 1;
             state.counters["lightCounter"] = this._lightId;
@@ -448,11 +465,13 @@ export class LightBlock extends NodeMaterialBlock {
                 state.supportUniformBuffers ? "lightVxUboDeclaration" : "lightVxFragmentDeclaration",
                 comments,
                 {
-                    replaceStrings: [{ search: /{X}/g, replace: this._lightId.toString() }],
+                    replaceStrings: this._getLightSlotReplaceStrings(state),
                 },
                 this._lightId.toString()
             );
         }
+        // The resources of its light slots (see updateUniformsAndSamples)
+        state.sharedData.dynamicUniformBlocks.push(this);
 
         // Inject code in vertex
         const worldPosVaryingName = "v_" + worldPos.associatedVariableName;
@@ -466,7 +485,7 @@ export class LightBlock extends NodeMaterialBlock {
         if (this.light) {
             state.compilationString += state._emitCodeFromInclude("shadowsVertex", comments, {
                 replaceStrings: [
-                    { search: /{X}/g, replace: this._lightId.toString() },
+                    ...this._getLightSlotReplaceStrings(state),
                     { search: /worldPos/g, replace: worldPos.associatedVariableName },
                     { search: state.shaderLanguage === ShaderLanguage.WGSL ? /uniforms\.view/g : /\bview\b/g, replace: viewMatrix },
                 ],
@@ -513,7 +532,7 @@ export class LightBlock extends NodeMaterialBlock {
                 state.supportUniformBuffers ? "lightUboDeclaration" : "lightFragmentDeclaration",
                 comments,
                 {
-                    replaceStrings: [{ search: /{X}/g, replace: this._lightId.toString() }],
+                    replaceStrings: this._getLightSlotReplaceStrings(state),
                 },
                 this._lightId.toString()
             );
@@ -623,7 +642,7 @@ export class LightBlock extends NodeMaterialBlock {
             }
 
             state.compilationString += state._emitCodeFromInclude("lightFragment", comments, {
-                replaceStrings: [{ search: /{X}/g, replace: this._lightId.toString() }, ...replaceString],
+                replaceStrings: [...this._getLightSlotReplaceStrings(state), ...replaceString],
             });
         } else {
             let substitutionVars = `vPositionW,${worldPosVariableName}.xyz`;
