@@ -31,6 +31,8 @@ import { Tools } from "core/Misc/tools.pure";
 import { Scene } from "core/scene";
 
 import "core/Lights/Clustered/clusteredLightingSceneComponent";
+// Serializing a node material serializes its image processing configuration, whose color curves register a side effect
+import "core/Materials/colorCurves";
 // The WGSL includes in which the light block and the PBR block declare the LTC textures
 import "core/ShadersWGSL/ShadersInclude/lightsFragmentFunctions";
 import "core/ShadersWGSL/ShadersInclude/pbrDirectLightingSetupFunctions";
@@ -979,7 +981,8 @@ describe("Area light LTC textures", () => {
                 expect(zeroCapEffect.defines).not.toContain("#define LIGHT0\n");
                 expect(zeroCapEffect.defines).not.toContain("#define AREALIGHT0\n");
 
-                // Raise the cap, which marks the lights dirty. The effect for it has the area light in slot 0, so it waits for the table.
+                // Raise the cap, for which the material prepares the lights again. The effect for it has the area light in slot 0, so it
+                // waits for the table.
                 material.maxSimultaneousLights = 1;
                 await waitForAsync(() => {
                     scene.incrementRenderId();
@@ -1062,8 +1065,8 @@ describe("Area light LTC textures", () => {
                     await new Promise((resolve) => setTimeout(resolve, 1));
                 }
 
-                // The cap marked the lights dirty, so the replacement compiles, without another change. It has no light slot, and is
-                // ready.
+                // The material prepared the lights again for the new cap, so the replacement compiles without another change. It has no
+                // light slot, and is ready.
                 heldEffects.mockRestore();
                 await waitForAsync(() => {
                     scene.incrementRenderId();
@@ -1099,7 +1102,7 @@ describe("Area light LTC textures", () => {
                 expect(litEffect.defines).toContain("#define AREALIGHTUSED\n");
                 expect(declaresLTCTexturesInWGSL(litEffect, lighting)).toBe(true);
 
-                // Both changes mark the lights dirty.
+                // After either change, the material prepares the lights again, without a manual dirty mark.
                 apply(material);
                 await waitForAsync(() => {
                     scene.incrementRenderId();
@@ -1113,6 +1116,71 @@ describe("Area light LTC textures", () => {
                 expect(declaresLTCTexturesInWGSL(effect, lighting)).toBe(false);
             }
         );
+
+        it("prepares the light slots again when the light cap changes, and only then", async () => {
+            for (let index = 0; index < 3; index++) {
+                new PointLight("point" + index, new Vector3(0, 1, 0), scene);
+            }
+            const material = await createLitNodeMaterialAsync({ lighting: "specular" });
+            const plane = CreatePlane("plane", {}, scene);
+            plane.material = material;
+            const waitForEffectAsync = async (mesh: Mesh, hasThirdSlot: boolean, description: string) => {
+                await waitForAsync(() => {
+                    scene.incrementRenderId();
+                    return isReady(material, mesh) && mesh.subMeshes[0].effect!.defines.includes("#define LIGHT2\n") === hasThirdSlot;
+                }, description);
+                expect(mesh.subMeshes[0].effect!.defines).toContain("#define LIGHT1\n");
+            };
+            await waitForEffectAsync(plane, true, "the material is ready with the default cap of 4");
+            const fourLightEffect = plane.subMeshes[0].effect!;
+
+            // Assigning the same cap, or changing it and back before the next check, prepares nothing again.
+            const createEffect = vi.spyOn(engine, "createEffect");
+            material.maxSimultaneousLights = 4;
+            scene.incrementRenderId();
+            expect(isReady(material, plane)).toBe(true);
+            material.maxSimultaneousLights = 2;
+            material.maxSimultaneousLights = 4;
+            scene.incrementRenderId();
+            expect(isReady(material, plane)).toBe(true);
+            expect(createEffect).not.toHaveBeenCalled();
+            expect(plane.subMeshes[0].effect).toBe(fourLightEffect);
+
+            // Lowering the cap leaves the third light out of the effect, and raising it again brings it back.
+            material.maxSimultaneousLights = 2;
+            await waitForEffectAsync(plane, false, "the material is ready with a cap of 2");
+            expect(createEffect).toHaveBeenCalled();
+            material.maxSimultaneousLights = 4;
+            await waitForEffectAsync(plane, true, "the material is ready with a cap of 4 again");
+
+            // A clone prepares its light slots for its own cap.
+            material.maxSimultaneousLights = 2;
+            const clone = material.clone("clone");
+            expect(clone.maxSimultaneousLights).toBe(2);
+            const clonePlane = CreatePlane("clone plane", {}, scene);
+            clonePlane.material = clone;
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                return isReady(clone, clonePlane);
+            }, "the clone is ready");
+            expect(clonePlane.subMeshes[0].effect!.defines).toContain("#define LIGHT1\n");
+            expect(clonePlane.subMeshes[0].effect!.defines).not.toContain("#define LIGHT2\n");
+        });
+
+        it("keeps the light cap an own enumerable property, which shallow copies, serialization and clones keep", async () => {
+            const material = await createLitNodeMaterialAsync({ lighting: "specular" });
+            material.maxSimultaneousLights = 2;
+
+            expect(Object.keys(material)).toContain("maxSimultaneousLights");
+            expect(Object.getOwnPropertyDescriptor(material, "maxSimultaneousLights")).toMatchObject({ value: 2, writable: true, enumerable: true });
+            expect({ ...material }.maxSimultaneousLights).toBe(2);
+            expect(Object.assign({}, material).maxSimultaneousLights).toBe(2);
+
+            const serialized = material.serialize();
+            expect(serialized.maxSimultaneousLights).toBe(2);
+            expect(NodeMaterial.Parse(serialized, scene).maxSimultaneousLights).toBe(2);
+            expect(material.clone("clone").maxSimultaneousLights).toBe(2);
+        });
 
         it("becomes ready once the LTC table loads for a subclass of an area light with its own type ID", async () => {
             readyRawTexturesOnUpdate();

@@ -27,7 +27,7 @@ import { VertexOutputBlock } from "./Blocks/Vertex/vertexOutputBlock.pure";
 import { FragmentOutputBlock } from "./Blocks/Fragment/fragmentOutputBlock.pure";
 import { InputBlock } from "./Blocks/Input/inputBlock.pure";
 import { GetClass, RegisterClass } from "../../Misc/typeStore";
-import { expandToProperty, serialize } from "../../Misc/decorators";
+import { serialize } from "../../Misc/decorators";
 import { SerializationHelper } from "../../Misc/decorators.serialization";
 import { type TextureBlock } from "./Blocks/Dual/textureBlock.pure";
 import { type ReflectionTextureBaseBlock } from "./Blocks/Dual/reflectionTextureBaseBlock.pure";
@@ -231,6 +231,9 @@ export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMateria
     /** Position W as varying */
     public POSITIONW_AS_VARYING = false;
 
+    /** @internal The light cap of the material the light defines are prepared for (not a define) */
+    public _maxSimultaneousLights = -1;
+
     /**
      * Creates a new NodeMaterialDefines
      */
@@ -393,8 +396,7 @@ export class NodeMaterial extends NodeMaterialBase {
      * Defines the maximum number of lights that can be used in the material
      */
     @serialize()
-    @expandToProperty("_markAllSubMeshesAsLightsDirty")
-    public accessor maxSimultaneousLights = 4;
+    public maxSimultaneousLights = 4;
 
     /**
      * Observable raised when the material is built
@@ -1813,6 +1815,13 @@ export class NodeMaterial extends NodeMaterialBase {
         const defines = <NodeMaterialDefines>subMesh.materialDefines;
         if (this._isReadyForSubMesh(subMesh)) {
             return true;
+        }
+
+        // The blocks prepare the light defines for the light cap only when the lights are dirty, so prepare them again when the cap
+        // isn't the one they were prepared for.
+        if (defines._maxSimultaneousLights !== this.maxSimultaneousLights) {
+            defines._maxSimultaneousLights = this.maxSimultaneousLights;
+            defines.markAsLightDirty();
         }
 
         const engine = scene.getEngine();
