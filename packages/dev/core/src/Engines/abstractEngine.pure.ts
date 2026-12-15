@@ -1386,6 +1386,17 @@ export abstract class AbstractEngine {
     public abstract generateMipmaps(texture: InternalTexture): void;
 
     /**
+     * Generates mipmaps for a single cubemap face when supported by the backend.
+     * @internal
+     * @param _texture The cubemap texture to generate mipmaps for
+     * @param _faceIndex The integer cube face index (0..5)
+     * @returns true if per-face mipmaps were generated; false if the backend only supports whole-cubemap mipmap generation
+     */
+    public _generateCubeFaceMipmaps(_texture: InternalTexture, _faceIndex: number): boolean {
+        return false;
+    }
+
+    /**
      * Force a flush (ie. a flush of all waiting commands)
      */
     public abstract flushFramebuffer(): void;

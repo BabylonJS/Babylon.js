@@ -149,7 +149,7 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
     /**
      * @internal
      */
-    public _generateMipmaps(texture: InternalTexture, commandEncoder?: GPUCommandEncoder, faceIndex?: number) {
+    public _generateMipmaps(texture: InternalTexture, commandEncoder?: GPUCommandEncoder) {
         commandEncoder = commandEncoder ?? this._renderEncoder;
 
         const gpuHardwareTexture = texture._hardwareTexture as Nullable<WebGPUHardwareTexture>;
@@ -170,11 +170,7 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
         const mipmapCount = WebGPUTextureHelper.ComputeNumMipmapLevels(texture.width, texture.height, texture.is3D ? texture.depth : 1);
 
         if (texture.isCube) {
-            if (faceIndex !== undefined && faceIndex >= 0 && faceIndex < 6) {
-                this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, faceIndex, commandEncoder);
-            } else {
-                this._textureHelper.generateCubeMipmaps(gpuHardwareTexture, mipmapCount, commandEncoder);
-            }
+            this._textureHelper.generateCubeMipmaps(gpuHardwareTexture, mipmapCount, commandEncoder);
         } else if (texture.is3D) {
             this._textureHelper.generate3DMipmaps(gpuHardwareTexture, gpuHardwareTexture.underlyingResource?.mipLevelCount ?? mipmapCount, commandEncoder);
         } else if (texture._source === InternalTextureSource.Raw2DArray) {
@@ -186,6 +182,42 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
         } else {
             this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, 0, commandEncoder);
         }
+    }
+
+    /**
+     * Generates mipmaps for a single cubemap face.
+     * @internal
+     * @param texture The cubemap texture to generate mipmaps for
+     * @param faceIndex The integer cube face index (0..5)
+     * @param commandEncoder Optional command encoder to record mipmap passes into
+     * @returns true if mipmaps were generated for the requested face; false if the texture is not a cubemap or faceIndex is not an integer in 0..5
+     */
+    public override _generateCubeFaceMipmaps(texture: InternalTexture, faceIndex: number, commandEncoder?: GPUCommandEncoder): boolean {
+        if (!texture.isCube || !Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= 6) {
+            return false;
+        }
+
+        const normalizedFaceIndex = faceIndex === 0 ? 0 : faceIndex;
+        commandEncoder = commandEncoder ?? this._renderEncoder;
+
+        const gpuHardwareTexture = texture._hardwareTexture as Nullable<WebGPUHardwareTexture>;
+
+        if (!gpuHardwareTexture) {
+            return false;
+        }
+
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
+
+        if (commandEncoder === this._renderEncoder) {
+            // We must close the current pass (if any) because we are going to use the render encoder to generate the mipmaps (so, we are going to create a new render pass)
+            this._endCurrentRenderPass();
+        }
+
+        const mipmapCount = WebGPUTextureHelper.ComputeNumMipmapLevels(texture.width, texture.height, 1);
+        this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, normalizedFaceIndex, commandEncoder);
+        return true;
     }
 
     protected _debugPopBeforeEndOfEncoder() {

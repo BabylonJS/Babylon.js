@@ -411,9 +411,15 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     public _cleared = false;
     /**
      * @internal
-     * When >= 0 and < 6 on a cubemap RTT, render only that single face per render() call.
+     * When set to an integer in 0..5 on a cubemap RTT, `render()` renders only that single face per call
+     * (ignored while `engine.snapshotRendering` is active so snapshot bundles stay aligned across frames).
+     * On backends that support per-face cubemap mip generation (WebGPU), only that face's mip chain is updated;
+     * on whole-cubemap backends (WebGL), single-face mode treats updates as an ordered 0..5 sweep ending at
+     * face 5, and callers performing partial or out-of-order updates can call `_flushCubeMipMaps()` to rebuild
+     * the cubemap mipmaps once their batch finishes.
      */
     public _singleCubeFaceIndex = -1;
+    private _cubeMipMapsDirty = false;
 
     /**
      * Skip the initial clear of the rtt at the beginning of the frame render loop
@@ -1063,6 +1069,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this._renderTarget?.dispose();
         this._renderTarget = null;
+        this._cubeMipMapsDirty = false;
         this._disposeEyeLayers();
 
         const scene = this.getScene();
@@ -1193,14 +1200,17 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                 scene.resetCachedMaterial();
             }
         } else if (this.isCube && !this.isMulti) {
-            if (this._singleCubeFaceIndex >= 0 && this._singleCubeFaceIndex < 6) {
+            const selectedFace = this._singleCubeFaceIndex;
+            const singleFaceMode = !engine.snapshotRendering && Number.isInteger(selectedFace) && selectedFace >= 0 && selectedFace < 6;
+            if (singleFaceMode) {
+                const face = selectedFace === 0 ? 0 : selectedFace;
                 scene.incrementRenderId();
-                this._renderToTarget(this._singleCubeFaceIndex, useCameraPostProcess, dumpForDebug);
+                this._renderToTarget(face, useCameraPostProcess, dumpForDebug, 0, face, true);
                 scene.resetCachedMaterial();
             } else {
                 for (let face = 0; face < 6; face++) {
                     scene.incrementRenderId();
-                    this._renderToTarget(face, useCameraPostProcess, dumpForDebug);
+                    this._renderToTarget(face, useCameraPostProcess, dumpForDebug, 0, face, false);
                     scene.resetCachedMaterial();
                 }
             }
@@ -1369,7 +1379,28 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         }
     }
 
-    private _renderToTarget(faceIndex: number, useCameraPostProcess: boolean, dumpForDebug: boolean, layer = 0, passIndex = faceIndex + layer): void {
+    /**
+     * Flushes deferred cubemap mipmap regeneration after partial or non-ordered single-face updates
+     * on backends without per-face cubemap mipmap generation (e.g. WebGL). No-op when mipmaps are
+     * already up to date (such as on WebGPU after per-face mipgen or after face 5 on WebGL), unless
+     * `force` is true.
+     * @internal
+     * @param force When true, regenerates cubemap mipmaps even if no deferred single-face updates are pending
+     */
+    public _flushCubeMipMaps(force = false): void {
+        if (!force && !this._cubeMipMapsDirty) {
+            return;
+        }
+        const scene = this.getScene();
+        if (!scene || !this.isCube || !this._texture || !this._texture.generateMipMaps) {
+            this._cubeMipMapsDirty = false;
+            return;
+        }
+        scene.getEngine().generateMipMapsForCubemap(this._texture, true);
+        this._cubeMipMapsDirty = false;
+    }
+
+    private _renderToTarget(faceIndex: number, useCameraPostProcess: boolean, dumpForDebug: boolean, layer = 0, passIndex = faceIndex + layer, singleCubeFace = false): void {
         const scene = this.getScene();
 
         if (!scene) {
@@ -1390,12 +1421,20 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         this._unbindFrameBuffer(engine, faceIndex);
 
         if (this._texture && this.isCube) {
-            if (this._singleCubeFaceIndex >= 0 && this._singleCubeFaceIndex < 6 && engine.isWebGPU) {
+            if (singleCubeFace) {
                 if (this._texture.generateMipMaps) {
-                    (engine as unknown as { generateMipmaps(texture: InternalTexture, faceIndex?: number): void }).generateMipmaps(this._texture, faceIndex);
+                    if (engine._generateCubeFaceMipmaps(this._texture, faceIndex)) {
+                        this._cubeMipMapsDirty = false;
+                    } else if (faceIndex === 5) {
+                        engine.generateMipMapsForCubemap(this._texture, true);
+                        this._cubeMipMapsDirty = false;
+                    } else {
+                        this._cubeMipMapsDirty = true;
+                    }
                 }
             } else if (faceIndex === 5) {
                 engine.generateMipMapsForCubemap(this._texture, true);
+                this._cubeMipMapsDirty = false;
             }
         }
     }
@@ -1506,6 +1545,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      * Dispose the texture and release its associated resources.
      */
     public override dispose(): void {
+        this._cubeMipMapsDirty = false;
         this.onResizeObservable.clear();
         this.onClearObservable.clear();
         this.onAfterUnbindObservable.clear();
