@@ -151,10 +151,11 @@ export class KHR_interactivity implements IGLTFLoaderExtension {
     }
 
     public async onReady(): Promise<void> {
-        if (!this._loader.babylonScene) {
+        const loader = this._loader;
+        if (!loader.babylonScene) {
             return;
         }
-        const scene = this._loader.babylonScene;
+        const scene = loader.babylonScene;
         const interactivityDefinition = this._loader.gltf.extensions?.KHR_interactivity as IKHRInteractivity;
         if (interactivityDefinition === undefined) {
             // This can technically throw, but it's not a critical error
@@ -244,9 +245,20 @@ export class KHR_interactivity implements IGLTFLoaderExtension {
             }
             throw new Error(`KHR_interactivity: ${rejectionDiagnostics.map((diagnostic) => `${diagnostic.path}: ${diagnostic.message}`).join("; ")}`);
         }
-        if (autoStart) {
+        const flowGraph = selectedGraph?.flowGraph;
+        if (autoStart && flowGraph) {
             // onStart is graph startup, not scene readiness; AppendSceneAsync still owns pending scene data here.
-            selectedGraph?.flowGraph?.start(true);
+            const events = flowGraph.sceneEventCoordinator;
+            const queued = loader._queueExternalInteractivity({
+                start: () => flowGraph.start(true),
+                enableTicks: () => events._setSceneTickEnabled(true),
+                dispose: () => selectedGraph.coordinator?.dispose(),
+            });
+            if (queued) {
+                events._setSceneTickEnabled(false);
+            } else {
+                flowGraph.start(true);
+            }
         }
     }
 }

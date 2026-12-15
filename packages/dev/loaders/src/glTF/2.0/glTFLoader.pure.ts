@@ -206,6 +206,17 @@ type PBRMaterialImplementation = {
     adapterClass: new (material: Material) => IMaterialLoadingAdapter;
 };
 
+interface IInteractivityGraphStartup {
+    start(): void;
+    enableTicks(): void;
+    dispose(): void;
+}
+
+interface IInteractivityAsset {
+    children: IInteractivityAsset[];
+    graph?: IInteractivityGraphStartup;
+}
+
 /**
  * The glTF 2.0 loader
  */
@@ -246,8 +257,10 @@ export class GLTFLoader implements IGLTFLoader {
     private readonly _materialAdapterCache = new WeakMap<Material, IMaterialLoadingAdapter>();
     private readonly _materialAdapters = new Set<IMaterialLoadingAdapter>();
     private readonly _externalResults: ISceneLoaderAsyncResult[] = [];
-    private readonly _externalNodes = new Map<INode, INode[]>();
+    private readonly _externalAssets = new Map<INode, { roots: INode[]; interactivity: IInteractivityAsset }>();
     private readonly _externalFileLoaders = new Set<GLTFFileLoader>();
+    private readonly _interactivityAsset: IInteractivityAsset = { children: [] };
+    private _pendingInteractivityGraphs?: Set<IInteractivityGraphStartup>;
     private _uriAliases = new Map<string, IExternalFileSource>();
     private _externalAncestors = new Set<string>();
     private _externalIdentity = "";
@@ -625,6 +638,13 @@ export class GLTFLoader implements IGLTFLoader {
 
         this._disposed = true;
 
+        if (!this._isExternalAsset && this._pendingInteractivityGraphs) {
+            for (const graph of this._pendingInteractivityGraphs) {
+                graph.dispose();
+            }
+            this._pendingInteractivityGraphs.clear();
+        }
+
         this._completePromises.length = 0;
 
         this._extensions.forEach((extension) => extension.dispose && extension.dispose());
@@ -793,6 +813,7 @@ export class GLTFLoader implements IGLTFLoader {
                 this._extensionsOnLoading();
 
                 const promises = new Array<Promise<unknown>>();
+                let sceneNodes: readonly number[] = [];
 
                 // Block the marking of materials dirty until the scene is loaded.
                 const oldBlockMaterialDirtyMechanism = this._babylonScene.blockMaterialDirtyMechanism;
@@ -800,9 +821,11 @@ export class GLTFLoader implements IGLTFLoader {
 
                 if (!this.parent.loadOnlyMaterials) {
                     if (nodes) {
+                        sceneNodes = nodes;
                         promises.push(this.loadSceneAsync("/nodes", { nodes: nodes, index: -1 }));
                     } else if (this._gltf.scene != undefined || (this._gltf.scenes && this._gltf.scenes[0])) {
                         const scene = ArrayItem.Get(`/scene`, this._gltf.scenes, this._gltf.scene || 0);
+                        sceneNodes = scene.nodes ?? [];
                         promises.push(this.loadSceneAsync(`/scenes/${scene.index}`, scene));
                     }
                 }
@@ -862,19 +885,20 @@ export class GLTFLoader implements IGLTFLoader {
                     if (
                         this._gltf.nodes &&
                         (this._isExternalAsset ||
-                            this._externalNodes.size > 0 ||
+                            this._externalAssets.size > 0 ||
                             visibilityExtensionEnabled ||
                             version[0] > 2 ||
                             (version[0] === 2 && version[1] >= 1) ||
                             this._gltf.nodes.some((node) => node.visible !== undefined))
                     ) {
                         InitializeNodeVisibility(this._gltf.nodes, visibilityExtensionEnabled);
-                        for (const [node, children] of this._externalNodes) {
-                            LinkNodeVisibility(node, children);
+                        for (const [node, asset] of this._externalAssets) {
+                            LinkNodeVisibility(node, asset.roots);
                         }
                     }
                     this._parent.onExtensionLoadedObservable.clear();
                     await this._extensionsOnReadyAsync();
+                    this._prepareExternalInteractivity(sceneNodes);
                     this._parent._setState(GLTFLoaderState.READY);
                     if (!this._skipStartAnimationStep) {
                         this._startAnimations();
@@ -3264,11 +3288,14 @@ export class GLTFLoader implements IGLTFLoader {
             childFileLoader.dispose();
             throw new Error(`${context}: External assets must use glTF 2.x`);
         }
-        if (childGltf.scene === undefined || !childGltf.scenes) {
+        const childScene = childGltf.scene === undefined || !childGltf.scenes ? undefined : ArrayItem.Get("/scene", childGltf.scenes, childGltf.scene);
+        const hasInteractivity = childGltf.extensionsUsed?.includes("KHR_interactivity") && childFileLoader.extensionOptions.KHR_interactivity?.enabled !== false;
+        if (!childScene && !hasInteractivity) {
             childFileLoader.dispose();
             return;
         }
         loader._isExternalAsset = true;
+        loader._pendingInteractivityGraphs = this._pendingInteractivityGraphs ??= new Set();
         loader._externalIdentity = identity;
         loader._externalAncestors = new Set(this._externalAncestors);
         loader._externalAncestors.add(identity);
@@ -3285,13 +3312,69 @@ export class GLTFLoader implements IGLTFLoader {
         const complete = childFileLoader.whenCompleteAsync();
         complete.catch(() => {});
         this._completePromises.push(complete);
-        const result = await loader.importMeshAsync(null, this._babylonScene, this._assetContainer, data, childRootUrl);
+        // A referenced asset can run a graph without instantiating any scene nodes.
+        const result = await loader.importMeshAsync(childScene ? null : [], this._babylonScene, this._assetContainer, data, childRootUrl);
         this._externalResults.push({ ...result, meshes: result.meshes.filter((mesh) => mesh !== parent) });
-        const childScene = ArrayItem.Get("/scene", childGltf.scenes, childGltf.scene);
-        this._externalNodes.set(
-            node,
-            (childScene.nodes ?? []).map((index) => ArrayItem.Get("/scene/nodes", childGltf.nodes, index))
-        );
+        this._externalAssets.set(node, {
+            roots: (childScene?.nodes ?? []).map((index) => ArrayItem.Get("/scene/nodes", childGltf.nodes, index)),
+            interactivity: loader._interactivityAsset,
+        });
+    }
+
+    /** @internal */
+    public _queueExternalInteractivity(graph: IInteractivityGraphStartup): boolean {
+        if (this._disposed) {
+            graph.dispose();
+            return true;
+        }
+        if (!this._pendingInteractivityGraphs) {
+            return false;
+        }
+        this._pendingInteractivityGraphs.add(graph);
+        this._interactivityAsset.graph = graph;
+        return true;
+    }
+
+    private _prepareExternalInteractivity(sceneNodes: readonly number[]): void {
+        const pending = this._pendingInteractivityGraphs;
+        if (!pending) {
+            return;
+        }
+        if (this._externalAssets.size > 0) {
+            const visit = (indices: readonly number[]) => {
+                for (const index of indices) {
+                    const node = ArrayItem.Get(`/nodes/${index}`, this._gltf.nodes, index);
+                    if (node.children) {
+                        visit(node.children);
+                    }
+                    const external = this._externalAssets.get(node);
+                    if (external) {
+                        this._interactivityAsset.children.push(external.interactivity);
+                    }
+                }
+            };
+            visit(sceneNodes);
+        }
+        if (this._isExternalAsset) {
+            return;
+        }
+
+        const start = (asset: IInteractivityAsset) => {
+            for (const child of asset.children) {
+                start(child);
+            }
+            asset.graph?.start();
+        };
+        const enableTicks = (asset: IInteractivityAsset) => {
+            asset.graph?.enableTicks();
+            for (const child of asset.children) {
+                enableTicks(child);
+            }
+        };
+        // Register frame observers in preorder, after all graphs have started in postorder.
+        start(this._interactivityAsset);
+        enableTicks(this._interactivityAsset);
+        pending.clear();
     }
 
     private static _GetResourceIdentity(url: string): string {

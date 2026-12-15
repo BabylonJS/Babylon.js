@@ -130,6 +130,64 @@ describe("glTF 2.1 external assets", () => {
         ]);
     });
 
+    it.each([
+        { cStarts: false, cHasDefaultScene: true },
+        { cStarts: true, cHasDefaultScene: true },
+        { cStarts: true, cHasDefaultScene: false },
+    ])("orders external Interactivity (C onStart: $cStarts, default scene: $cHasDefaultScene)", async ({ cStarts, cHasDefaultScene }) => {
+        function asset(name: string | null, nodes: { name?: string; children?: number[]; externalAsset?: number }[] = [{}], external: object[] = []) {
+            const events = name === "C" && !cStarts ? ["onTick"] : ["onStart", "onTick"];
+            return {
+                asset: { version: "2.1" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes,
+                externalAssets: external.map((_, file) => ({ file })),
+                files: external.map((child) => ({ mimeType: "model/gltf+json", uri: `data:model/gltf+json;base64,${btoa(JSON.stringify(child))}` })),
+                ...(name !== null && {
+                    extensionsUsed: ["KHR_interactivity"],
+                    extensions: {
+                        KHR_interactivity: {
+                            graphs: [
+                                {
+                                    declarations: [{ op: "debug/log" }, ...events.map((event) => ({ op: `event/${event}` }))],
+                                    nodes: events.flatMap((event, index) => [
+                                        { declaration: index + 1, flows: { out: { node: index * 2 + 1 } } },
+                                        { declaration: 0, configuration: { severity: { value: [0] }, message: { value: [`${event}:${name}`] } } },
+                                    ]),
+                                },
+                            ],
+                        },
+                    },
+                }),
+            };
+        }
+
+        const intermediary = asset(null, [{ externalAsset: 0 }], [asset("D")]);
+        const b = asset("B", [{ externalAsset: 0 }], [intermediary]);
+        const c = { ...asset("C", [{ name: "C-scene-node" }]), scene: cHasDefaultScene ? 0 : undefined };
+        const json = asset("A", [{ children: [1], externalAsset: 1 }, { externalAsset: 0 }], [b, c]);
+        scene.activeCamera = new FreeCamera("camera", Vector3.Zero(), scene);
+        const log = vi.spyOn(Logger, "Log").mockImplementation((message) => {
+            if (message === "onStart:B") {
+                scene.render(); // An application callback can render before the remaining starts run.
+            }
+        });
+        const trace = () => log.mock.calls.map(([message]) => message);
+        const loader = new GLTFFileLoader();
+        const complete = loader.whenCompleteAsync();
+        await loader.loadAsync(scene, { json }, "");
+        await complete;
+
+        expect(!!scene.getTransformNodeByName("C-scene-node")).toBe(cHasDefaultScene);
+        const starts = cStarts ? ["onStart:D", "onStart:B", "onStart:C", "onStart:A"] : ["onStart:D", "onStart:B", "onStart:A"];
+        expect(trace()).toEqual(starts);
+        scene.render();
+        scene.render();
+        const ticks = ["onTick:A", "onTick:B", "onTick:D", "onTick:C"];
+        expect(trace()).toEqual([...starts, ...ticks, ...ticks]);
+    });
+
     it("attaches external assets to nodes that also reference meshes", async () => {
         const inner = { asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ name: "inner" }] };
         const data = {

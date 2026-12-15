@@ -69,6 +69,7 @@ export class FlowGraphSceneEventCoordinator {
     private static readonly _COMMAND_OR_CTRL_CODES: ReadonlySet<string> = _IsMacPlatform ? new Set(["MetaLeft", "MetaRight"]) : new Set(["ControlLeft", "ControlRight"]);
 
     private _startingTime: number = 0;
+    private _disposed = false;
 
     constructor(scene: Scene) {
         this._scene = scene;
@@ -86,17 +87,7 @@ export class FlowGraphSceneEventCoordinator {
         this._sceneDisposeObserver = this._scene.onDisposeObservable.add(() => {
             this.onEventTriggeredObservable.notifyObservers({ type: FlowGraphEventType.SceneDispose });
         });
-        this._sceneOnBeforeRenderObserver = this._scene.onBeforeRenderObservable.add(() => {
-            const deltaTime = this._scene.getEngine().getDeltaTime() / 1000; // set in seconds
-            this.onEventTriggeredObservable.notifyObservers({
-                type: FlowGraphEventType.SceneBeforeRender,
-                payload: {
-                    timeSinceStart: this._startingTime,
-                    deltaTime,
-                },
-            });
-            this._startingTime += deltaTime;
-        });
+        this._setSceneTickEnabled(true);
 
         this._meshPickedObserver = this._scene.onPointerObservable.add((pointerInfo) => {
             this.onEventTriggeredObservable.notifyObservers({ type: FlowGraphEventType.MeshPick, payload: pointerInfo });
@@ -171,10 +162,31 @@ export class FlowGraphSceneEventCoordinator {
         }
     }
 
+    /** @internal */
+    public _setSceneTickEnabled(enabled: boolean): void {
+        if (!enabled) {
+            this._sceneOnBeforeRenderObserver?.remove();
+            this._sceneOnBeforeRenderObserver = null;
+        } else if (!this._disposed && !this._sceneOnBeforeRenderObserver) {
+            this._sceneOnBeforeRenderObserver = this._scene.onBeforeRenderObservable.add(() => {
+                const deltaTime = this._scene.getEngine().getDeltaTime() / 1000;
+                this.onEventTriggeredObservable.notifyObservers({
+                    type: FlowGraphEventType.SceneBeforeRender,
+                    payload: {
+                        timeSinceStart: this._startingTime,
+                        deltaTime,
+                    },
+                });
+                this._startingTime += deltaTime;
+            });
+        }
+    }
+
     public dispose() {
+        this._disposed = true;
         this._sceneDisposeObserver?.remove();
         this._sceneReadyObserver?.remove();
-        this._sceneOnBeforeRenderObserver?.remove();
+        this._setSceneTickEnabled(false);
         this._meshPickedObserver?.remove();
         this._meshUnderPointerObserver?.remove();
         this._pointerDownObserver?.remove();
