@@ -13,6 +13,11 @@ import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture
 import { MorphTargetManager } from "core/Morph/morphTargetManager";
 import { MorphTarget } from "core/Morph/morphTarget";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { ParticleSystem } from "core/Particles/particleSystem";
+// the particle system loads its shaders on creation: load them with the test
+import "core/Shaders/particles.vertex";
+import "core/Shaders/particles.fragment";
+import { Layer } from "core/Layers/layer";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -264,7 +269,7 @@ describe("Babylon AssetContainer", () => {
             return { container, multi, subMaterials: multi.subMaterials.slice(), disposeSpies };
         }
 
-        it("disposes the cloned materials, textures and morph target managers but not the container ones", () => {
+        it("disposes the cloned materials, textures and morph target managers but not the container ones, when asked to", () => {
             const { container, multi, subMaterials, disposeSpies } = createContainer();
             expect(scene.materials.length).toBe(0);
             expect(scene.textures.length).toBe(0);
@@ -281,7 +286,7 @@ describe("Babylon AssetContainer", () => {
                 expect(scene.multiMaterials[0].subMaterials.every((subMaterial) => scene.materials.includes(subMaterial!))).toBe(true);
                 expect(multi.subMaterials.every((subMaterial, index) => subMaterial === subMaterials[index])).toBe(true);
 
-                entries.dispose();
+                entries.dispose(true);
 
                 expect(scene.materials.length).toBe(0);
                 expect(scene.multiMaterials.length).toBe(0);
@@ -303,7 +308,7 @@ describe("Babylon AssetContainer", () => {
             const used = survivorMeshes.map((mesh) => [mesh.material, mesh.morphTargetManager]);
             const textureCount = scene.textures.length;
 
-            entries.dispose();
+            entries.dispose(true);
 
             expect(survivorMeshes.map((mesh) => [mesh.material, mesh.morphTargetManager])).toEqual(used);
             expect(survivorMeshes.every((mesh) => [...scene.materials, ...scene.multiMaterials].includes(mesh.material!))).toBe(true);
@@ -315,8 +320,29 @@ describe("Babylon AssetContainer", () => {
             // once the survivor is gone, the entries of another instantiation release everything they cloned
             survivor.dispose(false, true);
             const others = container.instantiateModelsToScene(undefined, true);
-            others.dispose();
+            others.dispose(true);
             expect(scene.multiMaterials.length).toBe(0);
+        });
+
+        it("keeps the cloned materials and textures by default, which other objects of the scene can use", () => {
+            const { container } = createContainer();
+            const entries = container.instantiateModelsToScene(undefined, true);
+            const [texture] = scene.textures;
+            const [material] = scene.materials;
+            scene.environmentTexture = texture;
+            new ParticleSystem("particles", 1, scene).particleTexture = texture;
+            new Layer("layer", null, scene).texture = texture as Texture;
+            scene.defaultMaterial = material;
+            const textures = scene.textures.slice();
+            const materials = scene.materials.slice();
+
+            entries.dispose();
+
+            expect(scene.textures).toEqual(textures);
+            expect(scene.materials).toEqual(materials);
+            expect(scene.multiMaterials.length).toBe(1);
+            // no mesh uses the morph target manager cloned for the entries anymore
+            expect(scene.morphTargetManagers.length).toBe(0);
         });
 
         it("does not dispose the shared materials and textures when materials are not cloned", () => {

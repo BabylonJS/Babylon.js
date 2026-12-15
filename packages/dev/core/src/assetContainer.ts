@@ -224,8 +224,7 @@ export class InstantiatedEntries {
     public animationGroups: AnimationGroup[] = [];
 
     /**
-     * The materials (multi materials first), textures and morph target managers cloned for these entries, disposed with them unless
-     * a node of the scene still uses them (Mesh.clone shares the material and the morph target manager of its source)
+     * The materials (multi materials first), textures and morph target managers cloned for these entries (see dispose)
      * @internal
      */
     public _clonedMaterials: Material[] = [];
@@ -237,9 +236,12 @@ export class InstantiatedEntries {
     public _scene: Nullable<Scene> = null;
 
     /**
-     * Disposes the instantiated entries from the scene
+     * Disposes the instantiated entries from the scene, and the morph target managers cloned for them that no mesh uses anymore
+     * @param disposeClonedMaterialsAndTextures true to also dispose the materials and textures cloned for them (instantiateModelsToScene
+     * with cloneMaterials) that no mesh uses anymore: only when nothing else uses them, like a particle system, a layer, or the
+     * environment texture or default material of the scene (default: false)
      */
-    public dispose() {
+    public dispose(disposeClonedMaterialsAndTextures = false) {
         const rootNodes = this.rootNodes;
         for (const rootNode of rootNodes) {
             rootNode.dispose();
@@ -259,7 +261,7 @@ export class InstantiatedEntries {
         animationGroups.length = 0;
 
         const scene = this._scene;
-        if (scene) {
+        if (scene && disposeClonedMaterialsAndTextures) {
             for (const material of this._clonedMaterials) {
                 if (!material.getBindedMeshes().length && !scene.multiMaterials.some((multi) => multi.subMaterials.includes(material))) {
                     material.dispose();
@@ -270,6 +272,9 @@ export class InstantiatedEntries {
                     texture.dispose();
                 }
             }
+        }
+        if (scene) {
+            // Mesh.clone shares the morph target manager of its source
             for (const manager of this._clonedMorphTargetManagers) {
                 if (!scene.meshes.some((mesh) => mesh.morphTargetManager === manager)) {
                     manager.dispose();
