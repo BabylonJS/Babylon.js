@@ -3,6 +3,7 @@ import {
     PrepareUniformsAndSamplersForLight,
     PrepareDefinesForBones,
     PrepareDefinesForLights,
+    PrepareDefinesForOIT,
     GetSupportedSimultaneousLights,
     BindLights,
     AreLightsTexturesReady,
@@ -12,7 +13,7 @@ import {
 import { Logger } from "core/Misc/logger";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { type Scene } from "core/scene";
-import { type MaterialDefines } from "core/Materials/materialDefines";
+import { MaterialDefines } from "core/Materials/materialDefines";
 
 describe("PrepareUniformsAndSamplersForLight", () => {
     it("keeps clustered light tile masks as textures by default", () => {
@@ -340,6 +341,39 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         defines._areTexturesDirty = true;
         PrepareDefinesForLights(scene, mesh, defines, true, 10, false, material);
         expect(defines["LIGHTCOUNT"]).toBe(8);
+    });
+
+    it("recalculates the light budget when only OIT toggles", () => {
+        const scene = makeScene(undefined, false, 2);
+        scene.useOrderIndependentTransparency = true;
+        const mesh = makeMesh(1, (defines) => {
+            defines.IESLIGHTTEXTURE0 = true;
+        });
+        const defines = new MaterialDefines();
+
+        for (const needsAlphaBlending of [false, true, false]) {
+            PrepareDefinesForOIT(scene, defines, needsAlphaBlending);
+            PrepareDefinesForLights(scene, mesh, defines, true, 1);
+            expect(defines["LIGHTCOUNT"]).toBe(needsAlphaBlending ? 0 : 1);
+            defines.markAsProcessed();
+        }
+    });
+
+    it("keeps the accepted clustered container's layout when rejecting a second container", () => {
+        const scene = makeScene(undefined, false, 2);
+        const mesh = makeMesh(2, (defines, lightIndex) => {
+            defines["CLUSTLIGHT" + lightIndex] = true;
+            defines.CLUSTLIGHT_BATCH = lightIndex ? 8 : 4;
+            defines.CLUSTLIGHT_SLICES = lightIndex ? 16 : 8;
+        });
+        const defines = makeDefines();
+
+        PrepareDefinesForLights(scene, mesh, defines, true, 2);
+
+        expect(defines["LIGHTCOUNT"]).toBe(1);
+        expect(defines.CLUSTLIGHT1).toBe(false);
+        expect(defines.CLUSTLIGHT_BATCH).toBe(4);
+        expect(defines.CLUSTLIGHT_SLICES).toBe(8);
     });
 
     it("counts multiple per-light samplers and does not limit lights without sampler demand", () => {

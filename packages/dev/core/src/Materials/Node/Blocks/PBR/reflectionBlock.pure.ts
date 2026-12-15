@@ -227,6 +227,18 @@ export class ReflectionBlock extends ReflectionTextureBaseBlock {
     }
 
     /**
+     * Reserves the reflection samplers before any block prepares its lights.
+     * @param defines the material defines to update
+     */
+    public override initializeDefines(defines: NodeMaterialDefines): void {
+        const texture = this._getTexture();
+        if (texture?.getTextureMatrix) {
+            // This block reuses the same sampler at every LOD, and getActiveTextures already counts its explicit texture.
+            defines._nodeReflectionSamplers = this.texture ? 0 : 1;
+        }
+    }
+
+    /**
      * Prepare the list of defines
      * @param defines - the list of defines to update
      */

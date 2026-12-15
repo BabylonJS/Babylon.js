@@ -106,6 +106,9 @@ class NodeMaterialDefinesBase extends UVDefinesMixin(MaterialDefines) {}
 
 /** @internal */
 export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMaterialDefinesBase) {
+    /** @internal Reflection samplers not already represented by the block's explicit texture. */
+    public _nodeReflectionSamplers: number | undefined;
+
     /** Normal */
     public NORMAL = false;
     /** Tangent */
@@ -1668,6 +1671,7 @@ export class NodeMaterial extends NodeMaterialBase {
         }
 
         // Shared defines
+        defines._nodeReflectionSamplers = undefined;
         for (const b of this._sharedData.blocksWithDefines) {
             b.initializeDefines(defines);
         }

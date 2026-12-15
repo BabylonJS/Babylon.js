@@ -425,7 +425,7 @@ export class PrePassRenderer {
                 this._onTextureRender(prePassRenderTarget, this._plan);
             }
         } else if (camera) {
-            this._engine.currentRenderPassId = this._scene._getCameraRenderPassId(camera);
+            this._engine.currentRenderPassId = this._scene._getColorRenderPassId ? this._scene._getColorRenderPassId(camera) : this._scene._getCameraRenderPassId(camera);
             // (the target is selected for the up to date state of the prepass)
             if (this._isDirty) {
                 this._update();
@@ -923,7 +923,7 @@ export class PrePassRenderer {
             !camera.isRigCamera &&
             !camera._multiviewTexture &&
             this._scene.getFrameId() === this._lastCameraFrame &&
-            (GetCameraOutput(camera)?.uniqueId ?? -1) === this._lastCameraOutputId
+            (GetCameraOutput(this._scene, camera)?.uniqueId ?? -1) === this._lastCameraOutputId
         ) {
             // This camera overlays its image on the one the previous camera drew to the same output in this frame, whose color _beforeDraw
             // does not clear: it renders through the same target, whatever changed since (a texture first rendered between the two cameras)

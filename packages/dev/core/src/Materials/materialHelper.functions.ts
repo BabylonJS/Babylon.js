@@ -521,13 +521,18 @@ const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<string>>();
 
 function GetSharedSamplerCount(scene: Scene, material: Material | undefined, defines: any): number {
     const activeTextures = material?.getActiveTextures() ?? [];
-    let samplerCount = activeTextures.length;
+    let samplerCount = activeTextures.length + (defines._lightBudgetExtraSamplers ?? 0);
 
+    const nodeReflectionSamplers = defines._nodeReflectionSamplers;
+    if (nodeReflectionSamplers !== undefined) {
+        samplerCount += nodeReflectionSamplers;
+    }
     if (defines["REFLECTION"]) {
-        const reflectionTexture = (material as (Material & { reflectionTexture?: Nullable<BaseTexture> }) | undefined)?.reflectionTexture ?? scene.environmentTexture;
-        const reflectionSamplers = defines["LODBASEDMICROSFURACE"] === undefined || defines["LODBASEDMICROSFURACE"] ? 1 : 3;
-        samplerCount += reflectionSamplers - (reflectionTexture && activeTextures.includes(reflectionTexture) ? 1 : 0);
-
+        if (nodeReflectionSamplers === undefined) {
+            const reflectionTexture = (material as (Material & { reflectionTexture?: Nullable<BaseTexture> }) | undefined)?.reflectionTexture ?? scene.environmentTexture;
+            const reflectionSamplers = defines["LODBASEDMICROSFURACE"] === undefined || defines["LODBASEDMICROSFURACE"] ? 1 : 3;
+            samplerCount += reflectionSamplers - (reflectionTexture && activeTextures.includes(reflectionTexture) ? 1 : 0);
+        }
         if (defines["USEIRRADIANCEMAP"]) {
             samplerCount++;
         }
@@ -535,7 +540,6 @@ function GetSharedSamplerCount(scene: Scene, material: Material | undefined, def
             samplerCount++;
         }
     }
-
     if (defines["ENVIRONMENTBRDF"]) {
         samplerCount++;
     }
@@ -952,6 +956,10 @@ export function PrepareDefinesForLights(
     const effectiveMaterial = material ?? mesh.material ?? undefined;
     const fragmentSamplerUnitsLimit = typeof maxTexturesImageUnits === "number" ? maxTexturesImageUnits : Number.POSITIVE_INFINITY;
     defines["AREALIGHTUSED"] = false;
+    if (defines["CLUSTLIGHT_BATCH"] !== undefined) {
+        defines["CLUSTLIGHT_BATCH"] = 0;
+        defines["CLUSTLIGHT_SLICES"] = 0;
+    }
     const sharedSamplerUnits = GetSharedSamplerCount(scene, effectiveMaterial, defines);
     const fragmentSamplerUnitsAvailable = fragmentSamplerUnitsLimit - sharedSamplerUnits;
 
@@ -975,12 +983,16 @@ export function PrepareDefinesForLights(
             }
 
             Object.assign(candidateState, state);
+            const clusteredBatch = defines["CLUSTLIGHT_BATCH"] ?? 0;
+            const clusteredSlices = defines["CLUSTLIGHT_SLICES"] ?? 0;
             PrepareDefinesForLight(scene, mesh, light, lightIndex, defines, specularSupported, candidateState);
             const lightSamplerCount = GetLightSamplerCount(defines, lightIndex, engine.isWebGPU) + (!areaLightsUsed && defines["AREALIGHTUSED"] ? 2 : 0);
             const candidateSamplerUnits = lightSamplerUnitsUsed + lightSamplerCount;
             // A light without sampler demand cannot make the material's sampler usage worse.
             if (candidateSamplerUnits > 0 && candidateSamplerUnits > fragmentSamplerUnitsAvailable) {
                 defines["AREALIGHTUSED"] = areaLightsUsed;
+                defines["CLUSTLIGHT_BATCH"] = clusteredBatch;
+                defines["CLUSTLIGHT_SLICES"] = clusteredSlices;
                 state.needRebuild = candidateState.needRebuild;
                 fragmentSamplerUnitsNeeded = candidateSamplerUnits;
                 break;
@@ -1736,7 +1748,9 @@ export function PrepareDefinesForOIT(scene: Scene, defines: any, needAlphaBlendi
     defines.ORDER_INDEPENDENT_TRANSPARENCY = scene.useOrderIndependentTransparency && needAlphaBlending;
     defines.ORDER_INDEPENDENT_TRANSPARENCY_16BITS = !scene.getEngine().getCaps().textureFloatLinearFiltering;
 
-    if (previousDefine !== defines.ORDER_INDEPENDENT_TRANSPARENCY || previousDefine16Bits !== defines.ORDER_INDEPENDENT_TRANSPARENCY_16BITS) {
+    if (previousDefine !== defines.ORDER_INDEPENDENT_TRANSPARENCY) {
+        defines.markAsLightDirty();
+    } else if (previousDefine16Bits !== defines.ORDER_INDEPENDENT_TRANSPARENCY_16BITS) {
         defines.markAsUnprocessed();
     }
 }

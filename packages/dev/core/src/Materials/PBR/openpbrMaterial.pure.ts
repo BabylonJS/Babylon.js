@@ -258,6 +258,9 @@ class OpenPBRMaterialDefinesWithEnvLighting extends EnvironmentLightingDefinesMi
  * @internal
  */
 export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRMaterialDefinesWithEnvLighting) {
+    /** @internal Samplers that are not exposed by getActiveTextures. */
+    public _lightBudgetExtraSamplers = 0;
+
     public NUM_SAMPLES = "0";
     public REALTIME_FILTERING = false;
     public IBL_CDF_FILTERING = false;
@@ -519,6 +522,10 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
         this.ALPHATESTVALUE = "0.5";
         this.NORMALXYSCALE = true;
     }
+}
+
+function UsesBlueNoiseSampler(defines: OpenPBRMaterialDefines): boolean {
+    return defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING;
 }
 
 class OpenPBRMaterialBase extends ImageProcessingMixin(PushMaterial) {}
@@ -2951,7 +2958,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
                 }
 
-                if (defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
+                if (UsesBlueNoiseSampler(defines)) {
                     ubo.setTexture("blueNoiseSampler", OpenPBRMaterial._noiseTextures[this.getScene().uniqueId]);
                 }
 
@@ -3326,7 +3333,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             samplers.push("backgroundRefractionSampler");
         }
 
-        if (defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
+        if (UsesBlueNoiseSampler(defines)) {
             samplers.push("blueNoiseSampler");
         }
 
@@ -3521,12 +3528,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     defines.ENVIRONMENTBRDF_RGBD = false;
                 }
 
-                if (this._environmentFuzzBRDFTexture) {
-                    defines.FUZZENVIRONMENTBRDF = true;
-                } else {
-                    defines.FUZZENVIRONMENTBRDF = false;
-                }
-
                 if (this.hasTransparency) {
                     defines.REFRACTED_BACKGROUND = !!this._backgroundRefractionTexture && MaterialFlags.RefractionTextureEnabled;
                     defines.REFRACTION_HIGH_QUALITY_BLUR = this._refractionHighQualityBlur;
@@ -3666,9 +3667,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.FUZZ_IBL_SAMPLES = this.fuzzSampleNumber;
         } else {
             this._environmentFuzzBRDFTexture = null;
-            defines.FUZZENVIRONMENTBRDF = false;
             defines.FUZZ_IBL_SAMPLES = 0;
         }
+        defines.FUZZENVIRONMENTBRDF = scene.texturesEnabled && !!this._environmentFuzzBRDFTexture;
 
         // Misc.
         if (defines._areMiscDirty) {
@@ -3702,6 +3703,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
+        const extraSamplers = Number(defines.FUZZENVIRONMENTBRDF) + Number(UsesBlueNoiseSampler(defines));
+        if (defines._lightBudgetExtraSamplers !== extraSamplers) {
+            defines._lightBudgetExtraSamplers = extraSamplers;
+            defines.markAsLightDirty();
+        }
         PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
         defines._needNormals = true;
 
