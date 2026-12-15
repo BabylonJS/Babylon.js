@@ -31,7 +31,14 @@ describe("MCP registry metadata validation", () => {
         const entries = cloneEntries(await discoverStandaloneMcpPackages());
         entries[0].serverJson.description = "";
 
-        await expect(validateMcpRegistryEntries(entries)).rejects.toThrow("does not match");
+        await expect(validateMcpRegistryEntries(entries)).rejects.toThrow("/description must NOT have fewer than 1 characters");
+    });
+
+    it("includes the nested property path in schema errors", async () => {
+        const entries = cloneEntries(await discoverStandaloneMcpPackages());
+        entries[0].serverJson.icons = [{ src: "not-a-uri" }];
+
+        await expect(validateMcpRegistryEntries(entries)).rejects.toThrow('/icons/0/src must match format "uri"');
     });
 
     it.each([

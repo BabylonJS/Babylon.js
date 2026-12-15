@@ -1,0 +1,24 @@
+{
+    "formatVersion": 3,
+    "executionContract": 1,
+    "runtime": "esm-module",
+    "language": "JS",
+    "entry": "index.js",
+    "files": {
+        "index.js": "import { clearEngine, createGLEngine, disposeGLEngine } from \"@babylonjs/lite-gl\";\n\nexport default function run({ canvas }) {\n    const engine = createGLEngine(canvas, { preserveDrawingBuffer: true });\n    clearEngine(engine, { color: { r: 0.25, g: 0.5, b: 0.75 } });\n    return () => disposeGLEngine(engine);\n}\n"
+    },
+    "backend": "auto",
+    "framework": { "channel": "preview" },
+    "imports": {},
+    "resolution": {
+        "policyVersion": 3,
+        "dependencies": {
+            "@babylonjs/lite-gl": {
+                "specifier": "@babylonjs/lite-gl",
+                "version": "1.26.0",
+                "url": "https://esm.sh/@babylonjs/lite-gl@1.26.0",
+                "immutable": true
+            }
+        }
+    }
+}

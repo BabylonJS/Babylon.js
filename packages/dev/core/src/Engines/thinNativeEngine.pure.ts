@@ -5186,6 +5186,12 @@ export class ThinNativeEngine extends ThinEngine {
         this._applyBoundViewport(forceFullscreenViewport);
     }
 
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(_rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        // NativeEngine does not mirror _currentSubTarget or pixel-space _viewportCached across every bind path.
+        return false;
+    }
+
     // Re-apply the engine's cached viewport onto the newly bound framebuffer (WebGL/WebGPU behaviour).
     // forceFullscreenViewport paints 0..1 without clobbering _cachedViewport, matching ThinEngine's
     // use of _viewport() for the fullscreen path.

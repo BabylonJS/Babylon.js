@@ -6,6 +6,7 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
 import { LoadAssetContainerAsync } from "core/Loading/sceneLoader";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh.pure";
+import { SPLATFileLoader } from "loaders/SPLAT/splatFileLoader.pure";
 import { _ConvertSpzRubToLuf, KHR_gaussian_splatting_compression_spz } from "loaders/glTF/2.0/Extensions/KHR_gaussian_splatting_compression_spz.pure";
 import "loaders/glTF/2.0/glTFLoader";
 import "loaders/glTF/2.0/Extensions/KHR_gaussian_splatting";
@@ -51,9 +52,10 @@ function EvaluateShBasis(x: number, y: number, z: number): number[] {
 /**
  * Builds a gzipped SPZ version 2 file containing a single splat.
  * @param shDegree spherical harmonics degree
+ * @param omitLastByte whether to omit the final byte of the splat
  * @returns the SPZ bytes
  */
-function BuildSpz(shDegree: number): Uint8Array {
+function BuildSpz(shDegree: number, omitLastByte = false): Uint8Array {
     const shByteCount = ((shDegree + 1) * (shDegree + 1) - 1) * 3;
     const raw = new Uint8Array(16 + 9 + 1 + 3 + 3 + 3 + shByteCount);
     const header = new DataView(raw.buffer);
@@ -63,7 +65,7 @@ function BuildSpz(shDegree: number): Uint8Array {
     raw[12] = shDegree;
     raw[13] = 12;
     raw.fill(128, 25);
-    return gzipSync(raw);
+    return gzipSync(omitLastByte ? raw.subarray(0, -1) : raw);
 }
 
 /**
@@ -173,6 +175,19 @@ describe("KHR_gaussian_splatting_compression_spz", () => {
             engine.dispose();
             (globalThis as any).Worker = originalWorker;
             URL.createObjectURL = originalCreateObjectURL;
+        });
+
+        it("rejects a splat count that does not fit including spherical harmonics", async () => {
+            const spz = BuildSpz(1, true);
+            const message = "SPZ splat count is 1, but only 0 fit in the decompressed data.";
+            await expect(
+                LoadAssetContainerAsync(`data:${BuildGltf(spz)}`, scene, {
+                    pluginExtension: ".gltf",
+                    pluginOptions: { gltf: { extensionOptions: { KHR_gaussian_splatting_compression_spz_2: { spzLibraryUrl: undefined } } } },
+                })
+            ).rejects.toThrow(message);
+            const loader = new SPLATFileLoader({ spzLibraryUrl: undefined });
+            await expect(loader.importMeshAsync(null, scene, new Uint8Array(spz).buffer, "")).rejects.toThrow(message);
         });
 
         it("keeps the generated mesh, material and textures in the container", async () => {
