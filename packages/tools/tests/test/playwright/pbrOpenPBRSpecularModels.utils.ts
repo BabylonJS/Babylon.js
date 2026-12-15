@@ -78,7 +78,7 @@ async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Prom
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
-    await skipOnPublishedBuildsUpToAsync(page, "9.39.0");
+    await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
     await page.evaluate(evaluateInitEngine, { engineName });
     // The tests read linear values that exceed 1 from a float render target. A device can sample float textures without
