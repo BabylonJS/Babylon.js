@@ -91,6 +91,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     private _sessionMode: XRSessionMode;
     private _onEngineDisposedObserver: Nullable<Observer<AbstractEngine>>;
     private _sessionCleanup: Nullable<() => void> = null;
+    private _sessionId = 0;
     private _referenceSpaceInitialized = false;
     private readonly _mandatorySessionEndedObservers = new WeakSet<Observer<any>>();
     /**
@@ -350,16 +351,22 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     public async exitXRAsync() {
         if (this.session && this.inXRSession) {
+            const session = this.session;
+            const sessionCleanup = this._sessionCleanup;
             try {
-                await this.session.end();
+                await session.end();
             } catch {
                 Logger.Warn("Could not end XR session.");
-                this._sessionEndConfirmed = false;
+                if (this.session === session && this._sessionCleanup === sessionCleanup) {
+                    this._sessionEndConfirmed = false;
+                }
             }
-            try {
-                this._sessionCleanup?.();
-            } catch {
-                Logger.Warn("Could not fully clean up XR state after the session ended.");
+            if (sessionCleanup && this._sessionCleanup === sessionCleanup) {
+                try {
+                    sessionCleanup();
+                } catch {
+                    Logger.Warn("Could not fully clean up XR state after the session ended.");
+                }
             }
         }
     }
@@ -562,6 +569,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             throw error;
         }
 
+        this._sessionId++;
         this.session = session;
         this._layerRequests = null;
         this._pendingBaseLayer = null;
@@ -728,29 +736,53 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns a promise that will resolve once the reference space has been set
      */
     public async setReferenceSpaceTypeAsync(referenceSpaceType: XRReferenceSpaceType = "local-floor"): Promise<XRReferenceSpace> {
+        const originatingSession = this.session;
+        const originatingSessionId = this._sessionId;
+        const ensureOriginatingSessionActive = () => {
+            if (!originatingSession || !this.inXRSession || this.session !== originatingSession || this._sessionId !== originatingSessionId) {
+                throw new Error("XR session ended before reference space initialization completed.");
+            }
+        };
+        ensureOriginatingSessionActive();
+
         let referenceSpace: XRReferenceSpace;
         let viewerReferenceSpace: Nullable<XRReferenceSpace> = null;
         try {
-            referenceSpace = await this.session.requestReferenceSpace(referenceSpaceType);
+            referenceSpace = await originatingSession.requestReferenceSpace(referenceSpaceType);
         } catch (rejectionReason) {
+            ensureOriginatingSessionActive();
             Logger.Error("XR.requestReferenceSpace failed for the following reason: ");
             Logger.Error(rejectionReason);
             Logger.Log('Defaulting to universally-supported "viewer" reference space type.');
 
             try {
-                viewerReferenceSpace = (await this.session.requestReferenceSpace("viewer")) as XRReferenceSpace;
+                viewerReferenceSpace = (await originatingSession.requestReferenceSpace("viewer")) as XRReferenceSpace;
+                ensureOriginatingSessionActive();
                 const heightCompensation = new XRRigidTransform({ x: 0, y: -this.defaultHeightCompensation, z: 0 });
                 referenceSpace = viewerReferenceSpace.getOffsetReferenceSpace(heightCompensation);
             } catch (rejectionReason) {
+                ensureOriginatingSessionActive();
                 Logger.Error(rejectionReason);
                 // eslint-disable-next-line no-throw-literal
                 throw 'XR initialization failed: required "viewer" reference space type not supported.';
             }
         }
+        ensureOriginatingSessionActive();
         // create viewer reference space before setting the first reference space
-        this.viewerReferenceSpace = viewerReferenceSpace ?? ((await this.session.requestReferenceSpace("viewer")) as XRReferenceSpace);
+        let resolvedViewerReferenceSpace = viewerReferenceSpace;
+        if (!resolvedViewerReferenceSpace) {
+            try {
+                resolvedViewerReferenceSpace = (await originatingSession.requestReferenceSpace("viewer")) as XRReferenceSpace;
+            } catch (rejectionReason) {
+                ensureOriginatingSessionActive();
+                throw rejectionReason;
+            }
+            ensureOriginatingSessionActive();
+        }
+        this.viewerReferenceSpace = resolvedViewerReferenceSpace;
         // initialize the base and offset (currently the same)
         this.referenceSpace = this.baseReferenceSpace = referenceSpace;
+        ensureOriginatingSessionActive();
         this.onXRReferenceSpaceInitialized.notifyObservers(referenceSpace);
         return this.referenceSpace;
     }

@@ -554,15 +554,18 @@ describe("WebXRExperienceHelper", () => {
             expect(sessionEndSpies[0]).not.toHaveBeenCalled();
             expect(helper.sessionManager.inXRSession).toBe(true);
             expect(helper.sessionManager.session).toBe(activeSession);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
 
             // Overlapping entry while already in XR also rejects without touching the live session.
             await expect(helper.enterXRAsync("immersive-vr", "local-floor", {} as any)).rejects.toThrow("Already in an XR session");
             expect(sessionEndSpies[0]).not.toHaveBeenCalled();
             expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
 
             // Ending the external session lets a subsequent normal helper entry succeed cleanly.
             endHandlers[0]();
             expect(helper.sessionManager.inXRSession).toBe(false);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
             await expect(helper.enterXRAsync("immersive-vr", "local-floor", {} as any)).resolves.toBe(helper.sessionManager);
             helper.sessionManager.onXRFrameObservable.notifyObservers({ session: helper.sessionManager.session, getViewerPose: vi.fn(() => null) } as unknown as XRFrame);
             expect(helper.state).toBe(WebXRState.IN_XR);
@@ -907,7 +910,7 @@ describe("WebXRExperienceHelper", () => {
             const endHandlers: Array<() => void> = [];
             const sessionEndSpies: Array<ReturnType<typeof vi.fn>> = [];
             vi.mocked(helper.sessionManager.initializeSessionAsync).mockRestore();
-            const originalInitializeSessionAsync = helper.sessionManager.initializeSessionAsync.bind(helper.sessionManager);
+            const originalInitializeSessionAsync = helper.sessionManager.initializeSessionAsync;
             vi.spyOn(helper.sessionManager, "runXRRenderLoop").mockImplementation(() => {});
             vi.spyOn(helper.sessionManager, "setReferenceSpaceTypeAsync").mockResolvedValue({} as XRReferenceSpace);
             vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
@@ -953,27 +956,31 @@ describe("WebXRExperienceHelper", () => {
             await wrapperStarted;
 
             // An independent session starts directly on sessionManager while the wrapper is still pending.
-            const independentSession = await originalInitializeSessionAsync("immersive-vr", {});
+            const independentSession = await originalInitializeSessionAsync.call(helper.sessionManager, "immersive-vr", {});
             expect(helper.sessionManager.inXRSession).toBe(true);
             expect(helper.sessionManager.session).toBe(independentSession);
 
-            // Rejecting the wrapper must not infer ownership of or tear down the independent session.
+            // Rejecting the wrapper must not infer ownership of or tear down the independent session,
+            // and must restore the helper's own state to NOT_IN_XR.
             const wrapperError = new Error("wrapper failed before acquiring session");
             rejectWrapper(wrapperError);
             await expect(wrappedAttempt).rejects.toBe(wrapperError);
             expect(sessionEndSpies[0]).not.toHaveBeenCalled();
             expect(helper.sessionManager.inXRSession).toBe(true);
             expect(helper.sessionManager.session).toBe(independentSession);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
 
             // While the independent session remains active, new helper entries reject without disturbing it.
             await expect(helper.enterXRAsync("immersive-vr", "local-floor", {} as any)).rejects.toThrow("Already in an XR session");
             expect(sessionEndSpies[0]).not.toHaveBeenCalled();
             expect(helper.sessionManager.inXRSession).toBe(true);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
 
             // Ending the independent session and restoring stock initialization allows a clean subsequent entry.
             wrapperSpy.mockRestore();
             endHandlers[0]();
             expect(helper.sessionManager.inXRSession).toBe(false);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
 
             await expect(helper.enterXRAsync("immersive-vr", "local-floor", {} as any)).resolves.toBe(helper.sessionManager);
             helper.sessionManager.onXRFrameObservable.notifyObservers({ session: helper.sessionManager.session, getViewerPose: vi.fn(() => null) } as unknown as XRFrame);
@@ -1213,6 +1220,299 @@ describe("WebXRExperienceHelper", () => {
             expect(helper.sessionManager.inXRSession).toBe(false);
             expect(helper.state).toBe(WebXRState.NOT_IN_XR);
             expect(scene.activeCamera).toBe(nonVRCamera);
+        });
+    });
+
+    describe("reference space initialization across retries", () => {
+        const originalRigidTransform = (globalThis as any).XRRigidTransform;
+
+        beforeEach(() => {
+            vi.spyOn(helper.sessionManager, "runXRRenderLoop").mockImplementation(() => {});
+            vi.spyOn(helper.sessionManager, "updateRenderState").mockImplementation(() => {});
+            vi.spyOn(helper as any, "_nonXRToXRCamera").mockImplementation(() => {});
+            (globalThis as any).XRRigidTransform = class {
+                constructor(public position: DOMPointInit = {}) {}
+            };
+        });
+
+        afterEach(() => {
+            (globalThis as any).XRRigidTransform = originalRigidTransform;
+        });
+
+        it("does not request a secondary viewer space or overwrite a retried session's reference spaces when a prior deferred requestReferenceSpace resolves late", async () => {
+            const endHandlers: Array<() => void> = [];
+            let markSession1RefSpaceStarted!: () => void;
+            const session1RefSpaceStarted = new Promise<void>((resolve) => {
+                markSession1RefSpaceStarted = resolve;
+            });
+            let resolveSession1LocalFloor!: (space: XRReferenceSpace) => void;
+
+            const space1 = { id: "space-1" } as unknown as XRReferenceSpace;
+            const viewer1 = { id: "viewer-1", getOffsetReferenceSpace: vi.fn(() => ({ id: "offset-1" })) } as unknown as XRReferenceSpace;
+            const space2 = { id: "space-2" } as unknown as XRReferenceSpace;
+            const viewer2 = { id: "viewer-2", getOffsetReferenceSpace: vi.fn(() => ({ id: "offset-2" })) } as unknown as XRReferenceSpace;
+
+            const session1RequestReferenceSpace = vi.fn((type: XRReferenceSpaceType) => {
+                if (type === "local-floor") {
+                    markSession1RefSpaceStarted();
+                    return new Promise<XRReferenceSpace>((resolve) => {
+                        resolveSession1LocalFloor = resolve;
+                    });
+                }
+                return Promise.resolve(viewer1);
+            });
+            const session2RequestReferenceSpace = vi.fn(async (type: XRReferenceSpaceType) => {
+                return type === "viewer" ? viewer2 : space2;
+            });
+
+            const createFakeSession = (requestReferenceSpace: ReturnType<typeof vi.fn>) => {
+                let onEnd: (() => void) | null = null;
+                return {
+                    addEventListener: vi.fn((event: string, cb: () => void) => {
+                        if (event === "end") {
+                            onEnd = cb;
+                            endHandlers.push(cb);
+                        }
+                    }),
+                    removeEventListener: vi.fn(),
+                    updateRenderState: vi.fn(),
+                    requestReferenceSpace,
+                    requestAnimationFrame: vi.fn(() => 1),
+                    cancelAnimationFrame: vi.fn(),
+                    end: vi.fn(async () => {
+                        onEnd?.();
+                    }),
+                    renderState: {},
+                };
+            };
+
+            const session1 = createFakeSession(session1RequestReferenceSpace);
+            const session2 = createFakeSession(session2RequestReferenceSpace);
+            const requestSession = vi.fn().mockResolvedValueOnce(session1).mockResolvedValueOnce(session2);
+            (helper.sessionManager as any)._xrNavigator = { xr: { requestSession } };
+
+            const target = {
+                canvasContext: {} as WebGLRenderingContext,
+                xrLayer: null,
+                dispose: vi.fn(),
+                initializeXRLayerAsync: vi.fn(async () => ({ id: "base-layer" }) as unknown as XRWebGLLayer),
+            };
+
+            // Attempt 1 acquires session 1 and suspends inside native requestReferenceSpace("local-floor").
+            const attempt1 = helper.enterXRAsync("immersive-vr", "local-floor", target);
+            await session1RefSpaceStarted;
+            expect(session1RequestReferenceSpace).toHaveBeenCalledTimes(1);
+            expect(helper.sessionManager.session).toBe(session1);
+
+            // Native "end" fires on session 1 while its reference-space request is still pending.
+            endHandlers[0]();
+            expect(helper.sessionManager.inXRSession).toBe(false);
+            expect(helper.state).toBe(WebXRState.NOT_IN_XR);
+
+            // Attempt 2 retries, acquires session 2, initializes session 2's spaces, and reaches IN_XR.
+            await expect(helper.enterXRAsync("immersive-vr", "local-floor", target)).resolves.toBe(helper.sessionManager);
+            helper.sessionManager.onXRFrameObservable.notifyObservers({ session: session2, getViewerPose: vi.fn(() => null) } as unknown as XRFrame);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(helper.sessionManager.session).toBe(session2);
+            expect(helper.sessionManager.referenceSpace).toBe(space2);
+            expect(helper.sessionManager.baseReferenceSpace).toBe(space2);
+            expect(helper.sessionManager.viewerReferenceSpace).toBe(viewer2);
+            expect(session2RequestReferenceSpace).toHaveBeenCalledTimes(2);
+
+            const refSpaceChangedSpy = vi.fn();
+            const refSpaceInitSpy = vi.fn();
+            helper.sessionManager.onXRReferenceSpaceChanged.add(refSpaceChangedSpy);
+            helper.sessionManager.onXRReferenceSpaceInitialized.add(refSpaceInitSpy);
+
+            // Session 1's deferred requestReferenceSpace("local-floor") now resolves late.
+            resolveSession1LocalFloor(space1);
+            await expect(attempt1).rejects.toThrow(/XR session ended before/);
+
+            expect(session1RequestReferenceSpace).toHaveBeenCalledTimes(1);
+            expect(session2RequestReferenceSpace).toHaveBeenCalledTimes(2);
+            expect(helper.sessionManager.referenceSpace).toBe(space2);
+            expect(helper.sessionManager.baseReferenceSpace).toBe(space2);
+            expect(helper.sessionManager.viewerReferenceSpace).toBe(viewer2);
+            expect(refSpaceChangedSpy).not.toHaveBeenCalled();
+            expect(refSpaceInitSpy).not.toHaveBeenCalled();
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(helper.sessionManager.session).toBe(session2);
+        });
+
+        it("does not request a fallback viewer space or overwrite a retried session's reference spaces when a prior deferred requestReferenceSpace rejects late", async () => {
+            const endHandlers: Array<() => void> = [];
+            let markSession1RefSpaceStarted!: () => void;
+            const session1RefSpaceStarted = new Promise<void>((resolve) => {
+                markSession1RefSpaceStarted = resolve;
+            });
+            let rejectSession1LocalFloor!: (reason: unknown) => void;
+
+            const viewer1 = { id: "viewer-1", getOffsetReferenceSpace: vi.fn(() => ({ id: "offset-1" })) } as unknown as XRReferenceSpace;
+            const space2 = { id: "space-2" } as unknown as XRReferenceSpace;
+            const viewer2 = { id: "viewer-2", getOffsetReferenceSpace: vi.fn(() => ({ id: "offset-2" })) } as unknown as XRReferenceSpace;
+
+            const session1RequestReferenceSpace = vi.fn((type: XRReferenceSpaceType) => {
+                if (type === "local-floor") {
+                    markSession1RefSpaceStarted();
+                    return new Promise<XRReferenceSpace>((_resolve, reject) => {
+                        rejectSession1LocalFloor = reject;
+                    });
+                }
+                return Promise.resolve(viewer1);
+            });
+            const session2RequestReferenceSpace = vi.fn(async (type: XRReferenceSpaceType) => {
+                return type === "viewer" ? viewer2 : space2;
+            });
+
+            const createFakeSession = (requestReferenceSpace: ReturnType<typeof vi.fn>) => {
+                let onEnd: (() => void) | null = null;
+                return {
+                    addEventListener: vi.fn((event: string, cb: () => void) => {
+                        if (event === "end") {
+                            onEnd = cb;
+                            endHandlers.push(cb);
+                        }
+                    }),
+                    removeEventListener: vi.fn(),
+                    updateRenderState: vi.fn(),
+                    requestReferenceSpace,
+                    requestAnimationFrame: vi.fn(() => 1),
+                    cancelAnimationFrame: vi.fn(),
+                    end: vi.fn(async () => {
+                        onEnd?.();
+                    }),
+                    renderState: {},
+                };
+            };
+
+            const session1 = createFakeSession(session1RequestReferenceSpace);
+            const session2 = createFakeSession(session2RequestReferenceSpace);
+            const requestSession = vi.fn().mockResolvedValueOnce(session1).mockResolvedValueOnce(session2);
+            (helper.sessionManager as any)._xrNavigator = { xr: { requestSession } };
+
+            const target = {
+                canvasContext: {} as WebGLRenderingContext,
+                xrLayer: null,
+                dispose: vi.fn(),
+                initializeXRLayerAsync: vi.fn(async () => ({ id: "base-layer" }) as unknown as XRWebGLLayer),
+            };
+
+            // Attempt 1 acquires session 1 and suspends inside native requestReferenceSpace("local-floor").
+            const attempt1 = helper.enterXRAsync("immersive-vr", "local-floor", target);
+            await session1RefSpaceStarted;
+
+            // Session 1 ends natively and Attempt 2 succeeds with session 2 and reaches IN_XR.
+            endHandlers[0]();
+            await expect(helper.enterXRAsync("immersive-vr", "local-floor", target)).resolves.toBe(helper.sessionManager);
+            helper.sessionManager.onXRFrameObservable.notifyObservers({ session: session2, getViewerPose: vi.fn(() => null) } as unknown as XRFrame);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(session2RequestReferenceSpace).toHaveBeenCalledTimes(2);
+
+            const refSpaceChangedSpy = vi.fn();
+            const refSpaceInitSpy = vi.fn();
+            helper.sessionManager.onXRReferenceSpaceChanged.add(refSpaceChangedSpy);
+            helper.sessionManager.onXRReferenceSpaceInitialized.add(refSpaceInitSpy);
+
+            // Session 1's deferred requestReferenceSpace("local-floor") rejects late: it must not request fallback "viewer" on session 1 or session 2.
+            rejectSession1LocalFloor(new DOMException("local-floor not supported", "NotSupportedError"));
+            await expect(attempt1).rejects.toThrow(/XR session ended before/);
+
+            expect(session1RequestReferenceSpace).toHaveBeenCalledTimes(1);
+            expect(session2RequestReferenceSpace).toHaveBeenCalledTimes(2);
+            expect(helper.sessionManager.referenceSpace).toBe(space2);
+            expect(helper.sessionManager.baseReferenceSpace).toBe(space2);
+            expect(helper.sessionManager.viewerReferenceSpace).toBe(viewer2);
+            expect(refSpaceChangedSpy).not.toHaveBeenCalled();
+            expect(refSpaceInitSpy).not.toHaveBeenCalled();
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(helper.sessionManager.session).toBe(session2);
+        });
+
+        it("does not publish spaces from a prior session when its deferred viewer reference-space request resolves after a retry succeeds", async () => {
+            const endHandlers: Array<() => void> = [];
+            let markSession1ViewerStarted!: () => void;
+            const session1ViewerStarted = new Promise<void>((resolve) => {
+                markSession1ViewerStarted = resolve;
+            });
+            let resolveSession1Viewer!: (space: XRReferenceSpace) => void;
+
+            const space1 = { id: "space-1" } as unknown as XRReferenceSpace;
+            const viewer1 = { id: "viewer-1" } as unknown as XRReferenceSpace;
+            const space2 = { id: "space-2" } as unknown as XRReferenceSpace;
+            const viewer2 = { id: "viewer-2" } as unknown as XRReferenceSpace;
+
+            const session1RequestReferenceSpace = vi.fn((type: XRReferenceSpaceType) => {
+                if (type === "local-floor") {
+                    return Promise.resolve(space1);
+                }
+                markSession1ViewerStarted();
+                return new Promise<XRReferenceSpace>((resolve) => {
+                    resolveSession1Viewer = resolve;
+                });
+            });
+            const session2RequestReferenceSpace = vi.fn(async (type: XRReferenceSpaceType) => {
+                return type === "viewer" ? viewer2 : space2;
+            });
+
+            const createFakeSession = (requestReferenceSpace: ReturnType<typeof vi.fn>) => {
+                let onEnd: (() => void) | null = null;
+                return {
+                    addEventListener: vi.fn((event: string, cb: () => void) => {
+                        if (event === "end") {
+                            onEnd = cb;
+                            endHandlers.push(cb);
+                        }
+                    }),
+                    removeEventListener: vi.fn(),
+                    updateRenderState: vi.fn(),
+                    requestReferenceSpace,
+                    requestAnimationFrame: vi.fn(() => 1),
+                    cancelAnimationFrame: vi.fn(),
+                    end: vi.fn(async () => {
+                        onEnd?.();
+                    }),
+                    renderState: {},
+                };
+            };
+
+            const session1 = createFakeSession(session1RequestReferenceSpace);
+            const session2 = createFakeSession(session2RequestReferenceSpace);
+            const requestSession = vi.fn().mockResolvedValueOnce(session1).mockResolvedValueOnce(session2);
+            (helper.sessionManager as any)._xrNavigator = { xr: { requestSession } };
+
+            const target = {
+                canvasContext: {} as WebGLRenderingContext,
+                xrLayer: null,
+                dispose: vi.fn(),
+                initializeXRLayerAsync: vi.fn(async () => ({ id: "base-layer" }) as unknown as XRWebGLLayer),
+            };
+
+            // Attempt 1 resolves "local-floor" and pauses while awaiting the secondary "viewer" reference space.
+            const attempt1 = helper.enterXRAsync("immersive-vr", "local-floor", target);
+            await session1ViewerStarted;
+
+            // Session 1 ends natively and Attempt 2 succeeds with session 2 and reaches IN_XR.
+            endHandlers[0]();
+            await expect(helper.enterXRAsync("immersive-vr", "local-floor", target)).resolves.toBe(helper.sessionManager);
+            helper.sessionManager.onXRFrameObservable.notifyObservers({ session: session2, getViewerPose: vi.fn(() => null) } as unknown as XRFrame);
+            expect(helper.state).toBe(WebXRState.IN_XR);
+
+            const refSpaceChangedSpy = vi.fn();
+            const refSpaceInitSpy = vi.fn();
+            helper.sessionManager.onXRReferenceSpaceChanged.add(refSpaceChangedSpy);
+            helper.sessionManager.onXRReferenceSpaceInitialized.add(refSpaceInitSpy);
+
+            // Session 1's deferred "viewer" request now resolves late: it must not overwrite session 2's spaces.
+            resolveSession1Viewer(viewer1);
+            await expect(attempt1).rejects.toThrow(/XR session ended before/);
+
+            expect(helper.sessionManager.referenceSpace).toBe(space2);
+            expect(helper.sessionManager.baseReferenceSpace).toBe(space2);
+            expect(helper.sessionManager.viewerReferenceSpace).toBe(viewer2);
+            expect(refSpaceChangedSpy).not.toHaveBeenCalled();
+            expect(refSpaceInitSpy).not.toHaveBeenCalled();
+            expect(helper.state).toBe(WebXRState.IN_XR);
+            expect(helper.sessionManager.session).toBe(session2);
         });
     });
 });

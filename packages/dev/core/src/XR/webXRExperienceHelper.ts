@@ -386,13 +386,11 @@ export class WebXRExperienceHelper implements IDisposable {
                 // Keep logging failures from interrupting recovery or masking the original thrown value.
             }
             if (this._activeEntryAttemptId === entryAttemptId) {
-                if (!stillOwnsCurrentSession) {
-                    this._activeEntryAttemptId = 0;
-                }
-                if (!this.sessionManager.inXRSession) {
-                    this._setState(WebXRState.NOT_IN_XR);
-                } else if (stillOwnsCurrentSession) {
+                if (stillOwnsCurrentSession) {
                     this._setState(WebXRState.ENTERING_XR);
+                } else {
+                    this._activeEntryAttemptId = 0;
+                    this._setState(WebXRState.NOT_IN_XR);
                 }
             }
             throw e;
@@ -413,9 +411,11 @@ export class WebXRExperienceHelper implements IDisposable {
             return;
         }
         const previousState = this.state;
+        const session = this.sessionManager.session;
+        const activeEntryAttemptId = this._activeEntryAttemptId;
         this._setState(WebXRState.EXITING_XR);
         await this.sessionManager.exitXRAsync();
-        if (this.sessionManager.inXRSession) {
+        if (this.sessionManager.inXRSession && this.sessionManager.session === session && this._activeEntryAttemptId === activeEntryAttemptId) {
             this._setState(previousState);
         }
     }
