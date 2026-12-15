@@ -657,6 +657,72 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
         });
     });
 
+    it("adds a texture's UV set after the mesh's other attributes where, next to the first UV set, it would split a WebGPU vertex buffer", async () => {
+        await withMicroSurfaceAsync(async ({ engine, scene, renderer, subMesh }) => {
+            renderer.enableVelocity = true;
+            const mesh = subMesh.getRenderingMesh();
+            const limits = { maxVertexBuffers: 8, maxVertexBufferArrayStride: 2048 };
+            const isWebGPU = vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
+            Object.defineProperty(engine, "currentLimits", { value: limits, configurable: true });
+            // Each data buffer stands for a GPU buffer of its own.
+            vi.spyOn(DataBuffer.prototype, "underlyingResource", "get").mockImplementation(function (this: DataBuffer) {
+                return this;
+            });
+            // The box is skinned, with its first UV set and its bone indices interleaved in one buffer, and its bone weights and third
+            // UV set in buffers of their own.
+            mesh.skeleton = new Skeleton("skeleton", "skeleton", scene);
+            new Bone("root", mesh.skeleton);
+            const vertexCount = mesh.getTotalVertices();
+            const uvs = mesh.getVerticesData(VertexBuffer.UVKind)!;
+            const interleaved = new Float32Array(vertexCount * 6);
+            const weights = new Float32Array(vertexCount * 4);
+            for (let index = 0; index < vertexCount; index++) {
+                interleaved.set([uvs[index * 2], uvs[index * 2 + 1]], index * 6);
+                weights[index * 4] = 1;
+            }
+            const buffer = new Buffer(engine, interleaved, false, 6);
+            mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.UVKind, 0, 2));
+            mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.MatricesIndicesKind, 2, 4));
+            mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, weights);
+            const instanceAttributes = ["world0", "world1", "world2", "world3", "previousWorld0", "previousWorld1", "previousWorld2", "previousWorld3"];
+            const withoutUV3 = [VertexBuffer.PositionKind, VertexBuffer.NormalKind, VertexBuffer.UVKind, VertexBuffer.MatricesIndicesKind, VertexBuffer.MatricesWeightsKind];
+            const getEffectAsync = async () => {
+                const sources = await getSourcesAsync(renderer, subMesh, true);
+                const defines = subMesh.effect!.defines.split("\n");
+                return { ...sources, effect: subMesh.effect!, index: defines.find((define) => define.startsWith("#define MICROSURFACEMAP_ATTRIBUTE ")) ?? null };
+            };
+
+            // Next to the first UV set, the third splits the buffer it shares with the bone indices: eight vertex buffers.
+            const next = await getEffectAsync();
+            expect(next).toMatchObject({ map: "UV3", index: "#define MICROSURFACEMAP_ATTRIBUTE 3" });
+            expect(next.attributes).toEqual([...withoutUV3.slice(0, 3), VertexBuffer.UV3Kind, ...withoutUV3.slice(3), ...instanceAttributes]);
+
+            // With seven, it goes after the bone weights, which doesn't split it, in an effect of its own.
+            limits.maxVertexBuffers = 7;
+            const after = await getEffectAsync();
+            expect(after).toMatchObject({ map: "UV3", index: "#define MICROSURFACEMAP_ATTRIBUTE 5" });
+            expect(after.attributes).toEqual([...withoutUV3, VertexBuffer.UV3Kind, ...instanceAttributes]);
+            expect(after.effect).not.toBe(next.effect);
+
+            // Each order keeps its own effect as the limit changes back and forth.
+            limits.maxVertexBuffers = 8;
+            expect((await getEffectAsync()).effect).toBe(next.effect);
+            limits.maxVertexBuffers = 7;
+            expect((await getEffectAsync()).effect).toBe(after.effect);
+
+            // With six, it fits in neither place.
+            limits.maxVertexBuffers = 6;
+            expect(await getEffectAsync()).toMatchObject({ map: null, index: null, attributes: [...withoutUV3, ...instanceAttributes] });
+            limits.maxVertexBuffers = 7;
+            expect((await getEffectAsync()).effect).toBe(after.effect);
+
+            // WebGL has no limit on vertex buffers: the third UV set stays next to the first.
+            limits.maxVertexBuffers = 6;
+            isWebGPU.mockReturnValue(false);
+            expect((await getEffectAsync()).effect).toBe(next.effect);
+        });
+    });
+
     it("leaves out a texture whose UV set doesn't fit after the morph targets' attributes, without reporting it as an error", async () => {
         await withMicroSurfaceAsync(async ({ engine, scene, renderer, subMesh }) => {
             // Positions, normals, the first two UV sets and six position and normal morph targets fill the 16 vertex attributes.

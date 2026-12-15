@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
+import { type WebGPUEngine } from "core/Engines/webgpuEngine";
 import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 // How long each case may take to compile its shaders and load its textures before the test fails.
@@ -47,6 +48,8 @@ interface IReflectivityCase {
      * instances' current and previous world matrices then fill WebGPU's default eight vertex buffers.
      */
     skinnedInstancesWithVelocity?: boolean;
+    /** Whether the skinned sphere has its second UV set and its bone indices interleaved in one buffer, rather than each in its own. */
+    uv2WithBoneIndices?: boolean;
 }
 
 /** What the geometry buffer wrote at the center of the sphere, and how it drew it. */
@@ -55,6 +58,8 @@ interface IReflectivityResult {
     reflectivity: number[];
     /** The attributes of the geometry buffer's effect for the sphere. */
     attributes: string[];
+    /** WebGPU's limit on vertex buffers, or null on WebGL. */
+    maxVertexBuffers: number | null;
 }
 
 /**
@@ -137,11 +142,23 @@ async function renderReflectivityAsync(page: Page, errors: string[], reflectivit
                     }
                     sphere.material = material;
                     if (reflectivityCase.skinnedInstancesWithVelocity) {
-                        sphere.setVerticesData(BABYLON.VertexBuffer.UV2Kind, sphere.getVerticesData(BABYLON.VertexBuffer.UVKind)!);
+                        const uvs = sphere.getVerticesData(BABYLON.VertexBuffer.UVKind)!;
+                        if (reflectivityCase.uv2WithBoneIndices) {
+                            // The second UV set, then the bone indices, all 0, for each vertex.
+                            const data = new Float32Array(vertexCount * 6);
+                            for (let vertex = 0; vertex < vertexCount; vertex++) {
+                                data.set([uvs[vertex * 2], uvs[vertex * 2 + 1]], vertex * 6);
+                            }
+                            const buffer = new BABYLON.Buffer(scene.getEngine(), data, false, 6);
+                            sphere.setVerticesBuffer(buffer.createVertexBuffer(BABYLON.VertexBuffer.UV2Kind, 0, 2));
+                            sphere.setVerticesBuffer(buffer.createVertexBuffer(BABYLON.VertexBuffer.MatricesIndicesKind, 2, 4));
+                        } else {
+                            sphere.setVerticesData(BABYLON.VertexBuffer.UV2Kind, uvs);
+                            sphere.setVerticesData(BABYLON.VertexBuffer.MatricesIndicesKind, new Array(vertexCount * 4).fill(0));
+                        }
                         const skeleton = new BABYLON.Skeleton("skeleton", "skeleton", scene);
                         new BABYLON.Bone("bone", skeleton);
                         sphere.skeleton = skeleton;
-                        sphere.setVerticesData(BABYLON.VertexBuffer.MatricesIndicesKind, new Array(vertexCount * 4).fill(0));
                         sphere.setVerticesData(BABYLON.VertexBuffer.MatricesWeightsKind, Array.from({ length: vertexCount }, () => [1, 0, 0, 0]).flat());
                         // In view, behind the sphere, so that the sphere is drawn instanced.
                         sphere.createInstance("instance").position.z = 4;
@@ -178,11 +195,12 @@ async function renderReflectivityAsync(page: Page, errors: string[], reflectivit
                     const y = Math.floor(engine.getRenderHeight() / 2);
                     const pixel = await texture.readPixels(0, 0, null, true, false, x, y, 1, 1);
                     const attributes = sphere.subMeshes[0]._getDrawWrapper(geometryBufferRenderer.getGBuffer().renderPassId)?.effect?.getAttributesNames() ?? [];
+                    const maxVertexBuffers = engine.isWebGPU ? (engine as WebGPUEngine).currentLimits.maxVertexBuffers : null;
                     if (pixel instanceof Uint8Array) {
-                        return { reflectivity: Array.from(pixel), attributes };
+                        return { reflectivity: Array.from(pixel), attributes, maxVertexBuffers };
                     }
                     if (pixel instanceof Float32Array) {
-                        return { reflectivity: Array.from(pixel, (value) => Math.round(value * 255)), attributes };
+                        return { reflectivity: Array.from(pixel, (value) => Math.round(value * 255)), attributes, maxVertexBuffers };
                     }
                     throw new Error(`The "${reflectivityCase.name}" case could not read the reflectivity (${pixel ? pixel.constructor.name : "no pixel"})`);
                 } finally {
@@ -455,27 +473,44 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
         }
     });
 
-    test(`The geometry buffer leaves out a micro-surface texture whose UV set doesn't fit within the vertex buffers (${engineName})`, async ({ page }) => {
+    test(`The geometry buffer keeps a micro-surface texture on a later UV set where it fits within the vertex buffers (${engineName})`, async ({ page }) => {
         const errors = await preparePageAsync(page, engineName);
+        const isWebGPU = engineName === "webgpu";
         // A micro-surface texture whose left half is low and right half high, read on the third UV set, on the high half.
         const microSurfaceTexture: ITextureProperties = { texel: [64, 0, 0, 255], rightTexel: [191, 0, 0, 255], coordinatesIndex: 2 };
-        const { reflectivity, attributes } = await renderReflectivityAsync(page, errors, {
-            name: "skinned instances with the velocity",
-            materialClass: "PBRMaterial",
-            properties: { reflectivityTexture: { texel: [128, 102, 77, 128] }, microSurface: 0.6, microSurfaceTexture },
-            uv: [0.25, 0.5],
-            uv3: [0.75, 0.5],
-            skinnedInstancesWithVelocity: true,
-        });
-        const message = JSON.stringify({ reflectivity, attributes, errors });
-        expect(errors, message).toEqual([]);
-        // The sphere is drawn skinned and instanced, with the previous world matrices of the velocity.
-        expect(attributes, message).toEqual(expect.arrayContaining(["uv", "uv2", "matricesIndices", "matricesWeights", "world0", "previousWorld0"]));
-        // WebGL has the vertex attributes for the third UV set. WebGPU would need a ninth vertex buffer, so the sphere keeps its
-        // micro-surface alone, rather than failing to draw.
-        const fits = engineName !== "webgpu";
-        expect(attributes.includes("uv3"), message).toBe(fits);
-        expect(Math.abs(reflectivity[3] - (fits ? 0.6 * 191 : 0.6 * 255)), message).toBeLessThanOrEqual(2);
+        const renderSkinnedAsync = async (uv2WithBoneIndices: boolean) => {
+            const name = uv2WithBoneIndices ? "skinned instances with the velocity, the second UV set and bone indices in one buffer" : "skinned instances with the velocity";
+            const result = await renderReflectivityAsync(page, errors, {
+                name,
+                materialClass: "PBRMaterial",
+                properties: { reflectivityTexture: { texel: [128, 102, 77, 128] }, microSurface: 0.6, microSurfaceTexture },
+                uv: [0.25, 0.5],
+                uv3: [0.75, 0.5],
+                skinnedInstancesWithVelocity: true,
+                uv2WithBoneIndices,
+            });
+            const message = JSON.stringify({ name, ...result, errors });
+            expect(errors, message).toEqual([]);
+            // The sphere is drawn skinned and instanced, with the previous world matrices of the velocity, within WebGPU's default
+            // eight vertex buffers.
+            expect(result.attributes, message).toEqual(expect.arrayContaining(["uv", "uv2", "matricesIndices", "matricesWeights", "world0", "previousWorld0"]));
+            expect(result.maxVertexBuffers, message).toBe(isWebGPU ? 8 : null);
+            // The attribute before the third UV set, if the sphere has it.
+            const before = result.attributes.includes("uv3") ? result.attributes[result.attributes.indexOf("uv3") - 1] : null;
+            return { ...result, before, message };
+        };
+
+        // With each of the sphere's attributes in a buffer of its own, WebGPU would need a ninth vertex buffer for the third UV set,
+        // wherever it goes, so the sphere keeps its micro-surface alone, rather than failing to draw. WebGL has the vertex attributes.
+        const separate = await renderSkinnedAsync(false);
+        expect(separate.before, separate.message).toBe(isWebGPU ? null : "uv2");
+        expect(Math.abs(separate.reflectivity[3] - (isWebGPU ? 0.6 * 255 : 0.6 * 191)), separate.message).toBeLessThanOrEqual(2);
+
+        // With the second UV set and the bone indices in one buffer, the third UV set would split it next to the second UV set and
+        // need a ninth vertex buffer on WebGPU, but fits after the bone weights, and the sphere reads the map there too.
+        const interleaved = await renderSkinnedAsync(true);
+        expect(interleaved.before, interleaved.message).toBe(isWebGPU ? "matricesWeights" : "uv2");
+        expect(Math.abs(interleaved.reflectivity[3] - 0.6 * 191), interleaved.message).toBeLessThanOrEqual(2);
     });
 
     // The WGSL geometry shader didn't compile with a gamma albedo texture; the GLSL one always did.

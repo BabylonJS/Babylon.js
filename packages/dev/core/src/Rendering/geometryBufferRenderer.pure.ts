@@ -1121,9 +1121,9 @@ export class GeometryBufferRenderer {
                     defines.push("#define UV2");
                     uv2 = true;
                 }
-                // The micro-surface texture brings its UV set when it is a later one, which only it reads. It goes next to the
-                // other UV sets, so that WebGPU reads it with them when the mesh interleaves them in one buffer, once the other
-                // attributes are known.
+                // The micro-surface texture brings its UV set when it is a later one, which only it reads. It goes preferably
+                // next to the other UV sets, so that WebGPU reads it with them when the mesh interleaves them in one buffer, once the
+                // other attributes are known.
                 if (microSurfaceMap && microSurfaceMap.coordinatesIndex > 1) {
                     microSurfaceUVIndex = attribs.length;
                 }
@@ -1273,7 +1273,7 @@ export class GeometryBufferRenderer {
 
         // Instances. Their attributes come from buffers of their own: the four rows of the world matrix from one, those of the
         // previous world matrix from another, and the baked vertex animation settings from a third.
-        let meshAttributeCount = attribs.length;
+        const meshAttributeCount = attribs.length;
         let instanceVertexBufferCount = 0;
         if (useInstances) {
             defines.push("#define INSTANCES");
@@ -1304,17 +1304,26 @@ export class GeometryBufferRenderer {
 
         const engine = this._scene.getEngine();
 
-        // The micro-surface texture, once the other attributes are known. When the UV set it brings doesn't fit within what the engine
-        // can draw with, it is left out with that set, keeping the scalar micro-surface, rather than failing the effect or the draw
-        // and dropping the mesh from the G buffer.
+        // The micro-surface texture, once the other attributes are known. The UV set it brings goes next to the other UV sets or, where
+        // it doesn't fit within what the engine can draw with there, after the mesh's other attributes. When it fits in neither place,
+        // it is left out with that set, keeping the scalar micro-surface, rather than failing the effect or the draw and dropping the
+        // mesh from the G buffer.
         if (microSurfaceMap) {
             let fits = true;
             if (microSurfaceUVIndex !== -1) {
-                attribs.splice(microSurfaceUVIndex, 0, UVKinds[microSurfaceMap.coordinatesIndex]);
-                meshAttributeCount++;
-                fits = CanDrawWithAttributes(engine, attribs, subMesh.getRenderingMesh(), meshAttributeCount, instanceVertexBufferCount);
-                if (!fits) {
-                    attribs.splice(microSurfaceUVIndex, 1);
+                const index = AddMeshAttribute(
+                    engine,
+                    attribs,
+                    UVKinds[microSurfaceMap.coordinatesIndex],
+                    microSurfaceUVIndex,
+                    subMesh.getRenderingMesh(),
+                    meshAttributeCount,
+                    instanceVertexBufferCount
+                );
+                fits = index !== -1;
+                if (fits) {
+                    // Where the UV set goes, so that meshes with it in different places don't share an effect.
+                    defines.push(`#define MICROSURFACEMAP_ATTRIBUTE ${index}`);
                 }
             }
             if (fits) {
@@ -2075,6 +2084,44 @@ function CanDrawWithAttributes(engine: AbstractEngine, attribs: string[], mesh: 
     // Emptied so the scratch array doesn't keep the mesh's vertex buffers alive.
     vertexBuffers.length = 0;
     return vertexBufferCount + instanceVertexBufferCount <= limits.maxVertexBuffers;
+}
+
+/**
+ * Adds an attribute of the mesh where the engine can draw with it: at a preferred index, else after the mesh's other attributes.
+ * On WebGPU, an attribute between two that its render pipelines read with one vertex buffer splits that buffer in two, which it
+ * can't do after them.
+ * @param engine the engine
+ * @param attribs the attributes, the mesh's then the instances'
+ * @param kind the kind of the attribute
+ * @param preferredIndex where the attribute goes preferably, among the mesh's attributes
+ * @param mesh the mesh rendered, which has the vertex buffers of its attributes
+ * @param meshAttributeCount the number of the mesh's other attributes, at the start of attribs
+ * @param instanceVertexBufferCount the number of vertex buffers of the instances' attributes, which follow
+ * @returns where the attribute was added, or -1 if the engine can draw with it in neither place and it was left out
+ */
+function AddMeshAttribute(
+    engine: AbstractEngine,
+    attribs: string[],
+    kind: string,
+    preferredIndex: number,
+    mesh: Mesh,
+    meshAttributeCount: number,
+    instanceVertexBufferCount: number
+): number {
+    let index = preferredIndex;
+    attribs.splice(index, 0, kind);
+    let fits = CanDrawWithAttributes(engine, attribs, mesh, meshAttributeCount + 1, instanceVertexBufferCount);
+    if (!fits && index !== meshAttributeCount) {
+        attribs.splice(index, 1);
+        index = meshAttributeCount;
+        attribs.splice(index, 0, kind);
+        fits = CanDrawWithAttributes(engine, attribs, mesh, meshAttributeCount + 1, instanceVertexBufferCount);
+    }
+    if (!fits) {
+        attribs.splice(index, 1);
+        return -1;
+    }
+    return index;
 }
 
 // The vertex buffers CanDrawWithAttributes counts, shared rather than allocated on each readiness check
