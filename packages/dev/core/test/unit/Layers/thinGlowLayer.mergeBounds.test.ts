@@ -1,12 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
+import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
+import { StereoscopicFreeCamera } from "core/Cameras/Stereoscopic/stereoscopicFreeCamera";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
+import { FrameGraph } from "core/FrameGraph/frameGraph";
+import { backbufferColorTextureHandle, backbufferDepthStencilTextureHandle } from "core/FrameGraph/frameGraphTypes";
+import { FrameGraphGlowLayerTask } from "core/FrameGraph/Tasks/Layers/glowLayerTask";
+import { FrameGraphObjectRendererTask } from "core/FrameGraph/Tasks/Rendering/objectRendererTask";
+import { FrameGraphClearTextureTask } from "core/FrameGraph/Tasks/Texture/clearTextureTask";
 import { Effect } from "core/Materials/effect";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Color3, Color4 } from "core/Maths/math.color";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
+import { Viewport } from "core/Maths/math.viewport";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { MorphTarget } from "core/Morph/morphTarget";
 import { MorphTargetManager } from "core/Morph/morphTargetManager";
@@ -19,6 +28,7 @@ import { ShaderStore } from "core/Engines/shaderStore";
 import { Scene } from "core/scene";
 import "core/Engines/AbstractEngine/abstractEngine.alpha";
 import "core/Engines/Extensions/engine.alpha";
+import "core/Engines/Extensions/engine.multiRender";
 import "core/Layers/effectLayerSceneComponent";
 import "core/Meshes/instancedMesh";
 import "core/Meshes/thinInstanceMesh";
@@ -395,13 +405,20 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
             }
         }
 
-        // 7. showBoundingBox (when disableBoundingBoxesFromEffectLayer is false vs true)
+        // 7. showBoundingBox (when enableBoundingBoxRendering is on vs off and disableBoundingBoxesFromEffectLayer is false vs true)
         {
             const { engine, scene, glow } = createSceneWithGlow();
             try {
                 const { mesh } = createBox("bbox", scene, new Vector3(2, 1, 0), 0.5, new Color3(1, 1, 1));
                 mesh.showBoundingBox = true;
                 await warmScene(scene);
+
+                // With enableBoundingBoxRendering off (default), no boxes are queued for the layer pass -> tight bounds
+                const disabledBBoxPassCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(disabledBBoxPassCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // With enableBoundingBoxRendering on, boxes are queued -> fullscreen fallback
+                glow.mainTexture.enableBoundingBoxRendering = true;
                 const fallbackCapture = renderAndCaptureCompose(scene, engine, glow);
                 expect(fallbackCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
 
@@ -572,6 +589,368 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
             await vi.dynamicImportSettled();
             scene.dispose();
             engine.dispose();
+        }
+    });
+
+    it("projects the LOD mesh's own geometry extents rather than the master mesh's bounding info (Glow layer and LODs)", async () => {
+        const { engine, scene, camera, glow } = createSceneWithGlow();
+        try {
+            camera.position.set(0, 7, -10);
+            camera.setTarget(new Vector3(0, 3, 0));
+
+            const sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 16 }, scene);
+            sphere.position.y = 1;
+
+            const sphere2 = MeshBuilder.CreateSphere("sphere2", { diameter: 2, segments: 16 }, scene);
+            sphere2.position.y = 1;
+            sphere2.position.z = 20;
+
+            // LOD mesh is 5x larger than master sphere2; sphere2.getBoundingInfo() is [-1, 1], box geometry is [-5, 5].
+            const lodBox = MeshBuilder.CreateBox("box", { size: 10 }, scene);
+            sphere2.addLODLevel(20, lodBox);
+
+            glow.customEmissiveColorSelector = (_mesh, _subMesh, _material, result) => {
+                result.set(0, 1, 0, 1);
+            };
+
+            await warmScene(scene);
+            const capture = renderAndCaptureCompose(scene, engine, glow);
+
+            expect(capture.composeDrawCount).toBe(1);
+            expect(capture.mergeBoundsCalls).toHaveLength(1);
+
+            const [halfWMinus1, halfHMinus1, centerX, centerY] = capture.mergeBoundsCalls[0];
+            const halfW = halfWMinus1 + 1;
+            const halfH = halfHMinus1 + 1;
+            const minX = centerX - halfW;
+            const maxX = centerX + halfW;
+            const minY = centerY - halfH;
+            const maxY = centerY + halfH;
+
+            // Strictly contains all 8 corners of the 10x10x10 LOD box at sphere2's world transform
+            sphere2.computeWorldMatrix(true);
+            const mvp = sphere2.getWorldMatrix().multiply(scene.getTransformMatrix());
+            const ext = lodBox.geometry!.extend;
+            for (let i = 0; i < 8; i++) {
+                const corner = new Vector3(
+                    (i & 1) === 0 ? ext.minimum.x : ext.maximum.x,
+                    (i & 2) === 0 ? ext.minimum.y : ext.maximum.y,
+                    (i & 4) === 0 ? ext.minimum.z : ext.maximum.z
+                );
+                const ndc = Vector3.TransformCoordinates(corner, mvp);
+                expect(ndc.x).toBeGreaterThanOrEqual(minX);
+                expect(ndc.x).toBeLessThanOrEqual(maxX);
+                expect(ndc.y).toBeGreaterThanOrEqual(minY);
+                expect(ndc.y).toBeLessThanOrEqual(maxY);
+            }
+        } finally {
+            await vi.dynamicImportSettled();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps tight bounds that contain an instanced LOD mesh's actual geometry extents", async () => {
+        const { engine, scene, glow } = createSceneWithGlow();
+        try {
+            const master = MeshBuilder.CreateSphere("master", { diameter: 0.4, segments: 8 }, scene);
+            master.position.set(2, 1, 20);
+            const mat = new StandardMaterial("lodMat", scene);
+            mat.emissiveColor = new Color3(0, 1, 0.5);
+            master.material = mat;
+
+            const lodBox = MeshBuilder.CreateBox("lodBox", { size: 3 }, scene);
+            lodBox.material = mat;
+            master.addLODLevel(15, lodBox);
+
+            const inst = master.createInstance("inst");
+            inst.position.set(6, 1, 20);
+
+            await warmScene(scene);
+            const capture = renderAndCaptureCompose(scene, engine, glow);
+
+            expect(capture.composeDrawCount).toBe(1);
+            expect(capture.mergeBoundsCalls).toHaveLength(1);
+
+            const [halfWMinus1, halfHMinus1, centerX, centerY] = capture.mergeBoundsCalls[0];
+            const halfW = halfWMinus1 + 1;
+            const halfH = halfHMinus1 + 1;
+            // Still tighter than fullscreen
+            expect(halfW * halfH).toBeLessThan(0.9);
+
+            const minX = centerX - halfW;
+            const maxX = centerX + halfW;
+            const minY = centerY - halfH;
+            const maxY = centerY + halfH;
+
+            const vp = scene.getTransformMatrix();
+            const ext = lodBox.geometry!.extend;
+            for (const target of [master, inst]) {
+                target.computeWorldMatrix(true);
+                const mvp = target.getWorldMatrix().multiply(vp);
+                for (let i = 0; i < 8; i++) {
+                    const corner = new Vector3(
+                        (i & 1) === 0 ? ext.minimum.x : ext.maximum.x,
+                        (i & 2) === 0 ? ext.minimum.y : ext.maximum.y,
+                        (i & 4) === 0 ? ext.minimum.z : ext.maximum.z
+                    );
+                    const ndc = Vector3.TransformCoordinates(corner, mvp);
+                    expect(ndc.x).toBeGreaterThanOrEqual(minX);
+                    expect(ndc.x).toBeLessThanOrEqual(maxX);
+                    expect(ndc.y).toBeGreaterThanOrEqual(minY);
+                    expect(ndc.y).toBeLessThanOrEqual(maxY);
+                }
+            }
+        } finally {
+            await vi.dynamicImportSettled();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("falls back to fullscreen in FrameGraphObjectRendererTask for side-by-side stereo rig cameras and partial viewports", async () => {
+        async function runFrameGraphGlow(cameraFactory: (scene: Scene) => Camera): Promise<IMergeBoundsCapture> {
+            const engine = new NullEngine({
+                renderWidth: 1024,
+                renderHeight: 1024,
+                textureSize: 512,
+                deterministicLockstep: false,
+                lockstepMaxSteps: 1,
+            });
+            vi.spyOn(engine, "buildTextureLayout").mockImplementation((enabled) => enabled.map((value, index) => (value ? index + 1 : 0)));
+            vi.spyOn(engine, "_createInternalTexture").mockImplementation((size, _options, _delayGPUTextureCreation, source) => {
+                const tex = new InternalTexture(engine, source ?? InternalTextureSource.RenderTarget);
+                const w = typeof size === "number" ? size : size.width;
+                const h = typeof size === "number" ? size : size.height;
+                tex.width = w;
+                tex.height = h;
+                tex.baseWidth = w;
+                tex.baseHeight = h;
+                tex.isReady = true;
+                return tex;
+            });
+            vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size) => {
+                return engine._createHardwareRenderTargetWrapper(true, false, size);
+            });
+            vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+            vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+            const scene = new Scene(engine);
+            const frameGraph = new FrameGraph(scene);
+            try {
+                const camera = cameraFactory(scene);
+                scene.activeCamera = camera;
+
+                const { mesh: emitter } = createBox("centeredEmitter", scene, new Vector3(0, 0, 0), 0.5, new Color3(1, 0.5, 0));
+
+                const clearTask = new FrameGraphClearTextureTask("clear", frameGraph);
+                clearTask.targetTexture = backbufferColorTextureHandle;
+                clearTask.depthTexture = backbufferDepthStencilTextureHandle;
+                clearTask.clearColor = true;
+                clearTask.clearDepth = true;
+                frameGraph.addTask(clearTask);
+
+                const objectTask = new FrameGraphObjectRendererTask("objects", frameGraph, scene);
+                objectTask.targetTexture = clearTask.outputTexture;
+                objectTask.depthTexture = clearTask.outputDepthTexture;
+                objectTask.camera = camera;
+                objectTask.objectList = { meshes: [emitter], particleSystems: [] };
+                objectTask.renderParticles = false;
+                objectTask.renderSprites = false;
+                objectTask.enableBoundingBoxRendering = false;
+                frameGraph.addTask(objectTask);
+
+                const glowTask = new FrameGraphGlowLayerTask("glow", frameGraph, scene, { mainTextureRatio: 0.5, blurKernelSize: 32 });
+                glowTask.targetTexture = objectTask.outputTexture;
+                glowTask.objectRendererTask = objectTask;
+                // Disable particles, sprites, and bounding boxes on the layer's object renderer so only multi-eye / viewport triggers fallback
+                glowTask.objectRendererForLayer.renderParticles = false;
+                glowTask.objectRendererForLayer.renderSprites = false;
+                glowTask.objectRendererForLayer.enableBoundingBoxRendering = false;
+                frameGraph.addTask(glowTask);
+
+                await frameGraph.buildAsync();
+                frameGraph.execute();
+                await vi.dynamicImportSettled();
+                frameGraph.execute();
+                await vi.dynamicImportSettled();
+
+                const mergeBoundsCalls: Array<[number, number, number, number]> = [];
+                let inCompose = false;
+                let composeDrawCount = 0;
+
+                const beforeObs = glowTask.layer.onBeforeComposeObservable.add(() => {
+                    inCompose = true;
+                });
+                const afterObs = glowTask.layer.onAfterComposeObservable.add(() => {
+                    inCompose = false;
+                });
+                const setFloat4Spy = vi.spyOn(Effect.prototype, "setFloat4").mockImplementation(function (
+                    this: Effect,
+                    uniformName: string,
+                    x: number,
+                    y: number,
+                    z: number,
+                    w: number
+                ) {
+                    if (inCompose && uniformName === "mergeBounds") {
+                        mergeBoundsCalls.push([x, y, z, w]);
+                    }
+                    return this;
+                });
+                const origDraw = engine.drawElementsType.bind(engine);
+                const drawSpy = vi.spyOn(engine, "drawElementsType").mockImplementation((fillMode, indexStart, indexCount, instancesCount) => {
+                    if (inCompose) {
+                        composeDrawCount++;
+                    }
+                    return origDraw(fillMode, indexStart, indexCount, instancesCount);
+                });
+
+                try {
+                    frameGraph.execute();
+                } finally {
+                    glowTask.layer.onBeforeComposeObservable.remove(beforeObs);
+                    glowTask.layer.onAfterComposeObservable.remove(afterObs);
+                    setFloat4Spy.mockRestore();
+                    drawSpy.mockRestore();
+                }
+
+                return { mergeBoundsCalls, composeDrawCount };
+            } finally {
+                await vi.dynamicImportSettled();
+                frameGraph.dispose();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 1. Side-by-side stereo rig camera (non-multiview: ObjectRendererTask renders each eye into its half viewport of the shared texture)
+        const stereoCapture = await runFrameGraphGlow((scene) => {
+            const cam = new StereoscopicFreeCamera("stereoCam", new Vector3(0, 0, -10), 0.0637, true, scene);
+            cam.setTarget(Vector3.Zero());
+            return cam;
+        });
+        expect(stereoCapture.composeDrawCount).toBe(1);
+        expect(stereoCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+        // 2. Anaglyph rig camera (full viewport per eye, still multi-eye rig rendering)
+        const anaglyphCapture = await runFrameGraphGlow((scene) => {
+            const cam = new FreeCamera("anaglyphCam", new Vector3(0, 0, -10), scene);
+            cam.setTarget(Vector3.Zero());
+            cam.setCameraRigMode(Camera.RIG_MODE_STEREOSCOPIC_ANAGLYPH, { interaxialDistance: 0.0637 });
+            return cam;
+        });
+        expect(anaglyphCapture.composeDrawCount).toBe(1);
+        expect(anaglyphCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+        // 3. Single non-rig camera with a partial viewport
+        const partialViewportCapture = await runFrameGraphGlow((scene) => {
+            const cam = new FreeCamera("partialCam", new Vector3(0, 0, -10), scene);
+            cam.setTarget(Vector3.Zero());
+            cam.viewport = new Viewport(0, 0, 0.5, 1);
+            return cam;
+        });
+        expect(partialViewportCapture.composeDrawCount).toBe(1);
+        expect(partialViewportCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+    });
+
+    it("falls back to fullscreen when bounding boxes are queued for the layer pass via enableBoundingBoxRendering (including showSubMeshesBoundingBox on non-emissive or excluded meshes)", async () => {
+        // 1. showSubMeshesBoundingBox on a non-emissive mesh with 0 emissive meshes must NOT skip composition
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                glow.mainTexture.enableBoundingBoxRendering = true;
+                const { mesh: nonEmissive } = createBox("nonEmissive", scene, new Vector3(2, 1, 0), 1.0);
+                nonEmissive.showSubMeshesBoundingBox = true;
+
+                await warmScene(scene);
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Disabling bounding boxes from effect layer suppresses them so 0 emitters skips compose again
+                glow.disableBoundingBoxesFromEffectLayer = true;
+                const suppressed = renderAndCaptureCompose(scene, engine, glow);
+                expect(suppressed.composeDrawCount).toBe(0);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 2. showBoundingBox on a mesh excluded from the glow layer still queues a box on the object renderer -> must fall back to fullscreen
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                glow.mainTexture.enableBoundingBoxRendering = true;
+                createBox("sparseEmitter", scene, new Vector3(2, 1.5, 0), 0.5, new Color3(1, 0.5, 0));
+                const { mesh: excluded } = createBox("excludedBox", scene, new Vector3(-2.5, -2, 0), 1.5, new Color3(0, 1, 0));
+                excluded.showBoundingBox = true;
+                glow.addExcludedMesh(excluded);
+
+                await warmScene(scene);
+                const fallbackCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(fallbackCapture.composeDrawCount).toBe(1);
+                expect(fallbackCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Disabling bounding boxes from effect layer restores tight bounds around sparseEmitter
+                glow.disableBoundingBoxesFromEffectLayer = true;
+                const tightCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(tightCapture.composeDrawCount).toBe(1);
+                expect(tightCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+    });
+
+    it("falls back to fullscreen for floatingOriginMode and pointsCloud emitters", async () => {
+        // 1. floatingOriginMode
+        {
+            const engine = new NullEngine({
+                renderWidth: 1024,
+                renderHeight: 1024,
+                textureSize: 512,
+                deterministicLockstep: false,
+                lockstepMaxSteps: 1,
+            });
+            const scene = new Scene(engine, { useFloatingOrigin: true });
+            try {
+                const camera = new FreeCamera("cam", new Vector3(0, 0, -10), scene);
+                camera.setTarget(Vector3.Zero());
+                const glow = new GlowLayer("glow", scene, { mainTextureRatio: 0.5, blurKernelSize: 32 });
+                createBox("emitter", scene, new Vector3(2, 1, 0), 0.5, new Color3(1, 1, 1));
+                await warmScene(scene);
+
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 2. pointsCloud (pointSize can extend pixels beyond vertex AABB)
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const { mat } = createBox("points", scene, new Vector3(2, 1, 0), 0.5, new Color3(1, 1, 1));
+                mat.pointsCloud = true;
+                mat.pointSize = 32;
+                await warmScene(scene);
+
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
         }
     });
 });
