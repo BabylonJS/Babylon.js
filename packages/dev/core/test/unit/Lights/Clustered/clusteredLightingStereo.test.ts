@@ -343,6 +343,8 @@ describe("Clustered lights with stereo cameras", () => {
             const rig = CreateRig(scene, false);
             const container = new ClusteredLightContainer("cluster", [], scene);
             CreateLights(container);
+            // NullEngine does not complete the proxy ShaderMaterial's async initialization, so stub container readiness (#19375).
+            vi.spyOn(container, "_isReady").mockReturnValue(true);
             const mesh = CreateBox("box", {}, scene);
             mesh.position.z = 3;
             mesh.material = new PBRMaterial("pbr", scene);
