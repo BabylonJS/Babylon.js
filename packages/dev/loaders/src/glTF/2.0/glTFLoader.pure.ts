@@ -3063,7 +3063,7 @@ export class GLTFLoader implements IGLTFLoader {
 
         const sampler = texture.sampler == undefined ? GLTFLoader.DefaultSampler : ArrayItem.Get(`${context}/sampler`, this._gltf.samplers, texture.sampler);
         const image = ArrayItem.Get(`${context}/source`, this._gltf.images, texture.source);
-        const promise = this._createTextureAsync(context, sampler, image, trackAndAssign, undefined, !texture._textureInfo.nonColorData, texture, true);
+        const promise = this._createTextureAsync(context, sampler, image, trackAndAssign, undefined, !texture._textureInfo.nonColorData, texture);
 
         this.logClose();
 
@@ -3104,8 +3104,7 @@ export class GLTFLoader implements IGLTFLoader {
         assign: (babylonTexture: BaseTexture) => void = () => {},
         textureLoaderOptions?: unknown,
         useSRGBBuffer?: boolean,
-        sourceTexture?: ITexture,
-        coreSource = false
+        sourceTexture?: ITexture
     ): Promise<BaseTexture> {
         const samplerData = this._loadSampler(`/samplers/${sampler.index}`, sampler);
 
@@ -3113,13 +3112,7 @@ export class GLTFLoader implements IGLTFLoader {
 
         const deferred = new Deferred<void>();
         const alias = image.uri && !image.uri.startsWith("data:") ? this._uriAliases.get(image.uri) : undefined;
-        const aliasedSource = alias?.loader._resolveFileReference(alias.file);
-        const aliasedMimeType = aliasedSource?.file.mimeType;
-        const mimeType = aliasedMimeType ?? image.mimeType ?? GetMimeType(image.uri ?? "");
-        const imageAsset = aliasedSource && aliasedMimeType ? aliasedSource.loader._gltf.asset : this._gltf.asset;
-        if (coreSource && mimeType === "image/webp" && !GLTFFileLoader._HasGLTF21CoreFeatures(imageAsset)) {
-            throw new Error(`${context}/source: A core WebP texture requires glTF minimum version 2.1 or EXT_texture_webp`);
-        }
+        const aliasedFile = alias?.loader._resolveFileReference(alias.file).file;
         const textureCreationOptions: ITextureCreationOptions = {
             noMipmap: samplerData.noMipMaps,
             invertY: false,
@@ -3134,7 +3127,7 @@ export class GLTFLoader implements IGLTFLoader {
                     deferred.reject(new Error(`${context}: ${exception && exception.message ? exception.message : message || "Failed to load texture"}`));
                 }
             },
-            mimeType,
+            mimeType: aliasedFile?.mimeType ?? image.mimeType ?? GetMimeType(image.uri ?? ""),
             loaderOptions: textureLoaderOptions,
             useSRGBBuffer: !!useSRGBBuffer && this._parent.useSRGBBuffers,
         };

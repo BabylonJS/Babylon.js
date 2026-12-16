@@ -286,16 +286,19 @@ describe("glTF 2.1 external assets", () => {
         expect(container.geometries).toContain(mesh.geometry);
     });
 
-    it.each(["2.1", undefined])("uses the asset supplying an aliased WebP's media type to check minimum version %s", async (minVersion) => {
+    it.each([
+        { minVersion: "2.1", innerAsset: { version: "2.0" }, imageUri: "image.png" },
+        { minVersion: undefined, innerAsset: { version: "2.1", minVersion: "2.1" }, imageUri: "image.webp" },
+    ])("uses a WebP alias for a glTF $innerAsset.version texture", async ({ minVersion, innerAsset, imageUri }) => {
         const inner = {
-            asset: { version: "2.0" },
+            asset: innerAsset,
             scene: 0,
             scenes: [{ nodes: [0] }],
             nodes: [{ mesh: 0 }],
             meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
             materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
             textures: [{ source: 0 }],
-            images: [{ uri: "image.png" }],
+            images: [{ uri: imageUri }],
             accessors: [{ componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [0, 0, 0] }],
         };
         const data = {
@@ -306,17 +309,12 @@ describe("glTF 2.1 external assets", () => {
                 nodes: [{ externalAsset: 0 }],
                 externalAssets: [{ file: 0 }],
                 files: [
-                    { mimeType: "model/gltf+json", uri: `data:model/gltf+json;base64,${btoa(JSON.stringify(inner))}`, aliases: [{ alias: "image.png", file: 1 }] },
+                    { mimeType: "model/gltf+json", uri: `data:model/gltf+json;base64,${btoa(JSON.stringify(inner))}`, aliases: [{ alias: imageUri, file: 1 }] },
                     { mimeType: "image/webp", uri: `data:image/webp;base64,${btoa("image bytes")}` },
                 ],
             },
         };
-        const loading = new GLTFFileLoader().loadAssetContainerAsync(scene, data, "");
-        if (minVersion === undefined) {
-            await expect(loading).rejects.toThrow(/core WebP texture requires glTF minimum version 2.1/i);
-            return;
-        }
-        const container = await loading;
+        const container = await new GLTFFileLoader().loadAssetContainerAsync(scene, data, "");
         expect(container.textures).toHaveLength(1);
         expect((container.textures[0] as Texture).mimeType).toBe("image/webp");
     });
