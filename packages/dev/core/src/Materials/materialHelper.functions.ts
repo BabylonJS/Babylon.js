@@ -504,8 +504,7 @@ export function BindLight(light: Light, lightIndex: number, scene: Scene, effect
 }
 
 /**
- * Uniform buffers the vertex stage binds in addition to the per-light ones: Scene, Mesh, Material and
- * LeftOver. Used to work out how many lights still fit within the device's per-stage uniform buffer limit.
+ * Uniform buffers the vertex stage binds in addition to the per-light ones: Scene, Mesh and Material.
  *
  * LeftOver is the buffer WebGPU's shader processor synthesises for uniforms declared outside of a uniform
  * block; it is given both vertex and fragment visibility as soon as any such uniform exists in either stage,
@@ -513,15 +512,20 @@ export function BindLight(light: Light, lightIndex: number, scene: Scene, effect
  * vClipPlane and so on).
  * It is counted unconditionally: reserving one buffer too many merely costs a light in the rare shader that
  * has no leftover uniforms, whereas reserving one too few brings back the black screen this guards against.
+ * @param engine the engine compiling the shader
+ * @returns the number of fixed vertex-stage uniform buffers
  */
-const _NonLightVertexUniformBufferCount = 4;
+function GetNonLightVertexUniformBufferCount(engine: AbstractEngine): number {
+    return engine.isWebGPU ? 4 : 3;
+}
 
 /** Light budget warnings already emitted, per engine. */
 const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<string>>();
 
 function GetSharedSamplerCount(scene: Scene, material: Material | undefined, defines: any): number {
-    const activeTextures = material?.getActiveTextures() ?? [];
-    let samplerCount = activeTextures.length + (defines._lightBudgetExtraSamplers ?? 0);
+    const materialSamplerCount = material?._getMaterialSamplerCountForLightBudget?.(defines);
+    const activeTextures = materialSamplerCount === undefined ? material?.getActiveTextures() : undefined;
+    let samplerCount = materialSamplerCount ?? activeTextures?.length ?? 0;
 
     const nodeReflectionSamplers = defines._nodeReflectionSamplers;
     if (nodeReflectionSamplers !== undefined) {
@@ -529,9 +533,14 @@ function GetSharedSamplerCount(scene: Scene, material: Material | undefined, def
     }
     if (defines["REFLECTION"]) {
         if (nodeReflectionSamplers === undefined) {
-            const reflectionTexture = (material as (Material & { reflectionTexture?: Nullable<BaseTexture> }) | undefined)?.reflectionTexture ?? scene.environmentTexture;
-            const reflectionSamplers = defines["LODBASEDMICROSFURACE"] === undefined || defines["LODBASEDMICROSFURACE"] ? 1 : 3;
-            samplerCount += reflectionSamplers - (reflectionTexture && activeTextures.includes(reflectionTexture) ? 1 : 0);
+            const reflectionSamplers = (defines["LODBASEDMICROSFURACE"] ?? defines["TEXTURELODSUPPORT"] ?? true) ? 1 : 3;
+            samplerCount += reflectionSamplers;
+            if (activeTextures) {
+                const reflectionTexture = (material as (Material & { reflectionTexture?: Nullable<BaseTexture> }) | undefined)?.reflectionTexture ?? scene.environmentTexture;
+                if (reflectionTexture && activeTextures.includes(reflectionTexture)) {
+                    samplerCount--;
+                }
+            }
         }
         if (defines["USEIRRADIANCEMAP"]) {
             samplerCount++;
@@ -545,6 +554,9 @@ function GetSharedSamplerCount(scene: Scene, material: Material | undefined, def
     }
     if (defines["ORDER_INDEPENDENT_TRANSPARENCY"]) {
         samplerCount += 2;
+    }
+    if (defines["COLORGRADING"]) {
+        samplerCount++;
     }
 
     return samplerCount;
@@ -625,7 +637,7 @@ export function GetSupportedSimultaneousLights(scene: Scene, maxSimultaneousLigh
 
     // Keep at least one light: a scene lit by a single light is far more useful than an unlit one, and it
     // matches what the device can do even with an unusually low reported limit.
-    const supported = Math.max(maxUniformBuffersPerShaderStage - _NonLightVertexUniformBufferCount, 1);
+    const supported = Math.max(maxUniformBuffersPerShaderStage - GetNonLightVertexUniformBufferCount(engine), 1);
 
     return Math.min(maxSimultaneousLights, supported);
 }
@@ -647,7 +659,7 @@ function PrepareDefinesForCascadesUniformBuffers(scene: Scene, defines: any, lig
     const maxUniformBuffersPerShaderStage = engine.isWebGPU ? engine.getCaps().maxUniformBuffersPerShaderStage : undefined;
 
     // Cascades uniform buffers are only used by WGSL receivers.
-    let freeUniformBuffers = maxUniformBuffersPerShaderStage == null ? 0 : maxUniformBuffersPerShaderStage - _NonLightVertexUniformBufferCount - lightCount;
+    let freeUniformBuffers = maxUniformBuffersPerShaderStage == null ? 0 : maxUniformBuffersPerShaderStage - GetNonLightVertexUniformBufferCount(engine) - lightCount;
 
     for (let lightIndex = 0; lightIndex < lightCount; lightIndex++) {
         const useCascadesBuffer = !!defines["SHADOWCSM" + lightIndex] && freeUniformBuffers > 0;
@@ -689,7 +701,7 @@ function WarnAboutClampedLights(
 
     if (uniformBuffersNeeded !== undefined) {
         message +=
-            ` They would need ${uniformBuffersNeeded} uniform buffers including the scene, mesh, material and leftover buffers, over ` +
+            ` They would need ${uniformBuffersNeeded} uniform buffers including the fixed shader buffers, over ` +
             `the device limit of ${engine.getCaps().maxUniformBuffersPerShaderStage} per shader stage.`;
     }
 
@@ -865,7 +877,7 @@ export function PrepareDefinesForMisc(
  * Checks whether the texture resources used by the lights that will affect the given mesh are ready.
  * This mirrors the light iteration performed by {@link PrepareDefinesForLights} and {@link BindLights}:
  * it only considers lights that can affect the mesh (already filtered into `mesh.lightSources`)
- * and respects the material's `maxSimultaneousLights` cap and the `disableLighting` flag.
+ * and respects the material's `maxSimultaneousLights` cap, the engine's uniform-buffer limit and the `disableLighting` flag.
  * @param scene The scene the mesh belongs to
  * @param mesh The mesh to check
  * @param maxSimultaneousLights The material's max simultaneous lights cap
@@ -877,7 +889,7 @@ export function AreLightsTexturesReady(scene: Scene, mesh: AbstractMesh, maxSimu
         return true;
     }
     const lights = mesh.lightSources;
-    const count = Math.min(lights.length, maxSimultaneousLights);
+    const count = Math.min(lights.length, GetSupportedSimultaneousLights(scene, maxSimultaneousLights));
     for (let i = 0; i < count; i++) {
         if (!lights[i].areLightTexturesReady()) {
             return false;
@@ -943,7 +955,7 @@ export function PrepareDefinesForLights(
     disableLighting = false,
     material?: Material
 ): boolean {
-    if (!defines._areLightsDirty && !defines._areTexturesDirty) {
+    if (!defines._areLightsDirty && !defines._areTexturesDirty && !defines._areImageProcessingDirty) {
         return defines._needNormals;
     }
 
@@ -953,15 +965,14 @@ export function PrepareDefinesForLights(
     maxSimultaneousLights = GetSupportedSimultaneousLights(scene, maxSimultaneousLights);
     const engine = scene.getEngine();
     const maxTexturesImageUnits = engine.getCaps().maxTexturesImageUnits;
-    const effectiveMaterial = material ?? mesh.material ?? undefined;
     const fragmentSamplerUnitsLimit = typeof maxTexturesImageUnits === "number" ? maxTexturesImageUnits : Number.POSITIVE_INFINITY;
     defines["AREALIGHTUSED"] = false;
     if (defines["CLUSTLIGHT_BATCH"] !== undefined) {
         defines["CLUSTLIGHT_BATCH"] = 0;
         defines["CLUSTLIGHT_SLICES"] = 0;
     }
-    const sharedSamplerUnits = GetSharedSamplerCount(scene, effectiveMaterial, defines);
-    const fragmentSamplerUnitsAvailable = fragmentSamplerUnitsLimit - sharedSamplerUnits;
+    const hasCandidateLights = scene.lightsEnabled && !disableLighting && maxSimultaneousLights > 0 && mesh.lightSources.length > 0;
+    const fragmentSamplerUnitsAvailable = hasCandidateLights ? fragmentSamplerUnitsLimit - GetSharedSamplerCount(scene, material ?? mesh.material ?? undefined, defines) : 0;
 
     let lightIndex = 0;
     let lightSamplerUnitsUsed = 0;
@@ -976,7 +987,7 @@ export function PrepareDefinesForLights(
     };
     const candidateState = { ...state };
 
-    if (scene.lightsEnabled && !disableLighting) {
+    if (hasCandidateLights) {
         for (const light of mesh.lightSources) {
             if (lightIndex === maxSimultaneousLights) {
                 break;
@@ -986,7 +997,10 @@ export function PrepareDefinesForLights(
             const clusteredBatch = defines["CLUSTLIGHT_BATCH"] ?? 0;
             const clusteredSlices = defines["CLUSTLIGHT_SLICES"] ?? 0;
             PrepareDefinesForLight(scene, mesh, light, lightIndex, defines, specularSupported, candidateState);
-            const lightSamplerCount = GetLightSamplerCount(defines, lightIndex, engine.isWebGPU) + (!areaLightsUsed && defines["AREALIGHTUSED"] ? 2 : 0);
+            const lightSamplerCount =
+                GetLightSamplerCount(defines, lightIndex, engine.isWebGPU) +
+                (!areaLightsUsed && defines["AREALIGHTUSED"] ? 2 : 0) +
+                (!state.specularEnabled && candidateState.specularEnabled && defines["SPECULAR"] ? 1 : 0);
             const candidateSamplerUnits = lightSamplerUnitsUsed + lightSamplerCount;
             // A light without sampler demand cannot make the material's sampler usage worse.
             if (candidateSamplerUnits > 0 && candidateSamplerUnits > fragmentSamplerUnitsAvailable) {
@@ -1005,7 +1019,7 @@ export function PrepareDefinesForLights(
 
         const lightsInUse = Math.min(mesh.lightSources.length, requestedSimultaneousLights);
         const uniformBuffersNeeded =
-            maxSimultaneousLights < requestedSimultaneousLights && lightsInUse > maxSimultaneousLights ? lightsInUse + _NonLightVertexUniformBufferCount : undefined;
+            maxSimultaneousLights < requestedSimultaneousLights && lightsInUse > maxSimultaneousLights ? lightsInUse + GetNonLightVertexUniformBufferCount(engine) : undefined;
         if (lightIndex < lightsInUse) {
             WarnAboutClampedLights(
                 engine,

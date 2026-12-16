@@ -1149,6 +1149,11 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
     }
 
     /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: BackgroundMaterialDefines): number {
+        return Number(defines.DIFFUSE);
+    }
+
+    /** @internal */
     public override _usesWorldViewProjectionForGeometryPass(): boolean {
         return true;
     }

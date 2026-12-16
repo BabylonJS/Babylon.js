@@ -232,10 +232,8 @@ export class ReflectionBlock extends ReflectionTextureBaseBlock {
      */
     public override initializeDefines(defines: NodeMaterialDefines): void {
         const texture = this._getTexture();
-        if (texture?.getTextureMatrix) {
-            // This block reuses the same sampler at every LOD, and getActiveTextures already counts its explicit texture.
-            defines._nodeReflectionSamplers = this.texture ? 0 : 1;
-        }
+        // This block reuses the same sampler at every LOD, and getActiveTextures already counts its explicit texture.
+        defines._nodeReflectionSamplers = texture?.getTextureMatrix && !this.texture ? 1 : 0;
     }
 
     /**

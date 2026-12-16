@@ -136,10 +136,8 @@ export class DetailMapConfiguration extends MaterialPluginBase {
         if (this._isEnabled) {
             defines.DETAIL_NORMALBLENDMETHOD = this._normalBlendMethod;
 
-            const engine = scene.getEngine();
-
             if (defines._areTexturesDirty) {
-                if (engine.getCaps().standardDerivatives && this._texture && MaterialFlags.DetailTextureEnabled && this._isEnabled) {
+                if (this._texture && this._usesSampler(scene)) {
                     PrepareDefinesForMergedUV(this._texture, defines, "DETAIL");
                     defines.DETAIL_NORMALBLENDMETHOD = this._normalBlendMethod;
                 } else {
@@ -149,6 +147,15 @@ export class DetailMapConfiguration extends MaterialPluginBase {
         } else {
             defines.DETAIL = false;
         }
+    }
+
+    /**
+     * @internal
+     * @param scene the scene that will use the detail map
+     * @returns whether the detail map requires its sampler
+     */
+    public _usesSampler(scene = this._material.getScene()): boolean {
+        return this._isEnabled && !!this._texture && MaterialFlags.DetailTextureEnabled && scene.getEngine().getCaps().standardDerivatives;
     }
 
     /**

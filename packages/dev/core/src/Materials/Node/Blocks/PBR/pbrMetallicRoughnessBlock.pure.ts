@@ -837,7 +837,7 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             nodeMaterial.imageProcessingConfiguration.prepareDefines(defines);
         }
 
-        if (!defines._areLightsDirty && !defines._areTexturesDirty) {
+        if (!defines._areLightsDirty && !defines._areTexturesDirty && !defines._areImageProcessingDirty) {
             return;
         }
 

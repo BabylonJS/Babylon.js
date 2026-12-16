@@ -230,7 +230,7 @@ export class LightBlock extends NodeMaterialBlock {
      * @param mesh - the mesh to prepare for
      */
     public override prepareDefines(defines: NodeMaterialDefines, nodeMaterial: NodeMaterial, mesh?: AbstractMesh) {
-        if (!mesh || (!defines._areLightsDirty && !defines._areTexturesDirty)) {
+        if (!mesh || (!defines._areLightsDirty && !defines._areTexturesDirty && !defines._areImageProcessingDirty)) {
             return;
         }
 

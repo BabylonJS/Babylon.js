@@ -1028,18 +1028,17 @@ export class StandardMaterial extends StandardMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
 
-        // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
+        this._eventInfo.defines = defines;
+        this._eventInfo.mesh = mesh;
+        this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
         defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Check only the lights in the shader's prepared slots.
         if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, defines["LIGHTCOUNT"], this._disableLighting)) {
             return false;
         }
-
-        // External config
-        this._eventInfo.defines = defines;
-        this._eventInfo.mesh = mesh;
-        this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
 
         // Attribs
         PrepareDefinesForAttributes(mesh, defines, true, true, true);
@@ -1748,6 +1747,21 @@ export class StandardMaterial extends StandardMaterialBase {
         }
 
         return results;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: StandardMaterialDefines): number {
+        return (
+            Number(defines.DIFFUSE) +
+            Number(defines.AMBIENT) +
+            Number(defines.OPACITY) +
+            Number(defines.EMISSIVE) +
+            Number(defines.LIGHTMAP) +
+            Number(defines.BUMP) +
+            Number(defines.REFRACTION) +
+            Number(!!defines["DECAL"]) +
+            Number(this.detailMap._usesSampler())
+        );
     }
 
     /**

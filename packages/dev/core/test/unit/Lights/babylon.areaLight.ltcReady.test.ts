@@ -538,6 +538,15 @@ describe("Area light LTC textures", () => {
         expect(plane.subMeshes[0].effect!.defines).toContain("#define REFLECTION\n");
         expect(plane.subMeshes[0].effect!.defines).toContain("#define ENVIRONMENTBRDF\n");
         expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT0\n");
+
+        reflection.texture = null;
+        engine.getCaps().maxTexturesImageUnits = 3;
+        material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        scene.incrementRenderId();
+        await waitForAsync(() => isReady(material, plane), "the remaining samplers still fit");
+
+        expect(plane.subMeshes[0].effect!.defines).not.toContain("#define REFLECTION\n");
+        expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT0\n");
     });
 
     describe.each([

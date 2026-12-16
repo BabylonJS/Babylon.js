@@ -107,10 +107,10 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
     const webGpuLimit = 12;
     const supportedForWebGpu = 8;
 
-    const makeScene = (maxUniformBuffersPerShaderStage?: number, supportsUniformBuffers = true, maxTexturesImageUnits?: number): Scene => {
+    const makeScene = (maxUniformBuffersPerShaderStage?: number, supportsUniformBuffers = true, maxTexturesImageUnits?: number, isWebGPU = false): Scene => {
         // A single engine instance per scene: the warning is deduped per engine, so handing out a fresh
         // object on every getEngine() call would defeat it.
-        const engine = { getCaps: () => ({ maxUniformBuffersPerShaderStage, maxTexturesImageUnits }), supportsUniformBuffers, isWebGPU: false };
+        const engine = { getCaps: () => ({ maxUniformBuffersPerShaderStage, maxTexturesImageUnits }), supportsUniformBuffers, isWebGPU };
         return {
             lightsEnabled: true,
             shadowsEnabled: false,
@@ -118,6 +118,8 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
             getEngine: () => engine,
         } as unknown as Scene;
     };
+
+    const makeWebGPUScene = () => makeScene(webGpuLimit, true, undefined, true);
 
     const spyOnWarn = () => {
         const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
@@ -155,8 +157,24 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         expect(GetSupportedSimultaneousLights(makeScene(webGpuLimit, false), 10)).toBe(10);
     });
 
-    it("clamps the requested count to the device budget", () => {
-        expect(GetSupportedSimultaneousLights(makeScene(webGpuLimit), 10)).toBe(supportedForWebGpu);
+    it.each([
+        ["WebGL2", false, 9],
+        ["WebGPU", true, 8],
+    ])("caps the generated defines on %s at the device budget", (_backend, isWebGPU, supported) => {
+        const warn = spyOnWarn();
+        const defines = makeDefines();
+        const scene = makeScene(webGpuLimit, true, undefined, isWebGPU);
+        const lightCount = 10;
+
+        PrepareDefinesForLights(scene, makeMesh(lightCount), defines, true, lightCount);
+
+        expect(GetSupportedSimultaneousLights(scene, lightCount)).toBe(supported);
+        expect(defines["LIGHTCOUNT"]).toBe(supported);
+        expect(defines["MAXLIGHTCOUNT"]).toBe(supported);
+        expect(defines["LIGHT" + (supported - 1)]).toBe(true);
+        expect(defines["LIGHT" + supported]).toBeFalsy();
+        expect(String(warn.mock.calls[0][0])).toContain(`${lightCount + webGpuLimit - supported} uniform buffers`);
+        warn.mockRestore();
     });
 
     it("leaves a request that already fits alone", () => {
@@ -167,20 +185,9 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         expect(GetSupportedSimultaneousLights(makeScene(2), 4)).toBe(1);
     });
 
-    it("caps the generated defines at the supported count so pipeline creation stays within the limit", () => {
-        const warn = spyOnWarn();
-        const defines = makeDefines();
-        PrepareDefinesForLights(makeScene(webGpuLimit), makeMesh(10), defines, true, 10);
-        expect(defines["LIGHTCOUNT"]).toBe(supportedForWebGpu);
-        expect(defines["MAXLIGHTCOUNT"]).toBe(supportedForWebGpu);
-        expect(defines["LIGHT" + (supportedForWebGpu - 1)]).toBe(true);
-        expect(defines["LIGHT" + supportedForWebGpu]).toBeFalsy();
-        warn.mockRestore();
-    });
-
     it("warns once, naming maxSimultaneousLights and the supported count", () => {
         const warn = spyOnWarn();
-        const scene = makeScene(webGpuLimit);
+        const scene = makeWebGPUScene();
         PrepareDefinesForLights(scene, makeMesh(10), makeDefines(), true, 10);
         PrepareDefinesForLights(scene, makeMesh(10), makeDefines(), true, 10); // same engine and light count -> deduped
         expect(warn).toHaveBeenCalledTimes(1);
@@ -193,7 +200,7 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
     it("reports the buffer cost of the lights in use, not of maxSimultaneousLights", () => {
         const warn = spyOnWarn();
         // A very high cap on a mesh with 10 lights costs 10 + 4 buffers, not 64 + 4.
-        PrepareDefinesForLights(makeScene(webGpuLimit), makeMesh(10), makeDefines(), true, 64);
+        PrepareDefinesForLights(makeWebGPUScene(), makeMesh(10), makeDefines(), true, 64);
         expect(warn).toHaveBeenCalledTimes(1);
         const message = String(warn.mock.calls[0][0]);
         expect(message.toLowerCase()).toContain("the 10 lights affecting this mesh");
@@ -359,6 +366,23 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         }
     });
 
+    it("recalculates the light budget when material color grading uses the last unit", () => {
+        const scene = makeScene(undefined, false, 1);
+        const mesh = makeMesh(1, (defines) => {
+            defines.IESLIGHTTEXTURE0 = true;
+        });
+        const defines = makeDefines();
+        PrepareDefinesForLights(scene, mesh, defines, true, 1);
+        expect(defines["LIGHTCOUNT"]).toBe(1);
+
+        defines._areLightsDirty = false;
+        defines._areImageProcessingDirty = true;
+        defines.COLORGRADING = true;
+        PrepareDefinesForLights(scene, mesh, defines, true, 1);
+
+        expect(defines["LIGHTCOUNT"]).toBe(0);
+    });
+
     it("keeps the accepted clustered container's layout when rejecting a second container", () => {
         const scene = makeScene(undefined, false, 2);
         const mesh = makeMesh(2, (defines, lightIndex) => {
@@ -489,16 +513,20 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
         expect(bound).toHaveLength(10);
     });
 
-    it("gates readiness on every light the material asked for", () => {
+    it("waits for textures only in the supported light slots", () => {
+        const scene = makeScene(webGpuLimit);
         const mesh = makeMesh(10);
         for (const light of mesh.lightSources) {
             light.areLightTexturesReady = () => true;
         }
-        // Same reasoning as BindLights: readiness stays unclamped so this hot path keeps its original cost.
-        mesh.lightSources[9].areLightTexturesReady = () => false;
-        expect(AreLightsTexturesReady(makeScene(webGpuLimit), mesh, 10)).toBe(false);
-        mesh.lightSources[9].areLightTexturesReady = () => true;
-        expect(AreLightsTexturesReady(makeScene(webGpuLimit), mesh, 10)).toBe(true);
+        const notReady = vi.fn(() => false);
+        mesh.lightSources[9].areLightTexturesReady = notReady;
+        expect(AreLightsTexturesReady(scene, mesh, 10)).toBe(true);
+        expect(notReady).not.toHaveBeenCalled();
+
+        mesh.lightSources[8].areLightTexturesReady = notReady;
+        expect(AreLightsTexturesReady(scene, mesh, 10)).toBe(false);
+        expect(notReady).toHaveBeenCalledOnce();
     });
 
     it("gates readiness on the lights the shader has slots for, and on no others", () => {
@@ -521,14 +549,11 @@ describe("maxSimultaneousLights clamping against shader resource limits", () => 
             light.areLightTexturesReady = () => true;
         }
         mesh.lightSources[8]._isReady = () => false;
-        expect(GetSupportedSimultaneousLights(makeScene(webGpuLimit), 9)).toBe(8);
-        expect(AreLightsReady(makeScene(webGpuLimit), mesh, 9)).toBe(true);
+        const scene = makeWebGPUScene();
+        expect(GetSupportedSimultaneousLights(scene, 9)).toBe(8);
+        expect(AreLightsReady(scene, mesh, 9)).toBe(true);
         mesh.lightSources[7]._isReady = () => false;
-        expect(AreLightsReady(makeScene(webGpuLimit), mesh, 9)).toBe(false);
-        // Unlike AreLightsTexturesReady, which #18797 leaves unclamped on the per-draw path.
-        mesh.lightSources[7]._isReady = () => true;
-        mesh.lightSources[8].areLightTexturesReady = () => false;
-        expect(AreLightsTexturesReady(makeScene(webGpuLimit), mesh, 9)).toBe(false);
+        expect(AreLightsReady(scene, mesh, 9)).toBe(false);
     });
 });
 

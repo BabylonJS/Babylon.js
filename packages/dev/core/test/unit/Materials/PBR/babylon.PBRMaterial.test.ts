@@ -38,6 +38,28 @@ describe("PBRMaterial", () => {
             subject.dispose();
         });
 
+        it("counts assigned metallic and reflectivity maps as one enabled sampler", () => {
+            subject.getCaps().maxTexturesImageUnits = 3;
+            const material = new PBRMaterial("sampler-budget", scene);
+            material.metallicTexture = new Texture(null, scene);
+            material.reflectivityTexture = new Texture(null, scene);
+            vi.spyOn(material.metallicTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            vi.spyOn(material.reflectivityTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            const light = new SpotLight("spot", Vector3.Zero(), new Vector3(0, -1, 0), Math.PI / 4, 2, scene);
+            light.iesProfileTexture = new Texture(null, scene);
+            vi.spyOn(light.iesProfileTexture, "isReady").mockReturnValue(true);
+            const mesh = CreatePlane("plane", {}, scene);
+            mesh.material = material;
+            const subMesh = mesh.subMeshes[0];
+
+            material.isReadyForSubMesh(mesh, subMesh);
+
+            const defines = subMesh.materialDefines as PBRMaterialDefines;
+            expect(defines.REFLECTIVITY).toBe(true);
+            expect(defines.ENVIRONMENTBRDF).toBe(true);
+            expect(defines.LIGHTCOUNT).toBe(1);
+        });
+
         it.each([false, true])("budgets IES light textures on the first effect (with environment: %s)", (withEnvironment) => {
             subject.getCaps().maxTexturesImageUnits = 1;
             subject.getCaps().textureLOD = true;

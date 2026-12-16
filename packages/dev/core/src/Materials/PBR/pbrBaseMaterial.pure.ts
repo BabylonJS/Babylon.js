@@ -1934,14 +1934,14 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
 
-        // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
         defines._needNormals = true;
 
-        // External config
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Attribs
         PrepareDefinesForAttributes(mesh, defines, true, true, true, this._transparencyMode !== PBRBaseMaterial.PBRMATERIAL_OPAQUE);
@@ -2464,6 +2464,56 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         }
 
         return this.getScene().environmentTexture;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: PBRMaterialDefines): number {
+        let count =
+            Number(defines.ALBEDO) +
+            Number(defines.BASE_WEIGHT) +
+            Number(defines.BASE_DIFFUSE_ROUGHNESS) +
+            Number(defines.AMBIENT) +
+            Number(defines.BENTNORMAL) +
+            Number(defines.OPACITY) +
+            Number(defines.EMISSIVE) +
+            Number(defines.LIGHTMAP) +
+            Number(defines.REFLECTIVITY) +
+            Number(defines.MICROSURFACEMAP) +
+            Number(defines.METALLIC_REFLECTANCE) +
+            Number(defines.REFLECTANCE) +
+            Number(defines.BUMP) +
+            Number(!!defines["DECAL"]) +
+            Number(this.detailMap._usesSampler());
+        if (defines["CLEARCOAT"]) {
+            count +=
+                Number(!!defines["CLEARCOAT_TEXTURE"]) +
+                Number(!!defines["CLEARCOAT_TEXTURE_ROUGHNESS"] && !defines["CLEARCOAT_USE_ROUGHNESS_FROM_MAINTEXTURE"]) +
+                Number(!!defines["CLEARCOAT_BUMP"]) +
+                Number(!!defines["CLEARCOAT_TINT_TEXTURE"]);
+        }
+        if (defines["IRIDESCENCE"]) {
+            count += Number(!!defines["IRIDESCENCE_TEXTURE"]) + Number(!!defines["IRIDESCENCE_THICKNESS_TEXTURE"]);
+        }
+        if (defines["SHEEN"]) {
+            count +=
+                Number(!!defines["SHEEN_TEXTURE"]) +
+                Number(!!defines["SHEEN_ROUGHNESS"] && !!defines["SHEEN_TEXTURE_ROUGHNESS"] && !defines["SHEEN_USE_ROUGHNESS_FROM_MAINTEXTURE"]);
+        }
+        if (defines["ANISOTROPIC"] && defines["ANISOTROPIC_TEXTURE"]) {
+            count++;
+        }
+        if (defines["SUBSURFACE"]) {
+            count +=
+                Number(!!defines["SS_THICKNESSANDMASK_TEXTURE"]) +
+                Number(!!defines["SS_REFRACTIONINTENSITY_TEXTURE"]) +
+                Number(!!defines["SS_TRANSLUCENCYINTENSITY_TEXTURE"]) +
+                Number(!!defines["SS_TRANSLUCENCYCOLOR_TEXTURE"]);
+            if (defines["SS_REFRACTION"]) {
+                const usesEyeLayers = defines.MULTIVIEW && !defines["SS_REFRACTIONMAP_3D"] && defines["SS_REFRACTIONMAP_EYE_LAYERS"];
+                count += defines.LODBASEDMICROSFURACE || usesEyeLayers ? 1 : 3;
+            }
+        }
+        return count;
     }
 
     /**

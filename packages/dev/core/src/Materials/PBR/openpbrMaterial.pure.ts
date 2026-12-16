@@ -3049,6 +3049,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         return results;
     }
 
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: OpenPBRMaterialDefines): number {
+        let count = defines._lightBudgetExtraSamplers + Number(!!defines["DECAL"]) + Number(!!defines["DETAIL"]);
+        for (const key in this._samplersList) {
+            if (defines[this._samplersList[key].textureDefine]) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     /**
      * Returns an array of the actively used textures.
      * @returns - Array of BaseTextures
@@ -3704,19 +3715,23 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.markAsUnprocessed();
         }
 
-        // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
-        const extraSamplers = Number(defines.FUZZENVIRONMENTBRDF) + Number(UsesBlueNoiseSampler(defines));
+        const extraSamplers =
+            Number(defines.FUZZENVIRONMENTBRDF) +
+            Number(UsesBlueNoiseSampler(defines)) +
+            Number(defines.REFRACTED_BACKGROUND) +
+            (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING ? 2 : 0);
         if (defines._lightBudgetExtraSamplers !== extraSamplers) {
             defines._lightBudgetExtraSamplers = extraSamplers;
             defines.markAsLightDirty();
         }
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
         defines._needNormals = true;
 
-        // External config
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Attribs
         // Vertex alpha is gated by TRANSPARENCY_MODE_BLENDS in the shader, which follows transparencyMode changes.

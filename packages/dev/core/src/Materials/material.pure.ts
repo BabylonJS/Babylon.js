@@ -1869,6 +1869,15 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
+     * @internal Counts built-in fragment samplers other than those for lighting, IBL, OIT and color grading.
+     * @param _defines the prepared material defines
+     * @returns the sampler count, or undefined to estimate it from the material's textures
+     */
+    public _getMaterialSamplerCountForLightBudget(_defines: MaterialDefines): number | undefined {
+        return undefined;
+    }
+
+    /**
      * Specifies if the material uses a texture
      * @param texture defines the texture to check against the material
      * @returns a boolean specifying if the material uses the texture
