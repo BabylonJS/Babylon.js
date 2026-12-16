@@ -163,6 +163,20 @@ export class SubMesh implements ICullable {
     public setEffect(effect: Nullable<Effect>, defines: Nullable<string | MaterialDefines> = null, materialContext?: IMaterialContext, resetContext = true) {
         const drawWrapper = this._drawWrapper;
         drawWrapper.setEffect(effect, defines, resetContext);
+        this._setMaterialContext(drawWrapper, effect, materialContext);
+    }
+
+    /**
+     * @internal
+     * Same as setEffect, for an effect the caller got from engine.createEffect: the draw wrapper takes that reference (see DrawWrapper._takeEffect)
+     */
+    public _takeEffect(effect: Nullable<Effect>, defines: Nullable<string | MaterialDefines> = null, materialContext?: IMaterialContext, resetContext = true) {
+        const drawWrapper = this._drawWrapper;
+        drawWrapper._takeEffect(effect, defines, resetContext);
+        this._setMaterialContext(drawWrapper, effect, materialContext);
+    }
+
+    private _setMaterialContext(drawWrapper: DrawWrapper, effect: Nullable<Effect>, materialContext: IMaterialContext | undefined) {
         if (materialContext !== undefined) {
             drawWrapper.materialContext = materialContext;
         }

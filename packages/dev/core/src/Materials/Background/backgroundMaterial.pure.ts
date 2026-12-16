@@ -835,7 +835,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
                 },
                 engine
             );
-            subMesh.setEffect(effect, defines, this._materialContext);
+            subMesh._takeEffect(effect, defines, this._materialContext);
 
             this.buildUniformLayout();
         }

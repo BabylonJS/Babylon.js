@@ -1320,6 +1320,8 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
             // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
             if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
+                // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
                 keptPreviousEffect = true;
 
@@ -1332,7 +1334,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                 }
             } else {
                 scene.resetCachedMaterial();
-                subMesh.setEffect(effect, defines, this._materialContext);
+                subMesh._takeEffect(effect, defines, this._materialContext);
             }
         }
 

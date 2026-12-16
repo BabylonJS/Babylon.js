@@ -1644,7 +1644,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             }
 
             const shaderLanguage = this._engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL;
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this._engine.createEffect(
                     "gpuRenderParticles",
                     <IEffectCreationOptions>{
@@ -2666,6 +2666,12 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
 
         this._releaseBuffers();
         this._platform.releaseVertexBuffers();
+        this._platform.dispose?.();
+
+        if (this._linesIndexBufferUseInstancing) {
+            this._engine._releaseBuffer(this._linesIndexBufferUseInstancing);
+            this._linesIndexBufferUseInstancing = null;
+        }
 
         for (let i = 0; i < this._renderVertexBuffers.length; ++i) {
             const rvb = this._renderVertexBuffers[i];

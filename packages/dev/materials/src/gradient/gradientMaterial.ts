@@ -251,7 +251,7 @@ export class GradientMaterial extends PushMaterial {
                 shaderLanguage: this._shaderLanguage,
             });
 
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     <IEffectCreationOptions>{
