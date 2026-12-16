@@ -407,7 +407,13 @@ export class InstancedMesh extends AbstractMesh {
         }
 
         const bias = this._sourceMesh.geometry ? this._sourceMesh.geometry.boundingBias : null;
-        this._refreshBoundingInfo(this._sourceMesh._getData(options, null, VertexBuffer.PositionKind), bias);
+        const isRawGeometry = !(
+            options.cache ||
+            (options.applyMorph && this._sourceMesh.morphTargetManager) ||
+            (options.applySkeleton && this._sourceMesh.skeleton) ||
+            (options.applyBakedVertexAnimation && this._sourceMesh.bakedVertexAnimationManager?.isEnabled)
+        );
+        this._refreshBoundingInfo(this._sourceMesh._getData(options, null, VertexBuffer.PositionKind), bias, isRawGeometry);
         return this;
     }
 

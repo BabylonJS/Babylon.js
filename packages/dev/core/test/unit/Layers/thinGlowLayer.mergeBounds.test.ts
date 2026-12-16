@@ -1282,10 +1282,24 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
 
                 mesh.refreshBoundingInfo();
 
-                // In-place reConstruct shrinking bounds below geometry.extend -> fullscreen fallback
+                // In-place reConstruct, scale, and centerOn shrinking/shifting bounds below geometry.extend -> fullscreen fallback
                 mesh.getBoundingInfo().reConstruct(new Vector3(-0.01, -0.01, -0.01), new Vector3(0.01, 0.01, 0.01));
                 const shrunkCapture = renderAndCaptureCompose(scene, engine, glow);
                 expect(shrunkCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                mesh.refreshBoundingInfo();
+
+                mesh.getBoundingInfo().scale(0.1);
+                const scaledCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(scaledCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                mesh.refreshBoundingInfo();
+
+                const origCenter = mesh.getBoundingInfo().boundingBox.center.clone();
+                const origExtend = mesh.getBoundingInfo().boundingBox.extendSize.clone();
+                mesh.getBoundingInfo().centerOn(origCenter.add(new Vector3(0.25, 0, 0)), origExtend);
+                const shiftedCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(shiftedCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
 
                 mesh.refreshBoundingInfo();
 
@@ -1296,12 +1310,7 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
 
                 mesh.getBoundingInfo().isLocked = false;
 
-                // convertToFlatShadedMesh uses internal setBoundingInfo -> static mesh keeps tight bounds
-                mesh.convertToFlatShadedMesh();
-                const flatShadedCapture = renderAndCaptureCompose(scene, engine, glow);
-                expect(flatShadedCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
-
-                // Partial subMesh.setBoundingInfo -> fullscreen fallback
+                // Partial subMesh.setBoundingInfo on an indexed mesh -> fullscreen fallback
                 const vCount = mesh.getTotalVertices();
                 const iCount = mesh.getTotalIndices();
                 const half = Math.floor(iCount / 6) * 3;
@@ -1314,6 +1323,12 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
                 sub0.setBoundingInfo(new BoundingInfo(new Vector3(-0.01, -0.01, -0.01), new Vector3(0.01, 0.01, 0.01)));
                 const subCustomCapture = renderAndCaptureCompose(scene, engine, glow);
                 expect(subCustomCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Restore a single global submesh, then convertToFlatShadedMesh uses internal setBoundingInfo -> static mesh keeps tight bounds
+                mesh._createGlobalSubMesh(true);
+                mesh.convertToFlatShadedMesh();
+                const flatShadedCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(flatShadedCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
             } finally {
                 await vi.dynamicImportSettled();
                 scene.dispose();
@@ -1336,6 +1351,209 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
                 inst.alwaysSelectAsActiveMesh = true;
                 const fallback = renderAndCaptureCompose(scene, engine, glow);
                 expect(fallback.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+    });
+
+    it("falls back to fullscreen when partial submesh bounds are mutated in place (reConstruct, scale, centerOn, direct edits), unrefreshed, or stale, and restores tight bounds on refreshBoundingInfo", async () => {
+        // 1. Two partial submeshes on a large static emissive mesh shrunk in place via reConstruct, scale, centerOn, direct edit, isLocked, and custom data
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const { mesh } = createBox("largePartial", scene, new Vector3(0.5, 0.25, 2), 4.0, new Color3(1, 0.6, 0.1));
+                const vCount = mesh.getTotalVertices();
+                const iCount = mesh.getTotalIndices();
+                const half = Math.floor(iCount / 6) * 3;
+                mesh.releaseSubMeshes();
+                const sub0 = new SubMesh(0, 0, vCount, 0, half, mesh);
+                const sub1 = new SubMesh(0, 0, vCount, half, iCount - half, mesh);
+                expect(sub0.IsGlobal).toBe(false);
+                expect(sub1.IsGlobal).toBe(false);
+
+                await warmScene(scene);
+
+                // Baseline untouched partial submeshes produce tight bounds covering the full mesh
+                const tightCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(tightCapture.composeDrawCount).toBe(1);
+                expect(tightCapture.mergeBoundsCalls).toHaveLength(1);
+                const [halfWMinus1, halfHMinus1, centerX, centerY] = tightCapture.mergeBoundsCalls[0];
+                const halfW = halfWMinus1 + 1;
+                const halfH = halfHMinus1 + 1;
+                expect(halfW).toBeLessThan(1);
+                expect(halfH).toBeLessThan(1);
+                expect(halfW * halfH).toBeLessThan(0.9);
+                mesh.computeWorldMatrix(true);
+                const vp = scene.getTransformMatrix();
+                for (const c of mesh.getBoundingInfo().boundingBox.vectorsWorld) {
+                    const ndc = Vector3.TransformCoordinates(c, vp);
+                    expect(ndc.x).toBeGreaterThanOrEqual(centerX - halfW);
+                    expect(ndc.x).toBeLessThanOrEqual(centerX + halfW);
+                    expect(ndc.y).toBeGreaterThanOrEqual(centerY - halfH);
+                    expect(ndc.y).toBeLessThanOrEqual(centerY + halfH);
+                }
+
+                // Shrink BOTH partial submesh boxes in place with reConstruct, keeping their centers in view
+                for (const sub of [sub0, sub1]) {
+                    const bi = sub.getBoundingInfo();
+                    const center = bi.boundingBox.center.clone();
+                    const eps = new Vector3(0.05, 0.05, 0.05);
+                    bi.reConstruct(center.subtract(eps), center.add(eps), mesh.getWorldMatrix());
+                    expect(sub._hasCustomBoundingInfo).toBe(false);
+                }
+                const reConstructCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(reConstructCapture.composeDrawCount).toBe(1);
+                expect(reConstructCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Refreshing partial submeshes from geometry restores tight bounds
+                sub0.refreshBoundingInfo();
+                sub1.refreshBoundingInfo();
+                const refreshedCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(refreshedCapture.composeDrawCount).toBe(1);
+                expect(refreshedCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // In-place scale(< 1) on a partial submesh falls back to fullscreen
+                sub0.getBoundingInfo().scale(0.1);
+                const scaledCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(scaledCapture.composeDrawCount).toBe(1);
+                expect(scaledCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // mesh.refreshBoundingInfo() restores tight bounds for partial submeshes too
+                mesh.refreshBoundingInfo();
+                const meshRefreshedCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(meshRefreshedCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // In-place centerOn shifting a partial submesh box falls back to fullscreen
+                const sub0Bb = sub0.getBoundingInfo().boundingBox;
+                sub0.getBoundingInfo().centerOn(sub0Bb.center.add(new Vector3(0.5, 0, 0)), sub0Bb.extendSize.clone());
+                const centerOnCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(centerOnCapture.composeDrawCount).toBe(1);
+                expect(centerOnCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                sub0.refreshBoundingInfo();
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // Direct boundingBox.minimum mutation on a partial submesh falls back to fullscreen
+                sub1.getBoundingInfo().boundingBox.minimum.addInPlaceFromFloats(0.5, 0.5, 0.5);
+                const directEditCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(directEditCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                sub1.refreshBoundingInfo();
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // Locked partial submesh boundingInfo falls back to fullscreen
+                sub1.getBoundingInfo().isLocked = true;
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+                sub1.getBoundingInfo().isLocked = false;
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // Custom caller-supplied data to subMesh.refreshBoundingInfo(data) clears snapshot -> fullscreen fallback
+                sub0.refreshBoundingInfo(new Float32Array(vCount * 3));
+                expect(sub0._geometryBoundingSnapshot).toBeNull();
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                sub0.refreshBoundingInfo();
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls[0][0]).toBeLessThan(0);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 2. Partial submeshes created with createBoundingBox = false (no geometry snapshot) fall back to fullscreen until refreshed
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const { mesh } = createBox("noBBoxPartial", scene, new Vector3(0.5, 0.25, 2), 4.0, new Color3(0.2, 1, 0.6));
+                await warmScene(scene);
+
+                const vCount = mesh.getTotalVertices();
+                const iCount = mesh.getTotalIndices();
+                const half = Math.floor(iCount / 6) * 3;
+                mesh.releaseSubMeshes();
+                const sub0 = new SubMesh(0, 0, vCount, 0, half, mesh, undefined, false);
+                const sub1 = new SubMesh(0, 0, vCount, half, iCount - half, mesh, undefined, false);
+                expect(sub0._geometryBoundingSnapshot).toBeNull();
+                expect(sub1._geometryBoundingSnapshot).toBeNull();
+
+                const unrefreshedCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(unrefreshedCapture.composeDrawCount).toBe(1);
+                expect(unrefreshedCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                sub0.refreshBoundingInfo();
+                sub1.refreshBoundingInfo();
+                const refreshedCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(refreshedCapture.composeDrawCount).toBe(1);
+                expect(refreshedCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 3. mesh.subdivide(2), stale submesh indexCount / setIndices(..., dontForceSubMeshRecreation=true) / setVerticesData, and SubMesh shape stability & clone
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const { mesh } = createBox("subdivided", scene, new Vector3(0.5, 0.25, 2), 4.0, new Color3(0.4, 0.7, 1));
+                mesh.subdivide(2);
+                expect(mesh.subMeshes).toHaveLength(2);
+                await warmScene(scene);
+
+                // subdivide(2) refreshes from geometry -> tight bounds apply
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // Mutating subMesh.indexCount invalidates snapshot -> fullscreen fallback
+                const origCount = mesh.subMeshes[0].indexCount;
+                mesh.subMeshes[0].indexCount = mesh.getTotalIndices();
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+                mesh.subMeshes[0].indexCount = origCount;
+                mesh.subMeshes[0].refreshBoundingInfo();
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // Replacing indices with dontForceSubMeshRecreation=true invalidates snapshot -> fullscreen fallback
+                const indices = mesh.getIndices()!.slice();
+                mesh.setIndices(indices, null, false, true);
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+                mesh.refreshBoundingInfo();
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // Replacing static position buffer with same vertex count leaves partial submeshes intact -> version mismatch forces fullscreen fallback
+                const positions = mesh.getVerticesData(VertexBuffer.PositionKind)!.slice();
+                mesh.setVerticesData(VertexBuffer.PositionKind, positions, false);
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+                mesh.refreshBoundingInfo();
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // SubMesh shape stability across createBoundingBox=false/true, refreshBoundingInfo, setBoundingInfo, and clone
+                const vCount = mesh.getTotalVertices();
+                const iCount = mesh.getTotalIndices();
+                const half = Math.floor(iCount / 6) * 3;
+                const shapedA = new SubMesh(0, 0, vCount, 0, half, mesh, undefined, true, false);
+                const expectedKeys = Object.keys(shapedA);
+                const shapedB = new SubMesh(0, 0, vCount, 0, half, mesh, undefined, false, false);
+                expect(Object.keys(shapedB)).toEqual(expectedKeys);
+                shapedA.refreshBoundingInfo();
+                expect(Object.keys(shapedA)).toEqual(expectedKeys);
+                const shrunkCloneSource = shapedA.clone(mesh);
+                expect(Object.keys(shrunkCloneSource)).toEqual(expectedKeys);
+                shrunkCloneSource.dispose();
+                shapedA.setBoundingInfo(new BoundingInfo(new Vector3(-1, -1, -1), new Vector3(1, 1, 1)));
+                expect(Object.keys(shapedA)).toEqual(expectedKeys);
+
+                // Cloning a partial submesh whose box was shrunk in place still preserves the true geometry snapshot so the clone falls back too
+                mesh.subMeshes[0].getBoundingInfo().reConstruct(new Vector3(-0.05, -0.05, -0.05), new Vector3(0.05, 0.05, 0.05), mesh.getWorldMatrix());
+                const clonedMesh = mesh.clone("clonedShrunk", null, true)!;
+                clonedMesh.releaseSubMeshes();
+                mesh.subMeshes[0].clone(clonedMesh, clonedMesh);
+                mesh.subMeshes[1].clone(clonedMesh, clonedMesh);
+                mesh.setEnabled(false);
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
             } finally {
                 await vi.dynamicImportSettled();
                 scene.dispose();

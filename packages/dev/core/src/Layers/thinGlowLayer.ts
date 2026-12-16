@@ -464,6 +464,7 @@ export class ThinGlowLayer extends ThinEffectLayer {
             effectiveMesh.infiniteDistance ||
             !!masterMesh?.infiniteDistance ||
             renderingMesh.hasThinInstances ||
+            ownerMesh.hasThinInstances ||
             renderingMesh._instanceDataStorage.manualUpdate ||
             renderingMesh.useBones ||
             (renderingMesh.morphTargetManager !== null && renderingMesh.morphTargetManager.numInfluencers > 0) ||
@@ -482,8 +483,9 @@ export class ThinGlowLayer extends ThinEffectLayer {
             return;
         }
 
-        const extend = renderingMesh.geometry?.extend;
-        if (!extend || !this._isValidLocalBounds(extend.minimum, extend.maximum)) {
+        const geometry = renderingMesh.geometry;
+        const extend = geometry?.extend;
+        if (!geometry || !extend || !this._isValidLocalBounds(extend.minimum, extend.maximum)) {
             this._mergeBoundsFallback = true;
             return;
         }
@@ -516,21 +518,45 @@ export class ThinGlowLayer extends ThinEffectLayer {
             maxX = bb.maximum.x;
             maxY = bb.maximum.y;
             maxZ = bb.maximum.z;
-        } else {
-            const isGlobalSubMesh = subMesh.IsGlobal;
-            const subMeshBoundingInfo = isGlobalSubMesh ? null : subMesh.getBoundingInfo();
-            const boundingInfo = subMeshBoundingInfo ?? renderingMesh.getBoundingInfo();
+        } else if (subMesh.IsGlobal) {
+            const boundingInfo = renderingMesh.getBoundingInfo();
             if (
                 !boundingInfo ||
                 boundingInfo.isLocked ||
                 !this._isValidLocalBounds(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum) ||
-                ((isGlobalSubMesh || !subMeshBoundingInfo) &&
-                    !this._boxCoversExtend(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum, extend.minimum, extend.maximum))
+                !this._boxCoversExtend(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum, extend.minimum, extend.maximum)
             ) {
                 this._mergeBoundsFallback = true;
                 return;
             }
             const bb = boundingInfo.boundingBox;
+            minX = bb.minimum.x;
+            minY = bb.minimum.y;
+            minZ = bb.minimum.z;
+            maxX = bb.maximum.x;
+            maxY = bb.maximum.y;
+            maxZ = bb.maximum.z;
+        } else {
+            const subMeshBoundingInfo = subMesh.getBoundingInfo();
+            const snapshot = subMesh._geometryBoundingSnapshot;
+            if (
+                !subMeshBoundingInfo ||
+                subMeshBoundingInfo.isLocked ||
+                renderingMesh.isUnIndexed ||
+                geometry._indexBufferIsUpdatable ||
+                !snapshot ||
+                snapshot.indexStart !== subMesh.indexStart ||
+                snapshot.indexCount !== subMesh.indexCount ||
+                snapshot.geometryId !== geometry.uniqueId ||
+                snapshot.geometryVersion !== geometry._boundingSnapshotVersion ||
+                !this._isValidLocalBounds(snapshot.minimum, snapshot.maximum) ||
+                !this._isValidLocalBounds(subMeshBoundingInfo.boundingBox.minimum, subMeshBoundingInfo.boundingBox.maximum) ||
+                !this._boxCoversExtend(subMeshBoundingInfo.boundingBox.minimum, subMeshBoundingInfo.boundingBox.maximum, snapshot.minimum, snapshot.maximum)
+            ) {
+                this._mergeBoundsFallback = true;
+                return;
+            }
+            const bb = subMeshBoundingInfo.boundingBox;
             minX = bb.minimum.x;
             minY = bb.minimum.y;
             minZ = bb.minimum.z;

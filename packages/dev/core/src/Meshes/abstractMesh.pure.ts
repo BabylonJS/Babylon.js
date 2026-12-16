@@ -1893,7 +1893,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     /**
      * @internal
      */
-    public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>): void {
+    public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>, isRawGeometry = false): void {
         if (data) {
             const extend = extractMinAndMax(data, 0, this.getTotalVertices(), bias);
             if (this._boundingInfo) {
@@ -1906,7 +1906,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         if (this.subMeshes) {
             for (let index = 0; index < this.subMeshes.length; index++) {
-                this.subMeshes[index].refreshBoundingInfo(data);
+                this.subMeshes[index]._refreshBoundingInfo(data, isRawGeometry);
             }
         }
 

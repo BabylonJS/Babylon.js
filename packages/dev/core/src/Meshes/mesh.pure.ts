@@ -1901,7 +1901,13 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         const bias = this.geometry ? this.geometry.boundingBias : null;
-        this._refreshBoundingInfo(this._getData(options, null, VertexBuffer.PositionKind), bias);
+        const isRawGeometry = !(
+            options.cache ||
+            (options.applyMorph && this.morphTargetManager) ||
+            (options.applySkeleton && this.skeleton) ||
+            (options.applyBakedVertexAnimation && this.bakedVertexAnimationManager?.isEnabled)
+        );
+        this._refreshBoundingInfo(this._getData(options, null, VertexBuffer.PositionKind), bias, isRawGeometry);
         return this;
     }
 
