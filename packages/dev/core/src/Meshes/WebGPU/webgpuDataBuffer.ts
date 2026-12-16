@@ -3,7 +3,7 @@ import { type Nullable } from "../../types";
 
 /** @internal */
 export class WebGPUDataBuffer extends DataBuffer {
-    private _buffer: Nullable<GPUBuffer>;
+    private _buffer: Nullable<GPUBuffer> = null;
 
     // Used to make sure the buffer is not recreated twice after a context loss/restoration
     /** @internal */
@@ -18,9 +18,7 @@ export class WebGPUDataBuffer extends DataBuffer {
     public constructor(resource?: GPUBuffer, capacity = 0) {
         super();
         this.capacity = capacity;
-        if (resource) {
-            this._buffer = resource;
-        }
+        this._buffer = resource ?? null;
     }
 
     /** @internal */

@@ -64,8 +64,8 @@ export class WebGPUMaterialContext implements IMaterialContext {
     }
 
     public reset(): void {
-        this.samplers = {};
-        this.textures = {};
+        this.samplers = Object.create(null);
+        this.textures = Object.create(null);
         this.isDirty = true;
         this._numFloatOrDepthTextures = 0;
         this._numExternalTextures = 0;
