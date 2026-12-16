@@ -141,7 +141,7 @@ describe("ProceduralTexture resize", () => {
         });
         await texture.getContent();
 
-        const createEffectSpy = vi.spyOn(engine, "createEffect").mockReturnValue({ isReady: () => false, dispose: () => {} } as unknown as Effect);
+        const createEffectSpy = vi.spyOn(engine, "createEffect").mockReturnValue({ isReady: () => false, dispose: () => {}, getEngine: () => engine } as unknown as Effect);
         texture.isReady();
         createEffectSpy.mock.calls[0][7]!(texture.getEffect(), "compilation failed");
 
@@ -162,7 +162,7 @@ describe("ProceduralTexture resize", () => {
         (texture as unknown as { _frameId: number })._frameId++;
         texture.getContent();
 
-        const createEffectSpy = vi.spyOn(engine, "createEffect").mockReturnValue({ isReady: () => false, dispose: () => {} } as unknown as Effect);
+        const createEffectSpy = vi.spyOn(engine, "createEffect").mockReturnValue({ isReady: () => false, dispose: () => {}, getEngine: () => engine } as unknown as Effect);
         texture.isReady();
         createEffectSpy.mock.calls[0][7]!(texture.getEffect(), "compilation failed");
         await Promise.resolve();
