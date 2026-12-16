@@ -43,8 +43,9 @@ export class WorkerPool implements IDisposable {
      * Pushes an action to the worker pool. If all the workers are active, the action will be
      * pended until a worker has completed its action.
      * @param action The action to perform. Call onComplete when the action is complete.
+     * @param _onError Called instead of the action when the worker created for it fails to initialize (AutoReleaseWorkerPool)
      */
-    public push(action: (worker: Worker, onComplete: () => void) => void): void {
+    public push(action: (worker: Worker, onComplete: () => void) => void, _onError?: (error: unknown) => void): void {
         if (!this._executeOnIdleWorker(action)) {
             this._pendingActions.push(action);
         }
@@ -108,6 +109,7 @@ export class AutoReleaseWorkerPool extends WorkerPool {
     private readonly _maxWorkers: number;
     private readonly _createWorkerAsync: () => Promise<Worker>;
     private readonly _options: AutoReleaseWorkerPoolOptions;
+    private readonly _pendingOnErrors = new WeakMap<(worker: Worker, onComplete: () => void) => void, (error: unknown) => void>();
 
     constructor(maxWorkers: number, createWorkerAsync: () => Promise<Worker>, options = AutoReleaseWorkerPool.DefaultOptions) {
         super([]);
@@ -117,17 +119,33 @@ export class AutoReleaseWorkerPool extends WorkerPool {
         this._options = options;
     }
 
-    public override push(action: (worker: Worker, onComplete: () => void) => void): void {
+    public override push(action: (worker: Worker, onComplete: () => void) => void, onError?: (error: unknown) => void): void {
         if (!this._executeOnIdleWorker(action)) {
             if (this._workerInfos.length < this._maxWorkers) {
                 const workerInfo: IWorkerInfo = {
-                    workerPromise: this._createWorkerAsync(),
+                    // eslint-disable-next-line github/no-then
+                    workerPromise: this._createWorkerAsync().catch(async (error: unknown) => {
+                        // A worker that failed to initialize runs no action: it leaves the pool, and the next pending action is pushed again
+                        const index = this._workerInfos.indexOf(workerInfo);
+                        if (index !== -1) {
+                            this._workerInfos.splice(index, 1);
+                        }
+                        onError?.(error);
+                        const nextAction = this._pendingActions.shift();
+                        if (nextAction) {
+                            this.push(nextAction, this._pendingOnErrors.get(nextAction));
+                        }
+                        return await new Promise<Worker>(() => {});
+                    }),
                     idle: false,
                 };
                 this._workerInfos.push(workerInfo);
                 this._execute(workerInfo, action);
             } else {
                 this._pendingActions.push(action);
+                if (onError) {
+                    this._pendingOnErrors.set(action, onError);
+                }
             }
         }
     }

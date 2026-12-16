@@ -159,11 +159,13 @@ export abstract class DracoCodec implements IDisposable {
                 return new AutoReleaseWorkerPool(numberOfWorkers, () => {
                     // synchronous, so that an error creating the worker rejects the task that requested it
                     const worker = new Worker(workerBlobUrl);
-                    // The pool never runs a task on a worker that failed to initialize, so the task would never settle. When the worker
-                    // script ran but could not load the codec module (importScripts failed), the worker raises an error event for every
-                    // task, which rejects it: give the pool that worker.
+                    // a worker that fails to initialize (its script blocked, or the codec module failed to load) rejects the task given
+                    // to it with the error, and leaves the pool
                     // eslint-disable-next-line github/no-then
-                    return initializeWebWorker(worker, wasmBinary, codecInfo.url).catch(() => worker);
+                    return initializeWebWorker(worker, wasmBinary, codecInfo.url).catch((error: unknown) => {
+                        worker.terminate();
+                        throw error;
+                    });
                 });
             });
         } else {
