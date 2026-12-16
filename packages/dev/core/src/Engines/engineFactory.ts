@@ -40,7 +40,7 @@ export class EngineFactory {
             if (webgpuOptions.xrCompatible !== undefined) {
                 adapterOptions.xrCompatible = webgpuOptions.xrCompatible;
             }
-            let adapter: GPUAdapter | null = null;
+            let adapter: GPUAdapter | null;
             try {
                 adapter = await navigator.gpu.requestAdapter(adapterOptions);
             } catch {
