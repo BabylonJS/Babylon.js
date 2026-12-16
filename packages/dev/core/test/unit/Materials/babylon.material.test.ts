@@ -159,7 +159,14 @@ describe("Babylon Material", function () {
             vi.spyOn(subject, "_preparePipelineContextAsync").mockImplementationOnce((...args) => {
                 compile = () => prepare(...args);
             });
-            const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh");
+            // The effect of the temporary submesh after each poll (forceCompilation then gives it to the material and clears the submesh)
+            const isReadyForSubMeshOriginal = material.isReadyForSubMesh.bind(material);
+            const polledEffects: unknown[] = [];
+            const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh").mockImplementation((polledMesh, subMesh, useInstances) => {
+                const isReady = isReadyForSubMeshOriginal(polledMesh, subMesh, useInstances);
+                polledEffects.push(subMesh.effect);
+                return isReady;
+            });
 
             const compiled = new Promise<void>((resolve) => material.forceCompilation(mesh, () => resolve()));
             await vi.waitFor(() => expect(compile).toBeDefined());
@@ -168,7 +175,9 @@ describe("Babylon Material", function () {
             compile!();
             await compiled;
 
-            expect(onCompiled).toHaveBeenCalledExactlyOnceWith(isReadyForSubMesh.mock.calls[0][1].effect);
+            expect(polledEffects[0]).toBeTruthy();
+            expect(new Set(polledEffects).size).toBe(1);
+            expect(onCompiled).toHaveBeenCalledExactlyOnceWith(polledEffects[0]);
 
             scene.dispose();
         });
