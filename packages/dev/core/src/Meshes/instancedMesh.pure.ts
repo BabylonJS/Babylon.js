@@ -80,6 +80,7 @@ export class InstancedMesh extends AbstractMesh {
             // without skeleton or morphTargetManager, use bounding info of source mesh directly
             const boundingInfo = source.getBoundingInfo();
             this.buildBoundingInfo(boundingInfo.minimum, boundingInfo.maximum);
+            this._hasCustomBoundingInfo = source._hasCustomBoundingInfo;
         } else {
             this.refreshBoundingInfo(true, true);
         }

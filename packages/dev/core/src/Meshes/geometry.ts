@@ -326,6 +326,7 @@ export class Geometry implements IGetSetVerticesData {
             for (let index = 0; index < numOfMeshes; index++) {
                 const mesh = meshes[index];
                 mesh.buildBoundingInfo(minimum, maximum);
+                mesh._hasCustomBoundingInfo = false;
                 mesh._createGlobalSubMesh(mesh.isUnIndexed);
                 mesh.computeWorldMatrix(true);
                 mesh.synchronizeInstances();
@@ -403,6 +404,7 @@ export class Geometry implements IGetSetVerticesData {
                 } else {
                     mesh.buildBoundingInfo(this._extend.minimum, this._extend.maximum);
                 }
+                mesh._hasCustomBoundingInfo = false;
 
                 const subMeshes = mesh.subMeshes;
                 for (const subMesh of subMeshes) {
@@ -813,6 +815,7 @@ export class Geometry implements IGetSetVerticesData {
                     this._updateExtend();
                 }
                 mesh.buildBoundingInfo(this._extend.minimum, this._extend.maximum);
+                mesh._hasCustomBoundingInfo = false;
 
                 mesh._createGlobalSubMesh(mesh.isUnIndexed);
 

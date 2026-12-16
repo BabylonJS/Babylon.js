@@ -197,6 +197,8 @@ export class SubMesh implements ICullable {
     private _mesh: AbstractMesh;
     private _renderingMesh: Mesh;
     private _boundingInfo: BoundingInfo;
+    /** @internal */
+    public _hasCustomBoundingInfo = false;
     private _linesIndexBuffer: Nullable<DataBuffer> = null;
     /** @internal */
     public _lastColliderWorldVertices: Nullable<Vector3[]> = null;
@@ -325,6 +327,7 @@ export class SubMesh implements ICullable {
      */
     public setBoundingInfo(boundingInfo: BoundingInfo): SubMesh {
         this._boundingInfo = boundingInfo;
+        this._hasCustomBoundingInfo = true;
         return this;
     }
 
@@ -447,6 +450,7 @@ export class SubMesh implements ICullable {
         } else {
             this._boundingInfo = new BoundingInfo(extend.minimum, extend.maximum);
         }
+        this._hasCustomBoundingInfo = false;
         return this;
     }
 
@@ -811,6 +815,7 @@ export class SubMesh implements ICullable {
             }
 
             result._boundingInfo = new BoundingInfo(boundingInfo.minimum, boundingInfo.maximum);
+            result._hasCustomBoundingInfo = this._hasCustomBoundingInfo;
         }
 
         return result;

@@ -4845,6 +4845,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         // Save mesh bounding info
         const meshBoundingInfo = this.getBoundingInfo();
+        const hadCustomBoundingInfo = this._hasCustomBoundingInfo;
 
         // Save previous submeshes
         const previousSubmeshes = this.geometry ? this.subMeshes.slice(0) : [];
@@ -4912,9 +4913,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             const boundingInfo = previousOne.getBoundingInfo();
             const subMesh = SubMesh.AddToMesh(previousOne.materialIndex, previousOne.indexStart, previousOne.indexCount, previousOne.indexStart, previousOne.indexCount, this);
             subMesh.setBoundingInfo(boundingInfo);
+            subMesh._hasCustomBoundingInfo = previousOne._hasCustomBoundingInfo;
         }
 
         this.setBoundingInfo(meshBoundingInfo);
+        this._hasCustomBoundingInfo = hadCustomBoundingInfo;
 
         this.synchronizeInstances();
 

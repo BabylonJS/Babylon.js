@@ -139,6 +139,7 @@ export class ThinEffectLayer {
     /** @internal */
     public _options: Required<IThinEffectLayerOptions>;
     protected _objectRenderer: ObjectRenderer;
+    protected _layerCustomRenderFunction: Nullable<ObjectRenderer["customRenderFunction"]> = null;
     /** @internal */
     public _shouldRender = true;
     /** @internal */
@@ -473,7 +474,7 @@ export class ThinEffectLayer {
         };
 
         // Custom render function
-        this._objectRenderer.customRenderFunction = (
+        this._layerCustomRenderFunction = (
             opaqueSubMeshes: SmartArray<SubMesh>,
             alphaTestSubMeshes: SmartArray<SubMesh>,
             transparentSubMeshes: SmartArray<SubMesh>,
@@ -517,6 +518,7 @@ export class ThinEffectLayer {
 
             engine.setAlphaMode(previousAlphaMode);
         };
+        this._objectRenderer.customRenderFunction = this._layerCustomRenderFunction;
     }
 
     /** @internal */
@@ -1076,6 +1078,12 @@ export class ThinEffectLayer {
     }
 
     protected _onSubMeshRenderedToEffect(_subMesh: SubMesh, _renderingMesh: Mesh, _effectiveMesh: AbstractMesh, _batch: _InstancesBatch, _usesCustomMaterial: boolean): void {}
+
+    /** @internal */
+    public _recordOwnClear(_clearColor: Color4, _isSoleClear: boolean): void {}
+
+    /** @internal */
+    public _recordPreRenderClear(_clearColor: Color4, _clearsColor: boolean): void {}
 
     /** @internal */
     public _useMeshMaterial(_mesh: AbstractMesh): boolean {

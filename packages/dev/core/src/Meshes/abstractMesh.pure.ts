@@ -1106,6 +1106,8 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     protected _boundingInfo: Nullable<BoundingInfo> = null;
     protected _boundingInfoIsDirty = true;
     /** @internal */
+    public _hasCustomBoundingInfo = false;
+    /** @internal */
     public _renderId = 0;
 
     /**
@@ -1689,6 +1691,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public setBoundingInfo(boundingInfo: BoundingInfo): AbstractMesh {
         this._boundingInfo = boundingInfo;
+        this._hasCustomBoundingInfo = true;
         return this;
     }
 
@@ -1708,6 +1711,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public buildBoundingInfo(minimum: DeepImmutable<Vector3>, maximum: DeepImmutable<Vector3>, worldMatrix?: DeepImmutable<Matrix>) {
         this._boundingInfo = new BoundingInfo(minimum, maximum, worldMatrix);
+        this._hasCustomBoundingInfo = true;
         return this._boundingInfo;
     }
 
@@ -1897,6 +1901,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             } else {
                 this._boundingInfo = new BoundingInfo(extend.minimum, extend.maximum);
             }
+            this._hasCustomBoundingInfo = false;
         }
 
         if (this.subMeshes) {

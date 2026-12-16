@@ -111,6 +111,10 @@ export class ThinGlowLayer extends ThinEffectLayer {
     private _hasTrackedMergeBounds = false;
     private _hasVisibleEmissiveBounds = false;
     private _mergeBoundsFallback = false;
+    private _inTrackedPass = false;
+    private _trackedPassIndex = -1;
+    private _trackedClearIsOwnBlack = false;
+    private _pendingPreRenderOwnBlackClear = false;
     private _mergeMinX = Infinity;
     private _mergeMinY = Infinity;
     private _mergeMaxX = -Infinity;
@@ -240,6 +244,9 @@ export class ThinGlowLayer extends ThinEffectLayer {
         this._verticalBlurPostprocess2 = new ThinBlurPostProcess("GlowLayerVBP2", this._scene.getEngine(), new Vector2(0, 1.0), effectiveKernel);
 
         this._postProcesses = [this._horizontalBlurPostprocess1, this._verticalBlurPostprocess1, this._horizontalBlurPostprocess2, this._verticalBlurPostprocess2];
+        this._hasTrackedMergeBounds = false;
+        this._trackedClearIsOwnBlack = false;
+        this._pendingPreRenderOwnBlackClear = false;
     }
 
     private _getEffectiveBlurKernelSize() {
@@ -269,15 +276,53 @@ export class ThinGlowLayer extends ThinEffectLayer {
             this._resetMergeBoundsTracking(passIndex);
         });
         this._objectRenderer.onAfterRenderingManagerRenderObservable.add(() => {
-            if (!this._mergeBoundsFallback && this._hasQueuedBoundingBoxes()) {
-                this._mergeBoundsFallback = true;
-            }
+            this._finalizeMergeBoundsTracking();
         });
+        this._objectRenderer.onFinishRenderingObservable.add(() => {
+            this._inTrackedPass = false;
+        });
+    }
+
+    /** @internal */
+    public override _recordOwnClear(clearColor: Color4, isSoleClear: boolean): void {
+        this._trackedClearIsOwnBlack = this._inTrackedPass && this._trackedPassIndex === 0 && isSoleClear && clearColor.r === 0 && clearColor.g === 0 && clearColor.b === 0;
+    }
+
+    /** @internal */
+    public override _recordPreRenderClear(clearColor: Color4, clearsColor: boolean): void {
+        // A fresh clear overwrote the layer texture, so any previously tracked bounds are stale
+        // until the upcoming objectRenderer pass runs and consumes this clear state.
+        this._hasTrackedMergeBounds = false;
+        this._trackedClearIsOwnBlack = false;
+        this._pendingPreRenderOwnBlackClear = clearsColor && clearColor.r === 0 && clearColor.g === 0 && clearColor.b === 0;
     }
 
     private _hasQueuedBoundingBoxes(): boolean {
         const boundingBoxRenderer = this._scene._boundingBoxRenderer;
         return !!boundingBoxRenderer && boundingBoxRenderer.enabled && boundingBoxRenderer.renderList.length > 0;
+    }
+
+    private _hasDispatchedParticles(): boolean {
+        return this._objectRenderer.renderParticles && this._objectRenderer.renderingManager._hasDispatchedParticles();
+    }
+
+    private _hasDispatchedSprites(): boolean {
+        return this._objectRenderer.renderSprites && this._scene.spritesEnabled && this._objectRenderer.renderingManager._hasDispatchedSprites();
+    }
+
+    private _hasDispatchedOrPendingSprites(): boolean {
+        if (!this._objectRenderer.renderSprites || !this._scene.spritesEnabled) {
+            return false;
+        }
+        const spriteManagers = this._objectRenderer.spriteManagerList ?? this._scene.spriteManagers;
+        return (!!spriteManagers && spriteManagers.length > 0) || this._objectRenderer.renderingManager._hasDispatchedSprites();
+    }
+
+    private _finalizeMergeBoundsTracking(): void {
+        this._inTrackedPass = false;
+        if (!this._mergeBoundsFallback && (this._hasQueuedBoundingBoxes() || this._hasDispatchedParticles() || this._hasDispatchedSprites())) {
+            this._mergeBoundsFallback = true;
+        }
     }
 
     private _isMultiviewTarget(): boolean {
@@ -322,7 +367,11 @@ export class ThinGlowLayer extends ThinEffectLayer {
     }
 
     private _resetMergeBoundsTracking(passIndex: number): void {
+        this._inTrackedPass = true;
+        this._trackedPassIndex = passIndex;
         this._hasTrackedMergeBounds = true;
+        this._trackedClearIsOwnBlack = passIndex === 0 && this._pendingPreRenderOwnBlackClear;
+        this._pendingPreRenderOwnBlackClear = false;
         this._hasVisibleEmissiveBounds = false;
         this._mergeMinX = Infinity;
         this._mergeMinY = Infinity;
@@ -330,9 +379,10 @@ export class ThinGlowLayer extends ThinEffectLayer {
         this._mergeMaxY = -Infinity;
         this._mergeBoundsFallback =
             passIndex !== 0 ||
+            this._objectRenderer.customRenderFunction !== this._layerCustomRenderFunction ||
             this._scene.floatingOriginMode ||
-            (this._objectRenderer.renderParticles && this._scene.particlesEnabled) ||
-            (this._objectRenderer.renderSprites && this._scene.spritesEnabled) ||
+            this._hasDispatchedParticles() ||
+            this._hasDispatchedOrPendingSprites() ||
             this._hasQueuedBoundingBoxes() ||
             this._isMultiEyeOrPartialViewport();
     }
@@ -357,6 +407,17 @@ export class ThinGlowLayer extends ThinEffectLayer {
         );
     }
 
+    private _boxCoversExtend(min: Vector3, max: Vector3, extendMin: Vector3, extendMax: Vector3): boolean {
+        return (
+            min.x <= extendMin.x + 1e-4 &&
+            min.y <= extendMin.y + 1e-4 &&
+            min.z <= extendMin.z + 1e-4 &&
+            max.x >= extendMax.x - 1e-4 &&
+            max.y >= extendMax.y - 1e-4 &&
+            max.z >= extendMax.z - 1e-4
+        );
+    }
+
     protected override _onSubMeshRenderedToEffect(subMesh: SubMesh, renderingMesh: Mesh, effectiveMesh: AbstractMesh, batch: _InstancesBatch, usesCustomMaterial: boolean): void {
         if (this._mergeBoundsFallback) {
             return;
@@ -375,11 +436,27 @@ export class ThinGlowLayer extends ThinEffectLayer {
 
         const ownerMesh = subMesh.getMesh();
         const material = subMesh.getMaterial();
+        const masterMesh = renderingMesh._masterMesh ?? ownerMesh._masterMesh;
+        const positionBuffer = renderingMesh.getVertexBuffer(VertexBuffer.PositionKind);
+        const boundingBias = renderingMesh.geometry?.boundingBias;
         if (
             subMesh.getReplacementMesh() !== null ||
+            ownerMesh.alwaysSelectAsActiveMesh ||
+            renderingMesh.alwaysSelectAsActiveMesh ||
+            effectiveMesh.alwaysSelectAsActiveMesh ||
+            !!masterMesh?.alwaysSelectAsActiveMesh ||
+            ownerMesh._hasCustomBoundingInfo ||
+            renderingMesh._hasCustomBoundingInfo ||
+            effectiveMesh._hasCustomBoundingInfo ||
+            !!masterMesh?._hasCustomBoundingInfo ||
+            subMesh._hasCustomBoundingInfo ||
+            !positionBuffer ||
+            positionBuffer.isUpdatable() ||
+            positionBuffer.getIsInstanced() ||
+            (!!boundingBias && (boundingBias.x !== 0 || boundingBias.y !== 0)) ||
             renderingMesh.infiniteDistance ||
             effectiveMesh.infiniteDistance ||
-            renderingMesh._masterMesh?.infiniteDistance ||
+            !!masterMesh?.infiniteDistance ||
             renderingMesh.hasThinInstances ||
             renderingMesh._instanceDataStorage.manualUpdate ||
             renderingMesh.useBones ||
@@ -399,20 +476,30 @@ export class ThinGlowLayer extends ThinEffectLayer {
             return;
         }
 
+        const extend = renderingMesh.geometry?.extend;
+        if (!extend || !this._isValidLocalBounds(extend.minimum, extend.maximum)) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
         let minX: number;
         let minY: number;
         let minZ: number;
         let maxX: number;
         let maxY: number;
         let maxZ: number;
-        if (renderingMesh._masterMesh || ownerMesh._masterMesh) {
+        if (masterMesh) {
             // AbstractMesh.getBoundingInfo() and global SubMesh.getBoundingInfo() delegate to _masterMesh
             // for LOD meshes, whose local extents can differ from the LOD geometry actually drawn on the GPU.
-            // Read the LOD mesh's own bounding info directly (resolving _boundingInfoIsDirty without delegating),
-            // and union with geometry.extend when valid because Geometry.updateVerticesData(..., true) updates
-            // _masterMesh._boundingInfo instead of the LOD's own _boundingInfo.
+            // Read the LOD mesh's own bounding info directly (resolving _boundingInfoIsDirty without delegating)
+            // and verify it covers geometry.extend.
             const boundingInfo = renderingMesh._getOwnBoundingInfo();
-            if (!boundingInfo || !this._isValidLocalBounds(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum)) {
+            if (
+                !boundingInfo ||
+                boundingInfo.isLocked ||
+                !this._isValidLocalBounds(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum) ||
+                !this._boxCoversExtend(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum, extend.minimum, extend.maximum)
+            ) {
                 this._mergeBoundsFallback = true;
                 return;
             }
@@ -423,31 +510,17 @@ export class ThinGlowLayer extends ThinEffectLayer {
             maxX = bb.maximum.x;
             maxY = bb.maximum.y;
             maxZ = bb.maximum.z;
-
-            const extend = renderingMesh.geometry?.extend;
-            if (extend && this._isValidLocalBounds(extend.minimum, extend.maximum)) {
-                if (extend.minimum.x < minX) {
-                    minX = extend.minimum.x;
-                }
-                if (extend.minimum.y < minY) {
-                    minY = extend.minimum.y;
-                }
-                if (extend.minimum.z < minZ) {
-                    minZ = extend.minimum.z;
-                }
-                if (extend.maximum.x > maxX) {
-                    maxX = extend.maximum.x;
-                }
-                if (extend.maximum.y > maxY) {
-                    maxY = extend.maximum.y;
-                }
-                if (extend.maximum.z > maxZ) {
-                    maxZ = extend.maximum.z;
-                }
-            }
         } else {
-            const boundingInfo = subMesh.getBoundingInfo() ?? renderingMesh.getBoundingInfo();
-            if (!boundingInfo || !this._isValidLocalBounds(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum)) {
+            const isGlobalSubMesh = subMesh.IsGlobal;
+            const subMeshBoundingInfo = isGlobalSubMesh ? null : subMesh.getBoundingInfo();
+            const boundingInfo = subMeshBoundingInfo ?? renderingMesh.getBoundingInfo();
+            if (
+                !boundingInfo ||
+                boundingInfo.isLocked ||
+                !this._isValidLocalBounds(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum) ||
+                ((isGlobalSubMesh || !subMeshBoundingInfo) &&
+                    !this._boxCoversExtend(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum, extend.minimum, extend.maximum))
+            ) {
                 this._mergeBoundsFallback = true;
                 return;
             }
@@ -471,7 +544,12 @@ export class ThinGlowLayer extends ThinEffectLayer {
         if (visibleInstances) {
             for (let i = 0; i < visibleInstances.length; i++) {
                 const instance = visibleInstances[i];
-                if (!this._accumulateProjectedBounds(minX, minY, minZ, maxX, maxY, maxZ, instance._getWorldMatrixForLOD(renderingMesh), viewProjection)) {
+                if (
+                    instance.alwaysSelectAsActiveMesh ||
+                    instance._hasCustomBoundingInfo ||
+                    instance.infiniteDistance ||
+                    !this._accumulateProjectedBounds(minX, minY, minZ, maxX, maxY, maxZ, instance._getWorldMatrixForLOD(renderingMesh), viewProjection)
+                ) {
                     this._mergeBoundsFallback = true;
                     return;
                 }
@@ -629,17 +707,18 @@ export class ThinGlowLayer extends ThinEffectLayer {
     }
 
     public override _internalCompose(effect: Effect): void {
+        this._inTrackedPass = false;
+
         // Texture
         this.bindTexturesForCompose(effect);
         effect.setFloat("offset", this._intensity);
 
         const canUseTightBounds =
             this._hasTrackedMergeBounds &&
+            this._trackedClearIsOwnBlack &&
+            isFinite(this._intensity) &&
             !this._engine.snapshotRendering &&
             !this._isMultiviewTarget() &&
-            this.neutralColor.r === 0 &&
-            this.neutralColor.g === 0 &&
-            this.neutralColor.b === 0 &&
             this._isAdditiveNoOpOnZero();
 
         if (canUseTightBounds && !this._mergeBoundsFallback) {

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { StereoscopicFreeCamera } from "core/Cameras/Stereoscopic/stereoscopicFreeCamera";
+import { BoundingInfo } from "core/Culling/boundingInfo";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
@@ -13,6 +14,7 @@ import { FrameGraphClearTextureTask } from "core/FrameGraph/Tasks/Texture/clearT
 import { Effect } from "core/Materials/effect";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Color3, Color4 } from "core/Maths/math.color";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
@@ -20,8 +22,11 @@ import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { SubMesh } from "core/Meshes/subMesh";
 import { MorphTarget } from "core/Morph/morphTarget";
 import { MorphTargetManager } from "core/Morph/morphTargetManager";
+import { ParticleSystem } from "core/Particles/particleSystem";
+import { SolidParticleSystem } from "core/Particles/solidParticleSystem";
 import { Skeleton } from "core/Bones/skeleton";
 import { Bone } from "core/Bones/bone";
+import { SpriteManager } from "core/Sprites/spriteManager";
 import { GlowLayer } from "core/Layers/glowLayer";
 import { HighlightLayer } from "core/Layers/highlightLayer";
 import { ThinGlowLayer } from "core/Layers/thinGlowLayer";
@@ -187,12 +192,18 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
             const zeroIntensity = renderAndCaptureCompose(scene, engine, glow);
             expect(zeroIntensity.composeDrawCount).toBe(0);
 
-            // Off-screen emitter -> skip compose draw
+            // Off-screen static emitter (even when forced into the layer pass via renderList) -> skip compose draw
             glow.setEffectIntensity(mesh, 1);
             mesh.position.set(100, 0, 0);
-            mesh.alwaysSelectAsActiveMesh = true;
+            glow.mainTexture.renderList = [mesh];
             const offScreen = renderAndCaptureCompose(scene, engine, glow);
             expect(offScreen.composeDrawCount).toBe(0);
+
+            // Enabling alwaysSelectAsActiveMesh bypasses frustum culling -> conservative fullscreen fallback
+            mesh.alwaysSelectAsActiveMesh = true;
+            const alwaysSelected = renderAndCaptureCompose(scene, engine, glow);
+            expect(alwaysSelected.composeDrawCount).toBe(1);
+            expect(alwaysSelected.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
         } finally {
             await vi.dynamicImportSettled();
             scene.dispose();
@@ -709,144 +720,111 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
         }
     });
 
-    it("covers an updatable LOD mesh enlarged without updateExtends via its own bounding info (including dirty flag resolution)", async () => {
-        const { engine, scene, glow } = createSceneWithGlow();
-        try {
-            const master = MeshBuilder.CreateSphere("master", { diameter: 0.5, segments: 8 }, scene);
-            master.position.set(1, 0.5, 20);
-            const mat = new StandardMaterial("updatableLodMat", scene);
-            mat.emissiveColor = new Color3(0, 1, 0.5);
-            master.material = mat;
+    it("falls back to fullscreen for updatable LOD meshes (with or without updateExtends) while resolving dirty bounds on static LOD meshes without mutating _masterMesh", async () => {
+        // 1. Updatable LOD mesh enlarged without updateExtends -> falls back to fullscreen so vertices outside stale bounds are never cropped
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const master = MeshBuilder.CreateSphere("master", { diameter: 0.5, segments: 8 }, scene);
+                master.position.set(1, 0.5, 20);
+                const mat = new StandardMaterial("updatableLodMat", scene);
+                mat.emissiveColor = new Color3(0, 1, 0.5);
+                master.material = mat;
 
-            const lodMesh = MeshBuilder.CreateBox("updatableLod", { size: 1, updatable: true }, scene);
-            lodMesh.material = mat;
-            master.addLODLevel(15, lodMesh);
+                const lodMesh = MeshBuilder.CreateBox("updatableLod", { size: 1, updatable: true }, scene);
+                lodMesh.material = mat;
+                master.addLODLevel(15, lodMesh);
 
-            await warmScene(scene);
+                await warmScene(scene);
 
-            // Enlarge LOD vertex positions WITHOUT updateExtends so geometry.extend remains the old [-0.5, 0.5]
-            const originalPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
-            const enlargedPositions = new Float32Array(originalPositions.length);
-            for (let i = 0; i < originalPositions.length; i += 3) {
-                enlargedPositions[i] = originalPositions[i] * 8 + 2;
-                enlargedPositions[i + 1] = originalPositions[i + 1] * 6 + 1;
-                enlargedPositions[i + 2] = originalPositions[i + 2] * 2;
-            }
-            lodMesh.updateVerticesData(VertexBuffer.PositionKind, enlargedPositions, false);
-            lodMesh.refreshBoundingInfo();
-
-            // Confirm geometry.extend stayed stale at the initial box size
-            expect(lodMesh.geometry!.extend.maximum.x).toBeCloseTo(0.5, 5);
-            expect(lodMesh.geometry!.extend.minimum.x).toBeCloseTo(-0.5, 5);
-
-            const masterMinBefore = master.getBoundingInfo().minimum.clone();
-            const masterMaxBefore = master.getBoundingInfo().maximum.clone();
-
-            const assertContainsCurrentVertices = (capture: IMergeBoundsCapture) => {
-                expect(capture.composeDrawCount).toBe(1);
-                expect(capture.mergeBoundsCalls).toHaveLength(1);
-
-                const [halfWMinus1, halfHMinus1, centerX, centerY] = capture.mergeBoundsCalls[0];
-                const halfW = halfWMinus1 + 1;
-                const halfH = halfHMinus1 + 1;
-                // Still strictly tighter than fullscreen
-                expect(halfW * halfH).toBeLessThan(0.9);
-
-                const minX = centerX - halfW;
-                const maxX = centerX + halfW;
-                const minY = centerY - halfH;
-                const maxY = centerY + halfH;
-
-                // Derive expected NDC rect directly from the current vertex positions at master's world transform
-                master.computeWorldMatrix(true);
-                const mvp = master.getWorldMatrix().multiply(scene.getTransformMatrix());
-                const currentPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
-                const vertex = new Vector3();
-                for (let i = 0; i < currentPositions.length; i += 3) {
-                    vertex.set(currentPositions[i], currentPositions[i + 1], currentPositions[i + 2]);
-                    const ndc = Vector3.TransformCoordinates(vertex, mvp);
-                    expect(ndc.x).toBeGreaterThanOrEqual(minX);
-                    expect(ndc.x).toBeLessThanOrEqual(maxX);
-                    expect(ndc.y).toBeGreaterThanOrEqual(minY);
-                    expect(ndc.y).toBeLessThanOrEqual(maxY);
+                // Enlarge LOD vertex positions WITHOUT updateExtends or refreshBoundingInfo
+                const originalPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
+                const enlargedPositions = new Float32Array(originalPositions.length);
+                for (let i = 0; i < originalPositions.length; i += 3) {
+                    enlargedPositions[i] = originalPositions[i] * 8 + 2;
+                    enlargedPositions[i + 1] = originalPositions[i + 1] * 6 + 1;
+                    enlargedPositions[i + 2] = originalPositions[i + 2] * 2;
                 }
-            };
+                lodMesh.updateVerticesData(VertexBuffer.PositionKind, enlargedPositions, false);
 
-            const capture = renderAndCaptureCompose(scene, engine, glow);
-            assertContainsCurrentVertices(capture);
-
-            // Explicitly mark the LOD's own bounding info dirty and verify it resolves cleanly without mutating _masterMesh
-            (lodMesh as any)._boundingInfoIsDirty = true;
-            const dirtyCapture = renderAndCaptureCompose(scene, engine, glow);
-            assertContainsCurrentVertices(dirtyCapture);
-            expect((lodMesh as any)._boundingInfoIsDirty).toBe(false);
-            expect(master.getBoundingInfo().minimum.equalsWithEpsilon(masterMinBefore, 1e-5)).toBe(true);
-            expect(master.getBoundingInfo().maximum.equalsWithEpsilon(masterMaxBefore, 1e-5)).toBe(true);
-        } finally {
-            await vi.dynamicImportSettled();
-            scene.dispose();
-            engine.dispose();
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
         }
-    });
 
-    it("covers an updatable LOD mesh enlarged with updateExtends=true after addLODLevel", async () => {
-        const { engine, scene, glow } = createSceneWithGlow();
-        try {
-            const master = MeshBuilder.CreateSphere("master", { diameter: 0.5, segments: 8 }, scene);
-            master.position.set(-1, -0.5, 20);
-            const mat = new StandardMaterial("updatableLodExtMat", scene);
-            mat.emissiveColor = new Color3(1, 0.5, 0);
-            master.material = mat;
+        // 2. Updatable LOD mesh enlarged with updateExtends=true -> also falls back to fullscreen once LOD is selected
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const master = MeshBuilder.CreateSphere("master", { diameter: 0.5, segments: 8 }, scene);
+                master.position.set(-1, -0.5, 20);
+                const mat = new StandardMaterial("updatableLodExtMat", scene);
+                mat.emissiveColor = new Color3(1, 0.5, 0);
+                master.material = mat;
 
-            const lodMesh = MeshBuilder.CreateBox("updatableLodExt", { size: 1, updatable: true }, scene);
-            lodMesh.material = mat;
-            master.addLODLevel(15, lodMesh);
+                const lodMesh = MeshBuilder.CreateBox("updatableLodExt", { size: 1, updatable: true }, scene);
+                lodMesh.material = mat;
+                master.addLODLevel(15, lodMesh);
 
-            await warmScene(scene);
+                await warmScene(scene);
 
-            // Geometry.updateVerticesData(..., true) updates _masterMesh._boundingInfo via mesh.getBoundingInfo(),
-            // leaving lodMesh._boundingInfo at the old [-0.5, 0.5] while geometry.extend has the enlarged bounds.
-            const originalPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
-            const enlargedPositions = new Float32Array(originalPositions.length);
-            for (let i = 0; i < originalPositions.length; i += 3) {
-                enlargedPositions[i] = originalPositions[i] * 8 - 1.5;
-                enlargedPositions[i + 1] = originalPositions[i + 1] * 6 - 1;
-                enlargedPositions[i + 2] = originalPositions[i + 2] * 2;
+                const originalPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
+                const enlargedPositions = new Float32Array(originalPositions.length);
+                for (let i = 0; i < originalPositions.length; i += 3) {
+                    enlargedPositions[i] = originalPositions[i] * 8 - 1.5;
+                    enlargedPositions[i + 1] = originalPositions[i + 1] * 6 - 1;
+                    enlargedPositions[i + 2] = originalPositions[i + 2] * 2;
+                }
+                lodMesh.updateVerticesData(VertexBuffer.PositionKind, enlargedPositions, true);
+                master.computeWorldMatrix(true);
+
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
             }
-            lodMesh.updateVerticesData(VertexBuffer.PositionKind, enlargedPositions, true);
-            expect((lodMesh as any)._boundingInfo.maximum.x).toBeCloseTo(0.5, 5);
-            expect(lodMesh.geometry!.extend.maximum.x).toBeCloseTo(2.5, 5);
+        }
 
-            const capture = renderAndCaptureCompose(scene, engine, glow);
-            expect(capture.composeDrawCount).toBe(1);
-            expect(capture.mergeBoundsCalls).toHaveLength(1);
+        // 3. Static LOD mesh keeps tight bounds and resolves _boundingInfoIsDirty via _getOwnBoundingInfo without mutating _masterMesh
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const master = MeshBuilder.CreateSphere("staticMaster", { diameter: 0.5, segments: 8 }, scene);
+                master.position.set(1, 0.5, 20);
+                const mat = new StandardMaterial("staticLodMat", scene);
+                mat.emissiveColor = new Color3(0, 1, 0.5);
+                master.material = mat;
 
-            const [halfWMinus1, halfHMinus1, centerX, centerY] = capture.mergeBoundsCalls[0];
-            const halfW = halfWMinus1 + 1;
-            const halfH = halfHMinus1 + 1;
-            expect(halfW * halfH).toBeLessThan(0.9);
+                const lodMesh = MeshBuilder.CreateBox("staticLod", { size: 4 }, scene);
+                lodMesh.material = mat;
+                master.addLODLevel(15, lodMesh);
 
-            const minX = centerX - halfW;
-            const maxX = centerX + halfW;
-            const minY = centerY - halfH;
-            const maxY = centerY + halfH;
+                await warmScene(scene);
 
-            master.computeWorldMatrix(true);
-            const mvp = master.getWorldMatrix().multiply(scene.getTransformMatrix());
-            const currentPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
-            const vertex = new Vector3();
-            for (let i = 0; i < currentPositions.length; i += 3) {
-                vertex.set(currentPositions[i], currentPositions[i + 1], currentPositions[i + 2]);
-                const ndc = Vector3.TransformCoordinates(vertex, mvp);
-                expect(ndc.x).toBeGreaterThanOrEqual(minX);
-                expect(ndc.x).toBeLessThanOrEqual(maxX);
-                expect(ndc.y).toBeGreaterThanOrEqual(minY);
-                expect(ndc.y).toBeLessThanOrEqual(maxY);
+                const masterMinBefore = master.getBoundingInfo().minimum.clone();
+                const masterMaxBefore = master.getBoundingInfo().maximum.clone();
+
+                (lodMesh as any)._boundingInfoIsDirty = true;
+                const dirtyCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(dirtyCapture.composeDrawCount).toBe(1);
+                expect(dirtyCapture.mergeBoundsCalls).toHaveLength(1);
+                expect(dirtyCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+                expect((lodMesh as any)._boundingInfoIsDirty).toBe(false);
+                expect(master.getBoundingInfo().minimum.equalsWithEpsilon(masterMinBefore, 1e-5)).toBe(true);
+                expect(master.getBoundingInfo().maximum.equalsWithEpsilon(masterMaxBefore, 1e-5)).toBe(true);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
             }
-        } finally {
-            await vi.dynamicImportSettled();
-            scene.dispose();
-            engine.dispose();
         }
     });
 
@@ -1166,6 +1144,451 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
                 scene.dispose();
                 engine.dispose();
             }
+        }
+    });
+
+    it("falls back to fullscreen when emissive vertices move outside cached bounds (updatable buffers, SPS, alwaysSelectAsActiveMesh, and user-set/mutated bounding info)", async () => {
+        // 1. Updatable position buffer updated via updateVerticesData(..., updateExtends=false) moving vertices on-screen while cached AABB stays off-screen
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const mesh = MeshBuilder.CreateBox("mutableOffscreenAabb", { size: 0.5, updatable: true }, scene);
+                mesh.position.set(100, 0, 0);
+                const mat = new StandardMaterial("mutableMat", scene);
+                mat.emissiveColor = new Color3(1, 0.5, 0);
+                mesh.material = mat;
+
+                // Keep mesh drawn into the layer pass while its cached AABB sits far off-screen at x=100
+                glow.mainTexture.renderList = [mesh];
+                await warmScene(scene);
+
+                // Move all vertices -100 on X so they draw right at screen center while cached bounds stay around x=100
+                const orig = mesh.getVerticesData(VertexBuffer.PositionKind)!;
+                const moved = new Float32Array(orig.length);
+                for (let i = 0; i < orig.length; i += 3) {
+                    moved[i] = orig[i] - 100;
+                    moved[i + 1] = orig[i + 1];
+                    moved[i + 2] = orig[i + 2];
+                }
+                mesh.updateVerticesData(VertexBuffer.PositionKind, moved, false);
+
+                // Must compose fullscreen (must NOT skip compose or crop to stale off-screen AABB)
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Also verify updateVerticesDataDirectly triggers fullscreen fallback
+                mesh.geometry!.updateVerticesDataDirectly(VertexBuffer.PositionKind, moved, 0);
+                const directCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(directCapture.composeDrawCount).toBe(1);
+                expect(directCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 2. SolidParticleSystem with default computeBoundingBox=false and isAlwaysVisible=true moving emissive particles outside initial bounds
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const sps = new SolidParticleSystem("sps", scene);
+                const model = MeshBuilder.CreateBox("particleModel", { size: 0.2 }, scene);
+                sps.addShape(model, 4);
+                model.dispose();
+                const spsMesh = sps.buildMesh();
+                const mat = new StandardMaterial("spsMat", scene);
+                mat.emissiveColor = new Color3(0, 1, 1);
+                spsMesh.material = mat;
+                sps.isAlwaysVisible = true;
+
+                // Place SPS mesh off-screen while particles themselves are positioned on-screen
+                spsMesh.position.set(100, 0, 0);
+                sps.initParticles = () => {
+                    for (let i = 0; i < sps.nbParticles; i++) {
+                        sps.particles[i].position.set(-100 + i * 0.5, 0, 0);
+                    }
+                };
+                sps.initParticles();
+                sps.setParticles();
+
+                await warmScene(scene);
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Even with isAlwaysVisible=false and renderList forcing draw, updatable position buffer still falls back to fullscreen
+                sps.isAlwaysVisible = false;
+                glow.mainTexture.renderList = [spsMesh];
+                const nonAlwaysVisibleCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(nonAlwaysVisibleCapture.composeDrawCount).toBe(1);
+                expect(nonAlwaysVisibleCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                sps.dispose();
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 3. Non-emissive updatable occluder does NOT prevent tight bounds for a static sparse emissive mesh
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                createBox("staticEmitter", scene, new Vector3(2, 1.5, 0), 0.5, new Color3(1, 0.5, 0));
+                const updatableOccluder = MeshBuilder.CreateBox("updatableOccluder", { size: 1, updatable: true }, scene);
+                updatableOccluder.position.set(-2, -1, 0);
+                updatableOccluder.material = new StandardMaterial("occluderMat", scene);
+
+                await warmScene(scene);
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 4. User-set bounding info (setBoundingInfo, buildBoundingInfo, subMesh.setBoundingInfo, in-place reConstruct, isLocked) falls back to fullscreen;
+        //    refreshBoundingInfo() and convertToFlatShadedMesh() on a static mesh preserve tight bounds.
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const { mesh } = createBox("customBounds", scene, new Vector3(2, 1.5, 0), 0.5, new Color3(1, 1, 0));
+                await warmScene(scene);
+
+                // Baseline static mesh uses tight bounds
+                const tight = renderAndCaptureCompose(scene, engine, glow);
+                expect(tight.mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // setBoundingInfo -> fullscreen fallback
+                mesh.setBoundingInfo(new BoundingInfo(new Vector3(-0.01, -0.01, -0.01), new Vector3(0.01, 0.01, 0.01)));
+                const setBiCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(setBiCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // refreshBoundingInfo recomputes from immutable geometry -> tight bounds restored
+                mesh.refreshBoundingInfo();
+                const refreshedCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(refreshedCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // buildBoundingInfo -> fullscreen fallback
+                mesh.buildBoundingInfo(new Vector3(-0.01, -0.01, -0.01), new Vector3(0.01, 0.01, 0.01));
+                const buildBiCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(buildBiCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                mesh.refreshBoundingInfo();
+
+                // In-place reConstruct shrinking bounds below geometry.extend -> fullscreen fallback
+                mesh.getBoundingInfo().reConstruct(new Vector3(-0.01, -0.01, -0.01), new Vector3(0.01, 0.01, 0.01));
+                const shrunkCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(shrunkCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                mesh.refreshBoundingInfo();
+
+                // Locked bounding info -> fullscreen fallback
+                mesh.getBoundingInfo().isLocked = true;
+                const lockedCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(lockedCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                mesh.getBoundingInfo().isLocked = false;
+
+                // convertToFlatShadedMesh uses internal setBoundingInfo -> static mesh keeps tight bounds
+                mesh.convertToFlatShadedMesh();
+                const flatShadedCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(flatShadedCapture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                // Partial subMesh.setBoundingInfo -> fullscreen fallback
+                const vCount = mesh.getTotalVertices();
+                const iCount = mesh.getTotalIndices();
+                const half = Math.floor(iCount / 6) * 3;
+                mesh.releaseSubMeshes();
+                const sub0 = new SubMesh(0, 0, vCount, 0, half, mesh);
+                new SubMesh(0, 0, vCount, half, iCount - half, mesh);
+                const partialTight = renderAndCaptureCompose(scene, engine, glow);
+                expect(partialTight.mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                sub0.setBoundingInfo(new BoundingInfo(new Vector3(-0.01, -0.01, -0.01), new Vector3(0.01, 0.01, 0.01)));
+                const subCustomCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(subCustomCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 5. Instanced mesh with instance.alwaysSelectAsActiveMesh = true falls back to fullscreen
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const { mesh: master } = createBox("instMaster", scene, new Vector3(-2, 1, 0), 0.4, new Color3(1, 0, 1));
+                const inst = master.createInstance("alwaysActiveInst");
+                inst.position.set(2, 1, 0);
+                await warmScene(scene);
+
+                const tight = renderAndCaptureCompose(scene, engine, glow);
+                expect(tight.mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                inst.alwaysSelectAsActiveMesh = true;
+                const fallback = renderAndCaptureCompose(scene, engine, glow);
+                expect(fallback.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+    });
+
+    it("records clear provenance during the tracked render and falls back to fullscreen on custom mainTexture.onClearObservable observers or retained non-black textures", async () => {
+        // 1. Non-black custom clear observer on mainTexture.onClearObservable with NO emitters must NOT skip compose and must compose fullscreen
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                // Only a non-emissive mesh (0 emitters)
+                createBox("nonEmissiveOnly", scene, new Vector3(0, 0, 0), 1.0);
+                await warmScene(scene);
+
+                // Baseline with only layer's own black clear skips compose
+                const baseline = renderAndCaptureCompose(scene, engine, glow);
+                expect(baseline.composeDrawCount).toBe(0);
+
+                // Adding a non-black custom clear observer must force fullscreen compose even with 0 emitters
+                const customObs = glow.mainTexture.onClearObservable.add((eng) => {
+                    eng.clear(new Color4(0.25, 0.1, 0, 1), true, true, true);
+                });
+                const withCustomClear = renderAndCaptureCompose(scene, engine, glow);
+                expect(withCustomClear.composeDrawCount).toBe(1);
+                expect(withCustomClear.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Removing the custom clear observer (and draining deferred removal) restores skip
+                glow.mainTexture.onClearObservable.remove(customObs);
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                const afterRemove = renderAndCaptureCompose(scene, engine, glow);
+                expect(afterRemove.composeDrawCount).toBe(0);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 2. Clearing onClearObservable (so layer's own clear does not run) falls back to fullscreen even with 0 emitters
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                await warmScene(scene);
+                glow.mainTexture.onClearObservable.clear();
+                glow.mainTexture.clearColor = new Color4(0.3, 0, 0, 1);
+
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 3. Texture retained from an earlier render with a non-black neutralColor stays fullscreen even after neutralColor is reset to black
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                glow.neutralColor = new Color4(0.2, 0.05, 0, 1);
+                await warmScene(scene);
+
+                glow.mainTexture.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
+                const firstRender = renderAndCaptureCompose(scene, engine, glow);
+                expect(firstRender.composeDrawCount).toBe(1);
+                expect(firstRender.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Reset neutralColor to black without re-rendering mainTexture (retained non-black texture!)
+                glow.neutralColor = new Color4(0, 0, 0, 1);
+                const retainedRender = renderAndCaptureCompose(scene, engine, glow);
+                expect(retainedRender.composeDrawCount).toBe(1);
+                expect(retainedRender.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Once mainTexture actually re-renders with black neutralColor, compose can skip again
+                glow.mainTexture.resetRefreshCounter();
+                const reRenderedBlack = renderAndCaptureCompose(scene, engine, glow);
+                expect(reRenderedBlack.composeDrawCount).toBe(0);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+    });
+
+    it("applies tight merge bounds to default FrameGraphGlowLayerTask when no particles or sprites are dispatched, and falls back when they are dispatched or neutralColor is non-black", async () => {
+        const engine = new NullEngine({
+            renderWidth: 1024,
+            renderHeight: 1024,
+            textureSize: 512,
+            deterministicLockstep: false,
+            lockstepMaxSteps: 1,
+        });
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((enabled) => enabled.map((value, index) => (value ? index + 1 : 0)));
+        vi.spyOn(engine, "_createInternalTexture").mockImplementation((size, _options, _delayGPUTextureCreation, source) => {
+            const tex = new InternalTexture(engine, source ?? InternalTextureSource.RenderTarget);
+            const w = typeof size === "number" ? size : size.width;
+            const h = typeof size === "number" ? size : size.height;
+            tex.width = w;
+            tex.height = h;
+            tex.baseWidth = w;
+            tex.baseHeight = h;
+            tex.isReady = true;
+            return tex;
+        });
+        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size) => {
+            return engine._createHardwareRenderTargetWrapper(true, false, size);
+        });
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+
+        const scene = new Scene(engine);
+        const frameGraph = new FrameGraph(scene);
+        try {
+            const camera = new FreeCamera("fgCam", new Vector3(0, 0, -10), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const { mesh: emitter, mat } = createBox("fgEmitter", scene, new Vector3(2, 1.5, 0), 0.5, new Color3(1, 0.5, 0));
+
+            const clearTask = new FrameGraphClearTextureTask("clear", frameGraph);
+            clearTask.targetTexture = backbufferColorTextureHandle;
+            clearTask.depthTexture = backbufferDepthStencilTextureHandle;
+            clearTask.clearColor = true;
+            clearTask.clearDepth = true;
+            frameGraph.addTask(clearTask);
+
+            const objectTask = new FrameGraphObjectRendererTask("objects", frameGraph, scene);
+            objectTask.targetTexture = clearTask.outputTexture;
+            objectTask.depthTexture = clearTask.outputDepthTexture;
+            objectTask.camera = camera;
+            objectTask.objectList = { meshes: [emitter] };
+            frameGraph.addTask(objectTask);
+
+            // Default FrameGraphGlowLayerTask: do NOT disable renderParticles, renderSprites, or enableBoundingBoxRendering
+            const glowTask = new FrameGraphGlowLayerTask("glow", frameGraph, scene, { mainTextureRatio: 0.5, blurKernelSize: 32 });
+            glowTask.targetTexture = objectTask.outputTexture;
+            glowTask.objectRendererTask = objectTask;
+            expect(glowTask.objectRendererForLayer.renderParticles).toBe(true);
+            expect(glowTask.objectRendererForLayer.renderSprites).toBe(true);
+            frameGraph.addTask(glowTask);
+
+            await frameGraph.buildAsync();
+            frameGraph.execute();
+            await vi.dynamicImportSettled();
+            frameGraph.execute();
+            await vi.dynamicImportSettled();
+
+            const executeAndCapture = (): IMergeBoundsCapture => {
+                const mergeBoundsCalls: Array<[number, number, number, number]> = [];
+                let inCompose = false;
+                let composeDrawCount = 0;
+
+                const beforeObs = glowTask.layer.onBeforeComposeObservable.add(() => {
+                    inCompose = true;
+                });
+                const afterObs = glowTask.layer.onAfterComposeObservable.add(() => {
+                    inCompose = false;
+                });
+                const setFloat4Spy = vi.spyOn(Effect.prototype, "setFloat4").mockImplementation(function (
+                    this: Effect,
+                    uniformName: string,
+                    x: number,
+                    y: number,
+                    z: number,
+                    w: number
+                ) {
+                    if (inCompose && uniformName === "mergeBounds") {
+                        mergeBoundsCalls.push([x, y, z, w]);
+                    }
+                    return this;
+                });
+                const origDraw = engine.drawElementsType.bind(engine);
+                const drawSpy = vi.spyOn(engine, "drawElementsType").mockImplementation((fillMode, indexStart, indexCount, instancesCount) => {
+                    if (inCompose) {
+                        composeDrawCount++;
+                    }
+                    return origDraw(fillMode, indexStart, indexCount, instancesCount);
+                });
+
+                try {
+                    frameGraph.execute();
+                } finally {
+                    glowTask.layer.onBeforeComposeObservable.remove(beforeObs);
+                    glowTask.layer.onAfterComposeObservable.remove(afterObs);
+                    setFloat4Spy.mockRestore();
+                    drawSpy.mockRestore();
+                }
+
+                return { mergeBoundsCalls, composeDrawCount };
+            };
+
+            // 1. Default FrameGraphGlowLayerTask with no dispatched particles/sprites gets tight bounds!
+            const tightCapture = executeAndCapture();
+            expect(tightCapture.composeDrawCount).toBe(1);
+            expect(tightCapture.mergeBoundsCalls).toHaveLength(1);
+            expect(tightCapture.mergeBoundsCalls[0][0]).toBeLessThan(-0.5);
+            expect(tightCapture.mergeBoundsCalls[0][1]).toBeLessThan(-0.5);
+
+            // 2. Unstarted particle system is NOT dispatched -> still gets tight bounds
+            const particleSystem = new ParticleSystem("fgParticles", 10, scene);
+            particleSystem.emitter = Vector3.Zero();
+            objectTask.objectList.particleSystems = [particleSystem];
+            const unstartedPsCapture = executeAndCapture();
+            expect(unstartedPsCapture.composeDrawCount).toBe(1);
+            expect(unstartedPsCapture.mergeBoundsCalls[0][0]).toBeLessThan(-0.5);
+
+            // 3. Started particle system dispatched into the layer pass -> falls back to fullscreen
+            particleSystem.start();
+            const startedPsCapture = executeAndCapture();
+            expect(startedPsCapture.composeDrawCount).toBe(1);
+            expect(startedPsCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+            // 4. Excluding particles from objectList restores tight bounds
+            objectTask.objectList.particleSystems = [];
+            const excludedPsCapture = executeAndCapture();
+            expect(excludedPsCapture.composeDrawCount).toBe(1);
+            expect(excludedPsCapture.mergeBoundsCalls[0][0]).toBeLessThan(-0.5);
+
+            // 5. SpriteManager dispatched into the layer pass -> falls back to fullscreen
+            const spriteManager = new SpriteManager("fgSprites", "", 1, 1, scene);
+            objectTask.objectList.spriteManagers = [spriteManager];
+            const spriteCapture = executeAndCapture();
+            expect(spriteCapture.composeDrawCount).toBe(1);
+            expect(spriteCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+            // 6. Empty spriteManagers array excludes sprites -> restores tight bounds
+            objectTask.objectList.spriteManagers = [];
+            const excludedSpritesCapture = executeAndCapture();
+            expect(excludedSpritesCapture.composeDrawCount).toBe(1);
+            expect(excludedSpritesCapture.mergeBoundsCalls[0][0]).toBeLessThan(-0.5);
+
+            // 7. Non-black neutralColor cleared by FrameGraphClearTextureTask with 0 emitters -> falls back to fullscreen
+            mat.emissiveColor = new Color3(0, 0, 0);
+            const noEmitterCapture = executeAndCapture();
+            expect(noEmitterCapture.composeDrawCount).toBe(0);
+
+            glowTask.layer.neutralColor.set(0.2, 0, 0, 1);
+            const nonBlackClearCapture = executeAndCapture();
+            expect(nonBlackClearCapture.composeDrawCount).toBe(1);
+            expect(nonBlackClearCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+            spriteManager.dispose();
+            particleSystem.dispose();
+        } finally {
+            await vi.dynamicImportSettled();
+            frameGraph.dispose();
+            scene.dispose();
+            engine.dispose();
         }
     });
 });
