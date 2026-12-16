@@ -120,32 +120,54 @@ export class AutoReleaseWorkerPool extends WorkerPool {
     }
 
     public override push(action: (worker: Worker, onComplete: () => void) => void, onError?: (error: unknown) => void): void {
+        if (onError) {
+            // a function of its own for each submission, which keys its error callback while it waits in the queue
+            const submittedAction = action;
+            action = (worker, onComplete) => submittedAction(worker, onComplete);
+            this._pendingOnErrors.set(action, onError);
+        }
+        this._submit(action, onError);
+    }
+
+    private _submit(action: (worker: Worker, onComplete: () => void) => void, onError?: (error: unknown) => void): void {
         if (!this._executeOnIdleWorker(action)) {
             if (this._workerInfos.length < this._maxWorkers) {
                 const workerInfo: IWorkerInfo = {
+                    workerPromise: this._createWorkerAsync(),
+                    idle: false,
+                };
+                if (onError) {
                     // eslint-disable-next-line github/no-then
-                    workerPromise: this._createWorkerAsync().catch(async (error: unknown) => {
-                        // A worker that failed to initialize runs no action: it leaves the pool, and the next pending action is pushed again
+                    workerInfo.workerPromise = workerInfo.workerPromise.catch(async (error: unknown) => {
+                        // A worker that failed to initialize runs no action: it leaves the pool, the submission gets the error, and the
+                        // next pending action gets a worker of its own
                         const index = this._workerInfos.indexOf(workerInfo);
                         if (index !== -1) {
                             this._workerInfos.splice(index, 1);
                         }
-                        onError?.(error);
-                        const nextAction = this._pendingActions.shift();
-                        if (nextAction) {
-                            this.push(nextAction, this._pendingOnErrors.get(nextAction));
-                        }
+                        onError(error);
+                        this._submitNextPendingAction();
                         return await new Promise<Worker>(() => {});
-                    }),
-                    idle: false,
-                };
+                    });
+                }
                 this._workerInfos.push(workerInfo);
                 this._execute(workerInfo, action);
             } else {
                 this._pendingActions.push(action);
-                if (onError) {
-                    this._pendingOnErrors.set(action, onError);
-                }
+            }
+        }
+    }
+
+    private _submitNextPendingAction(): void {
+        let action: ((worker: Worker, onComplete: () => void) => void) | undefined;
+        while ((action = this._pendingActions.shift())) {
+            const onError = this._pendingOnErrors.get(action);
+            try {
+                this._submit(action, onError);
+                return;
+            } catch (error) {
+                // its worker could not be created: the pending action gets the error, and the next one is submitted
+                onError?.(error);
             }
         }
     }
