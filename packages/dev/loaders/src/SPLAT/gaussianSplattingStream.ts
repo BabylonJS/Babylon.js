@@ -615,7 +615,8 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
             this._maxDecodesPerFrame = Math.max(1, options.maxDecodesPerFrame);
         }
         if (options.lodCooldownFrames !== undefined) {
-            this._lodCooldownFrames = Math.max(0, options.lodCooldownFrames);
+            // whole frames: the per-frame countdown has to reach exactly 0 to trigger the pending switch
+            this._lodCooldownFrames = Math.max(0, Math.ceil(options.lodCooldownFrames));
         }
         if (options.lodUpdateInterval !== undefined) {
             this._lodUpdateInterval = Math.max(1, options.lodUpdateInterval);
@@ -797,7 +798,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         const scene = this._scene;
         let stable = 0;
         const isSettled = (): boolean => {
-            if (this._isLoadingIdle() && !this._hasCooldownPendingSwitch() && this._sinkIsDepthSortSettled) {
+            if (this._isLoadingIdle() && this._sinkIsDepthSortSettled && !this._hasCooldownPendingSwitch()) {
                 return ++stable >= required;
             }
             stable = 0;
