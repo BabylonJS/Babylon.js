@@ -17,6 +17,7 @@ import { Color3, Color4 } from "core/Maths/math.color";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
+import { SubMesh } from "core/Meshes/subMesh";
 import { MorphTarget } from "core/Morph/morphTarget";
 import { MorphTargetManager } from "core/Morph/morphTargetManager";
 import { Skeleton } from "core/Bones/skeleton";
@@ -705,6 +706,220 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
             await vi.dynamicImportSettled();
             scene.dispose();
             engine.dispose();
+        }
+    });
+
+    it("covers an updatable LOD mesh enlarged without updateExtends via its own bounding info (including dirty flag resolution)", async () => {
+        const { engine, scene, glow } = createSceneWithGlow();
+        try {
+            const master = MeshBuilder.CreateSphere("master", { diameter: 0.5, segments: 8 }, scene);
+            master.position.set(1, 0.5, 20);
+            const mat = new StandardMaterial("updatableLodMat", scene);
+            mat.emissiveColor = new Color3(0, 1, 0.5);
+            master.material = mat;
+
+            const lodMesh = MeshBuilder.CreateBox("updatableLod", { size: 1, updatable: true }, scene);
+            lodMesh.material = mat;
+            master.addLODLevel(15, lodMesh);
+
+            await warmScene(scene);
+
+            // Enlarge LOD vertex positions WITHOUT updateExtends so geometry.extend remains the old [-0.5, 0.5]
+            const originalPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
+            const enlargedPositions = new Float32Array(originalPositions.length);
+            for (let i = 0; i < originalPositions.length; i += 3) {
+                enlargedPositions[i] = originalPositions[i] * 8 + 2;
+                enlargedPositions[i + 1] = originalPositions[i + 1] * 6 + 1;
+                enlargedPositions[i + 2] = originalPositions[i + 2] * 2;
+            }
+            lodMesh.updateVerticesData(VertexBuffer.PositionKind, enlargedPositions, false);
+            lodMesh.refreshBoundingInfo();
+
+            // Confirm geometry.extend stayed stale at the initial box size
+            expect(lodMesh.geometry!.extend.maximum.x).toBeCloseTo(0.5, 5);
+            expect(lodMesh.geometry!.extend.minimum.x).toBeCloseTo(-0.5, 5);
+
+            const masterMinBefore = master.getBoundingInfo().minimum.clone();
+            const masterMaxBefore = master.getBoundingInfo().maximum.clone();
+
+            const assertContainsCurrentVertices = (capture: IMergeBoundsCapture) => {
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toHaveLength(1);
+
+                const [halfWMinus1, halfHMinus1, centerX, centerY] = capture.mergeBoundsCalls[0];
+                const halfW = halfWMinus1 + 1;
+                const halfH = halfHMinus1 + 1;
+                // Still strictly tighter than fullscreen
+                expect(halfW * halfH).toBeLessThan(0.9);
+
+                const minX = centerX - halfW;
+                const maxX = centerX + halfW;
+                const minY = centerY - halfH;
+                const maxY = centerY + halfH;
+
+                // Derive expected NDC rect directly from the current vertex positions at master's world transform
+                master.computeWorldMatrix(true);
+                const mvp = master.getWorldMatrix().multiply(scene.getTransformMatrix());
+                const currentPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
+                const vertex = new Vector3();
+                for (let i = 0; i < currentPositions.length; i += 3) {
+                    vertex.set(currentPositions[i], currentPositions[i + 1], currentPositions[i + 2]);
+                    const ndc = Vector3.TransformCoordinates(vertex, mvp);
+                    expect(ndc.x).toBeGreaterThanOrEqual(minX);
+                    expect(ndc.x).toBeLessThanOrEqual(maxX);
+                    expect(ndc.y).toBeGreaterThanOrEqual(minY);
+                    expect(ndc.y).toBeLessThanOrEqual(maxY);
+                }
+            };
+
+            const capture = renderAndCaptureCompose(scene, engine, glow);
+            assertContainsCurrentVertices(capture);
+
+            // Explicitly mark the LOD's own bounding info dirty and verify it resolves cleanly without mutating _masterMesh
+            (lodMesh as any)._boundingInfoIsDirty = true;
+            const dirtyCapture = renderAndCaptureCompose(scene, engine, glow);
+            assertContainsCurrentVertices(dirtyCapture);
+            expect((lodMesh as any)._boundingInfoIsDirty).toBe(false);
+            expect(master.getBoundingInfo().minimum.equalsWithEpsilon(masterMinBefore, 1e-5)).toBe(true);
+            expect(master.getBoundingInfo().maximum.equalsWithEpsilon(masterMaxBefore, 1e-5)).toBe(true);
+        } finally {
+            await vi.dynamicImportSettled();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("covers an updatable LOD mesh enlarged with updateExtends=true after addLODLevel", async () => {
+        const { engine, scene, glow } = createSceneWithGlow();
+        try {
+            const master = MeshBuilder.CreateSphere("master", { diameter: 0.5, segments: 8 }, scene);
+            master.position.set(-1, -0.5, 20);
+            const mat = new StandardMaterial("updatableLodExtMat", scene);
+            mat.emissiveColor = new Color3(1, 0.5, 0);
+            master.material = mat;
+
+            const lodMesh = MeshBuilder.CreateBox("updatableLodExt", { size: 1, updatable: true }, scene);
+            lodMesh.material = mat;
+            master.addLODLevel(15, lodMesh);
+
+            await warmScene(scene);
+
+            // Geometry.updateVerticesData(..., true) updates _masterMesh._boundingInfo via mesh.getBoundingInfo(),
+            // leaving lodMesh._boundingInfo at the old [-0.5, 0.5] while geometry.extend has the enlarged bounds.
+            const originalPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
+            const enlargedPositions = new Float32Array(originalPositions.length);
+            for (let i = 0; i < originalPositions.length; i += 3) {
+                enlargedPositions[i] = originalPositions[i] * 8 - 1.5;
+                enlargedPositions[i + 1] = originalPositions[i + 1] * 6 - 1;
+                enlargedPositions[i + 2] = originalPositions[i + 2] * 2;
+            }
+            lodMesh.updateVerticesData(VertexBuffer.PositionKind, enlargedPositions, true);
+            expect((lodMesh as any)._boundingInfo.maximum.x).toBeCloseTo(0.5, 5);
+            expect(lodMesh.geometry!.extend.maximum.x).toBeCloseTo(2.5, 5);
+
+            const capture = renderAndCaptureCompose(scene, engine, glow);
+            expect(capture.composeDrawCount).toBe(1);
+            expect(capture.mergeBoundsCalls).toHaveLength(1);
+
+            const [halfWMinus1, halfHMinus1, centerX, centerY] = capture.mergeBoundsCalls[0];
+            const halfW = halfWMinus1 + 1;
+            const halfH = halfHMinus1 + 1;
+            expect(halfW * halfH).toBeLessThan(0.9);
+
+            const minX = centerX - halfW;
+            const maxX = centerX + halfW;
+            const minY = centerY - halfH;
+            const maxY = centerY + halfH;
+
+            master.computeWorldMatrix(true);
+            const mvp = master.getWorldMatrix().multiply(scene.getTransformMatrix());
+            const currentPositions = lodMesh.getVerticesData(VertexBuffer.PositionKind)!;
+            const vertex = new Vector3();
+            for (let i = 0; i < currentPositions.length; i += 3) {
+                vertex.set(currentPositions[i], currentPositions[i + 1], currentPositions[i + 2]);
+                const ndc = Vector3.TransformCoordinates(vertex, mvp);
+                expect(ndc.x).toBeGreaterThanOrEqual(minX);
+                expect(ndc.x).toBeLessThanOrEqual(maxX);
+                expect(ndc.y).toBeGreaterThanOrEqual(minY);
+                expect(ndc.y).toBeLessThanOrEqual(maxY);
+            }
+        } finally {
+            await vi.dynamicImportSettled();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("falls back to fullscreen when an LOD mesh has no own _boundingInfo and preserves multi-submesh LOD world bounds when resolving dirty state", async () => {
+        // 1. Missing own _boundingInfo (both clean and dirty) must fall back to fullscreen without fabricating a zero box
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const master = MeshBuilder.CreateSphere("master", { diameter: 0.5, segments: 8 }, scene);
+                master.position.set(1, 0.5, 20);
+                const mat = new StandardMaterial("nullLodMat", scene);
+                mat.emissiveColor = new Color3(0, 1, 0);
+                master.material = mat;
+
+                const lodMesh = MeshBuilder.CreateBox("nullLod", { size: 4 }, scene);
+                lodMesh.material = mat;
+                master.addLODLevel(15, lodMesh);
+
+                await warmScene(scene);
+
+                (lodMesh as any)._boundingInfo = null;
+                (lodMesh as any)._boundingInfoIsDirty = false;
+                const cleanNullCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(cleanNullCapture.composeDrawCount).toBe(1);
+                expect(cleanNullCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+                expect((lodMesh as any)._boundingInfo).toBeNull();
+
+                (lodMesh as any)._boundingInfoIsDirty = true;
+                const dirtyNullCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(dirtyNullCapture.composeDrawCount).toBe(1);
+                expect(dirtyNullCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+                expect((lodMesh as any)._boundingInfo).toBeNull();
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 2. Multi-submesh LOD keeps its submesh world bounds anchored to master when resolving _boundingInfoIsDirty
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const master = MeshBuilder.CreateSphere("masterMulti", { diameter: 0.5, segments: 8 }, scene);
+                master.position.set(2, 1, 20);
+                const mat = new StandardMaterial("multiLodMat", scene);
+                mat.emissiveColor = new Color3(0, 1, 1);
+                master.material = mat;
+
+                const lodMesh = MeshBuilder.CreateBox("multiLod", { size: 3 }, scene);
+                lodMesh.material = mat;
+                const vCount = lodMesh.getTotalVertices();
+                const iCount = lodMesh.getTotalIndices();
+                const half = Math.floor(iCount / 6) * 3;
+                lodMesh.releaseSubMeshes();
+                new SubMesh(0, 0, vCount, 0, half, lodMesh);
+                new SubMesh(0, 0, vCount, half, iCount - half, lodMesh);
+                master.addLODLevel(15, lodMesh);
+
+                await warmScene(scene);
+
+                (lodMesh as any)._boundingInfoIsDirty = true;
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls[0][0]).toBeLessThan(0);
+                expect((lodMesh as any)._boundingInfoIsDirty).toBe(false);
+                // Submesh world bounding boxes updated by master.getLOD() must remain at master's position, not lodMesh's origin
+                expect(lodMesh.subMeshes[0].getBoundingInfo().boundingBox.centerWorld.z).toBeCloseTo(20, 3);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
         }
     });
 

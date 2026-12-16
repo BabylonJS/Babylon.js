@@ -1657,6 +1657,24 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     }
 
     /**
+     * Gets this mesh's own bounding info without delegating to `_masterMesh`.
+     * Returns null when this mesh has no own bounding info.
+     * @internal
+     */
+    public _getOwnBoundingInfo(): Nullable<BoundingInfo> {
+        if (this._boundingInfoIsDirty) {
+            if (this._updateBoundingInfo !== AbstractMesh.prototype._updateBoundingInfo) {
+                this._boundingInfoIsDirty = false;
+                this._updateBoundingInfo();
+            } else if (this._boundingInfo) {
+                this._boundingInfoIsDirty = false;
+                this._boundingInfo.update(this.worldMatrixFromCache);
+            }
+        }
+        return this._boundingInfo;
+    }
+
+    /**
      * Returns the bounding info unnafected by instance data.
      * @returns the bounding info of the mesh unaffected by instance data.
      */

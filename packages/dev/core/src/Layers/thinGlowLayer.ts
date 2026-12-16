@@ -337,6 +337,26 @@ export class ThinGlowLayer extends ThinEffectLayer {
             this._isMultiEyeOrPartialViewport();
     }
 
+    private _isValidLocalBounds(min: Vector3, max: Vector3): boolean {
+        return (
+            isFinite(min.x) &&
+            isFinite(min.y) &&
+            isFinite(min.z) &&
+            isFinite(max.x) &&
+            isFinite(max.y) &&
+            isFinite(max.z) &&
+            min.x > -Number.MAX_VALUE &&
+            min.y > -Number.MAX_VALUE &&
+            min.z > -Number.MAX_VALUE &&
+            max.x < Number.MAX_VALUE &&
+            max.y < Number.MAX_VALUE &&
+            max.z < Number.MAX_VALUE &&
+            min.x <= max.x &&
+            min.y <= max.y &&
+            min.z <= max.z
+        );
+    }
+
     protected override _onSubMeshRenderedToEffect(subMesh: SubMesh, renderingMesh: Mesh, effectiveMesh: AbstractMesh, batch: _InstancesBatch, usesCustomMaterial: boolean): void {
         if (this._mergeBoundsFallback) {
             return;
@@ -359,6 +379,7 @@ export class ThinGlowLayer extends ThinEffectLayer {
             subMesh.getReplacementMesh() !== null ||
             renderingMesh.infiniteDistance ||
             effectiveMesh.infiniteDistance ||
+            renderingMesh._masterMesh?.infiniteDistance ||
             renderingMesh.hasThinInstances ||
             renderingMesh._instanceDataStorage.manualUpdate ||
             renderingMesh.useBones ||
@@ -378,52 +399,70 @@ export class ThinGlowLayer extends ThinEffectLayer {
             return;
         }
 
-        let min: Vector3;
-        let max: Vector3;
+        let minX: number;
+        let minY: number;
+        let minZ: number;
+        let maxX: number;
+        let maxY: number;
+        let maxZ: number;
         if (renderingMesh._masterMesh || ownerMesh._masterMesh) {
-            // AbstractMesh.getBoundingInfo() delegates to _masterMesh for LOD meshes, whose local extents can
-            // differ from the LOD geometry actually drawn on the GPU.
-            const extend = renderingMesh.geometry?.extend;
-            if (!extend) {
+            // AbstractMesh.getBoundingInfo() and global SubMesh.getBoundingInfo() delegate to _masterMesh
+            // for LOD meshes, whose local extents can differ from the LOD geometry actually drawn on the GPU.
+            // Read the LOD mesh's own bounding info directly (resolving _boundingInfoIsDirty without delegating),
+            // and union with geometry.extend when valid because Geometry.updateVerticesData(..., true) updates
+            // _masterMesh._boundingInfo instead of the LOD's own _boundingInfo.
+            const boundingInfo = renderingMesh._getOwnBoundingInfo();
+            if (!boundingInfo || !this._isValidLocalBounds(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum)) {
                 this._mergeBoundsFallback = true;
                 return;
             }
-            min = extend.minimum;
-            max = extend.maximum;
+            const bb = boundingInfo.boundingBox;
+            minX = bb.minimum.x;
+            minY = bb.minimum.y;
+            minZ = bb.minimum.z;
+            maxX = bb.maximum.x;
+            maxY = bb.maximum.y;
+            maxZ = bb.maximum.z;
+
+            const extend = renderingMesh.geometry?.extend;
+            if (extend && this._isValidLocalBounds(extend.minimum, extend.maximum)) {
+                if (extend.minimum.x < minX) {
+                    minX = extend.minimum.x;
+                }
+                if (extend.minimum.y < minY) {
+                    minY = extend.minimum.y;
+                }
+                if (extend.minimum.z < minZ) {
+                    minZ = extend.minimum.z;
+                }
+                if (extend.maximum.x > maxX) {
+                    maxX = extend.maximum.x;
+                }
+                if (extend.maximum.y > maxY) {
+                    maxY = extend.maximum.y;
+                }
+                if (extend.maximum.z > maxZ) {
+                    maxZ = extend.maximum.z;
+                }
+            }
         } else {
             const boundingInfo = subMesh.getBoundingInfo() ?? renderingMesh.getBoundingInfo();
-            if (!boundingInfo) {
+            if (!boundingInfo || !this._isValidLocalBounds(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum)) {
                 this._mergeBoundsFallback = true;
                 return;
             }
-            min = boundingInfo.boundingBox.minimum;
-            max = boundingInfo.boundingBox.maximum;
-        }
-
-        if (
-            !isFinite(min.x) ||
-            !isFinite(min.y) ||
-            !isFinite(min.z) ||
-            !isFinite(max.x) ||
-            !isFinite(max.y) ||
-            !isFinite(max.z) ||
-            min.x <= -Number.MAX_VALUE ||
-            min.y <= -Number.MAX_VALUE ||
-            min.z <= -Number.MAX_VALUE ||
-            max.x >= Number.MAX_VALUE ||
-            max.y >= Number.MAX_VALUE ||
-            max.z >= Number.MAX_VALUE ||
-            min.x > max.x ||
-            min.y > max.y ||
-            min.z > max.z
-        ) {
-            this._mergeBoundsFallback = true;
-            return;
+            const bb = boundingInfo.boundingBox;
+            minX = bb.minimum.x;
+            minY = bb.minimum.y;
+            minZ = bb.minimum.z;
+            maxX = bb.maximum.x;
+            maxY = bb.maximum.y;
+            maxZ = bb.maximum.z;
         }
 
         const viewProjection = this._scene.getTransformMatrix();
         if (batch.renderSelf[subMesh._id]) {
-            if (!this._accumulateProjectedBounds(min.x, min.y, min.z, max.x, max.y, max.z, effectiveMesh.getWorldMatrix(), viewProjection)) {
+            if (!this._accumulateProjectedBounds(minX, minY, minZ, maxX, maxY, maxZ, effectiveMesh.getWorldMatrix(), viewProjection)) {
                 this._mergeBoundsFallback = true;
                 return;
             }
@@ -432,7 +471,7 @@ export class ThinGlowLayer extends ThinEffectLayer {
         if (visibleInstances) {
             for (let i = 0; i < visibleInstances.length; i++) {
                 const instance = visibleInstances[i];
-                if (!this._accumulateProjectedBounds(min.x, min.y, min.z, max.x, max.y, max.z, instance._getWorldMatrixForLOD(renderingMesh), viewProjection)) {
+                if (!this._accumulateProjectedBounds(minX, minY, minZ, maxX, maxY, maxZ, instance._getWorldMatrixForLOD(renderingMesh), viewProjection)) {
                     this._mergeBoundsFallback = true;
                     return;
                 }
