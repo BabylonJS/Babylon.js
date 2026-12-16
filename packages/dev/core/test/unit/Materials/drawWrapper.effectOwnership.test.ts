@@ -274,4 +274,45 @@ describe("DrawWrapper effect ownership", () => {
         engine.onEndFrameObservable.notifyObservers(engine);
         expect(effect.isDisposed).toBe(true);
     });
+
+    it("keeps the last effects forceCompilationAsync compiled for variants of a material, flush after flush", async () => {
+        const material = new StandardMaterial("standard", scene);
+        const box = MeshBuilder.CreateBox("box", {}, scene);
+        box.material = material;
+        const held = () => (material as unknown as { _ownDrawWrapper: DrawWrapper })._ownDrawWrapper._heldEffects!;
+        // what ThinEngine.releaseEffects does (it is a no-op on the NullEngine): every effect disposes itself on the notification
+        const releaseEffects = () => {
+            (engine as unknown as { _compiledEffects: object })._compiledEffects = {};
+            engine.onReleaseEffectsObservable.notifyObservers(engine);
+        };
+        const changes = [
+            () => {},
+            () => (material.disableLighting = !material.disableLighting),
+            () => (material.pointsCloud = !material.pointsCloud),
+            () => (scene.fogMode = scene.fogMode === Scene.FOGMODE_NONE ? Scene.FOGMODE_EXP : Scene.FOGMODE_NONE),
+            () => (material.disableLighting = !material.disableLighting),
+        ];
+        const prewarmed: Effect[] = [];
+        for (let flush = 0; flush < 3; flush++) {
+            if (flush) {
+                releaseEffects();
+            }
+            for (const change of changes) {
+                change();
+                await material.forceCompilationAsync(box);
+                prewarmed.push(held()[held().length - 1]);
+                expect(held().length).toBeLessThanOrEqual(DrawWrapper._MaxTakenEffects);
+                expect(held().every((effect) => !effect.isDisposed)).toBe(true);
+            }
+        }
+        expect(new Set(prewarmed).size).toBe(15);
+
+        // the older variants are released at the end of the next frame, as the frame in progress could still draw with them
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        engine.beginFrame();
+        engine.endFrame();
+        expect(held()).toEqual(prewarmed.slice(12));
+        expect(held().every((effect) => effect._refCount === 1)).toBe(true);
+        expect(prewarmed.slice(0, 12).every((effect) => effect.isDisposed)).toBe(true);
+    });
 });

@@ -222,21 +222,7 @@ export class DrawWrapper {
             this._holdEffect(effect);
         }
         this.setEffect(effect, defines, resetContext);
-        const held = this._heldEffects;
-        if (!held) {
-            return;
-        }
-        // the effects the engine released with its cache (engine.releaseEffects) are dropped
-        let count = 0;
-        for (const heldEffect of held) {
-            if (!heldEffect.isDisposed) {
-                held[count++] = heldEffect;
-            }
-        }
-        held.length = count;
-        if (count > DrawWrapper._MaxTakenEffects) {
-            ReleaseEffectsLater(held.splice(0, count - DrawWrapper._MaxTakenEffects));
-        }
+        this._trimHeldEffects();
     }
 
     /**
@@ -280,7 +266,40 @@ export class DrawWrapper {
                     target._holdEffect(effect);
                 }
             }
+            target._trimHeldEffects();
         }
+    }
+
+    // Drops the effects the engine released with its cache (engine.releaseEffects), and releases the oldest ones beyond
+    // _MaxTakenEffects at the end of the next frame, but the current effect
+    private _trimHeldEffects(): void {
+        const held = this._heldEffects;
+        if (!held) {
+            return;
+        }
+        let count = 0;
+        for (const heldEffect of held) {
+            if (!heldEffect.isDisposed) {
+                held[count++] = heldEffect;
+            }
+        }
+        held.length = count;
+        let excess = count - DrawWrapper._MaxTakenEffects;
+        if (excess <= 0) {
+            return;
+        }
+        const released: Effect[] = [];
+        count = 0;
+        for (const heldEffect of held) {
+            if (excess > 0 && heldEffect !== this.effect) {
+                released.push(heldEffect);
+                excess--;
+            } else {
+                held[count++] = heldEffect;
+            }
+        }
+        held.length = count;
+        ReleaseEffectsLater(released);
     }
 }
 
