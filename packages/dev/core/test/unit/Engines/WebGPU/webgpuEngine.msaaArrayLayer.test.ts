@@ -8,6 +8,7 @@ import { WebGPUTextureHelper } from "core/Engines/WebGPU/webgpuTextureHelper";
 import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
 import { Constants } from "core/Engines/constants";
 import { RegisterAbstractEngineLazyClear } from "core/Engines/AbstractEngine/abstractEngine.lazyClear.pure";
+import { RegisterEnginesWebGPUExtensionsEngineMultiRender } from "core/Engines/WebGPU/Extensions/engine.multiRender.pure";
 
 function createFakeTexture(label: string, format: GPUTextureFormat, depthOrArrayLayers = 1, options?: { width?: number; height?: number; sampleCount?: number }) {
     const createView = vi.fn((descriptor: GPUTextureViewDescriptor) => ({
@@ -1495,5 +1496,202 @@ describe("WebGPUEngine single-target MSAA on non-zero 2D array layers", () => {
         expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
         expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(cachedDepthMsaa1, depthGpu1, (fakeEngine as any)._renderEncoder, 1);
         expect((fakeEngine as any)._textureHelper.releaseTexture).not.toHaveBeenCalled();
+    });
+
+    it("stamps MSAA rendered destinations for MRT attachments enabled mid-pass via bindAttachments() so a single-target wrapper sharing the texture can resolve", () => {
+        RegisterEnginesWebGPUExtensionsEngineMultiRender();
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const color0 = createFakeInternalColorTexture("colorMrt0", 2);
+        const color1 = createFakeInternalColorTexture("colorMrt1", 2);
+        const color2 = createFakeInternalColorTexture("colorMrt2", 2);
+
+        const mrtWrapper = new WebGPURenderTargetWrapper(true, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "MrtMidPass");
+        mrtWrapper._samples = 4;
+        mrtWrapper.disableAutomaticMSAAResolve = true;
+        mrtWrapper.resolveMSAAColors = true;
+        mrtWrapper.resolveMSAADepth = false;
+        mrtWrapper._attachments = [1, 2, 3];
+        mrtWrapper._defaultAttachments = [1, 0, 0];
+        mrtWrapper.setTextures([color0.internalTexture, color1.internalTexture, color2.internalTexture]);
+        mrtWrapper.setLayerAndFaceIndices([0, 1, 0], [0, 0, 0]);
+
+        // Start MRT pass with only attachment 0 enabled (attachments 1 and 2 start disabled).
+        fakeEngine.bindFramebuffer(mrtWrapper);
+        fakeEngine._startRenderTargetRenderPass(mrtWrapper, false, null, false, false);
+
+        expect(color0.internalTexture._hardwareTexture._getMSAARenderedDestination(0)).toBe(color0.resolveTex);
+        expect(color1.internalTexture._hardwareTexture._getMSAARenderedDestination(1)).toBeNull();
+        expect(color2.internalTexture._hardwareTexture._getMSAARenderedDestination(0)).toBeNull();
+
+        // Enable attachment 1 mid-pass (keeping attachment 2 disabled), then toggle attachment 1 back off before unbinding.
+        fakeEngine.bindAttachments([1, 2, 0]);
+        fakeEngine.bindAttachments([1, 0, 0]);
+        fakeEngine.unBindFramebuffer(mrtWrapper);
+
+        // Calling bindAttachments with no active render pass must not stamp disabled attachment 2.
+        fakeEngine.bindFramebuffer(mrtWrapper);
+        fakeEngine.bindAttachments([1, 2, 3]);
+        fakeEngine.unBindFramebuffer(mrtWrapper);
+
+        // A single-target wrapper sharing attachment 1's texture binds layer 1 and resolves manually: must SUCCEED.
+        const singleWrapper1 = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SingleFromMrt1");
+        singleWrapper1._samples = 4;
+        singleWrapper1.disableAutomaticMSAAResolve = true;
+        singleWrapper1.resolveMSAAColors = true;
+        singleWrapper1.resolveMSAADepth = false;
+        singleWrapper1.setTexture(color1.internalTexture, 0, false);
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(singleWrapper1, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.resolveFramebuffer(singleWrapper1);
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColor1 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColor1.view as any).textureLabel).toBe("colorMrt1MsaaLayer1");
+        expect((resolveColor1.view as any).descriptor.baseArrayLayer).toBe(0);
+        expect((resolveColor1.resolveTarget as any).textureLabel).toBe("colorMrt1Resolve");
+        expect((resolveColor1.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+
+        // A single-target wrapper sharing attachment 2 (never enabled during an active pass) must still SKIP.
+        const singleWrapper2 = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SingleFromMrt2");
+        singleWrapper2._samples = 4;
+        singleWrapper2.disableAutomaticMSAAResolve = true;
+        singleWrapper2.resolveMSAAColors = true;
+        singleWrapper2.resolveMSAADepth = false;
+        singleWrapper2.setTexture(color2.internalTexture, 0, false);
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(singleWrapper2, 0, undefined, undefined, true, 0, 0);
+        fakeEngine.resolveFramebuffer(singleWrapper2);
+
+        expect(submittedPasses).toHaveLength(0);
+    });
+
+    it("resolves a shared G2 color and depth slot when a wrapper that previously rendered G1 rebinds after another wrapper redraws G2, while skipping before redraw or without rebinding", () => {
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const createdMsaaTextures: ReturnType<typeof createFakeTexture>[] = [];
+        (fakeEngine as any)._textureHelper.createMSAATexture = vi.fn((gpuTexture: GPUTexture, format: GPUTextureFormat, samples: number) => {
+            const msaa = createFakeTexture(`${gpuTexture.label}_msaa_${createdMsaaTextures.length}`, format, 1, {
+                width: gpuTexture.width,
+                height: gpuTexture.height,
+                sampleCount: WebGPUTextureHelper.GetSample(samples),
+            });
+            createdMsaaTextures.push(msaa);
+            return msaa;
+        });
+        (fakeEngine as any)._textureHelper.releaseTexture = vi.fn();
+
+        const colorGpu1 = createFakeTexture("historyColor1", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const colorGpu2 = createFakeTexture("historyColor2", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const depthGpu1 = createFakeTexture("historyDepth1", "r32float", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const depthGpu2 = createFakeTexture("historyDepth2", "r32float", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+
+        const colorInternal = fakeEngine.wrapWebGPUTexture(colorGpu1, false);
+        colorInternal.format = Constants.TEXTUREFORMAT_RGBA;
+        colorInternal.type = Constants.TEXTURETYPE_UNSIGNED_BYTE;
+        colorInternal.is2DArray = true;
+        colorInternal.depth = 2;
+
+        const depthInternal = fakeEngine.wrapWebGPUTexture(depthGpu1, false);
+        depthInternal.format = Constants.TEXTUREFORMAT_DEPTH24_STENCIL8;
+        depthInternal.is2DArray = true;
+        depthInternal.depth = 2;
+        (depthInternal._hardwareTexture as WebGPUHardwareTexture).originalFormat = "depth24plus-stencil8";
+
+        const createSharedWrapper = (label: string, shareDepthFrom?: WebGPURenderTargetWrapper) => {
+            const wrapper = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, label);
+            wrapper._samples = 4;
+            wrapper.disableAutomaticMSAAResolve = true;
+            wrapper.resolveMSAAColors = true;
+            wrapper.resolveMSAADepth = true;
+            wrapper.setTexture(colorInternal, 0, false);
+            if (shareDepthFrom) {
+                shareDepthFrom.shareDepth(wrapper);
+            } else {
+                wrapper.setDepthStencilTexture(depthInternal, false);
+            }
+            return wrapper;
+        };
+
+        const wrapperA = createSharedWrapper("HistoryA");
+        const wrapperBSkipBeforeRedraw = createSharedWrapper("HistoryBSkipBeforeRedraw", wrapperA);
+        const wrapperBNoRebind = createSharedWrapper("HistoryBNoRebind", wrapperA);
+        const wrapperBRebindAfterRedraw = createSharedWrapper("HistoryBRebindAfterRedraw", wrapperA);
+        const wrapperBUnresolvedNoRebind = createSharedWrapper("HistoryBUnresolvedNoRebind", wrapperA);
+        const wrapperBUnresolvedRebindAfterRedraw = createSharedWrapper("HistoryBUnresolvedRebindAfterRedraw", wrapperA);
+
+        // Frame 1: every B wrapper renders layer 1 against G1/D1, building local _lastRendered* (and for the unresolved
+        // variants, pending unresolved subresource) history against G1/D1.
+        for (const wrapper of [wrapperBSkipBeforeRedraw, wrapperBNoRebind, wrapperBRebindAfterRedraw]) {
+            fakeEngine.bindFramebuffer(wrapper, 0, undefined, undefined, true, 0, 1);
+            fakeEngine._startRenderTargetRenderPass(wrapper, false, null, false, false);
+            fakeEngine.unBindFramebuffer(wrapper);
+            wrapper.resolveMSAATextures();
+        }
+        for (const wrapper of [wrapperBUnresolvedNoRebind, wrapperBUnresolvedRebindAfterRedraw]) {
+            fakeEngine.bindFramebuffer(wrapper, 0, undefined, undefined, true, 0, 1);
+            fakeEngine._startRenderTargetRenderPass(wrapper, false, null, false, false);
+            fakeEngine.unBindFramebuffer(wrapper);
+        }
+
+        const cachedDepthMsaa1 = (depthInternal._hardwareTexture as WebGPUHardwareTexture)._getExistingMSAATexture(1);
+        expect(cachedDepthMsaa1).not.toBeNull();
+
+        // Swap wrapped color and depth handles to G2/D2.
+        fakeEngine.updateWrappedWebGPUTexture(colorInternal, colorGpu2);
+        fakeEngine.updateWrappedWebGPUTexture(depthInternal, depthGpu2);
+
+        // Case 1: A has NOT drawn G2/D2 yet. Even after rebinding layer 1, B must SKIP both color and depth resolves.
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(wrapperBSkipBeforeRedraw, 0, undefined, undefined, true, 0, 1);
+        wrapperBSkipBeforeRedraw.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(0);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+
+        // Wrapper A now draws layer 1 against G2/D2, stamping slot 1 for G2/D2.
+        fakeEngine.bindFramebuffer(wrapperA, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(wrapperA, false, null, false, false);
+        fakeEngine.unBindFramebuffer(wrapperA);
+
+        // Case 2: B did NOT rebind after the swap to G2/D2 -> must STILL SKIP (both resolved and unresolved G1 history).
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        wrapperBNoRebind.resolveMSAATextures();
+        wrapperBUnresolvedNoRebind.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(0);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).not.toHaveBeenCalled();
+
+        // Case 3: B that previously rendered & resolved G1/D1 rebinds layer 1 and resolves -> must SUCCEED on G2/D2.
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(wrapperBRebindAfterRedraw, 0, undefined, undefined, true, 0, 1);
+        wrapperBRebindAfterRedraw.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolvedColor1 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolvedColor1.resolveTarget as any).textureLabel).toBe("historyColor2");
+        expect((resolvedColor1.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(cachedDepthMsaa1, depthGpu2, (fakeEngine as any)._renderEncoder, 1);
+
+        // Case 4: B that previously rendered G1/D1 WITHOUT resolving also succeeds once rebound to layer 1 on G2/D2.
+        submittedPasses.length = 0;
+        (fakeEngine as any)._textureHelper.resolveMSAADepthTexture.mockClear();
+
+        fakeEngine.bindFramebuffer(wrapperBUnresolvedRebindAfterRedraw, 0, undefined, undefined, true, 0, 1);
+        wrapperBUnresolvedRebindAfterRedraw.resolveMSAATextures();
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolvedColor2 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolvedColor2.resolveTarget as any).textureLabel).toBe("historyColor2");
+        expect((resolvedColor2.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledTimes(1);
+        expect((fakeEngine as any)._textureHelper.resolveMSAADepthTexture).toHaveBeenCalledWith(cachedDepthMsaa1, depthGpu2, (fakeEngine as any)._renderEncoder, 1);
     });
 });

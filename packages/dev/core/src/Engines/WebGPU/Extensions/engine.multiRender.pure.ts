@@ -305,6 +305,7 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
         if (this._currentRenderPass) {
             // the render pass has already been created, we need to call setMRTAttachments to update the state of the attachments
             this._cacheRenderPipeline.setMRTAttachments(attachments);
+            this._stampActiveMRTMSAARenderedDestinations(attachments);
         } else {
             // the render pass is not created yet so we don't need to call setMRTAttachments: it will be called as part of the render pass creation (see WebGPUEngine._startRenderTargetRenderPass)
         }

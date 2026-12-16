@@ -509,6 +509,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     };
     private _colorResolveSubresourceScratch: Array<{ faceIndex: number; lodLevel: number; layer: number }> = [];
     private _colorResolveSubresourceScratchCount = 0;
+    private _activeMRTMSAAAttachments: Array<{ gpuWrapper: Nullable<WebGPUHardwareTexture>; gpuTexture: Nullable<GPUTexture>; msaaIndex: number }> = [];
+    private _activeMRTMSAAAttachmentCount = 0;
 
     // DrawCall Life Cycle
     // Effect is on the parent class
@@ -2361,6 +2363,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._currentRenderPass.setScissorRect(0, 0, this._renderPassWidth, this._renderPassHeight);
             this._renderPassScissorClipped = false;
         }
+        this._clearActiveMRTMSAAAttachments();
         return super._endCurrentRenderPass();
     }
 
@@ -4339,6 +4342,135 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         return gpuWrapper._getMSAARenderedDestination(index) === destinationGpuTexture;
     }
 
+    private _clearActiveMRTMSAAAttachments(): void {
+        const list = this._activeMRTMSAAAttachments;
+        const count = this._activeMRTMSAAAttachmentCount ?? 0;
+        if (list) {
+            for (let i = 0; i < count; i++) {
+                const entry = list[i];
+                entry.gpuWrapper = null;
+                entry.gpuTexture = null;
+                entry.msaaIndex = 0;
+            }
+        }
+        this._activeMRTMSAAAttachmentCount = 0;
+    }
+
+    /** @internal */
+    public _stampActiveMRTMSAARenderedDestinations(attachments: number[]): void {
+        if (!this._currentRenderPass || !this._activeMRTMSAAAttachments) {
+            return;
+        }
+        const count = Math.min(attachments.length, this._activeMRTMSAAAttachmentCount ?? 0);
+        for (let i = 0; i < count; i++) {
+            if (attachments[i] === 0) {
+                continue;
+            }
+            const entry = this._activeMRTMSAAAttachments[i];
+            if (entry.gpuWrapper && entry.gpuTexture) {
+                entry.gpuWrapper._setMSAARenderedDestination?.(entry.gpuTexture, entry.msaaIndex);
+            }
+        }
+    }
+
+    private _clearStaleColorRenderHistory(rtWrapper: WebGPURenderTargetWrapper): void {
+        this._clearUnresolvedColorSubresources(rtWrapper);
+        rtWrapper._lastRenderedColorFaceIndex = 0;
+        rtWrapper._lastRenderedColorLodLevel = 0;
+        rtWrapper._lastRenderedColorLayer = 0;
+        rtWrapper._lastRenderedColorTexture = null;
+        rtWrapper._lastRenderedColorGpuTexture = null;
+        rtWrapper._lastRenderedColorMsaaTexture = null;
+    }
+
+    private _clearStaleDepthRenderHistory(rtWrapper: WebGPURenderTargetWrapper): void {
+        this._clearUnresolvedDepthLayers(rtWrapper);
+        rtWrapper._lastRenderedDepthLayer = 0;
+        rtWrapper._lastRenderedDepthTexture = null;
+        rtWrapper._lastRenderedDepthGpuTexture = null;
+        rtWrapper._lastRenderedDepthMsaaTexture = null;
+    }
+
+    private _hasValidColorRenderHistory(
+        rtWrapper: WebGPURenderTargetWrapper,
+        colorTexture: Nullable<InternalTexture>,
+        colorWrapper: WebGPUHardwareTexture,
+        colorGpuTexture: GPUTexture
+    ): boolean {
+        const hasMSAATexture = typeof colorWrapper._hasMSAATexture === "function";
+        const pendingColors = rtWrapper._unresolvedColorSubresources;
+        const pendingColorCount = rtWrapper._unresolvedColorSubresourceCount ?? 0;
+        if (pendingColors && pendingColorCount > 0) {
+            for (let i = 0; i < pendingColorCount; i++) {
+                const entry = pendingColors[i];
+                if (entry.texture !== colorTexture || entry.gpuTexture !== colorGpuTexture) {
+                    continue;
+                }
+                const msaaIndex = this._getColorMSAAIndex(rtWrapper, entry.faceIndex, entry.layer);
+                if (hasMSAATexture && entry.msaaTexture && !colorWrapper._hasMSAATexture(entry.msaaTexture, msaaIndex)) {
+                    continue;
+                }
+                if (this._doesMSAASlotMatchRenderedDestination(colorWrapper, msaaIndex, colorGpuTexture)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!rtWrapper._lastRenderedColorTexture) {
+            return true;
+        }
+        if (rtWrapper._lastRenderedColorTexture !== colorTexture || rtWrapper._lastRenderedColorGpuTexture !== colorGpuTexture) {
+            return false;
+        }
+        const lastMsaaIndex = this._getColorMSAAIndex(rtWrapper, rtWrapper._lastRenderedColorFaceIndex, rtWrapper._lastRenderedColorLayer);
+        if (hasMSAATexture && (!rtWrapper._lastRenderedColorMsaaTexture || !colorWrapper._hasMSAATexture(rtWrapper._lastRenderedColorMsaaTexture, lastMsaaIndex))) {
+            return false;
+        }
+        return this._doesMSAASlotMatchRenderedDestination(colorWrapper, lastMsaaIndex, colorGpuTexture);
+    }
+
+    private _hasValidDepthRenderHistory(
+        rtWrapper: WebGPURenderTargetWrapper,
+        depthTexture: Nullable<InternalTexture>,
+        depthWrapper: WebGPUHardwareTexture,
+        depthGpuTexture: GPUTexture
+    ): boolean {
+        const hasMSAATexture = typeof depthWrapper._hasMSAATexture === "function";
+        const pendingDepthLayers = rtWrapper._unresolvedDepthLayers;
+        const pendingDepthCount = rtWrapper._unresolvedDepthLayerCount ?? 0;
+        if (pendingDepthLayers && pendingDepthCount > 0) {
+            for (let i = 0; i < pendingDepthCount; i++) {
+                const entry = pendingDepthLayers[i];
+                if (entry.texture !== depthTexture || entry.gpuTexture !== depthGpuTexture) {
+                    continue;
+                }
+                const depthLayer = depthTexture?.isCube
+                    ? this._getDepthAttachmentBaseArrayLayer(depthTexture, entry.layer % 6, Math.floor(entry.layer / 6))
+                    : this._getDepthAttachmentBaseArrayLayer(depthTexture, 0, entry.layer);
+                if (hasMSAATexture && entry.msaaTexture && !depthWrapper._hasMSAATexture(entry.msaaTexture, depthLayer)) {
+                    continue;
+                }
+                if (this._doesMSAASlotMatchRenderedDestination(depthWrapper, depthLayer, depthGpuTexture)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!rtWrapper._lastRenderedDepthTexture) {
+            return true;
+        }
+        if (rtWrapper._lastRenderedDepthTexture !== depthTexture || rtWrapper._lastRenderedDepthGpuTexture !== depthGpuTexture) {
+            return false;
+        }
+        const lastDepthLayer = depthTexture?.isCube
+            ? this._getDepthAttachmentBaseArrayLayer(depthTexture, rtWrapper._lastRenderedDepthLayer % 6, Math.floor(rtWrapper._lastRenderedDepthLayer / 6))
+            : this._getDepthAttachmentBaseArrayLayer(depthTexture, 0, rtWrapper._lastRenderedDepthLayer);
+        if (hasMSAATexture && (!rtWrapper._lastRenderedDepthMsaaTexture || !depthWrapper._hasMSAATexture(rtWrapper._lastRenderedDepthMsaaTexture, lastDepthLayer))) {
+            return false;
+        }
+        return this._doesMSAASlotMatchRenderedDestination(depthWrapper, lastDepthLayer, depthGpuTexture);
+    }
+
     private _getDepthAttachmentBaseArrayLayer(depthStencilTexture: Nullable<InternalTexture>, faceIndex: number, layer: number): number {
         if (!depthStencilTexture || depthStencilTexture.is3D) {
             return 0;
@@ -4530,6 +4662,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         isColorResolvePass = false
     ) {
         this._endCurrentRenderPass();
+        this._clearActiveMRTMSAAAttachments();
 
         const rtWrapper = renderTargetWrapper as WebGPURenderTargetWrapper;
         const sampleCount = renderTargetWrapper.samples;
@@ -4614,18 +4747,38 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             if (!this._mrtAttachments || this._mrtAttachments.length === 0) {
                 this._mrtAttachments = rtWrapper._defaultAttachments;
             }
+            const activeMRTMSAAAttachments = useMSAA && !isColorResolvePass ? (this._activeMRTMSAAAttachments ||= []) : null;
             for (let i = 0; i < this._mrtAttachments.length; ++i) {
                 const index = this._mrtAttachments[i]; // if index == 0 it means the texture should not be written to => at render pass creation time, it means we should not clear it
                 const mrtTexture = rtWrapper.textures![i];
                 const gpuMRTWrapper = mrtTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
                 const gpuMRTTexture = gpuMRTWrapper?.underlyingResource;
+                if (activeMRTMSAAAttachments) {
+                    let slot = activeMRTMSAAAttachments[i];
+                    if (!slot) {
+                        slot = { gpuWrapper: null, gpuTexture: null, msaaIndex: 0 };
+                        activeMRTMSAAAttachments.push(slot);
+                    } else {
+                        slot.gpuWrapper = null;
+                        slot.gpuTexture = null;
+                        slot.msaaIndex = 0;
+                    }
+                }
                 if (gpuMRTWrapper && gpuMRTTexture) {
                     const depthSlice = mrtTexture.is3D ? (rtWrapper.layerIndices?.[i] ?? 0) : undefined;
                     const baseArrayLayer = rtWrapper.getBaseArrayLayer(i);
                     const msaaIndex = mrtTexture.is3D ? (depthSlice ?? 0) : baseArrayLayer;
                     const gpuMSAATexture = useMSAA ? gpuMRTWrapper.getMSAATexture(sampleCount, msaaIndex) : undefined;
-                    if (gpuMSAATexture && !isColorResolvePass && index !== 0) {
-                        gpuMRTWrapper._setMSAARenderedDestination?.(gpuMRTTexture, msaaIndex);
+                    if (gpuMSAATexture && !isColorResolvePass) {
+                        if (activeMRTMSAAAttachments) {
+                            const slot = activeMRTMSAAAttachments[i];
+                            slot.gpuWrapper = gpuMRTWrapper;
+                            slot.gpuTexture = gpuMRTTexture;
+                            slot.msaaIndex = msaaIndex;
+                        }
+                        if (index !== 0) {
+                            gpuMRTWrapper._setMSAARenderedDestination?.(gpuMRTTexture, msaaIndex);
+                        }
                     }
 
                     const viewDescriptor = {
@@ -4656,6 +4809,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         storeOp: WebGPUConstants.StoreOp.Store,
                     });
                 }
+            }
+            if (activeMRTMSAAAttachments) {
+                this._activeMRTMSAAAttachmentCount = this._mrtAttachments.length;
             }
             this._cacheRenderPipeline.setMRT(rtWrapper.textures!, this._mrtAttachments.length);
             this._cacheRenderPipeline.setMRTAttachments(this._mrtAttachments);
@@ -4758,6 +4914,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private _startMainRenderPass(setClearStates: boolean, clearColor?: Nullable<IColor4Like>, clearDepth?: boolean, clearStencil?: boolean): void {
         this._endCurrentRenderPass();
+        this._clearActiveMRTMSAAAttachments();
 
         if (this.useReverseDepthBuffer) {
             this.setDepthFunctionToGreaterOrEqual();
@@ -4876,9 +5033,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             rtWrapper._lastBoundDepthTexture = depthGpuTexture ? depthStencilTexture : null;
             rtWrapper._lastBoundDepthGpuTexture = depthGpuTexture;
             if (colorGpuTexture && typeof hardwareTexture?._getMSAARenderedDestination === "function") {
+                if (!this._hasValidColorRenderHistory(rtWrapper, texture.texture, hardwareTexture, colorGpuTexture)) {
+                    this._clearStaleColorRenderHistory(rtWrapper);
+                }
                 rtWrapper._colorResolveInvalidated = false;
             }
             if (depthGpuTexture && typeof depthWrapper?._getMSAARenderedDestination === "function") {
+                if (!this._hasValidDepthRenderHistory(rtWrapper, depthStencilTexture, depthWrapper, depthGpuTexture)) {
+                    this._clearStaleDepthRenderHistory(rtWrapper);
+                }
                 rtWrapper._depthResolveInvalidated = false;
             }
         }
