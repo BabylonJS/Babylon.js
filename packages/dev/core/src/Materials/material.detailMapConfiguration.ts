@@ -149,13 +149,13 @@ export class DetailMapConfiguration extends MaterialPluginBase {
         }
     }
 
-    /**
-     * @internal
-     * @param scene the scene that will use the detail map
-     * @returns whether the detail map requires its sampler
-     */
-    public _usesSampler(scene = this._material.getScene()): boolean {
+    private _usesSampler(scene: Scene): boolean {
         return this._isEnabled && !!this._texture && MaterialFlags.DetailTextureEnabled && scene.getEngine().getCaps().standardDerivatives;
+    }
+
+    /** @internal */
+    public override _getFragmentSamplerCountForLightBudget(): number {
+        return Number(this._usesSampler(this._material.getScene()));
     }
 
     /**

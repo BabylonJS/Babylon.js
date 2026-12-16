@@ -1758,9 +1758,7 @@ export class StandardMaterial extends StandardMaterialBase {
             Number(defines.EMISSIVE) +
             Number(defines.LIGHTMAP) +
             Number(defines.BUMP) +
-            Number(defines.REFRACTION) +
-            Number(!!defines["DECAL"]) +
-            Number(this.detailMap._usesSampler())
+            Number(defines.REFRACTION)
         );
     }
 

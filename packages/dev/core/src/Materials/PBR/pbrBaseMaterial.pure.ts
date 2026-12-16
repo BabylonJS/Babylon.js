@@ -2468,7 +2468,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
     /** @internal */
     public override _getMaterialSamplerCountForLightBudget(defines: PBRMaterialDefines): number {
-        let count =
+        return (
             Number(defines.ALBEDO) +
             Number(defines.BASE_WEIGHT) +
             Number(defines.BASE_DIFFUSE_ROUGHNESS) +
@@ -2481,39 +2481,8 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             Number(defines.MICROSURFACEMAP) +
             Number(defines.METALLIC_REFLECTANCE) +
             Number(defines.REFLECTANCE) +
-            Number(defines.BUMP) +
-            Number(!!defines["DECAL"]) +
-            Number(this.detailMap._usesSampler());
-        if (defines["CLEARCOAT"]) {
-            count +=
-                Number(!!defines["CLEARCOAT_TEXTURE"]) +
-                Number(!!defines["CLEARCOAT_TEXTURE_ROUGHNESS"] && !defines["CLEARCOAT_USE_ROUGHNESS_FROM_MAINTEXTURE"]) +
-                Number(!!defines["CLEARCOAT_BUMP"]) +
-                Number(!!defines["CLEARCOAT_TINT_TEXTURE"]);
-        }
-        if (defines["IRIDESCENCE"]) {
-            count += Number(!!defines["IRIDESCENCE_TEXTURE"]) + Number(!!defines["IRIDESCENCE_THICKNESS_TEXTURE"]);
-        }
-        if (defines["SHEEN"]) {
-            count +=
-                Number(!!defines["SHEEN_TEXTURE"]) +
-                Number(!!defines["SHEEN_ROUGHNESS"] && !!defines["SHEEN_TEXTURE_ROUGHNESS"] && !defines["SHEEN_USE_ROUGHNESS_FROM_MAINTEXTURE"]);
-        }
-        if (defines["ANISOTROPIC"] && defines["ANISOTROPIC_TEXTURE"]) {
-            count++;
-        }
-        if (defines["SUBSURFACE"]) {
-            count +=
-                Number(!!defines["SS_THICKNESSANDMASK_TEXTURE"]) +
-                Number(!!defines["SS_REFRACTIONINTENSITY_TEXTURE"]) +
-                Number(!!defines["SS_TRANSLUCENCYINTENSITY_TEXTURE"]) +
-                Number(!!defines["SS_TRANSLUCENCYCOLOR_TEXTURE"]);
-            if (defines["SS_REFRACTION"]) {
-                const usesEyeLayers = defines.MULTIVIEW && !defines["SS_REFRACTIONMAP_3D"] && defines["SS_REFRACTIONMAP_EYE_LAYERS"];
-                count += defines.LODBASEDMICROSFURACE || usesEyeLayers ? 1 : 3;
-            }
-        }
-        return count;
+            Number(defines.BUMP)
+        );
     }
 
     /**

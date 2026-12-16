@@ -167,6 +167,11 @@ export class DecalMapConfiguration extends MaterialPluginBase {
         samplers.push("decalSampler");
     }
 
+    /** @internal */
+    public override _getFragmentSamplerCountForLightBudget(defines: DecalMapDefines): number {
+        return Number(!!defines.DECAL);
+    }
+
     public override getUniforms(): { ubo?: Array<{ name: string; size: number; type: string }>; vertex?: string; fragment?: string } {
         return {
             ubo: [

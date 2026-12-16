@@ -525,7 +525,8 @@ const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<string>>();
 function GetSharedSamplerCount(scene: Scene, material: Material | undefined, defines: any): number {
     const materialSamplerCount = material?._getMaterialSamplerCountForLightBudget?.(defines);
     const activeTextures = materialSamplerCount === undefined ? material?.getActiveTextures() : undefined;
-    let samplerCount = materialSamplerCount ?? activeTextures?.length ?? 0;
+    let samplerCount =
+        materialSamplerCount === undefined ? (activeTextures?.length ?? 0) : materialSamplerCount + (material?.pluginManager?._getFragmentSamplerCountForLightBudget(defines) ?? 0);
 
     const nodeReflectionSamplers = defines._nodeReflectionSamplers;
     if (nodeReflectionSamplers !== undefined) {

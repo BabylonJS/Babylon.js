@@ -1869,7 +1869,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
-     * @internal Counts built-in fragment samplers other than those for lighting, IBL, OIT and color grading.
+     * @internal Counts the material's own fragment samplers other than those for lighting, IBL, OIT and color grading. Plugins are counted separately.
      * @param _defines the prepared material defines
      * @returns the sampler count, or undefined to estimate it from the material's textures
      */

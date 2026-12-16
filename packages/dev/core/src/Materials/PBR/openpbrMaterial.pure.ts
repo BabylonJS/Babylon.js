@@ -3051,7 +3051,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
     /** @internal */
     public override _getMaterialSamplerCountForLightBudget(defines: OpenPBRMaterialDefines): number {
-        let count = defines._lightBudgetExtraSamplers + Number(!!defines["DECAL"]) + Number(!!defines["DETAIL"]);
+        let count = defines._lightBudgetExtraSamplers;
         for (const key in this._samplersList) {
             if (defines[this._samplersList[key].textureDefine]) {
                 count++;

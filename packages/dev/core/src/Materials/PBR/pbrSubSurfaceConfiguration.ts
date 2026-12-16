@@ -930,6 +930,23 @@ export class PBRSubSurfaceConfiguration extends MaterialPluginBase {
         );
     }
 
+    /** @internal */
+    public override _getFragmentSamplerCountForLightBudget(defines: MaterialSubSurfaceDefines): number {
+        if (!defines.SUBSURFACE) {
+            return 0;
+        }
+        let count =
+            Number(!!defines.SS_THICKNESSANDMASK_TEXTURE) +
+            Number(!!defines.SS_REFRACTIONINTENSITY_TEXTURE) +
+            Number(!!defines.SS_TRANSLUCENCYINTENSITY_TEXTURE) +
+            Number(!!defines.SS_TRANSLUCENCYCOLOR_TEXTURE);
+        if (defines.SS_REFRACTION) {
+            const usesEyeLayers = defines["MULTIVIEW"] && !defines.SS_REFRACTIONMAP_3D && defines.SS_REFRACTIONMAP_EYE_LAYERS;
+            count += defines["LODBASEDMICROSFURACE"] || usesEyeLayers ? 1 : 3;
+        }
+        return count;
+    }
+
     public override getUniforms(): { ubo?: Array<{ name: string; size: number; type: string }>; vertex?: string; fragment?: string } {
         return {
             ubo: [
