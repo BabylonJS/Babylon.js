@@ -489,7 +489,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
                 },
                 engine
             );
-            subMesh.setEffect(effect, defines, this._materialContext);
+            subMesh._takeEffect(effect, defines, this._materialContext);
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {

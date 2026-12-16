@@ -1317,6 +1317,8 @@ export class StandardMaterial extends StandardMaterialBase {
 
                 // Use previous effect while new one is compiling
                 if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+                    // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                    drawWrapper._holdEffect(effect);
                     defines.markAsUnprocessed();
 
                     forceWasNotReadyPreviously = this.isFrozen;
@@ -1328,7 +1330,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     }
                 } else {
                     scene.resetCachedMaterial();
-                    subMesh.setEffect(effect, defines, this._materialContext);
+                    subMesh._takeEffect(effect, defines, this._materialContext);
                 }
             }
         }

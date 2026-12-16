@@ -335,7 +335,7 @@ export class OutlineRenderer implements ISceneComponent {
 
             AddClipPlaneUniforms(uniforms);
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this.scene.getEngine().createEffect(
                     "outline",
                     <IEffectCreationOptions>{

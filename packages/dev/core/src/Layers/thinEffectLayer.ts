@@ -721,7 +721,7 @@ export class ThinEffectLayer {
 
             AddClipPlaneUniforms(uniforms);
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this._engine.createEffect(
                     "glowMapGeneration",
                     attribs,
