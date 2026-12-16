@@ -10,6 +10,7 @@ type TimestampQueryFixture = Pick<ThinWebGPUEngine, "enableGPUTimingMeasurements
     _timestampQuery?: TimestampQueryStub;
 };
 
+// Matches WebGPUTimestampQuery, where pass timing requires both enable and _measurePasses (default true).
 function CreateTimestampQueryStub(measurePasses = true): TimestampQueryStub {
     return {
         enable: false,
