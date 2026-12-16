@@ -13,6 +13,7 @@ import { type AbstractEngine } from "../../Engines/abstractEngine.pure";
 import { Observable } from "../../Misc/observable.pure";
 import { SerializationHelper } from "../../Misc/decorators.serialization";
 import { RegisterAbstractEngineCubeTexture } from "../../Engines/AbstractEngine/abstractEngine.cubeTexture.pure";
+import { GetExtensionFromUrl } from "../../Misc/urlTools";
 
 /**
  * Defines the available options when creating a cube texture
@@ -304,7 +305,15 @@ export class CubeTexture extends BaseTexture {
         }
 
         const lastDot = url.lastIndexOf(".");
-        const extension = forcedExtension ? forcedExtension : lastDot > -1 ? url.substring(lastDot).toLowerCase() : "";
+        let extension = forcedExtension ? forcedExtension : lastDot > -1 ? url.substring(lastDot).toLowerCase() : "";
+        // a dot in the query string (e.g. "environment.env?v=1.2") hides the extension of the path.
+        // Only an exact single-file extension of the path is used, so "sky.environment?v=1.2" keeps its faces.
+        if (!forcedExtension && extension.indexOf(".dds") !== 0 && extension.indexOf(".env") !== 0 && extension.indexOf(".basis") !== 0) {
+            const pathExtension = GetExtensionFromUrl(url);
+            if (pathExtension === ".dds" || pathExtension === ".env" || pathExtension === ".basis") {
+                extension = pathExtension;
+            }
+        }
         const isDDS = extension.indexOf(".dds") === 0;
         const isEnv = extension.indexOf(".env") === 0;
         const isBasis = extension.indexOf(".basis") === 0;

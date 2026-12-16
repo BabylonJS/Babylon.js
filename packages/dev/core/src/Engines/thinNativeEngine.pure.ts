@@ -75,6 +75,7 @@ import { type WebGLHardwareTexture } from "./WebGL/webGLHardwareTexture";
 import { _TimeToken } from "../Instrumentation/timeToken";
 import { PerfCounter } from "../Misc/perfCounter";
 import { DecodeBase64UrlToBinary } from "../Misc/fileTools.pure";
+import { GetExtensionFromUrl } from "../Misc/urlTools";
 
 declare const _native: INative;
 
@@ -3115,7 +3116,23 @@ export class ThinNativeEngine extends ThinEngine {
 
         // establish the file extension, if possible
         const lastDot = url.lastIndexOf(".");
-        const extension = forcedExtension ? forcedExtension : lastDot > -1 ? url.substring(lastDot).toLowerCase() : "";
+        let extension = forcedExtension ? forcedExtension : lastDot > -1 ? url.substring(lastDot).toLowerCase() : "";
+        // a query string (e.g. "texture.ktx2?v=2") hides the extension of the path.
+        // Only when nothing below would match (no loader extension, no KTX mime type), use an exact loader extension of the path.
+        if (
+            !forcedExtension &&
+            !extension.endsWith(".ies") &&
+            !extension.endsWith(".basis") &&
+            !extension.endsWith(".ktx") &&
+            !extension.endsWith(".ktx2") &&
+            mimeType !== "image/ktx" &&
+            mimeType !== "image/ktx2"
+        ) {
+            const pathExtension = GetExtensionFromUrl(url);
+            if (pathExtension === ".ies" || pathExtension === ".basis" || pathExtension === ".ktx" || pathExtension === ".ktx2") {
+                extension = pathExtension;
+            }
+        }
 
         // some formats are already supported by bimg, no need to try to load them with JS
         // leaving TextureLoader extension check for future use
@@ -5167,6 +5184,12 @@ export class ThinNativeEngine extends ThinEngine {
 
         // Match ThinEngine: re-apply the cached viewport (or the fullscreen override) after a framebuffer bind.
         this._applyBoundViewport(forceFullscreenViewport);
+    }
+
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(_rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        // NativeEngine does not mirror _currentSubTarget or pixel-space _viewportCached across every bind path.
+        return false;
     }
 
     // Re-apply the engine's cached viewport onto the newly bound framebuffer (WebGL/WebGPU behaviour).

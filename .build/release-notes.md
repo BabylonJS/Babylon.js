@@ -1,46 +1,61 @@
 
+### Addons
+
+- chore(deps): update age-eligible dependencies - by [RaananW](https://github.com/RaananW) ([#19387](https://github.com/BabylonJS/Babylon.js/pull/19387))
+
 ### Core
 
-- Honor projectionLayerInit.scaleFactor on WebGPU XR sessions - by [matthargett](https://github.com/matthargett) ([#19214](https://github.com/BabylonJS/Babylon.js/pull/19214))
-- Preserve the camera output layer when finalizing post-processes - by [matthargett](https://github.com/matthargett) ([#19227](https://github.com/BabylonJS/Babylon.js/pull/19227))
-- Set the SSAO2 camera when the SSAO pass is applied - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19237](https://github.com/BabylonJS/Babylon.js/pull/19237))
-- Expose native command scopes for custom renderers - [_New Feature_] by [bghgary](https://github.com/bghgary) ([#19261](https://github.com/BabylonJS/Babylon.js/pull/19261))
-- Use the material's alpha cutoff and the texture's UV set in the depth renderer and geometry buffer alpha test - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19245](https://github.com/BabylonJS/Babylon.js/pull/19245))
-- Render materials, refraction backgrounds and cascaded shadows correctly in stereo - by [matthargett](https://github.com/matthargett) ([#19246](https://github.com/BabylonJS/Babylon.js/pull/19246))
-- Upload decoded ImageData textures on WebGPU - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19243](https://github.com/BabylonJS/Babylon.js/pull/19243))
-- Do not destroy the XR compositor's textures when a WebGPU XR render target is disposed - by [matthargett](https://github.com/matthargett) ([#19241](https://github.com/BabylonJS/Babylon.js/pull/19241))
-- Apply the OpenPBR specular weight texture without a specular color texture - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19238](https://github.com/BabylonJS/Babylon.js/pull/19238))
-- Release the storage RawTexture.clone() allocates and discards - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19236](https://github.com/BabylonJS/Babylon.js/pull/19236))
-- Defer WebGPU external-video pipeline compilation - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19233](https://github.com/BabylonJS/Babylon.js/pull/19233))
-- Update WebGPU XR depth attachment state when adopting a sub-image - by [matthargett](https://github.com/matthargett) ([#19215](https://github.com/BabylonJS/Babylon.js/pull/19215))
-- Keep the level 0 size of uncompressed mipmapped KTX2 textures - by [SwastikTripathi](https://github.com/SwastikTripathi) ([#19230](https://github.com/BabylonJS/Babylon.js/pull/19230))
-- Compose OpenPBR opacity sources - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19239](https://github.com/BabylonJS/Babylon.js/pull/19239))
-- WebGPU: wait for the clear quad during initialization - [_Bug Fix_] by [Popov72](https://github.com/Popov72) ([#19249](https://github.com/BabylonJS/Babylon.js/pull/19249))
-- Fix SceneLoader plugin factories with patched Promise constructors - [_Bug Fix_] by [Popov72](https://github.com/Popov72) ([#19248](https://github.com/BabylonJS/Babylon.js/pull/19248))
-- Fix baked vertex animations in the geometry buffer - [_Bug Fix_] by [Popov72](https://github.com/Popov72) ([#19231](https://github.com/BabylonJS/Babylon.js/pull/19231))
-- WebGPU: allow vertex data before the first submesh exists - by [matthargett](https://github.com/matthargett) ([#19240](https://github.com/BabylonJS/Babylon.js/pull/19240))
-- WebXR: dispose pointer selection materials when an input source is removed - by [matthargett](https://github.com/matthargett) ([#19201](https://github.com/BabylonJS/Babylon.js/pull/19201))
-- Make Curve3.ArcThru3Points full circles end once on the first point - by [SwastikTripathi](https://github.com/SwastikTripathi) ([#19228](https://github.com/BabylonJS/Babylon.js/pull/19228))
-- WebGPU: invalidate stale render bundles - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19229](https://github.com/BabylonJS/Babylon.js/pull/19229))
-- Fix manual resolveMSAATextures() on the bound render target (WebGL2) - by [samuelimbert](https://github.com/samuelimbert) ([#19222](https://github.com/BabylonJS/Babylon.js/pull/19222))
-- WebGPU: issue the rendering group clears again in fast snapshot rendering - by [matthargett](https://github.com/matthargett) ([#19196](https://github.com/BabylonJS/Babylon.js/pull/19196))
-- ClusteredLightContainer: skip disabled lights - by [vladosskins178](https://github.com/vladosskins178) ([#19218](https://github.com/BabylonJS/Babylon.js/pull/19218))
-- WebGPU: ignore aborted query readbacks after a device loss - by [vladosskins178](https://github.com/vladosskins178) ([#19208](https://github.com/BabylonJS/Babylon.js/pull/19208))
-- Turn PhotoDome/VideoDome faceForward to the camera's signed yaw - by [SwastikTripathi](https://github.com/SwastikTripathi) ([#19216](https://github.com/BabylonJS/Babylon.js/pull/19216))
+- Register BaseTexture.sphericalPolynomial for Native and DDS cube textures - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19366](https://github.com/BabylonJS/Babylon.js/pull/19366))
+- Encode linear PBR reflectance textures as sRGB in the glTF exporter - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19266](https://github.com/BabylonJS/Babylon.js/pull/19266))
+- Gaussian Splatting: wait for a render target camera's first sort after the first render - by [marns](https://github.com/marns) ([#19337](https://github.com/BabylonJS/Babylon.js/pull/19337))
+- XR layers: destroy a removed layer once the render state without it is in effect - by [matthargett](https://github.com/matthargett) ([#19244](https://github.com/BabylonJS/Babylon.js/pull/19244))
+- Meshes/Scene: keep Mesh & InstancedMesh hidden classes stable across optional features and cloning - by [matthargett](https://github.com/matthargett) ([#19343](https://github.com/BabylonJS/Babylon.js/pull/19343))
+- WebGPU: report WGSL compilation errors of render effects through onError - by [Popov72](https://github.com/Popov72) ([#19345](https://github.com/BabylonJS/Babylon.js/pull/19345))
+- Add opt-in lazy pointer-up picking after drags - [_New Feature_] by [Popov72](https://github.com/Popov72) ([#19309](https://github.com/BabylonJS/Babylon.js/pull/19309))
+- Add opt-in lazy pointer-up picking after drags - by [Popov72](https://github.com/Popov72) ([#19356](https://github.com/BabylonJS/Babylon.js/pull/19356))
+- Fix SphericalPolynomial.scaleInPlace and addAmbient not reaching the shader (stale cached harmonics) - by [Bboissen](https://github.com/Bboissen) ([#19048](https://github.com/BabylonJS/Babylon.js/pull/19048))
+- Add opt-in lazy pointer-up picking after drags - [_New Feature_] by [Popov72](https://github.com/Popov72) ([#19309](https://github.com/BabylonJS/Babylon.js/pull/19309))
+- Build the material UBO layout before binding it for a non-standalone ShadowDepthWrapper - by [samuelimbert](https://github.com/samuelimbert) ([#19280](https://github.com/BabylonJS/Babylon.js/pull/19280))
+- Fix Path2 curves repeating their start point - by [SwastikTripathi](https://github.com/SwastikTripathi) ([#19352](https://github.com/BabylonJS/Babylon.js/pull/19352))
+- Honor reported WebXR session feature grants on native runtimes - by [matthargett](https://github.com/matthargett) ([#19274](https://github.com/BabylonJS/Babylon.js/pull/19274))
+- Export OpenPBR specular weight maps in KHR_materials_specular - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19265](https://github.com/BabylonJS/Babylon.js/pull/19265))
+- Effect: report a shader file that fails to load through the effect's error path - by [vladosskins178](https://github.com/vladosskins178) ([#19329](https://github.com/BabylonJS/Babylon.js/pull/19329))
+- Find the texture loader when the URL's query string has a dot - by [farisbasha](https://github.com/farisbasha) ([#19340](https://github.com/BabylonJS/Babylon.js/pull/19340))
+- Havok: notify collision ended observers only when a collision ends and drop them with their body - by [Arthur031221](https://github.com/Arthur031221) ([#19331](https://github.com/BabylonJS/Babylon.js/pull/19331))
 
 ### Inspector
 
-- Add Animation Curve Editor support to Inspector Lite - by [ryantrem](https://github.com/ryantrem) ([#19203](https://github.com/BabylonJS/Babylon.js/pull/19203))
+- chore(deps): update age-eligible dependencies - by [RaananW](https://github.com/RaananW) ([#19387](https://github.com/BabylonJS/Babylon.js/pull/19387))
+- Playground & Inspector v2: fix full/frame blank-screen crash and add responsive mobile layout - by [matthargett](https://github.com/matthargett) ([#19334](https://github.com/BabylonJS/Babylon.js/pull/19334))
 
 ### Loaders
 
-- Render materials, refraction backgrounds and cascaded shadows correctly in stereo - by [matthargett](https://github.com/matthargett) ([#19246](https://github.com/BabylonJS/Babylon.js/pull/19246))
-- Apply the OpenPBR specular weight texture without a specular color texture - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19238](https://github.com/BabylonJS/Babylon.js/pull/19238))
+- Encode linear PBR reflectance textures as sRGB in the glTF exporter - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19266](https://github.com/BabylonJS/Babylon.js/pull/19266))
+- Export OpenPBR specular weight maps in KHR_materials_specular - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19265](https://github.com/BabylonJS/Babylon.js/pull/19265))
 
 ### Materials
 
-- Use the material's alpha cutoff and the texture's UV set in the depth renderer and geometry buffer alpha test - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19245](https://github.com/BabylonJS/Babylon.js/pull/19245))
+- Build the material UBO layout before binding it for a non-standalone ShadowDepthWrapper - by [samuelimbert](https://github.com/samuelimbert) ([#19280](https://github.com/BabylonJS/Babylon.js/pull/19280))
 
 ### Playground
 
-- Playground next: opt-in preview entry, contracts, and spec (W0) - by [RaananW](https://github.com/RaananW) ([#19255](https://github.com/BabylonJS/Babylon.js/pull/19255))
+- chore(deps): update age-eligible dependencies - by [RaananW](https://github.com/RaananW) ([#19387](https://github.com/BabylonJS/Babylon.js/pull/19387))
+- Package the Playground runner on a dedicated origin - by [RaananW](https://github.com/RaananW) ([#19365](https://github.com/BabylonJS/Babylon.js/pull/19365))
+- Playground next: add document sharing and Babylon IntelliSense - by [RaananW](https://github.com/RaananW) ([#19325](https://github.com/BabylonJS/Babylon.js/pull/19325))
+- Playground V3 readers - by [RaananW](https://github.com/RaananW) ([#19364](https://github.com/BabylonJS/Babylon.js/pull/19364))
+- Playground: honor ?norun and Auto-run opt-out in Editor V2 - [_Bug Fix_] by [alexchuber](https://github.com/alexchuber) ([#19351](https://github.com/BabylonJS/Babylon.js/pull/19351))
+- Playground & Inspector v2: fix full/frame blank-screen crash and add responsive mobile layout - by [matthargett](https://github.com/matthargett) ([#19334](https://github.com/BabylonJS/Babylon.js/pull/19334))
+
+### Sandbox
+
+- Playground & Inspector v2: fix full/frame blank-screen crash and add responsive mobile layout - by [matthargett](https://github.com/matthargett) ([#19334](https://github.com/BabylonJS/Babylon.js/pull/19334))
+
+### Serializers
+
+- Encode linear PBR reflectance textures as sRGB in the glTF exporter - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19266](https://github.com/BabylonJS/Babylon.js/pull/19266))
+- Fix(STL): use mesh.name for endsolid when exporting individual meshes - by [ShakilUrRehman21](https://github.com/ShakilUrRehman21) ([#19336](https://github.com/BabylonJS/Babylon.js/pull/19336))
+- Export OpenPBR specular weight maps in KHR_materials_specular - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19265](https://github.com/BabylonJS/Babylon.js/pull/19265))
+
+### Viewer
+
+- chore(deps): update age-eligible dependencies - by [RaananW](https://github.com/RaananW) ([#19387](https://github.com/BabylonJS/Babylon.js/pull/19387))

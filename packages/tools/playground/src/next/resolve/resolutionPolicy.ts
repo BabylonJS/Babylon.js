@@ -143,6 +143,17 @@ function CreateThirdPartyCdnUrl(specifier: string, version: string): string {
     return `${EsmCdnBase}${packageName}@${version}${subpath}`;
 }
 
+/**
+ * Checks whether a saved dependency can supply an exact npm version for replay.
+ * @param specifier The dependency map key.
+ * @param dependency The saved dependency.
+ * @returns Whether the dependency is a canonical immutable package pin.
+ */
+export function IsReplayablePackagePin(specifier: string, dependency: IResolvedDependency): dependency is IResolvedDependency & { version: string } {
+    const { immutable, version, url } = dependency;
+    return immutable && !IsAbsoluteUrl(specifier) && !!version && ExactVersion.test(version) && url === CreateThirdPartyCdnUrl(specifier, version);
+}
+
 function AssertCompatibleBabylonMapping(specifier: string, url: URL, framework: IFrameworkDelivery, frameworkBundle?: string): void {
     const packagePath = url.pathname.match(/(?:^|\/)(@babylonjs\/[^/@]+)(?:@([^/]+))?(?:\/|$)/);
     const urlBundle = (packagePath && FrameworkBundleNames.get(packagePath[1])) || [...FrameworkBundleNames.values()].find((file) => url.pathname.endsWith(`/${file}`));
@@ -162,14 +173,14 @@ function AssertCompatibleBabylonMapping(specifier: string, url: URL, framework: 
 function SavedPackageVersions(document: DeepReadonly<IPlaygroundDocument>, specifiers: ReadonlySet<string>) {
     const active = new Map<string, Set<string>>();
     const unused = new Map<string, Set<string>>();
-    for (const [specifier, { immutable, version, url }] of Object.entries(document.resolution?.dependencies ?? {})) {
-        if (!immutable || !version || !ExactVersion.test(version) || url !== CreateThirdPartyCdnUrl(specifier, version)) {
+    for (const [specifier, dependency] of Object.entries(document.resolution?.dependencies ?? {})) {
+        if (!IsReplayablePackagePin(specifier, dependency)) {
             continue;
         }
         const packageName = PackageNameFromSpecifier(specifier);
         const versions = specifiers.has(specifier) && !Object.prototype.hasOwnProperty.call(document.imports, specifier) ? active : unused;
         const saved = versions.get(packageName) ?? new Set<string>();
-        saved.add(version);
+        saved.add(dependency.version);
         versions.set(packageName, saved);
     }
     return { active, unused };
@@ -223,6 +234,11 @@ export async function ResolveDependenciesAsync(
     const importMap: Record<string, string> = Object.create(null);
     const dependencies: Record<string, IResolvedDependency> = Object.create(null);
     const framework = document.runtime === "babylon-esm" ? FrameworkBaseUrl(document.framework, options) : undefined;
+    if (framework) {
+        // The adapter creates the engine and loads Inspector lazily through the same import map as the snippet.
+        specifiers.add("@babylonjs/core");
+        specifiers.add("@babylonjs/inspector");
+    }
     const { active, unused } = SavedPackageVersions(document, specifiers);
     let manifest: Awaited<ReturnType<typeof LoadFrameworkManifestAsync>> | undefined;
 

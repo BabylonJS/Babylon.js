@@ -783,4 +783,111 @@ void main() {
         expect(effect.isReady()).toBe(false);
         expect(effect.allFallbacksProcessed()).toBe(true);
     });
+
+    it("stops waiting for the compilation once an asynchronous pipeline preparation failure is reported", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(async () => {
+                throw new Error("FRAGMENT SHADER ERROR: unresolved call target 'mixx'");
+            });
+            const onError = vi.fn();
+            engine.onEffectErrorObservable.add(onError);
+            const onCompiled = vi.fn();
+
+            // Waits for the pipeline context while the shader code is processed
+            const effect = createEffect({ fallbacks: null, extraInitializationsAsync: async () => await new Promise<void>((resolve) => setTimeout(resolve, 10)) });
+            effect.executeWhenCompiled(onCompiled);
+            // Longer than the timeout of the wait, which would report a timeout error replacing the compilation error
+            await vi.advanceTimersByTimeAsync(130000);
+
+            expect(onError).toHaveBeenCalledOnce();
+            expect(effect.getCompilationError()).toContain("unresolved call target 'mixx'");
+            expect(effect.isReady()).toBe(false);
+            expect(onCompiled).not.toHaveBeenCalled();
+
+            // A later wait does not time out either
+            effect.executeWhenCompiled(onCompiled);
+            await vi.advanceTimersByTimeAsync(130000);
+
+            expect(onError).toHaveBeenCalledOnce();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    // An engine that prepares the pipeline contexts asynchronously (as WebGPU): each preparation completes when the test says so
+    function prepareAsynchronously(onCompleted: (onReady: () => void) => void) {
+        const completions: Array<() => void> = [];
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(async (...args: unknown[]) => {
+            await new Promise<void>((resolve) => completions.push(resolve));
+            onCompleted(args[10] as () => void);
+        });
+        return async () => {
+            completions.shift()!();
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        };
+    }
+
+    // An engine that reports the context compiled, then finds an error in it (WebGPU validates the shader modules once they compiled)
+    function failAfterCompiled(error: string) {
+        return vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async (...args: unknown[]) => {
+            (args[10] as () => void)();
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            throw new Error(error);
+        });
+    }
+
+    it("reports an error found after the effect was compiled, and is no longer ready", async () => {
+        failAfterCompiled("FRAGMENT SHADER ERROR: 4:12: unresolved call target 'mixx'");
+        const onError = vi.fn();
+        const onCompiled = vi.fn();
+        engine.onEffectErrorObservable.add(onError);
+
+        const effect = createEffect({ fallbacks: null, onCompiled });
+        await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+        // the context is not ready either on WebGPU (WebGPUPipelineContext.compilationFailed)
+        vi.spyOn(effect.getPipelineContext()!, "isReady", "get").mockReturnValue(false);
+
+        expect(onCompiled).toHaveBeenCalledOnce();
+        expect(effect.getCompilationError()).toContain("unresolved call target 'mixx'");
+        expect(effect.isReady()).toBe(false);
+        expect(effect.allFallbacksProcessed()).toBe(true);
+    });
+
+    it("keeps the context and tries no fallback when an error is found after the effect was compiled", async () => {
+        // the draws of a ready effect can be cached with its context (render pipelines, bind groups, bundles), and materials that do not
+        // check it again (frozen) still bind it: the context of a ready effect is not replaced
+        const prepare = failAfterCompiled("FRAGMENT SHADER ERROR: unsupported optional feature");
+        const reduce = vi.spyOn(fallbacks, "reduce");
+        const deletePipelineContext = vi.spyOn(engine, "_deletePipelineContext");
+        const onError = vi.fn();
+        const onCompiled = vi.fn();
+        engine.onEffectErrorObservable.add(onError);
+
+        const effect = createEffect({ onCompiled });
+        await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+        const failed = effect.getPipelineContext();
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+        expect(prepare).toHaveBeenCalledOnce();
+        expect(reduce).not.toHaveBeenCalled();
+        expect(effect.defines).toContain("#define OPTIONAL");
+        expect(failed).not.toBeNull();
+        expect(effect.getPipelineContext()).toBe(failed);
+        expect(deletePipelineContext).not.toHaveBeenCalledWith(failed);
+        expect(onCompiled).toHaveBeenCalledOnce();
+        expect(effect.allFallbacksProcessed()).toBe(true);
+    });
+    it("does not complete the compilation of an effect force-disposed (releaseEffects) while its pipeline context is prepared", async () => {
+        const complete = prepareAsynchronously((onReady) => onReady());
+        const onCompiled = vi.fn();
+
+        const effect = createEffect({ fallbacks: null, onCompiled });
+        await vi.waitFor(() => expect(effect._isShaderCodeProcessingPending).toBe(false));
+        effect.dispose(true);
+        await complete();
+
+        expect(onCompiled).not.toHaveBeenCalled();
+        expect(effect.isReady()).toBe(false);
+    });
 });
