@@ -293,6 +293,7 @@ export class ThinHighlightLayer extends ThinEffectLayer {
     }
 
     public override _createTextureAndPostProcesses(): void {
+        const previousPostProcesses = this._postProcesses;
         if (this._options.alphaBlendingMode === Constants.ALPHA_COMBINE) {
             this._downSamplePostprocess = new ThinPassPostProcess("HighlightLayerPPP", this._scene.getEngine());
             this._horizontalBlurPostprocess = new ThinGlowBlurPostProcess("HighlightLayerHBP", this._scene.getEngine(), new Vector2(1.0, 0), this._options.blurHorizontalSize);
@@ -302,6 +303,11 @@ export class ThinHighlightLayer extends ThinEffectLayer {
             this._horizontalBlurPostprocess = new ThinBlurPostProcess("HighlightLayerHBP", this._scene.getEngine(), new Vector2(1.0, 0), this._options.blurHorizontalSize / 2);
             this._verticalBlurPostprocess = new ThinBlurPostProcess("HighlightLayerVBP", this._scene.getEngine(), new Vector2(0, 1.0), this._options.blurVerticalSize / 2);
             this._postProcesses = [this._horizontalBlurPostprocess, this._verticalBlurPostprocess];
+        }
+
+        // Dispose the previous wrappers (rebuilt by EffectLayer on size change) only after creating the new ones, so their compiled effects are reused
+        for (const postProcess of previousPostProcesses) {
+            postProcess.dispose();
         }
     }
 

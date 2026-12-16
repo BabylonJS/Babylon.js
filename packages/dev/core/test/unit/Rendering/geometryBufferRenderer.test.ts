@@ -31,6 +31,7 @@ import { SmartArray } from "core/Misc/smartArray";
 import { MorphTarget } from "core/Morph/morphTarget";
 import { MorphTargetManager } from "core/Morph/morphTargetManager";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import "core/Rendering/geometryBufferRendererSceneComponent";
 import { Scene } from "core/scene";
 import "core/Shaders/geometry.fragment";
 import "core/Shaders/geometry.vertex";
@@ -514,6 +515,25 @@ describe("GeometryBufferRenderer mesh-blending tags", () => {
             scene.dispose();
             engine.dispose();
         }
+    });
+});
+
+describe("GeometryBufferRenderer scene dispose", () => {
+    it("is disposed with its scene, so the engine's resize observer no longer holds the scene", async () => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const resizeObservers = engine.onResizeObservable.observers.length;
+        const renderer = scene.enableGeometryBufferRenderer()!;
+        const dispose = vi.spyOn(renderer, "dispose");
+
+        scene.dispose();
+        await new Promise((resolve) => setTimeout(resolve)); // Observable.remove() unregisters on the next tick
+
+        expect(dispose).toHaveBeenCalledTimes(1);
+        expect(scene.geometryBufferRenderer).toBeNull();
+        expect(engine.onResizeObservable.observers.length).toBe(resizeObservers);
+        engine.dispose();
     });
 });
 

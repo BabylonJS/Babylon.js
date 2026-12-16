@@ -119,6 +119,7 @@ export class CircleOfConfusionPostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinCircleOfConfusionPostProcess(name, engine, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this._depthTexture = depthTexture;
         this.onApplyObservable.add((effect: Effect) => {

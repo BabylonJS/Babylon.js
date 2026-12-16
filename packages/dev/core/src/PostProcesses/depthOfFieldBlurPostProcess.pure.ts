@@ -79,6 +79,7 @@ export class DepthOfFieldBlurPostProcess extends BlurPostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinDepthOfFieldBlurPostProcess(name, engine, direction, kernel, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this.externalTextureSamplerBinding = !!imageToBlur;
 
