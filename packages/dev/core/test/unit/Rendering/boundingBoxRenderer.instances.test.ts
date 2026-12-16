@@ -23,12 +23,12 @@ describe("BoundingBoxRenderer with instances", () => {
         const unbindInstanceAttributes = vi.spyOn(engine, "unbindInstanceAttributes");
         scene.render();
 
-        // The boxes are the only instanced draw of the frame
-        const boxesDrawIndex = draw.mock.calls.findIndex((args) => !!args[3]);
-        expect(boxesDrawIndex).not.toBe(-1);
-        const boxesDrawOrder = draw.mock.invocationCallOrder[boxesDrawIndex];
+        // The boxes are the only instanced draws of the frame: the back lines, then the front lines
+        const boxesDrawOrders = draw.mock.calls.flatMap((args, i) => (args[3] ? [draw.mock.invocationCallOrder[i]] : []));
+        expect(boxesDrawOrders.length).toBe(2);
+        const lastBoxesDrawOrder = boxesDrawOrders[1];
         // The world0..3 attributes have a divisor of 1: a later draw without instances using the same locations would read a single matrix
-        expect(unbindInstanceAttributes.mock.invocationCallOrder.some((order) => order > boxesDrawOrder)).toBe(true);
+        expect(unbindInstanceAttributes.mock.invocationCallOrder.some((order) => order > lastBoxesDrawOrder)).toBe(true);
 
         scene.dispose();
         engine.dispose();
