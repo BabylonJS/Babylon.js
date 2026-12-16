@@ -90,6 +90,36 @@ describe("UploadRadianceLevelsAsync without a scene", () => {
     });
 });
 
+describe("UploadRadianceLevelsAsync with its engine disposed", () => {
+    it("settles quietly and releases its temporary textures when the engine is disposed while the images decode", async () => {
+        vi.restoreAllMocks();
+        const engine = new NullEngine();
+        const caps = engine.getCaps();
+        caps.textureLOD = true;
+        caps.textureHalfFloatRender = true;
+        caps.textureHalfFloatLinearFiltering = true;
+        engine._features.supportRenderAndCopyToLodForFloatTextures = true;
+        engine._features.forceBitmapOverHTMLImageElement = true;
+        vi.spyOn(engine, "createImageBitmap").mockResolvedValue({ width: 1, height: 1, close: () => {} } as ImageBitmap);
+        new Scene(engine);
+
+        // A texture still referenced (like one an application keeps) when the engine is disposed, as when a viewer is removed
+        const texture = new InternalTexture(engine, InternalTextureSource.CubeRaw);
+        texture.isCube = true;
+        texture.width = texture.height = 2;
+        const swapAndDie = vi.spyOn(RenderTargetWrapper.prototype, "_swapAndDie");
+        const rttDispose = vi.spyOn(RenderTargetWrapper.prototype, "dispose");
+        const faces = () => Array.from({ length: 6 }, () => new Uint8Array(4));
+
+        const upload = UploadRadianceLevelsAsync(texture, [faces(), faces()]);
+        engine.dispose();
+        await expect(upload).resolves.toBeUndefined();
+
+        expect(swapAndDie).not.toHaveBeenCalled();
+        expect(rttDispose).toHaveBeenCalledTimes(1);
+    });
+});
+
 describe("UploadEnvLevelsAsync", () => {
     it("does not create the irradiance texture again when the environment texture is released while decoding", async () => {
         const engine = new NullEngine();

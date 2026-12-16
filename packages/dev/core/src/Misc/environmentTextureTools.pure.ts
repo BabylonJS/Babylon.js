@@ -640,9 +640,9 @@ async function _OnImageReadyAsync(
                         effect.setFloat2("scale", 1, engine._features.needsInvertingBitmap && image instanceof ImageBitmap ? -1 : 1);
                     };
 
-                    // Released while the images were decoding: nothing to decode into, but still clean up and settle. A texture still in
-                    // use needs a scene to decode with: without one it is left not ready, the upload rejects.
-                    const released = texture._references === 0;
+                    // Released while the images were decoding (or its engine disposed): nothing to decode into, but still clean up and
+                    // settle. A texture still in use needs a scene to decode with: without one it is left not ready, the upload rejects.
+                    const released = texture._references === 0 || engine.isDisposed;
                     if (!released && engine.scenes.length) {
                         engine.scenes[0].postProcessManager.directRender([rgbdPostProcess], cubeRtt, true, face, i);
                         engine.restoreDefaultFramebuffer();
@@ -728,8 +728,8 @@ export async function UploadIrradianceLevelsAsync(
 
     await _UploadLevelsAsync(texture, [imageData], false, imageType);
 
-    // Released while the images were decoding (with the environment texture): do not create its GPU texture again
-    if (texture._references === 0) {
+    // Released while the images were decoding (with the environment texture, or its engine): do not create its GPU texture again
+    if (texture._references === 0 || engine.isDisposed) {
         return;
     }
 
@@ -956,7 +956,7 @@ async function _UploadLevelsAsync(
     }
 
     // Release temp RTT (the texture may have been disposed while decoding, then there is nothing to swap into).
-    if (cubeRtt && texture._references === 0) {
+    if (cubeRtt && (texture._references === 0 || engine.isDisposed)) {
         cubeRtt.dispose();
     } else if (cubeRtt) {
         const irradiance = texture._irradianceTexture;
