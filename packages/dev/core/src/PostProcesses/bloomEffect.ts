@@ -139,6 +139,13 @@ export class BloomEffect extends PostProcessRenderEffect {
         for (let effectIndex = 0; effectIndex < this._effects.length; effectIndex++) {
             this._effects[effectIndex].dispose(camera);
         }
+
+        // The post processes use the thin effect's wrappers without owning them, so release them here
+        const thinBloomEffect = this._thinBloomEffect;
+        thinBloomEffect._downscale.dispose();
+        thinBloomEffect._blurX.dispose();
+        thinBloomEffect._blurY.dispose();
+        thinBloomEffect._merge.dispose();
     }
 
     /**

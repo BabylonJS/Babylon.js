@@ -310,6 +310,9 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
             this._disposeHistory(camera);
         }
 
+        // The TAA post process uses this wrapper without owning it
+        this._taaThinPostProcess.dispose();
+
         super.dispose();
     }
 

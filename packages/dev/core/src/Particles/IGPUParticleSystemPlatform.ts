@@ -25,4 +25,5 @@ export interface IGPUParticleSystemPlatform {
 
     releaseBuffers: () => void;
     releaseVertexBuffers: () => void;
+    dispose?: () => void;
 }

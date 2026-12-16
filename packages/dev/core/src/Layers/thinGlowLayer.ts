@@ -223,6 +223,7 @@ export class ThinGlowLayer extends ThinEffectLayer {
     }
 
     public override _createTextureAndPostProcesses(): void {
+        const previousPostProcesses = this._postProcesses;
         const effectiveKernel = this._getEffectiveBlurKernelSize();
         this._horizontalBlurPostprocess1 = new ThinBlurPostProcess("GlowLayerHBP1", this._scene.getEngine(), new Vector2(1.0, 0), effectiveKernel);
         this._verticalBlurPostprocess1 = new ThinBlurPostProcess("GlowLayerVBP1", this._scene.getEngine(), new Vector2(0, 1.0), effectiveKernel);
@@ -231,6 +232,11 @@ export class ThinGlowLayer extends ThinEffectLayer {
         this._verticalBlurPostprocess2 = new ThinBlurPostProcess("GlowLayerVBP2", this._scene.getEngine(), new Vector2(0, 1.0), effectiveKernel);
 
         this._postProcesses = [this._horizontalBlurPostprocess1, this._verticalBlurPostprocess1, this._horizontalBlurPostprocess2, this._verticalBlurPostprocess2];
+
+        // Dispose the previous wrappers (rebuilt by EffectLayer on size change) only after creating the new ones, so their compiled effects are reused
+        for (const postProcess of previousPostProcesses) {
+            postProcess.dispose();
+        }
     }
 
     private _getEffectiveBlurKernelSize() {
