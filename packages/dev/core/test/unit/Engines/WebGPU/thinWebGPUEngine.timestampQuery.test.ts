@@ -1,21 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { ThinWebGPUEngine } from "core/Engines/thinWebGPUEngine";
 
-type TimestampQueryStub = {
-    enable: boolean;
-    readonly passTimingEnabled: boolean;
-};
-
 type TimestampQueryFixture = Pick<ThinWebGPUEngine, "enableGPUTimingMeasurements" | "gpuTimeInFrameForMainPass"> & {
-    _timestampQuery?: TimestampQueryStub;
+    _timestampQuery?: { enable: boolean; readonly passTimingEnabled: boolean };
 };
 
-// Matches WebGPUTimestampQuery, where pass timing requires both enable and _measurePasses (default true).
-function CreateTimestampQueryStub(measurePasses = true): TimestampQueryStub {
+// Matches WebGPUTimestampQuery's default, where pass timing follows enable.
+function createTimestampQuery() {
     return {
         enable: false,
         get passTimingEnabled() {
-            return this.enable && measurePasses;
+            return this.enable;
         },
     };
 }
@@ -34,14 +29,14 @@ describe("ThinWebGPUEngine.enableGPUTimingMeasurements", () => {
         expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
 
         // Once _timestampQuery is created later (e.g. during initAsync), prior writes are not replayed.
-        engine._timestampQuery = CreateTimestampQueryStub();
+        engine._timestampQuery = createTimestampQuery();
         expect(engine.enableGPUTimingMeasurements).toBe(false);
         expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
     });
 
     it("delegates get/set to _timestampQuery once initialized", () => {
         const engine = Object.create(ThinWebGPUEngine.prototype) as TimestampQueryFixture;
-        engine._timestampQuery = CreateTimestampQueryStub(true);
+        engine._timestampQuery = createTimestampQuery();
 
         expect(engine.enableGPUTimingMeasurements).toBe(false);
         engine.enableGPUTimingMeasurements = true;
@@ -52,19 +47,6 @@ describe("ThinWebGPUEngine.enableGPUTimingMeasurements", () => {
         // Re-assigning the same value is a no-op and preserves the existing counter.
         engine.enableGPUTimingMeasurements = true;
         expect(engine.gpuTimeInFrameForMainPass).toBe(perfCounter);
-
-        engine.enableGPUTimingMeasurements = false;
-        expect(engine.enableGPUTimingMeasurements).toBe(false);
-        expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
-    });
-
-    it("leaves gpuTimeInFrameForMainPass undefined when pass timing is disabled (frame-only scope)", () => {
-        const engine = Object.create(ThinWebGPUEngine.prototype) as TimestampQueryFixture;
-        engine._timestampQuery = CreateTimestampQueryStub(false);
-
-        engine.enableGPUTimingMeasurements = true;
-        expect(engine.enableGPUTimingMeasurements).toBe(true);
-        expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
 
         engine.enableGPUTimingMeasurements = false;
         expect(engine.enableGPUTimingMeasurements).toBe(false);

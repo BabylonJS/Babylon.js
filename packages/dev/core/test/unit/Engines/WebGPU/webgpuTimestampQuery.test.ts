@@ -840,6 +840,11 @@ describe("WebGPU frame-only timing scope isolation and counter gating", () => {
         expect(new WebGPURenderTargetWrapper(false, false, { width: 16, height: 16 }, frameOnly.engine).gpuTimeInFrame).toBeUndefined();
         expect(new ComputeShader("frameOnlyCS", frameOnly.engine, { computeSource: "" }, { bindingsMapping: {} }).gpuTimeInFrame).toBeUndefined();
 
+        frameOnly.engine.enableGPUTimingMeasurements = false;
+        expect(frameOnly.engine.enableGPUTimingMeasurements).toBe(false);
+        expect(frameOnly.engine._enableGPUPassTimingMeasurements).toBe(false);
+        expect(frameOnly.engine.gpuTimeInFrameForMainPass).toBeUndefined();
+
         const full = makeEngine(true);
         full.engine.enableGPUTimingMeasurements = true;
         expect(full.engine.enableGPUTimingMeasurements).toBe(true);
