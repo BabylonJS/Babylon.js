@@ -126,7 +126,7 @@ export class Node implements IBehaviorAware<Node> {
      * List of inspectable custom properties (used by the Inspector)
      * @see https://doc.babylonjs.com/toolsAndResources/inspector#extensibility
      */
-    public inspectableCustomProperties: IInspectable[] = undefined!;
+    declare public inspectableCustomProperties: IInspectable[];
 
     /**
      * Gets or sets the accessibility tag to describe the node for accessibility purpose.

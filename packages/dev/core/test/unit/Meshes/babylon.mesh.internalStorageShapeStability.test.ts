@@ -4,9 +4,11 @@ import * as path from "path";
 import * as ts from "typescript";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Scene } from "core/scene";
+import { Node } from "core/node";
 import { Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { type IInspectable, InspectableType } from "core/Misc/iInspectable";
 import "core/Meshes/instancedMesh";
 import "core/Meshes/thinInstanceMesh";
 
@@ -44,13 +46,42 @@ describe("Babylon Mesh internal storage and field shape stability", () => {
         const meshJs = transpileCoreSource("Meshes/mesh.pure.ts");
 
         expect(nodeJs).toMatch(/this\._internalMetadata\s*=[^\n;]*undefined/);
-        expect(nodeJs).toMatch(/this\.inspectableCustomProperties\s*=\s*undefined/);
+        expect(nodeJs).not.toMatch(/this\.inspectableCustomProperties\s*=/);
         expect(transformNodeJs).toMatch(/this\._currentParentWhenAttachingToBone\s*=\s*null/);
         expect(abstractMeshJs).toMatch(/this\._isPointerMovePickable\s*=\s*undefined/);
         expect(abstractMeshJs).toMatch(/this\.subMeshes\s*=\s*undefined/);
         expect(abstractMeshJs).toMatch(/this\._materialForRenderPass\s*=\s*undefined/);
         expect(meshJs).toMatch(/this\.manualUpdate\s*=\s*false/);
         expect(meshJs).toMatch(/this\._onBeforeRenderObservable\s*=\s*null/);
+    });
+
+    it("allows JS subclasses with a getter-only prototype inspectableCustomProperties to construct without throwing", () => {
+        const getterProperties: IInspectable[] = [{ label: "Custom Flag", propertyName: "customFlag", type: InspectableType.Checkbox }];
+        class GetterOnlyInspectableNode extends Node {}
+        Object.defineProperty(GetterOnlyInspectableNode.prototype, "inspectableCustomProperties", {
+            get() {
+                return getterProperties;
+            },
+            enumerable: true,
+            configurable: true,
+        });
+
+        let getterNode: GetterOnlyInspectableNode | undefined;
+        expect(() => {
+            getterNode = new GetterOnlyInspectableNode("getterInspectable", scene);
+        }).not.toThrow();
+        expect(Object.prototype.hasOwnProperty.call(getterNode, "inspectableCustomProperties")).toBe(false);
+        expect(getterNode!.inspectableCustomProperties).toBe(getterProperties);
+    });
+
+    it("does not shadow a JS subclass prototype default inspectableCustomProperties array with an own undefined property", () => {
+        const defaultProperties: IInspectable[] = [{ label: "Default Flag", propertyName: "defaultFlag", type: InspectableType.Checkbox }];
+        class PrototypeDefaultInspectableNode extends Node {}
+        (PrototypeDefaultInspectableNode.prototype as { inspectableCustomProperties?: IInspectable[] }).inspectableCustomProperties = defaultProperties;
+
+        const protoDefaultNode = new PrototypeDefaultInspectableNode("protoDefaultInspectable", scene);
+        expect(Object.prototype.hasOwnProperty.call(protoDefaultNode, "inspectableCustomProperties")).toBe(false);
+        expect(protoDefaultNode.inspectableCustomProperties).toBe(defaultProperties);
     });
 
     it("keeps internal Mesh storage objects monomorphic across clones, observers, render-pass materials, and instancing flags", () => {
