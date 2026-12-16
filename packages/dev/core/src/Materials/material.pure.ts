@@ -1951,6 +1951,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         const scene = this.getScene();
         const currentHotSwapingState = this.allowShaderHotSwapping;
         this.allowShaderHotSwapping = false; // Turned off to let us evaluate the real compilation state
+        // the references of this compilation until it is done, given to the material then: the material keeps its last effects only
+        let compilationDrawWrapper: Nullable<DrawWrapper> = null;
 
         const checkReady = () => {
             if (!this._scene || !this._scene.getEngine()) {
@@ -1974,8 +1976,9 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                     const isReady = this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances);
                     const effect = tempSubMesh.effect;
                     // the material keeps the reference the scratch sub mesh took, so that the first draw finds the effect compiled
+                    compilationDrawWrapper ??= new DrawWrapper(scene.getEngine(), false);
                     for (const drawWrapper of tempSubMesh._drawWrappers) {
-                        drawWrapper?._giveEffectsTo(this._ownDrawWrapper);
+                        drawWrapper?._giveEffectsTo(compilationDrawWrapper);
                     }
                     if (!isReady) {
                         if (effect && effect.getCompilationError() && effect.allFallbacksProcessed()) {
@@ -1987,6 +1990,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                     }
                 }
                 if (allDone) {
+                    compilationDrawWrapper?._giveEffectsTo(this._ownDrawWrapper);
                     this.allowShaderHotSwapping = currentHotSwapingState;
                     if (lastError) {
                         if (onError) {

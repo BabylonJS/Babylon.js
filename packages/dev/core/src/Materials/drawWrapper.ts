@@ -252,7 +252,8 @@ export class DrawWrapper {
     /**
      * @internal
      * Gives the references the wrapper took to another wrapper, which keeps one to each effect, and disposes the draw context of this
-     * wrapper (like the scratch sub mesh of Material.forceCompilation, whose effect the material keeps for the draws that follow)
+     * wrapper (like the scratch sub mesh of Material.forceCompilation, whose effect the material keeps for the draws that follow). The
+     * target does not draw with them: the references it no longer keeps are released at once, not at the end of the next frame.
      * @param target The wrapper that takes the references
      */
     public _giveEffectsTo(target: DrawWrapper): void {
@@ -266,13 +267,13 @@ export class DrawWrapper {
                     target._holdEffect(effect);
                 }
             }
-            target._trimHeldEffects();
+            target._trimHeldEffects(true);
         }
     }
 
     // Drops the effects the engine released with its cache (engine.releaseEffects), and releases the oldest ones beyond
-    // _MaxTakenEffects at the end of the next frame, but the current effect
-    private _trimHeldEffects(): void {
+    // _MaxTakenEffects, at the end of the next frame unless releaseNow, but the current effect
+    private _trimHeldEffects(releaseNow = false): void {
         const held = this._heldEffects;
         if (!held) {
             return;
@@ -299,7 +300,11 @@ export class DrawWrapper {
             }
         }
         held.length = count;
-        ReleaseEffectsLater(released);
+        if (releaseNow) {
+            ReleaseEffects(released);
+        } else {
+            ReleaseEffectsLater(released);
+        }
     }
 }
 

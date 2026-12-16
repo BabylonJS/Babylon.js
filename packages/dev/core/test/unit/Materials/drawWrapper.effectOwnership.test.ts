@@ -315,4 +315,79 @@ describe("DrawWrapper effect ownership", () => {
         expect(held().every((effect) => effect._refCount === 1)).toBe(true);
         expect(prewarmed.slice(0, 12).every((effect) => effect.isDisposed)).toBe(true);
     });
+    it("releases the effects forceCompilationAsync compiled for variants of a material with the scene, without another frame", async () => {
+        const material = new StandardMaterial("standard", scene);
+        const box = MeshBuilder.CreateBox("box", {}, scene);
+        box.material = material;
+        const changes = [
+            () => {},
+            () => (material.disableLighting = true),
+            () => (material.pointsCloud = true),
+            () => (scene.fogMode = Scene.FOGMODE_EXP),
+            () => (material.disableLighting = false),
+        ];
+        const prewarmed = new Set<Effect>();
+        for (const change of changes) {
+            change();
+            await material.forceCompilationAsync(box);
+            for (const effect of effects("default")) {
+                prewarmed.add(effect);
+            }
+        }
+        expect(prewarmed.size).toBe(5);
+
+        // the engine never ends another frame
+        scene.dispose();
+        expect([...prewarmed].every((effect) => effect.isDisposed)).toBe(true);
+    });
+
+    it("keeps the effects concurrent forceCompilationAsync calls wait for, frame after frame", async () => {
+        const material = new StandardMaterial("standard", scene);
+        const box = MeshBuilder.CreateBox("box", {}, scene);
+        box.material = material;
+        const created = new Set<Effect>();
+        const createEffect = engine.createEffect.bind(engine);
+        vi.spyOn(engine, "createEffect").mockImplementation((...args: Parameters<typeof createEffect>) => {
+            const effect = createEffect(...args);
+            created.add(effect);
+            return effect;
+        });
+        // the shaders compile for a few frames
+        let compiled = false;
+        const isReady = Effect.prototype.isReady;
+        vi.spyOn(Effect.prototype, "isReady").mockImplementation(function (this: Effect) {
+            return compiled && isReady.call(this);
+        });
+
+        vi.useFakeTimers();
+        try {
+            // four variants, one more than a wrapper keeps
+            const compilations = [{}, { useInstances: true }, { clipPlane: true }, { clipPlane: true, useInstances: true }].map(
+                async (options) => await material.forceCompilationAsync(box, options)
+            );
+            // a frame between the polls (every 16 ms)
+            for (let frame = 0; frame < 3; frame++) {
+                await vi.advanceTimersByTimeAsync(2);
+                engine.beginFrame();
+                scene.render();
+                engine.endFrame();
+                await vi.advanceTimersByTimeAsync(14);
+            }
+            expect(created.size).toBe(4);
+            expect([...created].every((effect) => !effect.isDisposed)).toBe(true);
+            // each compilation keeps the reference to its effect until it is done: the material evicts none of them meanwhile
+            const held = () => (material as unknown as { _ownDrawWrapper: DrawWrapper })._ownDrawWrapper._heldEffects;
+            expect(held() ?? []).toEqual([]);
+
+            compiled = true;
+            await vi.advanceTimersByTimeAsync(16);
+            await Promise.all(compilations);
+            // each compilation found its effect again: none was released and compiled anew
+            expect(created.size).toBe(4);
+            // the material keeps the last ones
+            expect(held()!.length).toBe(DrawWrapper._MaxTakenEffects);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });
