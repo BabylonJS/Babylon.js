@@ -26,4 +26,16 @@ describe("AdvancedDynamicTexture dispose", () => {
         expect(removeSpy).toHaveBeenCalledWith("cut", internal._onClipboardCut);
         expect(removeSpy).toHaveBeenCalledWith("paste", internal._onClipboardPaste);
     });
+
+    it("does not throw on dispose when there is no DOM self", () => {
+        // Hosts without a DOM (e.g. Node) have no `self`; dispose() must
+        // not throw trying to unregister clipboard events there.
+        vi.stubGlobal("self", undefined);
+        const adt = Object.create(AdvancedDynamicTexture.prototype) as AdvancedDynamicTexture;
+        const internal = adt as any;
+        internal.getScene = () => null;
+
+        expect(() => adt.dispose()).not.toThrow();
+        expect(() => adt.unRegisterClipboardEvents()).not.toThrow();
+    });
 });
