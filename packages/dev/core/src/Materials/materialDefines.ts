@@ -11,6 +11,21 @@ const IsOwnText = (value: any) => typeof value === "string" && value.indexOf("\n
 const DefineText = (prop: string, value: any) =>
     typeof value === "number" || typeof value === "string" ? "#define " + prop + " " + value + "\n" : value ? "#define " + prop + "\n" : "";
 
+// Which keys are a light's define, and those keys' indices in name order: they depend on the key list only
+interface ILightKeys {
+    isLight: boolean[];
+    order: number[];
+}
+
+// What every key list without a light's define shares
+const NoLightKeys: ILightKeys = { isLight: [], order: [] };
+
+// What toString works with, kept for the next call: the segment of each light's define, by key index, and for each segment the text of its lights and of
+// its other defines
+const SegmentOfLight: number[] = [];
+const LightTexts: string[] = [];
+const OtherTexts: string[] = [];
+
 /**
  * Manages the defines for the Material
  */
@@ -19,8 +34,8 @@ export class MaterialDefines {
 
     /** @internal */
     protected _keys: string[] = [];
-    // which keys are a light's define, and those keys' indices in name order: they depend on the key list only, so they are kept until it changes
-    private _lightKeys: Nullable<{ isLight: boolean[]; order: number[] }> = null;
+    // kept until the key list changes
+    private _lightKeys: Nullable<ILightKeys> = null;
     private _isDirty = true;
     /** @internal */
     public _renderId: number;
@@ -175,6 +190,16 @@ export class MaterialDefines {
     }
 
     /**
+     * Adds a key to the list
+     * @param key defines the name of the key
+     * @internal
+     */
+    protected _addKey(key: string): void {
+        this._keys.push(key);
+        this._lightKeys = null;
+    }
+
+    /**
      * Rebuilds the material defines
      */
     public rebuild() {
@@ -186,13 +211,13 @@ export class MaterialDefines {
                 continue;
             }
 
-            this._keys.push(key);
+            this._addKey(key);
         }
 
         if (this._externalProperties) {
             for (const name in this._externalProperties) {
                 if (this._keys.indexOf(name) === -1) {
-                    this._keys.push(name);
+                    this._addKey(name);
                 }
             }
         }
@@ -272,46 +297,66 @@ export class MaterialDefines {
         // directives read the defines before it, as a plugin's can: no light's define crosses it. Decided here, on the values written out, after
         // every writer of the defines (a plugin's prepareDefines among them); which keys are lights' and their order are kept with the key list
         const keys = this._keys;
-        const lightKeys = this._lightKeys ?? (this._lightKeys = this._classifyKeys());
-        let result = "";
+        const { isLight, order } = this._lightKeys ?? (this._lightKeys = this._classifyKeys());
+        const hasLights = order.length > 0;
+        let segment = 0;
         let others = "";
-        let start = 0;
+        LightTexts[0] = "";
 
-        for (let index = 0; index <= keys.length; index++) {
+        // A segment ends with a text of its own, or with the last key
+        for (let index = 0; index < keys.length; index++) {
             const prop = keys[index];
-            const end = index === keys.length;
-            const value = end ? undefined : (<any>this)[prop];
-            if (!end && !IsOwnText(value)) {
-                if (!lightKeys.isLight[index]) {
-                    others += DefineText(prop, value);
+            const value = (<any>this)[prop];
+            const ownText = IsOwnText(value);
+            if (hasLights && isLight[index]) {
+                SegmentOfLight[index] = segment;
+                if (!ownText) {
+                    continue;
                 }
-                continue;
             }
+            others += DefineText(prop, value);
+            if (ownText) {
+                OtherTexts[segment++] = others;
+                LightTexts[segment] = "";
+                others = "";
+            }
+        }
+        OtherTexts[segment] = others;
 
-            // the lights' defines between the last text of its own and this one, by name
-            for (const light of lightKeys.order) {
-                if (light >= start && light < index) {
-                    result += DefineText(keys[light], (<any>this)[keys[light]]);
-                }
+        // The lights, by name, each to its segment
+        for (let index = 0; index < order.length; index++) {
+            const light = order[index];
+            const value = (<any>this)[keys[light]];
+            if (!IsOwnText(value)) {
+                LightTexts[SegmentOfLight[light]] += DefineText(keys[light], value);
             }
-            result += others + (end ? "" : DefineText(prop, value));
-            others = "";
-            start = index + 1;
+        }
+
+        let result = "";
+        for (let index = 0; index <= segment; index++) {
+            result += LightTexts[index] + OtherTexts[index];
+            LightTexts[index] = OtherTexts[index] = "";
         }
 
         return result;
     }
 
-    private _classifyKeys(): { isLight: boolean[]; order: number[] } {
+    private _classifyKeys(): ILightKeys {
         const keys = this._keys;
-        const isLight = keys.map((prop) => RegexLightDefine.test(prop) && this._externalProperties?.[prop] === undefined);
-        const order: number[] = [];
+        let lightKeys = NoLightKeys;
         for (let index = 0; index < keys.length; index++) {
-            if (isLight[index]) {
-                order.push(index);
+            if (!RegexLightDefine.test(keys[index]) || this._externalProperties?.[keys[index]] !== undefined) {
+                continue;
             }
+            if (lightKeys === NoLightKeys) {
+                lightKeys = { isLight: new Array<boolean>(keys.length).fill(false), order: [] };
+            }
+            lightKeys.isLight[index] = true;
+            lightKeys.order.push(index);
         }
-        order.sort((a, b) => (keys[a] < keys[b] ? -1 : keys[a] > keys[b] ? 1 : 0));
-        return { isLight, order };
+        if (lightKeys !== NoLightKeys) {
+            lightKeys.order.sort((a, b) => (keys[a] < keys[b] ? -1 : keys[a] > keys[b] ? 1 : 0));
+        }
+        return lightKeys;
     }
 }

@@ -140,6 +140,73 @@ describe("MaterialDefines key order", () => {
         expect(late.toString()).toBe(fresh.toString());
     });
 
+    it("places a light's key that a node material block adds after the text was written, without a rebuild", () => {
+        const write = (warm: boolean, names: string[]) => {
+            const defines = new NodeMaterialDefines();
+            for (const name of names) {
+                defines.setValue(name, true);
+                if (warm) {
+                    defines.toString();
+                }
+            }
+            return defines.toString();
+        };
+        // the second list has no light's define until its last key
+        for (const names of [
+            ["LIGHT1", "CONVERTTOGAMMA0", "LIGHT0"],
+            ["CONVERTTOGAMMA0", "LIGHT0"],
+        ]) {
+            const text = write(true, names);
+            expect(text).toBe(write(false, names));
+            expect(text.startsWith("#define LIGHT0\n")).toBe(true);
+        }
+    });
+
+    it("reads the lights' order once for a text, however many texts of their own come before the lights", () => {
+        const defines = new MaterialDefines();
+        for (let plugin = 0; plugin < 4; plugin++) {
+            defines["PLUGIN_TEXT" + plugin] = "1\n#define PLUGIN_HELPER" + plugin;
+        }
+        defines.LIGHT1 = true;
+        defines.SHADOW0 = true;
+        defines.LIGHT0 = true;
+        defines.rebuild();
+        const text = defines.toString();
+        expect(text.endsWith("#define PLUGIN_HELPER3\n#define LIGHT0\n#define LIGHT1\n#define SHADOW0\n")).toBe(true);
+
+        const lightKeys = (defines as any)._lightKeys;
+        let reads = 0;
+        lightKeys.order = new Proxy(lightKeys.order, {
+            get: (order, key) => {
+                reads += typeof key === "string" && /^\d+$/.test(key) ? 1 : 0;
+                return Reflect.get(order, key);
+            },
+        });
+        expect(defines.toString()).toBe(text);
+        expect(reads).toBe(3);
+    });
+
+    it("keeps nothing of its own for a key list without lights, and sorts nothing", () => {
+        const createUnlit = (name: string) => {
+            const defines = new MaterialDefines();
+            defines[name] = true;
+            defines.PLUGIN_TEXT = "1\n#define PLUGIN_HELPER";
+            defines.rebuild();
+            return defines;
+        };
+        const first = createUnlit("DIFFUSE");
+        const second = createUnlit("SPECULAR");
+        const sort = vi.spyOn(Array.prototype, "sort");
+        const texts = [first.toString(), second.toString()];
+        const sorts = sort.mock.calls.length;
+        sort.mockRestore();
+
+        expect(texts).toEqual(["#define DIFFUSE\n#define PLUGIN_TEXT 1\n#define PLUGIN_HELPER\n", "#define SPECULAR\n#define PLUGIN_TEXT 1\n#define PLUGIN_HELPER\n"]);
+        expect(sorts).toBe(0);
+        expect((first as any)._lightKeys).not.toBeNull();
+        expect((first as any)._lightKeys).toBe((second as any)._lightKeys);
+    });
+
     describe("with a light added after a material compiled", () => {
         let engine: Engine;
         let scene: Scene;
