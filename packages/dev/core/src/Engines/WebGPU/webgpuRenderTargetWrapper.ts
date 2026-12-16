@@ -24,6 +24,7 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
     /**
      * Gets the GPU time spent rendering this render target in the last frame (in nanoseconds).
      * You have to enable the "timestamp-query" extension in the engine constructor options and set engine.enableGPUTimingMeasurements = true.
+     * Unavailable (`undefined`) when the engine was created with `gpuTimingScope: "frame"`.
      */
     public readonly gpuTimeInFrame?: WebGPUPerfCounter;
 
@@ -38,7 +39,7 @@ export class WebGPURenderTargetWrapper extends RenderTargetWrapper {
     constructor(isMulti: boolean, isCube: boolean, size: TextureSize, engine: ThinWebGPUEngine, label?: string) {
         super(isMulti, isCube, size, engine, label);
 
-        if (engine.enableGPUTimingMeasurements) {
+        if (engine._enableGPUPassTimingMeasurements) {
             this.gpuTimeInFrame = new WebGPUPerfCounter();
         }
     }

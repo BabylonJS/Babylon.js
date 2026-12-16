@@ -107,6 +107,37 @@ describe("CubeTexture", () => {
         });
     });
 
+    describe("single-file extension from the URL", () => {
+        it.each(["environment.env", "environment.env?v=1.2", "environment.ENV?v=1.2", "getEnvironment.php?file=environment.env"])(
+            "hands no face files to the engine for %s",
+            (url) => {
+                const createCube = vi.spyOn(engine, "createCubeTexture").mockImplementation(() => new InternalTexture(engine, InternalTextureSource.Cube));
+
+                const cube = new CubeTexture(url, scene, { createPolynomials: false });
+
+                expect(createCube).toHaveBeenCalledTimes(1);
+                expect(createCube.mock.calls[0][0]).toBe(url);
+                // no "_px.jpg", ... face URLs: the .env file holds all the faces
+                expect(createCube.mock.calls[0][2]).toEqual([]);
+                expect(cube.gammaSpace).toBe(false);
+            }
+        );
+    });
+
+    describe("misleading extension in the URL", () => {
+        it.each([undefined, ["px.jpg", "py.jpg", "pz.jpg", "nx.jpg", "ny.jpg", "nz.jpg"]])("keeps the faces of sky.environment?v=1.2 (files=%s)", (files) => {
+            const createCube = vi.spyOn(engine, "createCubeTexture").mockImplementation(() => new InternalTexture(engine, InternalTextureSource.Cube));
+            const url = "sky.environment?v=1.2";
+
+            const cube = new CubeTexture(url, scene, { files, createPolynomials: false });
+
+            expect(createCube).toHaveBeenCalledTimes(1);
+            // ".environment" is not ".env": the faces are loaded, in gamma space
+            expect(createCube.mock.calls[0][2]).toEqual(files ?? ["_px.jpg", "_py.jpg", "_pz.jpg", "_nx.jpg", "_ny.jpg", "_nz.jpg"].map((suffix) => url + suffix));
+            expect(cube.gammaSpace).toBe(true);
+        });
+    });
+
     describe("clone", () => {
         it("should preserve irradianceTexture on both original and clone when InternalTexture is shared", () => {
             const { cubeTexture, internalTexture } = createCachedCubeTexture(engine, scene, "test-env.env");

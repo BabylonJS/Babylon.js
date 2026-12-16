@@ -35,7 +35,7 @@
         "@types/react": "^18.3.32",
         "@types/react-dom": "^18.3.7",
         "gif.js.optimized": "^1.0.1",
-        "re-resizable": "^6.11.2",
+        "re-resizable": "^6.11.3",
         "react": "^18.3.1",
         "react-dom": "^18.3.1",
         "split.js": "^1.6.5"

@@ -1150,6 +1150,17 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
+     * @internal Whether the defines of a sub mesh were prepared for a value of the material that changed since then without marking
+     * them dirty (the light cap of a node material). The readiness check prepares them again, and a recorded draw that was drawn with
+     * them is not encoded again
+     * @param _defines the defines of the sub mesh
+     * @returns true if the defines are outdated
+     */
+    public _areDefinesOutdated(_defines: MaterialDefines): boolean {
+        return false;
+    }
+
+    /**
      * Stores the fill mode state
      */
     private _fillMode = Material.TriangleFillMode;
@@ -1313,6 +1324,20 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      */
     public getClassName(): string {
         return "Material";
+    }
+
+    /**
+     * @internal
+     * Indicates whether the material's color vertex shader associates its clip-space projection as
+     * `(viewProjection * finalWorld) * position` instead of `viewProjection * (finalWorld * position)`,
+     * so `GeometryBufferRenderer` selects the matching projection order.
+     * @param _subMesh optional submesh whose active color effect is being matched
+     * @param _renderPassId optional render pass id of the camera's color pass
+     * @param _useInstances optional flag indicating whether instancing is active for the draw
+     * @returns true when the material's color shader projects via `(viewProjection * finalWorld) * position`
+     */
+    public _usesWorldViewProjectionForGeometryPass(_subMesh?: SubMesh, _renderPassId?: number, _useInstances?: boolean): boolean {
+        return false;
     }
 
     /** @internal */
@@ -1666,6 +1691,16 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      */
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     public bind(world: Matrix, mesh?: Mesh): void {}
+
+    /**
+     * Gets the uniform buffer that bindForSubMesh binds to the "Material" uniform block of the effect.
+     * Materials that bind a buffer to that block must override it (a shadow depth wrapper leaves out a material that binds none)
+     * @returns the buffer, or null if the material binds no buffer to that block
+     * @internal
+     */
+    public _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return null;
+    }
 
     /**
      * Initializes the uniform buffer layout for the shader.

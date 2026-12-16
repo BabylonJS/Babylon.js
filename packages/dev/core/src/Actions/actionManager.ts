@@ -157,6 +157,7 @@ export class ActionManager extends AbstractActionManager {
             }
         }
 
+        this._scene._registeredActions -= this.actions.length;
         this.actions.length = 0;
 
         if (sceneIndex > -1) {
