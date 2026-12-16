@@ -111,7 +111,7 @@ export class PointerInfoPre extends PointerInfoBase {
  */
 export class PointerInfo extends PointerInfoBase {
     private _pickInfo: Nullable<PickingInfo>;
-    private _inputManager: Nullable<InputManager>;
+    private _pickInfoSource: Nullable<InputManager | (() => Nullable<PickingInfo>)>;
 
     /**
      * Defines the picking info associated with this PointerInfo object (if applicable)
@@ -128,12 +128,12 @@ export class PointerInfo extends PointerInfoBase {
      * @param type Defines the type of event (PointerEventTypes)
      * @param event Defines the related dom event
      * @param pickInfo Defines the picking info associated to the info (if any)
-     * @param inputManager Defines the InputManager to use if there is no pickInfo
+     * @param pickInfoSource Defines the InputManager or pick factory to use if there is no pickInfo
      */
-    constructor(type: number, event: IMouseEvent, pickInfo: Nullable<PickingInfo>, inputManager: Nullable<InputManager> = null) {
+    constructor(type: number, event: IMouseEvent, pickInfo: Nullable<PickingInfo>, pickInfoSource: Nullable<InputManager | (() => Nullable<PickingInfo>)> = null) {
         super(type, event);
         this._pickInfo = pickInfo;
-        this._inputManager = inputManager;
+        this._pickInfoSource = pickInfoSource;
     }
 
     /**
@@ -141,10 +141,14 @@ export class PointerInfo extends PointerInfoBase {
      */
     /** @internal */
     public _generatePickInfo(): void {
-        if (this._inputManager) {
-            this._pickInfo = this._inputManager._pickMove(this.event as IPointerEvent);
-            this._inputManager._setRayOnPointerInfo(this._pickInfo, this.event);
-            this._inputManager = null;
+        const source = this._pickInfoSource;
+        if (typeof source === "function") {
+            this._pickInfoSource = null;
+            this._pickInfo = source();
+        } else if (source) {
+            this._pickInfo = source._pickMove(this.event as IPointerEvent);
+            source._setRayOnPointerInfo(this._pickInfo, this.event);
+            this._pickInfoSource = null;
         }
     }
 }

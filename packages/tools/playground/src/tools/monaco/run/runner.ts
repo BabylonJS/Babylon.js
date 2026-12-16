@@ -44,7 +44,7 @@ export type V2RunnerOptions = {
 };
 
 export type V2Runner = {
-    run(createEngine: () => Promise<ThinEngine | null>, canvas: HTMLCanvasElement): Promise<[Scene, ThinEngine]>;
+    run(createEngine: () => Promise<ThinEngine | null>, canvas: HTMLCanvasElement, signal?: AbortSignal): Promise<[Scene, ThinEngine]>;
     dispose(): void;
     getPackSnapshot(): V2PackSnapshot;
 };
@@ -627,8 +627,9 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
     }
 
     // ---------- 5) Runner ----------
-    async function run(createEngine: () => Promise<ThinEngine | null>, canvas: HTMLCanvasElement): Promise<[Scene, ThinEngine]> {
+    async function run(createEngine: () => Promise<ThinEngine | null>, canvas: HTMLCanvasElement, signal?: AbortSignal): Promise<[Scene, ThinEngine]> {
         await ensureImportShim();
+        signal?.throwIfAborted();
         const importFn: (s: string) => Promise<any> =
             (window as any).importShim ??
             (async (s: string) => {
@@ -636,7 +637,9 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
             });
         const entrySpec = specKey(entryPath);
         await initRuntime();
+        signal?.throwIfAborted();
         const mod = await importFn(entrySpec);
+        signal?.throwIfAborted();
         let engine: ThinEngine | null = null;
         if (typeof mod.createEngine === "function") {
             try {
@@ -645,12 +648,19 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
                     throw new Error("createEngine() returned null.");
                 }
             } catch (e) {
+                signal?.throwIfAborted();
                 Logger.Warn("Failed to call user createEngine(): " + (e as Error).message);
                 Logger.Warn("Falling back to default engine creation.");
             }
         }
         if (!engine) {
             engine = await createEngine();
+        }
+        if (signal?.aborted) {
+            if (engine && !engine.isDisposed) {
+                engine.dispose();
+            }
+            signal.throwIfAborted();
         }
         if (!engine) {
             throw new Error("Failed to create engine.");
@@ -672,6 +682,14 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
             }
         }
         (window as any).engine = engine;
+        const disposeCancelledEngine = () => {
+            if ((window as any).engine === engine) {
+                delete (window as any).engine;
+            }
+            if (!engine.isDisposed) {
+                engine.dispose();
+            }
+        };
 
         let createScene: any = null;
         if (mod.default?.CreateScene) {
@@ -728,9 +746,11 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
         );
 
         let createSceneResult;
+        signal?.addEventListener("abort", disposeCancelledEngine, { once: true });
         try {
             createSceneResult = await (createScene(engine, canvas) ?? createScene());
         } catch (e) {
+            signal?.throwIfAborted();
             Logger.Warn("Initial scene creation failed: " + (e as Error).message);
 
             const shimmed = new Set<string>();
@@ -782,6 +802,7 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
                     createSceneResult = await (createScene(engine, canvas) ?? createScene());
                     break; // success
                 } catch (e2) {
+                    signal?.throwIfAborted();
                     lastErr = e2;
                     continue; // see if there’s another missing global
                 }
@@ -793,7 +814,10 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
                 }
                 throw lastErr;
             }
+        } finally {
+            signal?.removeEventListener("abort", disposeCancelledEngine);
         }
+        signal?.throwIfAborted();
         return [createSceneResult, engine];
     }
 

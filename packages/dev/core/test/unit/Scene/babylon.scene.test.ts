@@ -1,13 +1,16 @@
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { type Engine } from "core/Engines/engine";
+import { Color4 } from "core/Maths/math.color";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Mesh } from "core/Meshes";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
-import { Scene } from "core/scene";
-import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
+import { Scene } from "core/scene";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { Viewport } from "core/Maths/math.viewport";
 import { Tags } from "core/Misc";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { vi } from "vitest";
 
 describe("Babylon Scene", () => {
@@ -103,6 +106,101 @@ describe("Babylon Scene", () => {
 
         const getByTags3 = scene.getMeshesByTags("tag1", (mesh) => mesh.name === "mesh2");
         expect(getByTags3).toEqual([mesh2]);
+    });
+
+    it("Restores the first of the active cameras with its render pass", () => {
+        const first = new FreeCamera("first", Vector3.Zero(), scene);
+        const second = new FreeCamera("second", Vector3.Zero(), scene);
+        scene.activeCameras = [first, second];
+        // The first frame leaves the second camera active, with its render pass, so the next frame restores the first camera.
+        scene.render();
+
+        // Observers of the camera change, which can read pass-specific state such as materials, see the restored camera's render pass.
+        const passes: number[] = [];
+        scene.onActiveCameraChanged.add(() => {
+            if (scene.activeCamera === first) {
+                passes.push(subject.currentRenderPassId);
+            }
+        });
+        scene.render();
+
+        expect(first.renderPassId).not.toBe(second.renderPassId);
+        expect(passes).toEqual([first.renderPassId]);
+    });
+
+    it("Clears the output render target of a camera that a render target makes first, when the camera change moves it to second place", () => {
+        const first = new FreeCamera("first", Vector3.Zero(), scene);
+        const added = new FreeCamera("added", Vector3.Zero(), scene);
+        first.outputRenderTarget = new RenderTargetTexture("firstOutput", 16, scene);
+        const output = new RenderTargetTexture("addedOutput", 16, scene);
+        output.clearColor = new Color4(1, 0, 1, 1);
+        added.outputRenderTarget = output;
+        scene.activeCameras = [first];
+        scene.render();
+        // The added camera's output render target is marked as cleared by an earlier frame, and the camera is not active when the next frame starts.
+        output._cleared = true;
+
+        // A render target makes the added camera the first one, and an observer of the camera change puts it back in second place.
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.renderList = [];
+        scene.customRenderTargets.push(target);
+        target.onAfterRenderObservable.addOnce(() => {
+            scene.activeCameras = [added];
+        });
+        scene.onActiveCameraChanged.add(() => {
+            if (scene.activeCamera === added) {
+                scene.activeCameras = [first, added];
+            }
+        });
+        const clears: boolean[] = [];
+        const clear = subject.clear;
+        subject.clear = (color, backBuffer, depth, stencil) => {
+            if (color === output.clearColor) {
+                clears.push(backBuffer);
+            }
+            clear.call(subject, color, backBuffer, depth, stencil);
+        };
+        scene.render();
+
+        // The added camera draws second, and clears the color of its output render target.
+        expect(clears).toEqual([true]);
+    });
+
+    it("Draws the active cameras that an observer sets after a camera draws", () => {
+        const first = new FreeCamera("first", Vector3.Zero(), scene);
+        const second = new FreeCamera("second", Vector3.Zero(), scene);
+        const replacing = new FreeCamera("replacing", Vector3.Zero(), scene);
+        scene.activeCameras = [first, second];
+        scene.onAfterRenderCameraObservable.addOnce(() => {
+            scene.activeCameras = [first, replacing];
+        });
+        const drawn: string[] = [];
+        scene.onBeforeCameraRenderObservable.add((camera) => {
+            drawn.push(camera.name);
+        });
+
+        scene.render();
+
+        expect(drawn).toEqual(["first", "replacing"]);
+    });
+
+    it("Checks the readiness of the material that a camera with an output render target draws with", () => {
+        const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+        const output = new RenderTargetTexture("output", 16, scene);
+        camera.outputRenderTarget = output;
+        const box = CreateBox("box", {}, scene);
+        const ready = new StandardMaterial("ready", scene);
+        vi.spyOn(ready, "isReadyForSubMesh").mockReturnValue(true);
+        box.material = ready;
+        expect(scene.isReady(false)).toBe(true);
+
+        // The camera draws to its output render target with another material, which is not ready.
+        const unready = new StandardMaterial("unready", scene);
+        vi.spyOn(unready, "isReadyForSubMesh").mockReturnValue(false);
+        output.setMaterialForRendering(box, unready);
+
+        expect(camera.renderPassId).not.toBe(output.renderPassId);
+        expect(scene.isReady(false)).toBe(false);
     });
 
     describe("isReady with customRenderTargets", () => {

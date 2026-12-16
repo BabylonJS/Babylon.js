@@ -505,7 +505,8 @@ describe("EffectWrapper.updateEffect", () => {
 
             // A caller waits for the compilation before the files answer, then the wrapper retires its reference
             const compiled = vi.fn();
-            void shared.whenCompiledAsync().then(compiled);
+            const failed = vi.fn();
+            void shared.whenCompiledAsync().then(compiled, failed);
             wrapper.updateEffect("#define VARIANT_B");
             for (const request of pendingRequests.splice(0)) {
                 request();
@@ -523,6 +524,9 @@ describe("EffectWrapper.updateEffect", () => {
             expect(shared.getCompilationError()).toContain("status 404");
             expect(shared.getCompilationError()).not.toContain("timeout");
             expect(compiled).not.toHaveBeenCalled();
+            // The wait settles with the load failure instead
+            expect(failed).toHaveBeenCalledTimes(1);
+            expect(String(failed.mock.calls[0][0])).toContain("status 404");
 
             for (const request of pendingRequests.splice(0)) {
                 request();

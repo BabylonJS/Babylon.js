@@ -117,6 +117,8 @@ export class GlobalState {
 
     public onEngineChangedObservable = new Observable<string | void>();
     public onRunRequiredObservable = new Observable<IRunOptions | void>();
+    /** Notifies the renderer that loaded editor content is ready for the auto-run check. */
+    public onEditorContentReadyObservable = new Observable<IRunOptions | void>();
     public onRunExecutedObservable = new Observable<void>();
     public onSavedObservable = new Observable<void>();
     public onNewRequiredObservable = new Observable<void>();
@@ -157,8 +159,50 @@ export class GlobalState {
     public onEngineSwitchDialogRequiredObservable = new Observable<IEngineSwitchDialogRequest>();
 
     public loadingCodeInProgress = false;
+    public documentGeneration = 0;
+    public unsupportedPlaygroundDocument: string | null = null;
+    public onUnsupportedPlaygroundDocumentChangedObservable = new Observable<string | null>();
+    public onDocumentResetObservable = new Observable<void>();
+    public onRestoreUntitledDocumentObservable = new Observable<void>();
+    public onLegacyRuntimeStalledObservable = new Observable<boolean>(undefined, true);
     public onCodeLoaded = new Observable<string>();
+    /** URL-requested suppression that lasts until the first explicit Run. */
     public doNotRun = false;
+
+    public setUnsupportedPlaygroundDocument(message: string | null) {
+        if (this.unsupportedPlaygroundDocument !== message) {
+            this.unsupportedPlaygroundDocument = message;
+            this.onUnsupportedPlaygroundDocumentChangedObservable.notifyObservers(message);
+        }
+    }
+
+    public resetDocument(pushHistoryEntry = false) {
+        this.documentGeneration++;
+        const url = new URL(location.href);
+        url.hash = "";
+        if (url.pathname.includes("/pg/")) {
+            url.pathname = url.pathname.slice(0, url.pathname.indexOf("/pg/") + 1);
+        }
+        if (url.searchParams.has("pg")) {
+            url.searchParams.delete("pg");
+            url.searchParams.delete("revision");
+        }
+        if (url.href !== location.href) {
+            if (pushHistoryEntry) {
+                history.pushState({ ...history.state, playgroundUntitled: true }, "", url);
+            } else {
+                history.replaceState(history.state, "", url);
+            }
+        }
+        this.currentSnippetToken = "";
+        this.currentSnippetRevision = "";
+        if (this.loadingCodeInProgress) {
+            this.loadingCodeInProgress = false;
+            this.onDisplayWaitRingObservable.notifyObservers(false);
+        }
+        this.setUnsupportedPlaygroundDocument(null);
+        this.onDocumentResetObservable.notifyObservers();
+    }
 
     public async showEngineSwitchDialogAsync(options: IEngineSwitchDialogOptions): Promise<boolean> {
         return await new Promise((resolve) => {
