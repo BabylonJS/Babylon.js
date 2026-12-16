@@ -120,10 +120,13 @@ export class AutoReleaseWorkerPool extends WorkerPool {
     }
 
     /**
-     * Pushes an action to the worker pool, creating a worker for it while the pool has fewer than its maximum
+     * Pushes an action to the worker pool. The action runs on an idle worker if there is one; otherwise a worker is created for it
+     * while the pool has fewer than its maximum, and otherwise it is queued until a worker becomes idle.
      * @param action The action to perform. Call onComplete when the action is complete.
-     * @param onError Called instead of the action when the worker created for it fails to initialize: the worker leaves the pool, and
-     * the next pending action gets a worker of its own
+     * @param onError Called instead of the action when the worker created for it fails to initialize (its promise rejects), or, once
+     * the action was queued, when creating its worker throws. A worker that fails to initialize leaves the pool, and the next queued
+     * action is dispatched again: to an idle worker, a new worker, or back to the queue. Creating a worker that throws during this
+     * call still throws synchronously to the caller, even with onError.
      */
     public override push(action: (worker: Worker, onComplete: () => void) => void, onError?: (error: unknown) => void): void {
         if (onError) {
