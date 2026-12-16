@@ -612,10 +612,10 @@ export function RegisterThinInstanceMesh(): void {
     Mesh.prototype._thinInstanceInitializeUserStorage = function () {
         if (!this._userThinInstanceBuffersStorage) {
             this._userThinInstanceBuffersStorage = {
-                data: Object.create(null),
-                sizes: Object.create(null),
-                vertexBuffers: Object.create(null),
-                strides: Object.create(null),
+                data: {},
+                sizes: {},
+                vertexBuffers: {},
+                strides: {},
             };
         }
     };

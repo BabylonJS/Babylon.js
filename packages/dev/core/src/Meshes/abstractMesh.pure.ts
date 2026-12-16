@@ -1112,7 +1112,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * Gets or sets the list of subMeshes
      * @see https://doc.babylonjs.com/features/featuresDeepDive/materials/using/multiMaterials
      */
-    public subMeshes: SubMesh[] = undefined!;
+    declare public subMeshes: SubMesh[];
 
     /** @internal */
     public _intersectionsInProgress = new Array<AbstractMesh>();
