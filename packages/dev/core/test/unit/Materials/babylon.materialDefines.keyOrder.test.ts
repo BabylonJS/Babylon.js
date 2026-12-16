@@ -297,11 +297,11 @@ describe("MaterialDefines key order", () => {
             const layout = (box: Mesh) => box.material!._uniformBuffer.getUniformNames().filter((name) => name.startsWith("plugin"));
             expect(layout(first)).toEqual(["pluginA", "pluginB"]);
             expect(layout(second)).toEqual(["pluginB", "pluginA"]);
-            // the class markers are all that tells the two texts apart
+            // the class markers and the layout of the uniforms they add are all that tells the two texts apart
             const text = first.subMeshes[0].materialDefines!.toString();
             const secondText = second.subMeshes[0].materialDefines!.toString();
             const markers = (defines: string) => defines.match(/MATERIALPLUGIN_\d+/g) ?? [];
-            const withoutMarkers = (defines: string) => defines.replace(/#define MATERIALPLUGIN_\d+\n/g, "");
+            const withoutMarkers = (defines: string) => defines.replace(/#define MATERIALPLUGIN_(\d+|UNIFORMLAYOUT .*)\n/g, "");
             expect(withoutMarkers(text)).toBe(withoutMarkers(secondText));
             expect(markers(secondText).slice().sort()).toEqual(markers(text).slice().sort());
             expect(markers(secondText)).not.toEqual(markers(text));
