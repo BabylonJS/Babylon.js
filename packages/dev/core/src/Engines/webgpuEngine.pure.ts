@@ -859,10 +859,23 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @returns a promise that resolves with the created engine
      */
     public static async CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}): Promise<WebGPUEngine> {
+        return await WebGPUEngine._CreateAsync(canvas, options);
+    }
+
+    /**
+     * Create a new instance of the gpu engine asynchronously, reusing an adapter that was already
+     * selected (e.g. by EngineFactory's featureLevel probe) instead of requesting a new one.
+     * @param canvas Defines the canvas to use to display the result
+     * @param options Defines the options passed to the engine to create the GPU context dependencies
+     * @param adapter Defines the adapter to request the device from
+     * @returns a promise that resolves with the created engine
+     * @internal
+     */
+    public static async _CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}, adapter?: GPUAdapter): Promise<WebGPUEngine> {
         const engine = new WebGPUEngine(canvas, options);
 
         try {
-            await engine.initAsync(options.glslangOptions, options.twgslOptions);
+            await engine._initAsync(options.glslangOptions, options.twgslOptions, adapter);
             return engine;
         } catch (error) {
             engine.dispose();
@@ -962,12 +975,20 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      */
     // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
     public initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+        return this._initAsync(glslangOptions, twgslOptions);
+    }
+
+    // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
+    private _initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions, preselectedAdapter?: GPUAdapter): Promise<void> {
         (this.uniqueId as number) = WebGPUEngine._InstanceId++;
         this._glslangOptions = glslangOptions;
         this._twgslOptions = twgslOptions;
         return (
             // The pure import path does not register the clear shaders until they are explicitly loaded.
-            Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
+            // A preselected adapter (EngineFactory's featureLevel probe) is reused as-is for this
+            // initial setup; without one (including device-loss recovery, which calls initAsync)
+            // a fresh adapter is requested.
+            Promise.all([preselectedAdapter ? Promise.resolve(preselectedAdapter) : navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
                 // eslint-disable-next-line github/no-then
                 .then(async ([adapter]) => {
                     if (!adapter) {
