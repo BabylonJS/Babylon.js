@@ -96,6 +96,7 @@ export class ScreenSpaceCurvaturePostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinScreenSpaceCurvaturePostProcess(name, engine, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this._geometryBufferRenderer = scene.enableGeometryBufferRenderer();
 

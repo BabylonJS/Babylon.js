@@ -261,7 +261,7 @@ export class DracoEncoder extends DracoCodec {
                     }
 
                     worker.postMessage({ id: "encodeMesh", attributes: attributes, indices: indices, options: mergedOptions }, transferList);
-                });
+                }, reject);
             });
         }
 

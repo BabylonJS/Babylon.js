@@ -244,6 +244,15 @@ export class DepthOfFieldEffect extends PostProcessRenderEffect {
         for (let effectIndex = 0; effectIndex < this._effects.length; effectIndex++) {
             this._effects[effectIndex].dispose(camera);
         }
+
+        // The post processes use the thin effect's wrappers without owning them, so release them here
+        const thinDepthOfFieldEffect = this._thinDepthOfFieldEffect;
+        thinDepthOfFieldEffect._circleOfConfusion.dispose();
+        for (let i = 0; i < thinDepthOfFieldEffect._depthOfFieldBlurX.length; i++) {
+            thinDepthOfFieldEffect._depthOfFieldBlurX[i][0].dispose();
+            thinDepthOfFieldEffect._depthOfFieldBlurY[i][0].dispose();
+        }
+        thinDepthOfFieldEffect._dofMerge.dispose();
     }
 
     /**

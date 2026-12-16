@@ -658,6 +658,9 @@ export class BoundingBoxRenderer implements ISceneComponent {
         // Draw order
         engine.drawElementsType(Material.LineListDrawMode, 0, 24, instancesCount);
 
+        // Reset the instance divisors of the world attributes, the next non instanced draw could use the same locations
+        engine.unbindInstanceAttributes();
+
         this.onAfterBoxRenderingObservable.notifyObservers(DummyBoundingBox);
 
         colorShader.unbind();

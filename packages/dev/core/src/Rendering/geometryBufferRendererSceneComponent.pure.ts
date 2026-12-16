@@ -51,7 +51,7 @@ export class GeometryBufferRendererSceneComponent implements ISceneComponent {
      * Disposes the component and the associated resources
      */
     public dispose(): void {
-        // Nothing to do for this component
+        this.scene.disableGeometryBufferRenderer();
     }
 
     private _gatherRenderTargets(renderTargets: SmartArrayNoDuplicate<RenderTargetTexture>): void {

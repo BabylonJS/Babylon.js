@@ -214,7 +214,7 @@ export class DracoDecoder extends DracoCodec {
 
                         const dataViewCopy = dataView.slice();
                         worker.postMessage({ id: "decodeMesh", dataView: dataViewCopy, attributes: attributes }, [dataViewCopy.buffer]);
-                    });
+                    }, reject);
                 });
             });
         }
