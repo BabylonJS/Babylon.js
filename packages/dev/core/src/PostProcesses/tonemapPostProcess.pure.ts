@@ -91,6 +91,7 @@ export class TonemapPostProcess extends PostProcess {
             effectWrapper: cameraIsCamera || !camera.effectWrapper ? new ThinTonemapPostProcess(name, engine, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = cameraIsCamera || !camera.effectWrapper;
     }
 
     /**

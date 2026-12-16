@@ -602,6 +602,15 @@ export function UploadEnvLevelsAsync(texture: InternalTexture, data: ArrayBuffer
     return Promise.all(promises);
 }
 
+/**
+ * An upload into a texture is abandoned when the texture is released while its images decode, by itself or with its engine
+ * @param texture the texture the upload is for
+ * @returns whether the upload is abandoned
+ */
+function _IsUploadAbandoned(texture: InternalTexture): boolean {
+    return texture._references === 0 || texture.getEngine().isDisposed;
+}
+
 async function _OnImageReadyAsync(
     image: HTMLImageElement | ImageBitmap,
     engine: Engine | WebGPUEngine,
@@ -640,17 +649,22 @@ async function _OnImageReadyAsync(
                         effect.setFloat2("scale", 1, engine._features.needsInvertingBitmap && image instanceof ImageBitmap ? -1 : 1);
                     };
 
-                    if (!engine.scenes.length) {
-                        return;
+                    // Released while the images were decoding (or its engine disposed): nothing to decode into, but still clean up and
+                    // settle. A texture still in use needs a scene to decode with: without one it is left not ready, the upload rejects.
+                    const released = _IsUploadAbandoned(texture);
+                    if (!released && engine.scenes.length) {
+                        engine.scenes[0].postProcessManager.directRender([rgbdPostProcess], cubeRtt, true, face, i);
+                        engine.restoreDefaultFramebuffer();
                     }
 
-                    engine.scenes[0].postProcessManager.directRender([rgbdPostProcess], cubeRtt, true, face, i);
-
                     // Cleanup
-                    engine.restoreDefaultFramebuffer();
                     tempTexture.dispose();
                     URL.revokeObjectURL(url);
-                    resolve();
+                    if (released || engine.scenes.length) {
+                        resolve();
+                    } else {
+                        reject(new Error("Decoding the environment texture needs a scene"));
+                    }
                 });
             });
         } else {
@@ -684,6 +698,11 @@ export async function UploadRadianceLevelsAsync(texture: InternalTexture, imageD
     engine.updateTextureSamplingMode(Constants.TEXTURE_TRILINEAR_SAMPLINGMODE, texture);
 
     await _UploadLevelsAsync(texture, imageData, true, imageType);
+
+    // Abandoned while the images were decoding: nothing was decoded into it, it stays not ready
+    if (_IsUploadAbandoned(texture)) {
+        return;
+    }
 
     // Flag internal texture as ready in case they are in use.
     texture.isReady = true;
@@ -722,6 +741,11 @@ export async function UploadIrradianceLevelsAsync(
     engine.updateTextureSamplingMode(Constants.TEXTURE_TRILINEAR_SAMPLINGMODE, texture);
 
     await _UploadLevelsAsync(texture, [imageData], false, imageType);
+
+    // Abandoned while the images were decoding (released with the environment texture, or its engine): do not create its GPU texture again
+    if (_IsUploadAbandoned(texture)) {
+        return;
+    }
 
     engine.generateMipMapsForCubemap(texture);
 
@@ -908,7 +932,23 @@ async function _UploadLevelsAsync(
         }
     }
 
-    await Promise.all(promises);
+    // every face settles before the temporary render target and post process are released
+    const failures: unknown[] = [];
+    // eslint-disable-next-line github/no-then
+    await Promise.all(promises.map(async (promise) => await promise.catch((reason: unknown) => failures.push(reason))));
+    if (failures.length) {
+        // nothing is swapped into the texture, which stays not ready
+        cubeRtt?.dispose();
+        rgbdPostProcess?.dispose();
+        throw failures[0];
+    }
+
+    // Abandoned while the images were decoding: no further upload, nothing is swapped into the texture, which stays not ready
+    if (_IsUploadAbandoned(texture)) {
+        cubeRtt?.dispose();
+        rgbdPostProcess?.dispose();
+        return;
+    }
 
     // Fill remaining mipmaps with black textures.
     if (imageData.length < mipmapsCount) {

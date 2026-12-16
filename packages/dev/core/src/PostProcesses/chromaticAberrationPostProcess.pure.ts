@@ -137,6 +137,7 @@ export class ChromaticAberrationPostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinChromaticAberrationPostProcess(name, engine, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this.screenWidth = screenWidth;
         this.screenHeight = screenHeight;

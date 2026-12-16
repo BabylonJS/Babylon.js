@@ -79,6 +79,7 @@ export class ExtractHighlightsPostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinExtractHighlightsPostProcess(name, engine, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this.onApplyObservable.add((effect: Effect) => {
             this.externalTextureSamplerBinding = !!this._inputPostProcess;
