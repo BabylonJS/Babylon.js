@@ -2,7 +2,7 @@
 
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
-import { type Mesh } from "../Meshes/mesh.pure";
+import { Mesh } from "../Meshes/mesh.pure";
 import { AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { type _InstancesBatch } from "../Meshes/mesh";
 import { Scene } from "../scene.pure";
@@ -470,6 +470,17 @@ export function RegisterOutlineRenderer(): void {
             return this._internalAbstractMeshDataInfo._renderOutline;
         },
         set: function (this: AbstractMesh, value: boolean) {
+            this._internalAbstractMeshDataInfo._renderOutline = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+
+    Object.defineProperty(Mesh.prototype, "renderOutline", {
+        get: function (this: Mesh) {
+            return this._internalAbstractMeshDataInfo._renderOutline;
+        },
+        set: function (this: Mesh, value: boolean) {
             if (value) {
                 // Lazy Load the component.
                 this.getScene().getOutlineRenderer();
@@ -496,6 +507,17 @@ export function RegisterOutlineRenderer(): void {
             return this._internalAbstractMeshDataInfo._renderOverlay;
         },
         set: function (this: AbstractMesh, value: boolean) {
+            this._internalAbstractMeshDataInfo._renderOverlay = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+
+    Object.defineProperty(Mesh.prototype, "renderOverlay", {
+        get: function (this: Mesh) {
+            return this._internalAbstractMeshDataInfo._renderOverlay;
+        },
+        set: function (this: Mesh, value: boolean) {
             if (value) {
                 // Lazy Load the component.
                 this.getScene().getOutlineRenderer();

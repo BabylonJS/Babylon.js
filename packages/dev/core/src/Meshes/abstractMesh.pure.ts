@@ -46,6 +46,9 @@ import { type Geometry } from "./geometry";
 import { nativeOverride } from "../Misc/decorators";
 import { AbstractEngine } from "core/Engines/abstractEngine.pure";
 import { RegisterClass } from "../Misc/typeStore";
+import { type _OcclusionDataStorage } from "../Engines/AbstractEngine/abstractEngine.query.pure";
+import { type MeshUVSpaceRenderer } from "./meshUVSpaceRenderer.pure";
+import { type PhysicsImpostor } from "../Physics/v1/physicsImpostor.pure";
 
 function ApplyMorph(data: FloatArray, kind: string, morphTargetManager: MorphTargetManager): void {
     let getTargetData: Nullable<(target: MorphTarget) => Nullable<FloatArray>>;
@@ -366,9 +369,9 @@ class _InternalAbstractMeshDataInfo {
     public _renderOutline: boolean | undefined = undefined;
     public _renderOverlay: boolean | undefined = undefined;
     public _showBoundingBox = false;
-    public _occlusionDataStorage: any = null;
-    public _decalMap: any = undefined;
-    public _physicsImpostor: any = undefined;
+    public _occlusionDataStorage: Nullable<_OcclusionDataStorage> | undefined = undefined;
+    public _decalMap: Nullable<MeshUVSpaceRenderer> | undefined = undefined;
+    public _physicsImpostor: Nullable<PhysicsImpostor> | undefined = undefined;
 }
 
 /**

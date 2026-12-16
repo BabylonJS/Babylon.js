@@ -18,6 +18,7 @@ import { type Animation } from "./Animations/animation";
 import { type Animatable } from "./Animations/animatable.core";
 import { SerializationHelper } from "./Misc/decorators.serialization";
 import { type IAssetContainer } from "./IAssetContainer";
+import { type PhysicsBody } from "./Physics/v2/physicsBody";
 
 /**
  * Defines how a node can be built from a string name.
@@ -38,7 +39,7 @@ class _InternalNodeDataInfo {
     public _onClonedObservable = new Observable<Node>();
     public _inheritVisibility = false;
     public _isVisible = true;
-    public _physicsBody: any = undefined;
+    public _physicsBody: Nullable<PhysicsBody> | undefined = undefined;
     public _disposePhysicsObserver: Nullable<Observer<Node>> = null;
 }
 
