@@ -230,6 +230,13 @@ export interface WebGPUEngineOptions extends AbstractEngineOptions, GPURequestAd
     enableGPUDebugMarkers?: boolean;
 
     /**
+     * Scope of GPU timing when capture is enabled. Use "frame" for a frame-time display that doesn't consume
+     * individual render or compute pass timings (per-pass `gpuTimeInFrame` / `gpuTimeInFrameForMainPass` counters stay `undefined`).
+     * Defaults to "frame-and-passes". Does not itself enable capture.
+     */
+    gpuTimingScope?: "frame" | "frame-and-passes";
+
+    /**
      * Options to load the associated Glslang library
      */
     glslangOptions?: GlslangOptions;
@@ -389,6 +396,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     // Engine Life Cycle
     /** @internal */
     public _options: WebGPUEngineOptions;
+    private readonly _gpuTimingScope: "frame" | "frame-and-passes";
     private _glslang: any = null;
     private _tintWASM: Nullable<WebGPUTintWASM> = null;
     private _glslangAndTintAreFullyLoaded = false;
@@ -851,10 +859,23 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @returns a promise that resolves with the created engine
      */
     public static async CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}): Promise<WebGPUEngine> {
+        return await WebGPUEngine._CreateAsync(canvas, options);
+    }
+
+    /**
+     * Create a new instance of the gpu engine asynchronously, reusing an adapter that was already
+     * selected (e.g. by EngineFactory's featureLevel probe) instead of requesting a new one.
+     * @param canvas Defines the canvas to use to display the result
+     * @param options Defines the options passed to the engine to create the GPU context dependencies
+     * @param adapter Defines the adapter to request the device from
+     * @returns a promise that resolves with the created engine
+     * @internal
+     */
+    public static async _CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}, adapter?: GPUAdapter): Promise<WebGPUEngine> {
         const engine = new WebGPUEngine(canvas, options);
 
         try {
-            await engine.initAsync(options.glslangOptions, options.twgslOptions);
+            await engine._initAsync(options.glslangOptions, options.twgslOptions, adapter);
             return engine;
         } catch (error) {
             engine.dispose();
@@ -889,6 +910,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         options.enableGPUDebugMarkers = options.enableGPUDebugMarkers ?? false;
 
         this._enableGPUDebugMarkers = options.enableGPUDebugMarkers;
+        this._gpuTimingScope = options.gpuTimingScope === "frame" ? "frame" : "frame-and-passes";
 
         Logger.Log(`Babylon.js v${AbstractEngine.Version} - ${this.description} engine`);
         if (!navigator.gpu) {
@@ -953,12 +975,20 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      */
     // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
     public initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+        return this._initAsync(glslangOptions, twgslOptions);
+    }
+
+    // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
+    private _initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions, preselectedAdapter?: GPUAdapter): Promise<void> {
         (this.uniqueId as number) = WebGPUEngine._InstanceId++;
         this._glslangOptions = glslangOptions;
         this._twgslOptions = twgslOptions;
         return (
             // The pure import path does not register the clear shaders until they are explicitly loaded.
-            Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
+            // A preselected adapter (EngineFactory's featureLevel probe) is reused as-is for this
+            // initial setup; without one (including device-loss recovery, which calls initAsync)
+            // a fresh adapter is requested.
+            Promise.all([preselectedAdapter ? Promise.resolve(preselectedAdapter) : navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
                 // eslint-disable-next-line github/no-then
                 .then(async ([adapter]) => {
                     if (!adapter) {
@@ -1071,7 +1101,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     this._cacheSampler = new WebGPUCacheSampler(this._device);
                     this._cacheBindGroups = new WebGPUCacheBindGroups(this._device, this._cacheSampler, this);
                     this._cacheTextureViews = new WebGPUCacheTextureView();
-                    this._timestampQuery = new WebGPUTimestampQuery(this, this._device, this._bufferManager);
+                    this._timestampQuery = new WebGPUTimestampQuery(this, this._device, this._bufferManager, this._gpuTimingScope !== "frame");
                     this._occlusionQuery = (this._device as any).createQuerySet ? new WebGPUOcclusionQuery(this, this._device, this._bufferManager) : (undefined as any);
                     this._bundleList = new WebGPUBundleList(this._device);
                     this._snapshotRendering = new WebGPUSnapshotRendering(this, this._snapshotRenderingMode, this._bundleList);
@@ -4708,6 +4738,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
             this._textureHelper.resolveMSAADepthTexture(gpuTextureWrapper.getMSAATexture(texture.samples)!, gpuTextureWrapper.underlyingResource!, this._renderEncoder);
         }
+    }
+
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        if (!rtWrapper.isMulti) {
+            const hardwareTexture = rtWrapper.texture?._hardwareTexture ?? null;
+            if (this._rttRenderPassWrapper.colorAttachmentGPUTextures[0] !== hardwareTexture) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public restoreDefaultFramebuffer(unbindOnly?: boolean): void {

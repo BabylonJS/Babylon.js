@@ -6,6 +6,7 @@ import { PickingInfo as RayPick } from "core/Collisions/pickingInfo";
 import { NullEngine } from "core/Engines";
 import { type Material } from "core/Materials/material";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Observable } from "core/Misc/observable";
 import { Scene } from "core/scene";
@@ -686,6 +687,61 @@ describe("WebXRControllerPointerSelection", () => {
                 expect(UtilityLayerRenderer._DefaultUtilityLayer!.utilityLayerScene.isDisposed).toBe(true);
                 expect(frame()).toBe(main);
             });
+        });
+    });
+
+    describe("scene pointer coordinates", () => {
+        function prepareFrame() {
+            const xrInput = createMockXRInput();
+            xrInput.xrCamera = {
+                viewport: { toGlobalToRef: vi.fn() },
+                rigCameras: [{}],
+                getTransformationMatrix: vi.fn(),
+            };
+            const feature = createFeature({ xrInput, disableScenePointerVectorUpdate: false });
+            injectControllers(feature, [{ uniqueId: "right", handedness: "right" }], "right");
+            const data = (feature as any)._controllers.right;
+            data.xrController.getWorldPointerRayToRef = vi.fn();
+            data.laserPointer.scaling = {};
+            data.laserPointer.position = {};
+            vi.spyOn(scene, "pickWithRay").mockReturnValue(null);
+            return { data, frame: () => (feature as any)._onXRFrame({}) };
+        }
+
+        function projectTo(x: number, y: number) {
+            vi.spyOn(Vector3, "ProjectToRef").mockImplementation((_v, _w, _t, _vp, result) => {
+                result.set(x, y, 0);
+                return result;
+            });
+        }
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+        });
+
+        it("stores finite screen coordinates", () => {
+            const { data, frame } = prepareFrame();
+            projectTo(12, 34);
+            frame();
+            expect(data.screenCoordinates).toEqual({ x: 12, y: 34 });
+            expect(scene.pointerX).toBe(12);
+            expect(scene.pointerY).toBe(34);
+        });
+
+        it.each([
+            [-Infinity, 5],
+            [5, -Infinity],
+            [Infinity, 5],
+            [NaN, 5],
+        ])("ignores non-finite screen coordinates (%s, %s) and keeps the last finite ones", (x, y) => {
+            const { data, frame } = prepareFrame();
+            projectTo(1, 2);
+            frame();
+            projectTo(x, y);
+            frame();
+            expect(data.screenCoordinates).toEqual({ x: 1, y: 2 });
+            expect(scene.pointerX).toBe(1);
+            expect(scene.pointerY).toBe(2);
         });
     });
 });

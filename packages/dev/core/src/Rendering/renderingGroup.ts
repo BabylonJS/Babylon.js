@@ -532,6 +532,36 @@ export class RenderingGroup {
     }
 
     /**
+     * @internal
+     * Clears _wasDispatched on particle systems and sprite managers currently held by this group (scoped pass rebuild).
+     */
+    public _clearDispatchedParticleAndSpriteFlags(): void {
+        for (let i = 0; i < this._particleSystems.length; i++) {
+            this._particleSystems.data[i]._wasDispatched = false;
+        }
+        for (let i = 0; i < this._spriteManagers.length; i++) {
+            this._spriteManagers.data[i]._wasDispatched = false;
+        }
+    }
+
+    /**
+     * @internal
+     * Collects particle systems and sprite managers currently held by this group into manager-local membership sets.
+     * @param particles target set for currently queued particle systems
+     * @param sprites target set for currently queued sprite managers
+     */
+    public _collectDispatchedParticlesAndSprites(particles: Set<IParticleSystem>, sprites: Set<ISpriteManager>): void {
+        const particleData = this._particleSystems.data;
+        for (let i = 0; i < this._particleSystems.length; i++) {
+            particles.add(particleData[i]);
+        }
+        const spriteData = this._spriteManagers.data;
+        for (let i = 0; i < this._spriteManagers.length; i++) {
+            sprites.add(spriteData[i]);
+        }
+    }
+
+    /**
      * Resets the different lists of submeshes to prepare a new frame.
      */
     public prepare(): void {

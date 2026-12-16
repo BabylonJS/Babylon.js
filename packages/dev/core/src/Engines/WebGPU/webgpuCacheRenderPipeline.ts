@@ -14,6 +14,7 @@ import { WebGPUTextureHelper } from "./webgpuTextureHelper";
 import { renderableTextureFormatToIndex } from "./webgpuTextureManager";
 import { checkNonFloatVertexBuffers } from "core/Buffers/buffer.nonFloatVertexBuffers";
 import { Logger } from "core/Misc/logger";
+import { _CanMergeVertexBuffer, _HasValidVertexBufferOffsetRange } from "./webgpuVertexBufferLayout.functions";
 
 enum StatePosition {
     StencilReadMask = 0,
@@ -996,16 +997,9 @@ export abstract class WebGPUCacheRenderPipeline {
             // We optimize usage of GPUVertexBufferLayout: we will create a single GPUVertexBufferLayout for all the attributes which follow each other and which use the same GPU buffer
             // However, there are some constraints in the attribute.offset value range, so we must check for them before being able to reuse the same GPUVertexBufferLayout
             // See _getVertexInputDescriptor() below
-            if (vertexBuffer._validOffsetRange === undefined) {
-                const offset = vertexBuffer.effectiveByteOffset;
-                const formatSize = vertexBuffer.getSize(true);
-                const byteStride = vertexBuffer.effectiveByteStride;
+            _HasValidVertexBufferOffsetRange(vertexBuffer, this._kMaxVertexBufferStride);
 
-                vertexBuffer._validOffsetRange =
-                    (offset + formatSize <= this._kMaxVertexBufferStride && byteStride === 0) || (byteStride !== 0 && offset + formatSize <= byteStride);
-            }
-
-            const canMergeWithCurrentBuffer = WebGPUCacheRenderPipeline._CanMergeVertexBuffer(currentGPUBuffer, buffer, vertexBuffer);
+            const canMergeWithCurrentBuffer = _CanMergeVertexBuffer(currentGPUBuffer, buffer, vertexBuffer);
             if (!canMergeWithCurrentBuffer) {
                 // we can't combine the previous vertexBuffer with the current one
                 this.vertexBuffers[numVertexBuffers++] = vertexBuffer;
@@ -1139,7 +1133,7 @@ export abstract class WebGPUCacheRenderPipeline {
             // We reuse the same GPUVertexBufferLayout for all attributes that use the same underlying GPU buffer (and for attributes that follow each other in the attributes array)
             let offset = vertexBuffer.effectiveByteOffset;
             const invalidOffsetRange = !vertexBuffer._validOffsetRange;
-            if (!WebGPUCacheRenderPipeline._CanMergeVertexBuffer(currentGPUBuffer, buffer, vertexBuffer)) {
+            if (!_CanMergeVertexBuffer(currentGPUBuffer, buffer, vertexBuffer)) {
                 const vertexBufferDescriptor: GPUVertexBufferLayout = {
                     arrayStride: vertexBuffer.effectiveByteStride,
                     stepMode: vertexBuffer.getIsInstanced() ? WebGPUConstants.VertexStepMode.Instance : WebGPUConstants.VertexStepMode.Vertex,
@@ -1164,10 +1158,6 @@ export abstract class WebGPUCacheRenderPipeline {
         }
 
         return descriptors;
-    }
-
-    private static _CanMergeVertexBuffer(currentGPUBuffer: unknown, buffer: unknown, vertexBuffer: VertexBuffer): boolean {
-        return !!currentGPUBuffer && currentGPUBuffer === buffer && vertexBuffer._validOffsetRange;
     }
 
     private _buildRenderPipelineDescriptor(effect: Effect, topology: GPUPrimitiveTopology, sampleCount: number): GPURenderPipelineDescriptor {

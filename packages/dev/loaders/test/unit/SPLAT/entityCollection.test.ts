@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Mesh } from "core/Meshes/mesh";
+import { GaussianSplattingMeshBase } from "core/Meshes/GaussianSplatting/gaussianSplattingMeshBase.pure";
 import { Scene } from "core/scene";
 import { SPLATFileLoader } from "loaders/SPLAT/splatFileLoader.pure";
 import { Mode, type IParsedSplat } from "loaders/SPLAT/splatDefs";
@@ -19,6 +20,41 @@ describe("SPLAT entity collection scopes", () => {
         vi.restoreAllMocks();
         scene.dispose();
         engine.dispose();
+    });
+
+    it("rejects a PLY vertex count that does not match the data", async () => {
+        const header = new TextEncoder().encode("ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n");
+        const data = new ArrayBuffer(header.length + 12);
+        new Uint8Array(data).set(header);
+        const message = "PLY vertex count is 2, but only 1 fit in the data.";
+
+        await expect(GaussianSplattingMeshBase.ConvertPLYToSplatAsync(data)).rejects.toThrow(message);
+        await expect(new SPLATFileLoader().importMeshAsync(null, scene, data, "")).rejects.toThrow(message);
+    });
+
+    it("checks the compressed PLY spherical harmonics rows separately", async () => {
+        const header = new TextEncoder().encode(
+            [
+                "ply",
+                "format binary_little_endian 1.0",
+                "element chunk 1",
+                "property float min_x",
+                "element vertex 1",
+                "property uint packed_position",
+                "element sh 1",
+                ...Array.from({ length: 9 }, (_, i) => `property uchar f_rest_${i}`),
+                "end_header\n",
+            ].join("\n")
+        );
+        const data = new Uint8Array(header.length + 4 + 4 + 9);
+        data.set(header);
+
+        const exact = await GaussianSplattingMeshBase.ConvertPLYWithSHToSplatAsync(data.buffer);
+        expect(exact.buffer.byteLength).toBe(32);
+        expect(exact.shDegree).toBe(1);
+        await expect(GaussianSplattingMeshBase.ConvertPLYWithSHToSplatAsync(data.slice(0, -1).buffer)).rejects.toThrow(
+            "PLY spherical harmonics row count is 1, but only 0 fit in the data."
+        );
     });
 
     it("does not block normal scene entities while an asset-container PLY conversion is pending", async () => {
