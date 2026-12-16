@@ -166,8 +166,15 @@ export class AutoReleaseWorkerPool extends WorkerPool {
                 this._submit(action, onError);
                 return;
             } catch (error) {
-                // its worker could not be created: the pending action gets the error, and the next one is submitted
-                onError?.(error);
+                // its worker could not be created: the pending action gets the error, thrown asynchronously when it has no callback (as
+                // a direct submission would throw it), and the next one is submitted
+                if (onError) {
+                    onError(error);
+                } else {
+                    setTimeout(() => {
+                        throw error;
+                    });
+                }
             }
         }
     }

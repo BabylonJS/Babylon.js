@@ -53,6 +53,35 @@ describe("AutoReleaseWorkerPool startup failure", () => {
         pool.dispose();
     });
 
+    it("throws asynchronously the error of a pending submission without a callback whose worker cannot be created, and submits the next one", async () => {
+        vi.useFakeTimers();
+        try {
+            const worker = { terminate: vi.fn() } as unknown as Worker;
+            const factories = [
+                async () => await Promise.reject(new Error("startup")),
+                () => {
+                    throw new Error("constructor");
+                },
+                async () => worker,
+            ];
+            const pool = new AutoReleaseWorkerPool(1, () => factories.shift()!() as Promise<Worker>);
+            const onError = vi.fn();
+            const withoutCallback = vi.fn();
+            const ran = vi.fn((_worker: Worker, onComplete: () => void) => onComplete());
+            pool.push(vi.fn(), onError);
+            pool.push(withoutCallback);
+            pool.push(ran, vi.fn());
+
+            await expect(vi.advanceTimersByTimeAsync(0)).rejects.toThrow("constructor");
+            expect(onError).toHaveBeenCalledWith(new Error("startup"));
+            expect(withoutCallback).not.toHaveBeenCalled();
+            expect(ran).toHaveBeenCalledTimes(1);
+            pool.dispose();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("throws to the caller when the worker of a submission cannot be created", () => {
         const pool = new AutoReleaseWorkerPool(1, () => {
             throw new Error("constructor");
