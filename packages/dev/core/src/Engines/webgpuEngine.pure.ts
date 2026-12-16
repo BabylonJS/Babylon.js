@@ -511,6 +511,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     private _colorResolveSubresourceScratchCount = 0;
     private _activeMRTMSAAAttachments: Array<{ gpuWrapper: Nullable<WebGPUHardwareTexture>; gpuTexture: Nullable<GPUTexture>; msaaIndex: number }> = [];
     private _activeMRTMSAAAttachmentCount = 0;
+    private _activeMRTMSAAEnabledMask = 0;
+    private _activeMRTMSAAWrittenMask = 0;
 
     // DrawCall Life Cycle
     // Effect is on the parent class
@@ -2363,8 +2365,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._currentRenderPass.setScissorRect(0, 0, this._renderPassWidth, this._renderPassHeight);
             this._renderPassScissorClipped = false;
         }
-        this._clearActiveMRTMSAAAttachments();
-        return super._endCurrentRenderPass();
+        try {
+            return super._endCurrentRenderPass();
+        } finally {
+            this._clearActiveMRTMSAAAttachments();
+        }
     }
 
     /** @internal */
@@ -2457,9 +2462,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (!this.compatibilityMode) {
             this._bundleList.addBundle(bundle!);
+            if (clearColor && this._activeMRTMSAAAttachmentCount > 0 && !this._snapshotRendering?.play) {
+                this._markActiveMRTMSAASlotsWritten(true);
+            }
             this._applyStencilRef(this._bundleList);
             this._reportDrawCall();
         } else {
+            if (clearColor && this._activeMRTMSAAAttachmentCount > 0) {
+                this._markActiveMRTMSAASlotsWritten(false);
+            }
             this._applyStencilRef(null);
         }
     }
@@ -4354,22 +4365,59 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
         }
         this._activeMRTMSAAAttachmentCount = 0;
+        this._activeMRTMSAAEnabledMask = 0;
+        this._activeMRTMSAAWrittenMask = 0;
     }
 
     /** @internal */
-    public _stampActiveMRTMSAARenderedDestinations(attachments: number[]): void {
-        if (!this._currentRenderPass || !this._activeMRTMSAAAttachments) {
+    public _setActiveMRTMSAAEnabledMask(attachments: number[]): void {
+        if (!this._currentRenderPass || !(this._activeMRTMSAAAttachmentCount > 0)) {
             return;
         }
-        const count = Math.min(attachments.length, this._activeMRTMSAAAttachmentCount ?? 0);
+        const count = Math.min(attachments.length, this._activeMRTMSAAAttachmentCount);
+        let mask = 0;
         for (let i = 0; i < count; i++) {
-            if (attachments[i] === 0) {
+            if (attachments[i] !== 0) {
+                mask |= 1 << i;
+            }
+        }
+        this._activeMRTMSAAEnabledMask = mask;
+    }
+
+    /** @internal */
+    public _stampActiveMRTMSAAWrittenMask(mask: number): void {
+        if (!mask || !this._currentRenderPass || !this._activeMRTMSAAAttachments) {
+            return;
+        }
+        const count = this._activeMRTMSAAAttachmentCount ?? 0;
+        const writtenMask = this._activeMRTMSAAWrittenMask ?? 0;
+        const newlyWritten = mask & ~writtenMask;
+        if (newlyWritten === 0) {
+            return;
+        }
+        this._activeMRTMSAAWrittenMask = writtenMask | newlyWritten;
+        for (let i = 0; i < count; i++) {
+            if ((newlyWritten & (1 << i)) === 0) {
                 continue;
             }
             const entry = this._activeMRTMSAAAttachments[i];
             if (entry.gpuWrapper && entry.gpuTexture) {
                 entry.gpuWrapper._setMSAARenderedDestination?.(entry.gpuTexture, entry.msaaIndex);
             }
+        }
+    }
+
+    private _markActiveMRTMSAASlotsWritten(recordIntoBundleList: boolean): void {
+        const enabledMask = this._activeMRTMSAAEnabledMask;
+        if (!enabledMask) {
+            return;
+        }
+        if (recordIntoBundleList && this._snapshotRendering?.record && this._bundleList) {
+            this._bundleList.mrtWrittenAttachmentMask |= enabledMask;
+        }
+        const newlyWritten = enabledMask & ~this._activeMRTMSAAWrittenMask;
+        if (newlyWritten !== 0) {
+            this._stampActiveMRTMSAAWrittenMask(newlyWritten);
         }
     }
 
@@ -4748,6 +4796,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 this._mrtAttachments = rtWrapper._defaultAttachments;
             }
             const activeMRTMSAAAttachments = useMSAA && !isColorResolvePass ? (this._activeMRTMSAAAttachments ||= []) : null;
+            let activeMRTMSAAEnabledMask = 0;
+            let activeMRTMSAAWrittenMask = 0;
             for (let i = 0; i < this._mrtAttachments.length; ++i) {
                 const index = this._mrtAttachments[i]; // if index == 0 it means the texture should not be written to => at render pass creation time, it means we should not clear it
                 const mrtTexture = rtWrapper.textures![i];
@@ -4763,6 +4813,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         slot.gpuTexture = null;
                         slot.msaaIndex = 0;
                     }
+                    if (index !== 0) {
+                        activeMRTMSAAEnabledMask |= 1 << i;
+                    }
                 }
                 if (gpuMRTWrapper && gpuMRTTexture) {
                     const depthSlice = mrtTexture.is3D ? (rtWrapper.layerIndices?.[i] ?? 0) : undefined;
@@ -4776,7 +4829,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                             slot.gpuTexture = gpuMRTTexture;
                             slot.msaaIndex = msaaIndex;
                         }
-                        if (index !== 0) {
+                        if (index !== 0 && mustClearColor) {
+                            activeMRTMSAAWrittenMask |= 1 << i;
                             gpuMRTWrapper._setMSAARenderedDestination?.(gpuMRTTexture, msaaIndex);
                         }
                     }
@@ -4812,6 +4866,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
             if (activeMRTMSAAAttachments) {
                 this._activeMRTMSAAAttachmentCount = this._mrtAttachments.length;
+                this._activeMRTMSAAEnabledMask = activeMRTMSAAEnabledMask;
+                this._activeMRTMSAAWrittenMask = activeMRTMSAAWrittenMask;
             }
             this._cacheRenderPipeline.setMRT(rtWrapper.textures!, this._mrtAttachments.length);
             this._cacheRenderPipeline.setMRTAttachments(this._mrtAttachments);
@@ -5897,6 +5953,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     drawContext.setIndirectData(count, instances, start);
                 }
                 bundleList.addBundle(fastBundle);
+                if (this._colorWriteLocal && this._activeMRTMSAAAttachmentCount > 0) {
+                    this._markActiveMRTMSAASlotsWritten(false);
+                }
                 this._reportDrawCall();
                 return;
             }
@@ -5950,6 +6009,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             drawCommand.indirectDrawByteOffset = indirectDrawByteOffset;
 
             commandBatching.batcher.submit(drawCommand);
+            if (this._colorWriteLocal && this._activeMRTMSAAAttachmentCount > 0) {
+                this._markActiveMRTMSAASlotsWritten(false);
+            }
             this._reportDrawCall();
             return;
         }
@@ -6005,6 +6067,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 }
             }
             bundleList.addBundle(bundle);
+        }
+
+        if (this._colorWriteLocal && this._activeMRTMSAAAttachmentCount > 0) {
+            this._markActiveMRTMSAASlotsWritten(this._snapshotRendering.record);
         }
 
         this._reportDrawCall();
@@ -6122,6 +6188,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         draw.count = count;
         draw.instances = instancesCount || 1;
         draw.start = start;
+        draw.colorWrite = this._colorWriteLocal;
         draw.generation = this._recordedDrawsGeneration;
         draw.kept = true;
     }
@@ -6223,6 +6290,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             encoder.drawIndexed(draw.count, draw.instances, draw.start, 0, 0);
         } else {
             encoder.draw(draw.count, draw.instances, draw.start, 0);
+        }
+
+        if (draw.colorWrite !== false && this._activeMRTMSAAAttachmentCount > 0) {
+            this._markActiveMRTMSAASlotsWritten(true);
         }
 
         this._reportDrawCall();

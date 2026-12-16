@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
 import { EngineStore } from "core/Engines/engineStore";
 import { WebGPUCacheTextureView } from "core/Engines/WebGPU/webgpuCacheTextureView";
+import { WebGPUBundleList } from "core/Engines/WebGPU/webgpuBundleList";
 import { WebGPUHardwareTexture } from "core/Engines/WebGPU/webgpuHardwareTexture";
 import { WebGPURenderTargetWrapper } from "core/Engines/WebGPU/webgpuRenderTargetWrapper";
+import { WebGPUSnapshotRendering } from "core/Engines/WebGPU/webgpuSnapshotRendering";
 import { WebGPUTextureHelper } from "core/Engines/WebGPU/webgpuTextureHelper";
 import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
 import { Constants } from "core/Engines/constants";
@@ -1498,12 +1500,116 @@ describe("WebGPUEngine single-target MSAA on non-zero 2D array layers", () => {
         expect((fakeEngine as any)._textureHelper.releaseTexture).not.toHaveBeenCalled();
     });
 
-    it("stamps MSAA rendered destinations for MRT attachments enabled mid-pass via bindAttachments() so a single-target wrapper sharing the texture can resolve", () => {
+    it("stamps MRT MSAA rendered destinations only when a draw or clear writes enabled attachments, not on bindAttachments() toggles alone", () => {
         RegisterEnginesWebGPUExtensionsEngineMultiRender();
         const { fakeEngine, submittedPasses } = createFakeEngine();
-        const color0 = createFakeInternalColorTexture("colorMrt0", 2);
-        const color1 = createFakeInternalColorTexture("colorMrt1", 2);
-        const color2 = createFakeInternalColorTexture("colorMrt2", 2);
+        const createdMsaaTextures: ReturnType<typeof createFakeTexture>[] = [];
+        (fakeEngine as any)._textureHelper.createMSAATexture = vi.fn((gpuTexture: GPUTexture, format: GPUTextureFormat, samples: number) => {
+            const msaa = createFakeTexture(`${gpuTexture.label}_msaa_${createdMsaaTextures.length}`, format, 1, {
+                width: gpuTexture.width,
+                height: gpuTexture.height,
+                sampleCount: WebGPUTextureHelper.GetSample(samples),
+            });
+            createdMsaaTextures.push(msaa);
+            return msaa;
+        });
+        (fakeEngine as any)._textureHelper.releaseTexture = vi.fn();
+        const pipeline = { label: "mrtPipeline" };
+        const indexBuffer = { underlyingResource: { label: "indexBuffer" }, is32Bits: true };
+        const fakeRenderPassOps = {
+            setViewport: vi.fn(),
+            setScissorRect: vi.fn(),
+            setStencilReference: vi.fn(),
+            setPipeline: vi.fn(),
+            setIndexBuffer: vi.fn(),
+            setVertexBuffer: vi.fn(),
+            setBindGroup: vi.fn(),
+            drawIndexed: vi.fn(),
+            draw: vi.fn(),
+            executeBundles: vi.fn(),
+            end: vi.fn(),
+        };
+        (fakeEngine as any)._renderEncoder.beginRenderPass = vi.fn((descriptor: GPURenderPassDescriptor) => {
+            submittedPasses.push(descriptor);
+            return { ...fakeRenderPassOps };
+        });
+        Object.assign(fakeEngine as any, {
+            _compatibilityMode: true,
+            _colorWriteLocal: true,
+            _renderPassCommandRecorderProvider: null,
+            _renderPassCommandBatching: null,
+            _recordedDrawContext: null,
+            _currentEffect: { _pipelineContext: { uniformBuffer: null } },
+            _currentDrawContext: {
+                setVertexPulling: vi.fn(),
+                setIndirectData: vi.fn(),
+                isDirty: () => false,
+                _invalidateFastBundles: vi.fn(),
+                indirectDrawBuffer: null,
+                _enableIndirectDrawInCompatMode: false,
+                _externalIndirectDrawBuffer: null,
+                _externalIndirectDrawByteOffset: 0,
+            },
+            _currentMaterialContext: {
+                useVertexPulling: false,
+                updateId: 0,
+                isDirty: false,
+                forceBindGroupCreation: false,
+                hasFloatOrDepthTextures: false,
+                textureState: 0,
+            },
+            _currentVertexBuffers: {},
+            _currentOverrideVertexBuffers: null,
+            _currentIndexBuffer: indexBuffer,
+            _cacheRenderPipeline: {
+                ...(fakeEngine as any)._cacheRenderPipeline,
+                indexBuffer,
+                vertexBuffers: [],
+                colorFormats: ["rgba8unorm", "rgba8unorm", "rgba8unorm"],
+                setWriteMask: vi.fn(),
+                getRenderPipeline: vi.fn(() => pipeline),
+            },
+            _cacheBindGroups: { getBindGroups: () => [] },
+            applyStates: vi.fn(),
+            bindUniformBufferBase: vi.fn(),
+            _applyRenderPassChanges: vi.fn(),
+            _bundleList: new WebGPUBundleList({} as GPUDevice),
+            _snapshotRendering: { enabled: false, play: false, record: false, endRenderPass: () => false },
+            _clearQuad: {
+                setColorFormat: vi.fn(),
+                setDepthStencilFormat: vi.fn(),
+                setMRTAttachments: vi.fn(),
+                clear: vi.fn(() => null),
+            },
+            _scissorCached: { x: 0, y: 0, z: 0, w: 0 },
+            _scissorsCurrent: { x: 0, y: 0, w: 0, h: 0 },
+            _scissorEnabled: false,
+            _renderPassWidth: 512,
+            _renderPassHeight: 512,
+            _renderPassIsMain: false,
+            _deferClears: false,
+            _enableGPUDebugMarkers: false,
+            _timestampIndex: 0,
+            _reportDrawCall: vi.fn(),
+            _endCurrentRenderPass: WebGPUEngine.prototype._endCurrentRenderPass,
+        });
+
+        const color0Gpu1 = createFakeTexture("colorMrt0Gpu1", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color0Gpu2 = createFakeTexture("colorMrt0Gpu2", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color1Gpu1 = createFakeTexture("colorMrt1Gpu1", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color1Gpu2 = createFakeTexture("colorMrt1Gpu2", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color1Gpu3 = createFakeTexture("colorMrt1Gpu3", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color2Gpu1 = createFakeTexture("colorMrt2Gpu1", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+
+        const color0 = fakeEngine.wrapWebGPUTexture(color0Gpu1, false);
+        const color1 = fakeEngine.wrapWebGPUTexture(color1Gpu1, false);
+        const color2 = fakeEngine.wrapWebGPUTexture(color2Gpu1, false);
+        for (const tex of [color0, color1, color2]) {
+            tex.format = Constants.TEXTUREFORMAT_RGBA;
+            tex.type = Constants.TEXTURETYPE_UNSIGNED_BYTE;
+            tex.is2DArray = true;
+            tex.depth = 2;
+        }
 
         const mrtWrapper = new WebGPURenderTargetWrapper(true, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "MrtMidPass");
         mrtWrapper._samples = 4;
@@ -1512,19 +1618,66 @@ describe("WebGPUEngine single-target MSAA on non-zero 2D array layers", () => {
         mrtWrapper.resolveMSAADepth = false;
         mrtWrapper._attachments = [1, 2, 3];
         mrtWrapper._defaultAttachments = [1, 0, 0];
-        mrtWrapper.setTextures([color0.internalTexture, color1.internalTexture, color2.internalTexture]);
+        mrtWrapper.setTextures([color0, color1, color2]);
         mrtWrapper.setLayerAndFaceIndices([0, 1, 0], [0, 0, 0]);
 
-        // Start MRT pass with only attachment 0 enabled (attachments 1 and 2 start disabled).
+        const createSingleWrapper = (label: string, tex: typeof color0) => {
+            const wrapper = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, label);
+            wrapper._samples = 4;
+            wrapper.disableAutomaticMSAAResolve = true;
+            wrapper.resolveMSAAColors = true;
+            wrapper.resolveMSAADepth = false;
+            wrapper.setTexture(tex, 0, false);
+            return wrapper;
+        };
+        const singleWrapper0 = createSingleWrapper("SingleFromMrt0", color0);
+        const singleWrapper1 = createSingleWrapper("SingleFromMrt1", color1);
+        const singleWrapper2 = createSingleWrapper("SingleFromMrt2", color2);
+
+        // Populate MSAA slot 1 on frame 1 against color1Gpu1 and give singleWrapper1 prior render history, then replace with color1Gpu2.
+        fakeEngine.bindFramebuffer(singleWrapper1, 0, undefined, undefined, true, 0, 1);
+        fakeEngine._startRenderTargetRenderPass(singleWrapper1, false, null, false, false);
+        fakeEngine.unBindFramebuffer(singleWrapper1);
+        fakeEngine.updateWrappedWebGPUTexture(color1, color1Gpu2);
+
+        // Negative case 1: open MRT pass with loadOp: Load and toggle attachment 1 on and off with NO draw or clear.
         fakeEngine.bindFramebuffer(mrtWrapper);
         fakeEngine._startRenderTargetRenderPass(mrtWrapper, false, null, false, false);
-
-        expect(color0.internalTexture._hardwareTexture._getMSAARenderedDestination(0)).toBe(color0.resolveTex);
-        expect(color1.internalTexture._hardwareTexture._getMSAARenderedDestination(1)).toBeNull();
-        expect(color2.internalTexture._hardwareTexture._getMSAARenderedDestination(0)).toBeNull();
-
-        // Enable attachment 1 mid-pass (keeping attachment 2 disabled), then toggle attachment 1 back off before unbinding.
         fakeEngine.bindAttachments([1, 2, 0]);
+        fakeEngine.bindAttachments([1, 0, 0]);
+        fakeEngine.unBindFramebuffer(mrtWrapper);
+
+        expect((color0._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(0)).toBeNull();
+        expect((color1._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(1)).toBeNull();
+        expect((color2._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(0)).toBeNull();
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(singleWrapper1, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.resolveFramebuffer(singleWrapper1);
+        expect(submittedPasses).toHaveLength(0);
+
+        // Negative case 2: depth-only draw (colorWrite = false) while attachment 1 is enabled must NOT stamp color slots.
+        fakeEngine.bindFramebuffer(mrtWrapper);
+        fakeEngine._startRenderTargetRenderPass(mrtWrapper, false, null, false, false);
+        fakeEngine.bindAttachments([1, 2, 0]);
+        fakeEngine.setColorWrite(false);
+        fakeEngine.drawElementsType(0, 0, 3);
+        fakeEngine.setColorWrite(true);
+        fakeEngine.bindAttachments([1, 0, 0]);
+        fakeEngine.unBindFramebuffer(mrtWrapper);
+
+        expect((color1._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(1)).toBeNull();
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(singleWrapper1, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.resolveFramebuffer(singleWrapper1);
+        expect(submittedPasses).toHaveLength(0);
+
+        // Positive case 1: enable attachment 1 mid-pass and issue an actual color draw, then toggle attachment 1 back off.
+        fakeEngine.bindFramebuffer(mrtWrapper);
+        fakeEngine._startRenderTargetRenderPass(mrtWrapper, false, null, false, false);
+        fakeEngine.bindAttachments([1, 2, 0]);
+        fakeEngine.drawElementsType(0, 0, 3);
         fakeEngine.bindAttachments([1, 0, 0]);
         fakeEngine.unBindFramebuffer(mrtWrapper);
 
@@ -1533,38 +1686,273 @@ describe("WebGPUEngine single-target MSAA on non-zero 2D array layers", () => {
         fakeEngine.bindAttachments([1, 2, 3]);
         fakeEngine.unBindFramebuffer(mrtWrapper);
 
-        // A single-target wrapper sharing attachment 1's texture binds layer 1 and resolves manually: must SUCCEED.
-        const singleWrapper1 = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SingleFromMrt1");
-        singleWrapper1._samples = 4;
-        singleWrapper1.disableAutomaticMSAAResolve = true;
-        singleWrapper1.resolveMSAAColors = true;
-        singleWrapper1.resolveMSAADepth = false;
-        singleWrapper1.setTexture(color1.internalTexture, 0, false);
-
         submittedPasses.length = 0;
         fakeEngine.bindFramebuffer(singleWrapper1, 0, undefined, undefined, true, 0, 1);
         fakeEngine.resolveFramebuffer(singleWrapper1);
 
         expect(submittedPasses).toHaveLength(1);
         const resolveColor1 = Array.from(submittedPasses[0].colorAttachments)[0]!;
-        expect((resolveColor1.view as any).textureLabel).toBe("colorMrt1MsaaLayer1");
+        expect((resolveColor1.view as any).textureLabel).toBe("colorMrt1Gpu1_msaa_0");
         expect((resolveColor1.view as any).descriptor.baseArrayLayer).toBe(0);
-        expect((resolveColor1.resolveTarget as any).textureLabel).toBe("colorMrt1Resolve");
+        expect((resolveColor1.resolveTarget as any).textureLabel).toBe("colorMrt1Gpu2");
         expect((resolveColor1.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
 
-        // A single-target wrapper sharing attachment 2 (never enabled during an active pass) must still SKIP.
-        const singleWrapper2 = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "SingleFromMrt2");
-        singleWrapper2._samples = 4;
-        singleWrapper2.disableAutomaticMSAAResolve = true;
-        singleWrapper2.resolveMSAAColors = true;
-        singleWrapper2.resolveMSAADepth = false;
-        singleWrapper2.setTexture(color2.internalTexture, 0, false);
-
+        // Attachment 2 was never written during an active pass, so resolving it must still SKIP.
         submittedPasses.length = 0;
         fakeEngine.bindFramebuffer(singleWrapper2, 0, undefined, undefined, true, 0, 0);
         fakeEngine.resolveFramebuffer(singleWrapper2);
-
         expect(submittedPasses).toHaveLength(0);
+
+        // Positive case 2: starting an MRT pass with loadOp: Clear stamps ONLY the attachments cleared at pass start.
+        fakeEngine.updateWrappedWebGPUTexture(color0, color0Gpu2);
+        fakeEngine.updateWrappedWebGPUTexture(color1, color1Gpu3);
+
+        fakeEngine.bindFramebuffer(mrtWrapper);
+        fakeEngine._startRenderTargetRenderPass(mrtWrapper, true, { r: 0, g: 0, b: 0, a: 1 }, false, false);
+        fakeEngine.unBindFramebuffer(mrtWrapper);
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(singleWrapper0, 0, undefined, undefined, true, 0, 0);
+        fakeEngine.resolveFramebuffer(singleWrapper0);
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColor0 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColor0.resolveTarget as any).textureLabel).toBe("colorMrt0Gpu2");
+        expect((resolveColor0.resolveTarget as any).descriptor.baseArrayLayer).toBe(0);
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(singleWrapper1, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.resolveFramebuffer(singleWrapper1);
+        expect(submittedPasses).toHaveLength(0);
+
+        // Positive/negative case 3: scissored clear (_clearFullQuad) stamps enabled MRT attachments ONLY when clearing color.
+        fakeEngine.bindFramebuffer(mrtWrapper);
+        fakeEngine._startRenderTargetRenderPass(mrtWrapper, false, null, false, false);
+        fakeEngine.bindAttachments([1, 2, 0]);
+        fakeEngine.enableScissor(0, 0, 64, 64);
+        fakeEngine.clear(null, false, true, false);
+        fakeEngine.disableScissor();
+        fakeEngine.unBindFramebuffer(mrtWrapper);
+
+        expect((color1._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(1)).toBeNull();
+
+        fakeEngine.bindFramebuffer(mrtWrapper);
+        fakeEngine._startRenderTargetRenderPass(mrtWrapper, false, null, false, false);
+        fakeEngine.bindAttachments([1, 2, 0]);
+        fakeEngine.enableScissor(0, 0, 64, 64);
+        fakeEngine.clear({ r: 0, g: 0, b: 0, a: 1 }, true, false, false);
+        fakeEngine.disableScissor();
+        fakeEngine.unBindFramebuffer(mrtWrapper);
+
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(singleWrapper1, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.resolveFramebuffer(singleWrapper1);
+        expect(submittedPasses).toHaveLength(1);
+        const resolveColor1Cleared = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolveColor1Cleared.resolveTarget as any).textureLabel).toBe("colorMrt1Gpu3");
+        expect((resolveColor1Cleared.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
+    });
+
+    it("preserves MRT MSAA resolve eligibility across fast snapshot playback after wrapped destinations rotate", () => {
+        RegisterEnginesWebGPUExtensionsEngineMultiRender();
+        const { fakeEngine, submittedPasses } = createFakeEngine();
+        const createdMsaaTextures: ReturnType<typeof createFakeTexture>[] = [];
+        (fakeEngine as any)._textureHelper.createMSAATexture = vi.fn((gpuTexture: GPUTexture, format: GPUTextureFormat, samples: number) => {
+            const msaa = createFakeTexture(`${gpuTexture.label}_msaa_${createdMsaaTextures.length}`, format, 1, {
+                width: gpuTexture.width,
+                height: gpuTexture.height,
+                sampleCount: WebGPUTextureHelper.GetSample(samples),
+            });
+            createdMsaaTextures.push(msaa);
+            return msaa;
+        });
+        (fakeEngine as any)._textureHelper.releaseTexture = vi.fn();
+
+        const pipeline = { label: "snapshotMrtPipeline" };
+        const indexBuffer = { underlyingResource: { label: "snapshotIndexBuffer" }, is32Bits: true };
+        const recordedBundle = { label: "snapshotMrtBundle" } as unknown as GPURenderBundle;
+        const bundleEncoder = {
+            setPipeline: vi.fn(),
+            setIndexBuffer: vi.fn(),
+            setVertexBuffer: vi.fn(),
+            setBindGroup: vi.fn(),
+            drawIndexed: vi.fn(),
+            draw: vi.fn(),
+            finish: vi.fn(() => recordedBundle),
+        };
+        const fakeDevice = {
+            createRenderBundleEncoder: vi.fn(() => bundleEncoder),
+        } as unknown as GPUDevice;
+        const passEncoders: Array<{ executeBundles: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> }> = [];
+        (fakeEngine as any)._renderEncoder.beginRenderPass = vi.fn((descriptor: GPURenderPassDescriptor) => {
+            submittedPasses.push(descriptor);
+            const passEncoder = {
+                setViewport: vi.fn(),
+                setScissorRect: vi.fn(),
+                executeBundles: vi.fn(),
+                end: vi.fn(),
+            };
+            passEncoders.push(passEncoder);
+            return passEncoder;
+        });
+
+        const bundleList = new WebGPUBundleList(fakeDevice);
+        const snapshotRendering = new WebGPUSnapshotRendering(fakeEngine, Constants.SNAPSHOTRENDERING_FAST, bundleList);
+        Object.assign(fakeEngine as any, {
+            _compatibilityMode: true,
+            _colorWriteLocal: true,
+            _renderPassCommandRecorderProvider: null,
+            _renderPassCommandBatching: null,
+            _recordedDrawContext: null,
+            _currentEffect: { _pipelineContext: { uniformBuffer: null } },
+            _currentDrawContext: {
+                setVertexPulling: vi.fn(),
+                setIndirectData: vi.fn(),
+                isDirty: () => false,
+                _invalidateFastBundles: vi.fn(),
+                indirectDrawBuffer: null,
+                _enableIndirectDrawInCompatMode: false,
+                _externalIndirectDrawBuffer: null,
+                _externalIndirectDrawByteOffset: 0,
+            },
+            _currentMaterialContext: {
+                useVertexPulling: false,
+                updateId: 0,
+                isDirty: false,
+                forceBindGroupCreation: false,
+                hasFloatOrDepthTextures: false,
+                textureState: 0,
+            },
+            _currentVertexBuffers: {},
+            _currentOverrideVertexBuffers: null,
+            _currentIndexBuffer: indexBuffer,
+            _cacheRenderPipeline: {
+                ...(fakeEngine as any)._cacheRenderPipeline,
+                indexBuffer,
+                vertexBuffers: [],
+                colorFormats: ["rgba8unorm", "rgba8unorm", "rgba8unorm"],
+                setWriteMask: vi.fn(),
+                getRenderPipeline: vi.fn(() => pipeline),
+            },
+            _cacheBindGroups: { getBindGroups: () => [] },
+            applyStates: vi.fn(),
+            bindUniformBufferBase: vi.fn(),
+            _applyRenderPassChanges: vi.fn(),
+            _device: fakeDevice,
+            _bundleList: bundleList,
+            _snapshotRendering: snapshotRendering,
+            _enableGPUDebugMarkers: false,
+            _timestampIndex: 0,
+            _reportDrawCall: vi.fn(),
+            _endCurrentRenderPass: WebGPUEngine.prototype._endCurrentRenderPass,
+        });
+
+        const color0Gpu1 = createFakeTexture("snapColor0Gpu1", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color0Gpu2 = createFakeTexture("snapColor0Gpu2", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color1Gpu1 = createFakeTexture("snapColor1Gpu1", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color1Gpu2 = createFakeTexture("snapColor1Gpu2", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color2Gpu1 = createFakeTexture("snapColor2Gpu1", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+        const color2Gpu2 = createFakeTexture("snapColor2Gpu2", "rgba8unorm", 2, { width: 512, height: 512, sampleCount: 1 }) as unknown as GPUTexture;
+
+        const color0 = fakeEngine.wrapWebGPUTexture(color0Gpu1, false);
+        const color1 = fakeEngine.wrapWebGPUTexture(color1Gpu1, false);
+        const color2 = fakeEngine.wrapWebGPUTexture(color2Gpu1, false);
+        for (const tex of [color0, color1, color2]) {
+            tex.format = Constants.TEXTUREFORMAT_RGBA;
+            tex.type = Constants.TEXTURETYPE_UNSIGNED_BYTE;
+            tex.is2DArray = true;
+            tex.depth = 2;
+        }
+
+        const mrtWrapper = new WebGPURenderTargetWrapper(true, false, { width: 512, height: 512, layers: 2 }, fakeEngine, "MrtFastSnapshot");
+        mrtWrapper._samples = 4;
+        mrtWrapper.disableAutomaticMSAAResolve = true;
+        mrtWrapper.resolveMSAAColors = true;
+        mrtWrapper.resolveMSAADepth = false;
+        mrtWrapper._attachments = [1, 2, 3];
+        mrtWrapper._defaultAttachments = [1, 0, 0];
+        mrtWrapper.setTextures([color0, color1, color2]);
+        mrtWrapper.setLayerAndFaceIndices([0, 1, 0], [0, 0, 0]);
+
+        const createSingleWrapper = (label: string, tex: typeof color0) => {
+            const wrapper = new WebGPURenderTargetWrapper(false, false, { width: 512, height: 512, layers: 2 }, fakeEngine, label);
+            wrapper._samples = 4;
+            wrapper.disableAutomaticMSAAResolve = true;
+            wrapper.resolveMSAAColors = true;
+            wrapper.resolveMSAADepth = false;
+            wrapper.setTexture(tex, 0, false);
+            return wrapper;
+        };
+        const singleWrapper0 = createSingleWrapper("SnapSingle0", color0);
+        const singleWrapper1 = createSingleWrapper("SnapSingle1", color1);
+        const singleWrapper2 = createSingleWrapper("SnapSingle2", color2);
+
+        // Recording frame: attachment 1 starts disabled at pass start, is enabled mid-pass via bindAttachments(), and drawn to.
+        // Attachment 2 is only toggled without a color write (and drawn with colorWrite = false), so it must NOT become eligible.
+        fakeEngine.snapshotRenderingMode = Constants.SNAPSHOTRENDERING_FAST;
+        fakeEngine.snapshotRendering = true;
+        expect(snapshotRendering.record).toBe(true);
+
+        fakeEngine.bindFramebuffer(mrtWrapper);
+        fakeEngine.bindAttachments([1, 2, 0]);
+        fakeEngine.drawElementsType(0, 0, 3);
+        fakeEngine.bindAttachments([1, 0, 3]);
+        fakeEngine.setColorWrite(false);
+        fakeEngine.drawElementsType(0, 0, 3);
+        fakeEngine.setColorWrite(true);
+        fakeEngine.bindAttachments([1, 0, 0]);
+        fakeEngine.unBindFramebuffer(mrtWrapper);
+        snapshotRendering.endFrame();
+
+        expect(snapshotRendering.play).toBe(true);
+        expect(snapshotRendering.mode).toBe(Constants.SNAPSHOTRENDERING_FAST);
+
+        // Rotate wrapped destinations (e.g. XR compositor swapchain rotation), clearing prior MSAA rendered-destination stamps.
+        fakeEngine.updateWrappedWebGPUTexture(color0, color0Gpu2);
+        fakeEngine.updateWrappedWebGPUTexture(color1, color1Gpu2);
+        fakeEngine.updateWrappedWebGPUTexture(color2, color2Gpu2);
+        expect((color0._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(0)).toBeNull();
+        expect((color1._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(1)).toBeNull();
+        expect((color2._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(0)).toBeNull();
+
+        // Fast snapshot playback frame: bind/unbind MRT pass WITHOUT repeating bindAttachments() or draw calls.
+        passEncoders.length = 0;
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(mrtWrapper);
+        fakeEngine.unBindFramebuffer(mrtWrapper);
+        snapshotRendering.endFrame();
+
+        expect(submittedPasses).toHaveLength(1);
+        expect(passEncoders[0].executeBundles).toHaveBeenCalledExactlyOnceWith([recordedBundle]);
+
+        // Recorded written attachment mask must have stamped rotated destinations for attachments 0 & 1, leaving 2 unstamped.
+        expect((color0._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(0)).toBe(color0Gpu2);
+        expect((color1._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(1)).toBe(color1Gpu2);
+        expect((color2._hardwareTexture as WebGPUHardwareTexture)._getMSAARenderedDestination(0)).toBeNull();
+
+        // Explicit shared resolves on layer 0 work directly even while snapshot playback remains active (no bind pass started).
+        submittedPasses.length = 0;
+        fakeEngine.resolveFramebuffer(singleWrapper0);
+        expect(submittedPasses).toHaveLength(1);
+        const resolvedColor0 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolvedColor0.resolveTarget as any).textureLabel).toBe("snapColor0Gpu2");
+        expect((resolvedColor0.resolveTarget as any).descriptor.baseArrayLayer).toBe(0);
+
+        // Attachment 2 (never color-written during recording) must still SKIP.
+        submittedPasses.length = 0;
+        fakeEngine.resolveFramebuffer(singleWrapper2);
+        expect(submittedPasses).toHaveLength(0);
+
+        // Explicit shared resolve of attachment 1 (layer 1, enabled mid-pass during recording, rotated before playback) must SUCCEED
+        // without drawing through singleWrapper1.
+        fakeEngine.snapshotRendering = false;
+        submittedPasses.length = 0;
+        fakeEngine.bindFramebuffer(singleWrapper1, 0, undefined, undefined, true, 0, 1);
+        fakeEngine.resolveFramebuffer(singleWrapper1);
+
+        expect(submittedPasses).toHaveLength(1);
+        const resolvedColor1 = Array.from(submittedPasses[0].colorAttachments)[0]!;
+        expect((resolvedColor1.resolveTarget as any).textureLabel).toBe("snapColor1Gpu2");
+        expect((resolvedColor1.resolveTarget as any).descriptor.baseArrayLayer).toBe(1);
     });
 
     it("resolves a shared G2 color and depth slot when a wrapper that previously rendered G1 rebinds after another wrapper redraws G2, while skipping before redraw or without rebinding", () => {
