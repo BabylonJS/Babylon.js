@@ -1165,4 +1165,56 @@ describe("WebGPUDurationMeasure empty compute pass fallback", () => {
         expect(t.recordedPasses[2].dispatchWorkgroups).not.toHaveBeenCalled();
         expect(t.recordedPasses[3].dispatchWorkgroups).not.toHaveBeenCalled();
     });
+
+    it("reuses a single instance-owned onRawValues callback across stop() calls and omits it once fallback is active", async () => {
+        const t = setupComputeDevice();
+        t.getMappedRange
+            .mockReturnValueOnce(new BigUint64Array([1000n, 3500n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([4000n, 6500n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([5000n, 9200n]).buffer);
+        const spy = vi.spyOn(WebGPUQuerySet.prototype, "readTwoValuesAndSubtract");
+        try {
+            const m = measure(t);
+
+            for (const expected of [2500, 2500, null, 4200]) {
+                const e = t.makeEncoder();
+                m.start(e as any);
+                const pending = m.stop(e as any);
+                t.submitEncoders();
+                expect(await pending).toBe(expected);
+            }
+
+            expect(spy).toHaveBeenCalledTimes(4);
+            const callbacks = spy.mock.calls.map((call) => call[2]);
+            expect(typeof callbacks[0]).toBe("function");
+            expect(callbacks[1]).toBe(callbacks[0]);
+            expect(callbacks[2]).toBe(callbacks[0]);
+            expect(callbacks[3]).toBeUndefined();
+        } finally {
+            spy.mockRestore();
+        }
+    });
+
+    it("caches pipeline creation failure per device without leaking zero-pair state", async () => {
+        const t = setupComputeDevice();
+        t.createComputePipeline.mockImplementation(() => {
+            throw new Error("pipeline compile failed");
+        });
+        t.getMappedRange
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([1000n, 1000n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer);
+        const m = measure(t);
+
+        for (let i = 0; i < 3; i++) {
+            const e = t.makeEncoder();
+            m.start(e as any);
+            const pending = m.stop(e as any);
+            t.submitEncoders();
+            expect(await pending).toBe(0);
+        }
+
+        expect(t.createComputePipeline).toHaveBeenCalledTimes(1);
+    });
 });
