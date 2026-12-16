@@ -32,7 +32,7 @@ describe("glTF 2.1 node visibility", () => {
         const bytes = new Uint8Array(values.buffer);
         const data = {
             json: {
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion: "2.1" },
                 extensionsUsed: ["KHR_lights_punctual", "EXT_lights_area"],
                 extensions: { KHR_lights_punctual: { lights: [{ type: "point" }] }, EXT_lights_area: { lights: [{ type: "rect" }] } },
                 scene: 0,
@@ -89,10 +89,10 @@ describe("glTF 2.1 node visibility", () => {
         expect(light.isEnabled()).toBe(false);
     });
 
-    it("uses the core property ahead of the extension and keeps their pointers in sync", async () => {
+    it("uses the extension ahead of the core property", async () => {
         const data = {
             json: {
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion: "2.1" },
                 extensionsUsed: ["KHR_node_visibility"],
                 scene: 0,
                 scenes: [{ nodes: [0, 1] }],
@@ -100,15 +100,17 @@ describe("glTF 2.1 node visibility", () => {
             },
         };
         const container = await new GLTFFileLoader().loadAssetContainerAsync(scene, data, "");
-        expect(container.transformNodes.map((node) => node.isVisible)).toEqual([true, false]);
-        const converter = GetPathToObjectConverter(data.json as IGLTF);
-        const core = converter.convert("/nodes/0/visible");
-        const extension = converter.convert("/nodes/0/extensions/KHR_node_visibility/visible");
-        expect(core.info.get(core.object)).toBe(true);
-        expect(extension.info.get(extension.object)).toBe(true);
-        extension.info.set!(false, extension.object);
-        expect(core.info.get(core.object)).toBe(false);
-        expect(container.transformNodes[0].isVisible).toBe(false);
+        expect(container.transformNodes.map((node) => node.isVisible)).toEqual([false, false]);
+        const extension = GetPathToObjectConverter(data.json as IGLTF).convert("/nodes/0/extensions/KHR_node_visibility/visible");
+        extension.info.set!(true, extension.object);
+        expect(container.transformNodes[0].isVisible).toBe(true);
+    });
+
+    it.each(["2.0", undefined])("ignores the core property at minimum version %s", async (minVersion) => {
+        const json = { asset: { version: "2.1", minVersion }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ visible: false }] };
+        const container = await new GLTFFileLoader().loadAssetContainerAsync(scene, { json }, "");
+        expect(container.transformNodes[0].isVisible).toBe(true);
+        expect(() => GetPathToObjectConverter(json as IGLTF).convert("/nodes/0/visible")).toThrow(/minimum version/);
     });
 
     it("ignores a disabled visibility extension", async () => {
@@ -133,7 +135,7 @@ describe("glTF 2.1 node visibility", () => {
         new Float32Array(bytes.buffer, 48, 12).set([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
         const data = {
             json: {
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion: "2.1" },
                 scene: 0,
                 scenes: [{ nodes: [0, 2] }],
                 nodes: [{ name: "parent", visible: false, children: [1] }, { name: "skinned", mesh: 0, skin: 0 }, { name: "joint" }],
@@ -166,7 +168,7 @@ describe("glTF 2.1 node visibility", () => {
         const bytes = new Uint8Array(values.buffer);
         const data = {
             json: {
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion: "2.1" },
                 scene: 0,
                 scenes: [{ nodes: [0] }],
                 nodes: [
@@ -211,7 +213,7 @@ describe("glTF 2.1 node visibility", () => {
         const profile = btoa(["IESNA:LM-63-2002", "TILT=NONE", "1 1000 1 2 2 1 1 1 1 1", "1 1 1", "0 180", "0 360", "1 1", "1 1"].join("\n"));
         const data = {
             json: {
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion: "2.1" },
                 extensionsUsed: ["EXT_lights_ies"],
                 extensions: { EXT_lights_ies: { lights: [{ uri: `data:application/octet-stream;base64,${profile}` }] } },
                 scene: 0,
@@ -231,7 +233,7 @@ describe("glTF 2.1 node visibility", () => {
         const bytes = new Uint8Array(values.buffer);
         const data = {
             json: {
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion: "2.1" },
                 scene: 0,
                 scenes: [{ nodes: [0] }],
                 nodes: [
@@ -263,21 +265,23 @@ describe("glTF 2.1 node visibility", () => {
         expect(child.isVisible).toBe(true);
     });
 
-    it.each(["core", "extension"])("animates %s visibility through the glTF hierarchy", async (form) => {
+    it.each(["core", "core pointer", "extension", "overridden core"])("handles %s visibility animation through the glTF hierarchy", async (form) => {
         const bytes = new Uint8Array(64);
         new Float32Array(bytes.buffer, 0, 9).set([0, 0, 0, 1, 0, 0, 0, 1, 0]);
         new Float32Array(bytes.buffer, 36, 3).set([0, 1, 2]);
         bytes.set([1, 0, 2], 48);
-        const pointer = form === "core" ? "/nodes/0/visible" : "/nodes/0/extensions/KHR_node_visibility/visible";
+        const usesExtension = form === "extension" || form === "overridden core";
+        const usesPointer = form === "extension" || form === "core pointer";
+        const pointer = usesExtension ? "/nodes/0/extensions/KHR_node_visibility/visible" : "/nodes/0/visible";
         const data = {
             json: {
-                asset: { version: form === "core" ? "2.1" : "2.0" },
-                extensionsUsed: ["KHR_animation_pointer", "KHR_lights_punctual", ...(form === "extension" ? ["KHR_node_visibility"] : [])],
+                asset: form === "extension" ? { version: "2.0" } : { version: "2.1", minVersion: "2.1" },
+                extensionsUsed: ["KHR_lights_punctual", ...(usesPointer ? ["KHR_animation_pointer"] : []), ...(usesExtension ? ["KHR_node_visibility"] : [])],
                 extensions: { KHR_lights_punctual: { lights: [{ type: "point" }] } },
                 scene: 0,
                 scenes: [{ nodes: [0] }],
                 nodes: [
-                    { name: "parent", children: [1, 2], ...(form === "extension" ? { extensions: { KHR_node_visibility: { visible: true } } } : {}) },
+                    { name: "parent", children: [1, 2], ...(usesExtension ? { extensions: { KHR_node_visibility: { visible: true } } } : {}) },
                     { name: "mesh", mesh: 0 },
                     { extensions: { KHR_lights_punctual: { light: 0 } } },
                 ],
@@ -296,7 +300,7 @@ describe("glTF 2.1 node visibility", () => {
                 animations: [
                     {
                         samplers: [{ input: 1, output: 2, interpolation: "STEP" }],
-                        channels: [{ sampler: 0, target: { path: "pointer", extensions: { KHR_animation_pointer: { pointer } } } }],
+                        channels: [{ sampler: 0, target: usesPointer ? { path: "pointer", extensions: { KHR_animation_pointer: { pointer } } } : { node: 0, path: "visible" } }],
                     },
                 ],
             },
@@ -308,6 +312,11 @@ describe("glTF 2.1 node visibility", () => {
         const light = container.lights[0];
         const group = container.animationGroups[0];
         const path = GetPathToObjectConverter(data.json as IGLTF).convert(pointer);
+        if (form === "overridden core") {
+            expect(group?.targetedAnimations ?? []).toHaveLength(0);
+            expect(mesh.isVisible).toBe(true);
+            return;
+        }
         group.play();
         group.goToFrame(60);
         expect(path.info.get(path.object)).toBe(false);

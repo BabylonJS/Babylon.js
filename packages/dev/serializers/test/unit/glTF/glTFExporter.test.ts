@@ -434,12 +434,12 @@ describe("glTF exporter", () => {
                 nodeVisibility: GetGLTFNodeVisibility,
                 nodeVisibilityAnimationTarget: (target) => GetGLTFVisibilityAnimationTarget(target),
             });
-            expect(gltf.extensionsRequired).toContain("KHR_animation_pointer");
+            expect(gltf.extensionsRequired ?? []).not.toContain("KHR_animation_pointer");
             const channel = gltf.animations![0].channels[0];
             const sampler = gltf.animations![0].samplers[channel.sampler];
             expect(sampler.interpolation).toBe("STEP");
             expect(gltf.accessors[sampler.output].componentType).toBe(5121);
-            expect(channel.target.extensions?.KHR_animation_pointer).toEqual({ pointer: `/nodes/${gltf.nodes.findIndex((node) => node.name === "parent")}/visible` });
+            expect(channel.target).toEqual({ node: gltf.nodes.findIndex((node) => node.name === "parent"), path: "visible" });
             expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([1, 0, 1]);
             gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
             const imported = CreateTestScene();
@@ -569,6 +569,7 @@ describe("glTF exporter", () => {
             });
             if (preserveUniqueId) {
                 expect(GetGLTFValueByUniqueId(gltf, "skinnedNode")).toEqual(expect.objectContaining({ name: "skinned" }));
+                expect(gltf.skins?.[0].skeleton).toBe(gltf.nodes.findIndex((entry) => entry.name === "parent"));
             }
             if (jointLocation === "sibling" && rightHanded && !multiple) {
                 const boundsOnly = await ExportGltfAsync(testScene.scene, {

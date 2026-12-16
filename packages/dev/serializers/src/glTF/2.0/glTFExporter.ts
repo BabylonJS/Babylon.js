@@ -1163,6 +1163,17 @@ export class GLTFExporter {
     }
 
     private _exportAndAssignSkeletons(leftHandNodes: Set<Node>): void {
+        const nodeParents = new Map<number, number>();
+        const nodeIndices = new Map<INode, number>();
+        if (this._options.gltfVersion === "2.1" && this._nodesSkinMap.size) {
+            for (const [index, node] of this._nodes.entries()) {
+                nodeIndices.set(node, index);
+                for (const child of node.children ?? []) {
+                    nodeParents.set(child, index);
+                }
+            }
+        }
+
         for (const skeleton of this._babylonScene.skeletons) {
             if (skeleton.bones.length <= 0) {
                 continue;
@@ -1212,6 +1223,23 @@ export class GLTFExporter {
 
             // Only export the skin if it has at least one joint and is used by a mesh.
             if (skin.joints.length > 0 && skinnedNodes !== undefined) {
+                if (nodeIndices.size) {
+                    const jointAncestors = [...skin.joints.slice(1), ...skinnedNodes.map((node) => nodeParents.get(nodeIndices.get(node)!))];
+                    let root: number | undefined = skin.joints[0];
+                    for (const index of jointAncestors) {
+                        const ancestors = new Set<number>();
+                        for (let ancestor = index; ancestor !== undefined; ancestor = nodeParents.get(ancestor)) {
+                            ancestors.add(ancestor);
+                        }
+                        while (root !== undefined && !ancestors.has(root)) {
+                            root = nodeParents.get(root);
+                        }
+                        if (root === undefined) {
+                            break;
+                        }
+                    }
+                    skin.skeleton = root;
+                }
                 const inverseBindMatricesData = new Float32Array(inverseBindMatrices.length * 16); // Always a 4 x 4 matrix of 32 bit float
                 inverseBindMatrices.forEach((mat: Matrix, index: number) => {
                     inverseBindMatricesData.set(mat.m, index * 16);
@@ -1336,14 +1364,6 @@ export class GLTFExporter {
                 this._options.nodeVisibilityAnimationTarget,
                 (nodeIndex) => {
                     this._nodes[nodeIndex].visible ??= true;
-                    const used = (this._glTF.extensionsUsed ??= []);
-                    const required = (this._glTF.extensionsRequired ??= []);
-                    if (!used.includes("KHR_animation_pointer")) {
-                        used.push("KHR_animation_pointer");
-                    }
-                    if (!required.includes("KHR_animation_pointer")) {
-                        required.push("KHR_animation_pointer");
-                    }
                 }
             );
         }

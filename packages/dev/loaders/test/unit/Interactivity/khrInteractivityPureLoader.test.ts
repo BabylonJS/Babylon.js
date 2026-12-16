@@ -263,6 +263,7 @@ describe("KHR_interactivity minimal public loader imports", () => {
         const log = vi.spyOn(Logger, "Log");
         await AppendSceneAsync(
             asset(scalarInterpolation("/materials/0/emissiveStrength", 4), ["KHR_interactivity"], {
+                asset: { version: "2.1", minVersion: "2.1" },
                 scenes: [{ nodes: [] }],
                 materials: [{ name: "target material", emissiveStrength: 2 }],
             }),
@@ -284,6 +285,7 @@ describe("KHR_interactivity minimal public loader imports", () => {
         const log = vi.spyOn(Logger, "Log");
         await AppendSceneAsync(
             asset(pointerWrite("/materials/0/emissiveStrength", 4), ["KHR_interactivity"], {
+                asset: { version: "2.1", minVersion: "2.1" },
                 scenes: [{ nodes: [] }],
                 materials: [{ name: "target material" }],
             }),
@@ -324,7 +326,7 @@ describe("KHR_interactivity minimal public loader imports", () => {
         await AppendSceneAsync(
             asset(graph, ["KHR_interactivity"], {
                 ...materialContents([4]),
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion: "2.1" },
                 nodes: [
                     { name: "parent", children: [1] },
                     { name: "child", mesh: 0 },

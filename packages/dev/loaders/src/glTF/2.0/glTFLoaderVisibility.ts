@@ -29,10 +29,11 @@ export function RegisterGLTFVisibilityAnimationTarget(target: object, node: INod
 }
 
 /** @internal */
-export function InitializeNodeVisibility(nodes: INode[], extensionEnabled: boolean): void {
+export function InitializeNodeVisibility(nodes: INode[], useCoreVisibility: boolean, extensionEnabled: boolean): void {
     for (const node of nodes) {
+        const extension = extensionEnabled ? node.extensions?.KHR_node_visibility : undefined;
         node._visibility = {
-            local: node.visible ?? (extensionEnabled ? node.extensions?.KHR_node_visibility?.visible : undefined) ?? true,
+            local: (extension ? extension.visible : useCoreVisibility ? node.visible : undefined) ?? true,
             effective: true,
             children: [],
             hiddenNodes: new Map(),

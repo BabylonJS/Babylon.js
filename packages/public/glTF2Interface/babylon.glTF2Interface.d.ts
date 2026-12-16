@@ -115,6 +115,10 @@ declare namespace BABYLON.GLTF2 {
          */
         WEIGHTS = "weights",
         /**
+         * Visibility
+         */
+        VISIBLE = "visible",
+        /**
          * Pointer
          */
         POINTER = "pointer",

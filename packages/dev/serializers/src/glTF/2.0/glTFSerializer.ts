@@ -143,7 +143,7 @@ export interface IExportOptions {
     /**
      * Maps a visibility animation target to its authored node. Requires nodeVisibility.
      * `GetGLTFVisibilityAnimationTarget` from the loaders package identifies loaded targets.
-     * Only step-interpolated numeric animations are supported.
+     * Only step-interpolated numeric animations are supported, and are exported as core `visible` channels.
      * @param target targeted animation target
      * @param animation targeted animation
      * @returns the authored node, or undefined for other animations

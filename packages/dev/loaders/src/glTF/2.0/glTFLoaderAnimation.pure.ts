@@ -5,6 +5,7 @@ import { Quaternion, Vector3 } from "core/Maths/math.vector.pure";
 import { type INode, GetNodeTransform } from "./glTFLoaderInterfaces";
 import { type IAnimatable } from "core/Animations/animatable.interface";
 import { SetInterpolationForKey } from "./Extensions/objectModelMapping";
+import { RegisterGLTFVisibilityAnimationTarget, SetNodeVisibility } from "./glTFLoaderVisibility";
 
 /** @internal */
 export type GetValueFn = (target: any, source: Float32Array, offset: number, scale: number) => any;
@@ -96,6 +97,35 @@ export class WeightAnimationPropertyInfo extends AnimationPropertyInfo {
     }
 }
 
+/** @internal */
+export class NodeVisibilityAnimationPropertyInfo extends AnimationPropertyInfo {
+    public constructor() {
+        super(
+            Animation.ANIMATIONTYPE_FLOAT,
+            "value",
+            (_target, source, offset) => source[offset],
+            () => 1
+        );
+    }
+
+    public buildAnimations(target: INode, name: string, fps: number, keys: any[]) {
+        const visibility = {
+            animations: null,
+            get value(): number {
+                if (!target._visibility) {
+                    throw new Error("Node visibility has not been initialized.");
+                }
+                return target._visibility.local ? 1 : 0;
+            },
+            set value(value: number) {
+                SetNodeVisibility(target, value !== 0);
+            },
+        };
+        RegisterGLTFVisibilityAnimationTarget(visibility, target);
+        return [{ babylonAnimatable: visibility, babylonAnimation: this._buildAnimation(name, fps, keys) }];
+    }
+}
+
 let _Registered = false;
 
 /**
@@ -111,4 +141,5 @@ export function RegisterGLTFLoaderAnimation(): void {
     SetInterpolationForKey("/nodes/{}/rotation", [new TransformNodeAnimationPropertyInfo(Animation.ANIMATIONTYPE_QUATERNION, "rotationQuaternion", getQuaternion, () => 4)]);
     SetInterpolationForKey("/nodes/{}/scale", [new TransformNodeAnimationPropertyInfo(Animation.ANIMATIONTYPE_VECTOR3, "scaling", getVector3, () => 3)]);
     SetInterpolationForKey("/nodes/{}/weights", [new WeightAnimationPropertyInfo(Animation.ANIMATIONTYPE_FLOAT, "influence", getWeights, (target) => target._numMorphTargets!)]);
+    SetInterpolationForKey("/nodes/{}/visible", [new NodeVisibilityAnimationPropertyInfo()]);
 }

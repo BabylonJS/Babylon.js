@@ -1482,6 +1482,12 @@ export class GLTFFileLoader extends GLTFLoaderOptions implements IDisposable, IS
         return { json, bin, chunks, containerVersion: 3 };
     }
 
+    /** @internal */
+    public static _HasGLTF21CoreFeatures(asset: { minVersion?: string }): boolean {
+        const minVersion = asset.minVersion === undefined ? null : GLTFFileLoader._parseVersion(asset.minVersion);
+        return minVersion !== null && GLTFFileLoader._compareVersion(minVersion, { major: 2, minor: 1 }) >= 0;
+    }
+
     private static _parseVersion(version: string): Nullable<{ major: number; minor: number }> {
         if (version === "1.0" || version === "1.0.1") {
             return {

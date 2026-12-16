@@ -880,18 +880,10 @@ export class GLTFLoader implements IGLTFLoader {
                         this._completePromises.push(adapter.finalizeAsync(this));
                     }
 
-                    const version = this._gltf.asset.version.split(".").map(Number);
-                    const visibilityExtensionEnabled = this._extensions.some((extension) => extension.name === "KHR_node_visibility" && extension.enabled);
-                    if (
-                        this._gltf.nodes &&
-                        (this._isExternalAsset ||
-                            this._externalAssets.size > 0 ||
-                            visibilityExtensionEnabled ||
-                            version[0] > 2 ||
-                            (version[0] === 2 && version[1] >= 1) ||
-                            this._gltf.nodes.some((node) => node.visible !== undefined))
-                    ) {
-                        InitializeNodeVisibility(this._gltf.nodes, visibilityExtensionEnabled);
+                    const useCoreVisibility = GLTFFileLoader._HasGLTF21CoreFeatures(this._gltf.asset);
+                    const visibilityExtensionEnabled = this._isVisibilityExtensionEnabled();
+                    if (this._gltf.nodes && (this._isExternalAsset || this._externalAssets.size > 0 || visibilityExtensionEnabled || useCoreVisibility)) {
+                        InitializeNodeVisibility(this._gltf.nodes, useCoreVisibility, visibilityExtensionEnabled);
                         for (const [node, asset] of this._externalAssets) {
                             LinkNodeVisibility(node, asset.roots);
                         }
@@ -2244,6 +2236,27 @@ export class GLTFLoader implements IGLTFLoader {
                     properties = GetMappingForKey("/nodes/{}/weights")?.interpolation!;
                     break;
                 }
+                case AnimationChannelTargetPath.VISIBLE: {
+                    if (!GLTFFileLoader._HasGLTF21CoreFeatures(this._gltf.asset)) {
+                        Logger.Warn(`${context}/target/path: Visibility animation requires glTF minimum version 2.1`);
+                        return;
+                    }
+                    if (this._isVisibilityExtensionEnabled() && targetNode.extensions?.KHR_node_visibility) {
+                        return;
+                    }
+                    const sampler = ArrayItem.Get(`${context}/sampler`, animation.samplers, channel.sampler);
+                    const output = ArrayItem.Get(`${context}/sampler/output`, this._gltf.accessors, sampler.output);
+                    if (
+                        sampler.interpolation !== AnimationSamplerInterpolation.STEP ||
+                        output.type !== AccessorType.SCALAR ||
+                        output.componentType !== AccessorComponentType.UNSIGNED_BYTE ||
+                        output.normalized
+                    ) {
+                        throw new Error(`${context}: Visibility animation requires STEP interpolation and an unsigned byte scalar output`);
+                    }
+                    properties = GetMappingForKey("/nodes/{}/visible")?.interpolation!;
+                    break;
+                }
                 default: {
                     throw new Error(`${context}/target/path: Invalid value (${channel.target.path})`);
                 }
@@ -2260,6 +2273,10 @@ export class GLTFLoader implements IGLTFLoader {
 
             return this._loadAnimationChannelFromTargetInfoAsync(context, animationContext, animation, channel, targetInfo, onLoad);
         });
+    }
+
+    private _isVisibilityExtensionEnabled(): boolean {
+        return this._extensions.some((extension) => extension.name === "KHR_node_visibility" && extension.enabled);
     }
 
     /**
@@ -2515,13 +2532,11 @@ export class GLTFLoader implements IGLTFLoader {
                     this.loadBufferViewAsync(`/bufferViews/${indicesBufferView.index}`, indicesBufferView),
                     this.loadBufferViewAsync(`/bufferViews/${valuesBufferView.index}`, valuesBufferView),
                 ]).then(([indicesData, valuesData]) => {
-                    const indices = GLTFLoader._GetTypedArray(
-                        `${context}/sparse/indices`,
-                        sparse.indices.componentType,
-                        indicesData,
-                        sparse.indices.byteOffset,
-                        sparse.count
-                    ) as IndicesArray;
+                    const indicesContext = `${context}/sparse/indices`;
+                    const indices =
+                        sparse.indices.componentType === AccessorComponentType.UNSIGNED_INT64
+                            ? new DataView(indicesData.buffer, indicesData.byteOffset, indicesData.byteLength)
+                            : (GLTFLoader._GetTypedArray(indicesContext, sparse.indices.componentType, indicesData, sparse.indices.byteOffset, sparse.count) as IndicesArray);
 
                     const sparseLength = numComponents * sparse.count;
                     let values: TypedArray;
@@ -2537,8 +2552,21 @@ export class GLTFLoader implements IGLTFLoader {
                     }
 
                     let valuesIndex = 0;
-                    for (let indicesIndex = 0; indicesIndex < indices.length; indicesIndex++) {
-                        let dataIndex = indices[indicesIndex] * numComponents;
+                    for (let indicesIndex = 0; indicesIndex < sparse.count; indicesIndex++) {
+                        let index: number;
+                        if (indices instanceof DataView) {
+                            const offset = (sparse.indices.byteOffset ?? 0) + indicesIndex * 8;
+                            if (offset < 0 || offset + 8 > indices.byteLength) {
+                                throw new Error(`${indicesContext}: 64-bit index exceeds the buffer view`);
+                            }
+                            index = indices.getUint32(offset, true) + indices.getUint32(offset + 4, true) * 0x100000000;
+                            if (!Number.isSafeInteger(index) || index >= accessor.count) {
+                                throw new Error(`${indicesContext}: 64-bit index is out of range`);
+                            }
+                        } else {
+                            index = indices[indicesIndex];
+                        }
+                        let dataIndex = index * numComponents;
                         for (let componentIndex = 0; componentIndex < numComponents; componentIndex++) {
                             typedArray[dataIndex++] = values[valuesIndex++];
                         }
@@ -2867,7 +2895,7 @@ export class GLTFLoader implements IGLTFLoader {
 
         // Set emission color using adapter
         adapter.emissionColor = material.emissiveFactor ? Color3.FromArray(material.emissiveFactor) : new Color3(0, 0, 0);
-        if (material.emissiveStrength !== undefined) {
+        if (material.emissiveStrength !== undefined && GLTFFileLoader._HasGLTF21CoreFeatures(this._gltf.asset)) {
             adapter.emissionLuminance = material.emissiveStrength;
         }
 
@@ -3035,7 +3063,7 @@ export class GLTFLoader implements IGLTFLoader {
 
         const sampler = texture.sampler == undefined ? GLTFLoader.DefaultSampler : ArrayItem.Get(`${context}/sampler`, this._gltf.samplers, texture.sampler);
         const image = ArrayItem.Get(`${context}/source`, this._gltf.images, texture.source);
-        const promise = this._createTextureAsync(context, sampler, image, trackAndAssign, undefined, !texture._textureInfo.nonColorData, texture);
+        const promise = this._createTextureAsync(context, sampler, image, trackAndAssign, undefined, !texture._textureInfo.nonColorData, texture, true);
 
         this.logClose();
 
@@ -3076,7 +3104,8 @@ export class GLTFLoader implements IGLTFLoader {
         assign: (babylonTexture: BaseTexture) => void = () => {},
         textureLoaderOptions?: unknown,
         useSRGBBuffer?: boolean,
-        sourceTexture?: ITexture
+        sourceTexture?: ITexture,
+        coreSource = false
     ): Promise<BaseTexture> {
         const samplerData = this._loadSampler(`/samplers/${sampler.index}`, sampler);
 
@@ -3084,7 +3113,13 @@ export class GLTFLoader implements IGLTFLoader {
 
         const deferred = new Deferred<void>();
         const alias = image.uri && !image.uri.startsWith("data:") ? this._uriAliases.get(image.uri) : undefined;
-        const aliasedFile = alias?.loader._resolveFileReference(alias.file).file;
+        const aliasedSource = alias?.loader._resolveFileReference(alias.file);
+        const aliasedMimeType = aliasedSource?.file.mimeType;
+        const mimeType = aliasedMimeType ?? image.mimeType ?? GetMimeType(image.uri ?? "");
+        const imageAsset = aliasedSource && aliasedMimeType ? aliasedSource.loader._gltf.asset : this._gltf.asset;
+        if (coreSource && mimeType === "image/webp" && !GLTFFileLoader._HasGLTF21CoreFeatures(imageAsset)) {
+            throw new Error(`${context}/source: A core WebP texture requires glTF minimum version 2.1 or EXT_texture_webp`);
+        }
         const textureCreationOptions: ITextureCreationOptions = {
             noMipmap: samplerData.noMipMaps,
             invertY: false,
@@ -3099,7 +3134,7 @@ export class GLTFLoader implements IGLTFLoader {
                     deferred.reject(new Error(`${context}: ${exception && exception.message ? exception.message : message || "Failed to load texture"}`));
                 }
             },
-            mimeType: aliasedFile?.mimeType ?? image.mimeType ?? GetMimeType(image.uri ?? ""),
+            mimeType,
             loaderOptions: textureLoaderOptions,
             useSRGBBuffer: !!useSRGBBuffer && this._parent.useSRGBBuffers,
         };

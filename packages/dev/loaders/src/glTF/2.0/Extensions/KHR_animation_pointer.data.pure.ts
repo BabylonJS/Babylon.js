@@ -3,13 +3,12 @@
 /** This file must only contain pure code and pure imports */
 
 import { Animation } from "core/Animations/animation.pure";
-import { type ICamera, type IEXTLightsArea_Light, type IKHRLightsPunctual_Light, type IMaterial, type INode } from "../glTFLoaderInterfaces";
+import { type ICamera, type IEXTLightsArea_Light, type IKHRLightsPunctual_Light, type IMaterial } from "../glTFLoaderInterfaces";
 import { type IAnimatable } from "core/Animations/animatable.interface";
-import { AnimationPropertyInfo, RegisterGLTFLoaderAnimation } from "../glTFLoaderAnimation.pure";
+import { AnimationPropertyInfo, NodeVisibilityAnimationPropertyInfo, RegisterGLTFLoaderAnimation } from "../glTFLoaderAnimation.pure";
 import { Color3 } from "core/Maths/math.color.pure";
 import { _GetEmissiveStrengthTarget, SetInterpolationForKey } from "./objectModelMapping";
 import { _GetAreaLightDimensions } from "./gltfAreaLightDimensions";
-import { RegisterGLTFVisibilityAnimationTarget, SetNodeVisibility } from "../glTFLoaderVisibility";
 
 function getColor3(_target: any, source: Float32Array, offset: number, scale: number): Color3 {
     return Color3.FromArray(source, offset).scale(scale);
@@ -99,25 +98,6 @@ class AreaLightDimensionsAnimationPropertyInfo extends AnimationPropertyInfo {
             throw new Error("Area light must be loaded before animating its dimensions.");
         }
         return [{ babylonAnimatable: dimensions, babylonAnimation: this._buildAnimation(name, fps, keys) }];
-    }
-}
-
-class NodeVisibilityAnimationPropertyInfo extends AnimationPropertyInfo {
-    public buildAnimations(target: INode, name: string, fps: number, keys: any[]) {
-        const visibility = {
-            animations: null,
-            get value(): number {
-                if (!target._visibility) {
-                    throw new Error("Node visibility has not been initialized.");
-                }
-                return target._visibility.local ? 1 : 0;
-            },
-            set value(value: number) {
-                SetNodeVisibility(target, value !== 0);
-            },
-        };
-        RegisterGLTFVisibilityAnimationTarget(visibility, target);
-        return [{ babylonAnimatable: visibility, babylonAnimation: this._buildAnimation(name, fps, keys) }];
     }
 }
 
@@ -422,7 +402,5 @@ export function _RegisterKHRAnimationPointerData(): void {
     SetInterpolationForKey("/nodes/{}/extensions/EXT_lights_ies/color", [new LightAnimationPropertyInfo(Animation.ANIMATIONTYPE_COLOR3, "diffuse", getColor3, () => 3)]);
     SetInterpolationForKey("/nodes/{}/extensions/EXT_lights_ies/multiplier", [new LightAnimationPropertyInfo(Animation.ANIMATIONTYPE_FLOAT, "intensity", getFloat, () => 1)]);
 
-    const visibilityAnimation = [new NodeVisibilityAnimationPropertyInfo(Animation.ANIMATIONTYPE_FLOAT, "value", getFloat, () => 1)];
-    SetInterpolationForKey("/nodes/{}/visible", visibilityAnimation);
-    SetInterpolationForKey("/nodes/{}/extensions/KHR_node_visibility/visible", visibilityAnimation);
+    SetInterpolationForKey("/nodes/{}/extensions/KHR_node_visibility/visible", [new NodeVisibilityAnimationPropertyInfo()]);
 }

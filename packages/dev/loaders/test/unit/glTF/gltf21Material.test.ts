@@ -26,12 +26,12 @@ describe("glTF 2.1 emissive strength", () => {
         engine.dispose();
     });
 
-    async function loadStrength(version: string, coreStrength?: number, extensionStrength?: number, useOpenPBR = false): Promise<number> {
+    async function loadStrength(minVersion: string | undefined, coreStrength?: number, extensionStrength?: number, useOpenPBR = false): Promise<number> {
         const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
         const bytes = new Uint8Array(positions.buffer);
         const data = {
             json: {
-                asset: { version },
+                asset: { version: "2.1", minVersion },
                 extensionsUsed: extensionStrength === undefined ? [] : ["KHR_materials_emissive_strength"],
                 scene: 0,
                 scenes: [{ nodes: [0] }],
@@ -72,22 +72,23 @@ describe("glTF 2.1 emissive strength", () => {
         expect(await loadStrength("2.1", undefined)).toBe(1);
     });
 
-    it("prefers the core property when both forms are present", async () => {
-        expect(await loadStrength("2.1", 4, 2)).toBe(4);
-        expect(await loadStrength("2.1", 0, 2)).toBe(0);
+    it("prefers the extension when both forms are present", async () => {
+        expect(await loadStrength("2.1", 4, 2)).toBe(2);
+        expect(await loadStrength("2.1", 4, 0)).toBe(0);
     });
 
     it("uses the extension when the core property is absent", async () => {
         expect(await loadStrength("2.1", undefined, 2)).toBe(2);
     });
 
-    it("preserves the extension behavior for glTF 2.0", async () => {
-        expect(await loadStrength("2.0", undefined, 2)).toBe(2);
+    it.each(["2.0", undefined])("ignores the core property at minimum version %s", async (minVersion) => {
+        expect(await loadStrength(minVersion, 4)).toBe(1);
+        expect(await loadStrength(minVersion, 4, 2)).toBe(2);
     });
 
     it("loads core and extension values with OpenPBR", async () => {
-        expect(await loadStrength("2.1", 4, 2, true)).toBe(4);
-        expect(await loadStrength("2.1", 0, 2, true)).toBe(0);
+        expect(await loadStrength("2.1", 4, undefined, true)).toBe(4);
+        expect(await loadStrength("2.1", 4, 0, true)).toBe(0);
         expect(await loadStrength("2.1", undefined, 2, true)).toBe(2);
     });
 
@@ -95,7 +96,7 @@ describe("glTF 2.1 emissive strength", () => {
         const pbr = new PBRMaterial("pbr", scene);
         const openPBR = new OpenPBRMaterial("openPBR", scene);
         const gltf: IGLTF = {
-            asset: { version: "2.1" },
+            asset: { version: "2.1", minVersion: "2.1" },
             materials: [
                 {
                     index: 0,
@@ -140,7 +141,7 @@ describe("glTF 2.1 emissive strength", () => {
             scene,
             {
                 json: {
-                    asset: { version: "2.1" },
+                    asset: { version: "2.1", minVersion: "2.1" },
                     extensionsUsed: ["KHR_animation_pointer"],
                     scene: 0,
                     scenes: [{ nodes: [0] }],

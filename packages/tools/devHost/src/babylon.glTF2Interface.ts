@@ -106,6 +106,10 @@ export const enum AnimationChannelTargetPath {
      */
     WEIGHTS = "weights",
     /**
+     * Visibility
+     */
+    VISIBLE = "visible",
+    /**
      * Pointer
      */
     POINTER = "pointer",

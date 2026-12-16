@@ -22,7 +22,7 @@ export const AccessorComponentType = {
     UNSIGNED_INT64: 5135,
 };
 export const AccessorType = { SCALAR: "SCALAR", VEC2: "VEC2", VEC3: "VEC3", VEC4: "VEC4", MAT2: "MAT2", MAT3: "MAT3", MAT4: "MAT4" };
-export const AnimationChannelTargetPath = { TRANSLATION: "translation", ROTATION: "rotation", SCALE: "scale", WEIGHTS: "weights", POINTER: "pointer" };
+export const AnimationChannelTargetPath = { TRANSLATION: "translation", ROTATION: "rotation", SCALE: "scale", WEIGHTS: "weights", VISIBLE: "visible", POINTER: "pointer" };
 export const AnimationSamplerInterpolation = { LINEAR: "LINEAR", STEP: "STEP", CUBICSPLINE: "CUBICSPLINE" };
 export const CameraType = { PERSPECTIVE: "perspective", ORTHOGRAPHIC: "orthographic" };
 export const MaterialAlphaMode = { OPAQUE: "OPAQUE", MASK: "MASK", BLEND: "BLEND" };

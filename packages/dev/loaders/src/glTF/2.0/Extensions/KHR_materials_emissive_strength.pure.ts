@@ -49,20 +49,11 @@ export class KHR_materials_emissive_strength implements IGLTFLoaderExtension {
      */
     // eslint-disable-next-line no-restricted-syntax
     public loadMaterialPropertiesAsync(context: string, material: IMaterial, babylonMaterial: Material): Nullable<Promise<void>> {
-        return GLTFLoader.LoadExtensionAsync<IKHRMaterialsEmissiveStrength>(context, material, this.name, async (extensionContext, extension) => {
+        return GLTFLoader.LoadExtensionAsync<IKHRMaterialsEmissiveStrength>(context, material, this.name, async (_extensionContext, extension) => {
             await this._loader.loadMaterialPropertiesAsync(context, material, babylonMaterial);
-            if (material.emissiveStrength === undefined) {
-                this._loadEmissiveProperties(extensionContext, extension, babylonMaterial);
-            }
-            return await Promise.resolve();
-        });
-    }
-
-    private _loadEmissiveProperties(context: string, properties: IKHRMaterialsEmissiveStrength, babylonMaterial: Material): void {
-        if (properties.emissiveStrength !== undefined) {
             const adapter = this._loader._getOrCreateMaterialAdapter(babylonMaterial);
-            adapter.emissionLuminance = properties.emissiveStrength;
-        }
+            adapter.emissionLuminance = extension.emissiveStrength ?? 1;
+        });
     }
 }
 

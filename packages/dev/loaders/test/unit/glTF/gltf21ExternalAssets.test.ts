@@ -260,7 +260,7 @@ describe("glTF 2.1 external assets", () => {
         };
         const data = {
             json: {
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion: "2.1" },
                 scene: 0,
                 scenes: [{ nodes: [0] }],
                 nodes: [{ name: "parent", visible: false, externalAsset: 0 }],
@@ -286,7 +286,7 @@ describe("glTF 2.1 external assets", () => {
         expect(container.geometries).toContain(mesh.geometry);
     });
 
-    it("uses the aliased file's media type for an image", async () => {
+    it.each(["2.1", undefined])("uses the asset supplying an aliased WebP's media type to check minimum version %s", async (minVersion) => {
         const inner = {
             asset: { version: "2.0" },
             scene: 0,
@@ -300,7 +300,7 @@ describe("glTF 2.1 external assets", () => {
         };
         const data = {
             json: {
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion },
                 scene: 0,
                 scenes: [{ nodes: [0] }],
                 nodes: [{ externalAsset: 0 }],
@@ -311,7 +311,12 @@ describe("glTF 2.1 external assets", () => {
                 ],
             },
         };
-        const container = await new GLTFFileLoader().loadAssetContainerAsync(scene, data, "");
+        const loading = new GLTFFileLoader().loadAssetContainerAsync(scene, data, "");
+        if (minVersion === undefined) {
+            await expect(loading).rejects.toThrow(/core WebP texture requires glTF minimum version 2.1/i);
+            return;
+        }
+        const container = await loading;
         expect(container.textures).toHaveLength(1);
         expect((container.textures[0] as Texture).mimeType).toBe("image/webp");
     });
@@ -521,7 +526,7 @@ describe("glTF 2.1 external assets", () => {
         };
         const data = {
             json: {
-                asset: { version: "2.1" },
+                asset: { version: "2.1", minVersion: "2.1" },
                 scene: 0,
                 scenes: [{ nodes: [0] }],
                 nodes: [{ visible: false, externalAsset: 0 }],

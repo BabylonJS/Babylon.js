@@ -400,7 +400,7 @@ export class _GLTFAnimation {
      * @param shouldExportAnimation optional animation filter
      * @param animationGroupMap final glTF animation index for each exported Babylon animation group
      * @param visibilityTarget maps visibility animation targets to authored nodes
-     * @param onVisibilityExported records the required extension and target property
+     * @param onVisibilityExported records the target property
      */
     public static _CreateNodeAndMorphAnimationFromAnimationGroups(
         babylonScene: Scene,
@@ -486,11 +486,7 @@ export class _GLTFAnimation {
                         const outputView = bufferManager.createBufferView(values);
                         const output = accessors.push(bufferManager.createAccessor(outputView, AccessorType.SCALAR, AccessorComponentType.UNSIGNED_BYTE, values.length)) - 1;
                         const sampler = glTFAnimation.samplers.push({ input, output, interpolation: AnimationSamplerInterpolation.STEP }) - 1;
-                        const extensionName = "KHR_animation_pointer";
-                        glTFAnimation.channels.push({
-                            sampler,
-                            target: { path: AnimationChannelTargetPath.POINTER, extensions: { [extensionName]: { pointer: `/nodes/${nodeIndex}/visible` } } },
-                        });
+                        glTFAnimation.channels.push({ sampler, target: { node: nodeIndex, path: AnimationChannelTargetPath.VISIBLE } });
                         onVisibilityExported?.(nodeIndex);
                     } else if (this._IsTransformable(target) || (target.length === 1 && this._IsTransformable(target[0]))) {
                         const animationInfo = _GLTFAnimation._DeduceAnimationInfo(targetAnimation.animation);

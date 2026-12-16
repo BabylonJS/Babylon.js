@@ -1,6 +1,7 @@
 import { type IObjectInfo, type IPathToObjectConverter } from "core/ObjectModel/objectModelInterfaces";
 import { type IGLTF } from "../glTFLoaderInterfaces";
 import { type IObjectAccessor } from "core/FlowGraph/typeDefinitions";
+import { GLTFFileLoader } from "../../glTFFileLoader.pure";
 
 /**
  * Adding an exception here will break traversing through the glTF object tree.
@@ -75,6 +76,9 @@ export class GLTFPathToObjectConverter<T, BabylonType, BabylonValue> implements 
 
         if (!path.startsWith("/")) {
             throw new Error("Path must start with a /");
+        }
+        if (/^\/(?:nodes\/\d+\/visible|materials\/\d+\/emissiveStrength)$/.test(path) && !GLTFFileLoader._HasGLTF21CoreFeatures(this._gltf.asset)) {
+            throw new Error(`Path ${path} requires glTF minimum version 2.1`);
         }
         const parts = path.split("/");
         parts.shift();
