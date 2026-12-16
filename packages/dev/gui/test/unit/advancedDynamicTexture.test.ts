@@ -8,7 +8,10 @@ describe("AdvancedDynamicTexture dispose", () => {
     });
 
     it("unregisters clipboard events so copy/cut/paste are not blocked after dispose", () => {
-        vi.stubGlobal("self", globalThis);
+        // The Node unit environment has no DOM EventTarget on globalThis,
+        // so stub `self` with a real EventTarget the handlers can attach to.
+        const target = new EventTarget();
+        vi.stubGlobal("self", target);
         const adt = Object.create(AdvancedDynamicTexture.prototype) as AdvancedDynamicTexture;
         const internal = adt as any;
         internal._onClipboardCopy = vi.fn();
@@ -18,13 +21,18 @@ describe("AdvancedDynamicTexture dispose", () => {
         // handlers live on window and must still be removed.
         internal.getScene = () => null;
 
-        const removeSpy = vi.spyOn(globalThis, "removeEventListener");
         adt.registerClipboardEvents();
+        target.dispatchEvent(new Event("copy"));
+        expect(internal._onClipboardCopy).toHaveBeenCalledTimes(1);
+
         adt.dispose();
 
-        expect(removeSpy).toHaveBeenCalledWith("copy", internal._onClipboardCopy);
-        expect(removeSpy).toHaveBeenCalledWith("cut", internal._onClipboardCut);
-        expect(removeSpy).toHaveBeenCalledWith("paste", internal._onClipboardPaste);
+        target.dispatchEvent(new Event("copy"));
+        target.dispatchEvent(new Event("cut"));
+        target.dispatchEvent(new Event("paste"));
+        expect(internal._onClipboardCopy).toHaveBeenCalledTimes(1);
+        expect(internal._onClipboardCut).not.toHaveBeenCalled();
+        expect(internal._onClipboardPaste).not.toHaveBeenCalled();
     });
 
     it("does not throw on dispose when there is no DOM self", () => {
