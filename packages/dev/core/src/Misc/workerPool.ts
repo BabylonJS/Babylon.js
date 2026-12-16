@@ -119,6 +119,12 @@ export class AutoReleaseWorkerPool extends WorkerPool {
         this._options = options;
     }
 
+    /**
+     * Pushes an action to the worker pool, creating a worker for it while the pool has fewer than its maximum
+     * @param action The action to perform. Call onComplete when the action is complete.
+     * @param onError Called instead of the action when the worker created for it fails to initialize: the worker leaves the pool, and
+     * the next pending action gets a worker of its own
+     */
     public override push(action: (worker: Worker, onComplete: () => void) => void, onError?: (error: unknown) => void): void {
         if (onError) {
             // a function of its own for each submission, which keys its error callback while it waits in the queue
