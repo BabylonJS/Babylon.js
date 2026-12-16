@@ -7,7 +7,7 @@ import { type AnimationGroup } from "core/Animations/animationGroup";
 import { type Scene } from "core/scene";
 import { Camera } from "core/Cameras/camera.pure";
 import { FreeCamera } from "core/Cameras/freeCamera.pure";
-import { type IGLTF, type INode } from "../glTFLoaderInterfaces";
+import { type ICamera, type IGLTF, type INode } from "../glTFLoaderInterfaces";
 
 const ASSET_DATA_KEY = "KHR_character_asset_data";
 
@@ -223,7 +223,7 @@ export class CharacterVisibility {
     }
 
     /**
-     * Makes a camera render the first-person view set up by {@link applyFirstPersonLayerMask}.
+     * Replaces the camera's layer mask with the first-person bit set up by {@link applyFirstPersonLayerMask}.
      * @param camera The camera
      */
     public setFirstPersonCamera(camera: Camera): void {
@@ -269,7 +269,7 @@ export class CharacterCameraHint {
         public readonly label: string | undefined,
         /** The node that supplies the subject point, if the target is usable. */
         public readonly targetNode: Nullable<TransformNode>,
-        private readonly _camera: Nullable<{ type: string; perspective?: any; orthographic?: any; name?: string }>,
+        private readonly _camera: Nullable<ICamera>,
         private readonly _nodeName: string | undefined
     ) {}
 
@@ -304,9 +304,9 @@ export class CharacterCameraHint {
      */
     public createCamera(scene: Scene): FreeCamera {
         const camera = new FreeCamera(this.displayName, Vector3.Zero(), scene, false);
-        camera.parent = this.node;
-        // glTF cameras look towards the local -Z axis.
+        // Match a core glTF camera's local -Z view before applying the hint node's transform.
         camera.setTarget(new Vector3(0, 0, -1));
+        camera.parent = this.node;
         const definition = this._camera;
         if (definition?.type === "perspective" && definition.perspective) {
             camera.fov = definition.perspective.yfov;
@@ -358,8 +358,8 @@ export class CharacterLookAtTarget {
  * @experimental
  */
 export class CharacterAssetData {
-    /** The KHR_character object, if the asset declares itself a character. */
-    public character: Nullable<object> = null;
+    /** Whether the asset declares itself a character with KHR_character. */
+    public isCharacter = false;
 
     /** The skeletal vocabulary mappings (KHR_character_skeleton_mapping). */
     public skeletonMapping: Nullable<CharacterSkeletonMapping> = null;
@@ -413,7 +413,7 @@ export class CharacterAssetData {
     public _load(name: string, gltf: IGLTF): void {
         switch (name) {
             case "KHR_character": {
-                this.character = gltf.extensions?.[name] ?? null;
+                this.isCharacter = gltf.extensionsUsed?.includes(name) ?? false;
                 break;
             }
             case "KHR_character_skeleton_mapping": {

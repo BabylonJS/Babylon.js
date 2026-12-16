@@ -6,6 +6,8 @@ import { AccessorType, type IGLTF } from "babylonjs-gltf2interface";
 import "loaders/glTF/2.0/glTFLoader";
 import { KHR_character_expression, CharacterAssetData, CharacterSkeletonMapping } from "loaders/glTF/2.0/Extensions/KHR_character";
 import { Camera } from "core/Cameras/camera";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import type { TransformNode } from "core/Meshes/transformNode";
 import {
     AggregateCharacterExpressionAdditive,
@@ -112,7 +114,6 @@ describe("KHR_character glTF loading", () => {
             extensionsUsed: ["KHR_character", "KHR_character_expression", "KHR_character_expression_morphtarget", "KHR_character_expression_joint"],
             extensionsRequired: ["KHR_character_expression", "KHR_character_expression_morphtarget", "KHR_character_expression_joint"],
             extensions: {
-                KHR_character: {},
                 KHR_character_expression: {
                     expressions: [
                         { name: "smile", animation: 0, extensions: { KHR_character_expression_morphtarget: { channels: [0] } } },
@@ -205,7 +206,6 @@ describe("KHR_character glTF loading", () => {
             asset: { version: "2.0" },
             extensionsUsed: ["KHR_character", "KHR_character_expression", "KHR_character_expression_morphtarget", "KHR_animation_pointer"],
             extensions: {
-                KHR_character: {},
                 KHR_character_expression: { expressions: elementFirst ? expressions.reverse() : expressions },
             },
             scene: 0,
@@ -275,7 +275,6 @@ describe("KHR_character glTF loading", () => {
                 "KHR_node_lookat_target",
             ],
             extensions: {
-                KHR_character: { rootNode: 7 },
                 KHR_character_skeleton_mapping: { skeletalRigMappings: { test_rig: { hips: { node: 0 }, head: { node: 1, name: "Head" } } } },
             },
             scene: 0,
@@ -313,12 +312,26 @@ describe("KHR_character glTF loading", () => {
         } as IGLTF;
     }
 
-    async function loadDataAsset(): Promise<CharacterAssetData> {
+    async function loadDataAsset(designateAsCharacter = true): Promise<CharacterAssetData> {
         const loader = new GLTFFileLoader();
-        const data = (await loader.directLoad(scene, JSON.stringify(createDataAsset()))) as IGLTFLoaderData;
+        const asset = createDataAsset();
+        if (!designateAsCharacter) {
+            asset.extensionsUsed = asset.extensionsUsed?.filter((name) => name !== "KHR_character");
+        }
+        const data = (await loader.directLoad(scene, JSON.stringify(asset))) as IGLTFLoaderData;
         const result = await loader.importMeshAsync(null, scene, data, "");
         return CharacterAssetData.Get(result.meshes[0])!;
     }
+
+    it("recognizes KHR_character from extensionsUsed without an extension object", async () => {
+        const asset = await loadDataAsset();
+        expect(asset.isCharacter).toBe(true);
+    });
+
+    it("does not designate an asset when KHR_character is not in extensionsUsed", async () => {
+        const asset = await loadDataAsset(false);
+        expect(asset.isCharacter).toBe(false);
+    });
 
     it("resolves skeleton mapping roles by node index", async () => {
         const asset = await loadDataAsset();
@@ -375,11 +388,19 @@ describe("KHR_character glTF loading", () => {
         expect(mesh("body_primitive1").layerMask).toBe(bit);
         expect(mesh("head").layerMask).toBe(original & ~bit);
         expect(mesh("hat").layerMask).toBe(0);
+        const camera = new FreeCamera("first-person", Vector3.Zero(), scene);
+        visibility.setFirstPersonCamera(camera);
+        const renders = (name: string) => (camera.layerMask & mesh(name).layerMask) !== 0;
+        expect(renders("body_primitive0")).toBe(true);
+        expect(renders("body_primitive1")).toBe(true);
+        expect(renders("head")).toBe(false);
+        expect(renders("hat")).toBe(false);
         visibility.reset();
         expect(mesh("hat").layerMask).toBe(original);
     });
 
-    it("exposes camera hints and creates cameras from their projection", async () => {
+    it.each([false, true])("creates cameras from glTF camera hints (right-handed: %s)", async (rightHanded) => {
+        scene.useRightHandedSystem = rightHanded;
         const asset = await loadDataAsset();
         expect(asset.cameraHints.map((hint) => hint.displayName)).toEqual(["front", "Full body"]);
         // A hint does not stop the loader from creating the node's core camera, and creates none itself.
@@ -388,9 +409,13 @@ describe("KHR_character glTF loading", () => {
         const front = asset.getDefaultView()!;
         expect(front.isStandardRole).toBe(true);
         expect(front.targetNode!.name).toBe("head");
+        front.node.rotationQuaternion = Quaternion.FromEulerAngles(0, Math.PI / 2, 0);
         const perspective = front.createCamera(scene);
         expect(perspective.fov).toBe(0.5);
         expect(perspective.parent).toBe(front.node);
+        const cameraForward = perspective.getDirection(Vector3.Forward(rightHanded)).normalize();
+        const hintForward = front.node.getDirection(Vector3.Forward(true)).normalize();
+        expect(Vector3.Distance(cameraForward, hintForward)).toBeCloseTo(0, 6);
 
         const orthographic = asset.cameraHints[1].createCamera(scene);
         expect(orthographic.mode).toBe(Camera.ORTHOGRAPHIC_CAMERA);
