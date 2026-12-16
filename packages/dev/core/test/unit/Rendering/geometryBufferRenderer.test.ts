@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { BakedVertexAnimationManager } from "core/BakedVertexAnimation/bakedVertexAnimationManager";
 import { Bone } from "core/Bones/bone";
 import { Skeleton } from "core/Bones/skeleton";
-import { VertexBuffer } from "core/Buffers/buffer";
+import { Buffer, VertexBuffer } from "core/Buffers/buffer";
+import "core/Buffers/buffer.align";
+import { DataBuffer } from "core/Buffers/dataBuffer";
+import { FreeCamera } from "core/Cameras/freeCamera";
 import "core/Engines/Extensions/engine.multiRender";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Constants } from "core/Engines/constants";
@@ -14,20 +17,27 @@ import { WebGPUShaderProcessingContext } from "core/Engines/WebGPU/webgpuShaderP
 import { WebGPUShaderProcessorWGSL } from "core/Engines/WebGPU/webgpuShaderProcessorsWGSL";
 import { Effect } from "core/Materials/effect";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
-import { Matrix, Vector3 } from "core/Maths/math.vector";
-import { FreeCamera } from "core/Cameras/freeCamera";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { Plane } from "core/Maths/math.plane";
+import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import "core/Meshes/instancedMesh";
 import { type SubMesh } from "core/Meshes/subMesh";
+import { Logger } from "core/Misc/logger";
 import { SmartArray } from "core/Misc/smartArray";
+import { MorphTarget } from "core/Morph/morphTarget";
+import { MorphTargetManager } from "core/Morph/morphTargetManager";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import "core/Rendering/geometryBufferRendererSceneComponent";
 import { Scene } from "core/scene";
 import "core/Shaders/geometry.fragment";
 import "core/Shaders/geometry.vertex";
+import { geometryPixelShaderWGSL } from "core/ShadersWGSL/geometry.fragment";
 import { geometryVertexShaderWGSL } from "core/ShadersWGSL/geometry.vertex";
 
 function mockMultipleRenderTargets(engine: NullEngine) {
@@ -619,5 +629,365 @@ describe("GeometryBufferRenderer mesh-blending tags", () => {
             scene.dispose();
             engine.dispose();
         }
+    });
+});
+
+describe("GeometryBufferRenderer scene dispose", () => {
+    it("is disposed with its scene, so the engine's resize observer no longer holds the scene", async () => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const resizeObservers = engine.onResizeObservable.observers.length;
+        const renderer = scene.enableGeometryBufferRenderer()!;
+        const dispose = vi.spyOn(renderer, "dispose");
+
+        scene.dispose();
+        await new Promise((resolve) => setTimeout(resolve)); // Observable.remove() unregisters on the next tick
+
+        expect(dispose).toHaveBeenCalledTimes(1);
+        expect(scene.geometryBufferRenderer).toBeNull();
+        expect(engine.onResizeObservable.observers.length).toBe(resizeObservers);
+        engine.dispose();
+    });
+});
+
+describe("GeometryBufferRenderer micro-surface texture", () => {
+    // Renders, with the geometry buffer's reflectivity, a box whose PBRMaterial derives its glossiness from its reflectivity
+    // texture's color and scales it with a micro-surface texture on the box's third UV set.
+    async function withMicroSurfaceAsync(
+        test: (context: { engine: NullEngine; scene: Scene; renderer: GeometryBufferRenderer; material: PBRMaterial; subMesh: SubMesh }) => Promise<void>
+    ) {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            scene.setTransformMatrix(Matrix.Identity(), Matrix.Identity());
+            renderer.enableReflectivity = true;
+            const mesh = CreateBox("box", {}, scene);
+            mesh.setVerticesData(VertexBuffer.UV3Kind, mesh.getVerticesData(VertexBuffer.UVKind)!);
+            const material = new PBRMaterial("material", scene);
+            material.reflectivityTexture = new BaseTexture(scene);
+            material.useAutoMicroSurfaceFromReflectivityMap = true;
+            material.microSurfaceTexture = new BaseTexture(scene);
+            material.microSurfaceTexture.coordinatesIndex = 2;
+            mesh.material = material;
+            await test({ engine, scene, renderer, material, subMesh: mesh.subMeshes[0] });
+        } finally {
+            vi.restoreAllMocks();
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    }
+
+    // The glossiness sources of the effect isReady builds: the automatic micro-surface, and the micro-surface texture's UV set.
+    async function getSourcesAsync(renderer: GeometryBufferRenderer, subMesh: SubMesh, useInstances = false) {
+        await vi.waitFor(() => expect(renderer.isReady(subMesh, useInstances)).toBe(true));
+        const defines = subMesh.effect!.defines.split("\n");
+        return {
+            automatic: defines.includes("#define MICROSURFACEAUTOMATIC"),
+            map: defines.find((define) => define.startsWith("#define MICROSURFACEMAP_UV"))?.slice("#define MICROSURFACEMAP_".length) ?? null,
+            attributes: subMesh.effect!.getAttributesNames(),
+        };
+    }
+
+    it("leaves out a texture whose UV set doesn't fit within the vertex attributes, and doesn't bind it", async () => {
+        await withMicroSurfaceAsync(async ({ engine, renderer, material, subMesh }) => {
+            const fitting = await getSourcesAsync(renderer, subMesh);
+            expect(fitting).toMatchObject({ automatic: true, map: "UV3" });
+            expect(fitting.attributes).toContain(VertexBuffer.UV3Kind);
+
+            // The texture is bound only while the effect samples it.
+            const setTexture = vi.spyOn(Effect.prototype, "setTexture").mockImplementation(() => {});
+            vi.spyOn(subMesh.getMesh() as any, "_processRendering").mockImplementation(() => {});
+            const opaque = new SmartArray<SubMesh>(1);
+            const empty = new SmartArray<SubMesh>(0);
+            opaque.push(subMesh);
+            const bindsMicroSurfaceTexture = () => {
+                setTexture.mockClear();
+                renderer.getGBuffer().customRenderFunction(opaque, empty, empty, empty);
+                return setTexture.mock.calls.some(([name]) => name === "microSurfaceSampler");
+            };
+            expect(bindsMicroSurfaceTexture()).toBe(true);
+
+            // The other attributes fill the engine's vertex attributes: the third UV set doesn't fit any more.
+            engine.getCaps().maxVertexAttribs = fitting.attributes.length - 1;
+            const full = await getSourcesAsync(renderer, subMesh);
+            expect(full).toMatchObject({ automatic: true, map: null });
+            expect(full.attributes).toEqual(fitting.attributes.filter((attribute) => attribute !== VertexBuffer.UV3Kind));
+            expect(bindsMicroSurfaceTexture()).toBe(false);
+
+            // A texture on the first UV set adds no attribute.
+            material.microSurfaceTexture!.coordinatesIndex = 0;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1", attributes: full.attributes });
+
+            // Back on the third UV set, with room for it again.
+            material.microSurfaceTexture!.coordinatesIndex = 2;
+            engine.getCaps().maxVertexAttribs = fitting.attributes.length;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV3", attributes: fitting.attributes });
+            expect(bindsMicroSurfaceTexture()).toBe(true);
+        });
+    });
+
+    it("leaves out a texture whose UV set doesn't fit within WebGPU's vertex buffers, as its render pipelines group the attributes", async () => {
+        await withMicroSurfaceAsync(async ({ engine, renderer, subMesh }) => {
+            // The box has its positions, normals, first and third UV sets in buffers of their own, and its instances bring the
+            // current and previous world matrices, each from a buffer of its own: six vertex buffers.
+            renderer.enableVelocity = true;
+            const mesh = subMesh.getRenderingMesh();
+            const limits = { maxVertexBuffers: 6, maxVertexBufferArrayStride: 2048 };
+            const isWebGPU = vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
+            Object.defineProperty(engine, "currentLimits", { value: limits, configurable: true });
+            // Each data buffer stands for a GPU buffer of its own.
+            vi.spyOn(DataBuffer.prototype, "underlyingResource", "get").mockImplementation(function (this: DataBuffer) {
+                return this;
+            });
+
+            const fitting = await getSourcesAsync(renderer, subMesh, true);
+            expect(fitting.map).toBe("UV3");
+            // The third UV set follows the first, ahead of the instances' attributes.
+            expect(fitting.attributes.slice(0, 4)).toEqual([VertexBuffer.PositionKind, VertexBuffer.NormalKind, VertexBuffer.UVKind, VertexBuffer.UV3Kind]);
+            expect(fitting.attributes).toContain("previousWorld3");
+
+            // One vertex buffer less: the third UV set doesn't fit any more, though the vertex attributes have room for it.
+            limits.maxVertexBuffers = 5;
+            expect(fitting.attributes.length).toBeLessThan(engine.getCaps().maxVertexAttribs);
+            const full = await getSourcesAsync(renderer, subMesh, true);
+            expect(full.map).toBeNull();
+            expect(full.attributes).toEqual(fitting.attributes.filter((attribute) => attribute !== VertexBuffer.UV3Kind));
+
+            // With the first and third UV sets interleaved in one buffer, WebGPU reads them with one vertex buffer, and the third
+            // fits again.
+            const uvs = mesh.getVerticesData(VertexBuffer.UVKind)!;
+            const interleaved = new Float32Array(uvs.length * 2);
+            for (let index = 0; index < uvs.length; index += 2) {
+                interleaved.set([uvs[index], uvs[index + 1], uvs[index], uvs[index + 1]], index * 2);
+            }
+            const buffer = new Buffer(engine, interleaved, false, 4);
+            mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.UVKind, 0, 2));
+            mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.UV3Kind, 2, 2));
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: "UV3", attributes: fitting.attributes });
+
+            // An instanced buffer registered for the third UV set replaces the interleaved one when the mesh is bound, in a buffer
+            // of its own: the third UV set doesn't fit any more, whether the instances have allocated that buffer or not.
+            mesh.registerInstancedBuffer(VertexBuffer.UV3Kind, 2);
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: null, attributes: full.attributes });
+            mesh._userInstancedBuffersStorage.vertexBuffers[VertexBuffer.UV3Kind]?.dispose();
+            mesh._userInstancedBuffersStorage.vertexBuffers[VertexBuffer.UV3Kind] = null;
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: null, attributes: full.attributes });
+
+            // Back in buffers of their own, it doesn't.
+            mesh.setVerticesData(VertexBuffer.UVKind, uvs);
+            mesh.setVerticesData(VertexBuffer.UV3Kind, uvs);
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: null, attributes: full.attributes });
+
+            // Without the instances' buffers, it fits.
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ map: "UV3" });
+
+            // WebGL has no limit on vertex buffers.
+            isWebGPU.mockReturnValue(false);
+            expect(await getSourcesAsync(renderer, subMesh, true)).toMatchObject({ map: "UV3", attributes: fitting.attributes });
+        });
+    });
+
+    it("adds a texture's UV set after the mesh's other attributes where, next to the first UV set, it would split a WebGPU vertex buffer", async () => {
+        await withMicroSurfaceAsync(async ({ engine, scene, renderer, subMesh }) => {
+            renderer.enableVelocity = true;
+            const mesh = subMesh.getRenderingMesh();
+            const limits = { maxVertexBuffers: 8, maxVertexBufferArrayStride: 2048 };
+            const isWebGPU = vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
+            // The limits a readiness check reads: the vertex attributes' before placing the third UV set, and the vertex buffers'
+            // for each place it tries.
+            const caps = engine.getCaps();
+            let maxVertexAttribs = caps.maxVertexAttribs;
+            const readMaxVertexAttribs = vi.fn(() => maxVertexAttribs);
+            Object.defineProperty(caps, "maxVertexAttribs", { get: readMaxVertexAttribs, set: (value: number) => (maxVertexAttribs = value), configurable: true });
+            const readLimits = vi.fn(() => limits);
+            Object.defineProperty(engine, "currentLimits", { get: readLimits, configurable: true });
+            const getChecks = () => {
+                readMaxVertexAttribs.mockClear();
+                readLimits.mockClear();
+                expect(renderer.isReady(subMesh, true)).toBe(true);
+                return { vertexAttributes: readMaxVertexAttribs.mock.calls.length, vertexBuffers: readLimits.mock.calls.length };
+            };
+            // Each data buffer stands for a GPU buffer of its own.
+            vi.spyOn(DataBuffer.prototype, "underlyingResource", "get").mockImplementation(function (this: DataBuffer) {
+                return this;
+            });
+            // The box is skinned, with its first UV set and its bone indices interleaved in one buffer, and its bone weights and third
+            // UV set in buffers of their own.
+            mesh.skeleton = new Skeleton("skeleton", "skeleton", scene);
+            new Bone("root", mesh.skeleton);
+            const vertexCount = mesh.getTotalVertices();
+            const uvs = mesh.getVerticesData(VertexBuffer.UVKind)!;
+            const interleaved = new Float32Array(vertexCount * 6);
+            const weights = new Float32Array(vertexCount * 4);
+            for (let index = 0; index < vertexCount; index++) {
+                interleaved.set([uvs[index * 2], uvs[index * 2 + 1]], index * 6);
+                weights[index * 4] = 1;
+            }
+            const buffer = new Buffer(engine, interleaved, false, 6);
+            mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.UVKind, 0, 2));
+            mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.MatricesIndicesKind, 2, 4));
+            mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, weights);
+            const instanceAttributes = ["world0", "world1", "world2", "world3", "previousWorld0", "previousWorld1", "previousWorld2", "previousWorld3"];
+            const withoutUV3 = [VertexBuffer.PositionKind, VertexBuffer.NormalKind, VertexBuffer.UVKind, VertexBuffer.MatricesIndicesKind, VertexBuffer.MatricesWeightsKind];
+            const getEffectAsync = async () => {
+                const sources = await getSourcesAsync(renderer, subMesh, true);
+                const defines = subMesh.effect!.defines.split("\n");
+                return { ...sources, effect: subMesh.effect!, index: defines.find((define) => define.startsWith("#define MICROSURFACEMAP_ATTRIBUTE ")) ?? null };
+            };
+
+            // Next to the first UV set, the third splits the buffer it shares with the bone indices: eight vertex buffers.
+            const next = await getEffectAsync();
+            expect(next).toMatchObject({ map: "UV3", index: "#define MICROSURFACEMAP_ATTRIBUTE 3" });
+            expect(next.attributes).toEqual([...withoutUV3.slice(0, 3), VertexBuffer.UV3Kind, ...withoutUV3.slice(3), ...instanceAttributes]);
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 1 });
+
+            // With seven, it goes after the bone weights, which doesn't split it, in an effect of its own.
+            limits.maxVertexBuffers = 7;
+            const after = await getEffectAsync();
+            expect(after).toMatchObject({ map: "UV3", index: "#define MICROSURFACEMAP_ATTRIBUTE 5" });
+            expect(after.attributes).toEqual([...withoutUV3, VertexBuffer.UV3Kind, ...instanceAttributes]);
+            expect(after.effect).not.toBe(next.effect);
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 2 });
+
+            // Each order keeps its own effect as the limit changes back and forth.
+            limits.maxVertexBuffers = 8;
+            expect((await getEffectAsync()).effect).toBe(next.effect);
+            limits.maxVertexBuffers = 7;
+            expect((await getEffectAsync()).effect).toBe(after.effect);
+
+            // With six, it fits in neither place.
+            limits.maxVertexBuffers = 6;
+            const neither = await getEffectAsync();
+            expect(neither).toMatchObject({ map: null, index: null, attributes: [...withoutUV3, ...instanceAttributes] });
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 2 });
+            limits.maxVertexBuffers = 7;
+            expect((await getEffectAsync()).effect).toBe(after.effect);
+
+            // When the other attributes fill the vertex attributes, it fits in neither place either, which one check of the
+            // vertex attributes tells, without counting the vertex buffers.
+            const attributeLimit = caps.maxVertexAttribs;
+            caps.maxVertexAttribs = withoutUV3.length + instanceAttributes.length;
+            expect((await getEffectAsync()).effect).toBe(neither.effect);
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 0 });
+            caps.maxVertexAttribs = attributeLimit;
+            expect((await getEffectAsync()).effect).toBe(after.effect);
+
+            // WebGL has no limit on vertex buffers: the third UV set stays next to the first.
+            limits.maxVertexBuffers = 6;
+            isWebGPU.mockReturnValue(false);
+            expect((await getEffectAsync()).effect).toBe(next.effect);
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 0 });
+            caps.maxVertexAttribs = withoutUV3.length + instanceAttributes.length;
+            expect(await getEffectAsync()).toMatchObject({ map: null, index: null, attributes: [...withoutUV3, ...instanceAttributes] });
+            expect(getChecks()).toEqual({ vertexAttributes: 1, vertexBuffers: 0 });
+        });
+    });
+
+    it("leaves out a texture whose UV set doesn't fit after the morph targets' attributes, without reporting it as an error", async () => {
+        await withMicroSurfaceAsync(async ({ engine, scene, renderer, subMesh }) => {
+            // Positions, normals, the first two UV sets and six position and normal morph targets fill the 16 vertex attributes.
+            const mesh = subMesh.getRenderingMesh();
+            mesh.setVerticesData(VertexBuffer.UV2Kind, mesh.getVerticesData(VertexBuffer.UVKind)!);
+            const manager = new MorphTargetManager(scene);
+            manager.useTextureToStoreTargets = false;
+            for (let index = 0; index < 6; index++) {
+                const target = new MorphTarget(`target${index}`, 0.5, scene);
+                target.setPositions(mesh.getVerticesData(VertexBuffer.PositionKind));
+                target.setNormals(mesh.getVerticesData(VertexBuffer.NormalKind));
+                manager.addTarget(target);
+            }
+            mesh.morphTargetManager = manager;
+            engine.getCaps().maxVertexAttribs = 16;
+            const error = vi.spyOn(Logger, "Error");
+
+            const sources = await getSourcesAsync(renderer, subMesh);
+            expect(sources.map).toBeNull();
+            expect(sources.attributes).toHaveLength(16);
+            expect(sources.attributes).toEqual(expect.arrayContaining([VertexBuffer.UV2Kind, "position5", "normal5"]));
+            expect(sources.attributes).not.toContain(VertexBuffer.UV3Kind);
+            expect(error).not.toHaveBeenCalled();
+
+            // With room for it, the third UV set is kept.
+            engine.getCaps().maxVertexAttribs = 17;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ map: "UV3" });
+            expect(error).not.toHaveBeenCalled();
+        });
+    });
+
+    it("declares in the WebGPU vertex shader only the varyings the fragment shader reads", async () => {
+        await withMicroSurfaceAsync(async ({ renderer, material, subMesh }) => {
+            // A normal-mapped specular-glossiness material, with its glossiness from a micro-surface texture, rendered with the
+            // velocity and two clip planes: the varyings, with the fragment shader's front-facing input, fill WebGPU's default
+            // limit of 16 inter-stage variables.
+            renderer.enableVelocity = true;
+            material.bumpTexture = new BaseTexture(material.getScene());
+            material.microSurfaceTexture!.coordinatesIndex = 0;
+            material.clipPlane = new Plane(0, 1, 0, 0);
+            material.clipPlane2 = new Plane(1, 0, 0, 0);
+            await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+            const defines = subMesh.effect!.defines;
+            for (const define of ["BUMP", "SPECULARGLOSSINESSTEXTURE", "MICROSURFACEMAP", "VELOCITY", "CLIPPLANE", "CLIPPLANE2"]) {
+                expect(defines.split("\n")).toContain(`#define ${define}`);
+            }
+
+            const processor = new WebGPUShaderProcessorWGSL();
+            const declared = { vertex: [] as string[], fragment: [] as string[] };
+            const processVarying = processor.varyingProcessor.bind(processor);
+            processor.varyingProcessor = (varying, isFragment, preProcessors) => {
+                const name = /varying\s+(\w+)/.exec(varying)?.[1];
+                if (name) {
+                    declared[isFragment ? "fragment" : "vertex"].push(name);
+                }
+                return processVarying(varying, isFragment, preProcessors);
+            };
+            const processingContext = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL);
+            for (const [shader, isFragment] of [
+                [geometryVertexShaderWGSL.shader, false],
+                [geometryPixelShaderWGSL.shader, true],
+            ] as const) {
+                const options: _IProcessingOptions = {
+                    defines: defines.split("\n"),
+                    indexParameters: { maxSimultaneousMorphTargets: 0 },
+                    isFragment,
+                    shouldUseHighPrecisionShader: true,
+                    processor,
+                    supportsUniformBuffers: true,
+                    shadersRepository: "",
+                    includesShadersStore: ShaderStore.IncludesShadersStoreWGSL,
+                    version: "100",
+                    platformName: "WEBGPU",
+                    processingContext,
+                    isNDCHalfZRange: true,
+                    useReverseDepthBuffer: false,
+                };
+                Initialize(options);
+                Process(shader, options, () => {});
+            }
+            expect(declared.vertex.filter((name) => !declared.fragment.includes(name))).toEqual([]);
+            expect(declared.vertex.length + 1).toBeLessThanOrEqual(16);
+        });
+    });
+
+    it("leaves out the textures' glossiness where PBRMaterial breaks their repetition", async () => {
+        await withMicroSurfaceAsync(async ({ engine, renderer, material, subMesh }) => {
+            material.microSurfaceTexture!.coordinatesIndex = 0;
+            const version = vi.spyOn(engine, "version", "get").mockReturnValue(2);
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1" });
+
+            material.textureRepetitionMode = Constants.TEXTURE_REPETITION_NOISE_BLEND;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: false, map: null });
+
+            // On WebGL 1, PBRMaterial samples the textures without repetition breaking.
+            version.mockReturnValue(1);
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1" });
+
+            version.mockReturnValue(2);
+            material.textureRepetitionMode = Constants.TEXTURE_REPETITION_NONE;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1" });
+        });
     });
 });

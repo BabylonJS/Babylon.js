@@ -18,7 +18,7 @@ import { type DataBuffer } from "../Buffers/dataBuffer";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { type IShaderProcessor } from "./Processors/iShaderProcessor";
 import { WebGPUShaderProcessorGLSL } from "./WebGPU/webgpuShaderProcessorsGLSL";
-import { WebGPUShaderProcessorWGSL } from "./WebGPU/webgpuShaderProcessorsWGSL.pure";
+import { ShouldUseVertexEyePosition, WebGPUShaderProcessorWGSL } from "./WebGPU/webgpuShaderProcessorsWGSL.pure";
 import { type _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
 import { WebGPUShaderProcessingContext } from "./WebGPU/webgpuShaderProcessingContext";
 import { Tools } from "../Misc/tools.pure";
@@ -233,6 +233,21 @@ export interface WebGPUEngineOptions extends AbstractEngineOptions, GPURequestAd
     enableGPUDebugMarkers?: boolean;
 
     /**
+     * When true, forwards `vEyePosition` from the vertex stage to the fragment stage via a `flat` varying
+     * in WGSL shaders instead of reading it from the uniform buffer in the fragment stage.
+     * Defaults to automatic detection (enabled on Qualcomm Adreno 5xx adapters where fragment-stage
+     * reads of `vEyePosition` from a uniform buffer can return corrupted/stale values).
+     */
+    useVertexEyePosition?: boolean;
+
+    /**
+     * Scope of GPU timing when capture is enabled. Use "frame" for a frame-time display that doesn't consume
+     * individual render or compute pass timings (per-pass `gpuTimeInFrame` / `gpuTimeInFrameForMainPass` counters stay `undefined`).
+     * Defaults to "frame-and-passes". Does not itself enable capture.
+     */
+    gpuTimingScope?: "frame" | "frame-and-passes";
+
+    /**
      * Options to load the associated Glslang library
      */
     glslangOptions?: GlslangOptions;
@@ -392,6 +407,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     // Engine Life Cycle
     /** @internal */
     public _options: WebGPUEngineOptions;
+    private readonly _gpuTimingScope: "frame" | "frame-and-passes";
     private _glslang: any = null;
     private _tintWASM: Nullable<WebGPUTintWASM> = null;
     private _glslangAndTintAreFullyLoaded = false;
@@ -849,6 +865,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._compatibilityMode = mode;
     }
 
+    private readonly _useVertexEyePositionOption: boolean | undefined;
+
+    /**
+     * Gets whether WGSL shaders forward `vEyePosition` from the vertex stage via a `flat` varying
+     * instead of reading it from uniform buffers in the fragment stage.
+     * Configured at creation time via `WebGPUEngineOptions.useVertexEyePosition` (or auto-detected from `adapter.info`).
+     */
+    public get useVertexEyePosition(): boolean {
+        return (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL | undefined)?.useVertexEyePosition ?? this._useVertexEyePositionOption ?? false;
+    }
+
     /**
      * Gets the number of samples used by the current render target
      * @returns the current sample count, or 1 when multisampling is disabled
@@ -864,10 +891,23 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @returns a promise that resolves with the created engine
      */
     public static async CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}): Promise<WebGPUEngine> {
+        return await WebGPUEngine._CreateAsync(canvas, options);
+    }
+
+    /**
+     * Create a new instance of the gpu engine asynchronously, reusing an adapter that was already
+     * selected (e.g. by EngineFactory's featureLevel probe) instead of requesting a new one.
+     * @param canvas Defines the canvas to use to display the result
+     * @param options Defines the options passed to the engine to create the GPU context dependencies
+     * @param adapter Defines the adapter to request the device from
+     * @returns a promise that resolves with the created engine
+     * @internal
+     */
+    public static async _CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}, adapter?: GPUAdapter): Promise<WebGPUEngine> {
         const engine = new WebGPUEngine(canvas, options);
 
         try {
-            await engine.initAsync(options.glslangOptions, options.twgslOptions);
+            await engine._initAsync(options.glslangOptions, options.twgslOptions, adapter);
             return engine;
         } catch (error) {
             engine.dispose();
@@ -902,6 +942,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         options.enableGPUDebugMarkers = options.enableGPUDebugMarkers ?? false;
 
         this._enableGPUDebugMarkers = options.enableGPUDebugMarkers;
+        this._useVertexEyePositionOption = options.useVertexEyePosition;
+        this._gpuTimingScope = options.gpuTimingScope === "frame" ? "frame" : "frame-and-passes";
 
         Logger.Log(`Babylon.js v${AbstractEngine.Version} - ${this.description} engine`);
         if (!navigator.gpu) {
@@ -926,7 +968,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._sharedInit(this._renderingCanvas);
 
         this._shaderProcessor = new WebGPUShaderProcessorGLSL();
-        this._shaderProcessorWGSL = new WebGPUShaderProcessorWGSL();
+        const shaderProcessorWGSL = new WebGPUShaderProcessorWGSL();
+        if (this._useVertexEyePositionOption !== undefined) {
+            shaderProcessorWGSL.useVertexEyePosition = this._useVertexEyePositionOption;
+        }
+        this._shaderProcessorWGSL = shaderProcessorWGSL;
     }
 
     //------------------------------------------------------------------------------
@@ -966,12 +1012,20 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      */
     // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
     public initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+        return this._initAsync(glslangOptions, twgslOptions);
+    }
+
+    // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
+    private _initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions, preselectedAdapter?: GPUAdapter): Promise<void> {
         (this.uniqueId as number) = WebGPUEngine._InstanceId++;
         this._glslangOptions = glslangOptions;
         this._twgslOptions = twgslOptions;
         return (
             // The pure import path does not register the clear shaders until they are explicitly loaded.
-            Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
+            // A preselected adapter (EngineFactory's featureLevel probe) is reused as-is for this
+            // initial setup; without one (including device-loss recovery, which calls initAsync)
+            // a fresh adapter is requested.
+            Promise.all([preselectedAdapter ? Promise.resolve(preselectedAdapter) : navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
                 // eslint-disable-next-line github/no-then
                 .then(async ([adapter]) => {
                     if (!adapter) {
@@ -985,6 +1039,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         });
                         this._adapterSupportedLimits = this._adapter.limits;
                         this._adapterInfo = this._adapter.info;
+                        (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition =
+                            this._useVertexEyePositionOption ?? ShouldUseVertexEyePosition(this._adapterInfo);
 
                         const deviceDescriptor = this._options.deviceDescriptor ?? {};
                         const requiredFeatures = deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
@@ -1026,6 +1082,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         this._deviceEnabledExtensions.push(feature as GPUFeatureName);
                     });
                     this._deviceLimits = device.limits;
+                    if (this._deviceLimits?.maxInterStageShaderVariables !== undefined) {
+                        (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).maxInterStageShaderVariables = this._deviceLimits.maxInterStageShaderVariables;
+                    }
 
                     let numUncapturedErrors = -1;
                     this._device.addEventListener("uncapturederror", (event) => {
@@ -1084,7 +1143,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     this._cacheSampler = new WebGPUCacheSampler(this._device);
                     this._cacheBindGroups = new WebGPUCacheBindGroups(this._device, this._cacheSampler, this);
                     this._cacheTextureViews = new WebGPUCacheTextureView();
-                    this._timestampQuery = new WebGPUTimestampQuery(this, this._device, this._bufferManager);
+                    this._timestampQuery = new WebGPUTimestampQuery(this, this._device, this._bufferManager, this._gpuTimingScope !== "frame");
                     this._occlusionQuery = (this._device as any).createQuerySet ? new WebGPUOcclusionQuery(this, this._device, this._bufferManager) : (undefined as any);
                     this._bundleList = new WebGPUBundleList(this._device);
                     this._snapshotRendering = new WebGPUSnapshotRendering(this, this._snapshotRenderingMode, this._bundleList);
@@ -2695,7 +2754,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @internal
      */
     public _releaseBuffer(buffer: DataBuffer): boolean {
-        return this._bufferManager.releaseBuffer(buffer);
+        if (!this._bufferManager.releaseBuffer(buffer)) {
+            return false;
+        }
+        WebGPUCacheBindGroups.ReleaseBuffer(buffer);
+        return true;
     }
 
     //------------------------------------------------------------------------------
@@ -3176,6 +3239,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         if (pipelineContext) {
             this._deletePipelineContext(pipelineContext);
         }
+        WebGPUCacheRenderPipelineTree.ReleaseEffect(effect.uniqueId);
     }
 
     // true while releaseEffects() notifies the effects it releases (see _releaseEffect)
@@ -3241,6 +3305,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         this._textureHelper.releaseTexture(texture);
+        WebGPUCacheBindGroups.ReleaseTexture(texture.uniqueId);
     }
 
     /**
@@ -3596,6 +3661,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         // WebGPUMaterialContext and WebGPUCacheBindGroups key on InternalTexture.uniqueId; bump it so caches detect
         // the new resource and re-resolve bind groups against the new GPUTexture / GPUTextureView.
+        WebGPUCacheBindGroups.ReleaseTexture(internalTexture.uniqueId);
         internalTexture._setUniqueId(InternalTexture._Counter++);
     }
 
@@ -5589,6 +5655,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 }
             }
         }
+    }
+
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        if (!rtWrapper.isMulti) {
+            const hardwareTexture = rtWrapper.texture?._hardwareTexture ?? null;
+            if (this._rttRenderPassWrapper.colorAttachmentGPUTextures[0] !== hardwareTexture) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public restoreDefaultFramebuffer(unbindOnly?: boolean): void {

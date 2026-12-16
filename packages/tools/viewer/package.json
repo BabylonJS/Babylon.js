@@ -20,21 +20,21 @@
         "test": "echo \"Error: no test specified\" && exit 1"
     },
     "dependencies": {
-        "@babylonjs/lite": "^1.41.0",
+        "@babylonjs/lite": "^1.43.1",
         "@dev/core": "1.0.0",
         "@dev/loaders": "1.0.0",
         "lit": "^3.3.3"
     },
     "devDependencies": {
-        "@rollup/plugin-alias": "^6.0.1",
-        "@rollup/plugin-commonjs": "^29.0.3",
+        "@rollup/plugin-alias": "^6.1.0",
+        "@rollup/plugin-commonjs": "^29.1.0",
         "@rollup/plugin-node-resolve": "^16.0.3",
-        "@rollup/plugin-terser": "^1.0.2",
+        "@rollup/plugin-terser": "^1.1.0",
         "@rollup/plugin-typescript": "^12.3.1",
         "@webgpu/types": "^0.1.74",
         "open": "^11.0.4",
-        "rollup": "^4.68.8",
+        "rollup": "^4.70.0",
         "rollup-plugin-minify-template-literals": "^1.1.7",
-        "vite": "8.3.8"
+        "vite": "8.4.1"
     }
 }

@@ -554,6 +554,11 @@ export class FurMaterial extends PushMaterial {
         return "FurMaterial";
     }
 
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(): boolean {
+        return true;
+    }
+
     // Statics
     public static override Parse(source: any, scene: Scene, rootUrl: string): FurMaterial {
         const material = SerializationHelper.Parse(() => new FurMaterial(source.name, scene), source, scene, rootUrl);

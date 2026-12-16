@@ -277,12 +277,13 @@ export async function CreateEnvTextureAsync(texture: BaseTexture, options: Creat
         }
     }
 
-    // sphericalPolynomial is lazy loaded so simply accessing it should trigger the computation.
-    // eslint-disable-next-line @typescript-eslint/no-unused-expressions
-    texture.sphericalPolynomial;
-
-    // Lets keep track of the polynomial promise so we can wait for it to be ready before generating the pixels.
-    const sphericalPolynomialPromise = texture.getInternalTexture()?._sphericalPolynomialPromise;
+    // Start the lazy computation before encoding the specular faces.
+    const sphericalPolynomial = texture.sphericalPolynomial;
+    const sphericalPolynomialPromise = internalTexture._sphericalPolynomialPromise;
+    if (!sphericalPolynomial && internalTexture._sphericalPolynomialComputed && sphericalPolynomialPromise) {
+        // An earlier readback already failed. Report its error before encoding any faces.
+        await sphericalPolynomialPromise;
+    }
 
     const cubeWidth = internalTexture.width;
     const hostingScene = new Scene(engine);
@@ -321,9 +322,15 @@ export async function CreateEnvTextureAsync(texture: BaseTexture, options: Creat
     // We can delete the hosting scene keeping track of all the creation objects
     hostingScene.dispose();
 
-    // Ensure completion of the polynomial creation promise.
-    if (sphericalPolynomialPromise) {
-        await sphericalPolynomialPromise;
+    // An explicitly assigned polynomial can supersede the readback during encoding.
+    if (!texture.sphericalPolynomial && internalTexture._sphericalPolynomialPromise) {
+        try {
+            await internalTexture._sphericalPolynomialPromise;
+        } catch (error) {
+            if (!internalTexture._sphericalPolynomial) {
+                throw error;
+            }
+        }
     }
 
     // Creates the json header for the env texture
@@ -442,16 +449,19 @@ async function _GetTextureEncodedDataAsync(
     imageType: string,
     imageQuality?: number
 ) {
+    const readPixelsInLinearSpace = texture.getInternalTexture()?._hardwareTexture?.readPixelsInLinearSpace;
+    const gammaSpace = texture._effectiveGammaSpace;
     let faceData = await texture.readPixels(face, i, undefined, false);
     if (faceData && faceData.byteLength === (faceData as Uint8Array).length) {
         const faceDataFloat = new Float32Array(faceData.byteLength * 4);
         for (let i = 0; i < faceData.byteLength; i++) {
             faceDataFloat[i] = (faceData as Uint8Array)[i] / 255;
-            // Gamma to linear
-            faceDataFloat[i] = Math.pow(faceDataFloat[i], 2.2);
+            if (!readPixelsInLinearSpace) {
+                faceDataFloat[i] = Math.pow(faceDataFloat[i], 2.2);
+            }
         }
         faceData = faceDataFloat;
-    } else if (faceData && texture.gammaSpace) {
+    } else if (faceData && gammaSpace && !readPixelsInLinearSpace) {
         const floatData = faceData as Float32Array;
         for (let i = 0; i < floatData.length; i++) {
             // Gamma to linear
@@ -592,6 +602,15 @@ export function UploadEnvLevelsAsync(texture: InternalTexture, data: ArrayBuffer
     return Promise.all(promises);
 }
 
+/**
+ * An upload into a texture is abandoned when the texture is released while its images decode, by itself or with its engine
+ * @param texture the texture the upload is for
+ * @returns whether the upload is abandoned
+ */
+function _IsUploadAbandoned(texture: InternalTexture): boolean {
+    return texture._references === 0 || texture.getEngine().isDisposed;
+}
+
 async function _OnImageReadyAsync(
     image: HTMLImageElement | ImageBitmap,
     engine: Engine | WebGPUEngine,
@@ -630,17 +649,22 @@ async function _OnImageReadyAsync(
                         effect.setFloat2("scale", 1, engine._features.needsInvertingBitmap && image instanceof ImageBitmap ? -1 : 1);
                     };
 
-                    if (!engine.scenes.length) {
-                        return;
+                    // Released while the images were decoding (or its engine disposed): nothing to decode into, but still clean up and
+                    // settle. A texture still in use needs a scene to decode with: without one it is left not ready, the upload rejects.
+                    const released = _IsUploadAbandoned(texture);
+                    if (!released && engine.scenes.length) {
+                        engine.scenes[0].postProcessManager.directRender([rgbdPostProcess], cubeRtt, true, face, i);
+                        engine.restoreDefaultFramebuffer();
                     }
 
-                    engine.scenes[0].postProcessManager.directRender([rgbdPostProcess], cubeRtt, true, face, i);
-
                     // Cleanup
-                    engine.restoreDefaultFramebuffer();
                     tempTexture.dispose();
                     URL.revokeObjectURL(url);
-                    resolve();
+                    if (released || engine.scenes.length) {
+                        resolve();
+                    } else {
+                        reject(new Error("Decoding the environment texture needs a scene"));
+                    }
                 });
             });
         } else {
@@ -674,6 +698,11 @@ export async function UploadRadianceLevelsAsync(texture: InternalTexture, imageD
     engine.updateTextureSamplingMode(Constants.TEXTURE_TRILINEAR_SAMPLINGMODE, texture);
 
     await _UploadLevelsAsync(texture, imageData, true, imageType);
+
+    // Abandoned while the images were decoding: nothing was decoded into it, it stays not ready
+    if (_IsUploadAbandoned(texture)) {
+        return;
+    }
 
     // Flag internal texture as ready in case they are in use.
     texture.isReady = true;
@@ -712,6 +741,11 @@ export async function UploadIrradianceLevelsAsync(
     engine.updateTextureSamplingMode(Constants.TEXTURE_TRILINEAR_SAMPLINGMODE, texture);
 
     await _UploadLevelsAsync(texture, [imageData], false, imageType);
+
+    // Abandoned while the images were decoding (released with the environment texture, or its engine): do not create its GPU texture again
+    if (_IsUploadAbandoned(texture)) {
+        return;
+    }
 
     engine.generateMipMapsForCubemap(texture);
 
@@ -898,7 +932,23 @@ async function _UploadLevelsAsync(
         }
     }
 
-    await Promise.all(promises);
+    // every face settles before the temporary render target and post process are released
+    const failures: unknown[] = [];
+    // eslint-disable-next-line github/no-then
+    await Promise.all(promises.map(async (promise) => await promise.catch((reason: unknown) => failures.push(reason))));
+    if (failures.length) {
+        // nothing is swapped into the texture, which stays not ready
+        cubeRtt?.dispose();
+        rgbdPostProcess?.dispose();
+        throw failures[0];
+    }
+
+    // Abandoned while the images were decoding: no further upload, nothing is swapped into the texture, which stays not ready
+    if (_IsUploadAbandoned(texture)) {
+        cubeRtt?.dispose();
+        rgbdPostProcess?.dispose();
+        return;
+    }
 
     // Fill remaining mipmaps with black textures.
     if (imageData.length < mipmapsCount) {

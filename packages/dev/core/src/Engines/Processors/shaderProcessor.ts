@@ -26,8 +26,10 @@ const RegexShaderDecl = /__decl__/;
 const RegexLightX = /light\{X\}.(\w*)/g;
 const RegexX = /\{X\}/g;
 interface IShaderIncludeMatch {
-    /** The complete include directive */
-    directive: string;
+    /** The position of the directive in the shader code */
+    start: number;
+    /** The position after the directive */
+    end: number;
     /** The include name */
     name: string;
     /** The comma separated replacements inside parentheses, if any */
@@ -86,7 +88,7 @@ function FindShaderIncludes(sourceCode: string, matches: IShaderIncludeMatch[]):
             continue;
         }
 
-        const match: IShaderIncludeMatch = { directive: "", name: sourceCode.substring(nameStart, nextClosingAngle) };
+        const match: IShaderIncludeMatch = { start: directiveStart, end: 0, name: sourceCode.substring(nameStart, nextClosingAngle) };
         position = nextClosingAngle + 1;
 
         if (sourceCode[position] === "(" && lastParenthesisInLine > position) {
@@ -105,7 +107,7 @@ function FindShaderIncludes(sourceCode: string, matches: IShaderIncludeMatch[]):
             }
         }
 
-        match.directive = sourceCode.substring(directiveStart, position);
+        match.end = position;
         matches.push(match);
         searchFrom = position;
     }
@@ -508,7 +510,8 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
     ReusableMatches.length = 0;
     FindShaderIncludes(sourceCode, ReusableMatches);
 
-    let parts = [sourceCode];
+    const parts: string[] = [];
+    let processedUpTo = 0;
 
     let keepProcessing = false;
 
@@ -582,18 +585,9 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
                 }
             }
 
-            // Replace
-            // Split all parts on the directive and intersperse the parts with the include content
-            const newParts = [];
-            for (const part of parts) {
-                const splitPart = part.split(match.directive);
-                for (let i = 0; i < splitPart.length - 1; i++) {
-                    newParts.push(splitPart[i]);
-                    newParts.push(includeContent);
-                }
-                newParts.push(splitPart[splitPart.length - 1]);
-            }
-            parts = newParts;
+            // Replace the directive with the include content
+            parts.push(sourceCode.substring(processedUpTo, match.start), includeContent);
+            processedUpTo = match.end;
 
             keepProcessing = keepProcessing || includeContent.indexOf("#include<") >= 0 || includeContent.indexOf("#include <") >= 0;
         } else if (options.failOnMissingInclude) {
@@ -603,12 +597,13 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
 
             _FunctionContainer.loadFile(includeShaderUrl, (fileContent) => {
                 options.includesShadersStore[includeFile] = fileContent as string;
-                ProcessIncludes(parts.join(""), options, callback);
+                ProcessIncludes(parts.join("") + sourceCode.substring(processedUpTo), options, callback);
             });
             return;
         }
     }
     ReusableMatches.length = 0;
+    parts.push(sourceCode.substring(processedUpTo));
 
     const returnValue = parts.join("");
 
