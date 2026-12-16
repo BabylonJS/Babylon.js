@@ -188,7 +188,10 @@ export class WebGL2ParticleSystem implements IGPUParticleSystemPlatform {
             this._updateEffectOptions.uniformsNames.push("meshTextureWidth");
         }
 
+        // Created before the previous effect is released, so that unchanged shaders stay in the engine cache
+        const previousEffect = this._updateEffect;
         this._updateEffect = this._engine.createEffect("gpuUpdateParticles", this._updateEffectOptions, this._engine);
+        previousEffect?.dispose();
 
         return new UniformBufferEffectCommonAccessor(this._updateEffect);
     }
@@ -307,6 +310,12 @@ export class WebGL2ParticleSystem implements IGPUParticleSystemPlatform {
 
     /** @internal */
     public releaseBuffers(): void {}
+
+    /** @internal */
+    public dispose(): void {
+        this._updateEffect?.dispose();
+        this._updateEffect = undefined as any;
+    }
 
     /** @internal */
     public releaseVertexBuffers(): void {
