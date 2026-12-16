@@ -46,28 +46,28 @@ export class WebGPUDrawContext implements IDrawContext {
     /**
      * Bundle used in fast mode (when compatibilityMode==false)
      */
-    public fastBundle?: GPURenderBundle;
+    public fastBundle?: GPURenderBundle = undefined;
     /** Pipeline recorded in the color-writing fast bundle. @internal */
-    public _fastBundlePipeline?: GPURenderPipeline;
+    public _fastBundlePipeline?: GPURenderPipeline = undefined;
     /** Fast bundle recorded with color writes disabled. @internal */
-    public _fastBundleWithoutColorWrite?: GPURenderBundle;
+    public _fastBundleWithoutColorWrite?: GPURenderBundle = undefined;
     /** Pipeline recorded in the depth-only fast bundle. @internal */
-    public _fastBundleWithoutColorWritePipeline?: GPURenderPipeline;
+    public _fastBundleWithoutColorWritePipeline?: GPURenderPipeline = undefined;
 
     /** Previous color-writing fast bundle, for draws that alternate pipelines. @internal */
-    public _previousFastBundle?: GPURenderBundle;
+    public _previousFastBundle?: GPURenderBundle = undefined;
     /** Pipeline recorded in the previous color-writing fast bundle. @internal */
-    public _previousFastBundlePipeline?: GPURenderPipeline;
+    public _previousFastBundlePipeline?: GPURenderPipeline = undefined;
     /** Previous fast bundle recorded with color writes disabled. @internal */
-    public _previousFastBundleWithoutColorWrite?: GPURenderBundle;
+    public _previousFastBundleWithoutColorWrite?: GPURenderBundle = undefined;
     /** Pipeline recorded in the previous depth-only fast bundle. @internal */
-    public _previousFastBundleWithoutColorWritePipeline?: GPURenderPipeline;
+    public _previousFastBundleWithoutColorWritePipeline?: GPURenderPipeline = undefined;
 
     /** Geometry and draw command shared by all cached pipeline variants. @internal */
     public _fastBundleDraw?: Pick<
         IWebGPURecordedDraw,
         "indexBuffer" | "indexFormat" | "vertexBuffers" | "vertexOffsets" | "indirectBuffer" | "indirectByteOffset" | "indexed" | "count" | "instances" | "start"
-    >;
+    > = undefined;
 
     /** Drops all fast bundles and their pipeline references. @internal */
     public _invalidateFastBundles(): void {
@@ -85,10 +85,10 @@ export class WebGPUDrawContext implements IDrawContext {
     /**
      * Cache of the bind groups. Will be reused for the next draw if isDirty==false (and materialContext.isDirty==false)
      */
-    public bindGroups?: GPUBindGroup[];
+    public bindGroups?: GPUBindGroup[] = undefined;
 
     /** @internal */
-    public _recordedDraw?: IWebGPURecordedDraw;
+    public _recordedDraw?: IWebGPURecordedDraw = undefined;
 
     public uniqueId: number;
 
@@ -104,7 +104,7 @@ export class WebGPUDrawContext implements IDrawContext {
      */
     public buffers: { [name: string]: Nullable<WebGPUDataBuffer> };
 
-    public indirectDrawBuffer?: GPUBuffer;
+    public indirectDrawBuffer?: GPUBuffer = undefined;
 
     /**
      * @internal The application's buffer the draw reads its arguments from, filled on the GPU (SubMesh.setIndirectDrawBuffer): it goes
@@ -117,7 +117,7 @@ export class WebGPUDrawContext implements IDrawContext {
     private _materialContextUpdateId: number;
     private _bufferManager: WebGPUBufferManager;
     private _useInstancing: boolean;
-    private _indirectDrawData?: Uint32Array;
+    private _indirectDrawData?: Uint32Array = undefined;
     private _currentInstanceCount: number;
     private _isDirty: boolean;
     private _enableIndirectDraw: boolean;
@@ -127,7 +127,7 @@ export class WebGPUDrawContext implements IDrawContext {
      * Uniform buffers in which this context owns a slot. Filled by the buffers themselves.
      * @internal
      */
-    public _uniformBuffersWithOwnedSlot?: UniformBuffer[];
+    public _uniformBuffersWithOwnedSlot?: UniformBuffer[] = undefined;
 
     /**
      * Checks if the draw context is dirty.
@@ -235,7 +235,7 @@ export class WebGPUDrawContext implements IDrawContext {
 
     public reset(): void {
         this._releaseUniformBufferSlots();
-        this.buffers = {};
+        this.buffers = Object.create(null);
         this._isDirty = true;
         this._materialContextUpdateId = 0;
         this._invalidateFastBundles();
@@ -257,7 +257,13 @@ export class WebGPUDrawContext implements IDrawContext {
      * @param buffer The buffer to set.
      */
     public setBuffer(name: string, buffer: Nullable<WebGPUDataBuffer>): void {
-        this._isDirty ||= buffer?.uniqueId !== this.buffers[name]?.uniqueId;
+        const existing = this.buffers[name];
+        if (existing === buffer) {
+            return;
+        }
+        if (!this._isDirty) {
+            this._isDirty = (buffer ? buffer.uniqueId : -1) !== (existing ? existing.uniqueId : -1);
+        }
 
         this.buffers[name] = buffer;
     }
