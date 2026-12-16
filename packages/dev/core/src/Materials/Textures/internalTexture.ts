@@ -264,6 +264,8 @@ export class InternalTexture extends TextureSampler {
     public _lodTextureLow: Nullable<BaseTexture> = null;
     /** @internal */
     public _isRGBD: boolean = false;
+    /** @internal */
+    public _isPrefiltered: boolean = false;
 
     /** @internal */
     public _linearSpecularLOD: boolean = false;

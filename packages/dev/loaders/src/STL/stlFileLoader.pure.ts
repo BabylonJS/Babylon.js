@@ -109,8 +109,7 @@ export class STLFileLoader implements ISceneLoaderPlugin {
                 if (!this._isMeshRequested(meshesNames, "stlmesh")) {
                     return true;
                 }
-                const babylonMesh = new Mesh("stlmesh", scene);
-                this._parseBinary(babylonMesh, data);
+                const babylonMesh = this._parseBinary(scene, data);
                 if (meshes) {
                     meshes.push(babylonMesh);
                 }
@@ -217,12 +216,16 @@ export class STLFileLoader implements ISceneLoaderPlugin {
         return false;
     }
 
-    private _parseBinary(mesh: Mesh, data: ArrayBuffer) {
+    private _parseBinary(scene: Scene, data: ArrayBuffer): Mesh {
         const reader = new DataView(data);
         const faces = reader.getUint32(80, true);
 
         const dataOffset = 84;
         const faceLength = 12 * 4 + 2;
+        const availableFaces = Math.floor((reader.byteLength - dataOffset) / faceLength);
+        if (faces > availableFaces) {
+            throw new Error(`STL face count is ${faces}, but only ${availableFaces} fit in the data.`);
+        }
 
         let offset = 0;
 
@@ -273,10 +276,12 @@ export class STLFileLoader implements ISceneLoaderPlugin {
             }
         }
 
+        const mesh = new Mesh("stlmesh", scene);
         mesh.setVerticesData(VertexBuffer.PositionKind, positions);
         mesh.setVerticesData(VertexBuffer.NormalKind, normals);
         mesh.setIndices(indices);
         mesh.computeWorldMatrix(true);
+        return mesh;
     }
 
     private _parseASCII(mesh: Mesh, solidData: string) {
