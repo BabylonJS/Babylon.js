@@ -54,6 +54,8 @@ export interface IResolutionSnapshot {
     policyVersion: number;
     /** Resolved dependencies keyed by specifier. */
     dependencies: Record<string, IResolvedDependency>;
+    /** Existing pins are replay hints; resolution did not verify the current source. */
+    incomplete?: true;
 }
 
 /** User-facing snippet metadata. */
@@ -143,7 +145,7 @@ function IsAbsoluteUrl(value: string): boolean {
 }
 
 function IsResolutionSnapshot(value: unknown): value is IResolutionSnapshot {
-    if (!IsRecord(value) || !Number.isInteger(value.policyVersion) || !IsRecord(value.dependencies)) {
+    if (!IsRecord(value) || !Number.isInteger(value.policyVersion) || !IsRecord(value.dependencies) || (value.incomplete !== undefined && value.incomplete !== true)) {
         return false;
     }
 

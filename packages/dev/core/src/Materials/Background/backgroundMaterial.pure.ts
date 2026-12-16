@@ -1149,6 +1149,11 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
         return "BackgroundMaterial";
     }
 
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(): boolean {
+        return true;
+    }
+
     /**
      * Parse a JSON input to create back a background material.
      * @param source The JSON data to parse

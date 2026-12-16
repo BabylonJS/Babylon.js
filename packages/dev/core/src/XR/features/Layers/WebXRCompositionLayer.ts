@@ -36,6 +36,9 @@ export class WebXRCompositionLayerWrapper<
      */
     public readonly usesRenderTargetProvider: boolean = true;
 
+    /** Whether {@link dispose} destroyed the native layer: disposing again does not destroy it a second time. */
+    private _nativeLayerDestroyed = false;
+
     /**
      * Whether the native layer exposes compositor opacity control.
      */
@@ -119,6 +122,9 @@ export class WebXRCompositionLayerWrapper<
         this.layer.forceMonoPresentation = value;
     }
 
+    /** @internal */
+    public _isTextureArray = false;
+
     constructor(
         public override getWidth: () => number,
         public override getHeight: () => number,
@@ -137,6 +143,7 @@ export class WebXRCompositionLayerWrapper<
         public readonly isStatic = false
     ) {
         super(getWidth, getHeight, layer, layerType, createRTTProvider);
+        this._isTextureArray = isMultiview;
     }
 
     private _assertControlSupported(control: "opacity" | "quality" | "forceMonoPresentation"): void {
@@ -146,13 +153,21 @@ export class WebXRCompositionLayerWrapper<
     }
 
     /**
-     * Disposes the Babylon render-target resources and destroys the native layer when this wrapper owns it.
+     * Releases the Babylon render-target resources and destroys the native layer when this wrapper owns it.
+     * If releasing the render-target resources throws, the native layer is still destroyed and the error is rethrown;
+     * disposing again retries only what was not released.
+     * @internal
      */
-    public override dispose(): void {
-        super.dispose();
-        if (this._destroyLayerOnDispose) {
-            this.layer.destroy();
-        }
+    protected override _disposeResources(): void {
+        WebXRLayerWrapper._DisposeInSteps(
+            () => super._disposeResources(),
+            () => {
+                if (this._destroyLayerOnDispose && !this._keepNativeLayerOnDispose && !this._nativeLayerDestroyed) {
+                    this.layer.destroy();
+                    this._nativeLayerDestroyed = true;
+                }
+            }
+        );
     }
 }
 
@@ -235,13 +250,18 @@ export class WebXRSpatialLayerWrapper<
     }
 
     /**
-     * Disposes the native layer wrapper and its Babylon transform node when the node was created by Babylon.
+     * Releases the native layer wrapper and its Babylon transform node when the node was created by Babylon.
+     * @internal
      */
-    public override dispose(): void {
-        super.dispose();
-        if (this._ownsTransformNode) {
-            this.transformNode.dispose();
-        }
+    protected override _disposeResources(): void {
+        WebXRLayerWrapper._DisposeInSteps(
+            () => super._disposeResources(),
+            () => {
+                if (this._ownsTransformNode && !this.transformNode.isDisposed()) {
+                    this.transformNode.dispose();
+                }
+            }
+        );
     }
 }
 
@@ -393,7 +413,7 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
     LayerTypeT extends WebXRSupportedLayerType = WebXRLayerType,
 > extends WebXRWebGLRenderTargetTextureProvider<LayerTypeT> {
     protected _lastSubImages = new Map<XREye, XRWebGLSubImage>();
-    private readonly _targetsByEye = new Map<XREye, { target: RenderTargetTexture; hasDepthStencil: boolean }>();
+    private readonly _targetsByEye = new Map<XREye, { target: RenderTargetTexture; hasDepthStencil: boolean; isMultiview: boolean; isTextureArray: boolean }>();
     private _compositionLayer: XRCompositionLayer;
     /**
      * Fires every time a new render target texture is created (either for eye, for view, or for the entire frame)
@@ -423,6 +443,14 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
         }
         const hasDepthStencil = !!depthStencilTexture;
 
+        const layerArrayLength = (this.layerWrapper.layer as Partial<XRProjectionLayer>).textureArrayLength;
+        const hasSingleArrayLayer = typeof layerArrayLength === "number" && layerArrayLength < 2;
+        const poseViewCount = this._xrSessionManager._getCurrentFrameViewCount?.();
+        const useMultiview = this.layerWrapper.isMultiview && eye !== "none" && !hasSingleArrayLayer && (poseViewCount === undefined || poseViewCount >= 2);
+        const isTextureArray =
+            !useMultiview && (typeof subImage.imageIndex === "number" || (subImage.imageIndex !== null && (this.layerWrapper.isMultiview || this.layerWrapper._isTextureArray)));
+        const layerIndex = typeof subImage.imageIndex === "number" ? subImage.imageIndex : 0;
+
         let target = current?.target;
         if (
             !current ||
@@ -431,11 +459,22 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
             !target.renderTarget ||
             target.getRenderWidth() !== colorTextureWidth ||
             target.getRenderHeight() !== colorTextureHeight ||
-            current.hasDepthStencil !== hasDepthStencil
+            current.hasDepthStencil !== hasDepthStencil ||
+            current.isMultiview !== useMultiview ||
+            current.isTextureArray !== isTextureArray
         ) {
-            target = this._createRenderTargetTexture(colorTextureWidth, colorTextureHeight, null, subImage.colorTexture, depthStencilTexture, this.layerWrapper.isMultiview);
+            target = this._createRenderTargetTexture(
+                colorTextureWidth,
+                colorTextureHeight,
+                null,
+                subImage.colorTexture,
+                depthStencilTexture,
+                useMultiview,
+                isTextureArray,
+                layerIndex
+            );
 
-            this._targetsByEye.set(eye, { target, hasDepthStencil });
+            this._targetsByEye.set(eye, { target, hasDepthStencil, isMultiview: useMultiview, isTextureArray });
             if (current) {
                 this._destroyRenderTargetTexture(current.target);
             }
@@ -446,7 +485,7 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
             this.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: target, eye });
         } else {
             // Same size: the runtime may hand out another image of its swapchain, so the target follows this frame's textures.
-            this._updateRenderTargetTexture(target, subImage.colorTexture, depthStencilTexture, this.layerWrapper.isMultiview);
+            this._updateRenderTargetTexture(target, subImage.colorTexture, depthStencilTexture, useMultiview, isTextureArray, layerIndex);
         }
 
         this._lastSubImages.set(eye, subImage);

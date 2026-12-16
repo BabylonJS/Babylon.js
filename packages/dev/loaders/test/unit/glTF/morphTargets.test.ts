@@ -141,4 +141,32 @@ describe("glTF omitted morph target attributes", () => {
             expect(manager.getTarget(index).hasNormals).toBe(false);
         }
     });
+
+    async function LoadStridedMorphTargetAsync(byteLength: number) {
+        const loader = new GLTFFileLoader();
+        const json: IGLTF = {
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ mesh: 0 }],
+            meshes: [{ primitives: [{ attributes: { POSITION: 0 }, targets: [{ POSITION: 1 }] }] }],
+            accessors: [
+                { componentType: 5126, count: 2, type: AccessorType.VEC3, min: [0, 0, 0], max: [0, 0, 0] },
+                { bufferView: 0, byteOffset: 16, componentType: 5126, count: 2, type: AccessorType.VEC3 },
+            ],
+            bufferViews: [{ buffer: 0, byteLength, byteStride: 16 }],
+            buffers: [{ byteLength, uri: `data:application/octet-stream;base64,${btoa("\0".repeat(byteLength))}` }],
+        };
+        const data = (await loader.directLoad(scene, JSON.stringify(json))) as IGLTFLoaderData;
+        return await loader.importMeshAsync(null, scene, data, "");
+    }
+
+    it("rejects a strided morph target accessor count that does not fit", async () => {
+        await expect(LoadStridedMorphTargetAsync(43)).rejects.toThrow("/accessors/1: Accessor element count is 2, but only 1 fit in the buffer view.");
+    });
+
+    it("accepts a strided morph target accessor that exactly fits the buffer view", async () => {
+        const result = await LoadStridedMorphTargetAsync(44);
+        expect(result.meshes[1].morphTargetManager!.getTarget(0).getPositions()).toEqual(new Float32Array(6));
+    });
 });

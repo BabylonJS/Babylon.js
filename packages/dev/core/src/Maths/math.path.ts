@@ -268,26 +268,17 @@ export class Arc2 {
 
         this.startAngle = Angle.BetweenTwoPoints(this.centerPoint, this.startPoint);
 
-        const a1 = this.startAngle.degrees();
-        let a2 = Angle.BetweenTwoPoints(this.centerPoint, this.midPoint).degrees();
-        let a3 = Angle.BetweenTwoPoints(this.centerPoint, this.endPoint).degrees();
+        // Work in radians: converting both endpoint angles to degrees first can round two distinct angles to the same value
+        const a1 = this.startAngle.radians();
+        const a3 = Angle.BetweenTwoPoints(this.centerPoint, this.endPoint).radians();
 
-        // angles correction
-        if (a2 - a1 > +180.0) {
-            a2 -= 360.0;
-        }
-        if (a2 - a1 < -180.0) {
-            a2 += 360.0;
-        }
-        if (a3 - a2 > +180.0) {
-            a3 -= 360.0;
-        }
-        if (a3 - a2 < -180.0) {
-            a3 += 360.0;
-        }
-
-        this.orientation = a2 - a1 < 0 ? Orientation.CW : Orientation.CCW;
-        this.angle = Angle.FromDegrees(this.orientation === Orientation.CW ? a1 - a3 : a3 - a1);
+        // The arc goes from start to end through mid, so it turns the same way as the triangle start, mid, end.
+        // Its sweep can be anything up to a full turn, so it is not the shorter way around.
+        this.orientation = det < 0 ? Orientation.CW : Orientation.CCW;
+        const sweep = this.orientation === Orientation.CW ? a1 - a3 : a3 - a1;
+        // A second modulo rounds a very small positive sweep to zero (2 * PI + epsilon == 2 * PI in float64).
+        // Wrap only the negative case: the Angle constructor adds one full turn to a negative value.
+        this.angle = new Angle(sweep);
     }
 }
 
@@ -1224,13 +1215,30 @@ export class Curve3 {
             }
         } else {
             const dStep = 1 / steps;
-            let theta = 0;
-            let point: Vector3;
-            do {
-                point = center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta))));
-                arc.push(point);
-                theta += dStep;
-            } while (!point.equalsWithEpsilon(third, radius * dStep * 1.1));
+            // Angle from first to third around zAxis, in (0, 2 * PI]. An arc of almost a full turn ends next to
+            // where it starts, so the closeness test below only counts in the last half turn of the arc.
+            const thirdFromCenter = third.subtract(center);
+            let sweep = Math.atan2(Vector3.Dot(thirdFromCenter, yAxis), Vector3.Dot(thirdFromCenter, xAxis));
+            if (sweep <= 0) {
+                sweep += 2 * Math.PI;
+            }
+            const minEndTheta = sweep - Math.PI;
+            if (dStep < sweep) {
+                // Sample from the start (theta = 0) until a sample in the last half turn is close to third.
+                // A short arc whose start already passes the end test reduces to [first, third].
+                let theta = 0;
+                let pointTheta: number;
+                let point: Vector3;
+                do {
+                    pointTheta = theta;
+                    point = center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta))));
+                    arc.push(point);
+                    theta += dStep;
+                } while (pointTheta < minEndTheta || !point.equalsWithEpsilon(third, radius * dStep * 1.1));
+            } else {
+                // One step spans the whole arc (this includes steps = 0, where dStep is Infinity): keep only the start
+                arc.push(center.add(xAxis.scale(radius)));
+            }
             arc.push(third);
             if (closed) {
                 arc.push(first);

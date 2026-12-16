@@ -71,7 +71,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Logger } from "core/Misc/logger";
 import { EnumerateFloatValues, AreIndices32Bits } from "core/Buffers/bufferUtils";
 import { type Bone, type Skeleton } from "core/Bones";
-import { _GLTFAnimation } from "./glTFAnimation";
+import { _GLTFAnimation, type IAnimationBakeContext } from "./glTFAnimation";
 import { type MorphTarget } from "core/Morph";
 import { BuildMorphTargetBuffers, type IMorphTargetData } from "./glTFMorphTargetsUtilities";
 import { LinesMesh } from "core/Meshes/linesMesh";
@@ -263,11 +263,6 @@ export class GLTFExporter {
     public readonly _babylonScene: Scene;
     public readonly _imageData: { [fileName: string]: Blob } = {};
 
-    /**
-     * Baked animation sample rate
-     */
-    private _animationSampleRate: number;
-
     private readonly _options: Required<Omit<IExportOptions, "khrInteractivity">> & Pick<IExportOptions, "khrInteractivity">;
 
     public _shouldUseGlb: boolean = false;
@@ -283,6 +278,7 @@ export class GLTFExporter {
     // Babylon node -> glTF node index
     private readonly _nodeMap = new Map<Node, number>();
     private readonly _animationGroupMap = new Map<AnimationGroup, number>();
+    private readonly _animationBakeContext: IAnimationBakeContext;
 
     // Babylon material -> glTF material index
     public readonly _materialMap = new Map<Material, number>();
@@ -474,11 +470,16 @@ export class GLTFExporter {
 
         this._babylonScene = babylonScene;
 
+        const sampleInterval = options?.animationSampleRate;
+        const hasValidSampleInterval = sampleInterval !== undefined && Number.isFinite(sampleInterval) && sampleInterval > 0;
+        if (sampleInterval !== undefined && !hasValidSampleInterval) {
+            Tools.Warn("Invalid glTF animationSampleRate; using the default interval of 1 / 60 seconds.");
+        }
+
         this._options = {
             shouldExportNode: () => true,
             shouldExportAnimation: () => true,
             metadataSelector: (metadata) => metadata?.gltf?.extras,
-            animationSampleRate: 1 / 60,
             exportWithoutWaitingForScene: false,
             exportUnusedUVs: false,
             removeNoopRootNodes: true,
@@ -486,7 +487,10 @@ export class GLTFExporter {
             meshCompressionMethod: "None",
             khrInteractivity: undefined,
             ...options,
+            animationSampleRate: hasValidSampleInterval ? sampleInterval : 1 / 60,
         };
+        // One million quaternion samples occupy about 20 MB in glTF, before intermediate rows.
+        this._animationBakeContext = { sampleInterval: this._options.animationSampleRate, remainingSamples: 1_000_000 };
 
         this._loadExtensions();
     }
@@ -1001,7 +1005,7 @@ export class GLTFExporter {
                 this._bufferManager,
                 this._bufferViews,
                 this._accessors,
-                this._animationSampleRate,
+                this._animationBakeContext,
                 stateLH.getNodesSet(),
                 this._options.shouldExportAnimation,
                 this._animationGroupMap
@@ -1498,7 +1502,7 @@ export class GLTFExporter {
                     this._bufferManager,
                     this._bufferViews,
                     this._accessors,
-                    this._animationSampleRate,
+                    this._animationBakeContext,
                     state.convertToRightHanded,
                     this._options.shouldExportAnimation
                 );
@@ -1512,7 +1516,7 @@ export class GLTFExporter {
                         this._bufferManager,
                         this._bufferViews,
                         this._accessors,
-                        this._animationSampleRate,
+                        this._animationBakeContext,
                         state.convertToRightHanded,
                         this._options.shouldExportAnimation
                     );

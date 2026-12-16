@@ -226,6 +226,11 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
     const version = GetSogVersion(data);
     ValidateSogCodebooks(data, version);
     const splatCount = data.count ? data.count : data.means.shape[0];
+    const splatTexelCount = Math.min(imageDataArrays[0].width * imageDataArrays[0].height, imageDataArrays[1].width * imageDataArrays[1].height);
+    if (splatTexelCount < splatCount) {
+        throw new Error(`SOG texture contains ${splatTexelCount} texels, but metadata references ${splatCount} splats.`);
+    }
+
     const opacityScale = version >= 3 ? SogV3MaxOpacity : undefined;
     const rowOutputLength = 3 * 4 + 3 * 4 + 4 + 4; // 32
     const buffer = new ArrayBuffer(rowOutputLength * splatCount);
