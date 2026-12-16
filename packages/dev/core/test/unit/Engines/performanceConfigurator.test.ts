@@ -7,6 +7,12 @@ import { describe, expect, it } from "vitest";
 const EarlyMatrix = new Matrix();
 
 describe("PerformanceConfigurator.SetMatrixPrecision", () => {
+    it("tracks the matrices created before the first engine weakly, so that the ones dropped can be collected", () => {
+        const tracked = PerformanceConfigurator.MatrixTrackedMatrices!;
+        expect(tracked).not.toContain(EarlyMatrix);
+        expect(tracked.some((entry) => entry.deref() === EarlyMatrix)).toBe(true);
+    });
+
     it("switches the matrices created before the first engine to 64 bits when a 64 bits engine follows a 32 bits one", () => {
         const engine32 = new NullEngine();
         expect(EarlyMatrix.m).toBeInstanceOf(Float32Array);
