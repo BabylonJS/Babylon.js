@@ -603,51 +603,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         this._internalMeshDataInfo._forcedInstanceCount = count;
     }
 
-    private static readonly _OptionalClonePlaceholderProperties = /*#__PURE__*/ new Set<string>([
-        "occlusionRetryCount",
-        "occlusionType",
-        "occlusionQueryAlgorithmType",
-        "isOccluded",
-        "isOcclusionQueryInProgress",
-        "forceRenderingWhenOccluded",
-        "occlusionForRenderPassId",
-        "decalMap",
-        "showBoundingBox",
-        "renderOutline",
-        "renderOverlay",
-    ]);
-
-    private static _ShouldSkipOptionalClonePlaceholder(source: Mesh, destination: Mesh, prop: string): boolean {
-        if (!Mesh._OptionalClonePlaceholderProperties.has(prop)) {
-            return false;
-        }
-        if (Object.prototype.hasOwnProperty.call(destination, prop)) {
-            return false;
-        }
-        let destIsStub = false;
-        let proto: object | null = Object.getPrototypeOf(destination);
-        while (proto) {
-            const desc = Object.getOwnPropertyDescriptor(proto, prop);
-            if (desc) {
-                destIsStub = Boolean(desc.set && !_IsSideEffectImplemented(desc.set));
-                break;
-            }
-            proto = Object.getPrototypeOf(proto);
-        }
-        if (!destIsStub) {
-            return false;
-        }
-        let sourceObj: object | null = source;
-        while (sourceObj) {
-            const desc = Object.getOwnPropertyDescriptor(sourceObj, prop);
-            if (desc) {
-                return Boolean(desc.get && !_IsSideEffectImplemented(desc.get));
-            }
-            sourceObj = Object.getPrototypeOf(sourceObj);
-        }
-        return false;
-    }
-
     /**
      * true to use the edge renderer for all instances of this mesh
      */
@@ -924,7 +879,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // resolve to unregistered stub descriptors (without invoking any getters), so cloning does not
         // invoke stub setters that add shadowing own properties while still copying properties whose
         // real accessors were already installed or registered during an earlier getter in the copy.
-        DeepCopier._DeepCopy(source, this, doNotCopyList, ["_poseMatrix"], false, (prop) => Mesh._ShouldSkipOptionalClonePlaceholder(source, this, prop));
+        DeepCopier._DeepCopy(source, this, doNotCopyList, ["_poseMatrix"], false, (prop) => AbstractMesh._ShouldSkipOptionalClonePlaceholder(source, this, prop));
 
         // Source mesh
         this._internalMeshDataInfo._source = source;

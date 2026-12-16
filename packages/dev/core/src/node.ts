@@ -38,6 +38,8 @@ class _InternalNodeDataInfo {
     public _onClonedObservable = new Observable<Node>();
     public _inheritVisibility = false;
     public _isVisible = true;
+    public _physicsBody: any = undefined;
+    public _disposePhysicsObserver: Nullable<Observer<Node>> = null;
 }
 
 /**
@@ -82,7 +84,8 @@ export class Node implements IBehaviorAware<Node> {
         return constructorFunc(name, scene, options) as Nullable<() => Node>;
     }
 
-    private _nodeDataStorage = new _InternalNodeDataInfo();
+    /** @internal */
+    public _nodeDataStorage = new _InternalNodeDataInfo();
 
     /**
      * Gets or sets the name of the node

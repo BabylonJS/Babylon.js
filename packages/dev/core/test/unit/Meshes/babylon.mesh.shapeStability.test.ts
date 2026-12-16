@@ -339,12 +339,13 @@ describe("Babylon Mesh shape stability", () => {
         vi.resetModules();
         const { NullEngine: RegNullEngine } = await import("core/Engines/nullEngine");
         const { Scene: RegScene } = await import("core/scene");
+        const { AbstractMesh: RegAbstractMesh } = await import("core/Meshes/abstractMesh");
         const { Mesh: RegMesh } = await import("core/Meshes/mesh");
         const { MeshBuilder: RegMeshBuilder } = await import("core/Meshes/meshBuilder");
         const { _IsSideEffectImplemented: RegIsSideEffectImplemented } = await import("core/Misc/devTools");
         await import("core/Rendering/outlineRenderer");
 
-        const regDesc = Object.getOwnPropertyDescriptor(RegMesh.prototype, "renderOutline");
+        const regDesc = Object.getOwnPropertyDescriptor(RegAbstractMesh.prototype, "renderOutline");
         expect(regDesc?.set).toBeDefined();
         expect(RegIsSideEffectImplemented(regDesc!.set)).toBe(true);
 
@@ -403,11 +404,12 @@ describe("Babylon Mesh shape stability", () => {
         vi.resetModules();
         const { NullEngine: RegNullEngine } = await import("core/Engines/nullEngine");
         const { Scene: RegScene } = await import("core/scene");
+        const { AbstractMesh: RegAbstractMesh } = await import("core/Meshes/abstractMesh");
         const { Mesh: RegMesh } = await import("core/Meshes/mesh");
         const { _IsSideEffectImplemented: RegIsSideEffectImplemented } = await import("core/Misc/devTools");
         await import("core/Rendering/outlineRenderer");
 
-        const regDesc = Object.getOwnPropertyDescriptor(RegMesh.prototype, "renderOutline");
+        const regDesc = Object.getOwnPropertyDescriptor(RegAbstractMesh.prototype, "renderOutline");
         expect(regDesc?.set).toBeDefined();
         expect(RegIsSideEffectImplemented(regDesc!.set)).toBe(true);
 
@@ -473,7 +475,7 @@ describe("Babylon Mesh shape stability", () => {
             const clone = source.clone("regDuringCloneTarget");
             expect(clone).not.toBeNull();
             expect(registeredDuringClone).toBe(true);
-            const installedDesc = Object.getOwnPropertyDescriptor(PureMesh.prototype, "renderOutline");
+            const installedDesc = Object.getOwnPropertyDescriptor(PureAbstractMesh.prototype, "renderOutline");
             expect(installedDesc?.set).toBeDefined();
             expect(PureIsSideEffectImplemented(installedDesc!.set)).toBe(true);
             expect(clone!.renderOutline).toBe(true);
@@ -551,6 +553,93 @@ describe("Babylon Mesh shape stability", () => {
         } finally {
             freshScene.dispose();
             freshEngine.dispose();
+        }
+    });
+
+    it("keeps Mesh, InstancedMesh, and TransformNode own-property shapes invariant across optional side-effect features and InstancedMesh.clone()", async () => {
+        vi.resetModules();
+        const { NullEngine: PureNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: PureScene } = await import("core/scene.pure");
+        const { Mesh: PureMesh } = await import("core/Meshes/mesh.pure");
+        const { RegisterInstancedMesh } = await import("core/Meshes/instancedMesh.pure");
+        RegisterInstancedMesh();
+
+        // 1. Without optional side-effect modules registered, InstancedMesh.clone() must skip stubs and leak zero own properties.
+        const pureEngine = new PureNullEngine();
+        const pureScene = new PureScene(pureEngine);
+        try {
+            const src = new PureMesh("pureInstSrc", pureScene);
+            const inst = src.createInstance("pureInst");
+            const clonedInst = inst.clone("pureInstClone");
+            expect(Object.getOwnPropertyNames(clonedInst)).toEqual(Object.getOwnPropertyNames(inst));
+        } finally {
+            pureScene.dispose();
+            pureEngine.dispose();
+        }
+
+        // 2. With all optional side-effect modules registered, setting them or cloning adds zero own properties on Mesh, InstancedMesh, or TransformNode.
+        vi.resetModules();
+        const { NullEngine: RegNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: RegScene } = await import("core/scene");
+        const { Mesh: RegMesh } = await import("core/Meshes/mesh");
+        const { TransformNode: RegTransformNode } = await import("core/Meshes/transformNode");
+        await import("core/Meshes/instancedMesh");
+        await import("core/Rendering/outlineRenderer");
+        await import("core/Rendering/boundingBoxRenderer");
+        await import("core/Engines/AbstractEngine/abstractEngine.query");
+        await import("core/Meshes/abstractMesh.decalMap");
+        await import("core/Physics/v1/physicsEngineComponent");
+        await import("core/Physics/v2/physicsEngineComponent");
+
+        const regEngine = new RegNullEngine();
+        const regScene = new RegScene(regEngine);
+        try {
+            const baseMesh = new RegMesh("baseMesh", regScene);
+            const featureMesh = new RegMesh("featureMesh", regScene);
+            featureMesh.renderOutline = true;
+            featureMesh.renderOverlay = true;
+            featureMesh.showBoundingBox = true;
+            featureMesh.occlusionType = 1;
+            featureMesh.decalMap = null;
+            featureMesh.physicsImpostor = null;
+            featureMesh.physicsBody = null;
+            const clonedMesh = featureMesh.clone("clonedFeatureMesh");
+
+            const baseMeshKeys = Object.getOwnPropertyNames(baseMesh);
+            expect(Object.getOwnPropertyNames(featureMesh)).toEqual(baseMeshKeys);
+            expect(Object.getOwnPropertyNames(clonedMesh)).toEqual(baseMeshKeys);
+            expect(featureMesh._renderOutline).toBe(true);
+            expect(featureMesh._renderOverlay).toBe(true);
+            expect(featureMesh._showBoundingBox).toBe(true);
+            expect(featureMesh.__occlusionDataStorage).not.toBeNull();
+
+            const baseInst = baseMesh.createInstance("baseInst");
+            const featureInst = baseMesh.createInstance("featureInst");
+            featureInst.renderOutline = true;
+            featureInst.renderOverlay = true;
+            featureInst.showBoundingBox = true;
+            featureInst.occlusionType = 1;
+            featureInst.decalMap = null;
+            featureInst.physicsImpostor = null;
+            featureInst.physicsBody = null;
+            const clonedInst = featureInst.clone("clonedFeatureInst");
+
+            const baseInstKeys = Object.getOwnPropertyNames(baseInst);
+            expect(Object.getOwnPropertyNames(featureInst)).toEqual(baseInstKeys);
+            expect(Object.getOwnPropertyNames(clonedInst)).toEqual(baseInstKeys);
+            expect(featureInst.renderOutline).toBe(true);
+            expect(featureInst.renderOverlay).toBe(true);
+            expect(featureInst.showBoundingBox).toBe(true);
+
+            const baseNode = new RegTransformNode("baseNode", regScene);
+            const physNode = new RegTransformNode("physNode", regScene);
+            physNode.physicsBody = { dispose: () => {} } as any;
+            expect(Object.getOwnPropertyNames(physNode)).toEqual(Object.getOwnPropertyNames(baseNode));
+            physNode.physicsBody = null;
+            expect(Object.getOwnPropertyNames(physNode)).toEqual(Object.getOwnPropertyNames(baseNode));
+        } finally {
+            regScene.dispose();
+            regEngine.dispose();
         }
     });
 });

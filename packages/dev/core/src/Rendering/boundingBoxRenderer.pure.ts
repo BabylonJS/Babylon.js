@@ -799,12 +799,23 @@ export function RegisterBoundingBoxRenderer(): void {
         return this._boundingBoxRenderer;
     };
 
-    Object.defineProperty(AbstractMesh.prototype, "showBoundingBox", {
+    Object.defineProperty(AbstractMesh.prototype, "_showBoundingBox", {
         get: function (this: AbstractMesh) {
-            return this._showBoundingBox || false;
+            return this._internalAbstractMeshDataInfo._showBoundingBox;
         },
         set: function (this: AbstractMesh, value: boolean) {
-            this._showBoundingBox = value;
+            this._internalAbstractMeshDataInfo._showBoundingBox = value;
+        },
+        enumerable: false,
+        configurable: true,
+    });
+
+    Object.defineProperty(AbstractMesh.prototype, "showBoundingBox", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._showBoundingBox || false;
+        },
+        set: function (this: AbstractMesh, value: boolean) {
+            this._internalAbstractMeshDataInfo._showBoundingBox = value;
             // Lazyly creates a BB renderer if needed.
             if (value) {
                 this.getScene().getBoundingBoxRenderer();

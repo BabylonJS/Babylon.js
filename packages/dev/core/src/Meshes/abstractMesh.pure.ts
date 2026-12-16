@@ -27,7 +27,7 @@ import { Constants } from "../Engines/constants";
 import { type AbstractActionManager } from "../Actions/abstractActionManager";
 import { UniformBuffer } from "../Materials/uniformBuffer";
 import { _MeshCollisionData } from "../Collisions/meshCollisionData";
-import { _WarnImport, _MissingSideEffect, _MissingSideEffectProperty } from "../Misc/devTools";
+import { _WarnImport, _IsSideEffectImplemented, _MissingSideEffect, _MissingSideEffectProperty } from "../Misc/devTools";
 import { FromHalfFloat } from "../Misc/halfFloat";
 import { type RawTexture } from "../Materials/Textures/rawTexture";
 import { extractMinAndMax } from "../Maths/math.functions";
@@ -363,6 +363,12 @@ class _InternalAbstractMeshDataInfo {
     public _edgesShareWithInstances: any = undefined;
     public _thinInstanceEnablePicking: any = undefined;
     public _thinInstanceAllowAutomaticStaticBufferRecreation: any = undefined;
+    public _renderOutline: boolean | undefined = undefined;
+    public _renderOverlay: boolean | undefined = undefined;
+    public _showBoundingBox = false;
+    public _occlusionDataStorage: any = null;
+    public _decalMap: any = undefined;
+    public _physicsImpostor: any = undefined;
 }
 
 /**
@@ -414,6 +420,54 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      *  If not, apply the Bounding Sphere Only strategy. No Bounding Box is tested here.
      */
     public static readonly CULLINGSTRATEGY_OPTIMISTIC_INCLUSION_THEN_BSPHERE_ONLY = Constants.MESHES_CULLINGSTRATEGY_OPTIMISTIC_INCLUSION_THEN_BSPHERE_ONLY;
+
+    private static readonly _OptionalClonePlaceholderProperties = /*#__PURE__*/ new Set<string>([
+        "occlusionRetryCount",
+        "occlusionType",
+        "occlusionQueryAlgorithmType",
+        "isOccluded",
+        "isOcclusionQueryInProgress",
+        "forceRenderingWhenOccluded",
+        "occlusionForRenderPassId",
+        "decalMap",
+        "physicsImpostor",
+        "physicsBody",
+        "showBoundingBox",
+        "renderOutline",
+        "renderOverlay",
+    ]);
+
+    /** @internal */
+    public static _ShouldSkipOptionalClonePlaceholder(source: AbstractMesh, destination: AbstractMesh, prop: string): boolean {
+        if (!AbstractMesh._OptionalClonePlaceholderProperties.has(prop)) {
+            return false;
+        }
+        if (Object.prototype.hasOwnProperty.call(destination, prop)) {
+            return false;
+        }
+        let destIsStub = false;
+        let proto: object | null = Object.getPrototypeOf(destination);
+        while (proto) {
+            const desc = Object.getOwnPropertyDescriptor(proto, prop);
+            if (desc) {
+                destIsStub = Boolean(desc.set && !_IsSideEffectImplemented(desc.set));
+                break;
+            }
+            proto = Object.getPrototypeOf(proto);
+        }
+        if (!destIsStub) {
+            return false;
+        }
+        let sourceObj: object | null = source;
+        while (sourceObj) {
+            const desc = Object.getOwnPropertyDescriptor(sourceObj, prop);
+            if (desc) {
+                return Boolean(desc.get && !_IsSideEffectImplemented(desc.get));
+            }
+            sourceObj = Object.getPrototypeOf(sourceObj);
+        }
+        return false;
+    }
 
     /**
      * Object used to store instanced buffers defined by user
