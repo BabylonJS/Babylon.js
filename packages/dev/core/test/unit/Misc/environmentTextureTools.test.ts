@@ -51,6 +51,45 @@ describe("UploadRadianceLevelsAsync", () => {
     });
 });
 
+describe("UploadRadianceLevelsAsync without a scene", () => {
+    it("rejects and leaves a texture still in use not ready, without swapping undecoded data into it", async () => {
+        vi.restoreAllMocks();
+        const engine = new NullEngine();
+        const caps = engine.getCaps();
+        caps.textureLOD = true;
+        caps.textureHalfFloatRender = true;
+        caps.textureHalfFloatLinearFiltering = true;
+        engine._features.supportRenderAndCopyToLodForFloatTextures = true;
+        engine._features.forceBitmapOverHTMLImageElement = true;
+        vi.spyOn(engine, "createImageBitmap").mockResolvedValue({ width: 1, height: 1, close: () => {} } as ImageBitmap);
+
+        // A cube texture created with the engine, before any scene: it stays in use while its images decode
+        const texture = new InternalTexture(engine, InternalTextureSource.CubeRaw);
+        texture.isCube = true;
+        texture.width = texture.height = 2;
+        const createTexture = vi.spyOn(engine, "createTexture");
+        const createObjectURL = vi.spyOn(URL, "createObjectURL");
+        const revokeObjectURL = vi.spyOn(URL, "revokeObjectURL");
+        const swapAndDie = vi.spyOn(RenderTargetWrapper.prototype, "_swapAndDie");
+        const rttDispose = vi.spyOn(RenderTargetWrapper.prototype, "dispose");
+        const faces = () => Array.from({ length: 6 }, () => new Uint8Array(4));
+
+        await expect(UploadRadianceLevelsAsync(texture, [faces(), faces()])).rejects.toThrow("needs a scene");
+
+        expect(texture.isReady).toBe(false);
+        expect(swapAndDie).not.toHaveBeenCalled();
+        // the temporary textures, blob URLs, render target and post process are released
+        expect(createTexture).toHaveBeenCalledTimes(12);
+        for (const result of createTexture.mock.results) {
+            expect((result.value as InternalTexture)._references).toBe(0);
+        }
+        expect(revokeObjectURL).toHaveBeenCalledTimes(createObjectURL.mock.calls.length);
+        expect(rttDispose).toHaveBeenCalledTimes(1);
+        expect(engine.postProcesses.length).toBe(0);
+        engine.dispose();
+    });
+});
+
 describe("UploadEnvLevelsAsync", () => {
     it("does not create the irradiance texture again when the environment texture is released while decoding", async () => {
         const engine = new NullEngine();

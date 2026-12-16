@@ -640,8 +640,10 @@ async function _OnImageReadyAsync(
                         effect.setFloat2("scale", 1, engine._features.needsInvertingBitmap && image instanceof ImageBitmap ? -1 : 1);
                     };
 
-                    // With no scene left (all disposed while the images were decoding) there is nothing to render with, but still clean up and settle
-                    if (engine.scenes.length) {
+                    // Released while the images were decoding: nothing to decode into, but still clean up and settle. A texture still in
+                    // use needs a scene to decode with: without one it is left not ready, the upload rejects.
+                    const released = texture._references === 0;
+                    if (!released && engine.scenes.length) {
                         engine.scenes[0].postProcessManager.directRender([rgbdPostProcess], cubeRtt, true, face, i);
                         engine.restoreDefaultFramebuffer();
                     }
@@ -649,7 +651,11 @@ async function _OnImageReadyAsync(
                     // Cleanup
                     tempTexture.dispose();
                     URL.revokeObjectURL(url);
-                    resolve();
+                    if (released || engine.scenes.length) {
+                        resolve();
+                    } else {
+                        reject(new Error("Decoding the environment texture needs a scene"));
+                    }
                 });
             });
         } else {
@@ -912,7 +918,16 @@ async function _UploadLevelsAsync(
         }
     }
 
-    await Promise.all(promises);
+    // every face settles before the temporary render target and post process are released
+    const failures: unknown[] = [];
+    // eslint-disable-next-line github/no-then
+    await Promise.all(promises.map(async (promise) => await promise.catch((reason: unknown) => failures.push(reason))));
+    if (failures.length) {
+        // nothing is swapped into the texture, which stays not ready
+        cubeRtt?.dispose();
+        rgbdPostProcess?.dispose();
+        throw failures[0];
+    }
 
     // Fill remaining mipmaps with black textures.
     if (imageData.length < mipmapsCount) {
