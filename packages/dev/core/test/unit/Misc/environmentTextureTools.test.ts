@@ -4,7 +4,8 @@ import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/
 import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { type EnvironmentTextureInfo } from "core/Misc/environmentTextureTools";
 import { Scene } from "core/scene";
-import { UploadEnvLevelsAsync, UploadRadianceLevelsAsync } from "core/Misc/environmentTextureTools";
+import { UploadEnvLevelsAsync, UploadIrradianceLevelsAsync, UploadRadianceLevelsAsync } from "core/Misc/environmentTextureTools";
+import { _ENVTextureLoader } from "core/Materials/Textures/Loaders/envTextureLoader";
 import "core/Shaders/postprocess.vertex";
 import "core/Shaders/rgbdDecode.fragment";
 
@@ -117,6 +118,85 @@ describe("UploadRadianceLevelsAsync with its engine disposed", () => {
 
         expect(swapAndDie).not.toHaveBeenCalled();
         expect(rttDispose).toHaveBeenCalledTimes(1);
+        expect(texture.isReady).toBe(false);
+    });
+});
+
+describe("UploadIrradianceLevelsAsync with its engine disposed", () => {
+    it("uploads no missing mipmap and generates none when the engine is disposed while the images decode", async () => {
+        vi.restoreAllMocks();
+        const engine = new NullEngine();
+        const caps = engine.getCaps();
+        caps.textureLOD = true;
+        caps.textureHalfFloatRender = true;
+        caps.textureHalfFloatLinearFiltering = true;
+        engine._features.supportRenderAndCopyToLodForFloatTextures = true;
+        engine._features.forceBitmapOverHTMLImageElement = true;
+        vi.spyOn(engine, "createImageBitmap").mockResolvedValue({ width: 1, height: 1, close: () => {} } as ImageBitmap);
+        new Scene(engine);
+
+        const texture = new InternalTexture(engine, InternalTextureSource.CubeRaw);
+        texture.isCube = true;
+        texture.width = texture.height = 2;
+        const uploadArrayBufferView = vi.spyOn(engine, "_uploadArrayBufferViewToTexture");
+        const generateMipMapsForCubemap = vi.spyOn(engine, "generateMipMapsForCubemap").mockImplementation(() => {});
+        const swapAndDie = vi.spyOn(RenderTargetWrapper.prototype, "_swapAndDie");
+
+        // a single level of a 2x2 irradiance texture: its second level is one to fill
+        const upload = UploadIrradianceLevelsAsync(
+            texture,
+            Array.from({ length: 6 }, () => new Uint8Array(4)),
+            2
+        );
+        engine.dispose();
+        await expect(upload).resolves.toBeUndefined();
+
+        expect(uploadArrayBufferView).not.toHaveBeenCalled();
+        expect(generateMipMapsForCubemap).not.toHaveBeenCalled();
+        expect(swapAndDie).not.toHaveBeenCalled();
+        expect(texture._irradianceTexture!.getInternalTexture()!.isReady).toBe(false);
+    });
+});
+
+describe("_ENVTextureLoader with its engine disposed", () => {
+    it("neither flags the texture ready nor notifies its load when the engine is disposed while the images decode", async () => {
+        vi.restoreAllMocks();
+        const engine = new NullEngine();
+        const caps = engine.getCaps();
+        caps.textureLOD = true;
+        caps.textureHalfFloatRender = true;
+        caps.textureHalfFloatLinearFiltering = true;
+        engine._features.supportRenderAndCopyToLodForFloatTextures = true;
+        engine._features.forceBitmapOverHTMLImageElement = true;
+        const decoded = vi.spyOn(engine, "createImageBitmap").mockResolvedValue({ width: 1, height: 1, close: () => {} } as ImageBitmap);
+        new Scene(engine);
+
+        // A 2x2 .env file: magic bytes, its manifest, then two specular levels of six one-byte faces
+        const manifest = JSON.stringify({
+            version: 2,
+            width: 2,
+            imageType: "image/png",
+            specular: { mipmaps: Array.from({ length: 12 }, (_, index) => ({ position: index, length: 1 })), lodGenerationScale: 0.8 },
+        });
+        const data = new Uint8Array([0x86, 0x16, 0x87, 0x96, 0xf6, 0xd6, 0x96, 0x36, ...Array.from(manifest, (c) => c.charCodeAt(0)), 0, ...new Uint8Array(12)]);
+        // A texture still referenced when the engine is disposed, as when a viewer is removed
+        const texture = new InternalTexture(engine, InternalTextureSource.CubeRaw);
+        texture.isCube = true;
+        const loaded = vi.fn();
+        texture.onLoadedObservable.add(loaded);
+        const onLoad = vi.fn();
+        const onError = vi.fn();
+
+        new _ENVTextureLoader().loadCubeData(data, texture, false, onLoad, onError);
+        engine.dispose();
+        await vi.waitFor(() => expect(decoded).toHaveBeenCalledTimes(12));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        expect(texture.isReady).toBe(false);
+        expect(loaded).not.toHaveBeenCalled();
+        expect(onLoad).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+        expect(texture.onLoadedObservable.hasObservers()).toBe(false);
     });
 });
 

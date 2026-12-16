@@ -602,6 +602,15 @@ export function UploadEnvLevelsAsync(texture: InternalTexture, data: ArrayBuffer
     return Promise.all(promises);
 }
 
+/**
+ * An upload into a texture is abandoned when the texture is released while its images decode, by itself or with its engine
+ * @param texture the texture the upload is for
+ * @returns whether the upload is abandoned
+ */
+function _IsUploadAbandoned(texture: InternalTexture): boolean {
+    return texture._references === 0 || texture.getEngine().isDisposed;
+}
+
 async function _OnImageReadyAsync(
     image: HTMLImageElement | ImageBitmap,
     engine: Engine | WebGPUEngine,
@@ -642,7 +651,7 @@ async function _OnImageReadyAsync(
 
                     // Released while the images were decoding (or its engine disposed): nothing to decode into, but still clean up and
                     // settle. A texture still in use needs a scene to decode with: without one it is left not ready, the upload rejects.
-                    const released = texture._references === 0 || engine.isDisposed;
+                    const released = _IsUploadAbandoned(texture);
                     if (!released && engine.scenes.length) {
                         engine.scenes[0].postProcessManager.directRender([rgbdPostProcess], cubeRtt, true, face, i);
                         engine.restoreDefaultFramebuffer();
@@ -690,6 +699,11 @@ export async function UploadRadianceLevelsAsync(texture: InternalTexture, imageD
 
     await _UploadLevelsAsync(texture, imageData, true, imageType);
 
+    // Abandoned while the images were decoding: nothing was decoded into it, it stays not ready
+    if (_IsUploadAbandoned(texture)) {
+        return;
+    }
+
     // Flag internal texture as ready in case they are in use.
     texture.isReady = true;
 }
@@ -728,8 +742,8 @@ export async function UploadIrradianceLevelsAsync(
 
     await _UploadLevelsAsync(texture, [imageData], false, imageType);
 
-    // Released while the images were decoding (with the environment texture, or its engine): do not create its GPU texture again
-    if (texture._references === 0 || engine.isDisposed) {
+    // Abandoned while the images were decoding (released with the environment texture, or its engine): do not create its GPU texture again
+    if (_IsUploadAbandoned(texture)) {
         return;
     }
 
@@ -929,6 +943,13 @@ async function _UploadLevelsAsync(
         throw failures[0];
     }
 
+    // Abandoned while the images were decoding: no further upload, nothing is swapped into the texture, which stays not ready
+    if (_IsUploadAbandoned(texture)) {
+        cubeRtt?.dispose();
+        rgbdPostProcess?.dispose();
+        return;
+    }
+
     // Fill remaining mipmaps with black textures.
     if (imageData.length < mipmapsCount) {
         let data: ArrayBufferView;
@@ -955,10 +976,8 @@ async function _UploadLevelsAsync(
         }
     }
 
-    // Release temp RTT (the texture may have been disposed while decoding, then there is nothing to swap into).
-    if (cubeRtt && (texture._references === 0 || engine.isDisposed)) {
-        cubeRtt.dispose();
-    } else if (cubeRtt) {
+    // Release temp RTT.
+    if (cubeRtt) {
         const irradiance = texture._irradianceTexture;
         texture._irradianceTexture = null;
         engine._releaseTexture(texture);

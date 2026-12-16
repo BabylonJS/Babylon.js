@@ -45,6 +45,11 @@ export class _ENVTextureLoader implements IInternalTextureLoader {
                 // eslint-disable-next-line github/no-then
                 UploadEnvLevelsAsync(texture, data, info).then(
                     () => {
+                        // Abandoned while the images were decoding (released, or its engine disposed): not loaded, so neither ready nor notified
+                        if (texture._references === 0 || texture.getEngine().isDisposed) {
+                            texture.onLoadedObservable.clear();
+                            return;
+                        }
                         texture.isReady = true;
                         texture.onLoadedObservable.notifyObservers(texture);
                         texture.onLoadedObservable.clear();
