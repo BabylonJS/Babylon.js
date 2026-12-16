@@ -307,14 +307,12 @@ describe("DrawWrapper effect ownership", () => {
         }
         expect(new Set(prewarmed).size).toBe(15);
 
-        // the older variants are released at the end of the next frame, as the frame in progress could still draw with them
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        engine.beginFrame();
-        engine.endFrame();
+        // the material does not draw with the prewarmed effects: the older variants are released at once, without waiting for a frame
         expect(held()).toEqual(prewarmed.slice(12));
         expect(held().every((effect) => effect._refCount === 1)).toBe(true);
         expect(prewarmed.slice(0, 12).every((effect) => effect.isDisposed)).toBe(true);
     });
+
     it("releases the effects forceCompilationAsync compiled for variants of a material with the scene, without another frame", async () => {
         const material = new StandardMaterial("standard", scene);
         const box = MeshBuilder.CreateBox("box", {}, scene);
