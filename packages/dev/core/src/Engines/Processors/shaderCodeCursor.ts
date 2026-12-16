@@ -32,13 +32,13 @@ export class ShaderCodeCursor {
         this._codes.clear();
         this._goesOn.clear();
         let blockCommentDepth = 0;
-        // The line goes on the directive before it, which ended in a backslash
+        // The line goes on the directive before it, which ended in a backslash or inside a block comment
         let continued = false;
 
         for (const line of value) {
             // Skip empty lines
             if (!line || line === "\r") {
-                continued = false;
+                continued = continued && blockCommentDepth > 0;
                 continue;
             }
 
@@ -60,7 +60,7 @@ export class ShaderCodeCursor {
                 for (let index = first; index < this._lines.length - 1; index++) {
                     this._goesOn.add(index);
                 }
-                continued = trimmed.endsWith("\\");
+                continued = blockCommentDepth > 0 || trimmed.endsWith("\\");
                 continue;
             }
 
@@ -68,10 +68,30 @@ export class ShaderCodeCursor {
             const isDirective = !startsInBlockComment && trimmed[0] === "#";
             if (isDirective || (!startsInBlockComment && trimmed.startsWith("//"))) {
                 const text = isDirective && line[0] !== "#" ? trimmed : line;
+                continued = isDirective && (blockCommentDepth > 0 || trimmed.endsWith("\\"));
+                if (!isDirective || !hasComment) {
+                    this._pushLine(text, text);
+                    continue;
+                }
+
                 // a directive is written out whole and read without its comments: a "#else" in its comment is no directive
                 const from = line.indexOf(text);
-                this._pushLine(text, isDirective && hasComment ? ShaderCodeCursor._Code(line, inComment, from, from + text.length).trimEnd() : text);
-                continued = isDirective && trimmed.endsWith("\\");
+                const to = from + text.length;
+                let last = to;
+                while (inComment[last - 1] || line[last - 1].trim() === "") {
+                    last--;
+                }
+                const code = ShaderCodeCursor._Code(line, inComment, from, last);
+                const comment = line.substring(last, to);
+                if (continued && comment.trim()) {
+                    // A comment that goes on to the next line goes apart, on the same line: a directive that is rewritten, or not written, would take
+                    // its start away
+                    this._goesOn.add(this._lines.length);
+                    this._pushLine(line.substring(from, last), code);
+                    this._pushComment(comment);
+                } else {
+                    this._pushLine(text, code);
+                }
                 continue;
             }
 

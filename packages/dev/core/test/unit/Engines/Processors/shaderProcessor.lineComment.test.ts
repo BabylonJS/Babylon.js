@@ -107,6 +107,32 @@ describe("ShaderProcessor: comments that hold semicolons", () => {
         }
     });
 
+    it("migrates a declaration on the line of its directive, and keeps both ends of a comment that goes on after it, with the real WebGL2 processor", () => {
+        for (const indent of ["", "    "]) {
+            const migrated = (code: string) => processed(`${indent}${code}\nDECLARE\nvoid main() {}`, new WebGL2ShaderProcessor());
+
+            expect(migrated("#define DECLARE varying vec2 vUV; /* note\ncontinued note */")).toContain("#define DECLARE in vec2 vUV; /* note\ncontinued note */\nDECLARE\n");
+            expect(migrated("#define DECLARE varying vec2 vUV; // note \\\ncontinued note")).toContain("#define DECLARE in vec2 vUV; // note \\\ncontinued note\nDECLARE\n");
+            // the macro goes on after the comment, on the line the comment ends at
+            expect(migrated("#define DECLARE varying vec2 vUV; /* note\n\ncontinued note */ varying vec2 vUV2; float f;")).toContain(
+                "#define DECLARE in vec2 vUV; /* note\ncontinued note */ in vec2 vUV2; float f;\nDECLARE\n"
+            );
+        }
+    });
+
+    it("keeps both ends of a comment that goes on after a condition, with the branch it is in", () => {
+        for (const indent of ["", "    "]) {
+            const source = ["#ifdef FOO /* one; #else", "more */", "foo();", "#else // two \\", "more", "bar();", "#endif /* three", "more */", "void main() {}"].join(
+                "\n" + indent
+            );
+            const taken = processed("#define FOO\n" + indent + source);
+            expect(taken).toContain("#define FOO\n/* one; #else\nmore */\nfoo();\n/* three\nmore */\nvoid main() {}\n");
+            const other = processed(indent + source);
+            expect(other).toContain("// two \\\nmore\nbar();\n/* three\nmore */\nvoid main() {}\n");
+            expect(other).not.toContain("one");
+        }
+    });
+
     it("migrates only the varying qualifier on a line a macro goes on to, not a name that holds the word, with the real WebGL2 processor", () => {
         const macro = "#define DECLARE \\\n    varying vec2 vUV; float f(float varyingValue) { return varyingValue; }";
         for (const indent of ["", "    "]) {
