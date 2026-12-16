@@ -329,7 +329,7 @@ class _InternalAbstractMeshDataInfo {
     public _meshBlendingTag = 0;
     public _bakedVertexAnimationManager: Nullable<IBakedVertexAnimationManager> = null;
     public _material: Nullable<Material> = null;
-    public _materialForRenderPass: Array<Material | undefined>; // map a render pass id (index in the array) to a Material
+    public _materialForRenderPass: Array<Material | undefined> = undefined!; // map a render pass id (index in the array) to a Material
     public _positions: Nullable<Vector3[]> = null;
     public _pointerOverDisableMeshTesting: boolean = false;
     // Collisions
@@ -702,7 +702,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * Whether this mesh participates in pointer-move ray picking.
      * @internal
      */
-    public _isPointerMovePickable: boolean | undefined;
+    public _isPointerMovePickable: boolean | undefined = undefined;
 
     /**
      * Gets or sets a boolean indicating if the mesh can be near picked (touched by the XR controller or hands). Default is false
@@ -1112,7 +1112,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * Gets or sets the list of subMeshes
      * @see https://doc.babylonjs.com/features/featuresDeepDive/materials/using/multiMaterials
      */
-    public subMeshes: SubMesh[];
+    public subMeshes: SubMesh[] = undefined!;
 
     /** @internal */
     public _intersectionsInProgress = new Array<AbstractMesh>();

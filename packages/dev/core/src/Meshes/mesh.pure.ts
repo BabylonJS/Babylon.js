@@ -94,7 +94,7 @@ let _NextPackedInstancesEpoch = 0;
  **/
 class _InstanceDataStorageRenderPass {
     /** @internal */
-    public visibleInstances: Nullable<IInstanceDataStorageRenderPassVisibleInstances>;
+    public visibleInstances: Nullable<IInstanceDataStorageRenderPassVisibleInstances> = null;
     /** @internal */
     public batchCache = new _InstancesBatch(this);
     /** @internal */
@@ -102,21 +102,21 @@ class _InstanceDataStorageRenderPass {
     /** @internal */
     public instancesBufferSize = 32 * 16 * 4; // let's start with a maximum of 32 instances
     /** @internal */
-    public instancesBuffer: Nullable<Buffer>;
+    public instancesBuffer: Nullable<Buffer> = null;
     /** @internal */
-    public instancesPreviousBuffer: Nullable<Buffer>;
+    public instancesPreviousBuffer: Nullable<Buffer> = null;
     /** @internal */
     public _instancesBufferCapacity = 0;
     /** @internal */
     public _instancesPreviousBufferCapacity = 0;
     /** @internal */
-    public instancesData: Float32Array;
+    public instancesData: Float32Array = undefined!;
     /** @internal */
-    public instancesPreviousData: Float32Array;
+    public instancesPreviousData: Float32Array = undefined!;
     /** @internal */
-    public previousBatch: Nullable<_InstancesBatch>;
+    public previousBatch: Nullable<_InstancesBatch> = null;
     /** @internal */
-    public previousRenderId: number;
+    public previousRenderId: number = undefined!;
     /** @internal */
     public _batchRevision = 0;
     /** @internal */
@@ -178,25 +178,25 @@ class _InstanceDataStorage {
     /** @internal */
     public renderPasses: { [id: number]: _InstanceDataStorageRenderPass } = {};
     /** @internal */
-    public dataStorageRenderPass: _InstanceDataStorageRenderPass; // used over renderPasses when useMonoDataStorageRenderPass is true
+    public dataStorageRenderPass: _InstanceDataStorageRenderPass = undefined!; // used over renderPasses when useMonoDataStorageRenderPass is true
     /** @internal */
-    public useMonoDataStorageRenderPass: boolean;
+    public useMonoDataStorageRenderPass: boolean = false;
     /** @internal */
-    public overridenInstanceCount: number;
+    public overridenInstanceCount: number = undefined!;
     /** @internal */
-    public isFrozen: boolean;
+    public isFrozen: boolean = false;
     /** @internal */
-    public forceMatrixUpdates: boolean;
+    public forceMatrixUpdates: boolean = false;
     /** @internal */
-    public hardwareInstancedRendering: boolean;
+    public hardwareInstancedRendering: boolean = false;
     /** @internal */
-    public manualUpdate: boolean;
+    public manualUpdate: boolean = false;
     /** @internal */
-    public previousManualUpdate: boolean;
+    public previousManualUpdate: boolean = false;
     /** @internal */
-    public masterMeshPreviousWorldMatrix: Nullable<Matrix>;
+    public masterMeshPreviousWorldMatrix: Nullable<Matrix> = null;
     /** @internal */
-    public engine: AbstractEngine;
+    public engine: AbstractEngine = undefined!;
     /** @internal */
     public _trackedAlternateInstances: Nullable<Set<InstancedMesh>> = null;
     /** @internal */
@@ -238,13 +238,13 @@ class _ThinInstanceDataStorage {
     /** @internal */
     public matrixData: Nullable<Float32Array> = null;
     /** @internal */
-    public previousMatrixData: Nullable<Float32Array>;
+    public previousMatrixData: Nullable<Float32Array> = null;
     /** @internal */
     public boundingVectors: Array<Vector3> = [];
     /** @internal */
     public worldMatrices: Nullable<Matrix[]> = null;
     /** @internal */
-    public masterMeshPreviousWorldMatrix: Nullable<Matrix>;
+    public masterMeshPreviousWorldMatrix: Nullable<Matrix> = null;
     /** @internal */
     public userBuffersStorage: any = undefined;
 }
@@ -254,16 +254,16 @@ class _ThinInstanceDataStorage {
  **/
 class _InternalMeshDataInfo {
     // Events
-    public _onBeforeRenderObservable: Nullable<Observable<Mesh>>;
-    public _onBeforeBindObservable: Nullable<Observable<Mesh>>;
-    public _onAfterRenderObservable: Nullable<Observable<Mesh>>;
-    public _onBeforeDrawObservable: Nullable<Observable<Mesh>>;
+    public _onBeforeRenderObservable: Nullable<Observable<Mesh>> = null;
+    public _onBeforeBindObservable: Nullable<Observable<Mesh>> = null;
+    public _onAfterRenderObservable: Nullable<Observable<Mesh>> = null;
+    public _onBeforeDrawObservable: Nullable<Observable<Mesh>> = null;
     public _onBeforeDrawObserver: Nullable<Observer<Mesh>> = null;
-    public _onBetweenPassObservable: Nullable<Observable<SubMesh>>;
+    public _onBetweenPassObservable: Nullable<Observable<SubMesh>> = null;
 
     public _areNormalsFrozen: boolean = false; // Will be used by ribbons mainly
-    public _sourcePositions: Nullable<Float32Array>; // Will be used to save original positions when using software skinning
-    public _sourceNormals: Nullable<Float32Array>; // Will be used to save original normals when using software skinning
+    public _sourcePositions: Nullable<Float32Array> = null; // Will be used to save original positions when using software skinning
+    public _sourceNormals: Nullable<Float32Array> = null; // Will be used to save original normals when using software skinning
 
     // Will be used to save a source mesh reference, If any
     public _source: Nullable<Mesh> = null;
@@ -275,9 +275,9 @@ class _InternalMeshDataInfo {
     public _LODLevels = new Array<MeshLODLevel>();
     /** Alternative definition of LOD level, using screen coverage instead of distance */
     public _useLODScreenCoverage: boolean = false;
-    public _checkReadinessObserver: Nullable<Observer<Scene>>;
+    public _checkReadinessObserver: Nullable<Observer<Scene>> = null;
 
-    public _onMeshReadyObserverAdded: (observer: Observer<Mesh>) => void;
+    public _onMeshReadyObserverAdded: (observer: Observer<Mesh>) => void = undefined!;
 
     public _effectiveMaterial: Nullable<Material> = null;
 
@@ -285,9 +285,9 @@ class _InternalMeshDataInfo {
 
     public _overrideRenderingFillMode: Nullable<number> = null;
 
-    public _sideOrientation: number;
+    public _sideOrientation: number = undefined!;
 
-    public _effectiveSideOrientation: number;
+    public _effectiveSideOrientation: number = undefined!;
 }
 
 /**

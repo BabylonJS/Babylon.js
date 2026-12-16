@@ -115,7 +115,7 @@ export class Node implements IBehaviorAware<Node> {
     public metadata: any = null;
 
     /** @internal */
-    public _internalMetadata: any;
+    public _internalMetadata: any = undefined;
 
     /**
      * For internal use only. Please do not use.
@@ -126,7 +126,7 @@ export class Node implements IBehaviorAware<Node> {
      * List of inspectable custom properties (used by the Inspector)
      * @see https://doc.babylonjs.com/toolsAndResources/inspector#extensibility
      */
-    public inspectableCustomProperties: IInspectable[];
+    public inspectableCustomProperties: IInspectable[] = undefined!;
 
     /**
      * Gets or sets the accessibility tag to describe the node for accessibility purpose.
