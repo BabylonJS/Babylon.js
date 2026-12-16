@@ -109,7 +109,12 @@ function IsExecutionSnapshot(value: unknown): value is IExecutionSnapshot {
     );
 }
 
-function IsRunError(value: unknown): value is IRunError {
+/**
+ * Validates the known fields of a structured runner error.
+ * @param value Error from an adapter or runner message.
+ * @returns Whether the value satisfies the runner error contract.
+ */
+export function IsRunError(value: unknown): value is IRunError {
     return (
         IsRecord(value) &&
         typeof value.message === "string" &&

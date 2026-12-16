@@ -11,7 +11,7 @@ vi.mock(
     { virtual: true }
 );
 
-import { ParseSnippetResponse } from "../../src/snippetLoader";
+import { ParseSnippetResponse, PlaygroundDocumentRequiresPreviewError } from "../../src/snippetLoader";
 import { type ISnippetServerResponse } from "../../src/types";
 
 function makeResponse(payload: unknown): ISnippetServerResponse {
@@ -43,9 +43,29 @@ describe("snippetLoader", () => {
         delete (globalThis as any).__sideMarker;
     });
 
+    it.each(["direct", "code", "unicode"])("rejects an explicit V3 document in %s before transpiling or running it", async (representation) => {
+        const document = {
+            formatVersion: 3,
+            entry: "index.ts",
+            files: { "index.ts": "globalThis.__sideMarker = 'loaded'; export function createScene() {}" },
+        };
+        const source = JSON.stringify(document);
+        const payload =
+            representation === "direct"
+                ? document
+                : representation === "code"
+                  ? { code: source }
+                  : { code: "var createScene = function () {};", unicode: btoa(source), version: 2 };
+        const transpile = vi.fn();
+        await expect(ParseSnippetResponse(makeResponse(payload), "V3#0", { moduleFormat: "script", transpile })).rejects.toBeInstanceOf(PlaygroundDocumentRequiresPreviewError);
+        expect(transpile).not.toHaveBeenCalled();
+        expect((globalThis as any).__sideMarker).toBeUndefined();
+    });
+
     it("initializes metadata for V1 JS snippets so consumers can branch on it", async () => {
         const response = makeResponse({
-            code: "var createScene = function (engine, canvas) { return { engine, canvas, source: 'v1-js' }; };",
+            version: 3,
+            code: "var createScene = function (engine, canvas) { return { engine, canvas, source: 'v1-js', formatVersion: 3 }; };",
         });
 
         const result = await ParseSnippetResponse(response, "TEST#0", { moduleFormat: "script" });
@@ -59,7 +79,7 @@ describe("snippetLoader", () => {
         expect(result.sceneFunctionName).toBe("default");
 
         const scene = await result.createScene({ id: "engine" } as any, { id: "canvas" } as any);
-        expect(scene).toEqual({ engine: { id: "engine" }, canvas: { id: "canvas" }, source: "v1-js" });
+        expect(scene).toEqual({ engine: { id: "engine" }, canvas: { id: "canvas" }, source: "v1-js", formatVersion: 3 });
     });
 
     it("supports V1 TS Playground class snippets in script mode", async () => {
@@ -87,6 +107,7 @@ describe("snippetLoader", () => {
     it("executes V2 multi-file snippets in script mode with relative imports and side effects", async () => {
         const manifest = {
             v: 2,
+            formatVersion: "3",
             language: "JS",
             entry: "index.js",
             imports: {},

@@ -48,6 +48,12 @@ export interface ITextureMergeConfiguration {
     /** Whether to generate mipmaps for the output texture */
     generateMipMaps?: boolean;
     /**
+     * The texture type of the output texture (default: Constants.TEXTURETYPE_HALF_FLOAT). Rendering to a half-float
+     * texture needs an engine that supports it (getCaps().textureHalfFloatRender); Constants.TEXTURETYPE_UNSIGNED_BYTE
+     * renders on any engine, with 8 bits per channel.
+     */
+    outputTextureType?: number;
+    /**
      * Whether the output texture is sampled as a single texture with one set of sampling parameters.
      * When true, every input texture must use the same UV set as the first input texture (inputs on other
      * UV sets are replaced by a constant 1.0 and a warning is logged), the output takes its UV set and wrap
@@ -84,7 +90,8 @@ function IsConstantInput(input: ChannelInput): input is IConstantChannelInput {
 
 /**
  * @internal
- * Merge multiple texture channels into a single texture
+ * Merge multiple texture channels into a single texture. If rendering fails, the texture is
+ * disposed and the returned promise rejects.
  * @param name Name for the resulting texture
  * @param config Merge configuration
  * @param scene Scene to create the texture in
@@ -185,7 +192,7 @@ export async function MergeTexturesAsync(name: string, config: ITextureMergeConf
 
     // Create the procedural texture
     const outputTextureOptions: IProceduralTextureCreationOptions = {
-        type: Constants.TEXTURETYPE_HALF_FLOAT,
+        type: config.outputTextureType ?? Constants.TEXTURETYPE_HALF_FLOAT,
         format: Constants.TEXTUREFORMAT_RGBA,
         samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE,
         generateDepthBuffer: false,
@@ -249,17 +256,23 @@ export async function MergeTexturesAsync(name: string, config: ITextureMergeConf
         }
     }
 
-    return await new Promise<ProceduralTexture>((resolve, reject) => {
-        // Compile and render
-        proceduralTexture.executeWhenReady(() => {
-            try {
-                proceduralTexture.render();
-                resolve(proceduralTexture);
-            } catch (error) {
-                reject(error instanceof Error ? error : new Error(String(error)));
-            }
+    try {
+        return await new Promise<ProceduralTexture>((resolve, reject) => {
+            // Compile and render
+            proceduralTexture.executeWhenReady(() => {
+                try {
+                    proceduralTexture.render();
+                    resolve(proceduralTexture);
+                } catch (error) {
+                    reject(error instanceof Error ? error : new Error(String(error)));
+                }
+            });
         });
-    });
+    } catch (error) {
+        // The caller never receives the texture, so release it.
+        proceduralTexture.dispose();
+        throw error;
+    }
 }
 
 /**

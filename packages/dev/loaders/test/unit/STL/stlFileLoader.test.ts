@@ -72,6 +72,24 @@ describe("STLFileLoader", () => {
         expect(importNames(null, BinaryStl())).toEqual(["stlmesh"]);
     });
 
+    it("rejects a binary STL when the declared face count does not fit", () => {
+        expect(() => importNames(null, BinaryStl().slice(0, -1))).toThrow("STL face count is 1, but only 0 fit in the data.");
+        expect(scene.meshes).toHaveLength(0);
+    });
+
+    it("loads an exact-size binary STL whose header starts with solid", () => {
+        const data = BinaryStl();
+        new Uint8Array(data).set(new TextEncoder().encode("solid"));
+        expect(importNames(null, data)).toEqual(["stlmesh"]);
+    });
+
+    it("allows trailing bytes after the declared binary STL faces", () => {
+        const source = BinaryStl();
+        const data = new ArrayBuffer(source.byteLength + 1);
+        new Uint8Array(data).set(new Uint8Array(source));
+        expect(importNames(null, data)).toEqual(["stlmesh"]);
+    });
+
     it("parses decimal and scientific notation without ambiguous numeric matching", () => {
         const data = `solid numeric
 facet normal 1. -2.5 .3e+2

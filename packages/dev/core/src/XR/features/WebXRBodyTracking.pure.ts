@@ -2566,10 +2566,17 @@ export class WebXRBodyTracking extends WebXRAbstractFeature {
         // Temporarily clear the native feature name so super.attach() does
         // not reject when "body-tracking" is absent from enabledFeatures.
         // The actual data availability is checked every frame in _onXRFrame.
-        const nativeName = this.xrNativeFeatureName;
-        this.xrNativeFeatureName = "";
-        const attached = super.attach();
-        this.xrNativeFeatureName = nativeName;
+        // Write the backing field, not the setter: the setter is the "enabled too late" diagnostic and would warn on
+        // every successful attach to a session that does not list "body-tracking".
+        const nativeName = this._xrNativeFeatureName;
+        this._xrNativeFeatureName = "";
+        let attached: boolean;
+        try {
+            attached = super.attach();
+        } finally {
+            // the name is also what the features manager requests for the next session
+            this._xrNativeFeatureName = nativeName;
+        }
         if (!attached) {
             this._lastFrameDebugInfo = "super.attach() returned false";
             return false;

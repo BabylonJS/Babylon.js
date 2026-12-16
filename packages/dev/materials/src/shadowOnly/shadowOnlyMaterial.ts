@@ -267,7 +267,6 @@ export class ShadowOnlyMaterial extends PushMaterial {
             PrepareAttributesForInstances(attribs, defines);
 
             const shaderName = "shadowOnly";
-            const join = defines.toString();
             const uniforms = [
                 "world",
                 "view",
@@ -310,6 +309,8 @@ export class ShadowOnlyMaterial extends PushMaterial {
             this._eventInfo.mesh = mesh;
             this._eventInfo.indexParameters = indexParameters;
             this._callbackPluginEventGeneric(MaterialPluginEvent.PrepareEffect, this._eventInfo);
+            // the plugins can set defines when the effect is prepared (see MaterialPluginManager)
+            const join = defines.toString();
 
             subMesh.setEffect(
                 scene.getEngine().createEffect(

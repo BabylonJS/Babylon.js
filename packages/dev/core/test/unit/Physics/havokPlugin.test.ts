@@ -1,8 +1,10 @@
 import { Vector3 } from "core/Maths/math.vector";
+import { type Mesh } from "core/Meshes/mesh";
+import { Observable } from "core/Misc/observable";
 import { type TransformNode } from "core/Meshes/transformNode";
-import { PhysicsPrestepType } from "core/Physics/v2/IPhysicsEnginePlugin";
+import { type IBasePhysicsCollisionEvent, type IPhysicsCollisionEvent, PhysicsEventType, PhysicsMotionType, PhysicsPrestepType } from "core/Physics/v2/IPhysicsEnginePlugin";
 import { HavokPlugin } from "core/Physics/v2/Plugins/havokPlugin";
-import { type PhysicsBody } from "core/Physics/v2/physicsBody";
+import { PhysicsBody } from "core/Physics/v2/physicsBody";
 import { PhysicsRaycastResult } from "core/Physics/physicsRaycastResult";
 import { ProximityCastResult } from "core/Physics/proximityCastResult";
 import { ShapeCastResult } from "core/Physics/shapeCastResult";
@@ -58,6 +60,7 @@ function createPlugin(worldRegions: TestWorldRegion[], initialBodyCounts: Readon
         _worldRegions: worldRegions,
         _worldRegionsPendingRelease: new Set(),
         _bodyCollisionObservable: new Map(),
+        _bodyCollisionEndedObservable: new Map(),
         _bodies: new Map(),
         _fixedTimeStep: 1 / 60,
         _floatingOriginWorldRadius: 100_000,
@@ -68,11 +71,25 @@ function createPlugin(worldRegions: TestWorldRegion[], initialBodyCounts: Readon
     return { plugin, hknp, executionOrder };
 }
 
-function createBody(worldRegion: TestWorldRegion): PhysicsBody {
+function createBody(worldRegion: TestWorldRegion, bodyId: bigint = 1n): PhysicsBody {
     return {
-        _pluginData: { hpBodyId: [1n], worldRegion },
+        _pluginData: { hpBodyId: [bodyId], worldRegion },
         _pluginDataInstances: [],
     } as unknown as PhysicsBody;
+}
+
+// Gives the body the real dispose() of PhysicsBody, which removes it from the plugin and releases it.
+function makeDisposable(plugin: HavokPlugin, body: PhysicsBody): PhysicsBody {
+    return Object.assign(Object.setPrototypeOf(body, PhysicsBody.prototype) as PhysicsBody, {
+        _isDisposed: false,
+        _collisionCBEnabled: false,
+        _collisionEndedCBEnabled: false,
+        _nodeDisposeObserver: null,
+        _physicsEngine: { removeBody: vi.fn() },
+        _physicsPlugin: plugin,
+        transformNode: {},
+        shape: null,
+    });
 }
 
 describe("HavokPlugin world region configuration", () => {
@@ -273,5 +290,148 @@ describe("HavokPlugin queries with no available world region", () => {
         expect(() => plugin.shapeCast({ ...baseQuery, ignoreBody } as unknown as IPhysicsShapeCastQuery, inputShapeResult, hitShapeResult)).not.toThrow();
         expect(inputShapeResult.hasHit).toBe(false);
         expect(hitShapeResult.hasHit).toBe(false);
+    });
+});
+
+describe("HavokPlugin per-body collision observables", () => {
+    const eventType = {
+        COLLISION_STARTED: { value: 1 },
+        COLLISION_CONTINUED: { value: 2 },
+        COLLISION_FINISHED: { value: 4 },
+    };
+    const region = { world: 1n, floatingOrigin: Vector3.Zero(), gravity: [0, 0, 0] };
+
+    // One collision event of the given type between a body with id 1 and a body with id 2.
+    function createCollision(nativeType: number) {
+        const { plugin, hknp } = createPlugin([region], new Map([[region.world, 2]]));
+        const buffer = new ArrayBuffer(256);
+        const eventAddress = 8;
+        const event = new Int32Array(buffer, eventAddress);
+        // Type, body A id and body B id, at the offsets CollisionEvent.readToRef reads.
+        event[0] = nativeType;
+        event[2] = 1;
+        event[18] = 2;
+        hknp.HP_World_GetCollisionEvents.mockReturnValue([0, eventAddress]);
+        Object.assign(hknp, { EventType: eventType, HEAPU8: { buffer }, HP_Body_Release: vi.fn(), HP_World_GetNextCollisionEvent: vi.fn(() => 0) });
+        const onCollisionObservable = new Observable<IPhysicsCollisionEvent>();
+        const onCollisionEndedObservable = new Observable<IBasePhysicsCollisionEvent>();
+        Object.assign(plugin, { world: region.world, onCollisionObservable, onCollisionEndedObservable, _tmpVec3: [new Vector3()] });
+        const bodyA = createBody(region, 1n);
+        const bodyB = createBody(region, 2n);
+        plugin["_bodies"].set(1n, { body: bodyA, index: 0 });
+        plugin["_bodies"].set(2n, { body: bodyB, index: 0 });
+        return { plugin, bodyA, bodyB, onCollisionObservable, onCollisionEndedObservable };
+    }
+
+    it.each([
+        ["started", eventType.COLLISION_STARTED.value, []],
+        ["continued", eventType.COLLISION_CONTINUED.value, []],
+        ["finished", eventType.COLLISION_FINISHED.value, [PhysicsEventType.COLLISION_FINISHED]],
+    ])("notifies the collision ended observable only when a collision finishes (%s event)", (_, nativeType, expected) => {
+        const { plugin, bodyA } = createCollision(nativeType);
+        const received: string[] = [];
+        plugin.getCollisionEndedObservable(bodyA).add((collision) => received.push(collision.type));
+
+        plugin["_notifyCollisions"]();
+
+        expect(received).toEqual(expected);
+    });
+
+    it.each([
+        ["started", eventType.COLLISION_STARTED.value, PhysicsEventType.COLLISION_FINISHED, 2, 0],
+        ["finished", eventType.COLLISION_FINISHED.value, PhysicsEventType.COLLISION_STARTED, 0, 2],
+    ])("routes a %s event by its reported type when a world observer rewrites the payload", (_, nativeType, rewrittenType, collisions, ended) => {
+        const { plugin, bodyA, bodyB, onCollisionObservable, onCollisionEndedObservable } = createCollision(nativeType);
+        onCollisionObservable.add((collision) => (collision.type = rewrittenType));
+        onCollisionEndedObservable.add((collision) => (collision.type = rewrittenType));
+        const onCollision = vi.fn();
+        const onCollisionEnded = vi.fn();
+        for (const body of [bodyA, bodyB]) {
+            plugin.getCollisionObservable(body).add(onCollision);
+            plugin.getCollisionEndedObservable(body).add(onCollisionEnded);
+        }
+
+        plugin["_notifyCollisions"]();
+
+        expect(onCollision).toHaveBeenCalledTimes(collisions);
+        expect(onCollisionEnded).toHaveBeenCalledTimes(ended);
+    });
+
+    const bodyObservables = [
+        ["started", eventType.COLLISION_STARTED.value, (plugin: HavokPlugin, body: PhysicsBody) => plugin.getCollisionObservable(body) as Observable<IBasePhysicsCollisionEvent>],
+        ["finished", eventType.COLLISION_FINISHED.value, (plugin: HavokPlugin, body: PhysicsBody) => plugin.getCollisionEndedObservable(body)],
+    ] as const;
+
+    it.each(bodyObservables)("does not notify a body that the observer of the other body disposes (%s event)", (_, nativeType, getObservable) => {
+        const { plugin, bodyA, bodyB } = createCollision(nativeType);
+        makeDisposable(plugin, bodyB);
+        const onA = vi.fn(() => bodyB.dispose());
+        const onB = vi.fn();
+        getObservable(plugin, bodyA).add(onA);
+        getObservable(plugin, bodyB).add(onB);
+
+        plugin["_notifyCollisions"]();
+
+        expect(onA).toHaveBeenCalledTimes(1);
+        expect(onB).not.toHaveBeenCalled();
+    });
+
+    it.each(bodyObservables)("does not notify a body that takes over an id while the event is dispatched (%s event)", (_, nativeType, getObservable) => {
+        const { plugin, bodyA, bodyB, onCollisionObservable, onCollisionEndedObservable } = createCollision(nativeType);
+        const onReplacement = vi.fn();
+        const replaceBodies = () => {
+            for (const [id, body] of [
+                [1n, bodyA],
+                [2n, bodyB],
+            ] as const) {
+                plugin.removeBody(body);
+                const replacement = createBody(region, id);
+                plugin["_bodies"].set(id, { body: replacement, index: 0 });
+                getObservable(plugin, replacement).add(onReplacement);
+            }
+        };
+        onCollisionObservable.add(replaceBodies);
+        onCollisionEndedObservable.add(replaceBodies);
+        getObservable(plugin, bodyA).add(vi.fn());
+        getObservable(plugin, bodyB).add(vi.fn());
+
+        plugin["_notifyCollisions"]();
+
+        expect(onReplacement).not.toHaveBeenCalled();
+    });
+
+    it("drops the observables of a removed body", () => {
+        const { plugin } = createPlugin([region], new Map([[region.world, 1]]));
+        const body = createBody(region);
+        const collisionObservable = plugin.getCollisionObservable(body);
+        const collisionEndedObservable = plugin.getCollisionEndedObservable(body);
+
+        plugin.removeBody(body);
+
+        // Havok reuses the ids of released bodies, so the same id stands for the next body here.
+        expect(plugin.getCollisionObservable(body)).not.toBe(collisionObservable);
+        expect(plugin.getCollisionEndedObservable(body)).not.toBe(collisionEndedObservable);
+    });
+
+    it("drops the observables of removed thin instances", () => {
+        const { plugin, hknp } = createPlugin([region], new Map([[region.world, 2]]));
+        Object.assign(hknp, { HP_Body_Release: vi.fn() });
+        vi.spyOn(plugin, "getMotionType").mockReturnValue(PhysicsMotionType.STATIC);
+        vi.spyOn(plugin as any, "_createOrUpdateBodyInstances").mockImplementation(() => {});
+        const body = {
+            _pluginDataInstances: [
+                { hpBodyId: [1n], worldRegion: region },
+                { hpBodyId: [2n], worldRegion: region },
+            ],
+        } as unknown as PhysicsBody;
+        const mesh = { _thinInstanceDataStorage: { instancesCount: 1, matrixData: new Float32Array(16) } } as unknown as Mesh;
+        const keptObservable = plugin.getCollisionEndedObservable(body, 0);
+        plugin.getCollisionObservable(body, 1);
+        plugin.getCollisionEndedObservable(body, 1);
+
+        plugin.updateBodyInstances(body, mesh);
+
+        expect([...plugin["_bodyCollisionObservable"].keys()]).toEqual([]);
+        expect([...plugin["_bodyCollisionEndedObservable"].values()]).toEqual([keptObservable]);
     });
 });
