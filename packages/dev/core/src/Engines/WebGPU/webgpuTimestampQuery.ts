@@ -137,13 +137,21 @@ export class WebGPUTimestampQuery {
 
 /** @internal */
 export class WebGPUDurationMeasure {
+    // Some backends (notably Apple Metal) elide empty compute passes and never write their timestampWrites, leaving both
+    // start and end slots at 0. Cache a single 1x1x1 no-op compute pipeline per GPUDevice on demand so backends that
+    // support empty-pass timestamps (Vulkan, D3D12) pay zero overhead.
+    private static _NoopTimestampPipelines = new WeakMap<GPUDevice, GPUComputePipeline | null>();
+
     private _engine: WebGPUEngine;
+    private _device: GPUDevice;
     private _querySet: WebGPUQuerySet;
     private _count: number;
     private _startDescriptor: GPUComputePassDescriptor;
     private _stopDescriptor: GPUComputePassDescriptor;
     // The engine submission the commands last recorded with the query set go in (see WebGPUEngine._submissionCount)
     private _lastRecordingSubmission = -1;
+    // Keeps start() and stop() paired so a mid-frame fallback activation never subtracts a 0 start from a real end timestamp
+    private _useNoopDispatchForCurrentMeasure = false;
 
     /**
      * Whether commands of the engine's encoders that are not submitted yet reference the query set: it must not be destroyed before they are
@@ -152,25 +160,76 @@ export class WebGPUDurationMeasure {
         return this._lastRecordingSubmission === this._engine._submissionCount;
     }
 
+    private static _EnableNoopTimestampPipeline(device: GPUDevice): boolean {
+        const cached = WebGPUDurationMeasure._NoopTimestampPipelines.get(device);
+        if (cached !== undefined) {
+            return cached !== null;
+        }
+        if (typeof device.createShaderModule !== "function" || typeof device.createComputePipeline !== "function") {
+            WebGPUDurationMeasure._NoopTimestampPipelines.set(device, null);
+            return false;
+        }
+        try {
+            const module = device.createShaderModule({
+                label: "BabylonWebGPUTimestampNoopShader",
+                code: "@compute @workgroup_size(1) fn main() {}",
+            });
+            const pipeline = device.createComputePipeline({
+                label: "BabylonWebGPUTimestampNoopPipeline",
+                layout: "auto",
+                compute: {
+                    module,
+                    entryPoint: "main",
+                },
+            });
+            WebGPUDurationMeasure._NoopTimestampPipelines.set(device, pipeline);
+            return true;
+        } catch {
+            WebGPUDurationMeasure._NoopTimestampPipelines.set(device, null);
+            return false;
+        }
+    }
+
+    private _recordStampPass(encoder: GPUCommandEncoder, descriptor: GPUComputePassDescriptor, pipeline: GPUComputePipeline | null | undefined): void {
+        const pass = encoder.beginComputePass(descriptor);
+        if (pipeline && typeof pass.setPipeline === "function" && typeof pass.dispatchWorkgroups === "function") {
+            pass.setPipeline(pipeline);
+            pass.dispatchWorkgroups(1);
+        }
+        pass.end();
+    }
+
     constructor(engine: WebGPUEngine, device: GPUDevice, bufferManager: WebGPUBufferManager, count = 2, querySetLabel?: string) {
         this._engine = engine;
+        this._device = device;
         this._count = count;
         this._querySet = new WebGPUQuerySet(engine, count, WebGPUConstants.QueryType.Timestamp, device, bufferManager, true, querySetLabel);
-        // timestamps are written by passes: an empty compute pass stamps the start of the commands, another one their end
+        // timestamps are written by passes: a compute pass stamps the start of the commands, another one their end
         this._startDescriptor = { timestampWrites: { querySet: this._querySet.querySet, beginningOfPassWriteIndex: 0 } };
         this._stopDescriptor = { timestampWrites: { querySet: this._querySet.querySet, endOfPassWriteIndex: 1 } };
     }
 
     public start(encoder: GPUCommandEncoder): void {
         this._lastRecordingSubmission = this._engine._submissionCount;
-        encoder.beginComputePass(this._startDescriptor).end();
+        const pipeline = WebGPUDurationMeasure._NoopTimestampPipelines.get(this._device);
+        this._useNoopDispatchForCurrentMeasure = pipeline !== undefined && pipeline !== null;
+        this._recordStampPass(encoder, this._startDescriptor, pipeline);
     }
 
     public async stop(encoder: GPUCommandEncoder): Promise<number | null> {
         this._lastRecordingSubmission = this._engine._submissionCount;
-        encoder.beginComputePass(this._stopDescriptor).end();
+        const usedNoopDispatch = this._useNoopDispatchForCurrentMeasure;
+        const pipeline = usedNoopDispatch ? WebGPUDurationMeasure._NoopTimestampPipelines.get(this._device) : undefined;
+        this._recordStampPass(encoder, this._stopDescriptor, pipeline);
 
-        return await this._querySet.readTwoValuesAndSubtract(0, encoder);
+        let zeroPair = false;
+        const duration = await this._querySet.readTwoValuesAndSubtract(0, encoder, (first, second) => {
+            zeroPair = first === 0n && second === 0n;
+        });
+        if (duration !== null && zeroPair && !usedNoopDispatch && WebGPUDurationMeasure._EnableNoopTimestampPipeline(this._device)) {
+            return null;
+        }
+        return duration;
     }
 
     public startPass(descriptor: GPURenderPassDescriptor | GPUComputePassDescriptor, index: number): void {

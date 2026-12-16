@@ -1033,3 +1033,136 @@ describe("WebGPU frame-only timing scope isolation and counter gating", () => {
         expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
     });
 });
+
+describe("WebGPUDurationMeasure empty compute pass fallback", () => {
+    function setupComputeDevice() {
+        const t = setup();
+        const pipeline = { label: "noop-pipeline" };
+        const createShaderModule = vi.fn(() => ({ label: "noop-shader" }));
+        const createComputePipeline = vi.fn(() => pipeline);
+        Object.assign(t.device, { createShaderModule, createComputePipeline });
+        const recordedPasses: Array<{
+            descriptor: GPUComputePassDescriptor;
+            setPipeline: ReturnType<typeof vi.fn>;
+            dispatchWorkgroups: ReturnType<typeof vi.fn>;
+            end: ReturnType<typeof vi.fn>;
+        }> = [];
+        const makeEncoder = () => ({
+            beginComputePass: vi.fn((descriptor: GPUComputePassDescriptor) => {
+                const pass = { descriptor, setPipeline: vi.fn(), dispatchWorkgroups: vi.fn(), end: vi.fn() };
+                recordedPasses.push(pass);
+                return pass;
+            }),
+            resolveQuerySet: vi.fn(),
+            copyBufferToBuffer: vi.fn(),
+            finish: vi.fn(() => ({})),
+        });
+        return { ...t, pipeline, createShaderModule, createComputePipeline, recordedPasses, makeEncoder };
+    }
+
+    it("does not compile or dispatch a no-op compute shader when empty compute passes produce timestamps", async () => {
+        const t = setupComputeDevice();
+        const m = measure(t);
+        const e = t.makeEncoder();
+
+        m.start(e as any);
+        const pending = m.stop(e as any);
+        t.submitEncoders();
+        expect(await pending).toBe(2500);
+        expect(t.createShaderModule).not.toHaveBeenCalled();
+        expect(t.createComputePipeline).not.toHaveBeenCalled();
+        expect(t.recordedPasses).toHaveLength(2);
+        expect(t.recordedPasses[0].dispatchWorkgroups).not.toHaveBeenCalled();
+        expect(t.recordedPasses[1].dispatchWorkgroups).not.toHaveBeenCalled();
+    });
+
+    it("does not trigger fallback when start and end are equal but non-zero", async () => {
+        const t = setupComputeDevice();
+        t.getMappedRange.mockReturnValue(new BigUint64Array([1000n, 1000n]).buffer);
+        const m = measure(t);
+        const e = t.makeEncoder();
+
+        m.start(e as any);
+        const pending = m.stop(e as any);
+        t.submitEncoders();
+        expect(await pending).toBe(0);
+        expect(t.createComputePipeline).not.toHaveBeenCalled();
+    });
+
+    it("arms a cached 1x1x1 no-op compute dispatch after observing [0n, 0n] and reuses it across measures on the same device", async () => {
+        const t = setupComputeDevice();
+        t.getMappedRange
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([5000n, 9200n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([10000n, 13400n]).buffer);
+
+        const query = new WebGPUTimestampQuery(t.engine as any, t.device as any, t.bufferManager as any, false);
+        query.enable = true;
+
+        // Frame 1: empty compute passes elided -> [0n, 0n] -> discarded (not recorded as 0) and fallback armed.
+        const e1 = t.makeEncoder();
+        query.startFrame(e1 as any);
+        query.endFrame(e1 as any);
+        t.submitEncoders();
+        await tick();
+
+        expect(t.createShaderModule).toHaveBeenCalledTimes(1);
+        expect(t.createComputePipeline).toHaveBeenCalledTimes(1);
+        expect(query.gpuFrameTimeCounter.count).toBe(0);
+
+        // Frame 2: both start and stop passes dispatch the cached no-op pipeline and record the real duration.
+        const e2 = t.makeEncoder();
+        query.startFrame(e2 as any);
+        query.endFrame(e2 as any);
+        t.submitEncoders();
+        await tick();
+
+        expect(t.recordedPasses).toHaveLength(4);
+        for (const pass of t.recordedPasses.slice(2)) {
+            expect(pass.setPipeline).toHaveBeenCalledWith(t.pipeline);
+            expect(pass.dispatchWorkgroups).toHaveBeenCalledWith(1);
+            expect(pass.end).toHaveBeenCalledTimes(1);
+        }
+        expect(query.gpuFrameTimeCounter.current).toBe(4200);
+
+        // Toggle off and back on: new WebGPUDurationMeasure reuses the cached pipeline immediately without recompiling.
+        query.enable = false;
+        query.enable = true;
+        const e3 = t.makeEncoder();
+        query.startFrame(e3 as any);
+        query.endFrame(e3 as any);
+        t.submitEncoders();
+        await tick();
+
+        expect(t.createComputePipeline).toHaveBeenCalledTimes(1);
+        expect(t.recordedPasses[4].dispatchWorkgroups).toHaveBeenCalledWith(1);
+        expect(t.recordedPasses[5].dispatchWorkgroups).toHaveBeenCalledWith(1);
+        expect(query.gpuFrameTimeCounter.current).toBe(3400);
+    });
+
+    it("keeps start and stop paired when fallback activates between an overlapping start and stop", async () => {
+        const t = setupComputeDevice();
+        t.getMappedRange.mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer).mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer);
+        const m1 = measure(t);
+        const m2 = measure(t);
+
+        const e1 = t.makeEncoder();
+        m1.start(e1 as any);
+        const p1 = m1.stop(e1 as any);
+
+        // m2 starts before m1's readback activates the fallback on the shared device.
+        const e2 = t.makeEncoder();
+        m2.start(e2 as any);
+
+        t.submitEncoders();
+        expect(await p1).toBeNull();
+        expect(t.createComputePipeline).toHaveBeenCalledTimes(1);
+
+        // m2.stop() must stay paired with m2.start() (no dispatch) so it cannot subtract a 0 start from a real end timestamp.
+        const p2 = m2.stop(e2 as any);
+        t.submitEncoders();
+        expect(await p2).toBeNull();
+        expect(t.recordedPasses[2].dispatchWorkgroups).not.toHaveBeenCalled();
+        expect(t.recordedPasses[3].dispatchWorkgroups).not.toHaveBeenCalled();
+    });
+});
