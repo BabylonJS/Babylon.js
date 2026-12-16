@@ -65,9 +65,9 @@ export interface IComputeEffectCreationOptions {
      */
     useExplicitComputePipelineLayout?: boolean;
     /**
-     * If true, `onCompiled` and `onError` are one-shot: they are cleared from the effect once the first compilation settles,
-     * so a cached effect does not keep the creating caller's closure alive. Defaults to false (the callbacks stay on the effect
-     * and are called again each time the effect is recompiled, for example after a WebGPU device recovery).
+     * Applies only to the caller that creates the cached compute effect. If true, the effect releases that caller's
+     * `onCompiled` and `onError` callbacks after the first successful or failed compilation. By default, they also run on recompilation.
+     * Callers that reuse a cached effect receive only the current compilation result, regardless of this setting.
      */
     releaseCallbacksOnSettle?: boolean;
 }
@@ -125,9 +125,7 @@ export class ComputeEffect {
     private _engine: AbstractEngine;
     private _isReady = false;
     private _compilationError = "";
-    private _releaseCallbacksOnSettle: boolean;
-    private _creationOnCompiled: Nullable<(effect: ComputeEffect) => void> = null;
-    private _creationOnError: Nullable<(effect: ComputeEffect, errors: string) => void> = null;
+    private _creationCallbacks: Nullable<Pick<IComputeEffectCreationOptions, "onCompiled" | "onError">> = null;
     /** @internal */
     public _key: string = "";
     private _computeSourceCodeOverride: string = "";
@@ -159,12 +157,14 @@ export class ComputeEffect {
         this.uniqueId = ComputeEffect._UniqueIdSeed++;
 
         this.defines = options.defines ?? "";
-        this.onError = options.onError;
-        this.onCompiled = options.onCompiled;
-        this._releaseCallbacksOnSettle = !!options.releaseCallbacksOnSettle;
-        if (this._releaseCallbacksOnSettle) {
-            this._creationOnCompiled = options.onCompiled;
-            this._creationOnError = options.onError;
+        const { onError, onCompiled } = options;
+        if (options.releaseCallbacksOnSettle) {
+            this._creationCallbacks = { onCompiled, onError };
+            this._installCreationCallback("onCompiled");
+            this._installCreationCallback("onError");
+        } else {
+            this.onCompiled = onCompiled;
+            this.onError = onError;
         }
         this._entryPoint = options.entryPoint ?? "main";
         this._useExplicitComputePipelineLayout = !!options.useExplicitComputePipelineLayout;
@@ -428,7 +428,8 @@ export class ComputeEffect {
                 }
                 this._compilationError = "";
                 this._isReady = true;
-                const onCompiled = this._releaseCallbacks().onCompiled;
+                const onCompiled = this.onCompiled;
+                this._creationCallbacks = null;
                 onCompiled?.call(this, this);
                 this.onCompileObservable.notifyObservers(this);
                 this.onCompileObservable.clear();
@@ -450,24 +451,17 @@ export class ComputeEffect {
         }
     }
 
-    /**
-     * Returns the current callbacks. When the effect was created with `releaseCallbacksOnSettle`, the creation callbacks are cleared
-     * from the effect; handlers assigned to the public fields after creation are left in place.
-     * @returns the callbacks that were set
-     */
-    private _releaseCallbacks() {
-        const { onCompiled, onError } = this;
-        if (this._releaseCallbacksOnSettle) {
-            if (this.onCompiled === this._creationOnCompiled) {
-                this.onCompiled = null;
-            }
-            if (this.onError === this._creationOnError) {
-                this.onError = null;
-            }
-            this._creationOnCompiled = null;
-            this._creationOnError = null;
-        }
-        return { onCompiled, onError };
+    // Cache hits compare the public handler by identity. Expose the original callback until settlement or
+    // an explicit assignment, which restores a normal persistent field even when the same function is assigned.
+    private _installCreationCallback(name: "onCompiled" | "onError") {
+        Object.defineProperty(this, name, {
+            configurable: true,
+            enumerable: true,
+            get: () => this._creationCallbacks?.[name] ?? null,
+            set: (value: ComputeEffect[typeof name]) => {
+                Object.defineProperty(this, name, { configurable: true, enumerable: true, writable: true, value });
+            },
+        });
     }
 
     private _processCompilationErrors(e: ComputeCompilationMessages | string, previousPipelineContext: Nullable<IComputePipelineContext> = null) {
@@ -516,7 +510,8 @@ export class ComputeEffect {
             this._isReady = true;
         }
 
-        const onError = this._releaseCallbacks().onError;
+        const onError = this.onError;
+        this._creationCallbacks = null;
         onError?.call(this, this, this._compilationError);
         this.onErrorObservable.notifyObservers(this);
     }

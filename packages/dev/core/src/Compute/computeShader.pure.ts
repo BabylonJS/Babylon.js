@@ -56,8 +56,9 @@ export interface IComputeShaderOptions {
     useExplicitComputePipelineLayout?: boolean;
 
     /**
-     * If true, `onCompiled` and `onError` are one-shot on the underlying cached compute effect: they are released once the first compilation settles,
-     * so the engine's effect cache does not keep the callbacks' closures alive. Defaults to false (the callbacks stay on the effect and are called again when it is recompiled).
+     * Applies only to the caller that creates the cached compute effect. If true, the effect releases that caller's
+     * `onCompiled` and `onError` callbacks after the first successful or failed compilation. By default, they also run on recompilation.
+     * Callers that reuse a cached effect receive only the current compilation result, regardless of this setting.
      */
     releaseCallbacksOnSettle?: boolean;
 }

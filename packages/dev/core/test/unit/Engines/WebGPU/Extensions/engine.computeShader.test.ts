@@ -132,12 +132,12 @@ describe("WebGPUEngine.createComputeEffect cache hits", () => {
         expect(first.onErrorObservable.hasObservers()).toBe(false);
     });
 
-    it("does not call the effect's own callbacks twice when the same callbacks hit the cache", () => {
+    it.each([false, true])("does not call the same callbacks twice on a cache hit (releaseCallbacksOnSettle: %s)", (releaseCallbacksOnSettle) => {
         const { createComputeEffect, failCompilation } = createEngine();
         const onError = vi.fn();
         const onCompiled = vi.fn();
 
-        createComputeEffect({ onError, onCompiled });
+        createComputeEffect({ onError, onCompiled, releaseCallbacksOnSettle });
         createComputeEffect({ onError, onCompiled });
 
         failCompilation("notDefinedAnywhere is not defined");
@@ -172,30 +172,77 @@ describe("WebGPUEngine.createComputeEffect cache hits", () => {
         expect(effect.onError).toBeNull();
     });
 
-    it("keeps handlers assigned after creation when the creation callbacks are released", () => {
-        const { createComputeEffect, succeedCompilation, failCompilation, recoverDevice } = createEngine();
-        const creationOnError = vi.fn();
-        const effect = createComputeEffect({ onCompiled: vi.fn(), onError: creationOnError, releaseCallbacksOnSettle: true });
+    it.each(["success", "failure"])("reads getter-backed callbacks once on a cache miss and releases both on %s", (result) => {
+        const { engine, succeedCompilation, failCompilation } = createEngine();
+        const getOnCompiled = vi.fn(() => vi.fn());
+        const getOnError = vi.fn(() => vi.fn());
+        const effect = engine.createComputeEffect(
+            { computeSource },
+            {
+                defines: "",
+                releaseCallbacksOnSettle: true,
+                get onCompiled() {
+                    return getOnCompiled();
+                },
+                get onError() {
+                    return getOnError();
+                },
+            }
+        );
+        const { onCompiled, onError } = effect;
 
-        succeedCompilation();
+        if (result === "success") {
+            succeedCompilation();
+        } else {
+            failCompilation("compilation failed");
+        }
+
+        expect(onCompiled).toHaveBeenCalledTimes(result === "success" ? 1 : 0);
+        expect(onError).toHaveBeenCalledTimes(result === "failure" ? 1 : 0);
+        expect(getOnCompiled).toHaveBeenCalledOnce();
+        expect(getOnError).toHaveBeenCalledOnce();
+        expect(effect.onCompiled).toBeNull();
         expect(effect.onError).toBeNull();
+    });
 
-        const laterOnError = vi.fn(function (this: unknown) {});
-        const laterOnCompiled = vi.fn(function (this: unknown) {});
-        effect.onError = laterOnError;
-        effect.onCompiled = laterOnCompiled;
+    it.each([
+        { timing: "before", reuse: false },
+        { timing: "before", reuse: true },
+        { timing: "after", reuse: false },
+        { timing: "after", reuse: true },
+    ])("keeps handlers assigned $timing settlement across rebuilds (reuse creation callbacks: $reuse)", ({ timing, reuse }) => {
+        const { createComputeEffect, succeedCompilation, failCompilation, recoverDevice } = createEngine();
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const effect = createComputeEffect({ onCompiled, onError, releaseCallbacksOnSettle: true });
+        const assignedOnCompiled = reuse ? onCompiled : vi.fn();
+        const assignedOnError = reuse ? onError : vi.fn();
 
+        if (timing === "after") {
+            succeedCompilation();
+        }
+        effect.onCompiled = assignedOnCompiled;
+        effect.onError = assignedOnError;
+        if (timing === "before") {
+            succeedCompilation();
+        }
+        expect(timing === "before" ? assignedOnCompiled : onCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+        expect(effect.onCompiled).toBe(assignedOnCompiled);
+        expect(effect.onError).toBe(assignedOnError);
+
+        assignedOnCompiled.mockClear();
         recoverDevice();
         succeedCompilation();
-        expect(laterOnCompiled).toHaveBeenCalledOnce();
-        expect(laterOnCompiled.mock.contexts[0]).toBe(effect);
-        expect(effect.onError).toBe(laterOnError);
+        expect(assignedOnCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+        expect(assignedOnCompiled.mock.contexts[0]).toBe(effect);
+        expect(effect.onError).toBe(assignedOnError);
 
         recoverDevice();
-        failCompilation("notDefinedAnywhere is not defined");
-        expect(laterOnError).toHaveBeenCalledOnce();
-        expect(laterOnError.mock.contexts[0]).toBe(effect);
-        expect(creationOnError).not.toHaveBeenCalled();
+        failCompilation("compilation failed");
+        expect(assignedOnError).toHaveBeenCalledExactlyOnceWith(effect, effect.getCompilationError());
+        expect(assignedOnError.mock.contexts[0]).toBe(effect);
+        expect(effect.onCompiled).toBe(assignedOnCompiled);
+        expect(onError).toHaveBeenCalledTimes(reuse ? 1 : 0);
     });
 
     it("keeps the creating caller's callbacks while compilation is pending", () => {
