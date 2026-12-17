@@ -27,4 +27,42 @@ describe("Observable", () => {
 
         expect(callback).toHaveBeenCalledOnce();
     });
+
+    it("calls a late observer with its scope", () => {
+        const observable = new Observable<number>(undefined, true);
+        const scope = { calls: [] as number[] };
+
+        observable.notifyObservers(1);
+        observable.add(
+            function (this: typeof scope, value: number) {
+                this.calls.push(value);
+            },
+            undefined,
+            undefined,
+            scope
+        );
+
+        expect(scope.calls).toEqual([1]);
+
+        observable.notifyObservers(2);
+
+        expect(scope.calls).toEqual([1, 2]);
+    });
+
+    it("calls the observer passed to notifyObserver with its scope", () => {
+        const observable = new Observable<number>();
+        const scope = { calls: [] as number[] };
+        const observer = observable.add(
+            function (this: typeof scope, value: number) {
+                this.calls.push(value);
+            },
+            undefined,
+            undefined,
+            scope
+        );
+
+        observable.notifyObserver(observer, 3);
+
+        expect(scope.calls).toEqual([3]);
+    });
 });
