@@ -1,5 +1,5 @@
 import { Vector3 } from "core/Maths/math.vector";
-import { type Mesh } from "core/Meshes/mesh";
+import { Mesh } from "core/Meshes/mesh";
 import { Observable } from "core/Misc/observable";
 import { type TransformNode } from "core/Meshes/transformNode";
 import { type IBasePhysicsCollisionEvent, type IPhysicsCollisionEvent, PhysicsEventType, PhysicsMotionType, PhysicsPrestepType } from "core/Physics/v2/IPhysicsEnginePlugin";
@@ -433,5 +433,49 @@ describe("HavokPlugin per-body collision observables", () => {
 
         expect([...plugin["_bodyCollisionObservable"].keys()]).toEqual([]);
         expect([...plugin["_bodyCollisionEndedObservable"].values()]).toEqual([keptObservable]);
+    });
+});
+
+describe("HavokPlugin setShape", () => {
+    const shape = { _pluginData: BigInt(7) } as any;
+
+    // a body over a mesh that has this many thin instances now, whatever it had when the body was created
+    function createBody(thinInstances: number, pluginData: any, pluginDataInstances: any[]): PhysicsBody {
+        const transformNode = Object.create(Mesh.prototype);
+        Object.defineProperty(transformNode, "_thinInstanceDataStorage", { value: { matrixData: new Float32Array(16 * thinInstances), instancesCount: thinInstances } });
+        return { transformNode, _pluginData: pluginData, _pluginDataInstances: pluginDataInstances } as any;
+    }
+
+    function setShape(body: PhysicsBody) {
+        const hknp = { HP_Body_SetShape: vi.fn() };
+        const plugin = Object.assign(Object.create(HavokPlugin.prototype), { _hknp: hknp, _internalUpdateMassProperties: vi.fn() }) as HavokPlugin;
+        plugin.setShape(body, shape);
+        return hknp.HP_Body_SetShape.mock.calls;
+    }
+
+    it("sets the shape of a body whose mesh got thin instances after the body was created", () => {
+        expect(setShape(createBody(2, { hpBodyId: BigInt(1) }, []))).toEqual([[BigInt(1), BigInt(7)]]);
+    });
+
+    it("sets the shape of the instances the body holds when its mesh got more thin instances", () => {
+        expect(setShape(createBody(3, undefined, [{ hpBodyId: BigInt(1) }, { hpBodyId: BigInt(2) }]))).toEqual([
+            [BigInt(1), BigInt(7)],
+            [BigInt(2), BigInt(7)],
+        ]);
+    });
+
+    it("sets the shape of a body that kept its own Havok body when it gained instances, each with its mass", () => {
+        const calls: string[] = [];
+        const plugin = Object.assign(Object.create(HavokPlugin.prototype), {
+            _hknp: { HP_Body_SetShape: (id: bigint) => calls.push(`shape ${id}`) },
+            _internalUpdateMassProperties: (pluginData: any) => calls.push(`mass ${pluginData.hpBodyId}`),
+        }) as HavokPlugin;
+        plugin.setShape(createBody(0, { hpBodyId: BigInt(1) }, [{ hpBodyId: BigInt(2) }, { hpBodyId: BigInt(3) }]), shape);
+        expect(calls).toEqual(["shape 1", "mass 1", "shape 2", "mass 2", "shape 3", "mass 3"]);
+    });
+
+    it("does nothing for a body that holds no Havok body", () => {
+        expect(setShape(createBody(0, undefined, []))).toEqual([]);
+        expect(setShape(createBody(2, null, []))).toEqual([]);
     });
 });

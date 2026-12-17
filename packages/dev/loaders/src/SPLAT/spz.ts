@@ -27,9 +27,12 @@ let _SpzModuleUrl: string | null = null;
  * @returns A promise resolving to the parsed SPZ data.
  */
 export function ParseSpz(data: ArrayBuffer, scene: Scene, _loadingOptions: SPLATLoadingOptions): Promise<IParsedSplat> {
+    if (data.byteLength < 16) {
+        return Promise.reject(new Error(`SPZ header requires 16 bytes, but only ${data.byteLength} are available.`));
+    }
+
     const ubuf = new Uint8Array(data);
     const ubufu32 = new Uint32Array(data.slice(0, 12)); // Only need ubufu32[0] to [2]
-    // debug infos
     const splatCount = ubufu32[2];
 
     const shDegree = ubuf[12];
@@ -44,6 +47,14 @@ export function ParseSpz(data: ArrayBuffer, scene: Scene, _loadingOptions: SPLAT
         return new Promise((resolve) => {
             resolve({ mode: Mode.Reject, data: new ArrayBuffer(0), hasVertexColors: false });
         });
+    }
+
+    // Positions, alpha, RGB, scales, rotations, and higher-order SH coefficients.
+    const shComponentCount = ((shDegree + 1) * (shDegree + 1) - 1) * 3;
+    const bytesPerSplat = 9 + 1 + 3 + 3 + (version >= 3 ? 4 : 3) + shComponentCount;
+    const availableCount = Math.max(0, Math.floor((ubuf.byteLength - 16) / bytesPerSplat));
+    if (splatCount > availableCount) {
+        return Promise.reject(new Error(`SPZ splat count is ${splatCount}, but only ${availableCount} fit in the decompressed data.`));
     }
 
     const rowOutputLength = 3 * 4 + 3 * 4 + 4 + 4; // 32
@@ -170,12 +181,6 @@ export function ParseSpz(data: ArrayBuffer, scene: Scene, _loadingOptions: SPLAT
 
     // SH
     if (shDegree) {
-        // shVectorCount is : 3 for degree 1, 8 for degree 2, 15 for degree 3, 24 for degree 4
-        // number of vec3 vectors needed per splat
-        const shVectorCount = (shDegree + 1) * (shDegree + 1) - 1; // minus 1 because sh0 is color
-        // number of scalar component values: 3 per vec3
-        const shComponentCount = shVectorCount * 3;
-
         const textureCount = Math.ceil(shComponentCount / 16); // 4 components can be stored per texture, 4 sh per component
         let shIndexRead = byteOffset;
 

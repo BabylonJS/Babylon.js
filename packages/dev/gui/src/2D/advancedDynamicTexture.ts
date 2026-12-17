@@ -664,6 +664,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
      * Release all resources
      */
     public override dispose(): void {
+        this.unRegisterClipboardEvents();
         const scene = this.getScene();
         if (!scene) {
             return;
@@ -1183,6 +1184,9 @@ export class AdvancedDynamicTexture extends DynamicTexture {
      * Unregister the clipboard Events from the canvas
      */
     public unRegisterClipboardEvents(): void {
+        if (typeof self === "undefined") {
+            return;
+        }
         self.removeEventListener("copy", this._onClipboardCopy);
         self.removeEventListener("cut", this._onClipboardCut);
         self.removeEventListener("paste", this._onClipboardPaste);

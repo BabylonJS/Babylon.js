@@ -237,6 +237,10 @@ export class WebGPUShaderProcessingContext implements _IShaderProcessingContext 
         return index;
     }
 
+    public get varyingNextLocation(): number {
+        return this._varyingNextLocation;
+    }
+
     public getVaryingNextLocation(dataType: string, arrayLength: number = 0): number {
         const index = this._varyingNextLocation;
 

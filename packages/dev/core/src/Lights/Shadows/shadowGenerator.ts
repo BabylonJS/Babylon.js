@@ -2045,7 +2045,7 @@ export class ShadowGenerator implements IShadowGenerator {
                     engine
                 );
 
-                subMeshEffect.setEffect(effect, cachedDefines);
+                subMeshEffect._takeEffect(effect, cachedDefines);
             }
 
             if (!effect.isReady()) {

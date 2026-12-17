@@ -329,8 +329,9 @@ export class ShadowDepthWrapper {
             };
             const effect = other?.drawWrapper.effect;
             if (effect) {
+                // a reference of its own, which the wrapper releases when disposed, even once it draws with the depth effect it builds
                 effect._refCount++;
-                pass.drawWrapper.setEffect(effect, other.drawWrapper.defines);
+                pass.drawWrapper._takeEffect(effect, other.drawWrapper.defines);
             }
         }
         return pass.drawWrapper;
@@ -609,8 +610,8 @@ export class ShadowDepthWrapper {
         }
     }
 
-    // Gives a pass of a shadow map its depth effect, built from sourceEffect with the shadow map defines, and releases the one it
-    // replaces: each pass holds a reference to its depth effect (createEffect counts the passes that share one)
+    // Gives a pass of a shadow map its depth effect, built from sourceEffect with the shadow map defines: the draw wrapper of the pass
+    // holds a reference to it and to the ones it replaces (createEffect counts the passes that share one)
     private _setDepthEffect(
         passes: Array<DepthPass | undefined>,
         passId: number,
@@ -623,11 +624,9 @@ export class ShadowDepthWrapper {
         if (!pass) {
             pass = passes[passId] = { drawWrapper: new DrawWrapper(this._scene.getEngine()), sourceEffect, depthDefines };
         }
-        const previousEffect = pass.drawWrapper.effect;
-        pass.drawWrapper.setEffect(effect, materialDefines);
+        pass.drawWrapper._takeEffect(effect, materialDefines);
         pass.sourceEffect = sourceEffect;
         pass.depthDefines = depthDefines;
-        previousEffect?.dispose();
 
         return effect;
     }

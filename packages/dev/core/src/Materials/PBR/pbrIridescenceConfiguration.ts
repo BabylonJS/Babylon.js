@@ -307,6 +307,11 @@ export class PBRIridescenceConfiguration extends MaterialPluginBase {
         samplers.push("iridescenceSampler", "iridescenceThicknessSampler");
     }
 
+    /** @internal */
+    public override _getFragmentSamplerCountForLightBudget(defines: MaterialIridescenceDefines): number {
+        return defines.IRIDESCENCE ? Number(!!defines.IRIDESCENCE_TEXTURE) + Number(!!defines.IRIDESCENCE_THICKNESS_TEXTURE) : 0;
+    }
+
     public override getUniforms(): { ubo?: Array<{ name: string; size: number; type: string }>; vertex?: string; fragment?: string } {
         return {
             ubo: [
