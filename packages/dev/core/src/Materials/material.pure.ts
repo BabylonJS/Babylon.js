@@ -2344,8 +2344,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         this._uniformBuffer.dispose();
 
         // The material no longer waits for an effect it got from the engine cache while it was compiling (the draw wrappers of the
-        // submeshes cancel their request when they are disposed, see DrawWrapper.dispose)
-        this._drawWrapper._pendingEffect = null;
+        // submeshes, and a draw wrapper a renderer lends the material, cancel their request when they are disposed, see DrawWrapper.dispose)
+        this._ownDrawWrapper._pendingEffect = null;
 
         // The material releases the effects its draw wrapper took (like ShaderMaterial.isReady without a sub mesh, or forceCompilation),
         // and its current effect when it keeps its effect itself (the sub meshes release theirs)
