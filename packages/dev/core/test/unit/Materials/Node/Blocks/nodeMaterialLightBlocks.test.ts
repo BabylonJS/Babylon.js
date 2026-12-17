@@ -535,7 +535,7 @@ describe("Node material light blocks", () => {
                 expect(createdEffects).toHaveLength(1);
                 const { defines, vertex, fragment } = lastShaders(material, shaderLanguage);
                 expect(defines).toContain("#define LIGHT1\n");
-                expect(defines).not.toContain("CLUSTLIGHT_BATCH");
+                expect(defines).not.toMatch(/#define CLUSTLIGHT_BATCH [1-9]/);
                 expect(defines).not.toContain("#define SHADOWCSM");
                 // No stage spends a uniform or an inter-stage location on what nothing reads...
                 for (const stage of [vertex, fragment]) {

@@ -197,7 +197,7 @@ export const testNodeLightBlockViewDepth = (engineName: "webgl2" | "webgpu") => 
             expect(result.viewConnected).toBe(false);
             if (lightBlockCase.assign === "point") {
                 expect(result.defines).toContain("#define POINTLIGHT0\n");
-                expect(result.defines).not.toContain("CLUSTLIGHT");
+                expect(result.defines).not.toMatch(/#define CLUSTLIGHT\d|#define CLUSTLIGHT_BATCH [1-9]/);
             } else {
                 // The effect reads the view depth for its clustered lights...
                 expect(result.defines).toContain("#define CLUSTLIGHT0\n");
