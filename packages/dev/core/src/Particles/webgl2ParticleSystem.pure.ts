@@ -279,14 +279,33 @@ export class WebGL2ParticleSystem implements IGPUParticleSystemPlatform {
 
         // Update
         const engine = this._engine as Engine;
+        const currentRT = engine._currentRenderTarget;
+        const suspendMultiviewFramebuffer = !!(
+            currentRT &&
+            engine._currentFramebuffer &&
+            (currentRT.texture?.isMultiview || (currentRT as { _colorTextureArray?: unknown })._colorTextureArray)
+        );
+        const previousFramebuffer = suspendMultiviewFramebuffer ? engine._currentFramebuffer : null;
+        if (suspendMultiviewFramebuffer) {
+            // OVR_multiview2 forbids drawing a single-view program (even with RASTERIZER_DISCARD
+            // enabled for transform feedback) while a multiview framebuffer is bound. Temporarily
+            // bind the default single-view framebuffer without changing render target tracking.
+            engine._bindUnboundFramebuffer(null);
+        }
 
-        engine.bindTransformFeedbackBuffer(targetBuffer.getBuffer());
-        engine.setRasterizerState(false);
-        engine.beginTransformFeedback(true);
-        engine.drawArraysType(Constants.MATERIAL_PointListDrawMode, 0, currentActiveCount);
-        engine.endTransformFeedback();
-        engine.setRasterizerState(true);
-        engine.bindTransformFeedbackBuffer(null);
+        try {
+            engine.bindTransformFeedbackBuffer(targetBuffer.getBuffer());
+            engine.setRasterizerState(false);
+            engine.beginTransformFeedback(true);
+            engine.drawArraysType(Constants.MATERIAL_PointListDrawMode, 0, currentActiveCount);
+            engine.endTransformFeedback();
+            engine.setRasterizerState(true);
+            engine.bindTransformFeedbackBuffer(null);
+        } finally {
+            if (suspendMultiviewFramebuffer) {
+                engine._bindUnboundFramebuffer(previousFramebuffer);
+            }
+        }
     }
 
     /** @internal */
