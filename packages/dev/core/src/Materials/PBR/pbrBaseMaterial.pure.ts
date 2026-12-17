@@ -1137,7 +1137,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         if (defines.UNLIT || !(defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"])) {
             return true;
         }
-        return AreLightsReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting);
+        return AreLightsReady(scene, mesh, defines["LIGHTCOUNT"], this._disableLighting);
     }
 
     /**
@@ -1355,6 +1355,8 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
             // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
             if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
+                // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
                 keptPreviousEffect = true;
 
@@ -1367,7 +1369,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                 }
             } else {
                 scene.resetCachedMaterial();
-                subMesh.setEffect(effect, defines, this._materialContext);
+                subMesh._takeEffect(effect, defines, this._materialContext);
             }
         }
 
@@ -1711,10 +1713,6 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         const scene = this.getScene();
         const engine = scene.getEngine();
 
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
-        defines._needNormals = true;
-
         // Multiview
         PrepareDefinesForMultiview(scene, defines);
 
@@ -1975,10 +1973,14 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         // In multiview, a mirror (a 2D reflection texture sampled in projection mode) can hold the view of each eye in a layer
         PrepareDefinesForReflectionEyeLayers(this._getReflectionTexture(), defines, this._samplesEyeLayers() && defines.LODBASEDMICROSFURACE);
 
-        // External config
+        defines._needNormals = true;
+
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Attribs
         PrepareDefinesForAttributes(mesh, defines, true, true, true, this._transparencyMode !== PBRBaseMaterial.PBRMATERIAL_OPAQUE);
@@ -2501,6 +2503,25 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         }
 
         return this.getScene().environmentTexture;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: PBRMaterialDefines): number {
+        return (
+            Number(defines.ALBEDO) +
+            Number(defines.BASE_WEIGHT) +
+            Number(defines.BASE_DIFFUSE_ROUGHNESS) +
+            Number(defines.AMBIENT) +
+            Number(defines.BENTNORMAL) +
+            Number(defines.OPACITY) +
+            Number(defines.EMISSIVE) +
+            Number(defines.LIGHTMAP) +
+            Number(defines.REFLECTIVITY) +
+            Number(defines.MICROSURFACEMAP) +
+            Number(defines.METALLIC_REFLECTANCE) +
+            Number(defines.REFLECTANCE) +
+            Number(defines.BUMP)
+        );
     }
 
     /**

@@ -614,10 +614,6 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
 
         const engine = scene.getEngine();
 
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, false, this._maxSimultaneousLights);
-        defines._needNormals = true;
-
         if (!AreLightsTexturesReady(scene, mesh, this._maxSimultaneousLights)) {
             return false;
         }
@@ -726,6 +722,10 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
 
         // In multiview, a mirror (a 2D reflection texture sampled in projection mode) can hold the view of each eye in a layer
         PrepareDefinesForReflectionEyeLayers(this._reflectionTexture, defines, this._samplesEyeLayers() && defines.TEXTURELODSUPPORT);
+
+        // Lights need the material's texture defines to reserve the samplers used by the compiled effect.
+        PrepareDefinesForLights(scene, mesh, defines, false, this._maxSimultaneousLights, false, this);
+        defines._needNormals = true;
 
         // Attribs
         if (PrepareDefinesForAttributes(mesh, defines, false, true, false)) {
@@ -842,7 +842,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
                 },
                 engine
             );
-            subMesh.setEffect(effect, defines, this._materialContext);
+            subMesh._takeEffect(effect, defines, this._materialContext);
 
             this.buildUniformLayout();
         }
@@ -1184,6 +1184,11 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
      */
     public override getClassName(): string {
         return "BackgroundMaterial";
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: BackgroundMaterialDefines): number {
+        return Number(defines.DIFFUSE);
     }
 
     /** @internal */

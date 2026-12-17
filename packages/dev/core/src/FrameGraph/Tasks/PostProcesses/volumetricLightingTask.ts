@@ -251,7 +251,7 @@ export class FrameGraphVolumetricLightingTask extends FrameGraphTask {
         }
 
         const drawWrapper = this._renderLightingVolumeMaterial._getDrawWrapper();
-        drawWrapper.effect?.dispose();
+        drawWrapper._releaseEffects(true);
         drawWrapper.setEffect(null, null);
         this._renderLightingVolumeMaterial.resetDrawCache();
         this._materialReverseDepth = reverseDepth;

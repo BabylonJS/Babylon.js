@@ -670,7 +670,7 @@ export class DepthRenderer {
 
             AddClipPlaneUniforms(uniforms);
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 engine.createEffect(
                     "depth",
                     <IEffectCreationOptions>{

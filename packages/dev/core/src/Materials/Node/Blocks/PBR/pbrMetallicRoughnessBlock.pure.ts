@@ -837,14 +837,13 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             nodeMaterial.imageProcessingConfiguration.prepareDefines(defines);
         }
 
-        if (!defines._areLightsDirty) {
+        if (!defines._areLightsDirty && !defines._areTexturesDirty && !defines._areImageProcessingDirty) {
             return;
         }
 
         if (!this.light) {
-            // Lights. With a light cap of 0, the block emits no code for the automatic lights and binds none (BindLights), so it
-            // prepares no light slot for them either, whereas PrepareDefinesForLights would prepare one for every light.
-            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights, nodeMaterial.maxSimultaneousLights <= 0);
+            // With a light cap of 0, the block emits no code for the automatic lights and binds none (BindLights).
+            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights, nodeMaterial.maxSimultaneousLights <= 0, nodeMaterial);
             defines._needNormals = true;
 
             // Multiview

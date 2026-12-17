@@ -55,9 +55,9 @@ type SamplerLimitResult = ShadowCompilation & {
 /**
  * Render an environment-lit OpenPBR floor under a box with a contact-hardening (PCSS) shadow, after giving the floor
  * enough textures that its effect uses all but one of the fragment shader's texture units without the shadow. The
- * shadow's two samplers then take it past the limit, and WebGL fails to link the program. The driver enforces the limit
- * it reports when it links, so the floor fills the limit the GPU reports rather than a stubbed one. As a control, the
- * shadow is also added while the floor's textures leave exactly two units free, where it fits.
+ * shadow's two samplers then take it past the limit. To exercise the fallback rather than the proactive shadow budget,
+ * the test overrides the engine's reported limit while compiling with the shadow. The driver still enforces the real
+ * limit. As a control, the shadow is also added while the floor's textures leave exactly two units free, where it fits.
  * @param page the page whose engine renders
  * @param cascaded whether the shadow is a cascaded one from a directional light, rather than one from a spot light
  * @returns what the floor's effect compiled to and how the floor renders, or how far the floor's textures got if they could not reach the limit
@@ -167,8 +167,10 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean): Promise<S
                     light.shadowEnabled = true;
                     let compiled: boolean;
                     try {
+                        engine.getCaps().maxTexturesImageUnits = Number.POSITIVE_INFINITY;
                         compiled = await compileAsync();
                     } finally {
+                        engine.getCaps().maxTexturesImageUnits = maxTextureUnits;
                         prototype.reduce = reduce;
                     }
                     // The material's defines are those it created the effect with, before any fallback.

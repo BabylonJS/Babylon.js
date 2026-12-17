@@ -6,6 +6,8 @@ import { type Mesh } from "../../Meshes/mesh.pure";
 import { type PhysicsImpostor } from "./physicsImpostor.pure";
 import { PhysicsJoint } from "./physicsJoint";
 import { AbstractMesh } from "../../Meshes/abstractMesh.pure";
+import { Node } from "../../node";
+import { type Observer } from "../../Misc/observable";
 
 let _Registered = false;
 /**
@@ -18,22 +20,46 @@ export function RegisterPhysicsV1PhysicsEngineComponent(): void {
     }
     _Registered = true;
 
-    Object.defineProperty(AbstractMesh.prototype, "physicsImpostor", {
+    Object.defineProperty(AbstractMesh.prototype, "_physicsImpostor", {
         get: function (this: AbstractMesh) {
-            return this._physicsImpostor;
+            return this._internalAbstractMeshDataInfo._physicsImpostor;
         },
         set: function (this: AbstractMesh, value: Nullable<PhysicsImpostor>) {
-            if (this._physicsImpostor === value) {
+            this._internalAbstractMeshDataInfo._physicsImpostor = value;
+        },
+        enumerable: false,
+        configurable: true,
+    });
+
+    if (!Object.getOwnPropertyDescriptor(Node.prototype, "_disposePhysicsObserver")) {
+        Object.defineProperty(Node.prototype, "_disposePhysicsObserver", {
+            get: function (this: Node) {
+                return this._nodeDataStorage._disposePhysicsObserver;
+            },
+            set: function (this: Node, value: Nullable<Observer<Node>>) {
+                this._nodeDataStorage._disposePhysicsObserver = value;
+            },
+            enumerable: false,
+            configurable: true,
+        });
+    }
+
+    Object.defineProperty(AbstractMesh.prototype, "physicsImpostor", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._physicsImpostor;
+        },
+        set: function (this: AbstractMesh, value: Nullable<PhysicsImpostor>) {
+            if (this._internalAbstractMeshDataInfo._physicsImpostor === value) {
                 return;
             }
-            if (this._disposePhysicsObserver) {
-                this.onDisposeObservable.remove(this._disposePhysicsObserver);
+            if (this._nodeDataStorage._disposePhysicsObserver) {
+                this.onDisposeObservable.remove(this._nodeDataStorage._disposePhysicsObserver);
             }
 
-            this._physicsImpostor = value;
+            this._internalAbstractMeshDataInfo._physicsImpostor = value;
 
             if (value) {
-                this._disposePhysicsObserver = this.onDisposeObservable.add(() => {
+                this._nodeDataStorage._disposePhysicsObserver = this.onDisposeObservable.add(() => {
                     // Physics
                     if (this.physicsImpostor) {
                         this.physicsImpostor.dispose(/*!doNotRecurse*/);

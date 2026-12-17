@@ -5,6 +5,7 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { TargetCamera } from "core/Cameras/targetCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
+import { GlowLayer } from "core/Layers/glowLayer";
 import { HighlightLayer } from "core/Layers/highlightLayer";
 import { DirectionalLight } from "core/Lights/directionalLight";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
@@ -380,7 +381,8 @@ const Hooks: { [name: string]: (world: IWorld) => Observable<any> | ((callback: 
     "a render target's object renderer's onFinishRenderingObservable": (world) => (world.auxiliary as any)._objectRenderer.onFinishRenderingObservable,
     "a render target's onAfterRenderObservable": (world) => world.auxiliary.onAfterRenderObservable,
     "a render target's onAfterUnbindObservable": (world) => world.auxiliary.onAfterUnbindObservable,
-    "an effect layer's main texture's onBeforeBindObservable": (world) => CreateHighlightLayer(world).mainTexture.onBeforeBindObservable,
+    "an effect layer's main texture's onBeforeBindObservable": (world) => CreateGlowLayer(world).mainTexture.onBeforeBindObservable,
+    "a glow layer's main texture's onAfterUnbindObservable": (world) => CreateGlowLayer(world).mainTexture.onAfterUnbindObservable,
     "a highlight layer's onBeforeBlurObservable": (world) => CreateHighlightLayer(world).onBeforeBlurObservable,
     "a highlight layer's onAfterBlurObservable": (world) => CreateHighlightLayer(world).onAfterBlurObservable,
     onAfterRenderTargetsRenderObservable: (world) => world.scene.onAfterRenderTargetsRenderObservable,
@@ -390,12 +392,22 @@ const Hooks: { [name: string]: (world: IWorld) => Observable<any> | ((callback: 
     onAfterCameraRenderObservable: (world) => world.scene.onAfterCameraRenderObservable,
 };
 
+function CreateGlowLayer(world: IWorld): GlowLayer {
+    const layer = new GlowLayer("glow", world.scene, { mainTextureFixedSize: 16, blurKernelSize: 8 });
+    (world.box.material as StandardMaterial).emissiveColor = Color3.Red();
+    world.name(layer.mainTexture, "glow");
+    return layer;
+}
+
 function CreateHighlightLayer(world: IWorld): HighlightLayer {
     const layer = new HighlightLayer("highlight", world.scene, { mainTextureFixedSize: 16, blurTextureSizeRatio: 1 });
     layer.addMesh(world.box, Color3.Red());
     world.name(layer.mainTexture, "highlight");
     return layer;
 }
+
+// HighlightLayer does not support multiview rendering and is intentionally skipped for multiview cameras.
+const NonMultiviewHooks = new Set(["a highlight layer's onBeforeBlurObservable", "a highlight layer's onAfterBlurObservable"]);
 
 // What a hook does
 const Actions: { [name: string]: (world: IWorld) => void } = {
@@ -500,7 +512,8 @@ describe("Lazy clear of a camera's target", () => {
             expect(lazy.contents).toEqual(eager.contents);
         });
 
-        describe.each(Object.keys(Hooks))("when %s", (hook) => {
+        const hooksForTarget = target === "a multiview render target" ? Object.keys(Hooks).filter((hook) => !NonMultiviewHooks.has(hook)) : Object.keys(Hooks);
+        describe.each(hooksForTarget)("when %s", (hook) => {
             it.each(Object.keys(Actions))("%s", async (action) => {
                 const lazy = await RunAsync(target, hook, action, true);
                 const eager = await RunAsync(target, hook, action, false);
@@ -670,40 +683,44 @@ describe("Lazy clear of a camera's target", () => {
                 return "probe";
             },
             "an effect layer": (world) => {
-                const layer = new HighlightLayer("highlight", world.scene, { mainTextureFixedSize: 16, blurTextureSizeRatio: 1 });
-                layer.addMesh(world.box, Color3.Red());
-                world.name((layer as any)._mainTexture, "highlight");
+                CreateGlowLayer(world);
+                return "glow";
+            },
+            "a highlight layer": (world) => {
+                CreateHighlightLayer(world);
                 return "highlight";
             },
         };
 
         describe.each(Object.keys(RenderTargets))("%s", (renderTarget) => {
-            it.each(["the canvas", "a render target", "the layers of a WebXR projection layer (WebGPU)", "a multiview render target"])(
-                "clears %s after it, and leaves in every target what issuing the clear at once leaves",
-                async (target) => {
-                    let name = "";
-                    const customize = (world: IWorld) => {
-                        world.camera.customRenderTargets.length = 0;
-                        world.scene.activeCamera!.customRenderTargets.length = 0;
-                        name = RenderTargets[renderTarget](world);
-                    };
-                    const lazy = await RunAsync(target, null, null, true, customize);
-                    const eager = await RunAsync(target, null, null, false, customize);
-                    const targetName = CreateTargetName(target);
+            // HighlightLayer does not support multiview rendering and is intentionally skipped for multiview cameras.
+            const targetsForRenderTarget =
+                renderTarget === "a highlight layer"
+                    ? ["the canvas", "a render target", "the layers of a WebXR projection layer (WebGPU)"]
+                    : ["the canvas", "a render target", "the layers of a WebXR projection layer (WebGPU)", "a multiview render target"];
+            it.each(targetsForRenderTarget)("clears %s after it, and leaves in every target what issuing the clear at once leaves", async (target) => {
+                let name = "";
+                const customize = (world: IWorld) => {
+                    world.camera.customRenderTargets.length = 0;
+                    world.scene.activeCamera!.customRenderTargets.length = 0;
+                    name = RenderTargets[renderTarget](world);
+                };
+                const lazy = await RunAsync(target, null, null, true, customize);
+                const eager = await RunAsync(target, null, null, false, customize);
+                const targetName = CreateTargetName(target);
 
-                    expect(lazy.contents).toEqual(eager.contents);
-                    expect(lazy.contents[name] !== undefined || Object.keys(lazy.contents).some((key) => key.startsWith(`${name} layer `))).toBe(true);
+                expect(lazy.contents).toEqual(eager.contents);
+                expect(lazy.contents[name] !== undefined || Object.keys(lazy.contents).some((key) => key.startsWith(`${name} layer `))).toBe(true);
 
-                    const events = lazy.events;
-                    const clear = IndexOf(events, new RegExp(`^clear.* -> ${targetName}$`));
-                    const rendered = IndexOf(events, new RegExp(` -> ${name}`));
-                    expect(rendered).toBeGreaterThan(-1);
-                    expect(clear).toBeGreaterThan(rendered);
-                    // issuing the clear at once clears the target first
-                    const eagerEvents = eager.events;
-                    expect(IndexOf(eagerEvents, new RegExp(`^clear.* -> ${targetName}$`))).toBeLessThan(IndexOf(eagerEvents, new RegExp(` -> ${name}`)));
-                }
-            );
+                const events = lazy.events;
+                const clear = IndexOf(events, new RegExp(`^clear.* -> ${targetName}$`));
+                const rendered = IndexOf(events, new RegExp(` -> ${name}`));
+                expect(rendered).toBeGreaterThan(-1);
+                expect(clear).toBeGreaterThan(rendered);
+                // issuing the clear at once clears the target first
+                const eagerEvents = eager.events;
+                expect(IndexOf(eagerEvents, new RegExp(`^clear.* -> ${targetName}$`))).toBeLessThan(IndexOf(eagerEvents, new RegExp(` -> ${name}`)));
+            });
         });
     });
 });

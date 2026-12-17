@@ -230,16 +230,15 @@ export class LightBlock extends NodeMaterialBlock {
      * @param mesh - the mesh to prepare for
      */
     public override prepareDefines(defines: NodeMaterialDefines, nodeMaterial: NodeMaterial, mesh?: AbstractMesh) {
-        if (!mesh || !defines._areLightsDirty) {
+        if (!mesh || (!defines._areLightsDirty && !defines._areTexturesDirty && !defines._areImageProcessingDirty)) {
             return;
         }
 
         const scene = mesh.getScene();
 
         if (!this.light) {
-            // With a light cap of 0, the block emits no code for the automatic lights and binds none (BindLights), so it prepares
-            // no light slot for them either, whereas PrepareDefinesForLights would prepare one for every light.
-            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights, nodeMaterial.maxSimultaneousLights <= 0);
+            // With a light cap of 0, the block emits no code for the automatic lights and binds none (BindLights).
+            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights, nodeMaterial.maxSimultaneousLights <= 0, nodeMaterial);
         } else {
             const state = {
                 needNormals: false,
