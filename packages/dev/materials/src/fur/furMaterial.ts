@@ -344,7 +344,7 @@ export class FurMaterial extends PushMaterial {
                 shaderLanguage: this._shaderLanguage,
             });
 
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     <IEffectCreationOptions>{
@@ -552,6 +552,11 @@ export class FurMaterial extends PushMaterial {
 
     public override getClassName(): string {
         return "FurMaterial";
+    }
+
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(): boolean {
+        return true;
     }
 
     // Statics

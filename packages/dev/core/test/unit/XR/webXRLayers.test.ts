@@ -5,9 +5,11 @@
 import { NullEngine } from "core/Engines/nullEngine";
 import { TextureUsage } from "core/Engines/WebGPU/webgpuConstants";
 import { DynamicTexture } from "core/Materials/Textures/dynamicTexture";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type StandardMaterial } from "core/Materials/standardMaterial.pure";
 import { Logger } from "core/Misc/logger";
+import { type Nullable } from "core/types";
 import { Scene } from "core/scene";
 import {
     WebXRCompositionLayerRenderTargetTextureProvider,
@@ -155,12 +157,12 @@ describe("WebXRLayers", () => {
 
     function initializeSession(): ReturnType<typeof vi.fn> {
         const updateRenderState = vi.fn();
-        sessionManager.session = {
+        sessionManager.session = Object.assign(new EventTarget(), {
             enabledFeatures: ["layers"],
             renderState: {},
             updateRenderState,
             end: vi.fn(),
-        } as unknown as XRSession;
+        }) as unknown as XRSession;
         sessionManager.inXRSession = true;
         sessionManager.referenceSpace = { name: "reference" } as unknown as XRReferenceSpace;
         sessionManager.viewerReferenceSpace = { name: "viewer" } as unknown as XRReferenceSpace;
@@ -681,7 +683,27 @@ describe("WebXRLayers", () => {
             expect(explicitSpaceLayer.space).toBe(explicitSpace);
         });
 
-        it("removes and disposes native spatial layers without disturbing projection rendering", () => {
+        // A session the session manager initialized itself, so it ends the session (and cleans up) as it does in an app.
+        async function initializeManagedSession(): Promise<ReturnType<typeof vi.fn>> {
+            const updateRenderState = vi.fn();
+            const session = Object.assign(new EventTarget(), {
+                enabledFeatures: ["layers"],
+                renderState: {},
+                updateRenderState,
+                end: vi.fn(async () => {}),
+            }) as unknown as XRSession;
+            (sessionManager as any)._xrNavigator = { xr: { native: false, requestSession: vi.fn(async () => session) } };
+            await sessionManager.initializeSessionAsync("immersive-vr");
+            sessionManager.referenceSpace = { name: "reference" } as unknown as XRReferenceSpace;
+            sessionManager.viewerReferenceSpace = { name: "viewer" } as unknown as XRReferenceSpace;
+            return updateRenderState;
+        }
+
+        async function attachWithQuadLayerInManagedSession() {
+            return attachWithQuadLayer(await initializeManagedSession());
+        }
+
+        function attachWithQuadLayer(initializedUpdateRenderState?: ReturnType<typeof vi.fn>) {
             const projectionLayer = { textureWidth: 1024, textureHeight: 512 };
             const quadLayer = { layout: "mono", width: 1, height: 1, needsRedraw: true, destroy: vi.fn() };
             const binding = {
@@ -693,18 +715,324 @@ describe("WebXRLayers", () => {
                 return binding;
             }) as unknown as LayerBindingConstructor;
             (engine as any)._gl = {};
-            const updateRenderState = initializeSession();
+            const updateRenderState = initializedUpdateRenderState ?? initializeSession();
             const feature = new WebXRLayers(sessionManager);
             feature.attach();
             const wrapper = feature.createQuadLayer() as WebXRSpatialLayerWrapper;
+            return { feature, wrapper, projectionLayer, quadLayer, updateRenderState };
+        }
+
+        // Makes the mock session apply a render state update when the next frame starts, as the runtime does.
+        function applyRenderStateAtFrameStart(updateRenderState: ReturnType<typeof vi.fn>): () => XRFrame {
+            let pending: Nullable<XRRenderStateInit> = null;
+            updateRenderState.mockImplementation((state: XRRenderStateInit) => {
+                pending = state;
+            });
+            return () => {
+                if (pending) {
+                    (sessionManager.session as any).renderState = { layers: pending.layers };
+                    pending = null;
+                }
+                return startFrame();
+            };
+        }
+
+        function startFrame(frame = { getViewerPose: vi.fn() } as unknown as XRFrame): XRFrame {
+            sessionManager.currentFrame = frame;
+            sessionManager.currentTimestamp += 1000 / 72;
+            sessionManager.onXRFrameObservable.notifyObservers(frame);
+            return frame;
+        }
+
+        it("removes native spatial layers from the render state and destroys them once the next frame starts", () => {
+            const { feature, wrapper, projectionLayer, quadLayer, updateRenderState } = attachWithQuadLayer();
             const ownedTransformNode = wrapper.transformNode;
+            const currentFrame = startFrame();
 
             expect(feature.removeLayer(wrapper)).toBe(true);
 
             expect(updateRenderState.mock.lastCall?.[0].layers).toEqual([projectionLayer]);
+            expect(feature.removeLayer(wrapper)).toBe(false);
+            // The render state without the layer takes effect in the next frame: until then the runtime may still use it.
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            sessionManager.onXRFrameObservable.notifyObservers(currentFrame);
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            expect(ownedTransformNode.isDisposed()).toBe(false);
+
+            startFrame();
             expect(quadLayer.destroy).toHaveBeenCalledOnce();
             expect(ownedTransformNode.isDisposed()).toBe(true);
-            expect(feature.removeLayer(wrapper)).toBe(false);
+            startFrame();
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        // Observable.remove unregisters on a timeout; count the observers that remain registered.
+        const liveObservers = (observable: { observers: Array<{ _willBeUnregistered: boolean }> }) =>
+            observable.observers.filter((observer) => !observer._willBeUnregistered).length;
+
+        it("destroys a removed layer on the next frame when the host passes the same XRFrame object to every frame", () => {
+            const { feature, wrapper, quadLayer } = attachWithQuadLayer();
+            const reusedFrame = startFrame();
+
+            feature.removeLayer(wrapper);
+            sessionManager.onXRFrameObservable.notifyObservers(reusedFrame);
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+
+            startFrame(reusedFrame);
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        it("destroys a removed layer when the session ends before the next frame", () => {
+            const { feature, wrapper, quadLayer } = attachWithQuadLayer();
+            startFrame();
+            const frameObservers = liveObservers(sessionManager.onXRFrameObservable);
+            const sessionEndedObservers = liveObservers(sessionManager.onXRSessionEnded);
+
+            feature.removeLayer(wrapper);
+            sessionManager.inXRSession = false;
+            sessionManager.onXRSessionEnded.notifyObservers(null);
+
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+            expect(liveObservers(sessionManager.onXRFrameObservable)).toBe(frameObservers);
+            expect(liveObservers(sessionManager.onXRSessionEnded)).toBe(sessionEndedObservers);
+        });
+
+        it("still waits for the next frame to destroy a removed layer when the feature is disposed during the session", () => {
+            const { feature, wrapper, quadLayer } = attachWithQuadLayer();
+            startFrame();
+
+            feature.removeLayer(wrapper);
+            feature.dispose();
+
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            startFrame();
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        // WebXRFeaturesManager.disableFeature detaches and disposes the feature in the same call.
+        it.each(["next frame", "session end"])("waits for the %s to destroy layers when the feature is disabled during the session", (boundary) => {
+            const { feature, quadLayer } = attachWithQuadLayer();
+            startFrame();
+
+            feature.detach();
+            feature.dispose();
+
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            if (boundary === "next frame") {
+                startFrame();
+            } else {
+                sessionManager.inXRSession = false;
+                sessionManager.onXRSessionEnded.notifyObservers(null);
+            }
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        it("destroys a removed layer when the session ends after the session manager was disposed", async () => {
+            const { feature, wrapper, quadLayer } = await attachWithQuadLayerInManagedSession();
+            const ownedTransformNode = wrapper.transformNode;
+            const session = sessionManager.session;
+            let endResolved = () => {};
+            session.end = vi.fn(async () => new Promise<void>((resolve) => (endResolved = resolve)));
+            startFrame();
+
+            feature.removeLayer(wrapper);
+            // Disposing the session manager starts ending the session and clears its observables before the session has ended.
+            sessionManager.dispose();
+            await Promise.resolve();
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+
+            session.dispatchEvent(new Event("end"));
+
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+            expect(ownedTransformNode.isDisposed()).toBe(true);
+            endResolved();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        it("destroys a removed layer when the disposed session manager ends the session and no end event arrives", async () => {
+            const { feature, wrapper, quadLayer } = await attachWithQuadLayerInManagedSession();
+            const ownedTransformNode = wrapper.transformNode;
+            startFrame();
+
+            feature.removeLayer(wrapper);
+            // The session manager clears its observables, then cleans up once session.end() resolves; the runtime never
+            // dispatches "end".
+            sessionManager.dispose();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+            expect(ownedTransformNode.isDisposed()).toBe(true);
+        });
+
+        it("releases the Babylon resources of a removed layer but keeps its native layer when ending the session failed", async () => {
+            const { feature, wrapper, quadLayer } = await attachWithQuadLayerInManagedSession();
+            const ownedTransformNode = wrapper.transformNode;
+            vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            sessionManager.session.end = vi.fn(async () => {
+                throw new Error("end rejected");
+            });
+            startFrame();
+
+            feature.removeLayer(wrapper);
+            sessionManager.dispose();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            // The session may still be running and composing the layer.
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            expect(ownedTransformNode.isDisposed()).toBe(true);
+        });
+
+        it("takes composition layers out of the render state before destroying them when detached during a session", () => {
+            const { feature, projectionLayer, quadLayer, updateRenderState } = attachWithQuadLayer();
+            startFrame();
+
+            expect(feature.detach()).toBe(true);
+
+            expect(updateRenderState.mock.lastCall?.[0].layers).toEqual([projectionLayer]);
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            startFrame();
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        it("keeps layers it did not create in the latest requested render state when detached during a session", () => {
+            const { feature, projectionLayer, quadLayer, updateRenderState } = attachWithQuadLayer();
+            startFrame();
+            const appLayer = { destroy: vi.fn() };
+            // Requested in this frame, so not in session.renderState until the next frame starts.
+            sessionManager.updateRenderState({ layers: [projectionLayer, quadLayer, appLayer] as unknown as XRLayer[] });
+
+            feature.detach();
+
+            expect(updateRenderState.mock.lastCall?.[0].layers).toEqual([projectionLayer, appLayer]);
+            startFrame();
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+            expect(appLayer.destroy).not.toHaveBeenCalled();
+        });
+
+        it("keeps a layer it did not create that an async render-state update added when detached during a session", async () => {
+            const { feature, projectionLayer, quadLayer, updateRenderState } = attachWithQuadLayer();
+            startFrame();
+            const appLayer = { destroy: vi.fn() };
+            await sessionManager.updateRenderStateAsync({ layers: [projectionLayer, quadLayer, appLayer] } as unknown as XRRenderState);
+
+            feature.detach();
+
+            expect(updateRenderState.mock.lastCall?.[0].layers).toEqual([projectionLayer, appLayer]);
+            startFrame();
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+            expect(appLayer.destroy).not.toHaveBeenCalled();
+        });
+
+        it("still takes a layer out of the render state when an update that left it out was rejected, and destroys it once that applies", () => {
+            const { feature, projectionLayer, quadLayer, updateRenderState } = attachWithQuadLayer();
+            const nextFrame = applyRenderStateAtFrameStart(updateRenderState);
+            sessionManager.updateRenderState({ layers: [projectionLayer, quadLayer] as unknown as XRLayer[] });
+            nextFrame();
+            updateRenderState.mockImplementationOnce(() => {
+                throw new DOMException("rejected", "NotSupportedError");
+            });
+            expect(() => sessionManager.updateRenderState({ layers: [projectionLayer] as unknown as XRLayer[] })).toThrow("rejected");
+            const updates = updateRenderState.mock.calls.length;
+
+            feature.detach();
+
+            // The rejected update never applied, so detaching still has to request the render state without the quad.
+            expect(updateRenderState).toHaveBeenCalledTimes(updates + 1);
+            expect(updateRenderState.mock.lastCall?.[0].layers).toEqual([projectionLayer]);
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            nextFrame();
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        it("keeps a layer while the update that takes it out of the render state is rejected, without reallocating the queue", () => {
+            const { feature, projectionLayer, quadLayer, updateRenderState } = attachWithQuadLayer();
+            const nextFrame = applyRenderStateAtFrameStart(updateRenderState);
+            sessionManager.updateRenderState({ layers: [projectionLayer, quadLayer] as unknown as XRLayer[] });
+            nextFrame();
+            vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            updateRenderState.mockImplementationOnce(() => {
+                throw new DOMException("rejected", "NotSupportedError");
+            });
+
+            expect(feature.detach()).toBe(true);
+
+            const queue = (sessionManager as any)._retiredLayers;
+            nextFrame();
+            nextFrame();
+            // The quad is still in the render state in effect, so it must not be destroyed.
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            expect((sessionManager as any)._retiredLayers).toBe(queue);
+            sessionManager.inXRSession = false;
+            sessionManager.onXRSessionEnded.notifyObservers(null);
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        it.each([false, true])("keeps the projection layer the session renders through until it is replaced when detached during a session (native: %s)", (isNative) => {
+            const projectionLayers = [
+                { textureWidth: 512, textureHeight: 512 },
+                { textureWidth: 512, textureHeight: 512 },
+            ];
+            const subImage = {
+                colorTexture: { width: 512, height: 512 },
+                depthStencilTexture: { width: 512, height: 512 },
+                viewport: { x: 0, y: 0, width: 512, height: 512 },
+                getViewDescriptor: () => ({ baseArrayLayer: 0 }),
+            };
+            const nativeBinding = {
+                createProjectionLayer: vi.fn(() => projectionLayers[nativeBinding.createProjectionLayer.mock.calls.length - 1]),
+                getViewSubImage: vi.fn(() => subImage),
+                getSubImage: vi.fn(() => subImage),
+                getPreferredColorFormat: vi.fn(() => "rgba8unorm"),
+            };
+            testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
+                return nativeBinding;
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._isWebGPU = true;
+            (engine as any)._device = {};
+            (engine as any).wrapWebGPUTexture = (texture: { width: number; height: number }) => {
+                const internalTexture = new InternalTexture(engine, InternalTextureSource.External, true);
+                internalTexture.width = internalTexture.baseWidth = texture.width;
+                internalTexture.height = internalTexture.baseHeight = texture.height;
+                return internalTexture;
+            };
+            (engine as any).updateWrappedWebGPUTexture = vi.fn();
+            vi.spyOn(sessionManager, "isNative", "get").mockReturnValue(isNative);
+            const updateRenderState = initializeSession();
+            const nextFrame = applyRenderStateAtFrameStart(updateRenderState);
+            const feature = new WebXRLayers(sessionManager);
+            feature.attach();
+            const startFrame = nextFrame;
+            startFrame();
+            const leftEye = { eye: "left" } as XRView;
+            const eyeTarget = sessionManager.getRenderTargetTextureForView(leftEye)!;
+            expect(eyeTarget).not.toBeNull();
+            const disposeEyeTarget = vi.spyOn(eyeTarget, "dispose");
+
+            feature.detach();
+            startFrame();
+            startFrame();
+
+            expect(disposeEyeTarget).not.toHaveBeenCalled();
+            expect(sessionManager.getRenderTargetTextureForView(leftEye)).toBe(eyeTarget);
+
+            // Attaching again replaces the projection layer: the previous one is released once the next frame starts.
+            feature.attach();
+            expect(disposeEyeTarget).not.toHaveBeenCalled();
+            startFrame();
+            expect(disposeEyeTarget).toHaveBeenCalledOnce();
+            expect(sessionManager.getRenderTargetTextureForView(leftEye)).not.toBe(eyeTarget);
+        });
+
+        it("destroys layers immediately when detached after the session ended", () => {
+            const { feature, quadLayer, updateRenderState } = attachWithQuadLayer();
+            const renderStateUpdates = updateRenderState.mock.calls.length;
+            sessionManager.inXRSession = false;
+
+            expect(feature.detach()).toBe(true);
+
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+            expect(updateRenderState).toHaveBeenCalledTimes(renderStateUpdates);
         });
 
         it("synchronizes transform-node world transforms into native layer coordinates", () => {
@@ -727,7 +1055,11 @@ describe("WebXRLayers", () => {
             const nativeWrapper = wrapper as WebXRSpatialLayerWrapper;
 
             nativeWrapper.transformNode.position.set(1, 2, 3);
-            sessionManager.onXRFrameObservable.notifyObservers({ getViewerPose: vi.fn() } as unknown as XRFrame);
+            // The first frame after the session accepted the layer: the render state with it is in effect.
+            const frame = { getViewerPose: vi.fn() } as unknown as XRFrame;
+            sessionManager.currentFrame = frame;
+            sessionManager.currentTimestamp += 1;
+            sessionManager.onXRFrameObservable.notifyObservers(frame);
 
             expect(quadLayer).toHaveProperty("transform");
             const transform = (quadLayer as typeof quadLayer & { transform: XRRigidTransform }).transform;

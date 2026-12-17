@@ -1,5 +1,5 @@
 {
-    "$comment": "Compatibility corpus for the preview Playground. Classic entries must keep working in the legacy Playground and must pass (or have a documented legacy route) in the preview before promotion. Lite entries have their own legacy host. Streams A and I extend this list; fill every gap before the opt-in preview.",
+    "$comment": "Compatibility corpus for the preview Playground. Classic entries must keep working in the legacy Playground and must pass (or have a documented legacy route) in the preview before promotion. Lite entries have their own legacy host. Fixture keys refer to saved envelopes in fixtures/classicV2.json, not public snippets.",
     "entries": [
         { "id": "#WGZLGJ#4600", "format": "v1", "language": "JS", "features": ["glTF", "Loaders"], "notes": "Sample link used by CI snapshot comments." },
         {
@@ -75,5 +75,10 @@
             "url": "https://liteplayground.babylonjs.com/snippet/G6TXNM/v/0"
         }
     ],
-    "gaps": ["V2 with bare ESM imports (for example @babylonjs/core)", "V2 hybrid: ESM imports plus BABYLON global", "Snippet that specifically requires WebGL1"]
+    "fixtures": [
+        { "source": "fixture", "key": "bareEsm", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["BareImports"], "sceneMarker": "bare-esm" },
+        { "source": "fixture", "key": "hybrid", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["BareImports", "BabylonGlobal"], "sceneMarker": "hybrid" },
+        { "source": "fixture", "key": "webgl1", "format": "v2", "language": "JS", "engine": "WebGL1", "features": ["WebGL1Only"], "sceneMarker": "webgl1-only" }
+    ],
+    "gaps": []
 }

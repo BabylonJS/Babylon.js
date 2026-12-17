@@ -2,6 +2,7 @@
 
 import { InternalTextureSource, InternalTexture } from "../../../Materials/Textures/internalTexture";
 import { Texture } from "../../../Materials/Textures/texture.pure";
+import { RegisterBaseTexturePolynomial } from "../../../Materials/Textures/baseTexture.polynomial.pure";
 import { CreateRadianceImageDataArrayBufferViews, GetEnvInfo, UploadEnvSpherical } from "../../../Misc/environmentTextureTools.pure";
 import { type IWebRequest } from "../../../Misc/interfaces/iWebRequest";
 import { GetExtensionFromUrl } from "../../../Misc/urlTools";
@@ -77,6 +78,8 @@ export function RegisterNativeEngineCubeTexture(): void {
         return;
     }
     _Registered = true;
+
+    RegisterBaseTexturePolynomial();
 
     ThinNativeEngine.prototype.createCubeTexture = function (
         rootUrl: string,

@@ -834,7 +834,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
                 },
                 engine
             );
-            subMesh.setEffect(effect, defines, this._materialContext);
+            subMesh._takeEffect(effect, defines, this._materialContext);
 
             this.buildUniformLayout();
         }
@@ -1146,6 +1146,11 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
      */
     public override getClassName(): string {
         return "BackgroundMaterial";
+    }
+
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(): boolean {
+        return true;
     }
 
     /**

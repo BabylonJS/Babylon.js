@@ -2058,7 +2058,7 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
                 }
             }
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this._engine.createEffect(
                     "particles",
                     <IEffectCreationOptions>{

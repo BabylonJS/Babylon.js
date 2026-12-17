@@ -1,0 +1,20 @@
+{
+    "bareEsm": {
+        "payload": "{\"code\":\"{\\\"v\\\":2,\\\"language\\\":\\\"JS\\\",\\\"entry\\\":\\\"index.js\\\",\\\"imports\\\":{\\\"@babylonjs/core\\\":\\\"https://example.com/classic-core.js\\\"},\\\"files\\\":{\\\"index.js\\\":\\\"import { Scene, FreeCamera, Vector3 } from \\\\\\\"@babylonjs/core\\\\\\\";\\\\nexport function createScene(engine) {\\\\n    const scene = new Scene(engine);\\\\n    scene.metadata = { fixture: \\\\\\\"bare-esm\\\\\\\" };\\\\n    new FreeCamera(\\\\\\\"camera\\\\\\\", new Vector3(0, 0, -5), scene);\\\\n    return scene;\\\\n}\\\"}}\",\"engine\":\"WebGL2\",\"version\":2}",
+        "name": "Classic V2 bare ESM",
+        "description": "Bare module specifier resolved through the saved import map.",
+        "tags": "playground-compatibility"
+    },
+    "hybrid": {
+        "payload": "{\"code\":\"{\\\"v\\\":2,\\\"language\\\":\\\"JS\\\",\\\"entry\\\":\\\"index.js\\\",\\\"imports\\\":{\\\"@babylonjs/core\\\":\\\"https://example.com/classic-core.js\\\"},\\\"files\\\":{\\\"index.js\\\":\\\"import { Vector3 } from \\\\\\\"@babylonjs/core\\\\\\\";\\\\nexport function createScene(engine) {\\\\n    const scene = new BABYLON.Scene(engine);\\\\n    scene.metadata = { fixture: \\\\\\\"hybrid\\\\\\\" };\\\\n    new BABYLON.FreeCamera(\\\\\\\"camera\\\\\\\", new Vector3(0, 0, -5), scene);\\\\n    return scene;\\\\n}\\\"}}\",\"engine\":\"WebGL2\",\"version\":2}",
+        "name": "Classic V2 hybrid",
+        "description": "Mixes a bare ESM import with the classic BABYLON global.",
+        "tags": "playground-compatibility"
+    },
+    "webgl1": {
+        "payload": "{\"code\":\"{\\\"v\\\":2,\\\"language\\\":\\\"JS\\\",\\\"entry\\\":\\\"index.js\\\",\\\"imports\\\":{},\\\"files\\\":{\\\"index.js\\\":\\\"export function createScene(engine) {\\\\n    if (engine.webGLVersion !== 1) { throw new Error(\\\\\\\"WebGL 1 is required\\\\\\\"); }\\\\n    const scene = new BABYLON.Scene(engine);\\\\n    scene.metadata = { fixture: \\\\\\\"webgl1-only\\\\\\\" };\\\\n    new BABYLON.FreeCamera(\\\\\\\"camera\\\\\\\", new BABYLON.Vector3(0, 0, -5), scene);\\\\n    return scene;\\\\n}\\\"}}\",\"engine\":\"WebGL\",\"version\":2}",
+        "name": "Classic V2 WebGL 1 only",
+        "description": "Requires the historical WebGL engine selector value.",
+        "tags": "playground-compatibility"
+    }
+}

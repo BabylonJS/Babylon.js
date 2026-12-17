@@ -43,8 +43,9 @@ export class WorkerPool implements IDisposable {
      * Pushes an action to the worker pool. If all the workers are active, the action will be
      * pended until a worker has completed its action.
      * @param action The action to perform. Call onComplete when the action is complete.
+     * @param _onError Called instead of the action when the worker created for it fails to initialize (AutoReleaseWorkerPool)
      */
-    public push(action: (worker: Worker, onComplete: () => void) => void): void {
+    public push(action: (worker: Worker, onComplete: () => void) => void, _onError?: (error: unknown) => void): void {
         if (!this._executeOnIdleWorker(action)) {
             this._pendingActions.push(action);
         }
@@ -108,6 +109,7 @@ export class AutoReleaseWorkerPool extends WorkerPool {
     private readonly _maxWorkers: number;
     private readonly _createWorkerAsync: () => Promise<Worker>;
     private readonly _options: AutoReleaseWorkerPoolOptions;
+    private readonly _pendingOnErrors = new WeakMap<(worker: Worker, onComplete: () => void) => void, (error: unknown) => void>();
 
     constructor(maxWorkers: number, createWorkerAsync: () => Promise<Worker>, options = AutoReleaseWorkerPool.DefaultOptions) {
         super([]);
@@ -117,17 +119,71 @@ export class AutoReleaseWorkerPool extends WorkerPool {
         this._options = options;
     }
 
-    public override push(action: (worker: Worker, onComplete: () => void) => void): void {
+    /**
+     * Pushes an action to the worker pool. The action runs on an idle worker if there is one; otherwise a worker is created for it
+     * while the pool has fewer than its maximum, and otherwise it is queued until a worker becomes idle.
+     * @param action The action to perform. Call onComplete when the action is complete.
+     * @param onError Called instead of the action when the worker created for it fails to initialize (its promise rejects), or, once
+     * the action was queued, when creating its worker throws. A worker that fails to initialize leaves the pool, and the next queued
+     * action is dispatched again: to an idle worker, a new worker, or back to the queue. Creating a worker that throws during this
+     * call still throws synchronously to the caller, even with onError.
+     */
+    public override push(action: (worker: Worker, onComplete: () => void) => void, onError?: (error: unknown) => void): void {
+        if (onError) {
+            // a function of its own for each submission, which keys its error callback while it waits in the queue
+            const submittedAction = action;
+            action = (worker, onComplete) => submittedAction(worker, onComplete);
+            this._pendingOnErrors.set(action, onError);
+        }
+        this._submit(action, onError);
+    }
+
+    private _submit(action: (worker: Worker, onComplete: () => void) => void, onError?: (error: unknown) => void): void {
         if (!this._executeOnIdleWorker(action)) {
             if (this._workerInfos.length < this._maxWorkers) {
                 const workerInfo: IWorkerInfo = {
                     workerPromise: this._createWorkerAsync(),
                     idle: false,
                 };
+                if (onError) {
+                    // eslint-disable-next-line github/no-then
+                    workerInfo.workerPromise = workerInfo.workerPromise.catch(async (error: unknown) => {
+                        // A worker that failed to initialize runs no action: it leaves the pool, the submission gets the error, and the
+                        // next pending action gets a worker of its own
+                        const index = this._workerInfos.indexOf(workerInfo);
+                        if (index !== -1) {
+                            this._workerInfos.splice(index, 1);
+                        }
+                        onError(error);
+                        this._submitNextPendingAction();
+                        return await new Promise<Worker>(() => {});
+                    });
+                }
                 this._workerInfos.push(workerInfo);
                 this._execute(workerInfo, action);
             } else {
                 this._pendingActions.push(action);
+            }
+        }
+    }
+
+    private _submitNextPendingAction(): void {
+        let action: ((worker: Worker, onComplete: () => void) => void) | undefined;
+        while ((action = this._pendingActions.shift())) {
+            const onError = this._pendingOnErrors.get(action);
+            try {
+                this._submit(action, onError);
+                return;
+            } catch (error) {
+                // its worker could not be created: the pending action gets the error, thrown asynchronously when it has no callback (as
+                // a direct submission would throw it), and the next one is submitted
+                if (onError) {
+                    onError(error);
+                } else {
+                    setTimeout(() => {
+                        throw error;
+                    });
+                }
             }
         }
     }

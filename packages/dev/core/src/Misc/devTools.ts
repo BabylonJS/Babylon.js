@@ -105,19 +105,25 @@ export function _IsSideEffectImplemented(fn: unknown): boolean {
  * @internal
  */
 export function _MissingSideEffectProperty(className: string, propName: string): PropertyDescriptor {
+    const get = function () {
+        return undefined;
+    };
+    (get as unknown as ISideEffectStub).__isSideEffectStub = true;
+
+    const set = function (this: unknown, value: unknown) {
+        // Replace the stub with a real data property so the value is stored
+        Object.defineProperty(this, propName, {
+            value,
+            writable: true,
+            configurable: true,
+            enumerable: true,
+        });
+    };
+    (set as unknown as ISideEffectStub).__isSideEffectStub = true;
+
     return {
-        get() {
-            return undefined;
-        },
-        set(value) {
-            // Replace the stub with a real data property so the value is stored
-            Object.defineProperty(this, propName, {
-                value,
-                writable: true,
-                configurable: true,
-                enumerable: true,
-            });
-        },
+        get,
+        set,
         configurable: true,
         enumerable: true,
     };

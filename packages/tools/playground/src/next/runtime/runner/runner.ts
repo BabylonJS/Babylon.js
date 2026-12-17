@@ -121,7 +121,7 @@ export function StartRunner(adapters: readonly IRuntimeAdapter[]): void {
             document.head.appendChild(assetBase);
             const entryModule = await modules.loadAsync(snapshot, signal);
             signal.throwIfAborted();
-            phase = "engine";
+            phase = snapshot.runtime === "esm-module" ? "runtime" : "engine";
             const adapterOperation = (async () => {
                 const startedHandle = await adapter.runAsync({ canvas, entryModule, backend: snapshot.backend, signal });
                 handle = startedHandle;
