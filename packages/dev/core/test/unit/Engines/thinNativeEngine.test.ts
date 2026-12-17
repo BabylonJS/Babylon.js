@@ -4,7 +4,6 @@ import { NativeRenderTargetWrapper } from "core/Engines/Native/nativeRenderTarge
 import { NullEngine } from "core/Engines/nullEngine";
 import { RegisterNativeEngineCubeTexture } from "core/Engines/Native/Extensions/nativeEngine.cubeTexture.pure";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
-import "core/Materials/Textures/baseTexture.polynomial";
 import { InternalTextureSource, type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { Constants } from "core/Engines/constants";
 import { EngineStore } from "core/Engines/engineStore";
@@ -884,17 +883,47 @@ describe("ThinNativeEngine", () => {
             expect(cube.isReady()).toBe(true);
         });
 
-        const createEnvData = () => {
+        const createEnvData = (includeIrradiance = false) => {
             // smallest .env: magic bytes, JSON manifest, null terminator, one byte per face of a 1x1 cube
             const manifest = JSON.stringify({
                 version: 2,
                 width: 1,
                 imageType: "image/png",
+                irradiance: includeIrradiance
+                    ? {
+                          x: [1, 2, 3],
+                          y: [4, 5, 6],
+                          z: [7, 8, 9],
+                          xx: [10, 11, 12],
+                          yy: [13, 14, 15],
+                          zz: [16, 17, 18],
+                          yz: [19, 20, 21],
+                          zx: [22, 23, 24],
+                          xy: [25, 26, 27],
+                      }
+                    : undefined,
                 specular: { mipmaps: [0, 1, 2, 3, 4, 5].map((position) => ({ position, length: 1 })) },
             });
             const magic = [0x86, 0x16, 0x87, 0x96, 0xf6, 0xd6, 0x96, 0x36];
             return new Uint8Array([...magic, ...Array.from(manifest, (c) => c.charCodeAt(0)), 0, 1, 2, 3, 4, 5, 6]).buffer;
         };
+
+        it("exposes supplied ENV irradiance through the public texture", async () => {
+            const engine = createCubeEngine(1);
+            Object.assign(engine, { updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, {
+                loadCubeTextureWithMips: vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess()),
+            });
+
+            const cube = new CubeTexture("environment", engine, { forcedExtension: ".env", buffer: new Uint8Array(createEnvData(true)) });
+            await flushAsync();
+
+            const polynomial = cube.sphericalPolynomial;
+            const components = ["x", "y", "z", "xx", "yy", "zz", "yz", "zx", "xy"] as const;
+            expect(cube.isReady()).toBe(true);
+            expect(polynomial).toBe(cube.getInternalTexture()?._sphericalPolynomial);
+            expect(components.flatMap((component) => polynomial?.[component].asArray())).toEqual(Array.from({ length: 27 }, (_, index) => index + 1));
+        });
 
         it.each(["environment.env?v=1.2", "environment.ENV?v=1.2"])("loads the ENV of %s from that URL, not from face files", async (url) => {
             const engine = createCubeEngine(1);

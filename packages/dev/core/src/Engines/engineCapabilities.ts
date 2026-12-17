@@ -28,8 +28,8 @@ export interface EngineCapabilities {
     /** Maximum number of uniforms per fragment shader */
     maxFragmentUniformVectors: number;
     /**
-     * Maximum number of uniform buffers that can be bound to a single shader stage.
-     * Only reported by engines where this is a hard, enforced limit (WebGPU). Left undefined elsewhere.
+     * Maximum number of uniform buffers that can be bound to each shader stage. When stages have different
+     * limits, this reports the lower limit. Left undefined when the engine does not expose an enforced limit.
      */
     maxUniformBuffersPerShaderStage?: number;
     /** The number of bits that can be accurately represented in shader floats */

@@ -145,6 +145,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * Current XR frame
      */
     public currentFrame: Nullable<XRFrame>;
+    private _currentFrameViewCountFrame: Nullable<XRFrame> = null;
+    private _currentFrameViewCount: number | undefined;
     /** WebXR timestamp updated every frame */
     public currentTimestamp: number = -1;
     /**
@@ -380,6 +382,32 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         return this._eyeRTTProvider?.getRenderTargetTextureForView(view) || null;
     }
 
+    /** @internal */
+    public _setCurrentFrameViewCount(frame: Nullable<XRFrame>, viewCount: number): void {
+        this._currentFrameViewCountFrame = frame;
+        this._currentFrameViewCount = viewCount;
+    }
+
+    /** @internal */
+    public _getCurrentFrameViewCount(): number | undefined {
+        const frame = this.currentFrame;
+        if (!frame) {
+            return undefined;
+        }
+        if (this._currentFrameViewCountFrame === frame) {
+            return this._currentFrameViewCount;
+        }
+        if (this.referenceSpace && typeof frame.getViewerPose === "function") {
+            const pose = frame.getViewerPose(this.referenceSpace);
+            if (pose) {
+                this._currentFrameViewCountFrame = frame;
+                this._currentFrameViewCount = pose.views.length;
+                return this._currentFrameViewCount;
+            }
+        }
+        return undefined;
+    }
+
     /**
      * The base layer's render target provider, or null in an XR frame whose render state does not hold the base layer:
      * the camera then has no eye render target, as in a session without a base layer.
@@ -552,6 +580,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         this._baseLayerNotInEffect = false;
         // No XR frame of this session has started yet (see _useBaseLayerWrapperWhenInEffect).
         this.currentFrame = null;
+        this._currentFrameViewCountFrame = null;
+        this._currentFrameViewCount = undefined;
         this._sessionEndConfirmed = true;
         this._referenceSpaceInitialized = false;
         this._sessionMode = xrSessionMode;
@@ -565,6 +595,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             }
             sessionCleanupComplete = true;
             this._sessionCleanup = null;
+            this._currentFrameViewCountFrame = null;
+            this._currentFrameViewCount = undefined;
             this.inXRSession = false;
             this._referenceSpaceInitialized = false;
 

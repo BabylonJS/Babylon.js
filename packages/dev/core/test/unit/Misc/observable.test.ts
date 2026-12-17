@@ -85,4 +85,64 @@ describe("Observable", () => {
         const cloned = observable.clone();
         expect(cloned._usePerDepthEventState).toBe(true);
     });
+
+    it("calls a late observer with its scope", () => {
+        const observable = new Observable<number>(undefined, true);
+        const scope = { calls: [] as number[] };
+
+        observable.notifyObservers(1);
+        observable.add(
+            function (this: typeof scope, value: number) {
+                this.calls.push(value);
+            },
+            undefined,
+            undefined,
+            scope
+        );
+
+        expect(scope.calls).toEqual([1]);
+
+        observable.notifyObservers(2);
+
+        expect(scope.calls).toEqual([1, 2]);
+    });
+
+    it("calls the observer passed to notifyObserver with its scope", () => {
+        const observable = new Observable<number>();
+        const scope = { calls: [] as number[] };
+        const observer = observable.add(
+            function (this: typeof scope, value: number) {
+                this.calls.push(value);
+            },
+            undefined,
+            undefined,
+            scope
+        );
+
+        observable.notifyObserver(observer, 3);
+
+        expect(scope.calls).toEqual([3]);
+    });
+
+    it("calls notifyObserver with its scope when _usePerDepthEventState is enabled", () => {
+        const observable = new Observable<number>(undefined, true);
+        observable._usePerDepthEventState = true;
+        const scope = { calls: [] as number[] };
+
+        observable.notifyObservers(1);
+        const observer = observable.add(
+            function (this: typeof scope, value: number) {
+                this.calls.push(value);
+            },
+            undefined,
+            undefined,
+            scope
+        );
+
+        expect(scope.calls).toEqual([1]);
+
+        observable.notifyObserver(observer, 2);
+
+        expect(scope.calls).toEqual([1, 2]);
+    });
 });

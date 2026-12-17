@@ -34,6 +34,7 @@ function createMockGlobalState() {
     return {
         MobileSizeTrigger: 768,
         runtimeMode: RuntimeMode.Editor,
+        documentGeneration: 0,
         fpsElement: { textContent: "" },
         getRunnable: vi.fn(),
         onRunRequiredObservable: new Observable<IRunOptions | void>(),
@@ -43,6 +44,8 @@ function createMockGlobalState() {
         onFullcreenRequiredObservable: new Observable<void>(),
         onThemeChangedObservable: new Observable<void>(),
         onErrorObservable: new Observable<unknown>(),
+        onUnsupportedPlaygroundDocumentChangedObservable: new Observable<string | null>(),
+        onLegacyRuntimeStalledObservable: new Observable<boolean>(),
         onRunExecutedObservable: new Observable<void>(),
         onDisplayWaitRingObservable: new Observable<boolean>(),
     } as unknown as GlobalState;
@@ -65,7 +68,7 @@ function createControlledRun() {
     const state = createMockGlobalState();
     const firstRun = Promise.withResolvers<void>();
     const scene = { debugLayer: { isVisible: () => false }, executeWhenReady: (callback: () => void) => callback() };
-    const engine = { scenes: [scene], runRenderLoop: vi.fn() };
+    const engine = { scenes: [scene], runRenderLoop: vi.fn(), dispose: vi.fn() };
     const run = vi
         .fn(async () => [scene, engine])
         .mockImplementationOnce(async () => {
@@ -82,7 +85,7 @@ function createControlledRun() {
         }
     });
     const renderer = new RenderingComponent({ globalState: state });
-    return { state, firstRun, run, prepare, runQueueDrained, renderer };
+    return { state, firstRun, run, prepare, runQueueDrained, renderer, engine };
 }
 
 describe("RenderingComponent", () => {
@@ -115,6 +118,37 @@ describe("RenderingComponent", () => {
         expect(() => new RenderingComponent({ globalState })).not.toThrow();
     });
 
+    it.each(["success", "failure"])("suppresses a stale run %s after V3 is rejected", async (outcome) => {
+        const { state, firstRun, run, prepare, renderer, engine } = createControlledRun();
+        const errors = vi.fn();
+        const executed = vi.fn();
+        state.onErrorObservable.add(errors);
+        state.onRunExecutedObservable.add(executed);
+        try {
+            state.onRunRequiredObservable.notifyObservers();
+            await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+            state.onRunRequiredObservable.notifyObservers();
+            state.unsupportedPlaygroundDocument = "V3 unsupported";
+            state.onUnsupportedPlaygroundDocumentChangedObservable.notifyObservers(state.unsupportedPlaygroundDocument);
+            expect(prepare.mock.calls[0][0]?.isRunActive?.()).toBe(false);
+            errors.mockClear();
+            if (outcome === "success") {
+                firstRun.resolve();
+            } else {
+                firstRun.reject(new Error("Old scene failed"));
+            }
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(errors).not.toHaveBeenCalled();
+            expect(executed).not.toHaveBeenCalled();
+            expect(run).toHaveBeenCalledOnce();
+            expect(engine.runRenderLoop).not.toHaveBeenCalled();
+            expect(engine.dispose).toHaveBeenCalledTimes(outcome === "success" ? 1 : 0);
+        } finally {
+            firstRun.resolve();
+            renderer.componentWillUnmount();
+        }
+    });
+
     it("runs a queued manual Run with diagnostics even if Auto-run is turned off", async () => {
         const { state, firstRun, run, prepare, runQueueDrained, renderer } = createControlledRun();
         try {
@@ -129,6 +163,62 @@ describe("RenderingComponent", () => {
             await runQueueDrained.promise;
             expect(run).toHaveBeenCalledTimes(2);
             expect(prepare.mock.calls.map(([options]) => options?.skipDiagnostics ?? false)).toEqual([true, false]);
+        } finally {
+            firstRun.resolve();
+            renderer.componentWillUnmount();
+        }
+    });
+
+    it("offers a restart on timeout without releasing a canceled scene callback", async () => {
+        vi.useFakeTimers();
+        window.setTimeout = setTimeout;
+        window.clearTimeout = clearTimeout;
+        const { state, firstRun, run, renderer } = createControlledRun();
+        const stalled = vi.fn();
+        state.onLegacyRuntimeStalledObservable.add(stalled);
+        try {
+            state.onRunRequiredObservable.notifyObservers();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(run).toHaveBeenCalledOnce();
+            state.unsupportedPlaygroundDocument = "V3 unsupported";
+            state.onUnsupportedPlaygroundDocumentChangedObservable.notifyObservers(state.unsupportedPlaygroundDocument);
+            state.unsupportedPlaygroundDocument = null;
+            state.documentGeneration++;
+            state.onRunRequiredObservable.notifyObservers();
+            await vi.advanceTimersByTimeAsync(30_000);
+
+            expect(stalled).toHaveBeenLastCalledWith(true, expect.anything());
+            expect(run).toHaveBeenCalledOnce();
+
+            firstRun.resolve();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(stalled).toHaveBeenLastCalledWith(false, expect.anything());
+            expect(run).toHaveBeenCalledTimes(2);
+        } finally {
+            firstRun.resolve();
+            renderer.componentWillUnmount();
+            vi.useRealTimers();
+        }
+    });
+
+    it("drops a queued recovery Run if another document opens with Auto-run off", async () => {
+        const { state, firstRun, run, runQueueDrained, renderer } = createControlledRun();
+        vi.mocked(Utilities.ReadBoolFromStore).mockReturnValue(false);
+        try {
+            state.onRunRequiredObservable.notifyObservers();
+            await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+            state.unsupportedPlaygroundDocument = "V3 unsupported";
+            state.onUnsupportedPlaygroundDocumentChangedObservable.notifyObservers(state.unsupportedPlaygroundDocument);
+            state.unsupportedPlaygroundDocument = null;
+            state.documentGeneration++;
+            state.onRunRequiredObservable.notifyObservers();
+
+            state.documentGeneration++;
+            state.onEditorContentReadyObservable.notifyObservers();
+            firstRun.resolve();
+            await runQueueDrained.promise;
+
+            expect(run).toHaveBeenCalledOnce();
         } finally {
             firstRun.resolve();
             renderer.componentWillUnmount();

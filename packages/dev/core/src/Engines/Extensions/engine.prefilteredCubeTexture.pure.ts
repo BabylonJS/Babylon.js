@@ -126,7 +126,7 @@ export function RegisterEnginePrefilteredCubeTexture(): void {
         };
 
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
-        return this.createCubeTexture(
+        const texture = this.createCubeTexture(
             rootUrl,
             scene,
             null,
@@ -143,5 +143,9 @@ export function RegisterEnginePrefilteredCubeTexture(): void {
             false,
             buffer
         );
+
+        texture._isPrefiltered = true;
+
+        return texture;
     };
 }

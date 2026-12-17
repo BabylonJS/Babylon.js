@@ -274,6 +274,11 @@ export class PBRAnisotropicConfiguration extends MaterialPluginBase {
         samplers.push("anisotropySampler");
     }
 
+    /** @internal */
+    public override _getFragmentSamplerCountForLightBudget(defines: MaterialAnisotropicDefines): number {
+        return Number(!!defines.ANISOTROPIC && !!defines.ANISOTROPIC_TEXTURE);
+    }
+
     public override getUniforms(): { ubo?: Array<{ name: string; size: number; type: string }>; vertex?: string; fragment?: string } {
         return {
             ubo: [

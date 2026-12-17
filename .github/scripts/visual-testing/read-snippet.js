@@ -1,5 +1,6 @@
 /**
  * Read a Babylon.js playground snippet from the snippet server and extract the code.
+ * For multi-file snippets, this extracts only the entry file, without running it.
  *
  * The snippet server URL format uses a slash separator: https://snippet.babylonjs.com/{ID}/{VERSION}
  * If no revision is provided, the helper defaults to revision 0.
@@ -55,6 +56,7 @@ function fetchSnippet(id, version) {
                 return;
             }
 
+            res.setEncoding("utf8");
             let data = "";
             res.on("data", (chunk) => (data += chunk));
             res.on("end", () => {
@@ -75,22 +77,57 @@ function decodeBase64ToString(base64Data) {
     return Buffer.from(base64Data, "base64").toString("utf8");
 }
 
+function parseJsonSource(source) {
+    try {
+        return JSON.parse(source);
+    } catch {
+        // Legacy single-file source need not be JSON.
+        return undefined;
+    }
+}
+
 function extractCode(snippetResponse) {
     const rawPayload = snippetResponse.jsonPayload ?? snippetResponse.payload ?? "{}";
     const payload = JSON.parse(rawPayload);
-    let codeField = String(payload.code ?? "");
+    const plainCode = String(payload.code ?? "");
+    const mirror = parseJsonSource(plainCode);
+    const identifiedV3 = payload.formatVersion === 3 || mirror?.formatVersion === 3;
+    const codeField = !identifiedV3 && payload.unicode ? decodeBase64ToString(payload.unicode) : plainCode;
+    const manifest = codeField === plainCode ? mirror : parseJsonSource(codeField);
 
-    if (payload.unicode) {
-        codeField = decodeBase64ToString(payload.unicode);
-    }
-
-    try {
-        const manifest = JSON.parse(codeField);
-        if (manifest.v === 2 && manifest.files && manifest.entry) {
-            return manifest.files[manifest.entry];
+    if (identifiedV3 || manifest?.formatVersion === 3) {
+        let document = payload.formatVersion === 3 ? payload : manifest;
+        if (document !== payload && payload.unicode !== undefined) {
+            if (typeof payload.unicode !== "string") {
+                throw new Error("Playground V3 payload unicode must be a string.");
+            }
+            let source;
+            try {
+                source = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(payload.unicode), (byte) => byte.charCodeAt(0)));
+            } catch (error) {
+                throw new Error("Playground V3 payload unicode must be valid Base64-encoded UTF-8.", { cause: error });
+            }
+            document = parseJsonSource(source);
+            if (document?.formatVersion !== 3) {
+                throw new Error("Playground V3 payload unicode must contain a V3 document.");
+            }
         }
-    } catch {
-        // Not a v2 manifest - treat as raw code.
+        const { entry, files } = document;
+        if (
+            typeof entry !== "string" ||
+            !entry ||
+            !files ||
+            typeof files !== "object" ||
+            Array.isArray(files) ||
+            !Object.hasOwn(files, entry) ||
+            typeof files[entry] !== "string"
+        ) {
+            throw new Error("Playground V3 document entry must identify a source file.");
+        }
+        return files[entry];
+    }
+    if (manifest?.v === 2 && manifest.files && manifest.entry) {
+        return manifest.files[manifest.entry];
     }
 
     return codeField;
@@ -136,7 +173,11 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error(err.message || err);
-    process.exit(1);
-});
+if (require.main === module) {
+    main().catch((err) => {
+        console.error(err.message || err);
+        process.exit(1);
+    });
+}
+
+module.exports = { extractCode };

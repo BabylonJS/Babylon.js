@@ -555,15 +555,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 if (camera) {
                     camera.viewport.toGlobalToRef(scene.getEngine().getRenderWidth() / camera.rigCameras.length, scene.getEngine().getRenderHeight(), this._viewportRef);
                     Vector3.ProjectToRef(controllerGlobalPosition, this._identityMatrix, camera.getTransformationMatrix(), this._viewportRef, this._screenCoordinatesRef);
-                    // stay safe
-                    if (
-                        typeof this._screenCoordinatesRef.x === "number" &&
-                        typeof this._screenCoordinatesRef.y === "number" &&
-                        !isNaN(this._screenCoordinatesRef.x) &&
-                        !isNaN(this._screenCoordinatesRef.y) &&
-                        this._screenCoordinatesRef.x !== Infinity &&
-                        this._screenCoordinatesRef.y !== Infinity
-                    ) {
+                    // stay safe: a non-finite value (e.g. -Infinity from hand tracking) would make PointerEvent construction throw
+                    if (isFinite(this._screenCoordinatesRef.x) && isFinite(this._screenCoordinatesRef.y)) {
                         scene.pointerX = this._screenCoordinatesRef.x;
                         scene.pointerY = this._screenCoordinatesRef.y;
 

@@ -475,7 +475,11 @@ export class Observable<T> implements IReadonlyObservable<T> {
             this._deferUnregister(observer);
         }
 
-        observer.callback(eventData, state);
+        if (observer.scope) {
+            observer.callback.apply(observer.scope, [eventData, state]);
+        } else {
+            observer.callback(eventData, state);
+        }
     }
 
     private _dispatchObservers(eventData: T, mask: number, state: EventState): boolean {
@@ -573,7 +577,11 @@ export class Observable<T> implements IReadonlyObservable<T> {
         }
 
         try {
-            observer.callback(eventData, state);
+            if (observer.scope) {
+                observer.callback.apply(observer.scope, [eventData, state]);
+            } else {
+                observer.callback(eventData, state);
+            }
         } finally {
             state.initialize(0);
             state.lastReturnValue = undefined;
