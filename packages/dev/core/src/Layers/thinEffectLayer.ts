@@ -132,6 +132,8 @@ export class ThinEffectLayer {
     private _vertexBuffers: { [key: string]: Nullable<VertexBuffer> } = {};
     private _indexBuffer: Nullable<DataBuffer>;
     private _mergeDrawWrapper: DrawWrapper[];
+    private _mergeDrawWrapperSingle: DrawWrapper[];
+    private _mergeDrawWrapperMultiview: DrawWrapper[];
     protected _dontCheckIfReady = false;
 
     protected _scene: Scene;
@@ -324,7 +326,9 @@ export class ThinEffectLayer {
 
         this._engine = this._scene.getEngine();
 
-        this._mergeDrawWrapper = [];
+        this._mergeDrawWrapperSingle = [];
+        this._mergeDrawWrapperMultiview = [];
+        this._mergeDrawWrapper = this._mergeDrawWrapperSingle;
 
         // Generate Buffers
         this._generateIndexBuffer();
@@ -723,7 +727,7 @@ export class ThinEffectLayer {
 
             AddClipPlaneUniforms(uniforms);
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this._engine.createEffect(
                     "glowMapGeneration",
                     attribs,
@@ -766,6 +770,31 @@ export class ThinEffectLayer {
         this._additionalImportShadersAsync?.();
     }
 
+    protected _supportsMultiviewCompose(): boolean {
+        return false;
+    }
+
+    protected _areMultiviewTexturesReady(): boolean {
+        return false;
+    }
+
+    /** @internal */
+    public _createMultiviewMergeEffect(): Nullable<Effect> {
+        return null;
+    }
+
+    private _isCurrentTargetMultiview(): boolean {
+        const currentRT = this._engine._currentRenderTarget;
+        if (currentRT) {
+            return !!(currentRT.texture?.isMultiview || (currentRT as { _colorTextureArray?: unknown })._colorTextureArray);
+        }
+        return !!(this._scene.activeCamera?.outputRenderTarget && this._scene.activeCamera.outputRenderTarget.getViewCount() > 1);
+    }
+
+    private _isMultiviewCompose(): boolean {
+        return this._supportsMultiviewCompose() && this._isCurrentTargetMultiview();
+    }
+
     /** @internal */
     public _internalIsLayerReady(): boolean {
         let isReady = true;
@@ -775,12 +804,18 @@ export class ThinEffectLayer {
         }
 
         const numDraws = this._numInternalDraws();
+        const useMultiview = this._isMultiviewCompose();
+        this._mergeDrawWrapper = useMultiview ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {
             let currentEffect = this._mergeDrawWrapper[i];
             if (!currentEffect) {
+                const effect = useMultiview ? this._createMultiviewMergeEffect() : this._createMergeEffect();
+                if (!effect) {
+                    return false;
+                }
                 currentEffect = this._mergeDrawWrapper[i] = new DrawWrapper(this._engine);
-                currentEffect.setEffect(this._createMergeEffect());
+                currentEffect.setEffect(effect);
             }
             isReady = currentEffect.effect!.isReady() && isReady;
         }
@@ -789,10 +824,15 @@ export class ThinEffectLayer {
     }
 
     protected _disposeMergeEffects(): void {
-        for (const drawWrapper of this._mergeDrawWrapper) {
+        for (const drawWrapper of this._mergeDrawWrapperSingle) {
             drawWrapper.dispose();
         }
-        this._mergeDrawWrapper = [];
+        this._mergeDrawWrapperSingle = [];
+        for (const drawWrapper of this._mergeDrawWrapperMultiview) {
+            drawWrapper.dispose();
+        }
+        this._mergeDrawWrapperMultiview = [];
+        this._mergeDrawWrapper = this._mergeDrawWrapperSingle;
     }
 
     /**
@@ -808,6 +848,10 @@ export class ThinEffectLayer {
      * @returns true if the rendering was successful
      */
     public compose(): boolean {
+        const targetMultiview = this._isCurrentTargetMultiview();
+        if (targetMultiview && (!this._supportsMultiviewCompose() || !this._areMultiviewTexturesReady())) {
+            return false;
+        }
         if (!this._dontCheckIfReady && !this.isLayerReady()) {
             return false;
         }
@@ -818,9 +862,13 @@ export class ThinEffectLayer {
         this.onBeforeComposeObservable.notifyObservers(this);
 
         const previousAlphaMode = engine.getAlphaMode();
+        this._mergeDrawWrapper = this._isMultiviewCompose() ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {
             const currentEffect = this._mergeDrawWrapper[i];
+            if (!currentEffect || !currentEffect.effect) {
+                continue;
+            }
 
             // Render
             engine.enableEffect(currentEffect);

@@ -73,7 +73,7 @@ export class TransformNode extends Node {
     @serializeAsVector3("scaling")
     protected _scaling = Vector3.One();
     private _transformToBoneReferal: Nullable<TransformNode> = null;
-    private _currentParentWhenAttachingToBone: Nullable<Node>;
+    private _currentParentWhenAttachingToBone: Nullable<Node> = null;
     private _isAbsoluteSynced = false;
 
     @serialize("billboardMode")

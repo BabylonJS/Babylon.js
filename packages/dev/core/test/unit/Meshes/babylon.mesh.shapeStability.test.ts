@@ -553,4 +553,189 @@ describe("Babylon Mesh shape stability", () => {
             freshEngine.dispose();
         }
     });
+
+    it("keeps Mesh, InstancedMesh, and TransformNode own-property shapes invariant across optional side-effect features and InstancedMesh.clone()", async () => {
+        vi.resetModules();
+        const { NullEngine: PureNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: PureScene } = await import("core/scene.pure");
+        const { Mesh: PureMesh } = await import("core/Meshes/mesh.pure");
+        const { RegisterInstancedMesh } = await import("core/Meshes/instancedMesh.pure");
+        RegisterInstancedMesh();
+
+        // 1. Without optional side-effect modules registered, InstancedMesh.clone() must skip stubs and leak zero own properties.
+        const pureEngine = new PureNullEngine();
+        const pureScene = new PureScene(pureEngine);
+        try {
+            const src = new PureMesh("pureInstSrc", pureScene);
+            const inst = src.createInstance("pureInst");
+            const clonedInst = inst.clone("pureInstClone");
+            expect(Object.getOwnPropertyNames(clonedInst)).toEqual(Object.getOwnPropertyNames(inst));
+        } finally {
+            pureScene.dispose();
+            pureEngine.dispose();
+        }
+
+        // 2. With all optional side-effect modules registered, setting them or cloning adds zero own properties on Mesh, InstancedMesh, or TransformNode.
+        vi.resetModules();
+        const { NullEngine: RegNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: RegScene } = await import("core/scene");
+        const { Mesh: RegMesh } = await import("core/Meshes/mesh");
+        const { TransformNode: RegTransformNode } = await import("core/Meshes/transformNode");
+        await import("core/Meshes/instancedMesh");
+        await import("core/Rendering/outlineRenderer");
+        await import("core/Rendering/boundingBoxRenderer");
+        const { _OcclusionDataStorage: RegOcclusionDataStorage } = await import("core/Engines/AbstractEngine/abstractEngine.query");
+        await import("core/Meshes/abstractMesh.decalMap");
+        await import("core/Physics/v1/physicsEngineComponent");
+        await import("core/Physics/v2/physicsEngineComponent");
+
+        const regEngine = new RegNullEngine();
+        const regScene = new RegScene(regEngine);
+        try {
+            const baseMesh = new RegMesh("baseMesh", regScene);
+            expect(baseMesh.__occlusionDataStorage).toBeUndefined();
+            expect(baseMesh.decalMap).toBeUndefined();
+            expect(baseMesh.physicsImpostor).toBeUndefined();
+            expect(baseMesh.physicsBody).toBeUndefined();
+
+            const featureMesh = new RegMesh("featureMesh", regScene);
+            featureMesh.renderOutline = true;
+            featureMesh.renderOverlay = true;
+            featureMesh.showBoundingBox = true;
+            featureMesh.occlusionType = 1;
+            featureMesh.decalMap = null;
+            featureMesh.physicsImpostor = null;
+            featureMesh.physicsBody = null;
+            const clonedMesh = featureMesh.clone("clonedFeatureMesh");
+
+            const baseMeshKeys = Object.getOwnPropertyNames(baseMesh);
+            expect(Object.getOwnPropertyNames(featureMesh)).toEqual(baseMeshKeys);
+            expect(clonedMesh).not.toBeNull();
+            expect(Object.getOwnPropertyNames(clonedMesh)).toEqual(baseMeshKeys);
+            expect(featureMesh._renderOutline).toBe(true);
+            expect(featureMesh._renderOverlay).toBe(true);
+            expect(featureMesh._showBoundingBox).toBe(true);
+            expect(featureMesh.__occlusionDataStorage).toBeInstanceOf(RegOcclusionDataStorage);
+            expect(featureMesh.__occlusionDataStorage).toBe(featureMesh._occlusionDataStorage);
+            expect(clonedMesh!.renderOutline).toBe(true);
+            expect(clonedMesh!.renderOverlay).toBe(true);
+            expect(clonedMesh!.showBoundingBox).toBe(true);
+            expect(clonedMesh!.occlusionType).toBe(1);
+            expect(clonedMesh!.__occlusionDataStorage).toBeInstanceOf(RegOcclusionDataStorage);
+            expect(clonedMesh!.__occlusionDataStorage).toBe(clonedMesh!._occlusionDataStorage);
+
+            const baseInst = baseMesh.createInstance("baseInst");
+            const featureInst = baseMesh.createInstance("featureInst");
+            featureInst.renderOutline = true;
+            featureInst.renderOverlay = true;
+            featureInst.showBoundingBox = true;
+            featureInst.occlusionType = 1;
+            featureInst.decalMap = null;
+            featureInst.physicsImpostor = null;
+            featureInst.physicsBody = null;
+            const clonedInst = featureInst.clone("clonedFeatureInst");
+
+            const baseInstKeys = Object.getOwnPropertyNames(baseInst);
+            expect(Object.getOwnPropertyNames(featureInst)).toEqual(baseInstKeys);
+            expect(Object.getOwnPropertyNames(clonedInst)).toEqual(baseInstKeys);
+            expect(featureInst.renderOutline).toBe(true);
+            expect(featureInst.renderOverlay).toBe(true);
+            expect(featureInst.showBoundingBox).toBe(true);
+            expect(featureInst.__occlusionDataStorage).toBeInstanceOf(RegOcclusionDataStorage);
+            expect(featureInst.__occlusionDataStorage).toBe(featureInst._occlusionDataStorage);
+            expect(clonedInst.renderOutline).toBe(true);
+            expect(clonedInst.renderOverlay).toBe(true);
+            expect(clonedInst.showBoundingBox).toBe(true);
+            expect(clonedInst.occlusionType).toBe(1);
+            expect(clonedInst.__occlusionDataStorage).toBeInstanceOf(RegOcclusionDataStorage);
+            expect(clonedInst.__occlusionDataStorage).toBe(clonedInst._occlusionDataStorage);
+
+            // V1 physicsImpostor attachment/removal/dispose observer lifecycle with zero own properties added.
+            const v1Mesh = new RegMesh("v1PhysMesh", regScene);
+            const impostor1 = { dispose: vi.fn() } as any;
+            const impostor2 = { dispose: vi.fn() } as any;
+            v1Mesh.physicsImpostor = impostor1;
+            expect(Object.getOwnPropertyNames(v1Mesh)).toEqual(baseMeshKeys);
+            expect(v1Mesh.physicsImpostor).toBe(impostor1);
+            v1Mesh.physicsImpostor = null;
+            expect(Object.getOwnPropertyNames(v1Mesh)).toEqual(baseMeshKeys);
+            expect(v1Mesh.physicsImpostor).toBeNull();
+            v1Mesh.physicsImpostor = impostor2;
+            expect(Object.getOwnPropertyNames(v1Mesh)).toEqual(baseMeshKeys);
+            v1Mesh.dispose();
+            expect(impostor1.dispose).not.toHaveBeenCalled();
+            expect(impostor2.dispose).toHaveBeenCalledTimes(1);
+            expect(v1Mesh.physicsImpostor).toBeNull();
+
+            // V2 physicsBody attachment/removal/dispose observer lifecycle with zero own properties added.
+            const baseNode = new RegTransformNode("baseNode", regScene);
+            const physNode = new RegTransformNode("physNode", regScene);
+            const body1 = { dispose: vi.fn() } as any;
+            const body2 = { dispose: vi.fn() } as any;
+            physNode.physicsBody = body1;
+            expect(Object.getOwnPropertyNames(physNode)).toEqual(Object.getOwnPropertyNames(baseNode));
+            physNode.physicsBody = null;
+            expect(Object.getOwnPropertyNames(physNode)).toEqual(Object.getOwnPropertyNames(baseNode));
+            physNode.physicsBody = body2;
+            expect(Object.getOwnPropertyNames(physNode)).toEqual(Object.getOwnPropertyNames(baseNode));
+            physNode.dispose();
+            expect(body1.dispose).not.toHaveBeenCalled();
+            expect(body2.dispose).toHaveBeenCalledTimes(1);
+            expect(physNode.physicsBody).toBeNull();
+        } finally {
+            regScene.dispose();
+            regEngine.dispose();
+        }
+    });
+
+    it("does not lazily create scene._outlineRenderer when only an InstancedMesh sets renderOutline or renderOverlay", async () => {
+        vi.resetModules();
+        const { NullEngine: RegNullEngine } = await import("core/Engines/nullEngine");
+        const { Scene: RegScene } = await import("core/scene");
+        const { Mesh: RegMesh } = await import("core/Meshes/mesh");
+        await import("core/Meshes/instancedMesh");
+        await import("core/Rendering/outlineRenderer");
+
+        const regEngine = new RegNullEngine();
+        const outlineScene = new RegScene(regEngine);
+        const overlayScene = new RegScene(regEngine);
+        try {
+            const mesh = new RegMesh("outlineSourceMesh", outlineScene);
+            const baseInst = mesh.createInstance("outlineBaseInst");
+            const inst = mesh.createInstance("outlineInst");
+            expect(outlineScene._outlineRenderer).toBeUndefined();
+
+            inst.renderOutline = true;
+            expect(inst.renderOutline).toBe(true);
+            expect(inst._renderOutline).toBe(true);
+            expect(outlineScene._outlineRenderer).toBeUndefined();
+            expect(Object.getOwnPropertyNames(inst)).toEqual(Object.getOwnPropertyNames(baseInst));
+
+            inst.renderOverlay = true;
+            expect(inst.renderOverlay).toBe(true);
+            expect(inst._renderOverlay).toBe(true);
+            expect(outlineScene._outlineRenderer).toBeUndefined();
+            expect(Object.getOwnPropertyNames(inst)).toEqual(Object.getOwnPropertyNames(baseInst));
+
+            const clonedInst = inst.clone("outlineInstClone");
+            expect(clonedInst.renderOutline).toBe(true);
+            expect(clonedInst.renderOverlay).toBe(true);
+            expect(outlineScene._outlineRenderer).toBeUndefined();
+            expect(Object.getOwnPropertyNames(clonedInst)).toEqual(Object.getOwnPropertyNames(baseInst));
+
+            // Setting renderOutline on a Mesh still lazily creates the scene outline renderer.
+            mesh.renderOutline = true;
+            expect(outlineScene._outlineRenderer).toBeDefined();
+
+            // Setting renderOverlay on a Mesh also lazily creates the scene outline renderer.
+            const overlayMesh = new RegMesh("overlaySourceMesh", overlayScene);
+            expect(overlayScene._outlineRenderer).toBeUndefined();
+            overlayMesh.renderOverlay = true;
+            expect(overlayScene._outlineRenderer).toBeDefined();
+        } finally {
+            overlayScene.dispose();
+            outlineScene.dispose();
+            regEngine.dispose();
+        }
+    });
 });

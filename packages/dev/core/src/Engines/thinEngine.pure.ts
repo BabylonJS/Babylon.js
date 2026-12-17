@@ -572,6 +572,10 @@ export class ThinEngine extends AbstractEngine {
             maxVaryingVectors: this._gl.getParameter(this._gl.MAX_VARYING_VECTORS),
             maxFragmentUniformVectors: this._gl.getParameter(this._gl.MAX_FRAGMENT_UNIFORM_VECTORS),
             maxVertexUniformVectors: this._gl.getParameter(this._gl.MAX_VERTEX_UNIFORM_VECTORS),
+            maxUniformBuffersPerShaderStage:
+                this._webGLVersion > 1
+                    ? Math.min(this._gl.getParameter(this._gl.MAX_VERTEX_UNIFORM_BLOCKS), this._gl.getParameter(this._gl.MAX_FRAGMENT_UNIFORM_BLOCKS))
+                    : undefined,
             shaderFloatPrecision: 0,
             parallelShaderCompile: this._gl.getExtension("KHR_parallel_shader_compile") || undefined,
             standardDerivatives: this._webGLVersion > 1 || this._gl.getExtension("OES_standard_derivatives") !== null,

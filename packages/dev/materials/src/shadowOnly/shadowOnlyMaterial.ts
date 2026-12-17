@@ -312,7 +312,7 @@ export class ShadowOnlyMaterial extends PushMaterial {
             // the plugins can set defines when the effect is prepared (see MaterialPluginManager)
             const join = defines.toString();
 
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     {

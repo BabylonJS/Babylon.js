@@ -3,8 +3,9 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { type Engine } from "core/Engines/engine";
 import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
-import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
+import { OpenPBRMaterial, type OpenPBRMaterialDefines } from "core/Materials/PBR/openpbrMaterial";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
+import { Texture } from "core/Materials/Textures/texture";
 import { Scene } from "core/scene";
 import { openpbrDirectLighting as openpbrDirectLightingGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLighting";
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
@@ -22,10 +23,11 @@ import { openpbrPixelShader as openpbrPixelShaderGLSL } from "core/Shaders/openp
 import { openpbrPixelShaderWGSL } from "core/ShadersWGSL/openpbr.fragment";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
 import { PointLight } from "core/Lights/pointLight";
+import { SpotLight } from "core/Lights/spotLight";
 import { DirectionalLight } from "core/Lights/directionalLight";
 import { CascadedShadowGenerator } from "core/Lights/Shadows/cascadedShadowGenerator";
 import { FreeCamera } from "core/Cameras/freeCamera";
-import { type RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
 import { Vector3 } from "core/Maths/math.vector";
@@ -49,6 +51,39 @@ describe("OpenPBRMaterial", () => {
             lockstepMaxSteps: 1,
         });
         scene = new Scene(engine);
+    });
+
+    it("reserves the fuzz BRDF and blue noise samplers when fuzz is enabled", () => {
+        const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+        try {
+            engine.getCaps().maxTexturesImageUnits = 4;
+            engine.getCaps().textureLOD = true;
+            const environment = new RenderTargetTexture("environment", 16, scene);
+            vi.spyOn(environment, "isReadyOrNotBlocking").mockReturnValue(true);
+            scene.environmentTexture = environment;
+            const material = new OpenPBRMaterial("fuzz budget", scene);
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = material;
+            const light = new SpotLight("IES spotlight", Vector3.Zero(), new Vector3(0, -1, 0), Math.PI / 4, 2, scene);
+            light.iesProfileTexture = new Texture(null, scene);
+            const subMesh = mesh.subMeshes[0];
+            material.isReadyForSubMesh(mesh, subMesh);
+            const defines = subMesh.materialDefines as OpenPBRMaterialDefines;
+            expect(defines.REFLECTION).toBe(true);
+            expect(defines.LIGHTCOUNT).toBe(1);
+
+            material.fuzzWeight = 1;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, subMesh);
+
+            expect(defines.ENVIRONMENTBRDF).toBe(true);
+            expect(defines.FUZZENVIRONMENTBRDF).toBe(true);
+            expect(defines.LIGHTCOUNT).toBe(0);
+        } finally {
+            textureReadiness.mockRestore();
+            scene.dispose();
+            engine.dispose();
+        }
     });
 
     describe("SSS texture readiness blocking", () => {

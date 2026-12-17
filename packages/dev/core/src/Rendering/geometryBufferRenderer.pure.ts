@@ -45,6 +45,8 @@ import {
     type GeometryRenderingObjectIdProvider,
 } from "../Materials/materialHelper.geometryrendering";
 
+const TempDimensions = { width: 0, height: 0 };
+
 /** @internal */
 interface ISavedTransformationMatrix {
     world: Matrix;
@@ -1344,7 +1346,7 @@ export class GeometryBufferRenderer {
         const cachedDefines = drawWrapper.defines;
         const join = defines.join("\n");
         if (cachedDefines !== join) {
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 engine.createEffect(
                     "geometry",
                     {
@@ -1581,10 +1583,12 @@ export class GeometryBufferRenderer {
             engine.bindAttachments(attachmentsAll);
         });
 
+        this._multiRenderTarget.onBeforeBindObservable.add(() => {
+            this._syncRenderTargetDimensions();
+        });
+
         this._resizeObserver = engine.onResizeObservable.add(() => {
-            if (this._multiRenderTarget) {
-                this._multiRenderTarget.resize(this._getRenderTargetDimensions());
-            }
+            this._syncRenderTargetDimensions();
         });
 
         // Custom render function
@@ -2022,19 +2026,34 @@ export class GeometryBufferRenderer {
         };
     }
 
-    private _getRenderTargetDimensions(): { width: number; height: number } {
+    private _syncRenderTargetDimensions(): void {
+        if (!this._multiRenderTarget || !this._multiRenderTarget.renderTarget || this._linkedWithPrePass || typeof this._ratioOrDimensions === "object") {
+            return;
+        }
+
+        this._getRenderTargetDimensions(TempDimensions);
+        const width = TempDimensions.width;
+        const height = TempDimensions.height;
+        if (this._multiRenderTarget.getRenderWidth() !== width || this._multiRenderTarget.getRenderHeight() !== height) {
+            this._multiRenderTarget.resize({ width, height });
+        }
+    }
+
+    private _getRenderTargetDimensions(result: { width: number; height: number } = { width: 0, height: 0 }): { width: number; height: number } {
         if (typeof this._ratioOrDimensions === "object") {
-            return {
-                width: Math.max(1, Math.floor(this._ratioOrDimensions.width)),
-                height: Math.max(1, Math.floor(this._ratioOrDimensions.height)),
-            };
+            result.width = Math.max(1, Math.floor(this._ratioOrDimensions.width));
+            result.height = Math.max(1, Math.floor(this._ratioOrDimensions.height));
+            return result;
         }
 
         const engine = this._scene.getEngine();
-        return {
-            width: Math.max(1, Math.floor(engine.getRenderWidth() * this._ratioOrDimensions)),
-            height: Math.max(1, Math.floor(engine.getRenderHeight() * this._ratioOrDimensions)),
-        };
+        const activeCamera = this._scene.activeCamera;
+        const outputTarget = activeCamera?.outputRenderTarget ?? activeCamera?.rigCameras?.[0]?.outputRenderTarget;
+        const baseWidth = outputTarget ? outputTarget.getRenderWidth() : engine.getRenderWidth(true);
+        const baseHeight = outputTarget ? outputTarget.getRenderHeight() : engine.getRenderHeight(true);
+        result.width = Math.max(1, Math.floor(baseWidth * this._ratioOrDimensions));
+        result.height = Math.max(1, Math.floor(baseHeight * this._ratioOrDimensions));
+        return result;
     }
 
     // Copies the bones transformation matrices into the target array and returns the target's reference

@@ -138,6 +138,8 @@ export class ThinGlowLayer extends ThinEffectLayer {
 
     /** @internal */
     public _renderPassId = 0;
+    /** @internal */
+    public _multiviewTexturesAvailable = false;
 
     /**
      * Instantiates a new glow Layer and references it to the scene.
@@ -206,6 +208,41 @@ export class ThinGlowLayer extends ThinEffectLayer {
             return false;
         }
         return super._internalShouldRender();
+    }
+
+    protected override _supportsMultiviewCompose(): boolean {
+        return true;
+    }
+
+    protected override _areMultiviewTexturesReady(): boolean {
+        return this._multiviewTexturesAvailable;
+    }
+
+    /** @internal */
+    public override _createMultiviewMergeEffect(): Effect {
+        let defines = "#define EMISSIVE\n#define MULTIVIEW\n";
+        if (this._options.ldrMerge) {
+            defines += "#define LDR\n";
+        }
+
+        return this._engine.createEffect(
+            "glowMapMerge",
+            [VertexBuffer.PositionKind],
+            ["offset"],
+            ["textureSampler", "textureSampler2", "textureSamplerR", "textureSampler2R"],
+            defines,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            this.shaderLanguage,
+            this._shadersLoaded
+                ? undefined
+                : async () => {
+                      await this._importShadersAsync();
+                      this._shadersLoaded = true;
+                  }
+        );
     }
 
     public override _createMergeEffect(): Effect {

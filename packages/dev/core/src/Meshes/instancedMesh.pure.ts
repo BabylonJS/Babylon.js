@@ -698,7 +698,7 @@ export class InstancedMesh extends AbstractMesh {
         const result = (newSourceMesh || this._sourceMesh).createInstance(name);
 
         // Deep copy
-        DeepCopier.DeepCopy(
+        DeepCopier._DeepCopy(
             this,
             result,
             [
@@ -734,7 +734,9 @@ export class InstancedMesh extends AbstractMesh {
                 "hasBoundingInfo",
                 "geometry",
             ],
-            []
+            [],
+            false,
+            (prop) => AbstractMesh._ShouldSkipOptionalClonePlaceholder(this, result, prop)
         );
 
         // Parent

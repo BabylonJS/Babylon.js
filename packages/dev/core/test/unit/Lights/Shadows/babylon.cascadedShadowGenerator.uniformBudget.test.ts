@@ -107,7 +107,8 @@ describe("CascadedShadowGenerator cascades buffer and the uniform buffer budget"
 
     // A box lit by `lights` directional lights, the first `csmLights` of them casting cascaded shadows on it, on a device
     // reporting `limit` uniform buffers per shader stage; returns the defines its StandardMaterial gets.
-    const prepare = (limit: number, lights: number, csmLights: number) => {
+    const prepare = (limit: number, lights: number, csmLights: number, isWebGPU = true) => {
+        vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(isWebGPU);
         engine.getCaps().maxUniformBuffersPerShaderStage = limit;
         const mesh: Mesh = CreateBox("box", {}, scene);
         mesh.receiveShadows = true;
@@ -123,6 +124,13 @@ describe("CascadedShadowGenerator cascades buffer and the uniform buffer budget"
         material.isReadyForSubMesh(mesh, mesh.subMeshes[0], false);
         return mesh.subMeshes[0].materialDefines as MaterialDefines & Record<string, unknown>;
     };
+
+    it("does not use WGSL cascades buffers on WebGL", () => {
+        const defines = prepare(12, 4, 1, false);
+
+        expect(defines["SHADOWCSM0"]).toBe(true);
+        expect(defines["SHADOWCSMUBO0"]).toBe(false);
+    });
 
     // [device limit, lights, CSM lights]: every one fits within the limit without cascades buffers (lights + 4 <= limit),
     // which is the budget lights had before them
