@@ -1,5 +1,6 @@
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { type Engine } from "core/Engines/engine";
+import { type IPipelineContext } from "core/Engines/IPipelineContext";
 import { NullEngine } from "core/Engines/nullEngine";
 import { HemisphericLight } from "core/Lights/hemisphericLight";
 import { Vector3 } from "core/Maths/math.vector";
@@ -7,6 +8,7 @@ import { BackgroundMaterial } from "core/Materials/Background/backgroundMaterial
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { type PushMaterial } from "core/Materials/pushMaterial";
+import { ShaderMaterial } from "core/Materials/shaderMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Texture } from "core/Materials/Textures/texture";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
@@ -216,6 +218,64 @@ describe("Babylon Material", function () {
             const tempSubMesh = lastCall[1] as { materialDefines: { DIFFUSE: boolean } };
             expect(tempSubMesh.materialDefines.DIFFUSE).toBe(true);
             expect(onCompiled).toHaveBeenCalledExactlyOnceWith(material);
+
+            scene.dispose();
+        });
+
+        it("completes for a ShaderMaterial when the engine compiles its programs asynchronously, like the native engine", async () => {
+            // Like ThinNativeEngine with parallelShaderCompile: the pipeline context is asynchronous, the engine reports the preparation
+            // before the program is compiled, _executeWhenRenderingStateIsCompiled only chains the action to onCompiled, and the
+            // compilation calls onCompiled once, later
+            type AsyncPipelineContext = IPipelineContext & { onCompiled?: () => void; complete: () => void };
+            const createPipelineContext = subject.createPipelineContext.bind(subject);
+            vi.spyOn(subject, "createPipelineContext").mockImplementation((shaderProcessingContext) => {
+                const pipelineContext = createPipelineContext(shaderProcessingContext) as AsyncPipelineContext;
+                let isCompiled = false;
+                Object.defineProperty(pipelineContext, "isAsync", { get: () => true });
+                Object.defineProperty(pipelineContext, "isReady", { get: () => isCompiled });
+                pipelineContext.complete = () => {
+                    isCompiled = true;
+                    pipelineContext.onCompiled?.();
+                };
+                return pipelineContext;
+            });
+            const prepare = subject._preparePipelineContextAsync.bind(subject);
+            vi.spyOn(subject, "_preparePipelineContextAsync").mockImplementation((pipelineContext, ...args) => {
+                setTimeout(() => (pipelineContext as AsyncPipelineContext).complete(), 50);
+                prepare(pipelineContext, ...args);
+            });
+            vi.spyOn(subject, "_executeWhenRenderingStateIsCompiled").mockImplementation((pipelineContext, action) => {
+                const asyncPipelineContext = pipelineContext as AsyncPipelineContext;
+                const previous = asyncPipelineContext.onCompiled;
+                asyncPipelineContext.onCompiled = previous
+                    ? () => {
+                          previous();
+                          action();
+                      }
+                    : action;
+            });
+
+            const scene = new Scene(subject);
+            const mesh = MeshBuilder.CreateBox("mesh", { size: 1 }, scene);
+            const material = new ShaderMaterial(
+                "material",
+                scene,
+                { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: "void main() { gl_FragColor = vec4(1.0); }" },
+                { attributes: ["position"], uniforms: [] }
+            );
+            mesh.material = material;
+            const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh");
+
+            let compiled = false;
+            const compilation = material.forceCompilationAsync(mesh).then(() => {
+                compiled = true;
+            });
+            // The compilation completes after the first poll, which then finds the effect not ready
+            await vi.waitFor(() => expect(compiled).toBe(true), { timeout: 2000 });
+            await compilation;
+
+            expect(isReadyForSubMesh.mock.calls.length).toBeGreaterThan(1);
+            expect(material.isReadyForSubMesh(mesh, mesh.subMeshes[0])).toBe(true);
 
             scene.dispose();
         });

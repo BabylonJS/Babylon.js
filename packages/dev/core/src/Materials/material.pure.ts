@@ -1974,12 +1974,13 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                     lastError = null;
                 if (mesh.subMeshes) {
                     tempSubMesh ??= new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
-                    if (tempSubMesh.materialDefines) {
-                        tempSubMesh.materialDefines._renderId = -1;
-                        // The temporary submesh is not in mesh.subMeshes, so markAsDirty never reaches its defines.
-                        // Refresh the define state so that property changes between polls (like diffuseTexture) are
-                        // picked up without losing the stable requester.
-                        tempSubMesh.materialDefines.markAllAsDirty();
+                    // Each poll looks the effect up again, like with a new submesh but with the same draw wrappers (the requesters): the
+                    // previous poll gave their effects away, and a material that skips the lookup while its defines did not change (like
+                    // ShaderMaterial) would never get it back. The defines are built again, so property changes between polls are picked up.
+                    for (const drawWrapper of tempSubMesh._drawWrappers) {
+                        if (drawWrapper) {
+                            drawWrapper.defines = null;
+                        }
                     }
                     const isReady = this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances);
                     const effect = tempSubMesh.effect;
