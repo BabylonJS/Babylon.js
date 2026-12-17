@@ -1059,18 +1059,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      * @param dumpForDebug Define if the rendering result should be dumped (copied) for debugging purpose
      */
     public render(useCameraPostProcess: boolean = false, dumpForDebug: boolean = false): void {
-        const engine = this.getScene()?.getEngine();
-        if (!engine) {
-            this._render(useCameraPostProcess, dumpForDebug);
-            return;
-        }
-
-        engine._renderTargetWorkDepth++;
-        try {
-            this._render(useCameraPostProcess, dumpForDebug);
-        } finally {
-            engine._renderTargetWorkDepth--;
-        }
+        this._render(useCameraPostProcess, dumpForDebug);
     }
 
     private _dumpToolsLoading = false;
@@ -1081,16 +1070,6 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      * @returns true if all required resources are ready
      */
     public isReadyForRendering(): boolean {
-        const engine = this.getScene()!.getEngine();
-        engine._renderTargetWorkDepth++;
-        try {
-            return this._checkReadyForRendering();
-        } finally {
-            engine._renderTargetWorkDepth--;
-        }
-    }
-
-    private _checkReadyForRendering(): boolean {
         if (!this._dumpToolsLoading) {
             this._dumpToolsLoading = true;
             // avoid a static import to allow ignoring the import in some cases
@@ -1107,9 +1086,10 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this.onBeforeBindObservable.notifyObservers(this);
 
-        this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
-
-        const isReady = this._objectRenderer._checkReadiness();
+        const isReady = this._runAsRenderTargetWork(scene.getEngine(), () => {
+            this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
+            return this._objectRenderer._checkReadiness();
+        });
 
         this.onAfterUnbindObservable.notifyObservers(this);
 
@@ -1141,26 +1121,28 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this.onBeforeBindObservable.notifyObservers(this);
 
-        this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
+        this._runAsRenderTargetWork(engine, () => {
+            this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
 
-        // a fresh render id before each pass: a submesh skips its draw when its render id is the scene's (so that a pass draws it
-        // once), and an earlier render, from the scene or by hand, may have drawn it with the current one
-        if ((this.is2DArray || this.is3D) && !this.isMulti) {
-            for (let layer = 0; layer < this.getRenderLayers(); layer++) {
+            // a fresh render id before each pass: a submesh skips its draw when its render id is the scene's (so that a pass draws it
+            // once), and an earlier render, from the scene or by hand, may have drawn it with the current one
+            if ((this.is2DArray || this.is3D) && !this.isMulti) {
+                for (let layer = 0; layer < this.getRenderLayers(); layer++) {
+                    scene.incrementRenderId();
+                    this._renderToTarget(0, useCameraPostProcess, dumpForDebug, layer);
+                    scene.resetCachedMaterial();
+                }
+            } else if (this.isCube && !this.isMulti) {
+                for (let face = 0; face < 6; face++) {
+                    scene.incrementRenderId();
+                    this._renderToTarget(face, useCameraPostProcess, dumpForDebug);
+                    scene.resetCachedMaterial();
+                }
+            } else {
                 scene.incrementRenderId();
-                this._renderToTarget(0, useCameraPostProcess, dumpForDebug, layer);
-                scene.resetCachedMaterial();
+                this._renderToTarget(0, useCameraPostProcess, dumpForDebug);
             }
-        } else if (this.isCube && !this.isMulti) {
-            for (let face = 0; face < 6; face++) {
-                scene.incrementRenderId();
-                this._renderToTarget(face, useCameraPostProcess, dumpForDebug);
-                scene.resetCachedMaterial();
-            }
-        } else {
-            scene.incrementRenderId();
-            this._renderToTarget(0, useCameraPostProcess, dumpForDebug);
-        }
+        });
 
         this.onAfterUnbindObservable.notifyObservers(this);
 
@@ -1168,6 +1150,17 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         if (engine._debugPopGroup) {
             engine._debugPopGroup();
+        }
+    }
+
+    // Marks the effects requested by the action as requests of this render target. The bind and unbind observers stay outside,
+    // since an application can request effects of the ordinary scene from them.
+    private _runAsRenderTargetWork<T>(engine: AbstractEngine, action: () => T): T {
+        engine._renderTargetWorkDepth++;
+        try {
+            return action();
+        } finally {
+            engine._renderTargetWorkDepth--;
         }
     }
 

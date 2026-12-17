@@ -701,19 +701,19 @@ describe("Scene readiness polling", () => {
     const renderTargetStartingAnEffect = () => {
         const state: { ready: boolean; probes: number; effect?: Effect } = { ready: false, probes: 0 };
         engine.areAllEffectsReady = ThinEngine.prototype.areAllEffectsReady;
-        scene.customRenderTargets.push({
-            isReadyForRendering: () => {
-                state.probes++;
-                state.effect ??= requestEffect("renderTargetOnly", () => state.ready);
-                return state.ready;
-            },
-            dispose: () => {},
-        } as unknown as RenderTargetTexture);
+        const texture = new RenderTargetTexture("starting", 8, scene);
+        texture._objectRenderer._checkReadiness = () => {
+            state.probes++;
+            state.effect ??= requestEffect("renderTargetOnly", () => state.ready);
+            return state.ready;
+        };
+        scene.customRenderTargets.push(texture);
         return {
             state,
             release: () => {
                 removeEffect(state.effect);
                 scene.customRenderTargets.length = 0;
+                texture.dispose();
             },
         };
     };
@@ -1467,7 +1467,7 @@ describe("Scene readiness polling", () => {
             request();
             return state.ready;
         };
-        (texture as unknown as { _render: () => void })._render = request;
+        (texture as unknown as { _renderToTarget: () => void })._renderToTarget = request;
         scene.customRenderTargets.push(texture);
         return {
             state,
@@ -1514,6 +1514,61 @@ describe("Scene readiness polling", () => {
         vi.advanceTimersByTime(200);
 
         expect(ordinary).not.toHaveBeenCalled();
+        target.release();
+    });
+
+    it.each(["onBeforeBindObservable", "onAfterUnbindObservable"] as const)("holds the ordinary wait back when an %s callback requests the effect during a probe", (observable) => {
+        const target = liveRenderTarget();
+        target.texture[observable].add(target.request);
+        readyAfter(50);
+        const ordinary = vi.fn();
+
+        scene.executeWhenReady(vi.fn(), true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).not.toHaveBeenCalled();
+        target.release();
+    });
+
+    it.each(["onBeforeBindObservable", "onAfterUnbindObservable"] as const)(
+        "holds the ordinary wait back when an %s callback requests the effect during a render",
+        (observable) => {
+            const target = liveRenderTarget();
+            readyAfter(50);
+            const ordinary = vi.fn();
+
+            scene.executeWhenReady(vi.fn(), true);
+            scene.executeWhenReady(ordinary);
+            vi.advanceTimersByTime(20);
+            target.texture[observable].addOnce(target.request);
+            target.texture.render();
+            vi.advanceTimersByTime(200);
+
+            expect(ordinary).not.toHaveBeenCalled();
+            target.release();
+        }
+    );
+
+    it("keeps the effect out of the ordinary wait when a render target renders another one while it is probed", () => {
+        const target = liveRenderTarget();
+        const inner = new RenderTargetTexture("inner", 8, scene);
+        (inner as unknown as { _renderToTarget: () => void })._renderToTarget = () => {};
+        inner.onAfterUnbindObservable.add(target.request);
+        target.texture._objectRenderer._checkReadiness = () => {
+            target.request();
+            inner.render();
+            return target.state.ready;
+        };
+        readyAfter(50);
+        const ordinary = vi.fn();
+
+        scene.executeWhenReady(vi.fn(), true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        inner.dispose();
         target.release();
     });
 

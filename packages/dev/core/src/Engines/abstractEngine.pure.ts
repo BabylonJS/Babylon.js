@@ -427,7 +427,7 @@ export abstract class AbstractEngine {
     }
 
     /**
-     * Number of render target readiness checks and renders in progress. An effect requested from there is not a request of the ordinary scene.
+     * Number of render targets currently checking or drawing their own content. An effect requested from there is not a request of the ordinary scene.
      * @internal
      */
     public _renderTargetWorkDepth = 0;

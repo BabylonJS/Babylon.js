@@ -2137,7 +2137,7 @@ export class ThinEngine extends AbstractEngine {
                 onCompiled(compiledEffect);
             }
             compiledEffect._refCount++;
-            if (!this._createdEffectCollectors.length && !this._renderTargetWorkDepth) {
+            if (!this._renderTargetWorkDepth) {
                 // A request from the ordinary scene makes the effect count for every check again, whoever created it first
                 for (const collection of this._effectCollections) {
                     collection.delete(compiledEffect);
@@ -2168,9 +2168,11 @@ export class ThinEngine extends AbstractEngine {
         );
         this._compiledEffects[name] = effect;
 
-        for (const created of this._createdEffectCollectors) {
-            created.add(effect);
-            this._effectCollections.add(created);
+        if (this._renderTargetWorkDepth) {
+            for (const created of this._createdEffectCollectors) {
+                created.add(effect);
+                this._effectCollections.add(created);
+            }
         }
 
         return effect;
