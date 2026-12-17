@@ -87,13 +87,15 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
     /**
      * Enables or disables GPU timing measurements.
      * Note that this is only supported if the "timestamp-query" extension is enabled in the options.
+     * Before engine initialization completes (for example, before awaiting `initAsync()`), the getter returns `false`
+     * and writes are ignored rather than deferred, so callers must set this property to `true` after `initAsync()` resolves.
      */
     public get enableGPUTimingMeasurements(): boolean {
-        return this._timestampQuery.enable;
+        return this._timestampQuery?.enable ?? false;
     }
 
     public set enableGPUTimingMeasurements(enable: boolean) {
-        if (this._timestampQuery.enable === enable) {
+        if (!this._timestampQuery || this._timestampQuery.enable === enable) {
             return;
         }
         this._timestampQuery.enable = enable;
@@ -191,6 +193,42 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
         } else {
             this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, 0, commandEncoder);
         }
+    }
+
+    /**
+     * Generates mipmaps for a single cubemap face.
+     * @internal
+     * @param texture The cubemap texture to generate mipmaps for
+     * @param faceIndex The integer cube face index (0..5)
+     * @param commandEncoder Optional command encoder to record mipmap passes into
+     * @returns true if mipmaps were generated for the requested face; false if the texture is not a cubemap or faceIndex is not an integer in 0..5
+     */
+    public override _generateCubeFaceMipmaps(texture: InternalTexture, faceIndex: number, commandEncoder?: GPUCommandEncoder): boolean {
+        if (!texture.isCube || !Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= 6) {
+            return false;
+        }
+
+        const normalizedFaceIndex = faceIndex === 0 ? 0 : faceIndex;
+        commandEncoder = commandEncoder ?? this._renderEncoder;
+
+        const gpuHardwareTexture = texture._hardwareTexture as Nullable<WebGPUHardwareTexture>;
+
+        if (!gpuHardwareTexture) {
+            return false;
+        }
+
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
+
+        if (commandEncoder === this._renderEncoder) {
+            // We must close the current pass (if any) because we are going to use the render encoder to generate the mipmaps (so, we are going to create a new render pass)
+            this._endCurrentRenderPass();
+        }
+
+        const mipmapCount = WebGPUTextureHelper.ComputeNumMipmapLevels(texture.width, texture.height, 1);
+        this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, normalizedFaceIndex, commandEncoder);
+        return true;
     }
 
     protected _debugPopBeforeEndOfEncoder() {

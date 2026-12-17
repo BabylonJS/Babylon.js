@@ -1504,7 +1504,7 @@ export class WebGPUTextureManager {
         );
     }
 
-    public resolveMSAADepthTexture(msaaTexture: GPUTexture, outputTexture: GPUTexture, commandEncoder?: GPUCommandEncoder): void {
+    public resolveMSAADepthTexture(msaaTexture: GPUTexture, outputTexture: GPUTexture, commandEncoder?: GPUCommandEncoder, baseArrayLayer = 0): void {
         const format = outputTexture.format;
 
         const useOwnCommandEncoder = commandEncoder === undefined;
@@ -1528,7 +1528,7 @@ export class WebGPUTextureManager {
                         baseMipLevel: 0,
                         mipLevelCount: 1,
                         arrayLayerCount: 1,
-                        baseArrayLayer: 0,
+                        baseArrayLayer,
                     }),
                     loadOp: WebGPUConstants.LoadOp.Load,
                     storeOp: WebGPUConstants.StoreOp.Store,

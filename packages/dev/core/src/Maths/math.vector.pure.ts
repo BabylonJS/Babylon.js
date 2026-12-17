@@ -6252,7 +6252,7 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
      */
     public constructor() {
         if (PerformanceConfigurator.MatrixTrackPrecisionChange) {
-            PerformanceConfigurator.MatrixTrackedMatrices!.push(this);
+            PerformanceConfigurator.TrackMatrix(this);
         }
 
         this._m = new PerformanceConfigurator.MatrixCurrentType(16);

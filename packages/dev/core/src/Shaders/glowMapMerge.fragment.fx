@@ -1,8 +1,17 @@
 ﻿// Samplers
 varying vec2 vUV;
+#ifdef MULTIVIEW
+varying float vEyeLayer;
+#endif
 uniform sampler2D textureSampler;
 #ifdef EMISSIVE
     uniform sampler2D textureSampler2;
+#endif
+#ifdef MULTIVIEW
+    uniform sampler2D textureSamplerR;
+    #ifdef EMISSIVE
+        uniform sampler2D textureSampler2R;
+    #endif
 #endif
 
 // Offset
@@ -15,10 +24,18 @@ void main(void) {
 
 #define CUSTOM_FRAGMENT_MAIN_BEGIN
 
-    vec4 baseColor = texture2D(textureSampler, vUV);
+    #ifdef MULTIVIEW
+        vec4 baseColor = vEyeLayer < 0.5 ? texture2D(textureSampler, vUV) : texture2D(textureSamplerR, vUV);
+    #else
+        vec4 baseColor = texture2D(textureSampler, vUV);
+    #endif
 
     #ifdef EMISSIVE
-        baseColor += texture2D(textureSampler2, vUV);
+        #ifdef MULTIVIEW
+            baseColor += vEyeLayer < 0.5 ? texture2D(textureSampler2, vUV) : texture2D(textureSampler2R, vUV);
+        #else
+            baseColor += texture2D(textureSampler2, vUV);
+        #endif
         baseColor *= offset;
     #else
         baseColor.a = abs(offset - baseColor.a);

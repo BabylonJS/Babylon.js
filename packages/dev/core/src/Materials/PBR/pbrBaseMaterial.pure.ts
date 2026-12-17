@@ -68,6 +68,10 @@ import {
     PrepareUniformsAndSamplersForIBL,
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
+    AreLightsReady,
+    EffectHasDefine,
+    _GetEffectLightSlots,
+    _AreLightsReadyForEffect,
 } from "../materialHelper.functions";
 import { _ShaderImportLoader } from "../../Misc/shaderImportLoader";
 import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrendering";
@@ -1079,6 +1083,49 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
     }
 
     /**
+     * Checks that the lights the drawing effect uses are ready, such as the LTC textures of area lights. Only the lights
+     * in its light slots are in the shader, and an unlit variant uses none. Its defines say whether any of them needs
+     * checking.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to check
+     * @param defines the prepared defines of the submesh
+     * @param keptEffect the previous effect, if shader hot swapping keeps it drawing while the effect for the defines compiles
+     * @returns true if the lights are ready
+     */
+    private _areShaderLightsReady(scene: Scene, mesh: AbstractMesh, defines: PBRMaterialDefines, keptEffect: Nullable<Effect> = null): boolean {
+        if (keptEffect) {
+            // The kept effect was built for earlier defines, which may have had other lights in its slots, or been lit while the
+            // prepared ones aren't. Check the lights now in its own slots, which _bindsLightSlotsOf made sure get bound, against
+            // the kinds of light it was built for.
+            return EffectHasDefine(keptEffect, "UNLIT") || _AreLightsReadyForEffect(keptEffect, mesh.lightSources);
+        }
+        if (defines.UNLIT || !(defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"])) {
+            return true;
+        }
+        return AreLightsReady(scene, mesh, defines["LIGHTCOUNT"], this._disableLighting);
+    }
+
+    /**
+     * Tells whether the lights bound for the mesh fill the light slots of an effect, so that shader hot swapping can keep it
+     * drawing while its replacement compiles. Lowering maxSimultaneousLights, or turning off the lighting of the scene or of the
+     * material, binds fewer lights than a previous effect has slots for, and that effect would light the mesh with stale data.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to draw
+     * @param effect the previous effect
+     * @returns true if the lights bound for the mesh fill the light slots of the effect
+     */
+    private _bindsLightSlotsOf(scene: Scene, mesh: AbstractMesh, effect: Effect): boolean {
+        if (EffectHasDefine(effect, "UNLIT")) {
+            return true;
+        }
+        // As bindForSubMesh binds them
+        const boundLightCount = scene.lightsEnabled && !this._disableLighting ? Math.min(mesh.lightSources.length, this._maxSimultaneousLights) : 0;
+        // Shader fallbacks can leave gaps in the light slots, so the highest slot must be bound
+        const lightSlots = _GetEffectLightSlots(effect);
+        return lightSlots.length === 0 || lightSlots[lightSlots.length - 1] < boundLightCount;
+    }
+
+    /**
      * Specifies that the submesh is ready to be used.
      * @param mesh - BJS mesh.
      * @param subMesh - A submesh of the BJS mesh.  Used to check if it is ready.
@@ -1245,13 +1292,11 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             }
         }
 
-        // Check if Area Lights have LTC texture.
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
+        // Wait for the lights the shader uses, such as the LTC textures of area lights. While the defines prepared
+        // earlier still apply, check them before preparing again; fresh or changed defines are checked once prepared.
+        const definesWereProcessed = !defines.isDirty;
+        if (definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines)) {
+            return false;
         }
 
         if (!engine.getCaps().standardDerivatives && !mesh.isVerticesDataPresent(VertexBuffer.NormalKind)) {
@@ -1268,13 +1313,17 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         const effect = this._prepareEffect(mesh, subMesh.getRenderingMesh(), defines, this.onCompiled, this.onError, useInstances, null);
 
         let forceWasNotReadyPreviously = false;
+        let keptPreviousEffect = false;
 
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
 
-            // Use previous effect while new one is compiling
-            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
+            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
+                // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
+                keptPreviousEffect = true;
 
                 forceWasNotReadyPreviously = this.isFrozen;
 
@@ -1285,8 +1334,14 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                 }
             } else {
                 scene.resetCachedMaterial();
-                subMesh.setEffect(effect, defines, this._materialContext);
+                subMesh._takeEffect(effect, defines, this._materialContext);
             }
+        }
+
+        // Defines prepared just now can add lights, and an effect compiled earlier for the same defines can be ready at once.
+        // While shader hot swapping keeps the previous effect drawing, check the lights of that effect instead.
+        if (!definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines, keptPreviousEffect ? previousEffect : null)) {
+            return false;
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {
@@ -1622,10 +1677,6 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         const scene = this.getScene();
         const engine = scene.getEngine();
 
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
-        defines._needNormals = true;
-
         // Multiview
         PrepareDefinesForMultiview(scene, defines);
 
@@ -1883,10 +1934,14 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
 
-        // External config
+        defines._needNormals = true;
+
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Attribs
         PrepareDefinesForAttributes(mesh, defines, true, true, true, this._transparencyMode !== PBRBaseMaterial.PBRMATERIAL_OPAQUE);
@@ -2409,6 +2464,25 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         }
 
         return this.getScene().environmentTexture;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: PBRMaterialDefines): number {
+        return (
+            Number(defines.ALBEDO) +
+            Number(defines.BASE_WEIGHT) +
+            Number(defines.BASE_DIFFUSE_ROUGHNESS) +
+            Number(defines.AMBIENT) +
+            Number(defines.BENTNORMAL) +
+            Number(defines.OPACITY) +
+            Number(defines.EMISSIVE) +
+            Number(defines.LIGHTMAP) +
+            Number(defines.REFLECTIVITY) +
+            Number(defines.MICROSURFACEMAP) +
+            Number(defines.METALLIC_REFLECTANCE) +
+            Number(defines.REFLECTANCE) +
+            Number(defines.BUMP)
+        );
     }
 
     /**

@@ -51,6 +51,9 @@ import {
     PrepareUniformsAndSamplersForIBL,
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
+    AreLightsReady,
+    _GetEffectLightSlots,
+    _AreLightsReadyForEffect,
 } from "../materialHelper.functions";
 import { Constants } from "../../Engines/constants";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
@@ -272,6 +275,9 @@ class OpenPBRMaterialDefinesWithEnvLighting extends EnvironmentLightingDefinesMi
  * @internal
  */
 export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRMaterialDefinesWithEnvLighting) {
+    /** @internal Samplers that are not exposed by getActiveTextures. */
+    public _lightBudgetExtraSamplers = 0;
+
     public NUM_SAMPLES = "0";
     public REALTIME_FILTERING = false;
     public IBL_CDF_FILTERING = false;
@@ -533,6 +539,10 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
         this.ALPHATESTVALUE = "0.5";
         this.NORMALXYSCALE = true;
     }
+}
+
+function UsesBlueNoiseSampler(defines: OpenPBRMaterialDefines): boolean {
+    return defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING;
 }
 
 class OpenPBRMaterialBase extends ImageProcessingMixin(PushMaterial) {}
@@ -2605,6 +2615,45 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
+     * Checks that the lights the drawing effect uses are ready, such as the LTC textures of area lights. Only the lights
+     * in its light slots are in the shader, and its defines say whether any of them needs checking.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to check
+     * @param defines the prepared defines of the submesh
+     * @param keptEffect the previous effect, if shader hot swapping keeps it drawing while the effect for the defines compiles
+     * @returns true if the lights are ready
+     */
+    private _areShaderLightsReady(scene: Scene, mesh: AbstractMesh, defines: OpenPBRMaterialDefines, keptEffect: Nullable<Effect> = null): boolean {
+        if (keptEffect) {
+            // The kept effect was built for earlier defines, which may have had other lights in its slots. Check the lights now
+            // in its own slots, which _bindsLightSlotsOf made sure get bound, against the kinds of light it was built for. The
+            // OpenPBR direct lighting doesn't sample the batches of clustered light containers.
+            return _AreLightsReadyForEffect(keptEffect, mesh.lightSources, true, false);
+        }
+        if (!defines["AREALIGHTUSED"]) {
+            return true;
+        }
+        return AreLightsReady(scene, mesh, defines.LIGHTCOUNT, this._disableLighting);
+    }
+
+    /**
+     * Tells whether the lights bound for the mesh fill the light slots of an effect, so that shader hot swapping can keep it
+     * drawing while its replacement compiles. Lowering maxSimultaneousLights, or turning off the lighting of the scene or of the
+     * material, binds fewer lights than a previous effect has slots for, and that effect would light the mesh with stale data.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to draw
+     * @param effect the previous effect
+     * @returns true if the lights bound for the mesh fill the light slots of the effect
+     */
+    private _bindsLightSlotsOf(scene: Scene, mesh: AbstractMesh, effect: Effect): boolean {
+        // As bindForSubMesh binds them
+        const boundLightCount = scene.lightsEnabled && !this._disableLighting ? Math.min(mesh.lightSources.length, this._maxSimultaneousLights) : 0;
+        // Shader fallbacks can leave gaps in the light slots, so the highest slot must be bound
+        const lightSlots = _GetEffectLightSlots(effect);
+        return lightSlots.length === 0 || lightSlots[lightSlots.length - 1] < boundLightCount;
+    }
+
+    /**
      * Specifies that the submesh is ready to be used.
      * @param mesh - BJS mesh.
      * @param subMesh - A submesh of the BJS mesh.  Used to check if it is ready.
@@ -2728,13 +2777,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             }
         }
 
-        // Check if Area Lights have LTC texture.
-        if (defines["AREALIGHTUSED"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
+        // Wait for the lights the shader uses, such as the LTC textures of area lights. While the defines prepared
+        // earlier still apply, check them before preparing again; fresh or changed defines are checked once prepared.
+        const definesWereProcessed = !defines.isDirty;
+        if (definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines)) {
+            return false;
         }
 
         if (!engine.getCaps().standardDerivatives && !mesh.isVerticesDataPresent(VertexBuffer.NormalKind)) {
@@ -2751,13 +2798,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const effect = this._prepareEffect(mesh, subMesh.getRenderingMesh(), defines, this.onCompiled, this.onError, useInstances, null);
 
         let forceWasNotReadyPreviously = false;
+        let keptPreviousEffect = false;
 
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
 
-            // Use previous effect while new one is compiling
-            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
+            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
+                // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
+                keptPreviousEffect = true;
 
                 forceWasNotReadyPreviously = this.isFrozen;
 
@@ -2768,8 +2819,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
             } else {
                 scene.resetCachedMaterial();
-                subMesh.setEffect(effect, defines, this._materialContext);
+                subMesh._takeEffect(effect, defines, this._materialContext);
             }
+        }
+
+        // Defines prepared just now can add lights, and an effect compiled earlier for the same defines can be ready at once.
+        // While shader hot swapping keeps the previous effect drawing, check the lights of that effect instead.
+        if (!definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines, keptPreviousEffect ? previousEffect : null)) {
+            return false;
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {
@@ -3009,7 +3066,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
                 }
 
-                if (defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
+                if (UsesBlueNoiseSampler(defines)) {
                     ubo.setTexture("blueNoiseSampler", OpenPBRMaterial._noiseTextures[this.getScene().uniqueId]);
                 }
 
@@ -3097,6 +3154,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         return results;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: OpenPBRMaterialDefines): number {
+        let count = defines._lightBudgetExtraSamplers;
+        for (const key in this._samplersList) {
+            if (defines[this._samplersList[key].textureDefine]) {
+                count++;
+            }
+        }
+        return count;
     }
 
     /**
@@ -3387,7 +3455,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             samplers.push("backgroundRefractionSampler");
         }
 
-        if (defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
+        if (UsesBlueNoiseSampler(defines)) {
             samplers.push("blueNoiseSampler");
         }
 
@@ -3503,10 +3571,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const scene = this.getScene();
         const engine = scene.getEngine();
 
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
-        defines._needNormals = true;
-
         // Multiview
         PrepareDefinesForMultiview(scene, defines);
 
@@ -3584,12 +3648,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 } else {
                     defines.ENVIRONMENTBRDF = false;
                     defines.ENVIRONMENTBRDF_RGBD = false;
-                }
-
-                if (this._environmentFuzzBRDFTexture) {
-                    defines.FUZZENVIRONMENTBRDF = true;
-                } else {
-                    defines.FUZZENVIRONMENTBRDF = false;
                 }
 
                 if (this.hasTransparency) {
@@ -3711,9 +3769,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.FUZZ_IBL_SAMPLES = this.fuzzSampleNumber;
         } else {
             this._environmentFuzzBRDFTexture = null;
-            defines.FUZZENVIRONMENTBRDF = false;
             defines.FUZZ_IBL_SAMPLES = 0;
         }
+        defines.FUZZENVIRONMENTBRDF = scene.texturesEnabled && !!this._environmentFuzzBRDFTexture;
 
         // Misc.
         if (defines._areMiscDirty) {
@@ -3746,10 +3804,23 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.markAsUnprocessed();
         }
 
-        // External config
+        const extraSamplers =
+            Number(defines.FUZZENVIRONMENTBRDF) +
+            Number(UsesBlueNoiseSampler(defines)) +
+            Number(defines.REFRACTED_BACKGROUND) +
+            (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING ? 2 : 0);
+        if (defines._lightBudgetExtraSamplers !== extraSamplers) {
+            defines._lightBudgetExtraSamplers = extraSamplers;
+            defines.markAsLightDirty();
+        }
+        defines._needNormals = true;
+
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Attribs
         // Vertex alpha is gated by TRANSPARENCY_MODE_BLENDS in the shader, which follows transparencyMode changes.

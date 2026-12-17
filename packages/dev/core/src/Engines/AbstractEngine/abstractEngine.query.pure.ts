@@ -90,12 +90,23 @@ export function RegisterAbstractEngineQuery(): void {
         configurable: true,
     });
 
+    Object.defineProperty(AbstractMesh.prototype, "__occlusionDataStorage", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._occlusionDataStorage;
+        },
+        set: function (this: AbstractMesh, value: _OcclusionDataStorage) {
+            this._internalAbstractMeshDataInfo._occlusionDataStorage = value;
+        },
+        enumerable: false,
+        configurable: true,
+    });
+
     Object.defineProperty(AbstractMesh.prototype, "_occlusionDataStorage", {
         get: function (this: AbstractMesh) {
-            if (!this.__occlusionDataStorage) {
-                this.__occlusionDataStorage = new _OcclusionDataStorage();
+            if (!this._internalAbstractMeshDataInfo._occlusionDataStorage) {
+                this._internalAbstractMeshDataInfo._occlusionDataStorage = new _OcclusionDataStorage();
             }
-            return this.__occlusionDataStorage;
+            return this._internalAbstractMeshDataInfo._occlusionDataStorage;
         },
         enumerable: false,
         configurable: true,

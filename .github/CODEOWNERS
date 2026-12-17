@@ -1,0 +1,5 @@
+# Require review for CI, build, GitHub configuration, and git hook changes
+/.github/ @RaananW
+/.build/ @RaananW
+/.azure-pipelines/ @RaananW
+/.githooks/ @RaananW

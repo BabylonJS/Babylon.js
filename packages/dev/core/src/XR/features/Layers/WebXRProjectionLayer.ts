@@ -12,7 +12,8 @@ export class WebXRProjectionLayerWrapper extends WebXRCompositionLayerWrapper {
     constructor(
         public override readonly layer: XRProjectionLayer,
         isMultiview: boolean,
-        xrGLBinding: XRWebGLBinding
+        xrGLBinding: XRWebGLBinding,
+        isTextureArray = isMultiview
     ) {
         super(
             () => layer.textureWidth,
@@ -22,6 +23,7 @@ export class WebXRProjectionLayerWrapper extends WebXRCompositionLayerWrapper {
             isMultiview,
             (sessionManager) => new WebXRProjectionLayerRenderTargetTextureProvider(sessionManager, xrGLBinding, this)
         );
+        this._isTextureArray = isTextureArray;
     }
 }
 

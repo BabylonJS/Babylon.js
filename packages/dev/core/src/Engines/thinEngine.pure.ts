@@ -572,6 +572,10 @@ export class ThinEngine extends AbstractEngine {
             maxVaryingVectors: this._gl.getParameter(this._gl.MAX_VARYING_VECTORS),
             maxFragmentUniformVectors: this._gl.getParameter(this._gl.MAX_FRAGMENT_UNIFORM_VECTORS),
             maxVertexUniformVectors: this._gl.getParameter(this._gl.MAX_VERTEX_UNIFORM_VECTORS),
+            maxUniformBuffersPerShaderStage:
+                this._webGLVersion > 1
+                    ? Math.min(this._gl.getParameter(this._gl.MAX_VERTEX_UNIFORM_BLOCKS), this._gl.getParameter(this._gl.MAX_FRAGMENT_UNIFORM_BLOCKS))
+                    : undefined,
             shaderFloatPrecision: 0,
             parallelShaderCompile: this._gl.getExtension("KHR_parallel_shader_compile") || undefined,
             standardDerivatives: this._webGLVersion > 1 || this._gl.getExtension("OES_standard_derivatives") !== null,
@@ -1317,6 +1321,28 @@ export class ThinEngine extends AbstractEngine {
     /** @internal */
     public _currentFrameBufferIsDefaultFrameBuffer() {
         return this._currentFramebuffer === null;
+    }
+
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, isMultiview: boolean): boolean {
+        const webglRtWrapper = rtWrapper as WebGLRenderTargetWrapper;
+        const expectedFramebuffer = isMultiview ? webglRtWrapper._framebuffer : webglRtWrapper._MSAAFramebuffer || webglRtWrapper._framebuffer;
+        if (this._currentFramebuffer !== expectedFramebuffer) {
+            return false;
+        }
+        if (isMultiview && webglRtWrapper._colorTextureArray && webglRtWrapper._depthStencilTextureArray) {
+            const attached = webglRtWrapper._attachedMultiviewTextures;
+            if (
+                !attached ||
+                attached.framebuffer !== webglRtWrapper._framebuffer ||
+                attached.color !== webglRtWrapper._colorTextureArray ||
+                attached.depthStencil !== webglRtWrapper._depthStencilTextureArray ||
+                attached.samples !== webglRtWrapper.samples
+            ) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
