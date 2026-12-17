@@ -9,7 +9,7 @@ import { type Node } from "../node";
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type IGetSetVerticesData, VertexData } from "../Meshes/mesh.vertexData";
 import { TransformNode } from "../Meshes/transformNode.pure";
-import { type SubMesh } from "../Meshes/subMesh.pure";
+import { SubMesh } from "../Meshes/subMesh.pure";
 import { PickingInfo } from "../Collisions/pickingInfo";
 import { type IntersectionInfo } from "../Collisions/intersectionInfo";
 import { type ICullable, BoundingInfo } from "../Culling/boundingInfo";
@@ -1963,7 +1963,14 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         if (this.subMeshes) {
             for (let index = 0; index < this.subMeshes.length; index++) {
-                this.subMeshes[index]._refreshBoundingInfo(data, isRawGeometry);
+                const subMesh = this.subMeshes[index];
+                if (subMesh.refreshBoundingInfo === SubMesh.prototype.refreshBoundingInfo) {
+                    subMesh._refreshBoundingInfo(data, isRawGeometry);
+                } else {
+                    subMesh._geometryBoundingSnapshot = null;
+                    subMesh.refreshBoundingInfo(data);
+                    subMesh._geometryBoundingSnapshot = null;
+                }
             }
         }
 

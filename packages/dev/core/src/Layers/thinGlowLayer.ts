@@ -2,7 +2,7 @@
 import { type Scene } from "../scene";
 import { Matrix, Vector2, type Vector3 } from "../Maths/math.vector.pure";
 import { VertexBuffer } from "../Buffers/buffer.pure";
-import { type SubMesh } from "../Meshes/subMesh";
+import { SubMesh } from "../Meshes/subMesh.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { type Mesh, type _InstancesBatch } from "../Meshes/mesh";
 import { type Texture } from "../Materials/Textures/texture";
@@ -228,7 +228,7 @@ export class ThinGlowLayer extends ThinEffectLayer {
         return this._engine.createEffect(
             "glowMapMerge",
             [VertexBuffer.PositionKind],
-            ["offset"],
+            ["offset", "mergeBounds"],
             ["textureSampler", "textureSampler2", "textureSamplerR", "textureSampler2R"],
             defines,
             undefined,
@@ -579,6 +579,7 @@ export class ThinGlowLayer extends ThinEffectLayer {
             if (
                 !subMeshBoundingInfo ||
                 subMeshBoundingInfo.isLocked ||
+                subMesh.refreshBoundingInfo !== SubMesh.prototype.refreshBoundingInfo ||
                 renderingMesh.isUnIndexed ||
                 geometry._indexBufferIsUpdatable ||
                 !snapshot ||

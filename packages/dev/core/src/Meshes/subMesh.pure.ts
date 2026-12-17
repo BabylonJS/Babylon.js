@@ -318,6 +318,9 @@ export class SubMesh implements ICullable {
 
         if (createBoundingBox) {
             this.refreshBoundingInfo();
+            if (this.refreshBoundingInfo !== SubMesh.prototype.refreshBoundingInfo) {
+                this._geometryBoundingSnapshot = null;
+            }
             mesh.computeWorldMatrix(true);
         }
     }
@@ -470,6 +473,7 @@ export class SubMesh implements ICullable {
         let snapshotMaximum: Nullable<Vector3> = null;
         const boundingBias = geometry.boundingBias;
         const hasBias = !!boundingBias && (boundingBias.x !== 0 || boundingBias.y !== 0);
+        const isDefaultRefresh = this.refreshBoundingInfo === SubMesh.prototype.refreshBoundingInfo;
 
         //is this the only submesh?
         if (this.indexStart === 0 && this.indexCount === indices.length) {
@@ -477,13 +481,13 @@ export class SubMesh implements ICullable {
 
             //the rendering mesh's bounding info can be used, it is the standard submesh for all indices.
             extend = { minimum: boundingInfo.minimum.clone(), maximum: boundingInfo.maximum.clone() };
-            if (isRawGeometry && !hasBias && indices.length > 0 && geometry.extend) {
+            if (isRawGeometry && isDefaultRefresh && !hasBias && indices.length > 0 && geometry.extend) {
                 snapshotMinimum = geometry.extend.minimum.clone();
                 snapshotMaximum = geometry.extend.maximum.clone();
             }
         } else {
             extend = extractMinAndMaxIndexed(data, indices, this.indexStart, this.indexCount, boundingBias);
-            if (isRawGeometry && !hasBias && indices && indices.length > 0) {
+            if (isRawGeometry && isDefaultRefresh && !hasBias && indices && indices.length > 0) {
                 snapshotMinimum = extend.minimum;
                 snapshotMaximum = extend.maximum;
             }
@@ -885,6 +889,7 @@ export class SubMesh implements ICullable {
             const targetGeometry = result._renderingMesh.geometry;
             if (
                 !this._hasCustomBoundingInfo &&
+                this.refreshBoundingInfo === SubMesh.prototype.refreshBoundingInfo &&
                 snapshot &&
                 targetGeometry &&
                 targetGeometry.uniqueId === snapshot.geometryId &&

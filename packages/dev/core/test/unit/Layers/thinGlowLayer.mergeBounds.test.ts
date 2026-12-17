@@ -31,6 +31,7 @@ import { GlowLayer } from "core/Layers/glowLayer";
 import { HighlightLayer } from "core/Layers/highlightLayer";
 import { ThinGlowLayer } from "core/Layers/thinGlowLayer";
 import { ShaderStore } from "core/Engines/shaderStore";
+import { type FloatArray, type Nullable } from "core/types";
 import { Scene } from "core/scene";
 import "core/Engines/AbstractEngine/abstractEngine.alpha";
 import "core/Engines/Extensions/engine.alpha";
@@ -595,6 +596,19 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
             expect(wgsl).toContain("#ifdef EMISSIVE");
             expect(wgsl).toContain("uniform mergeBounds: vec4f;");
 
+            // Verify MULTIVIEW vEyeLayer assignment runs even when EMISSIVE is defined, and multiview effect binds mergeBounds
+            const mainIdx = glsl.indexOf("void main");
+            const emissiveEndIdx = glsl.indexOf("#endif", glsl.indexOf("#ifdef EMISSIVE", mainIdx));
+            expect(mainIdx).toBeGreaterThan(-1);
+            expect(emissiveEndIdx).toBeGreaterThan(mainIdx);
+            expect(glsl.slice(emissiveEndIdx)).toMatch(/#ifdef MULTIVIEW[\s\S]*vEyeLayer\s*=\s*float\(gl_ViewID_OVR\);/);
+
+            const glow = new GlowLayer("gl", scene);
+            const mvEffect = (glow as any)._thinEffectLayer._createMultiviewMergeEffect();
+            expect(mvEffect.getUniformNames()).toContain("mergeBounds");
+
+            mvEffect.dispose();
+            glow.dispose();
             hlEffect.dispose();
             highlight.dispose();
         } finally {
@@ -1553,6 +1567,193 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
                 mesh.subMeshes[0].clone(clonedMesh, clonedMesh);
                 mesh.subMeshes[1].clone(clonedMesh, clonedMesh);
                 mesh.setEnabled(false);
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+    });
+
+    it("dispatches Mesh/InstancedMesh.refreshBoundingInfo through SubMesh subclass overrides and leaves geometry snapshot null for fullscreen fallback", async () => {
+        // 1. Subclass overriding refreshBoundingInfo without calling super: computes custom bounds directly
+        {
+            class CustomBoundsSubMesh extends SubMesh {
+                declare public refreshCalls: number;
+                declare public lastData: Nullable<FloatArray>;
+                declare public customHalfExtent: number;
+
+                public override refreshBoundingInfo(data: Nullable<FloatArray> = null): SubMesh {
+                    this.refreshCalls = (this.refreshCalls ?? 0) + 1;
+                    this.lastData = data;
+                    const e = this.customHalfExtent ?? 0.05;
+                    const min = new Vector3(-e, -e, -e);
+                    const max = new Vector3(e, e, e);
+                    const existing = this.getBoundingInfo();
+                    if (existing) {
+                        existing.reConstruct(min, max, this.getMesh().getWorldMatrix());
+                    } else {
+                        (this as any)._boundingInfo = new BoundingInfo(min, max, this.getMesh().getWorldMatrix());
+                    }
+                    return this;
+                }
+            }
+
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const { mesh } = createBox("customSubMeshBox", scene, new Vector3(0.5, 0.25, 2), 4.0, new Color3(1, 0.4, 0.1));
+                await warmScene(scene);
+
+                const vCount = mesh.getTotalVertices();
+                const iCount = mesh.getTotalIndices();
+                const half = Math.floor(iCount / 6) * 3;
+                mesh.releaseSubMeshes();
+                const sub0 = new CustomBoundsSubMesh(0, 0, vCount, 0, half, mesh);
+                const sub1 = new CustomBoundsSubMesh(0, 0, vCount, half, iCount - half, mesh);
+
+                expect(sub0.refreshCalls).toBe(1);
+                expect(sub1.refreshCalls).toBe(1);
+                expect(sub0._geometryBoundingSnapshot).toBeNull();
+                expect(sub1._geometryBoundingSnapshot).toBeNull();
+
+                // Mesh.refreshBoundingInfo() must dispatch through the subclass override with position data and update custom bounds
+                sub0.customHalfExtent = 0.25;
+                sub1.customHalfExtent = 0.35;
+                mesh.refreshBoundingInfo();
+
+                expect(sub0.refreshCalls).toBe(2);
+                expect(sub1.refreshCalls).toBe(2);
+                expect(sub0.lastData).not.toBeNull();
+                expect(sub1.lastData).not.toBeNull();
+                expect(sub0.getBoundingInfo().boundingBox.maximum.x).toBeCloseTo(0.25, 5);
+                expect(sub1.getBoundingInfo().boundingBox.maximum.x).toBeCloseTo(0.35, 5);
+                expect(sub0._geometryBoundingSnapshot).toBeNull();
+                expect(sub1._geometryBoundingSnapshot).toBeNull();
+
+                // GlowLayer must fall back to fullscreen because custom SubMesh bounds have no geometry snapshot
+                const capture = renderAndCaptureCompose(scene, engine, glow);
+                expect(capture.composeDrawCount).toBe(1);
+                expect(capture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // InstancedMesh.refreshBoundingInfo() must also dispatch through the SubMesh subclass override
+                const instance = mesh.createInstance("customSubMeshInstance");
+                instance.releaseSubMeshes();
+                const instSub0 = new CustomBoundsSubMesh(0, 0, vCount, 0, half, instance, mesh);
+                const instSub1 = new CustomBoundsSubMesh(0, 0, vCount, half, iCount - half, instance, mesh);
+                instSub0.customHalfExtent = 0.15;
+                instSub1.customHalfExtent = 0.2;
+                instance.refreshBoundingInfo();
+
+                expect(instSub0.refreshCalls).toBe(2);
+                expect(instSub1.refreshCalls).toBe(2);
+                expect(instSub0.lastData).not.toBeNull();
+                expect(instSub1.lastData).not.toBeNull();
+                expect(instSub0.getBoundingInfo().boundingBox.maximum.x).toBeCloseTo(0.15, 5);
+                expect(instSub1.getBoundingInfo().boundingBox.maximum.x).toBeCloseTo(0.2, 5);
+                expect(instSub0._geometryBoundingSnapshot).toBeNull();
+                expect(instSub1._geometryBoundingSnapshot).toBeNull();
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 2. Subclass overriding refreshBoundingInfo by calling super.refreshBoundingInfo() (no args) and mutating bounds in place
+        {
+            class SuperShrinkingSubMesh extends SubMesh {
+                declare public refreshCalls: number;
+                declare public shrinkFactor: number;
+
+                public override refreshBoundingInfo(_data: Nullable<FloatArray> = null): SubMesh {
+                    this.refreshCalls = (this.refreshCalls ?? 0) + 1;
+                    // Calling super with no args would pass isRawGeometry=true; snapshot must still remain null!
+                    super.refreshBoundingInfo();
+                    const factor = this.shrinkFactor ?? 0.1;
+                    const bi = this.getBoundingInfo();
+                    if (bi && factor !== 1) {
+                        bi.scale(factor);
+                    }
+                    return this;
+                }
+            }
+
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const { mesh } = createBox("superShrinkSubMeshBox", scene, new Vector3(0.5, 0.25, 2), 4.0, new Color3(0.2, 0.9, 0.5));
+                await warmScene(scene);
+
+                const vCount = mesh.getTotalVertices();
+                const iCount = mesh.getTotalIndices();
+                const half = Math.floor(iCount / 6) * 3;
+                mesh.releaseSubMeshes();
+                const sub0 = new SuperShrinkingSubMesh(0, 0, vCount, 0, half, mesh);
+                const sub1 = new SuperShrinkingSubMesh(0, 0, vCount, half, iCount - half, mesh);
+
+                // Even right after construction (which calls this.refreshBoundingInfo()), snapshot must be null
+                expect(sub0.refreshCalls).toBe(1);
+                expect(sub1.refreshCalls).toBe(1);
+                expect(sub0._geometryBoundingSnapshot).toBeNull();
+                expect(sub1._geometryBoundingSnapshot).toBeNull();
+
+                // Mesh.refreshBoundingInfo() invokes the override, preserves shrunken bounds, and keeps snapshot null
+                mesh.refreshBoundingInfo();
+                expect(sub0.refreshCalls).toBe(2);
+                expect(sub1.refreshCalls).toBe(2);
+                expect(sub0._geometryBoundingSnapshot).toBeNull();
+                expect(sub1._geometryBoundingSnapshot).toBeNull();
+                expect(sub0.getBoundingInfo().boundingBox.extendSize.length()).toBeLessThan(1.0);
+                expect(sub1.getBoundingInfo().boundingBox.extendSize.length()).toBeLessThan(1.0);
+
+                const shrunkCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(shrunkCapture.composeDrawCount).toBe(1);
+                expect(shrunkCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // Even when the override calls super.refreshBoundingInfo() without shrinking, snapshot stays null -> fullscreen fallback
+                sub0.shrinkFactor = 1;
+                sub1.shrinkFactor = 1;
+                mesh.refreshBoundingInfo();
+                expect(sub0.refreshCalls).toBe(3);
+                expect(sub1.refreshCalls).toBe(3);
+                expect(sub0._geometryBoundingSnapshot).toBeNull();
+                expect(sub1._geometryBoundingSnapshot).toBeNull();
+
+                const nonShrunkCapture = renderAndCaptureCompose(scene, engine, glow);
+                expect(nonShrunkCapture.composeDrawCount).toBe(1);
+                expect(nonShrunkCapture.mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+            } finally {
+                await vi.dynamicImportSettled();
+                scene.dispose();
+                engine.dispose();
+            }
+        }
+
+        // 3. Instance-level override attached after construction clears any pre-existing snapshot on mesh.refreshBoundingInfo()
+        {
+            const { engine, scene, glow } = createSceneWithGlow();
+            try {
+                const { mesh } = createBox("instanceOverrideSubMeshBox", scene, new Vector3(0.5, 0.25, 2), 4.0, new Color3(0.6, 0.4, 1));
+                mesh.subdivide(2);
+                await warmScene(scene);
+
+                // Baseline standard partial submeshes have snapshots and tight bounds
+                expect(mesh.subMeshes[0]._geometryBoundingSnapshot).not.toBeNull();
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls[0][0]).toBeLessThan(0);
+
+                let overrideCalls = 0;
+                mesh.subMeshes[0].refreshBoundingInfo = function (this: SubMesh) {
+                    overrideCalls++;
+                    return this;
+                };
+
+                // Even before mesh.refreshBoundingInfo(), an overridden subMesh falls back to fullscreen
+                expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
+
+                // mesh.refreshBoundingInfo() calls the instance override and clears the stale snapshot
+                mesh.refreshBoundingInfo();
+                expect(overrideCalls).toBe(1);
+                expect(mesh.subMeshes[0]._geometryBoundingSnapshot).toBeNull();
                 expect(renderAndCaptureCompose(scene, engine, glow).mergeBoundsCalls).toEqual([[0, 0, 0, 0]]);
             } finally {
                 await vi.dynamicImportSettled();
