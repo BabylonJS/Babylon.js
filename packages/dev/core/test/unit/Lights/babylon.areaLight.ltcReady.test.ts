@@ -14,6 +14,7 @@ import { type Material } from "core/Materials/material";
 import { AreLightsReady } from "core/Materials/materialHelper.functions";
 import { LightBlock } from "core/Materials/Node/Blocks/Dual/lightBlock";
 import { PBRMetallicRoughnessBlock } from "core/Materials/Node/Blocks/PBR/pbrMetallicRoughnessBlock";
+import { ReflectionBlock } from "core/Materials/Node/Blocks/PBR/reflectionBlock";
 import { FragmentOutputBlock } from "core/Materials/Node/Blocks/Fragment/fragmentOutputBlock";
 import { InputBlock } from "core/Materials/Node/Blocks/Input/inputBlock";
 import { TransformBlock } from "core/Materials/Node/Blocks/transformBlock";
@@ -23,6 +24,7 @@ import { NodeMaterial } from "core/Materials/Node/nodeMaterial";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { Texture } from "core/Materials/Textures/texture";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import { type Mesh } from "core/Meshes/mesh";
@@ -279,10 +281,8 @@ describe("Area light LTC textures", () => {
                 return isReady(material, plane);
             }, "the material is ready with the one-light effect");
             const oneLightEffect = plane.subMeshes[0].effect!;
-            // The one-light effect keeps AREALIGHTUSED from the two-light defines, so the light check of the material applies
-            // to it, but its only light slot holds the point light.
             expect(oneLightEffect.defines).not.toContain("#define LIGHT1\n");
-            expect(oneLightEffect.defines).toContain("#define AREALIGHTUSED\n");
+            expect(oneLightEffect.defines).not.toContain("#define AREALIGHTUSED\n");
 
             const heldEffects = holdEffectsOtherThan(oneLightEffect);
             material.maxSimultaneousLights = 2;
@@ -449,9 +449,14 @@ describe("Area light LTC textures", () => {
      * @param options.light the light to bind to the lighting block, if any
      * @param options.lighting the output the color comes from: the diffuse or specular output of a light block, or the lighting
      * output of a lit or unlit PBR block. The diffuse output of a light block by default.
+     * @param options.reflection the optional reflection block to connect to PBR lighting
      * @returns the node material, once built
      */
-    const createLitNodeMaterialAsync = async ({ light, lighting = "diffuse" }: { light?: Light; lighting?: "diffuse" | "specular" | "pbr" | "unlit pbr" } = {}) => {
+    const createLitNodeMaterialAsync = async ({
+        light,
+        lighting = "diffuse",
+        reflection,
+    }: { light?: Light; lighting?: "diffuse" | "specular" | "pbr" | "unlit pbr"; reflection?: ReflectionBlock } = {}) => {
         const material = new NodeMaterial("material", scene);
         const block = lighting === "pbr" || lighting === "unlit pbr" ? new PBRMetallicRoughnessBlock("lighting") : new LightBlock("lighting");
         if (light) {
@@ -494,6 +499,7 @@ describe("Area light LTC textures", () => {
             const roughness = new InputBlock("roughness");
             roughness.value = 0.5;
             roughness.output.connectTo(block.roughness);
+            reflection?.reflection.connectTo(block.reflection);
             block.lighting.connectTo(fragmentOutput.rgb);
         } else if (lighting === "specular") {
             block.specularOutput.connectTo(fragmentOutput.rgb);
@@ -511,31 +517,68 @@ describe("Area light LTC textures", () => {
         return material;
     };
 
+    it.each([true, false])("does not charge a NodeMaterial's explicit reflection texture twice (textureLOD: %s)", async (textureLOD) => {
+        engine.getCaps().textureLOD = textureLOD;
+        readyRawTexturesOnUpdate();
+        const reflection = new ReflectionBlock("reflection");
+        reflection.texture = new Texture(null, scene);
+        vi.spyOn(reflection.texture, "isReadyOrNotBlocking").mockReturnValue(true);
+        const material = await createLitNodeMaterialAsync({ lighting: "pbr", reflection });
+        new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
+        resolveLTC(new Uint16Array(64 * 64 * 8).fill(1).buffer);
+        const plane = CreatePlane("plane", {}, scene);
+        plane.material = material;
+
+        await waitForAsync(() => isReady(material, plane), "the material is ready");
+        engine.getCaps().maxTexturesImageUnits = 4;
+        material.markAsDirty(Constants.MATERIAL_LightDirtyFlag);
+        scene.incrementRenderId();
+        await waitForAsync(() => isReady(material, plane), "the four samplers still fit");
+
+        expect(plane.subMeshes[0].effect!.defines).toContain("#define REFLECTION\n");
+        expect(plane.subMeshes[0].effect!.defines).toContain("#define ENVIRONMENTBRDF\n");
+        expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT0\n");
+
+        reflection.texture = null;
+        engine.getCaps().maxTexturesImageUnits = 3;
+        material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        scene.incrementRenderId();
+        await waitForAsync(() => isReady(material, plane), "the remaining samplers still fit");
+
+        expect(plane.subMeshes[0].effect!.defines).not.toContain("#define REFLECTION\n");
+        expect(plane.subMeshes[0].effect!.defines).toContain("#define AREALIGHT0\n");
+    });
+
     describe.each([
         { name: "PBRMaterial", createMaterialAsync: async (scene: Scene): Promise<Material> => await Promise.resolve(new PBRMaterial("material", scene)) },
         { name: "StandardMaterial", createMaterialAsync: async (scene: Scene): Promise<Material> => await Promise.resolve(new StandardMaterial("material", scene)) },
         { name: "NodeMaterial", createMaterialAsync: async (): Promise<Material> => await createLitNodeMaterialAsync() },
     ])("$name lights outside the shader", ({ createMaterialAsync }) => {
-        it("doesn't wait for an area light past maxSimultaneousLights", async () => {
+        it.each([
+            { budget: "light count", maxLights: 1, textureUnits: 16 },
+            { budget: "fragment samplers", maxLights: 2, textureUnits: 3 },
+        ])("doesn't wait for an area light outside the $budget budget", async ({ maxLights, textureUnits }) => {
             // A clustered light container turns on the light check of the material. NullEngine doesn't support it, so
             // report the capabilities it needs.
-            Object.assign(engine.getCaps(), { texelFetch: true, colorBufferFloat: true, blendFloat: true, shaderFloatPrecision: 24 });
+            Object.assign(engine.getCaps(), { texelFetch: true, colorBufferFloat: true, blendFloat: true, shaderFloatPrecision: 24, maxTexturesImageUnits: textureUnits });
             vi.spyOn(engine, "version", "get").mockReturnValue(2);
             const container = new ClusteredLightContainer("cluster", [], scene);
             expect(container.isSupported).toBe(true);
             // NullEngine never readies the container's proxy mesh. The test is about the area light, so take the container as ready.
             vi.spyOn(container, "_isReady").mockReturnValue(true);
-            // Sort the container first, so the only light slot holds it and the area light is left out of the shader.
+            // Sort the container first, so it fits and the area light is left out of the shader.
             container.renderPriority = 1;
             new RectAreaLight("light", new Vector3(0, 0, -2), 1, 1, scene);
 
             const material = await createMaterialAsync(scene);
-            (material as Material & { maxSimultaneousLights: number }).maxSimultaneousLights = 1;
+            (material as Material & { maxSimultaneousLights: number }).maxSimultaneousLights = maxLights;
             const plane = CreatePlane("plane", {}, scene);
             plane.material = material;
             await waitForAsync(() => isReady(material, plane), "the material is ready");
             expect(plane.lightSources.length).toBe(2);
             expect(plane.lightSources[0]).toBe(container);
+            expect(plane.subMeshes[0].effect!.defines).toContain("#define CLUSTLIGHT0\n");
+            expect(plane.subMeshes[0].effect!.defines).not.toContain("#define LIGHT1\n");
         });
     });
 

@@ -107,6 +107,9 @@ class NodeMaterialDefinesBase extends UVDefinesMixin(MaterialDefines) {}
 
 /** @internal */
 export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMaterialDefinesBase) {
+    /** @internal Reflection samplers not already represented by the block's explicit texture. */
+    public _nodeReflectionSamplers: number | undefined;
+
     /** Normal */
     public NORMAL = false;
     /** Tangent */
@@ -1898,6 +1901,7 @@ export class NodeMaterial extends NodeMaterialBase {
         }
 
         // Shared defines
+        defines._nodeReflectionSamplers = undefined;
         for (const b of this._sharedData.blocksWithDefines) {
             b.initializeDefines(defines);
         }
@@ -2127,7 +2131,7 @@ export class NodeMaterial extends NodeMaterialBase {
         }
 
         // Check if the lights in the shader's light slots are ready
-        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, this.maxSimultaneousLights)) {
+        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, defines["LIGHTCOUNT"] ?? this.maxSimultaneousLights)) {
             return false;
         }
 

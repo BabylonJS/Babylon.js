@@ -786,8 +786,6 @@ export class StandardMaterial extends StandardMaterialBase {
 
         const engine = scene.getEngine();
 
-        // Lights
-        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
         defines.SKIP_OUT_OF_RANGE_LIGHTING = this._skipOutOfRangeLighting;
 
         if (!AreLightsTexturesReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting)) {
@@ -1012,11 +1010,6 @@ export class StandardMaterial extends StandardMaterialBase {
             }
         }
 
-        // Check if the lights in the shader's light slots are ready
-        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting)) {
-            return false;
-        }
-
         // Misc.
         PrepareDefinesForMisc(
             mesh,
@@ -1035,10 +1028,17 @@ export class StandardMaterial extends StandardMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
 
-        // External config
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
+
+        // Check only the lights in the shader's prepared slots.
+        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, defines["LIGHTCOUNT"], this._disableLighting)) {
+            return false;
+        }
 
         // Attribs
         PrepareDefinesForAttributes(mesh, defines, true, true, true);
@@ -1747,6 +1747,19 @@ export class StandardMaterial extends StandardMaterialBase {
         }
 
         return results;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: StandardMaterialDefines): number {
+        return (
+            Number(defines.DIFFUSE) +
+            Number(defines.AMBIENT) +
+            Number(defines.OPACITY) +
+            Number(defines.EMISSIVE) +
+            Number(defines.LIGHTMAP) +
+            Number(defines.BUMP) +
+            Number(defines.REFRACTION)
+        );
     }
 
     /**

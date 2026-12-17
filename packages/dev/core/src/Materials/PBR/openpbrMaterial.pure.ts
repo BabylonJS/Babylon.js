@@ -258,6 +258,9 @@ class OpenPBRMaterialDefinesWithEnvLighting extends EnvironmentLightingDefinesMi
  * @internal
  */
 export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRMaterialDefinesWithEnvLighting) {
+    /** @internal Samplers that are not exposed by getActiveTextures. */
+    public _lightBudgetExtraSamplers = 0;
+
     public NUM_SAMPLES = "0";
     public REALTIME_FILTERING = false;
     public IBL_CDF_FILTERING = false;
@@ -519,6 +522,10 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
         this.ALPHATESTVALUE = "0.5";
         this.NORMALXYSCALE = true;
     }
+}
+
+function UsesBlueNoiseSampler(defines: OpenPBRMaterialDefines): boolean {
+    return defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING;
 }
 
 class OpenPBRMaterialBase extends ImageProcessingMixin(PushMaterial) {}
@@ -2520,7 +2527,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         if (!defines["AREALIGHTUSED"]) {
             return true;
         }
-        return AreLightsReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting);
+        return AreLightsReady(scene, mesh, defines.LIGHTCOUNT, this._disableLighting);
     }
 
     /**
@@ -2953,7 +2960,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
                 }
 
-                if (defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
+                if (UsesBlueNoiseSampler(defines)) {
                     ubo.setTexture("blueNoiseSampler", OpenPBRMaterial._noiseTextures[this.getScene().uniqueId]);
                 }
 
@@ -3040,6 +3047,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         return results;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: OpenPBRMaterialDefines): number {
+        let count = defines._lightBudgetExtraSamplers;
+        for (const key in this._samplersList) {
+            if (defines[this._samplersList[key].textureDefine]) {
+                count++;
+            }
+        }
+        return count;
     }
 
     /**
@@ -3328,7 +3346,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             samplers.push("backgroundRefractionSampler");
         }
 
-        if (defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
+        if (UsesBlueNoiseSampler(defines)) {
             samplers.push("blueNoiseSampler");
         }
 
@@ -3444,10 +3462,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const scene = this.getScene();
         const engine = scene.getEngine();
 
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
-        defines._needNormals = true;
-
         // Multiview
         PrepareDefinesForMultiview(scene, defines);
 
@@ -3525,12 +3539,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 } else {
                     defines.ENVIRONMENTBRDF = false;
                     defines.ENVIRONMENTBRDF_RGBD = false;
-                }
-
-                if (this._environmentFuzzBRDFTexture) {
-                    defines.FUZZENVIRONMENTBRDF = true;
-                } else {
-                    defines.FUZZENVIRONMENTBRDF = false;
                 }
 
                 if (this.hasTransparency) {
@@ -3672,9 +3680,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.FUZZ_IBL_SAMPLES = this.fuzzSampleNumber;
         } else {
             this._environmentFuzzBRDFTexture = null;
-            defines.FUZZENVIRONMENTBRDF = false;
             defines.FUZZ_IBL_SAMPLES = 0;
         }
+        defines.FUZZENVIRONMENTBRDF = scene.texturesEnabled && !!this._environmentFuzzBRDFTexture;
 
         // Misc.
         if (defines._areMiscDirty) {
@@ -3707,10 +3715,23 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.markAsUnprocessed();
         }
 
-        // External config
+        const extraSamplers =
+            Number(defines.FUZZENVIRONMENTBRDF) +
+            Number(UsesBlueNoiseSampler(defines)) +
+            Number(defines.REFRACTED_BACKGROUND) +
+            (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING ? 2 : 0);
+        if (defines._lightBudgetExtraSamplers !== extraSamplers) {
+            defines._lightBudgetExtraSamplers = extraSamplers;
+            defines.markAsLightDirty();
+        }
+        defines._needNormals = true;
+
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Attribs
         // Vertex alpha is gated by TRANSPARENCY_MODE_BLENDS in the shader, which follows transparencyMode changes.
