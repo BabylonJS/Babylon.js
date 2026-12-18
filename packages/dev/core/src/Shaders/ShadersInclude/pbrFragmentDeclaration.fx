@@ -1,4 +1,7 @@
 uniform vec4 vEyePosition;
+// the viewport in fragment coordinates: its origin (xy) and the inverse of its size (zw)
+uniform vec4 viewportInfo;
+#define SCENE_VIEWPORT_INFO
 
 uniform vec3 vReflectionColor;
 uniform vec4 vAlbedoColor;
@@ -33,9 +36,16 @@ uniform vec2 vBaseDiffuseRoughnessInfos;
 uniform vec4 vAmbientInfos;
 #endif
 
+#if defined(BUMP) || defined(BENTNORMAL)
+uniform vec2 vTangentSpaceParams;
+#endif
+
+#ifdef BENTNORMAL
+uniform vec2 vBentNormalInfos;
+#endif
+
 #ifdef BUMP
 uniform vec3 vBumpInfos;
-uniform vec2 vTangentSpaceParams;
 #endif
 
 #ifdef OPACITY

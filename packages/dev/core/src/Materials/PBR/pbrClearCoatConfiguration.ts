@@ -185,6 +185,7 @@ export class PBRClearCoatConfiguration extends MaterialPluginBase {
 
     constructor(material: PBRBaseMaterial, addToPluginList = true) {
         super(material, "PBRClearCoat", 100, new MaterialClearCoatDefines(), addToPluginList);
+        this._bindsMaterialValuesOnly = true;
 
         this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[Constants.MATERIAL_TextureDirtyFlag];
     }
@@ -493,6 +494,19 @@ export class PBRClearCoatConfiguration extends MaterialPluginBase {
      */
     public override getSamplers(samplers: string[]): void {
         samplers.push("clearCoatSampler", "clearCoatRoughnessSampler", "clearCoatBumpSampler", "clearCoatTintSampler");
+    }
+
+    /** @internal */
+    public override _getFragmentSamplerCountForLightBudget(defines: MaterialClearCoatDefines): number {
+        if (!defines.CLEARCOAT) {
+            return 0;
+        }
+        return (
+            Number(!!defines.CLEARCOAT_TEXTURE) +
+            Number(!!defines.CLEARCOAT_TEXTURE_ROUGHNESS && !defines.CLEARCOAT_USE_ROUGHNESS_FROM_MAINTEXTURE) +
+            Number(!!defines.CLEARCOAT_BUMP) +
+            Number(!!defines.CLEARCOAT_TINT_TEXTURE)
+        );
     }
 
     public override getUniforms(): { ubo?: Array<{ name: string; size: number; type: string }>; vertex?: string; fragment?: string } {

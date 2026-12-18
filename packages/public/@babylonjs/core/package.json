@@ -1,6 +1,6 @@
 {
     "name": "@babylonjs/core",
-    "version": "9.32.1",
+    "version": "9.40.0",
     "main": "index.js",
     "module": "index.js",
     "types": "index.d.ts",
@@ -45,6 +45,7 @@
         "**/*debugging.js",
         "**/*decalMap.js",
         "**/*divideBlock.js",
+        "**/*lazyClear.js",
         "**/*loadingScreen.js",
         "**/*multiRender.js",
         "**/*pbrMaterial.js",
@@ -163,6 +164,7 @@
         "FlowGraph/Blocks/Data/flowGraphTransformCoordinatesSystemBlock.js",
         "FlowGraph/Blocks/Event/flowGraphKeyDownEventBlock.js",
         "FlowGraph/Blocks/Event/flowGraphKeyUpEventBlock.js",
+        "FlowGraph/Blocks/Event/flowGraphMeshIntersectionEventBlock.js",
         "FlowGraph/Blocks/Event/flowGraphMeshPickEventBlock.js",
         "FlowGraph/Blocks/Event/flowGraphPhysicsCollisionEventBlock.js",
         "FlowGraph/Blocks/Event/flowGraphPointerDownEventBlock.js",

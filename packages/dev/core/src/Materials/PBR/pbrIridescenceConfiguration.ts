@@ -119,6 +119,7 @@ export class PBRIridescenceConfiguration extends MaterialPluginBase {
 
     constructor(material: PBRBaseMaterial, addToPluginList = true) {
         super(material, "PBRIridescence", 110, new MaterialIridescenceDefines(), addToPluginList);
+        this._bindsMaterialValuesOnly = true;
 
         this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[Constants.MATERIAL_TextureDirtyFlag];
     }
@@ -304,6 +305,11 @@ export class PBRIridescenceConfiguration extends MaterialPluginBase {
      */
     public override getSamplers(samplers: string[]): void {
         samplers.push("iridescenceSampler", "iridescenceThicknessSampler");
+    }
+
+    /** @internal */
+    public override _getFragmentSamplerCountForLightBudget(defines: MaterialIridescenceDefines): number {
+        return defines.IRIDESCENCE ? Number(!!defines.IRIDESCENCE_TEXTURE) + Number(!!defines.IRIDESCENCE_THICKNESS_TEXTURE) : 0;
     }
 
     public override getUniforms(): { ubo?: Array<{ name: string; size: number; type: string }>; vertex?: string; fragment?: string } {

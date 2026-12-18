@@ -19,6 +19,9 @@ attribute color: vec4f;
 
 #include<instancesDeclaration>
 uniform viewProjection: mat4x4f;
+#ifdef MULTIVIEW
+	uniform viewProjectionR: mat4x4f;
+#endif
 
 
 // Output
@@ -43,7 +46,15 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #include<bakedVertexAnimation>
     var worldPos: vec4f = finalWorld *  vec4f(vertexInputs.position, 1.0);
 
+#ifdef MULTIVIEW
+	if (vertexInputs.viewIndex == 0u) {
+		vertexOutputs.position = uniforms.viewProjection * worldPos;
+	} else {
+		vertexOutputs.position = uniforms.viewProjectionR * worldPos;
+	}
+#else
 	vertexOutputs.position = uniforms.viewProjection * worldPos;
+#endif
 
 #include<clipPlaneVertex>
 #include<fogVertex>

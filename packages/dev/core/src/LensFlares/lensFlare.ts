@@ -104,6 +104,9 @@ export class LensFlare {
             this.texture.dispose();
         }
 
+        // Not created until the shaders of the system are loaded
+        this._drawWrapper?.dispose();
+
         // Remove from scene
         const index = this._system.lensFlares.indexOf(this);
         this._system.lensFlares.splice(index, 1);

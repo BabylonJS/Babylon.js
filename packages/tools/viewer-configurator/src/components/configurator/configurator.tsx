@@ -1208,7 +1208,7 @@ export const Configurator: FunctionComponent<{ viewerOptions: ViewerOptions; vie
 
     // This resets and adds <babylon-viewer-annotation> elements to the viewer element for each hot spot.
     useEffect(() => {
-        viewerElement.innerHTML = "";
+        viewerElement.replaceChildren();
         for (const hotspot of hotspots) {
             const annotation = new HTML3DAnnotationElement();
             annotation.hotSpot = hotspot.name;
@@ -1228,7 +1228,8 @@ export const Configurator: FunctionComponent<{ viewerOptions: ViewerOptions; vie
             try {
                 let url = "https://snippet.babylonjs.com";
                 if (window.location.hash) {
-                    url = `${url}/${window.location.hash.substring(1)}`;
+                    const snippetId = window.location.hash.substring(1).split("#")[0];
+                    url = `${url}/${encodeURIComponent(snippetId)}`;
                 }
 
                 const response = await fetch(url, {

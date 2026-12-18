@@ -31,11 +31,12 @@ import { type BaseTexture } from "../../Materials/Textures/baseTexture";
 import { WebGPUHardwareTexture } from "./webgpuHardwareTexture";
 import { type ExternalTexture } from "../../Materials/Textures/externalTexture";
 import { type WebGPUEngine } from "../webgpuEngine";
-import { WebGPUTextureHelper } from "./webgpuTextureHelper";
+import { type IDecodedPixels, WebGPUTextureHelper } from "./webgpuTextureHelper";
 import { type _IProcessingOptions } from "../Processors/shaderProcessingOptions";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { Finalize, Initialize, Process } from "../Processors/shaderProcessor";
 import { type WebGPUShaderProcessorWGSL } from "./webgpuShaderProcessorsWGSL";
+import { ToHalfFloat } from "../../Misc/halfFloat";
 
 // TODO WEBGPU improve mipmap generation by using compute shaders
 
@@ -289,6 +290,16 @@ const invertYPreMultiplyAlphaFragmentSource = `
     }
     `;
 
+const readCompressedPixelsFragmentSource = `
+    var img: texture_2d<f32>;
+    uniform sourceOrigin: vec2u;
+
+    @fragment
+    fn main(input: FragmentInputs) -> FragmentOutputs {
+        fragmentOutputs.color = textureLoad(img, uniforms.sourceOrigin + vec2u(input.position.xy), 0);
+    }
+    `;
+
 const invertYPreMultiplyAlphaWithOfstVertexSource = invertYPreMultiplyAlphaVertexSource;
 
 const invertYPreMultiplyAlphaWithOfstFragmentSource = `
@@ -435,6 +446,7 @@ enum PipelineType {
     MipMap3DFloat32 = 6,
     MipMap3DSint = 7,
     MipMap3DUint = 8,
+    ReadCompressedPixels = 9,
 }
 
 enum VideoPipelineType {
@@ -457,6 +469,7 @@ const shadersForPipelineType = [
     { vertex: mipmap3DVertexSource, fragment: mipmap3DLoadFragmentSource("f32") },
     { vertex: mipmap3DVertexSource, fragment: mipmap3DLoadFragmentSource("i32") },
     { vertex: mipmap3DVertexSource, fragment: mipmap3DLoadFragmentSource("u32") },
+    { vertex: invertYPreMultiplyAlphaVertexSource, fragment: readCompressedPixelsFragmentSource },
 ];
 
 /**
@@ -522,13 +535,23 @@ export const renderableTextureFormatToIndex: { [name: string]: number } = {
 
 /** @internal */
 export class WebGPUTextureManager {
+    /**
+     * Default of WebGPUEngineOptions.maxWriteTextureUploadSize: size in bytes of the largest raw data texture upload written with
+     * queue.writeTexture when its rows could also be copied from a staging buffer. Read when a texture manager is created.
+     */
+    public static MaxWriteTextureUploadSize = 65536;
+
     private _engine: WebGPUEngine;
+    // See WebGPUEngineOptions.maxWriteTextureUploadSize
+    private _maxWriteTextureUploadSize: number;
     private _device: GPUDevice;
     private _bufferManager: WebGPUBufferManager;
+    private _enabledExtensions: GPUFeatureName[];
     private _mipmapSampler: GPUSampler;
     private _mipmap3DSampler: GPUSampler;
     private _videoSampler: GPUSampler;
     private _ubCopyWithOfst: GPUBuffer;
+    private _ubCompressedReadOrigin?: GPUBuffer;
     private _pipelines: { [format: string]: Array<[GPURenderPipeline, GPUBindGroupLayout]> } = {};
     private _compiledShaders: GPUShaderModule[][] = [];
     private _videoPipelines: { [format: string]: Array<[GPURenderPipeline, GPUBindGroupLayout]> } = {};
@@ -544,6 +567,12 @@ export class WebGPUTextureManager {
         this._engine = engine;
         this._device = device;
         this._bufferManager = bufferManager;
+        this._enabledExtensions = enabledExtensions;
+        const maxWriteSize = engine._options?.maxWriteTextureUploadSize ?? WebGPUTextureManager.MaxWriteTextureUploadSize;
+        if (maxWriteSize !== Infinity && (!Number.isSafeInteger(maxWriteSize) || maxWriteSize < 0)) {
+            throw new RangeError("maxWriteTextureUploadSize must be a non-negative safe integer or Infinity.");
+        }
+        this._maxWriteTextureUploadSize = maxWriteSize;
 
         if (enabledExtensions.indexOf(WebGPUConstants.FeatureName.RG11B10UFloatRenderable) !== -1) {
             const keys = Object.keys(renderableTextureFormatToIndex);
@@ -560,7 +589,6 @@ export class WebGPUTextureManager {
         ).underlyingResource;
 
         this._getPipeline(WebGPUConstants.TextureFormat.RGBA8Unorm);
-        this._getVideoPipeline(WebGPUConstants.TextureFormat.RGBA8Unorm);
     }
 
     private _getPipeline(format: GPUTextureFormat, type: PipelineType = PipelineType.MipMap, params?: IPipelineParameters): [GPURenderPipeline, GPUBindGroupLayout] {
@@ -583,7 +611,9 @@ export class WebGPUTextureManager {
                               ? ((params!.invertY ? 1 : 0) << 4) + ((params!.premultiplyAlpha ? 1 : 0) << 5)
                               : type === PipelineType.ResolveDepth
                                 ? 1 << 6
-                                : 0;
+                                : type === PipelineType.ReadCompressedPixels
+                                  ? 1 << 11
+                                  : 0;
 
         if (!this._pipelines[format]) {
             this._pipelines[format] = [];
@@ -746,6 +776,10 @@ export class WebGPUTextureManager {
     }
 
     public copyVideoToTexture(video: ExternalTexture, texture: InternalTexture, format: GPUTextureFormat, invertY = false, commandEncoder?: GPUCommandEncoder): void {
+        if (this._engine._lazyClearTarget) {
+            this._engine._flushLazyClearOfTexture(texture);
+        }
+
         const useOwnCommandEncoder = commandEncoder === undefined;
         const [pipeline, bindGroupLayout] = this._getVideoPipeline(format, invertY ? VideoPipelineType.InvertY : VideoPipelineType.DontInvertY);
 
@@ -1470,7 +1504,7 @@ export class WebGPUTextureManager {
         );
     }
 
-    public resolveMSAADepthTexture(msaaTexture: GPUTexture, outputTexture: GPUTexture, commandEncoder?: GPUCommandEncoder): void {
+    public resolveMSAADepthTexture(msaaTexture: GPUTexture, outputTexture: GPUTexture, commandEncoder?: GPUCommandEncoder, baseArrayLayer = 0): void {
         const format = outputTexture.format;
 
         const useOwnCommandEncoder = commandEncoder === undefined;
@@ -1494,7 +1528,7 @@ export class WebGPUTextureManager {
                         baseMipLevel: 0,
                         mipLevelCount: 1,
                         arrayLayerCount: 1,
-                        baseArrayLayer: 0,
+                        baseArrayLayer,
                     }),
                     loadOp: WebGPUConstants.LoadOp.Load,
                     storeOp: WebGPUConstants.StoreOp.Store,
@@ -1562,9 +1596,82 @@ export class WebGPUTextureManager {
             this.updateTexture(imageBitmap, texture, width, height, 1, format, f, 0, invertY, premultiplyAlpha, offsetX, offsetY);
         }
     }
+    /**
+     * Converts decoded 8-bit RGBA pixels to the bytes of a width x height region of a texture format,
+     * flipped and premultiplied as requested: the conversion copyExternalImageToTexture does for an ImageData source.
+     * @param pixels the decoded pixels, already validated
+     * @param width the width of the region to upload
+     * @param height the height of the region to upload
+     * @param format the format of the destination texture
+     * @param invertY whether to flip the region vertically
+     * @param premultiplyAlpha whether to multiply the color channels by alpha
+     * @returns the bytes to upload
+     */
+    private static _GetDecodedPixelBytes(pixels: IDecodedPixels, width: number, height: number, format: GPUTextureFormat, invertY: boolean, premultiplyAlpha: boolean): Uint8Array {
+        if ((pixels.data as Partial<Uint8Array>).BYTES_PER_ELEMENT !== 1) {
+            throw new Error("updateTexture: only 8-bit decoded pixels can be uploaded as raw data.");
+        }
+        // Decoder records may use any byte array; read the channels as unsigned bytes.
+        const source = new Uint8Array(pixels.data.buffer, pixels.data.byteOffset, pixels.data.byteLength);
+        if (pixels.colorSpace !== undefined && pixels.colorSpace !== "srgb") {
+            throw new Error(`updateTexture: ${pixels.colorSpace} decoded pixels can't be uploaded as raw data.`);
+        }
+        if (pixels.width < width || pixels.height < height) {
+            throw new Error(`updateTexture: the decoded pixels (${pixels.width}x${pixels.height}) are smaller than the ${width}x${height} region to upload.`);
+        }
+
+        let destination: Uint8Array | Uint16Array | Float32Array;
+        switch (format) {
+            // As in WebGL 2, an integer texture gets the byte values.
+            case WebGPUConstants.TextureFormat.RGBA8Unorm:
+            case WebGPUConstants.TextureFormat.RGBA8UnormSRGB:
+            case WebGPUConstants.TextureFormat.RGBA8Uint:
+                if (!invertY && !premultiplyAlpha && pixels.width === width) {
+                    // The pixels are already the bytes to upload.
+                    return new Uint8Array(source.buffer, source.byteOffset, width * height * 4);
+                }
+                destination = new Uint8Array(width * height * 4);
+                break;
+            case WebGPUConstants.TextureFormat.RGBA16Float:
+                destination = new Uint16Array(width * height * 4);
+                break;
+            case WebGPUConstants.TextureFormat.RGBA32Float:
+                destination = new Float32Array(width * height * 4);
+                break;
+            default:
+                throw new Error(`updateTexture: decoded pixels can't be uploaded to a ${format} texture as raw data.`);
+        }
+
+        // Like the external copy, premultiplication applies to the stored (for sRGB formats, encoded) values.
+        for (let y = 0; y < height; ++y) {
+            const sourceRow = (invertY ? height - 1 - y : y) * pixels.width * 4;
+            const destinationRow = y * width * 4;
+            if (destination instanceof Uint8Array && !premultiplyAlpha) {
+                destination.set(source.subarray(sourceRow, sourceRow + width * 4), destinationRow);
+                continue;
+            }
+            for (let x = 0; x < width * 4; x += 4) {
+                const alpha = premultiplyAlpha ? source[sourceRow + x + 3] / 255 : 1;
+                for (let channel = 0; channel < 4; ++channel) {
+                    const value = (source[sourceRow + x + channel] / 255) * (channel < 3 ? alpha : 1);
+                    const index = destinationRow + x + channel;
+                    if (destination instanceof Uint8Array) {
+                        destination[index] = Math.round(value * 255);
+                    } else if (destination instanceof Uint16Array) {
+                        destination[index] = ToHalfFloat(value);
+                    } else {
+                        destination[index] = value;
+                    }
+                }
+            }
+        }
+
+        return new Uint8Array(destination.buffer);
+    }
+
     // TODO WEBGPU handle data source not being in the same format than the destination texture?
     public updateTexture(
-        imageBitmap: ImageBitmap | Uint8Array | ImageData | HTMLImageElement | HTMLVideoElement | VideoFrame | HTMLCanvasElement | OffscreenCanvas,
+        imageBitmap: ImageBitmap | Uint8Array | ImageData | IDecodedPixels | HTMLImageElement | HTMLVideoElement | VideoFrame | HTMLCanvasElement | OffscreenCanvas,
         texture: GPUTexture | InternalTexture,
         width: number,
         height: number,
@@ -1578,6 +1685,19 @@ export class WebGPUTextureManager {
         offsetY = 0,
         allowGPUOptimization?: boolean
     ): void {
+        if (this._engine._lazyClearTarget && WebGPUTextureHelper.IsInternalTexture(texture)) {
+            // the texture is about to be written (see AbstractEngine.lazyClear)
+            this._engine._flushLazyClearOfTexture(texture);
+        }
+
+        const decodedPixels = WebGPUTextureHelper.IsDecodedPixels(imageBitmap) ? imageBitmap : null;
+        if (decodedPixels) {
+            WebGPUTextureHelper.ValidateDecodedPixels(decodedPixels);
+            if ((layers || 1) > 1) {
+                throw new Error(`updateTexture: decoded pixels hold a single layer and can't be uploaded to ${layers} layers.`);
+            }
+        }
+
         const gpuTexture = WebGPUTextureHelper.IsInternalTexture(texture) ? (texture._hardwareTexture as WebGPUHardwareTexture).underlyingResource! : texture;
         const blockInformation = WebGPUTextureHelper.GetBlockInformationFromFormat(format);
         const gpuOrHdwTexture = WebGPUTextureHelper.IsInternalTexture(texture) ? (texture._hardwareTexture as WebGPUHardwareTexture) : texture;
@@ -1599,13 +1719,41 @@ export class WebGPUTextureManager {
             depthOrArrayLayers: layers || 1,
         };
 
+        if (decodedPixels) {
+            // The external copy reports an unsupported destination format or usage through the device's validation errors, which
+            // can't be caught here: destinations it doesn't take get the raw data upload, which either supports them or throws.
+            if (
+                typeof this._device.queue.copyExternalImageToTexture === "function" &&
+                WebGPUTextureHelper.IsExternalImageCopyDestination(format, this._enabledExtensions) &&
+                WebGPUTextureHelper.HasExternalImageCopyUsage(gpuTexture) &&
+                WebGPUTextureHelper.IsPlatformImageData(decodedPixels)
+            ) {
+                try {
+                    this._device.queue.copyExternalImageToTexture({ source: decodedPixels, flipY: invertY }, textureCopyView, textureExtent);
+                    return;
+                } catch (e) {
+                    // The method rejects sources it doesn't take as an ImageData, such as a polyfilled one, with a TypeError.
+                    if (!(e instanceof TypeError)) {
+                        throw e;
+                    }
+                }
+            }
+            // Some WebGPU hosts can't copy external images, and decoder records aren't external images:
+            // upload the pixels as raw data instead, already flipped and premultiplied.
+            imageBitmap = WebGPUTextureManager._GetDecodedPixelBytes(decodedPixels, width, height, format, invertY, premultiplyAlpha);
+            invertY = false;
+            premultiplyAlpha = false;
+        }
+
         if ((imageBitmap as Uint8Array).byteLength !== undefined) {
             imageBitmap = imageBitmap as Uint8Array;
 
             const bytesPerRow = Math.ceil(width / blockInformation.width) * blockInformation.length;
             const aligned = Math.ceil(bytesPerRow / 256) * 256 === bytesPerRow;
 
-            if (aligned) {
+            // Up to this size, a staging buffer and a submission per upload (one per level of a compressed mip chain) cost more than
+            // the queue's copy of the data (see WebGPUEngineOptions.maxWriteTextureUploadSize).
+            if (aligned && imageBitmap.byteLength > this._maxWriteTextureUploadSize) {
                 const commandEncoder = this._device.createCommandEncoder({});
 
                 const buffer = this._bufferManager.createRawBuffer(
@@ -1675,8 +1823,8 @@ export class WebGPUTextureManager {
                 }
             }
         } else {
-            imageBitmap = imageBitmap as ImageBitmap | ImageData | HTMLImageElement | HTMLVideoElement | VideoFrame | HTMLCanvasElement | OffscreenCanvas;
-            this._device.queue.copyExternalImageToTexture({ source: imageBitmap, flipY: invertY }, textureCopyView, textureExtent);
+            const source = imageBitmap as ImageBitmap | ImageData | HTMLImageElement | HTMLVideoElement | VideoFrame | HTMLCanvasElement | OffscreenCanvas;
+            this._device.queue.copyExternalImageToTexture({ source, flipY: invertY }, textureCopyView, textureExtent);
         }
     }
 
@@ -1689,6 +1837,55 @@ export class WebGPUTextureManager {
         } else {
             texture.mipLevelCount = 1;
         }
+    }
+
+    private _decodeCompressedPixels(
+        source: GPUTexture,
+        format: GPUTextureFormat,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        layer: number,
+        mipLevel: number,
+        commandEncoder: GPUCommandEncoder
+    ): GPUTexture {
+        const target = this._device.createTexture({
+            label: "TempTextureForCompressedReadPixels",
+            size: { width, height },
+            format,
+            usage: WebGPUConstants.TextureUsage.CopySrc | WebGPUConstants.TextureUsage.RenderAttachment,
+        });
+        const [pipeline, layout] = this._getPipeline(format, PipelineType.ReadCompressedPixels);
+        const view = source.createView({
+            dimension: WebGPUConstants.TextureViewDimension.E2d,
+            baseMipLevel: mipLevel,
+            mipLevelCount: 1,
+            baseArrayLayer: layer,
+            arrayLayerCount: 1,
+        });
+        this._ubCompressedReadOrigin ??= this._bufferManager.createRawBuffer(
+            16,
+            WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst,
+            false,
+            "CompressedReadOrigin"
+        );
+        this._device.queue.writeBuffer(this._ubCompressedReadOrigin, 0, new Uint32Array([x, y]));
+        const group = this._device.createBindGroup({
+            layout,
+            entries: [
+                { binding: 0, resource: view },
+                { binding: 1, resource: { buffer: this._ubCompressedReadOrigin } },
+            ],
+        });
+        const pass = commandEncoder.beginRenderPass({
+            colorAttachments: [{ view: target.createView(), clearValue: [0, 0, 0, 0], loadOp: WebGPUConstants.LoadOp.Clear, storeOp: WebGPUConstants.StoreOp.Store }],
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, group);
+        pass.draw(4);
+        pass.end();
+        return target;
     }
 
     // eslint-disable-next-line @typescript-eslint/promise-function-async
@@ -1704,13 +1901,81 @@ export class WebGPUTextureManager {
         buffer: Nullable<ArrayBufferView> = null,
         noDataConversion = false
     ): Promise<ArrayBufferView> {
-        const blockInformation = WebGPUTextureHelper.GetBlockInformationFromFormat(format);
-
+        const commandEncoder = this._device.createCommandEncoder({});
+        let blockInformation = WebGPUTextureHelper.GetBlockInformationFromFormat(format);
+        const compressed = blockInformation.width > 1;
+        let sourceSlice: GPUTexture | undefined;
+        let decoded: GPUTexture | undefined;
+        faceIndex = Math.max(faceIndex, 0);
+        if (compressed) {
+            const mipWidth = Math.max(1, Math.floor(texture.width / 2 ** mipLevel));
+            const mipHeight = Math.max(1, Math.floor(texture.height / 2 ** mipLevel));
+            if (
+                !Number.isInteger(mipLevel) ||
+                mipLevel < 0 ||
+                mipLevel >= texture.mipLevelCount ||
+                !Number.isInteger(x) ||
+                !Number.isInteger(y) ||
+                !Number.isInteger(width) ||
+                !Number.isInteger(height) ||
+                x < 0 ||
+                y < 0 ||
+                width <= 0 ||
+                height <= 0 ||
+                x + width > mipWidth ||
+                y + height > mipHeight
+            ) {
+                return Promise.reject(new RangeError(`readPixels: rectangle (${x}, ${y}, ${width}, ${height}) is outside compressed mip ${mipLevel} (${mipWidth}x${mipHeight}).`));
+            }
+            // Copies of compressed textures use whole blocks, even for the last mip or a subrectangle that cuts through a block.
+            const left = Math.floor(x / blockInformation.width) * blockInformation.width;
+            const top = Math.floor(y / blockInformation.height) * blockInformation.height;
+            const blockSize = {
+                width: Math.ceil((x + width - left) / blockInformation.width) * blockInformation.width,
+                height: Math.ceil((y + height - top) / blockInformation.height) * blockInformation.height,
+            };
+            // Signed and HDR blocks need a target that can hold values outside [0, 1].
+            const floatTarget = format.endsWith("snorm") || format === WebGPUConstants.TextureFormat.BC6HRGBFloat || format === WebGPUConstants.TextureFormat.BC6HRGBUFloat;
+            const decodedFormat = floatTarget ? WebGPUConstants.TextureFormat.RGBA32Float : WebGPUConstants.TextureFormat.RGBA8Unorm;
+            const requiredBytes = noDataConversion
+                ? (blockSize.width / blockInformation.width) * (blockSize.height / blockInformation.height) * blockInformation.length
+                : width * height * (floatTarget ? 16 : 4);
+            if (buffer && buffer.byteLength < requiredBytes) {
+                return Promise.reject(new RangeError(`readPixels: destination has ${buffer.byteLength} bytes, but the compressed read requires ${requiredBytes}.`));
+            }
+            if (noDataConversion) {
+                x = left;
+                y = top;
+                width = blockSize.width;
+                height = blockSize.height;
+            } else {
+                // Stage just the intersecting blocks if we cannot bind a 2D view of the source.
+                if (!(texture.usage & WebGPUConstants.TextureUsage.TextureBinding) || texture.dimension === WebGPUConstants.TextureDimension.E3d) {
+                    sourceSlice = this._device.createTexture({
+                        size: blockSize,
+                        format,
+                        usage: WebGPUConstants.TextureUsage.CopyDst | WebGPUConstants.TextureUsage.TextureBinding,
+                    });
+                    commandEncoder.copyTextureToTexture({ texture, mipLevel, origin: [left, top, faceIndex] }, { texture: sourceSlice }, blockSize);
+                    texture = sourceSlice;
+                    mipLevel = 0;
+                    faceIndex = 0;
+                    x -= left;
+                    y -= top;
+                }
+                decoded = this._decodeCompressedPixels(texture, decodedFormat, x, y, width, height, faceIndex, mipLevel, commandEncoder);
+                x = y = 0;
+                texture = decoded;
+                format = decoded.format;
+                blockInformation = WebGPUTextureHelper.GetBlockInformationFromFormat(format);
+                faceIndex = 0;
+                mipLevel = 0;
+            }
+        }
         const bytesPerRow = Math.ceil(width / blockInformation.width) * blockInformation.length;
-
         const bytesPerRowAligned = Math.ceil(bytesPerRow / 256) * 256;
-
-        const size = bytesPerRowAligned * height;
+        const rows = Math.ceil(height / blockInformation.height);
+        const size = bytesPerRowAligned * rows;
 
         const gpuBuffer = this._bufferManager.createRawBuffer(
             size,
@@ -1719,8 +1984,6 @@ export class WebGPUTextureManager {
             "TempBufferForReadPixels" + (texture.label ? "_" + texture.label : "")
         );
 
-        const commandEncoder = this._device.createCommandEncoder({});
-
         commandEncoder.copyTextureToBuffer(
             {
                 texture,
@@ -1728,7 +1991,7 @@ export class WebGPUTextureManager {
                 origin: {
                     x,
                     y,
-                    z: Math.max(faceIndex, 0),
+                    z: faceIndex,
                 },
             },
             {
@@ -1744,20 +2007,31 @@ export class WebGPUTextureManager {
         );
 
         this._device.queue.submit([commandEncoder.finish()]);
+        sourceSlice?.destroy();
+        decoded?.destroy();
 
-        return this._bufferManager.readDataFromBuffer(
+        const read = this._bufferManager.readDataFromBuffer(
             gpuBuffer,
             size,
             width,
-            height,
+            rows,
             bytesPerRow,
             bytesPerRowAligned,
-            WebGPUTextureHelper.GetTextureTypeFromFormat(format),
+            compressed && noDataConversion ? Constants.TEXTURETYPE_UNSIGNED_BYTE : WebGPUTextureHelper.GetTextureTypeFromFormat(format),
             0,
-            buffer,
+            compressed ? null : buffer,
             true,
             noDataConversion
         );
+        if (compressed && buffer) {
+            // The staging buffer contains aligned rows. Copy the compact result into exactly the requested view.
+            // eslint-disable-next-line github/no-then
+            return read.then((data) => {
+                new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+                return buffer;
+            });
+        }
+        return read;
     }
 
     //------------------------------------------------------------------------------
@@ -1774,6 +2048,14 @@ export class WebGPUTextureManager {
         } else {
             this._deferredReleaseTextures.push([texture, null]);
         }
+    }
+
+    /**
+     * Releases a hardware texture wrapper at the end of the frame, because the objects it holds could still be used by commands recorded in the current frame.
+     * @param hardwareTexture the wrapper to release
+     */
+    public releaseHardwareTexture(hardwareTexture: IHardwareTextureWrapper): void {
+        this._deferredReleaseTextures.push([hardwareTexture, null]);
     }
 
     public destroyDeferredTextures(): void {

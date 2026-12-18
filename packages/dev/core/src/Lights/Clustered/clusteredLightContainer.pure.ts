@@ -12,7 +12,7 @@ import { RawTexture } from "core/Materials/Textures/rawTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture.pure";
 import { UniformBuffer } from "core/Materials/uniformBuffer";
 import { TmpColors } from "core/Maths/math.color.pure";
-import { TmpVectors, Vector3 } from "core/Maths/math.vector.pure";
+import { Matrix, TmpVectors, Vector2, Vector3 } from "core/Maths/math.vector.pure";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder.pure";
 import { type Mesh } from "core/Meshes/mesh.pure";
 import { serialize } from "core/Misc/decorators";
@@ -101,6 +101,17 @@ export class ClusteredLightContainer extends Light {
         throw _WarnImport("ClusteredLightingSceneComponent");
     };
 
+    /**
+     * Gets the eyes of a camera rendering both eyes at once (multiview): the clustering then runs for each eye, into a tile mask per eye.
+     * @param camera the camera rendering the scene
+     * @returns the cameras of the two eyes, or null
+     */
+    private static _GetMultiviewEyes(camera: Nullable<Camera>): Nullable<Camera[]> {
+        const output = camera?.outputRenderTarget;
+        // a multiview target has two views
+        return camera && output && output.getViewCount() > 1 && camera._rigCameras.length > 1 ? camera._rigCameras : null;
+    }
+
     private readonly _batchSize: number;
 
     /**
@@ -120,8 +131,10 @@ export class ClusteredLightContainer extends Light {
 
     private _camera: Nullable<Camera> = null;
 
-    // The lights sorted by depth
+    // All the lights in the container (the enabled ones are copied to _activeLights)
     private readonly _sortedLights: (PointLight | SpotLight)[] = [];
+    // The enabled lights sorted by depth, refilled on every light data update
+    private readonly _activeLights: (PointLight | SpotLight)[] = [];
 
     private _lightDataBuffer: Float32Array;
     private _lightDataTexture: RawTexture;
@@ -130,6 +143,21 @@ export class ClusteredLightContainer extends Light {
     private _tileMaskBatches = -1;
     private _tileMaskTexture: RenderTargetTexture;
     private _tileMaskBuffer: Nullable<StorageBuffer>;
+
+    // The eyes the tile mask has room for (it never shrinks, so that a camera rendering both eyes at once and one rendering a single view
+    // can alternate), and the eyes clustered for the camera being rendered: 2 for a camera rendering both eyes at once (multiview), 1 else.
+    // The masks of the eyes follow each other, each with all the batches.
+    private _tileMaskEyes = 1;
+    private _eyeCount = 1;
+    // (eye count, batches per eye) for the light proxy, which draws an instance per light and eye
+    private readonly _tileMaskEyesUniform = new Vector2(1, 1);
+    // The view of the second eye from the view of the first (the view the tile mask renders with), and its projection
+    private readonly _secondEyeView = Matrix.Identity();
+    private readonly _secondEyeProjection = Matrix.Identity();
+
+    // The origin of the viewport the lights were last bound for, in fragment coordinates (see transferToEffect)
+    private _viewportOriginX = 0;
+    private _viewportOriginY = 0;
 
     private _horizontalTiles = 64;
     /**
@@ -258,7 +286,7 @@ export class ClusteredLightContainer extends Light {
         }
         this._proxyMaterial = new ShaderMaterial("ProxyMaterial", this._scene, proxyShader, {
             attributes: ["position"],
-            uniforms: ["view", "projection", "tileMaskResolution"],
+            uniforms: ["view", "projection", "tileMaskResolution", "tileMaskEyes", "secondEyeView", "secondEyeProjection"],
             samplers: ["lightDataTexture"],
             uniformBuffers: ["Scene"],
             storageBuffers: ["tileMaskBuffer"],
@@ -282,6 +310,10 @@ export class ClusteredLightContainer extends Light {
         // Make sure it doesn't render for the default scene
         this._scene.removeMesh(this._proxyMesh);
         this._proxyMesh.material = this._proxyMaterial;
+
+        this._proxyMaterial.setVector2("tileMaskEyes", this._tileMaskEyesUniform);
+        this._proxyMaterial.setMatrix("secondEyeView", this._secondEyeView);
+        this._proxyMaterial.setMatrix("secondEyeProjection", this._secondEyeProjection);
 
         this._updateBatches();
 
@@ -310,14 +342,21 @@ export class ClusteredLightContainer extends Light {
         this._camera = camera;
         this._proxyMesh.isVisible = this._sortedLights.length > 0;
 
+        // Without a camera of its own, the tile mask renders the view of the scene's camera, or of each of its eyes if it renders both
+        // eyes at once (multiview): the tile mask texture then renders the view of the first eye (see RenderTargetTexture), and the light
+        // proxy draws each light for each eye, the second eye from the view of the first.
+        this._eyeCount = !camera && ClusteredLightContainer._GetMultiviewEyes(this._scene.activeCamera) ? 2 : 1;
+
         // Ensure space for atleast 1 batch
         const batches = Math.max(Math.ceil(this._sortedLights.length / this._batchSize), 1);
-        if (this._tileMaskBatches >= batches) {
+        if (this._tileMaskBatches >= batches && this._tileMaskEyes >= this._eyeCount) {
             this._tileMaskTexture.activeCamera = camera;
-            this._proxyMesh.thinInstanceCount = this._sortedLights.length;
+            this._updateProxyInstances();
             return this._tileMaskTexture;
         }
         const engine = this.getEngine();
+        this._tileMaskEyes = Math.max(this._tileMaskEyes, this._eyeCount);
+        const eyes = this._tileMaskEyes;
         // Round up to a batch size so we don't have to reallocate as often
         const maxLights = batches * this._batchSize;
 
@@ -340,8 +379,8 @@ export class ClusteredLightContainer extends Light {
         this._tileMaskTexture?.dispose();
         const textureSize = { width: this._horizontalTiles, height: this._verticalTiles };
         if (!engine.isWebGPU) {
-            // In WebGL we shift the light proxy by the batch number
-            textureSize.height *= batches;
+            // In WebGL we shift the light proxy by the batch number (and by the eye: each eye has all the batches)
+            textureSize.height *= batches * eyes;
         }
         this._tileMaskTexture = new RenderTargetTexture("TileMaskTexture", textureSize, this._scene, {
             // We don't write anything on WebGPU so make it as small as possible
@@ -353,6 +392,9 @@ export class ClusteredLightContainer extends Light {
         this._tileMaskTexture.renderParticles = false;
         this._tileMaskTexture.renderSprites = false;
         this._tileMaskTexture.noPrePassRenderer = true;
+        // The tiles cover the viewport of the camera (the materials index them relative to the viewport, see transferToEffect): the whole
+        // texture, whatever the viewport of the camera in its own target (side by side eyes)
+        this._tileMaskTexture.ignoreCameraViewport = true;
         this._tileMaskTexture.activeCamera = camera;
         this._tileMaskTexture.renderList = [this._proxyMesh];
 
@@ -390,20 +432,27 @@ export class ClusteredLightContainer extends Light {
         if (engine.isWebGPU) {
             // WebGPU also needs a storage buffer to write to
             this._tileMaskBuffer?.dispose();
-            const bufferSize = this._horizontalTiles * this._verticalTiles * batches * 4;
+            const bufferSize = this._horizontalTiles * this._verticalTiles * batches * eyes * 4;
             this._tileMaskBuffer = new StorageBuffer(<WebGPUEngine>engine, bufferSize);
             this._proxyMaterial.setStorageBuffer("tileMaskBuffer", this._tileMaskBuffer);
         }
 
-        this._proxyMaterial.setVector3("tileMaskResolution", new Vector3(this._horizontalTiles, this.verticalTiles, batches));
+        // The masks of a tile: the batches of each eye
+        this._proxyMaterial.setVector3("tileMaskResolution", new Vector3(this._horizontalTiles, this.verticalTiles, batches * eyes));
 
-        // We don't actually use the matrix data but we need enough capacity for the lights
+        // We don't actually use the matrix data but we need enough capacity for the lights (an instance per light and eye)
         if (this._proxyMesh.thinInstanceSetBuffer) {
-            this._proxyMesh.thinInstanceSetBuffer("matrix", new Float32Array(maxLights * 16));
+            this._proxyMesh.thinInstanceSetBuffer("matrix", new Float32Array(maxLights * eyes * 16));
         }
-        this._proxyMesh.thinInstanceCount = this._sortedLights.length;
         this._tileMaskBatches = batches;
+        this._updateProxyInstances();
         return this._tileMaskTexture;
+    }
+
+    // The light proxy draws an instance per light and eye, the instances of a light following each other
+    private _updateProxyInstances(): void {
+        this._proxyMesh.thinInstanceCount = this._sortedLights.length * this._eyeCount;
+        this._tileMaskEyesUniform.set(this._eyeCount, this._tileMaskBatches);
     }
 
     private _getSliceIndex(camera: Camera, depth: number): number {
@@ -415,21 +464,43 @@ export class ClusteredLightContainer extends Light {
     }
 
     private _updateLightData(): void {
-        const camera = this._camera || this._scene.activeCamera;
+        const sceneCamera = this._camera || this._scene.activeCamera;
         const renderId = this._scene.getRenderId();
-        if (!camera || this._lightDataRenderId === renderId) {
+        if (!sceneCamera || this._lightDataRenderId === renderId) {
             return;
         }
         this._lightDataRenderId = renderId;
 
-        // Resort lights based on distance from camera
+        // A camera rendering both eyes at once (multiview) clusters for each eye: the tile mask renders the view of the first eye (see
+        // _updateBatches), the depth slices of a light cover its depths in both eyes (each eye computes the depth of its fragments).
+        const eyes = this._eyeCount > 1 ? ClusteredLightContainer._GetMultiviewEyes(sceneCamera) : null;
+        const camera = eyes ? eyes[0] : sceneCamera;
+        let secondView: Nullable<Matrix> = null;
+        if (eyes) {
+            secondView = eyes[1].getViewMatrix();
+            // from the view space of the first eye to that of the second, whatever the origin of the positions (floating origin)
+            camera.getViewMatrix().invertToRef(TmpVectors.Matrix[0]);
+            TmpVectors.Matrix[0].multiplyToRef(secondView, this._secondEyeView);
+            this._secondEyeProjection.copyFrom(eyes[1].getProjectionMatrix());
+        }
+
+        // Resort the enabled lights based on distance from camera. Disabled lights are left out of the
+        // light data and the slice ranges, and their rows get a negative range so the light proxy
+        // collapses them and they cover no tile. The proxy still draws one instance per light, so the
+        // draw does not change when a light is enabled or disabled (a recorded WebGPU snapshot replays it).
         const view = camera.getViewMatrix();
+        const activeLights = this._activeLights;
+        activeLights.length = 0;
         for (const light of this._sortedLights) {
+            if (!light.isEnabled()) {
+                continue;
+            }
             const position = light.computeTransformedInformation() ? light.transformedPosition : light.position;
             const viewPosition = Vector3.TransformCoordinatesToRef(position, view, TmpVectors.Vector3[0]);
             light._currentViewDepth = this._scene.useRightHandedSystem ? -viewPosition.z : viewPosition.z;
+            activeLights.push(light);
         }
-        this._sortedLights.sort((a, b) => a._currentViewDepth - b._currentViewDepth);
+        activeLights.sort((a, b) => a._currentViewDepth - b._currentViewDepth);
 
         // DOOM 2016 subdivision scheme, copied from: https://www.aortiz.me/2018/12/21/CG.html
         const logFarNear = Math.log(camera.maxZ / camera.minZ);
@@ -443,8 +514,8 @@ export class ClusteredLightContainer extends Light {
         const buf = this._lightDataBuffer;
         const offset = this._scene.floatingOriginOffset;
 
-        for (let i = 0; i < this._sortedLights.length; i += 1) {
-            const light = this._sortedLights[i];
+        for (let i = 0; i < activeLights.length; i += 1) {
+            const light = activeLights[i];
             const off = i * 20;
             const computed = light.computeTransformedInformation();
             const scaledIntensity = light.getScaledIntensity();
@@ -498,8 +569,15 @@ export class ClusteredLightContainer extends Light {
             }
 
             // Update the depth slices that include this light
-            const firstSlice = this._getSliceIndex(camera, light._currentViewDepth - range);
-            const lastSlice = this._getSliceIndex(camera, light._currentViewDepth + range);
+            let firstSlice = this._getSliceIndex(camera, light._currentViewDepth - range);
+            let lastSlice = this._getSliceIndex(camera, light._currentViewDepth + range);
+            if (secondView) {
+                // and those that include it in the second eye
+                const secondViewPosition = Vector3.TransformCoordinatesToRef(position, secondView, TmpVectors.Vector3[1]);
+                const secondDepth = this._scene.useRightHandedSystem ? -secondViewPosition.z : secondViewPosition.z;
+                firstSlice = Math.min(firstSlice, this._getSliceIndex(camera, secondDepth - range));
+                lastSlice = Math.max(lastSlice, this._getSliceIndex(camera, secondDepth + range));
+            }
             for (let j = firstSlice; j <= lastSlice; j += 1) {
                 if (j < 0 || j >= this._depthSlices) {
                     continue;
@@ -511,6 +589,12 @@ export class ClusteredLightContainer extends Light {
                 // Update max index
                 this._sliceRanges[j * 2 + 1] = i;
             }
+        }
+
+        // Rows of the disabled lights: no color, and a negative range tells the light proxy to skip them
+        buf.fill(0, activeLights.length * 20, this._sortedLights.length * 20);
+        for (let i = activeLights.length; i < this._sortedLights.length; i += 1) {
+            buf[i * 20 + 16] = -1;
         }
 
         const engine = this.getEngine();
@@ -528,7 +612,7 @@ export class ClusteredLightContainer extends Light {
         // as the camera moves. STANDARD snapshot mode and non-snapshot rendering still go through
         // material binding each frame, so transferToEffect already keeps the UBO up to date.
         if (this._lastBoundLightIndex !== null && engine.snapshotRendering && engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST) {
-            this._uniformBuffer.updateFloat2("vSliceData", this._sliceScale, this._sliceBias, this._lastBoundLightIndex);
+            this._uniformBuffer.updateFloat4("vSliceData", this._sliceScale, this._sliceBias, this._viewportOriginX, this._viewportOriginY, this._lastBoundLightIndex);
             this._uniformBuffer.updateFloatArray("vSliceRanges", this._sliceRanges, this._lastBoundLightIndex);
             this._uniformBuffer.update();
         }
@@ -574,7 +658,7 @@ export class ClusteredLightContainer extends Light {
         this._sortedLights.push(<PointLight | SpotLight>light);
 
         this._proxyMesh.isVisible = true;
-        this._proxyMesh.thinInstanceCount = this._sortedLights.length;
+        this._updateProxyInstances();
     }
 
     /**
@@ -589,7 +673,7 @@ export class ClusteredLightContainer extends Light {
         if (sortedIndex !== -1) {
             sortedLights.splice(sortedIndex, 1);
 
-            this._proxyMesh.thinInstanceCount = sortedLights.length;
+            this._updateProxyInstances();
             if (sortedLights.length === 0) {
                 this._proxyMesh.isVisible = false;
             }
@@ -611,7 +695,8 @@ export class ClusteredLightContainer extends Light {
         this._uniformBuffer.addUniform("vLightData", 4);
         this._uniformBuffer.addUniform("vLightDiffuse", 4);
         this._uniformBuffer.addUniform("vLightSpecular", 4);
-        this._uniformBuffer.addUniform("vSliceData", 2);
+        // the slice scale and bias, and the origin of the viewport in fragment coordinates
+        this._uniformBuffer.addUniform("vSliceData", 4);
         // _depthSlices might not be initialized yet
         this._uniformBuffer.addUniform("vSliceRanges", 2, this._depthSlices ?? DefaultDepthSlices);
         this._uniformBuffer.addUniform("shadowsInfo", 3);
@@ -621,10 +706,18 @@ export class ClusteredLightContainer extends Light {
 
     public override transferToEffect(effect: Effect, lightIndex: string): Light {
         const engine = this.getEngine();
-        const hscale = this._horizontalTiles / engine.getRenderWidth();
-        const vscale = this._verticalTiles / engine.getRenderHeight();
-        this._uniformBuffer.updateFloat4("vLightData", hscale, vscale, this._verticalTiles, this._tileMaskBatches, lightIndex);
-        this._uniformBuffer.updateFloat2("vSliceData", this._sliceScale, this._sliceBias, lightIndex);
+        // The tiles cover the viewport the lights are bound for: a fragment finds its tile from its position in the viewport (the eyes of a
+        // stereo rig side by side in a framebuffer each have their own tiles, as they have their own tile mask)
+        const viewport = engine._getViewportInFragmentCoordinates();
+        const hscale = this._horizontalTiles / viewport.width;
+        const vscale = this._verticalTiles / viewport.height;
+        this._viewportOriginX = viewport.x;
+        this._viewportOriginY = viewport.y;
+        // The masks of a tile: WebGL stacks the batches of an eye vertically (and the eyes after each other), WebGPU stores the batches of
+        // each eye after each other for each tile
+        const masks = engine.isWebGPU ? this._tileMaskBatches * this._tileMaskEyes : this._tileMaskBatches;
+        this._uniformBuffer.updateFloat4("vLightData", hscale, vscale, this._verticalTiles, masks, lightIndex);
+        this._uniformBuffer.updateFloat4("vSliceData", this._sliceScale, this._sliceBias, viewport.x, viewport.y, lightIndex);
         this._uniformBuffer.updateFloatArray("vSliceRanges", this._sliceRanges, lightIndex);
         this._lastBoundLightIndex = lightIndex;
         return this;
@@ -654,6 +747,13 @@ export class ClusteredLightContainer extends Light {
         defines["CLUSTLIGHT" + lightIndex] = true;
         defines["CLUSTLIGHT_BATCH"] = this._batchSize;
         defines["CLUSTLIGHT_SLICES"] = this._depthSlices;
+    }
+
+    /**
+     * @internal
+     */
+    public override _getSlotResourceKind(): "area" | "clustered" | null {
+        return "clustered";
     }
 
     /**

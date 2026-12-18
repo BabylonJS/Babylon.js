@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { type ISoundOptions } from "core/Audio/Interfaces/ISoundOptions";

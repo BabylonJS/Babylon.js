@@ -1,9 +1,9 @@
 import { ThinNativeEngine } from "core/Engines/thinNativeEngine";
-import { type NativeRenderTargetWrapper } from "core/Engines/Native/nativeRenderTargetWrapper";
+import { NativeEngine, RegisterNativeEngine } from "core/Engines/nativeEngine.pure";
+import { NativeRenderTargetWrapper } from "core/Engines/Native/nativeRenderTargetWrapper";
 import { NullEngine } from "core/Engines/nullEngine";
 import { RegisterNativeEngineCubeTexture } from "core/Engines/Native/Extensions/nativeEngine.cubeTexture.pure";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
-import "core/Materials/Textures/baseTexture.polynomial";
 import { InternalTextureSource, type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { Constants } from "core/Engines/constants";
 import { EngineStore } from "core/Engines/engineStore";
@@ -23,6 +23,8 @@ import { FrameGraphTextureManager } from "core/FrameGraph/frameGraphTextureManag
 import { HasStencilAspect, IsDepthTexture } from "core/Materials/Textures/textureHelper.functions";
 import { _IblShadowsVoxelRenderer } from "core/Rendering/IBLShadows/iblShadowsVoxelRenderer.pure";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { type Nullable } from "core/types";
+import { type IColor4Like } from "core/Maths/math.like";
 
 type NativeFrameRequester = {
     requestAnimationFrame: (callback: () => void) => number;
@@ -64,6 +66,327 @@ describe("ThinNativeEngine", () => {
         });
     });
 
+    describe("anisotropic filtering", () => {
+        it("clamps the anisotropic level to caps.maxAnisotropy", () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as {
+                _caps: { maxAnisotropy: number };
+                _commandBufferEncoder: object;
+                _updateAnisotropicLevel: (texture: object) => void;
+            };
+            const encoded: number[] = [];
+            vi.stubGlobal("_native", { Engine: {} });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._caps = { maxAnisotropy: 1 };
+            engine._commandBufferEncoder = {
+                startEncodingCommand: () => {},
+                encodeCommandArgAsNativeData: () => {},
+                encodeCommandArgAsUInt32: (value: number) => encoded.push(value),
+                finishEncodingCommand: () => {},
+            };
+            const internalTexture = { _hardwareTexture: { underlyingResource: {} } };
+
+            engine._updateAnisotropicLevel({ anisotropicFilteringLevel: 4, getInternalTexture: () => internalTexture });
+
+            expect(encoded).toEqual([1]);
+        });
+    });
+
+    describe("render state", () => {
+        it("starts with culling disabled and sends the first culling-enabled state", () => {
+            RegisterNativeEngine();
+            const engine = Object.create(NativeEngine.prototype) as {
+                _cachedCulling: boolean;
+                _commandBufferEncoder: object;
+                _initializeNativeEngine: (adaptToDeviceRatio: boolean) => void;
+                setState: (culling: boolean) => void;
+            };
+            vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({} as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
+            vi.stubGlobal("_native", {
+                Engine: class {
+                    public static PROTOCOL_VERSION = -1;
+                    public static COMMAND_SETSTATE = 100;
+                    public setCommandDataStream() {}
+                },
+            });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+                vi.restoreAllMocks();
+            });
+
+            expect(() => engine._initializeNativeEngine(false)).toThrow("Protocol version mismatch");
+            expect(engine._cachedCulling).toBe(false);
+
+            const commands: number[][] = [];
+            engine._commandBufferEncoder = {
+                startEncodingCommand: (command: number) => commands.push([command]),
+                encodeCommandArgAsUInt32: (value: number) => commands[commands.length - 1].push(value),
+                encodeCommandArgAsFloat32: (value: number) => commands[commands.length - 1].push(value),
+                finishEncodingCommand: () => {},
+            };
+
+            engine.setState(true);
+
+            expect(commands).toEqual([[100, 1, 0, 0, 1, 0]]);
+        });
+    });
+
+    describe("clear attachments", () => {
+        // COMMAND_CLEAR2 uint32 arguments: [command, colorEnabled, depthEnabled, stencilEnabled, stencilValue, attachmentMask].
+        const createClearEngine = (engineConstants: object, prototype: object = ThinNativeEngine.prototype) => {
+            const engine = Object.create(prototype) as Pick<ThinNativeEngine, "clear" | "clearAttachments">;
+            const commands: number[][] = [];
+            Object.assign(engine, {
+                _commandBufferEncoder: {
+                    startEncodingCommand: (command: number) => commands.push([command]),
+                    encodeCommandArgAsUInt32: (value: number) => commands[commands.length - 1].push(value),
+                    encodeCommandArgAsFloat32: () => {},
+                    finishEncodingCommand: () => {},
+                },
+            });
+            vi.stubGlobal("_native", { Engine: { COMMAND_CLEAR: 1, COMMAND_CLEAR2: 2, ...engineConstants } });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            const clearMask = (index = commands.length - 1) => commands[index].at(-1);
+            return { engine, commands, clearMask };
+        };
+        const color = { r: 0.25, g: 0, b: 0, a: 1 };
+
+        it("flags only clears issued by clearAttachments with the native operation bit", () => {
+            const { engine, clearMask } = createClearEngine({ CLEAR_ATTACHMENTS_OPERATION: 0x100 });
+
+            engine.clearAttachments(color, [0, -1, 2], true, false);
+            expect(clearMask()).toBe(0x105);
+
+            engine.clear(color, true, false);
+            expect(clearMask()).toBe(0x5);
+        });
+
+        it("disables the color clear for an all-skipped layout while still sending the operation bit", () => {
+            const { engine, commands } = createClearEngine({ CLEAR_ATTACHMENTS_OPERATION: 0x100 });
+
+            engine.clearAttachments(color, [-1, -1], true, true);
+
+            expect(commands).toEqual([[2, 0, 1, 0, 0, 0x100]]);
+        });
+
+        it("applies the operation bit only to the first clear command encoded by an overridden clear", () => {
+            class AuxiliaryClearEngine extends ThinNativeEngine {
+                public override clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue?: number): void {
+                    super.clear(color, backBuffer, depth, stencil, stencilClearValue);
+                    super.clear(color, backBuffer, false);
+                }
+            }
+            const { engine, commands, clearMask } = createClearEngine({ CLEAR_ATTACHMENTS_OPERATION: 0x100 }, AuxiliaryClearEngine.prototype);
+
+            engine.clearAttachments(color, [1], true, false);
+
+            expect(commands.length).toBe(2);
+            expect(clearMask(0)).toBe(0x102);
+            expect(clearMask(1)).toBe(0x2);
+        });
+
+        it("resets the operation bit when the clear throws", () => {
+            const { engine, clearMask } = createClearEngine({ CLEAR_ATTACHMENTS_OPERATION: 0x100 });
+            vi.spyOn(engine, "clear").mockImplementationOnce(() => {
+                throw new Error("clear failed");
+            });
+
+            expect(() => engine.clearAttachments(color, [0], true, false)).toThrow("clear failed");
+            engine.clear(color, true, false);
+            expect(clearMask()).toBe(0x1);
+        });
+
+        it("sends the plain attachment mask when the native engine has no operation bit", () => {
+            const { engine, clearMask } = createClearEngine({});
+
+            engine.clearAttachments(color, [0, 1], true, false);
+            expect(clearMask()).toBe(0x3);
+        });
+    });
+    describe("host information", () => {
+        it.each([
+            { nativeIsMobile: true, initial: false, expected: true },
+            { nativeIsMobile: false, initial: true, expected: false },
+            { nativeIsMobile: undefined, initial: false, expected: false },
+            { nativeIsMobile: undefined, initial: true, expected: true },
+        ])("uses the runtime isMobile ($nativeIsMobile) and otherwise leaves hostInformation.isMobile ($initial) unchanged", ({ nativeIsMobile, initial, expected }) => {
+            RegisterNativeEngine();
+            const engine = Object.create(NativeEngine.prototype) as {
+                hostInformation: { isMobile: boolean };
+                _initializeNativeEngine: (adaptToDeviceRatio: boolean) => void;
+            };
+            engine.hostInformation = { isMobile: initial };
+            vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({} as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
+            // Reading PROTOCOL_VERSION throws a sentinel, so catching it proves initialization reached the protocol check.
+            const protocolCheckReached = new Error("protocol check reached");
+            vi.stubGlobal("_native", {
+                Engine: class {
+                    public static get PROTOCOL_VERSION(): number {
+                        throw protocolCheckReached;
+                    }
+                    public isMobile = nativeIsMobile;
+                    public setCommandDataStream() {}
+                },
+            });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+                vi.restoreAllMocks();
+            });
+
+            let error: unknown;
+            try {
+                engine._initializeNativeEngine(false);
+            } catch (e) {
+                error = e;
+            }
+            expect(error).toBe(protocolCheckReached);
+            expect(engine.hostInformation.isMobile).toBe(expected);
+        });
+    });
+
+    describe("alpha mode", () => {
+        it.each([
+            ["ALPHA_MIN", Constants.ALPHA_MIN, Constants.ALPHA_EQUATION_MIN],
+            ["ALPHA_MAX", Constants.ALPHA_MAX, Constants.ALPHA_EQUATION_MAX],
+        ])("encodes %s as ONEONE_ONEONE with its blend equation and restores ADD afterwards", (_name, mode, equation) => {
+            const engine = Object.create(ThinNativeEngine.prototype) as {
+                _alphaMode: number[];
+                _alphaEquation: number[];
+                _commandBufferEncoder: object;
+                setAlphaMode: (mode: number) => void;
+                setDepthWrite: (enable: boolean) => void;
+            };
+            const commands: number[][] = [];
+            vi.stubGlobal("_native", {
+                Engine: { COMMAND_SETBLENDMODE: 100, COMMAND_SETBLENDEQUATION: 101, ALPHA_ONEONE_ONEONE: 7, ALPHA_COMBINE: 2 },
+            });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaMode = [];
+            engine._alphaEquation = [];
+            engine._commandBufferEncoder = {
+                startEncodingCommand: (command: number) => commands.push([command]),
+                encodeCommandArgAsUInt32: (value: number) => commands[commands.length - 1].push(value),
+                finishEncodingCommand: () => {},
+            };
+            vi.spyOn(engine, "setDepthWrite").mockImplementation(() => {});
+
+            engine.setAlphaMode(mode);
+            engine.setAlphaMode(Constants.ALPHA_COMBINE);
+
+            expect(commands).toEqual([
+                [100, 7],
+                [101, equation],
+                [100, 2],
+                [101, Constants.ALPHA_EQUATION_ADD],
+            ]);
+        });
+
+        it.each([
+            ["ALPHA_MIN", Constants.ALPHA_MIN],
+            ["ALPHA_MAX", Constants.ALPHA_MAX],
+        ])("rejects %s without encoding anything when the runtime lacks blend equations", (_name, mode) => {
+            const engine = Object.create(ThinNativeEngine.prototype) as {
+                _alphaMode: number[];
+                _commandBufferEncoder: object;
+                setAlphaMode: (mode: number) => void;
+            };
+            const startEncodingCommand = vi.fn();
+            vi.stubGlobal("_native", { Engine: { COMMAND_SETBLENDMODE: 100, ALPHA_ONEONE_ONEONE: 7 } });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaMode = [];
+            engine._commandBufferEncoder = { startEncodingCommand };
+
+            expect(() => engine.setAlphaMode(mode)).toThrow(`Unsupported alpha mode: ${mode}`);
+            expect(startEncodingCommand).not.toHaveBeenCalled();
+            expect(engine._alphaMode[0]).toBeUndefined();
+        });
+    });
+
+    describe("alpha to coverage", () => {
+        type TestAlphaToCoverageEngine = {
+            _alphaToCoverage: boolean;
+            _commandBufferEncoder: object;
+            getAlphaToCoverage: () => boolean;
+            setAlphaToCoverage: (enable: boolean) => void;
+        };
+
+        it("encodes only state changes", () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as TestAlphaToCoverageEngine;
+            const commands: number[][] = [];
+            vi.stubGlobal("_native", { Engine: { COMMAND_SETALPHATOCOVERAGE: 102 } });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaToCoverage = false;
+            engine._commandBufferEncoder = {
+                startEncodingCommand: (command: number) => commands.push([command]),
+                encodeCommandArgAsUInt32: (value: number) => commands[commands.length - 1].push(value),
+                finishEncodingCommand: () => {},
+            };
+
+            engine.setAlphaToCoverage(false);
+            engine.setAlphaToCoverage(true);
+            engine.setAlphaToCoverage(true);
+            expect(engine.getAlphaToCoverage()).toBe(true);
+            engine.setAlphaToCoverage(false);
+
+            expect(commands).toEqual([
+                [102, 1],
+                [102, 0],
+            ]);
+            expect(engine.getAlphaToCoverage()).toBe(false);
+        });
+
+        it("tracks the state without encoding when the runtime lacks alpha-to-coverage", () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as TestAlphaToCoverageEngine;
+            const startEncodingCommand = vi.fn();
+            vi.stubGlobal("_native", { Engine: {} });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaToCoverage = false;
+            engine._commandBufferEncoder = { startEncodingCommand };
+
+            engine.setAlphaToCoverage(true);
+
+            expect(engine.getAlphaToCoverage()).toBe(true);
+            expect(startEncodingCommand).not.toHaveBeenCalled();
+        });
+
+        it("initializes the state on the mixed-in NativeEngine", () => {
+            RegisterNativeEngine();
+            const engine = Object.create(NativeEngine.prototype) as TestAlphaToCoverageEngine & { _initializeNativeEngine: (adaptToDeviceRatio: boolean) => void };
+            vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({} as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
+            // A mismatched protocol version stops initialization once the render state is set up.
+            vi.stubGlobal("_native", {
+                Engine: class {
+                    public static PROTOCOL_VERSION = -1;
+                    public static COMMAND_SETALPHATOCOVERAGE = 102;
+                    public setCommandDataStream() {}
+                },
+            });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+                vi.restoreAllMocks();
+            });
+
+            expect(() => engine._initializeNativeEngine(false)).toThrow("Protocol version mismatch");
+
+            const startEncodingCommand = vi.fn();
+            engine._commandBufferEncoder = { startEncodingCommand };
+            expect(engine.getAlphaToCoverage()).toBe(false);
+            engine.setAlphaToCoverage(false);
+            expect(startEncodingCommand).not.toHaveBeenCalled();
+        });
+    });
+
     describe("render loop", () => {
         it("returns the custom animation frame request id", () => {
             const thinNativeEngine = Object.create(ThinNativeEngine.prototype) as TestThinNativeEngine;
@@ -91,6 +414,34 @@ describe("ThinNativeEngine", () => {
     });
 
     describe("command scope", () => {
+        const createEngineWithEncoder = () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as ThinNativeEngine;
+            const commands: number[] = [];
+            const submissions: number[][] = [];
+            vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({
+                writeNativeData: (data: Uint32Array) => commands.push(...data),
+                writeFloat32: (value: number) => commands.push(value),
+            } as unknown as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
+            vi.stubGlobal("_native", {
+                Engine: class {
+                    public static PROTOCOL_VERSION = -1;
+                    public static COMMAND_SETSCISSOR = new Uint32Array([42]);
+                    public setCommandDataStream() {}
+                    public submitCommands() {
+                        submissions.push(commands.splice(0));
+                    }
+                },
+            });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+                vi.restoreAllMocks();
+            });
+
+            const internals = engine as unknown as { _initializeNativeEngine: (adaptToDeviceRatio: boolean) => void };
+            expect(() => internals._initializeNativeEngine(false)).toThrow("Protocol version mismatch");
+            return { engine, submissions };
+        };
+
         const createEngineWithScope = (onSubmit?: () => void) => {
             const engine = Object.create(ThinNativeEngine.prototype) as TestCommandScopeEngine;
             let active = false;
@@ -113,6 +464,130 @@ describe("ThinNativeEngine", () => {
 
             return engine;
         };
+
+        it("submits commands immediately outside a scope and in order when the scope ends", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+
+            engine.enableScissor(1, 2, 3, 4);
+            engine.beginCommandScope();
+            engine.enableScissor(5, 6, 7, 8);
+            engine.disableScissor();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4]]);
+
+            engine.endCommandScope();
+            engine.enableScissor(9, 10, 11, 12);
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 5, 6, 7, 8, 42, 0, 0, 0, 0],
+                [42, 9, 10, 11, 12],
+            ]);
+        });
+
+        it("rejects nested scopes, including scene renders, without ending the active scope", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const render = vi.fn();
+            const scene = { render };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            engine.beginCommandScope();
+            engine.enableScissor(1, 2, 3, 4);
+            expect(() => engine.beginCommandScope()).toThrow("Command scope already active");
+            expect(() => scene.render()).toThrow("Command scope already active");
+            expect(render).not.toHaveBeenCalled();
+            expect(submissions).toEqual([]);
+            engine.endCommandScope();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4]]);
+            expect(() => engine.endCommandScope()).toThrow("Command scope is not active");
+        });
+
+        it("continues to batch scene renders without an explicit scope", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    engine.disableScissor();
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            scene.render();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4, 42, 0, 0, 0, 0]]);
+        });
+
+        it("rejects ending a scene render's scope without submitting early", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    expect(() => engine.endCommandScope()).toThrow("Cannot end a command scope begun by Scene.render");
+                    engine.disableScissor();
+                    expect(submissions).toEqual([]);
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            scene.render();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4, 42, 0, 0, 0, 0]]);
+            expect(() => engine.endCommandScope()).toThrow("Command scope is not active");
+        });
+
+        it("submits encoded commands after a render exception and permits later frames", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const renderError = new Error("render failed");
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    throw renderError;
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            expect(() => scene.render()).toThrow(renderError);
+            engine.beginCommandScope();
+            engine.disableScissor();
+            engine.endCommandScope();
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 0, 0, 0, 0],
+            ]);
+        });
+
+        it("allows scene-less callers to close a scope after an exception", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const renderError = new Error("render failed");
+
+            expect(() => {
+                engine.beginCommandScope();
+                try {
+                    engine.enableScissor(1, 2, 3, 4);
+                    throw renderError;
+                } finally {
+                    engine.endCommandScope();
+                }
+            }).toThrow(renderError);
+
+            engine.beginCommandScope();
+            engine.disableScissor();
+            engine.endCommandScope();
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 0, 0, 0, 0],
+            ]);
+        });
+
+        it("closes the scope even if native submission throws", () => {
+            const { engine } = createEngineWithEncoder();
+            const native = (engine as unknown as { _engine: { submitCommands: () => void } })._engine;
+            const submitError = new Error("submit failed");
+            vi.spyOn(native, "submitCommands").mockImplementationOnce(() => {
+                throw submitError;
+            });
+
+            engine.beginCommandScope();
+            expect(() => engine.endCommandScope()).toThrow(submitError);
+            expect(() => engine.beginCommandScope()).not.toThrow();
+            expect(() => engine.endCommandScope()).not.toThrow();
+        });
 
         it("closes the command scope when the scene render throws, so later frames still work", () => {
             const engine = createEngineWithScope();
@@ -408,6 +883,113 @@ describe("ThinNativeEngine", () => {
             expect(cube.isReady()).toBe(true);
         });
 
+        const createEnvData = (includeIrradiance = false) => {
+            // smallest .env: magic bytes, JSON manifest, null terminator, one byte per face of a 1x1 cube
+            const manifest = JSON.stringify({
+                version: 2,
+                width: 1,
+                imageType: "image/png",
+                irradiance: includeIrradiance
+                    ? {
+                          x: [1, 2, 3],
+                          y: [4, 5, 6],
+                          z: [7, 8, 9],
+                          xx: [10, 11, 12],
+                          yy: [13, 14, 15],
+                          zz: [16, 17, 18],
+                          yz: [19, 20, 21],
+                          zx: [22, 23, 24],
+                          xy: [25, 26, 27],
+                      }
+                    : undefined,
+                specular: { mipmaps: [0, 1, 2, 3, 4, 5].map((position) => ({ position, length: 1 })) },
+            });
+            const magic = [0x86, 0x16, 0x87, 0x96, 0xf6, 0xd6, 0x96, 0x36];
+            return new Uint8Array([...magic, ...Array.from(manifest, (c) => c.charCodeAt(0)), 0, 1, 2, 3, 4, 5, 6]).buffer;
+        };
+
+        it("exposes supplied ENV irradiance through the public texture", async () => {
+            const engine = createCubeEngine(1);
+            Object.assign(engine, { updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, {
+                loadCubeTextureWithMips: vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess()),
+            });
+
+            const cube = new CubeTexture("environment", engine, { forcedExtension: ".env", buffer: new Uint8Array(createEnvData(true)) });
+            await flushAsync();
+
+            const polynomial = cube.sphericalPolynomial;
+            const components = ["x", "y", "z", "xx", "yy", "zz", "yz", "zx", "xy"] as const;
+            expect(cube.isReady()).toBe(true);
+            expect(polynomial).toBe(cube.getInternalTexture()?._sphericalPolynomial);
+            expect(components.flatMap((component) => polynomial?.[component].asArray())).toEqual(Array.from({ length: 27 }, (_, index) => index + 1));
+        });
+
+        it.each(["environment.env?v=1.2", "environment.ENV?v=1.2"])("loads the ENV of %s from that URL, not from face files", async (url) => {
+            const engine = createCubeEngine(1);
+            const loadFile = vi.fn((_url: string, onSuccess: (data: ArrayBuffer) => void) => onSuccess(createEnvData()));
+            const loadCubeTextureWithMips = vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess());
+            Object.assign(engine, { _loadFile: loadFile, updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, { loadCubeTextureWithMips });
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(loadFile).toHaveBeenCalledTimes(1);
+            expect(loadFile.mock.calls[0][0]).toBe(url);
+            expect(engine._loadFileAsync).not.toHaveBeenCalled();
+            expect(loadCubeTextureWithMips).toHaveBeenCalledTimes(1);
+            expect(loadCubeTextureWithMips.mock.calls[0][1]).toHaveLength(1);
+            expect(cube.gammaSpace).toBe(false);
+            expect(cube.isReady()).toBe(true);
+        });
+
+        it("loads environment.env?fallback=preview.basis as a linear RGBD ENV", async () => {
+            const engine = createCubeEngine(1);
+            const url = "environment.env?fallback=preview.basis";
+            const loadFile = vi.fn((_url: string, onSuccess: (data: ArrayBuffer) => void) => onSuccess(createEnvData()));
+            const loadCubeTextureWithMips = vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess());
+            Object.assign(engine, { _loadFile: loadFile, updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, { loadCubeTextureWithMips });
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(loadFile).toHaveBeenCalledTimes(1);
+            expect(loadFile.mock.calls[0][0]).toBe(url);
+            expect(loadCubeTextureWithMips).toHaveBeenCalledTimes(1);
+            expect(cube.isReady()).toBe(true);
+            expect(cube.isRGBD).toBe(true);
+            expect(cube.gammaSpace).toBe(false);
+        });
+
+        it("loads the DDS of environment.dds?v=1.2 from that URL, not from face files", async () => {
+            const engine = createCubeEngine();
+            const url = "environment.dds?v=1.2";
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(engine._loadFileAsync).toHaveBeenCalledTimes(1);
+            expect(engine._loadFileAsync).toHaveBeenCalledWith(url, undefined, true);
+            expect(engine._engine.loadCubeTexture.mock.calls[0][1]).toHaveLength(1);
+            expect(cube.isReady()).toBe(true);
+        });
+
+        it("keeps six faces for a pathname that only starts like .env (sky.environment?v=1.2)", async () => {
+            const engine = createCubeEngine();
+            const url = "sky.environment?v=1.2";
+            const cube = new CubeTexture(url, engine);
+
+            await flushAsync();
+
+            expect(engine._loadFileAsync).toHaveBeenCalledTimes(6);
+            expect(engine._loadFileAsync).toHaveBeenNthCalledWith(1, `${url}_px.jpg`, undefined, true);
+            expect(engine._engine.loadCubeTexture.mock.calls[0][1]).toHaveLength(6);
+            expect(cube.gammaSpace).toBe(true);
+            expect(cube.isReady()).toBe(true);
+        });
+
         it("preserves explicit six-face loading for a KTX root", async () => {
             const engine = createCubeEngine();
             const files = ["px.ktx", "py.ktx", "pz.ktx", "nx.ktx", "ny.ktx", "nz.ktx"];
@@ -638,7 +1220,7 @@ describe("ThinNativeEngine", () => {
             multi: boolean;
         };
 
-        const createEngine = (options: { multiFrameBuffer?: boolean; multisampledMipmaps?: boolean } = {}) => {
+        const createEngine = (options: { multiFrameBuffer?: boolean; multisampledMipmaps?: boolean; shareGeneratedDepth?: boolean } = {}) => {
             let nextFramebufferId = 0;
             let nextTextureId = 0;
             const created: FakeFramebuffer[] = [];
@@ -650,6 +1232,7 @@ describe("ThinNativeEngine", () => {
                 initializeTexture: vi.fn(),
                 loadRawTexture: vi.fn(),
                 loadRawTexture3D: vi.fn(),
+                loadRawTexture2DArray: vi.fn(),
                 updateTextureData: vi.fn(),
                 deleteTexture: vi.fn(),
                 getTextureWidth: () => 64,
@@ -679,6 +1262,16 @@ describe("ThinNativeEngine", () => {
                         return framebuffer;
                     }
                 );
+            }
+            if (options.shareGeneratedDepth) {
+                const sharedDepthOwners = new Set<FakeFramebuffer>();
+                nativeEngine.shareFrameBufferDepthStencil = vi.fn((framebuffer: FakeFramebuffer, _texture: unknown) => {
+                    if (!(framebuffer.depth || framebuffer.stencil) || framebuffer.explicitDepth || sharedDepthOwners.has(framebuffer)) {
+                        return false;
+                    }
+                    sharedDepthOwners.add(framebuffer);
+                    return true;
+                });
             }
             let currentCommand: unknown[] = [];
             const engine = Object.assign(Object.create(ThinNativeEngine.prototype), {
@@ -729,6 +1322,22 @@ describe("ThinNativeEngine", () => {
         };
 
         const resourceOf = (texture: InternalTexture) => texture._hardwareTexture!.underlyingResource;
+        const rebuildGraphicsResources = (engine: ThinNativeEngine) => {
+            Object.assign(engine as any, {
+                wipeCaches: vi.fn(),
+                _rebuildEffects: vi.fn(),
+                _rebuildComputeEffects: vi.fn(),
+                _rebuildBuffers: vi.fn(),
+                _rebuildInternalTextures: vi.fn(),
+                _rebuildTextures: vi.fn(),
+                _rebuildRenderTargetWrappers: () => {
+                    for (const wrapper of [...engine._renderTargetWrapperCache]) {
+                        wrapper._rebuild();
+                    }
+                },
+            });
+            (engine as any)._rebuildGraphicsResources();
+        };
         const flushAsync = async () => {
             for (let i = 0; i < 5; i++) {
                 await Promise.resolve();
@@ -744,6 +1353,285 @@ describe("ThinNativeEngine", () => {
             expect(nativeEngine.createFrameBuffer).toHaveBeenCalledTimes(1);
             expect((rtWrapper._framebuffer as unknown as FakeFramebuffer).colors).toEqual([resourceOf(rtWrapper.textures![0])]);
             expect(warn).toHaveBeenCalledWith(expect.stringContaining("createMultiFrameBuffer is not supported"), 1);
+        });
+
+        it.each([false, true])("forwards MRT mip generation policy (%s) when creating and changing samples", (generateMipMaps) => {
+            const { engine, nativeEngine } = createEngine({ multisampledMipmaps: true });
+            const rtWrapper = engine.createMultipleRenderTarget(
+                { width: 64, height: 64 },
+                { textureCount: 2, createMipMaps: true, generateMipMaps, generateDepthBuffer: false }
+            ) as NativeRenderTargetWrapper;
+
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([generateMipMaps, generateMipMaps]);
+            expect(nativeEngine.initializeTexture.mock.calls.every((call: unknown[]) => call[3] === true)).toBe(true);
+
+            engine.updateMultipleRenderTargetTextureSampleCount(rtWrapper, 4);
+
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([generateMipMaps, generateMipMaps]);
+            expect(nativeEngine.initializeTexture.mock.calls.every((call: unknown[]) => call[3] === true)).toBe(true);
+        });
+
+        it.each([false, true])("forwards the first attachment's mip policy (%s) in the legacy fallback", (generateMipMaps) => {
+            const { engine, nativeEngine } = createEngine({ multiFrameBuffer: false });
+            vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            const rtWrapper = engine.createMultipleRenderTarget({ width: 64, height: 64 }, { textureCount: 2, createMipMaps: true, generateMipMaps, generateDepthBuffer: false });
+
+            expect(nativeEngine.createFrameBuffer.mock.lastCall).toEqual([resourceOf(rtWrapper.textures![0]), 64, 64, false, false, 1, undefined, undefined, generateMipMaps]);
+        });
+
+        it("preserves each replacement attachment's mip policy in a regular MRT", () => {
+            const { engine, nativeEngine } = createEngine();
+            const rtWrapper = engine.createMultipleRenderTarget(
+                { width: 64, height: 64 },
+                { textureCount: 2, createMipMaps: true, generateMipMaps: false }
+            ) as NativeRenderTargetWrapper;
+            const replacement = engine._createInternalTexture({ width: 64, height: 64 }, { generateMipMaps: true });
+
+            rtWrapper.setTexture(replacement, 1, false);
+
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([false, true]);
+            rtWrapper.createDepthStencilTexture();
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([false, true]);
+        });
+
+        it.each([1, 2])("includes mip policy in the shared frame graph cache for %s color attachments", (textureCount) => {
+            const { engine, nativeEngine, bound } = createEngine();
+            const textures = Array.from({ length: textureCount }, () => engine._createInternalTexture({ width: 64, height: 64 }, { createMipMaps: true, generateMipMaps: false }));
+            const createTarget = () => {
+                const target = engine.createMultipleRenderTarget(
+                    { width: 64, height: 64 },
+                    { textureCount, dontCreateTextures: true, generateDepthBuffer: false }
+                ) as NativeRenderTargetWrapper;
+                textures.forEach((texture, index) => target.setTexture(texture, index, false));
+                return target;
+            };
+            const mipFlags = () => (textureCount === 1 ? [nativeEngine.createFrameBuffer.mock.lastCall![8]] : nativeEngine.createMultiFrameBuffer.mock.lastCall![8]);
+
+            engine.bindFramebuffer(createTarget());
+            const first = bound();
+            expect(mipFlags()).toEqual(new Array(textureCount).fill(false));
+            textures[textureCount - 1].generateMipMaps = true;
+
+            engine.bindFramebuffer(createTarget());
+
+            const updated = bound();
+            expect(updated).not.toBe(first);
+            expect(mipFlags()).toEqual(textures.map((texture) => texture.generateMipMaps));
+            engine.bindFramebuffer(createTarget());
+            expect(bound()).toBe(updated);
+        });
+
+        it.each([1, 2])("revalidates retained frame graph mip policies without reacquiring unchanged framebuffers (%s colors)", (textureCount) => {
+            const { engine, nativeEngine, bound } = createEngine();
+            const target = engine.createMultipleRenderTarget(
+                { width: 64, height: 64 },
+                { textureCount, dontCreateTextures: true, generateDepthBuffer: false }
+            ) as NativeRenderTargetWrapper;
+            for (let i = 0; i < textureCount; i++) {
+                target.setTexture(engine._createInternalTexture({ width: 64, height: 64 }, { createMipMaps: true, generateMipMaps: true }), i, false);
+            }
+            const references = () => (engine as any)._frameGraphFramebufferRefCount.get(bound()).count;
+
+            engine.bindFramebuffer(target);
+            const first = bound();
+            engine.bindFramebuffer(target);
+            expect(bound()).toBe(first);
+            expect(references()).toBe(1);
+
+            target.textures![textureCount - 1].generateMipMaps = false;
+            engine.bindFramebuffer(target);
+            const updated = bound();
+            expect(updated).not.toBe(first);
+            expect(textureCount === 1 ? [nativeEngine.createFrameBuffer.mock.lastCall![8]] : nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual(
+                target.textures!.map((texture) => texture.generateMipMaps)
+            );
+            engine.bindFramebuffer(target);
+            expect(bound()).toBe(updated);
+            expect(references()).toBe(1);
+        });
+
+        it.each([1, 2])("keeps retained frame graph wrappers sharing after mip policy changes (%s colors)", (textureCount) => {
+            const { engine, created, commands, bound } = createEngine();
+            const references = Reflect.get(engine, "_frameGraphFramebufferRefCount") as Map<FakeFramebuffer, { count: number }>;
+            const textures = Array.from({ length: textureCount }, () => engine._createInternalTexture({ width: 64, height: 64 }, { createMipMaps: true, generateMipMaps: false }));
+            const hardwareTexture = textures[0]._hardwareTexture!;
+            const createTarget = () => {
+                const target = engine.createMultipleRenderTarget(
+                    { width: 64, height: 64 },
+                    { textureCount, dontCreateTextures: true, generateDepthBuffer: false }
+                ) as NativeRenderTargetWrapper;
+                textures.forEach((texture, index) => {
+                    texture.incrementReferences();
+                    target.setTexture(texture, index, false);
+                });
+                return target;
+            };
+            const firstTarget = createTarget();
+            const secondTarget = createTarget();
+
+            engine.bindFramebuffer(firstTarget);
+            const previous = bound();
+            engine.bindFramebuffer(secondTarget);
+            expect(bound()).toBe(previous);
+            expect(references.get(previous)?.count).toBe(2);
+
+            textures[textureCount - 1].generateMipMaps = true;
+            engine.bindFramebuffer(firstTarget);
+            const replacement = bound();
+            expect(replacement).not.toBe(previous);
+            expect(references.get(previous)?.count).toBe(1);
+            expect(references.get(replacement)?.count).toBe(1);
+
+            engine.bindFramebuffer(secondTarget);
+
+            expect(bound()).toBe(replacement);
+            expect(created).toHaveLength(2);
+            expect(references.get(replacement)?.count).toBe(2);
+            expect(references.has(previous)).toBe(false);
+            const deletes = (framebuffer: FakeFramebuffer) => commands.filter((command) => command[0] === "COMMAND_DELETEFRAMEBUFFER" && command[1] === framebuffer);
+            expect(deletes(previous)).toHaveLength(1);
+
+            firstTarget.dispose();
+            expect(references.get(replacement)?.count).toBe(1);
+            expect(deletes(replacement)).toHaveLength(0);
+            engine.bindFramebuffer(secondTarget);
+            expect(bound()).toBe(replacement);
+            expect(references.get(replacement)?.count).toBe(1);
+
+            secondTarget.dispose();
+            expect(references.has(replacement)).toBe(false);
+            expect(deletes(replacement)).toHaveLength(1);
+            expect(Reflect.get(hardwareTexture, "_frameGraphFramebuffer")).toBeNull();
+            textures.forEach((texture) => texture.dispose());
+        });
+
+        it("encodes explicit mip generation for allocation-only textures without enabling automatic generation", () => {
+            const { engine, commands } = createEngine();
+            const texture = engine._createInternalTexture({ width: 64, height: 64 }, { createMipMaps: true, generateMipMaps: false });
+            const context = Object.assign(Object.create(FrameGraphRenderContext.prototype), {
+                _engine: engine,
+                _currentRenderTarget: { renderTargetWrapper: { textures: [texture] } },
+            }) as FrameGraphRenderContext;
+
+            context.generateMipMaps();
+
+            expect(commands).toContainEqual(["COMMAND_GENERATEMIPMAPS", resourceOf(texture)]);
+            expect(texture.generateMipMaps).toBe(false);
+        });
+
+        it("queues texture deletes in the command stream behind earlier commands", () => {
+            const { engine, nativeEngine, commands } = createEngine();
+            const native = [{ id: "native-0" }, { id: "native-1" }];
+            nativeEngine.createTexture = vi.fn().mockReturnValueOnce(native[0]).mockReturnValueOnce(native[1]);
+            const hardwareTexture = ThinNativeEngine.prototype._createHardwareTexture.call(engine);
+            const wrapped = ThinNativeEngine.prototype._createHardwareTexture.call(engine);
+            commands.push(["DRAW"]);
+
+            hardwareTexture.release();
+            (engine as any)._deleteTexture(wrapped);
+
+            expect(commands).toEqual([["DRAW"], ["COMMAND_DELETETEXTURE", native[0]], ["COMMAND_DELETETEXTURE", native[1]]]);
+            expect(nativeEngine.deleteTexture).not.toHaveBeenCalled();
+            expect(hardwareTexture.underlyingResource).toBeNull();
+        });
+
+        it("deletes textures immediately when the runtime lacks the delete command", () => {
+            vi.stubGlobal("_native", { Engine: new Proxy({}, { get: (_target, name) => (name === "COMMAND_DELETETEXTURE" ? undefined : String(name)) }) });
+            const { engine, nativeEngine, commands } = createEngine();
+            const native = { id: "native" };
+            nativeEngine.createTexture = vi.fn(() => native);
+
+            ThinNativeEngine.prototype._createHardwareTexture.call(engine).release();
+
+            expect(nativeEngine.deleteTexture).toHaveBeenCalledWith(native);
+            expect(commands).toEqual([]);
+        });
+
+        it("reports the legacy resolve fallback when explicit generation is unavailable", () => {
+            vi.stubGlobal("_native", { Engine: {} });
+            const { engine } = createEngine();
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            const texture = engine._createInternalTexture({ width: 64, height: 64 }, { createMipMaps: true, generateMipMaps: false });
+
+            engine.generateMipmaps(texture);
+
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining("relying on legacy framebuffer resolve"), 1);
+        });
+
+        it.each([1, 2])("keeps legacy frame graph mip resolves when explicit generation is unavailable (%s colors)", (textureCount) => {
+            vi.stubGlobal("_native", { Engine: new Proxy({}, { get: (_target, name) => (name === "COMMAND_GENERATEMIPMAPS" ? undefined : String(name)) }) });
+            const { engine, nativeEngine, bound } = createEngine();
+            const target = engine.createMultipleRenderTarget(
+                { width: 64, height: 64 },
+                { textureCount, dontCreateTextures: true, generateDepthBuffer: false }
+            ) as NativeRenderTargetWrapper;
+            for (let i = 0; i < textureCount; i++) {
+                target.setTexture(engine._createInternalTexture({ width: 64, height: 64 }, { createMipMaps: i === 0, generateMipMaps: false }), i, false);
+            }
+
+            engine.bindFramebuffer(target);
+
+            expect(textureCount === 1 ? [nativeEngine.createFrameBuffer.mock.lastCall![8]] : nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual(
+                Array.from({ length: textureCount }, (_value, index) => index === 0)
+            );
+            expect(target.textures!.every((texture) => !texture.generateMipMaps)).toBe(true);
+            const first = bound();
+            engine.bindFramebuffer(target);
+            expect(bound()).toBe(first);
+        });
+
+        it("rejects explicit generation without allocated mip storage", () => {
+            const { engine } = createEngine();
+            const texture = engine._createInternalTexture({ width: 64, height: 64 }, {});
+            expect(() => engine.generateMipmaps(texture)).toThrow("with mip storage");
+        });
+
+        it.each([Constants.TEXTURE_2D, Constants.TEXTURE_2D_ARRAY, Constants.TEXTURE_CUBE_MAP])(
+            "preserves authored color mips when adding sampleable depth to target type %s",
+            (targetType) => {
+                const { engine, nativeEngine } = createEngine();
+                const options = { createMipMaps: true, generateMipMaps: false, generateDepthBuffer: false };
+                const target =
+                    targetType === Constants.TEXTURE_CUBE_MAP
+                        ? engine.createRenderTargetCubeTexture(64, options)
+                        : engine.createRenderTargetTexture({ width: 64, height: 64, layers: targetType === Constants.TEXTURE_2D_ARRAY ? 3 : 0 }, options);
+
+                target.createDepthStencilTexture();
+
+                expect(nativeEngine.createMultiFrameBuffer).toHaveBeenCalled();
+                for (const call of nativeEngine.createMultiFrameBuffer.mock.calls) {
+                    expect(call[8]).toEqual([false]);
+                }
+            }
+        );
+
+        it("recreates a layered MRT when an attachment's mip generation policy changes", () => {
+            const { engine, nativeEngine, bound } = createEngine();
+            const rtWrapper = engine.createMultipleRenderTarget(
+                { width: 64, height: 64 },
+                {
+                    textureCount: 2,
+                    createMipMaps: true,
+                    generateMipMaps: false,
+                    targetTypes: [Constants.TEXTURE_CUBE_MAP, Constants.TEXTURE_2D_ARRAY],
+                    layerCounts: [0, 3],
+                    faceIndex: [2, 0],
+                    layerIndex: [0, 1],
+                }
+            ) as NativeRenderTargetWrapper;
+
+            engine.bindFramebuffer(rtWrapper);
+            const first = bound();
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([false, false]);
+            rtWrapper.textures![1].generateMipMaps = true;
+
+            engine.bindFramebuffer(rtWrapper);
+
+            expect(bound()).not.toBe(first);
+            expect(bound().layers).toEqual([2, 1]);
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([false, true]);
+            engine.bindFramebuffer(rtWrapper);
+            expect(nativeEngine.createMultiFrameBuffer).toHaveBeenCalledTimes(2);
         });
 
         it("keeps a depth buffer for an MRT that requests a depth texture", () => {
@@ -766,6 +1654,13 @@ describe("ThinNativeEngine", () => {
                 engine._createInternalTexture({ width: 64, height: 64 }, { generateMipMaps: true, samples: 4 });
                 expect(nativeEngine.initializeTexture.mock.lastCall![3]).toBe(supported);
             }
+        });
+
+        // Mesh blending tags its geometry with an 8-bit unsigned integer attachment.
+        it("allocates a RED_INTEGER unsigned byte render target as R8U", () => {
+            const { engine, nativeEngine } = createEngine();
+            engine._createInternalTexture({ width: 64, height: 64 }, { format: Constants.TEXTUREFORMAT_RED_INTEGER, type: Constants.TEXTURETYPE_UNSIGNED_BYTE });
+            expect(nativeEngine.initializeTexture.mock.lastCall![4]).toBe("TEXTURE_FORMAT_R8U");
         });
 
         it("rebuilds the shared frame graph framebuffer when a non-primary attachment changes", () => {
@@ -890,6 +1785,24 @@ describe("ThinNativeEngine", () => {
             unsupportedDepth.samples = 1;
             expect(() => legacyVolume.setDepthStencilTexture(unsupportedDepth, false)).toThrow("require createMultiFrameBuffer support");
             expect(legacyVolume._depthStencilTexture).toBeNull();
+        });
+
+        it.each([false, true])("preserves volume mip generation policy (%s) with and without explicit depth after sample changes", (generateMipMaps) => {
+            const { engine, nativeEngine } = createEngine({ multisampledMipmaps: true });
+            const target = engine.createRenderTargetTexture(
+                { width: 64, height: 64, depth: 4 },
+                { createMipMaps: true, generateMipMaps, generateDepthBuffer: false }
+            ) as NativeRenderTargetWrapper;
+            engine.bindFramebuffer(target, undefined, undefined, undefined, true, 0, 2);
+            expect(nativeEngine.createFrameBuffer.mock.lastCall![8]).toBe(generateMipMaps);
+
+            target.createDepthStencilTexture();
+            engine.bindFramebuffer(target, undefined, undefined, undefined, true, 0, 2);
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([generateMipMaps]);
+
+            engine.updateRenderTargetTextureSampleCount(target, 4);
+            engine.bindFramebuffer(target, undefined, undefined, undefined, true, 0, 2);
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([generateMipMaps]);
         });
 
         it("invalidates cached volume slices when depth is created or recreated on the volume", () => {
@@ -1217,6 +2130,300 @@ describe("ThinNativeEngine", () => {
             expect(bound().explicitDepth).toBe(resourceOf(sharedDepth));
         });
 
+        it.each([false, true])("shares an auto-generated depth buffer with its contents when the runtime supports it (stencil: %s)", (generateStencilBuffer) => {
+            const { engine, bound, created, released, nativeEngine } = createEngine({ shareGeneratedDepth: true });
+            const source = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateStencilBuffer }) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper;
+            const sourceFramebuffer = source._framebuffer;
+            engine.bindFramebuffer(source);
+            engine.unBindFramebuffer(source);
+            const createdCount = created.length;
+
+            source.shareDepth(destination);
+
+            const sharedDepth = source._depthStencilTexture!;
+            expect(nativeEngine.shareFrameBufferDepthStencil).toHaveBeenCalledWith(sourceFramebuffer, resourceOf(sharedDepth));
+            expect(sharedDepth.format).toBe(generateStencilBuffer ? Constants.TEXTUREFORMAT_DEPTH24_STENCIL8 : Constants.TEXTUREFORMAT_DEPTH32_FLOAT);
+            expect(source._depthStencilTextureWithStencil).toBe(generateStencilBuffer);
+            expect(destination._depthStencilTexture).toBe(sharedDepth);
+            // The source keeps its framebuffer (and the depth contents rendered into it); only the destination is rebuilt.
+            expect(source._framebuffer).toBe(sourceFramebuffer);
+            expect(released).not.toContain(sourceFramebuffer);
+            expect(created.slice(createdCount).every((framebuffer) => framebuffer.explicitDepth === resourceOf(sharedDepth))).toBe(true);
+            engine.bindFramebuffer(destination);
+            expect(bound().explicitDepth).toBe(resourceOf(sharedDepth));
+        });
+
+        it.each([
+            ["cube", (engine: ThinNativeEngine) => engine.createRenderTargetCubeTexture(64, {})],
+            ["2D array", (engine: ThinNativeEngine) => engine.createRenderTargetTexture({ width: 64, height: 64, layers: 3 }, {})],
+            ["3D", (engine: ThinNativeEngine) => engine.createRenderTargetTexture({ width: 64, height: 64, depth: 3 }, {})],
+            [
+                "layered MRT",
+                (engine: ThinNativeEngine) =>
+                    engine.createMultipleRenderTarget({ width: 64, height: 64 }, { textureCount: 1, targetTypes: [Constants.TEXTURE_2D_ARRAY], layerCounts: [3], layerIndex: [1] }),
+            ],
+        ])("shares one generated depth allocation across a %s target", (_name, createSource) => {
+            const { engine, bound, nativeEngine } = createEngine({ shareGeneratedDepth: true });
+            const source = createSource(engine) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper;
+            if (source.is3D) {
+                engine.bindFramebuffer(source, undefined, undefined, undefined, undefined, 0, 0);
+            } else if (source._usesLayeredFramebuffer) {
+                engine.bindFramebuffer(source);
+            }
+            const sourceFramebuffer = source._framebuffer ?? source._layerFramebuffers?.values().next().value;
+
+            source.shareDepth(destination);
+
+            const sharedDepth = source._depthStencilTexture!;
+            expect(sourceFramebuffer).toBeTruthy();
+            expect(nativeEngine.shareFrameBufferDepthStencil).toHaveBeenCalledWith(sourceFramebuffer, resourceOf(sharedDepth));
+            expect(destination._depthStencilTexture).toBe(sharedDepth);
+            engine.bindFramebuffer(destination);
+            expect(bound().explicitDepth).toBe(resourceOf(sharedDepth));
+        });
+
+        it.each([
+            ["3D", (engine: ThinNativeEngine) => engine.createRenderTargetTexture({ width: 64, height: 64, depth: 3 }, {})],
+            [
+                "layered MRT",
+                (engine: ThinNativeEngine) =>
+                    engine.createMultipleRenderTarget({ width: 64, height: 64 }, { textureCount: 1, targetTypes: [Constants.TEXTURE_2D_ARRAY], layerCounts: [3], layerIndex: [1] }),
+            ],
+        ])("applies a generated depth share after a lazy %s framebuffer is first bound", (_name, createSource) => {
+            const { engine, bound, nativeEngine } = createEngine({ shareGeneratedDepth: true });
+            const warn = vi.spyOn(Logger, "Warn");
+            const source = createSource(engine) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper;
+
+            source.shareDepth(destination);
+
+            expect(nativeEngine.shareFrameBufferDepthStencil).not.toHaveBeenCalled();
+            expect(destination._depthStencilTexture).toBeNull();
+
+            if (source.is3D) {
+                engine.bindFramebuffer(source, undefined, undefined, undefined, undefined, 0, 0);
+            } else {
+                engine.bindFramebuffer(source);
+            }
+
+            const sharedDepth = source._depthStencilTexture!;
+            expect(nativeEngine.shareFrameBufferDepthStencil).toHaveBeenCalledTimes(1);
+            expect(destination._depthStencilTexture).toBe(sharedDepth);
+            expect(warn).not.toHaveBeenCalled();
+            engine.bindFramebuffer(destination);
+            expect(bound().explicitDepth).toBe(resourceOf(sharedDepth));
+        });
+
+        it.each([
+            ["3D", (engine: ThinNativeEngine) => engine.createRenderTargetTexture({ width: 64, height: 64, depth: 3 }, {})],
+            [
+                "layered MRT",
+                (engine: ThinNativeEngine) =>
+                    engine.createMultipleRenderTarget({ width: 64, height: 64 }, { textureCount: 1, targetTypes: [Constants.TEXTURE_2D_ARRAY], layerCounts: [3], layerIndex: [1] }),
+            ],
+            [
+                "flat frame graph MRT",
+                (engine: ThinNativeEngine) => {
+                    const source = engine.createMultipleRenderTarget({ width: 64, height: 64 }, { textureCount: 1, dontCreateTextures: true }) as NativeRenderTargetWrapper;
+                    source.setTexture(engine._createInternalTexture({ width: 64, height: 64 }, {}), 0, false);
+                    return source;
+                },
+            ],
+        ])("applies a generated depth share when the destination binds before its lazy %s source", (_name, createSource) => {
+            const { engine, bound, nativeEngine } = createEngine({ shareGeneratedDepth: true });
+            const source = createSource(engine) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper;
+
+            source.shareDepth(destination);
+            engine.bindFramebuffer(destination);
+
+            const sharedDepth = source._depthStencilTexture!;
+            expect(nativeEngine.shareFrameBufferDepthStencil).toHaveBeenCalledTimes(1);
+            expect(destination._depthStencilTexture).toBe(sharedDepth);
+            expect(bound().colors).toEqual([resourceOf(destination.texture!)]);
+            expect(bound().explicitDepth).toBe(resourceOf(sharedDepth));
+
+            if (source.is3D) {
+                engine.bindFramebuffer(source, undefined, undefined, undefined, undefined, 0, 0);
+            } else {
+                engine.bindFramebuffer(source);
+            }
+            expect(nativeEngine.shareFrameBufferDepthStencil).toHaveBeenCalledTimes(1);
+            expect(destination._depthStencilTexture).toBe(sharedDepth);
+        });
+
+        it("cancels a deferred generated depth share when the destination is disposed", () => {
+            const { engine, nativeEngine } = createEngine({ shareGeneratedDepth: true });
+            const source = engine.createRenderTargetTexture({ width: 64, height: 64, depth: 3 }, {}) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper;
+
+            source.shareDepth(destination);
+            destination.dispose();
+            engine.bindFramebuffer(source, undefined, undefined, undefined, undefined, 0, 0);
+
+            expect(nativeEngine.shareFrameBufferDepthStencil).not.toHaveBeenCalled();
+            expect(source._depthStencilTexture).toBeNull();
+            expect(destination._depthStencilTexture).toBeNull();
+            expect(destination._framebuffer).toBeNull();
+            expect(destination._framebufferDepthStencil).toBeNull();
+        });
+
+        it("cancels a deferred generated depth share when the destination creates explicit depth", () => {
+            const { engine, nativeEngine } = createEngine({ shareGeneratedDepth: true });
+            const source = engine.createRenderTargetTexture({ width: 64, height: 64, depth: 3 }, {}) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper;
+
+            source.shareDepth(destination);
+            const explicitDepth = destination.createDepthStencilTexture(0, false, false, 1);
+            engine.bindFramebuffer(source, undefined, undefined, undefined, undefined, 0, 0);
+
+            expect(nativeEngine.shareFrameBufferDepthStencil).not.toHaveBeenCalled();
+            expect(source._depthStencilTexture).toBeNull();
+            expect(destination._depthStencilTexture).toBe(explicitDepth);
+        });
+
+        it("retries failed and unprocessed deferred generated depth shares", () => {
+            const { engine, nativeEngine } = createEngine({ shareGeneratedDepth: true });
+            const source = engine.createRenderTargetTexture({ width: 64, height: 64, depth: 3 }, { samples: 1 }) as NativeRenderTargetWrapper;
+            const correctedDestination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false, samples: 1 }) as NativeRenderTargetWrapper;
+            const compatibleDestination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false, samples: 1 }) as NativeRenderTargetWrapper;
+
+            source.shareDepth(correctedDestination);
+            source.shareDepth(compatibleDestination);
+            engine.updateRenderTargetTextureSampleCount(correctedDestination, 4);
+
+            expect(() => engine.bindFramebuffer(source, undefined, undefined, undefined, undefined, 0, 0)).toThrow("must use the render target's sample count");
+            expect(nativeEngine.shareFrameBufferDepthStencil).not.toHaveBeenCalled();
+            expect(correctedDestination._depthStencilTexture).toBeNull();
+            expect(compatibleDestination._depthStencilTexture).toBeNull();
+
+            engine.updateRenderTargetTextureSampleCount(correctedDestination, 1);
+            engine.bindFramebuffer(source, undefined, undefined, undefined, undefined, 0, 0);
+
+            const sharedDepth = source._depthStencilTexture!;
+            expect(nativeEngine.shareFrameBufferDepthStencil).toHaveBeenCalledTimes(1);
+            expect(correctedDestination._depthStencilTexture).toBe(sharedDepth);
+            expect(compatibleDestination._depthStencilTexture).toBe(sharedDepth);
+        });
+
+        it("does not validate generated depth samples when the runtime lacks sharing support", () => {
+            const previousWarningState = (NativeRenderTargetWrapper as any)._HasWarnedAboutGeneratedDepthSharing;
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            const { engine } = createEngine();
+            const source = engine.createRenderTargetTexture({ width: 64, height: 64 }, { samples: 1 }) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false, samples: 4 }) as NativeRenderTargetWrapper;
+
+            try {
+                expect(() => source.shareDepth(destination)).not.toThrow();
+                expect(source._depthStencilTexture).toBeNull();
+                expect(destination._depthStencilTexture).toBeNull();
+                expect(warn).toHaveBeenCalledWith(expect.stringContaining("Continuing with separate depth buffers"));
+            } finally {
+                (NativeRenderTargetWrapper as any)._HasWarnedAboutGeneratedDepthSharing = previousWarningState;
+                warn.mockRestore();
+            }
+        });
+
+        it("keeps separate generated depth buffers and warns once when sharing is unsupported", () => {
+            const warn = vi.spyOn(Logger, "Warn");
+
+            for (const apiPresent of [false, true]) {
+                const { engine, nativeEngine, created, released } = createEngine({ shareGeneratedDepth: apiPresent });
+                if (apiPresent) {
+                    nativeEngine.shareFrameBufferDepthStencil.mockReturnValue(false);
+                }
+                const source = engine.createRenderTargetTexture({ width: 64, height: 64 }, {}) as NativeRenderTargetWrapper;
+                const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, {}) as NativeRenderTargetWrapper;
+                const sourceFramebuffer = source._framebuffer;
+                const destinationFramebuffer = destination._framebuffer;
+                const createdCount = created.length;
+                const releasedCount = released.length;
+
+                expect(() => source.shareDepth(destination)).not.toThrow();
+                source.shareDepth(destination);
+
+                expect(source._depthStencilTexture).toBeNull();
+                expect(destination._depthStencilTexture).toBeNull();
+                expect(source._framebuffer).toBe(sourceFramebuffer);
+                expect(destination._framebuffer).toBe(destinationFramebuffer);
+                expect(created).toHaveLength(createdCount);
+                expect(released).toHaveLength(releasedCount);
+            }
+
+            expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Continuing with separate depth buffers"));
+            warn.mockRestore();
+        });
+
+        it("restores generated depth sharing after native resources are rebuilt without requiring a generated-depth framebuffer", () => {
+            const { engine, nativeEngine, bound } = createEngine({ shareGeneratedDepth: true });
+            const source = engine.createRenderTargetTexture({ width: 64, height: 64, depth: 3 }, {}) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64, depth: 3 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper;
+            engine.bindFramebuffer(source, undefined, undefined, undefined, undefined, 0, 0);
+            source.shareDepth(destination);
+            const previousDepth = resourceOf(source._depthStencilTexture!);
+
+            rebuildGraphicsResources(engine);
+
+            const sharedDepth = source._depthStencilTexture!;
+            expect(resourceOf(sharedDepth)).not.toBe(previousDepth);
+            expect(destination._depthStencilTexture).toBe(sharedDepth);
+            expect(nativeEngine.shareFrameBufferDepthStencil).toHaveBeenCalledTimes(1);
+            engine.bindFramebuffer(destination, undefined, undefined, undefined, undefined, undefined, 2);
+            expect(bound().explicitDepth).toBe(resourceOf(sharedDepth));
+        });
+
+        it("restores a 2D array generated depth share as one depth layer", () => {
+            const { engine, bound } = createEngine({ shareGeneratedDepth: true });
+            const source = engine.createRenderTargetTexture({ width: 64, height: 64, layers: 3 }, {}) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper;
+            source.shareDepth(destination);
+
+            rebuildGraphicsResources(engine);
+
+            const sharedDepth = source._depthStencilTexture!;
+            expect(sharedDepth.is2DArray).toBe(false);
+            expect(sharedDepth.depth).toBe(0);
+            expect(destination._depthStencilTexture).toBe(sharedDepth);
+
+            engine.bindFramebuffer(source, undefined, undefined, undefined, undefined, undefined, 2);
+            expect(bound().explicitDepth).toBe(resourceOf(sharedDepth));
+            engine.bindFramebuffer(destination);
+            expect(bound().explicitDepth).toBe(resourceOf(sharedDepth));
+        });
+
+        it("restores generated depth sharing through a surviving destination after the original source is disposed", () => {
+            const { engine, bound } = createEngine({ shareGeneratedDepth: true });
+            const source = engine.createRenderTargetTexture({ width: 64, height: 64 }, {}) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper;
+            source.shareDepth(destination);
+            source.dispose();
+
+            rebuildGraphicsResources(engine);
+
+            const sharedDepth = destination._depthStencilTexture!;
+            expect(sharedDepth).toBeTruthy();
+            expect(destination._generatedDepthShareSource).toBe(destination);
+            engine.bindFramebuffer(destination);
+            expect(bound().explicitDepth).toBe(resourceOf(sharedDepth));
+        });
+
+        it("rejects sharing an auto-generated depth buffer with a mismatched sample count before wrapping it", () => {
+            const { engine, created } = createEngine({ shareGeneratedDepth: true });
+            const source = engine.createRenderTargetTexture({ width: 64, height: 64 }, { samples: 1 }) as NativeRenderTargetWrapper;
+            const destination = engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false, samples: 4 }) as NativeRenderTargetWrapper;
+            const sourceFramebuffer = source._framebuffer;
+            const createdCount = created.length;
+
+            expect(() => source.shareDepth(destination)).toThrow("must use the render target's sample count");
+
+            expect(source._depthStencilTexture).toBeFalsy();
+            expect(source._framebuffer).toBe(sourceFramebuffer);
+            expect(destination._depthStencilTexture).toBeFalsy();
+            expect(created).toHaveLength(createdCount);
+        });
+
         it("releases cached per-mip framebuffers when the texture is recreated for a new sample count", () => {
             const { engine, released, bound } = createEngine();
             const rtWrapper = engine.createRenderTargetCubeTexture(64, { generateMipMaps: true }) as NativeRenderTargetWrapper;
@@ -1253,6 +2460,7 @@ describe("ThinNativeEngine", () => {
                 { textureCount: 1, createMipMaps: true, generateMipMaps: false }
             ) as NativeRenderTargetWrapper;
             const texture = rtWrapper.textures![0];
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([false]);
             nativeEngine.initializeTexture.mockClear();
 
             (rtWrapper as any)._rebuild();
@@ -1261,6 +2469,31 @@ describe("ThinNativeEngine", () => {
             expect(texture.generateMipMaps).toBe(false);
             expect(engine._hasMipStorage(texture)).toBe(true);
             expect(nativeEngine.initializeTexture.mock.lastCall![3]).toBe(true);
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([false]);
+        });
+
+        it.each([
+            [false, true],
+            [true, false],
+        ])("preserves mixed MRT generation policies [%s, %s] during context rebuilding", (first, second) => {
+            const { engine, nativeEngine } = createEngine();
+            const target = engine.createMultipleRenderTarget(
+                { width: 64, height: 64 },
+                { textureCount: 2, createMipMaps: true, generateMipMaps: first }
+            ) as NativeRenderTargetWrapper;
+            const textures = target.textures!.slice();
+            textures[1].generateMipMaps = second;
+
+            (target as any)._rebuild();
+
+            expect(target.textures).toEqual(textures);
+            expect(target.textures!.map((texture) => texture.generateMipMaps)).toEqual([first, second]);
+            expect(target.textures!.every((texture) => engine._hasMipStorage(texture))).toBe(true);
+            expect(nativeEngine.createMultiFrameBuffer.mock.lastCall![8]).toEqual([first, second]);
+            for (const texture of target.textures!) {
+                const allocations = nativeEngine.initializeTexture.mock.calls.filter((call: unknown[]) => call[0] === resourceOf(texture));
+                expect(allocations.at(-1)![3]).toBe(true);
+            }
         });
 
         it("rebuilds a multisampled render target with matching color and explicit depth samples", () => {
@@ -1299,7 +2532,11 @@ describe("ThinNativeEngine", () => {
 
             (rtWrapper as any)._rebuild();
 
-            const allocations = nativeEngine.initializeTexture.mock.calls.map((call: unknown[]) => ({ resource: call[0], srgb: call[6], samples: call[7] }));
+            const allocations: { resource: unknown; srgb: unknown; samples: unknown }[] = nativeEngine.initializeTexture.mock.calls.map((call: unknown[]) => ({
+                resource: call[0],
+                srgb: call[6],
+                samples: call[7],
+            }));
             expect(allocations.map(({ srgb, samples }) => [srgb, samples])).toEqual([
                 [false, 4],
                 [true, 4],
@@ -1329,6 +2566,18 @@ describe("ThinNativeEngine", () => {
             nativeEngine.createFrameBuffer.mockClear();
             (rtWrapper as any)._rebuild();
             expect(nativeEngine.createFrameBuffer.mock.calls.map((call: unknown[]) => call[8])).toEqual(new Array(6).fill(false));
+        });
+
+        it("only filters depth textures that use a comparison function", () => {
+            const { engine } = createEngine();
+            const createDepth = (comparisonFunction: number) =>
+                (engine.createRenderTargetTexture({ width: 64, height: 64 }, { generateDepthBuffer: false }) as NativeRenderTargetWrapper).createDepthStencilTexture(
+                    comparisonFunction,
+                    true
+                );
+
+            expect(createDepth(0).samplingMode).toBe(Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            expect(createDepth(Constants.LEQUAL).samplingMode).toBe(Constants.TEXTURE_BILINEAR_SAMPLINGMODE);
         });
 
         it("records native depth formats and routes frame graph copies through the depth path", () => {
@@ -1484,6 +2733,242 @@ describe("ThinNativeEngine", () => {
 
             expect(nativeEngine.loadRawTexture3D.mock.calls.map((call: unknown[]) => call[7])).toEqual([true, true]);
             expect(internalTexture.invertY).toBe(true);
+        });
+
+        it("updates raw 2D arrays natively, including individual mip levels", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(null, 4, 4, 2, Constants.TEXTUREFORMAT_RGBA, true, false, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+            const base = new Uint8Array(4 * 4 * 4 * 2);
+            engine.updateRawTexture2DArray(texture, base, Constants.TEXTUREFORMAT_RGBA, true);
+
+            const baseCall = nativeEngine.loadRawTexture2DArray.mock.lastCall!;
+            expect([baseCall[1], baseCall[2], baseCall[3], baseCall[4], baseCall[6], baseCall[7]]).toEqual([base, 4, 4, 2, true, true]);
+            expect(texture._bufferView).toBe(base);
+
+            const mip1 = new Uint8Array(2 * 2 * 4 * 2).map((_, i) => i);
+            engine.updateRawTexture2DArray(texture, mip1, Constants.TEXTUREFORMAT_RGBA, true, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+
+            const layerCalls = nativeEngine.updateTextureData.mock.calls;
+            expect(layerCalls.map((call: unknown[]) => call.slice(2))).toEqual([
+                [0, 0, 2, 2, 0, 1, true, false],
+                [0, 0, 2, 2, 1, 1, true, false],
+            ]);
+            expect(Array.from(layerCalls[1][1] as Uint8Array)).toEqual(Array.from(mip1.subarray(16)));
+            expect(Array.from(texture._bufferViewArray![1] as Uint8Array)).toEqual(Array.from(mip1));
+            expect(texture._bufferView).toBe(base);
+
+            // Rebuilds replay the cached mips with the base descriptor, unaffected by later edits to the caller's buffer.
+            mip1.fill(0);
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            nativeEngine.updateTextureData.mockClear();
+            texture._rebuild();
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![1]).toBe(base);
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![7]).toBe(true);
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => call[8])).toEqual([true, true]);
+            expect(Array.from(nativeEngine.updateTextureData.mock.calls[1][1] as Uint8Array)).toEqual(Array.from({ length: 16 }, (_, i) => i + 16));
+
+            // A regenerating base upload replaces the cached mips, so rebuilds must not replay them.
+            const newBase = new Uint8Array(base.length);
+            engine.updateRawTexture2DArray(texture, newBase, Constants.TEXTUREFORMAT_RGBA, false);
+            expect(texture._bufferViewArray).toBeNull();
+            expect(texture._bufferView).toBe(newBase);
+        });
+
+        it("keeps creation state of raw 2D arrays for mip updates and rebuilds", () => {
+            const { engine } = createEngine();
+            const data = new Uint8Array(4 * 4 * 4 * 2);
+            const texture = engine.createRawTexture2DArray(data, 4, 4, 2, Constants.TEXTUREFORMAT_RGBA, true, true, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+
+            expect(texture.invertY).toBe(true);
+            expect(texture._bufferView).toBe(data);
+        });
+
+        it("regenerates layer mips for image uploads even while generateMipMaps is toggled off", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(null, 4, 4, 3, Constants.TEXTUREFORMAT_RGBA, true, false, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+            const pixels = new Uint8Array(4 * 4 * 4);
+
+            texture.generateMipMaps = false;
+            engine.updateTextureArrayLayerFromImageSource(texture, { data: pixels, width: 4, height: 4 } as any, 2, true);
+
+            expect(nativeEngine.updateTextureData.mock.lastCall!.slice(1)).toEqual([pixels, 0, 0, 4, 4, 2, 0, true, true]);
+            expect(() => engine.updateTextureArrayLayerFromImageSource(texture, { data: pixels, width: 2, height: 2 } as any, 0)).toThrow(/does not match/);
+            expect(() => engine.updateTextureArrayLayerFromImageSource(texture, { width: 4, height: 4 } as any, 0)).toThrow(/createImageBitmap/);
+        });
+
+        it("validates raw 2D array mip updates before keeping rebuild state", () => {
+            const { engine, nativeEngine } = createEngine();
+            const data = new Uint8Array(4 * 4 * 4 * 2);
+            const texture = engine.createRawTexture2DArray(data, 4, 4, 2, Constants.TEXTUREFORMAT_RGBA, true, false, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+            const mip1 = new Uint8Array(2 * 2 * 4 * 2);
+            const update = (bytes: ArrayBufferView, mipLevel: number, invertY = false, type: number = Constants.TEXTURETYPE_UNSIGNED_BYTE) =>
+                engine.updateRawTexture2DArray(texture, bytes, Constants.TEXTUREFORMAT_RGBA, invertY, null, type, mipLevel);
+
+            expect(() => update(mip1, -1)).toThrow(/invalid mip level/);
+            expect(() => update(mip1, 1.5)).toThrow(/invalid mip level/);
+            expect(() => update(mip1, 3)).toThrow(/out of range/);
+            expect(() => update(mip1.subarray(1), 1)).toThrow(/do not hold/);
+            expect(() => update(mip1, 1, true)).toThrow(/same invertY/);
+            expect(() => update(new Float32Array(mip1.length), 1, false, Constants.TEXTURETYPE_FLOAT)).toThrow(/format or type/);
+
+            // A runtime without updateTextureData rejects the update without recording it for rebuilds.
+            const updateTextureData = nativeEngine.updateTextureData;
+            nativeEngine.updateTextureData = undefined;
+            expect(() => update(mip1, 1)).toThrow(/updateTextureData/);
+            nativeEngine.updateTextureData = updateTextureData;
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
+            expect(texture._bufferViewArray).toBeNull();
+            expect(texture.invertY).toBe(false);
+
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            texture._rebuild();
+            expect(nativeEngine.loadRawTexture2DArray).toHaveBeenCalledTimes(1);
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![1]).toBe(data);
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
+
+            const noMips = engine.createRawTexture2DArray(data, 4, 4, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            expect(() => engine.updateRawTexture2DArray(noMips, mip1, Constants.TEXTUREFORMAT_RGBA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1)).toThrow(/out of range/);
+        });
+
+        it("restores image-populated raw 2D array layers after a device reset", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(null, 2, 2, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            const pixels = new Uint8Array(2 * 2 * 4).map((_, i) => i + 1);
+            const bitmap: any = { data: pixels, width: 2, height: 2 };
+
+            engine.updateTextureArrayLayerFromImageSource(texture, bitmap, 1, true);
+            // Closing the bitmap releases its pixels.
+            pixels.fill(0);
+            bitmap.data = undefined;
+
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            texture._rebuild();
+            const rebuiltBase = nativeEngine.loadRawTexture2DArray.mock.lastCall![1] as Uint8Array;
+            // Layer 0 was never written; layer 1 is stored bottom row first to match the invertY upload.
+            expect(Array.from(rebuiltBase)).toEqual([...new Array(16).fill(0), 9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8]);
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![7]).toBe(false);
+
+            // Replacing a layer of a byte-backed array keeps the other layers and leaves the caller's data alone.
+            const data = new Uint8Array(2 * 2 * 4 * 2).fill(7);
+            const byteBacked = engine.createRawTexture2DArray(data, 2, 2, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            // RGB bitmaps are widened like the native upload does.
+            engine.updateTextureArrayLayerFromImageSource(byteBacked, { data: new Uint8Array(2 * 2 * 3).fill(3), width: 2, height: 2 } as any, 0);
+            expect(Array.from(data)).toEqual(new Array(32).fill(7));
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            byteBacked._rebuild();
+            expect(Array.from(nativeEngine.loadRawTexture2DArray.mock.lastCall![1] as Uint8Array)).toEqual([...new Array(4).fill([3, 3, 3, 255]).flat(), ...new Array(16).fill(7)]);
+        });
+
+        it("keeps regenerated layer mips when replaying cached raw 2D array mips", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(
+                new Uint8Array(4 * 4 * 4 * 2),
+                4,
+                4,
+                2,
+                Constants.TEXTUREFORMAT_RGBA,
+                true,
+                false,
+                Constants.TEXTURE_TRILINEAR_SAMPLINGMODE
+            );
+            const mip1 = new Uint8Array(2 * 2 * 4 * 2);
+            engine.updateRawTexture2DArray(texture, mip1, Constants.TEXTUREFORMAT_RGBA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+            // The layer upload regenerates layer 1's mips after the explicit mip 1 upload.
+            engine.updateTextureArrayLayerFromImageSource(texture, { data: new Uint8Array(4 * 4 * 4), width: 4, height: 4 } as any, 1);
+
+            nativeEngine.updateTextureData.mockClear();
+            texture._rebuild();
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => [call[6], call[7]])).toEqual([[0, 1]]);
+
+            // A newer explicit mip upload covers every layer again.
+            engine.updateRawTexture2DArray(texture, mip1, Constants.TEXTUREFORMAT_RGBA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+            nativeEngine.updateTextureData.mockClear();
+            texture._rebuild();
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => [call[6], call[7]])).toEqual([
+                [0, 1],
+                [1, 1],
+            ]);
+        });
+
+        it("rejects undersized raw 2D array mips and keeps the previous mip for rebuilds", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(
+                new Uint8Array(4 * 4 * 4 * 2),
+                4,
+                4,
+                2,
+                Constants.TEXTUREFORMAT_RGBA,
+                true,
+                false,
+                Constants.TEXTURE_TRILINEAR_SAMPLINGMODE
+            );
+            const update = (bytes: ArrayBufferView) =>
+                engine.updateRawTexture2DArray(texture, bytes, Constants.TEXTUREFORMAT_RGBA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+            update(new Uint8Array(2 * 2 * 4 * 2).fill(5));
+            const snapshot = texture._bufferViewArray![1];
+
+            // Same-size updates reuse the engine-owned snapshot with the latest bytes.
+            const mip1 = new Uint8Array(2 * 2 * 4 * 2).map((_, i) => i);
+            update(mip1);
+            expect(texture._bufferViewArray![1]).toBe(snapshot);
+
+            // Two bytes split evenly across two layers, but neither holds a 2x2 RGBA8 mip.
+            nativeEngine.updateTextureData.mockClear();
+            expect(() => update(new Uint8Array(2))).toThrow(/do not hold/);
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
+
+            // Rebuilding right after the rejection replays the last successful mip for both layers.
+            texture._rebuild();
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => Array.from(call[1] as Uint8Array))).toEqual([
+                Array.from(mip1.subarray(0, 16)),
+                Array.from(mip1.subarray(16)),
+            ]);
+
+            // A null base update reinitializes the array, so nothing earlier is replayed.
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            engine.updateRawTexture2DArray(texture, null, Constants.TEXTUREFORMAT_RGBA, false);
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![1]).toBeNull();
+            expect(texture._bufferView).toBeNull();
+            expect(texture._bufferViewArray).toBeNull();
+        });
+
+        it("restores layers and authored mips of non-RGBA8 raw 2D arrays after a device reset", () => {
+            const { engine, nativeEngine } = createEngine();
+            const base = new Uint8Array(2 * 2 * 4 * 2).fill(7);
+            const texture = engine.createRawTexture2DArray(base, 2, 2, 2, Constants.TEXTUREFORMAT_BGRA, true, false, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+            const mip1 = new Uint8Array(4 * 2).map((_, i) => i + 1);
+            engine.updateRawTexture2DArray(texture, mip1, Constants.TEXTUREFORMAT_BGRA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+            engine.updateTextureArrayLayerFromImageSource(texture, { data: new Uint8Array(2 * 2 * 4).fill(9), width: 2, height: 2 } as any, 1);
+
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            nativeEngine.updateTextureData.mockClear();
+            texture._rebuild();
+            expect(Array.from(nativeEngine.loadRawTexture2DArray.mock.lastCall![1] as Uint8Array)).toEqual([...new Array(16).fill(7), ...new Array(16).fill(9)]);
+            // Layer 1's regenerated mip is kept; layer 0 gets its authored mip back.
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => [Array.from(call[1] as Uint8Array), call[6], call[7]])).toEqual([[[1, 2, 3, 4], 0, 1]]);
+
+            // RGB float arrays are stored as RGBA32F, so retained RGB layers are widened with an alpha of 1.
+            const rgbFloat = engine.createRawTexture2DArray(
+                null,
+                1,
+                1,
+                2,
+                Constants.TEXTUREFORMAT_RGB,
+                false,
+                false,
+                Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+                null,
+                Constants.TEXTURETYPE_FLOAT
+            );
+            engine.updateTextureArrayLayerFromImageSource(rgbFloat, { data: new Float32Array([0.25, 0.5, 0.75]), width: 1, height: 1 } as any, 1);
+            rgbFloat._rebuild();
+            const rebuilt = nativeEngine.loadRawTexture2DArray.mock.lastCall![1] as Uint8Array;
+            expect(Array.from(new Float32Array(rebuilt.buffer, rebuilt.byteOffset, rebuilt.byteLength / 4))).toEqual([0, 0, 0, 0, 0.25, 0.5, 0.75, 1]);
+
+            // Layers a rebuild could not reproduce are rejected before anything is written.
+            nativeEngine.updateTextureData.mockClear();
+            expect(() => engine.updateTextureArrayLayerFromImageSource(texture, { data: new Uint8Array(2 * 2 * 3), width: 2, height: 2 } as any, 0)).toThrow(/cannot be stored/);
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
         });
 
         it("rebuilds raw volume and cube textures from their latest data", () => {
@@ -1727,6 +3212,137 @@ describe("ThinNativeEngine", () => {
             expect(nativeEngine.updateTextureData).toHaveBeenCalledWith(resourceOf(texture), mip, 0, 0, 2, 2, 0, 1, texture.invertY, false);
         });
 
+        it("allocates an empty raw texture through an ordered upload, then uses sub-texture updates", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture(null, 4, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            const full = new Uint8Array(4 * 2 * 4);
+            const row = new Uint8Array(4 * 4);
+
+            engine.updateTextureData(texture, full, 0, 0, 4, 2);
+            engine.updateTextureData(texture, row, 0, 1, 4, 1);
+            engine.updateTextureData(texture, full, 0, 0, 4, 2);
+
+            expect(nativeEngine.loadRawTexture.mock.calls.map((call: unknown[]) => [call[1], call[2], call[3]])).toEqual([[full, 4, 2]]);
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => [call[1], call[3], call[5]])).toEqual([
+                [row, 1, 1],
+                [full, 0, 2],
+            ]);
+        });
+
+        it("keeps a subrectangle visible after a complete update once draw encoding has started", () => {
+            const { engine, nativeEngine } = createEngine();
+            const width = 4;
+            const height = 2;
+            const pixels = new Uint8Array(width * height * 4);
+            const commandOrderedUpdates: Array<() => void> = [];
+            const viewOrderedUploads: Array<() => void> = [];
+            let drawEncodingStarted = false;
+            const applyRect = (data: ArrayBufferView, xOffset: number, yOffset: number, updateWidth: number, updateHeight: number) => {
+                const source = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+                for (let row = 0; row < updateHeight; row++) {
+                    const sourceOffset = row * updateWidth * 4;
+                    const destinationOffset = ((yOffset + row) * width + xOffset) * 4;
+                    pixels.set(source.subarray(sourceOffset, sourceOffset + updateWidth * 4), destinationOffset);
+                }
+            };
+            nativeEngine.loadRawTexture.mockImplementation((_resource: unknown, data: ArrayBufferView) => {
+                const upload = () => applyRect(data, 0, 0, width, height);
+                if (drawEncodingStarted) {
+                    viewOrderedUploads.push(upload);
+                } else {
+                    upload();
+                }
+            });
+            nativeEngine.updateTextureData.mockImplementation(
+                (_resource: unknown, data: ArrayBufferView, xOffset: number, yOffset: number, updateWidth: number, updateHeight: number) => {
+                    commandOrderedUpdates.push(() => applyRect(data, xOffset, yOffset, updateWidth, updateHeight));
+                }
+            );
+
+            const initial = new Uint8Array(width * height * 4);
+            const texture = engine.createRawTexture(initial, 4, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            const red = new Uint8Array(width * height * 4);
+            const green = new Uint8Array(2 * 1 * 4);
+            for (let offset = 0; offset < red.length; offset += 4) {
+                red.set([255, 0, 0, 255], offset);
+            }
+            for (let offset = 0; offset < green.length; offset += 4) {
+                green.set([0, 255, 0, 255], offset);
+            }
+
+            drawEncodingStarted = true;
+            engine.updateTextureData(texture, red, 0, 0, width, height);
+            engine.updateTextureData(texture, green, 1, 0, 2, 1);
+
+            commandOrderedUpdates.forEach((update) => update());
+            viewOrderedUploads.forEach((upload) => upload());
+
+            expect(Array.from({ length: width * height }, (_, index) => Array.from(pixels.subarray(index * 4, index * 4 + 4)))).toEqual([
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 255, 0, 255],
+                [255, 0, 0, 255],
+                [255, 0, 0, 255],
+                [255, 0, 0, 255],
+                [255, 0, 0, 255],
+                [255, 0, 0, 255],
+            ]);
+        });
+
+        it("keeps complete updates on non-raw and mip-chain textures on the sub-texture path", () => {
+            const { engine, nativeEngine } = createEngine();
+            const nonRaw = engine._createInternalTexture({ width: 4, height: 2 }, {}, true, InternalTextureSource.Url);
+            const mipChain = engine.createRawTexture(new Uint8Array(4 * 2 * 4), 4, 2, Constants.TEXTUREFORMAT_RGBA, true, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            const authoredMipChain = engine.createRawTexture(new Uint8Array(4 * 2 * 4), 4, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            (engine as any)._setHasMipStorage(authoredMipChain, true);
+            const full = new Uint8Array(4 * 2 * 4);
+            nativeEngine.loadRawTexture.mockClear();
+            nativeEngine.updateTextureData.mockClear();
+
+            engine.updateTextureData(nonRaw, full, 0, 0, 4, 2);
+            engine.updateTextureData(mipChain, full, 0, 0, 4, 2);
+            engine.updateTextureData(authoredMipChain, full, 0, 0, 4, 2);
+
+            expect(nativeEngine.loadRawTexture).not.toHaveBeenCalled();
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => call[0])).toEqual([resourceOf(nonRaw), resourceOf(mipChain), resourceOf(authoredMipChain)]);
+        });
+
+        it("honors generateMipMaps on an ordered complete raw upload", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture(null, 4, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            const full = new Uint8Array(4 * 2 * 4);
+
+            engine.updateTextureData(texture, full, 0, 0, 4, 2, 0, 0, true);
+
+            expect(nativeEngine.loadRawTexture.mock.lastCall![5]).toBe(true);
+            expect(engine._hasMipStorage(texture)).toBe(true);
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
+        });
+
+        it("keeps complete updates working after an empty raw texture rebuild", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture(null, 4, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            const full = new Uint8Array(4 * 2 * 4);
+
+            engine.updateTextureData(texture, full, 0, 0, 4, 2);
+            texture._rebuild();
+            engine.updateTextureData(texture, full, 0, 0, 4, 2);
+
+            expect(nativeEngine.loadRawTexture).toHaveBeenCalledTimes(2);
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
+        });
+
+        it("supports complete updates when the native runtime has no updateTextureData", () => {
+            const { engine, nativeEngine } = createEngine();
+            delete nativeEngine.updateTextureData;
+            const texture = engine.createRawTexture(null, 4, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            const full = new Uint8Array(4 * 2 * 4);
+
+            expect(() => engine.updateTextureData(texture, full, 0, 0, 4, 2)).not.toThrow();
+            expect(() => engine.updateTextureData(texture, new Uint8Array(4 * 4), 0, 1, 4, 1)).toThrow("updateTextureData not implemented.");
+            expect(nativeEngine.loadRawTexture).toHaveBeenCalledOnce();
+        });
+
         const mockKtx2MipChain = () => {
             const useFallbackTexture = EngineStore.UseFallbackTexture;
             EngineStore.UseFallbackTexture = false;
@@ -1765,6 +3381,31 @@ describe("ThinNativeEngine", () => {
                 [2, 2, 0, 1],
                 [1, 1, 0, 2],
             ]);
+            expect(texture.isReady).toBe(true);
+        });
+
+        it.each(["texture.ktx2?v=2", "texture.ktx2?v=1.2", "getTexture.php?file=texture.ktx2"])("loads %s with the KTX loader", async (url) => {
+            const { engine, nativeEngine } = createEngine();
+            const ktx2Data = mockKtx2MipChain();
+
+            const texture = engine.createTexture(url, false, false, null, undefined, null, null, ktx2Data);
+            await flushAsync();
+
+            expect(AbstractEngine.GetCompatibleTextureLoader).toHaveBeenCalledWith(".ktx2", undefined);
+            expect(nativeEngine.loadRawTexture).toHaveBeenCalledOnce();
+            expect(texture.isReady).toBe(true);
+        });
+
+        it("keeps the KTX loader picked by the mime type when the path ends in another loader extension", async () => {
+            const { engine, nativeEngine } = createEngine();
+            const ktx2Data = mockKtx2MipChain();
+
+            const texture = engine.createTexture("lighting.ies?format=ktx2&v=1.2", false, false, null, undefined, null, null, ktx2Data, null, null, null, "image/ktx2");
+            await flushAsync();
+
+            // the .ies loader is not used for KTX2 bytes
+            expect(AbstractEngine.GetCompatibleTextureLoader).toHaveBeenCalledWith(".2", "image/ktx2");
+            expect(nativeEngine.loadRawTexture).toHaveBeenCalledOnce();
             expect(texture.isReady).toBe(true);
         });
 
@@ -1895,6 +3536,8 @@ describe("ThinNativeEngine", () => {
                 Constants.TEXTURETYPE_UNSIGNED_BYTE,
                 true,
                 () => faces,
+                null,
+                null,
                 null
             );
             await flushAsync();
@@ -1917,6 +3560,73 @@ describe("ThinNativeEngine", () => {
 
             expect(setViewport.mock.calls[0][0]).toBe(setViewport.mock.calls[1][0]);
             expect(setViewport.mock.calls[0][0]).toEqual({ x: 0, y: 0, width: 1, height: 1 });
+        });
+    });
+    // The native side sets the viewport from fractions of the bound framebuffer (COMMAND_SETVIEWPORT), and gives the shaders their fragment
+    // coordinates from the bottom of the whole framebuffer, as WebGL does (render target transform). What is indexed by the position of a
+    // fragment relative to the viewport (the tiles of clustered lights, which cover the viewport of the camera) reads the viewport in fragment
+    // coordinates: with two cameras side by side, each has its own origin and size, not the whole framebuffer.
+    describe("viewport in fragment coordinates", () => {
+        beforeEach(() => {
+            vi.stubGlobal("_native", { Engine: new Proxy({}, { get: (_target, name) => String(name) }) });
+        });
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+            vi.unstubAllGlobals();
+        });
+
+        const createEngine = () => {
+            const commands: unknown[][] = [];
+            let currentCommand: unknown[] = [];
+            const engine = Object.assign(Object.create(ThinNativeEngine.prototype), {
+                _engine: { getRenderWidth: () => 800, getRenderHeight: () => 600 },
+                _currentRenderTarget: null,
+                // the fields an engine initializes when constructed
+                _viewportCached: { x: 0, y: 0, z: 0, w: 0 },
+                _fragmentViewport: { x: 0, y: 0, width: 0, height: 0 },
+                _commandBufferEncoder: {
+                    startEncodingCommand: (command: unknown) => {
+                        currentCommand = [command];
+                    },
+                    encodeCommandArgAsFloat32: (arg: unknown) => currentCommand.push(arg),
+                    finishEncodingCommand: () => commands.push(currentCommand),
+                },
+            }) as ThinNativeEngine;
+            return { engine, commands };
+        };
+
+        it("is the whole framebuffer until a viewport is set", () => {
+            const { engine } = createEngine();
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 0, y: 0, width: 800, height: 600 });
+        });
+
+        it.each([
+            ["the left half", { x: 0, y: 0, width: 0.5, height: 1 }, { x: 0, y: 0, width: 400, height: 600 }],
+            ["the right half", { x: 0.5, y: 0, width: 0.5, height: 1 }, { x: 400, y: 0, width: 400, height: 600 }],
+            ["the top half (from the bottom, as WebGL)", { x: 0, y: 0.5, width: 1, height: 0.5 }, { x: 0, y: 300, width: 800, height: 300 }],
+            ["the whole framebuffer", { x: 0, y: 0, width: 1, height: 1 }, { x: 0, y: 0, width: 800, height: 600 }],
+        ])("is the viewport in pixels of the canvas for %s, and still sends the fractions to the native side", (_name, viewport, expected) => {
+            const { engine, commands } = createEngine();
+
+            engine.setViewport(viewport);
+
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual(expected);
+            expect(commands).toEqual([["COMMAND_SETVIEWPORT", viewport.x, viewport.y, viewport.width, viewport.height]]);
+        });
+
+        it("is in pixels of the bound render target, and follows the viewports of the cameras rendered one after the other", () => {
+            const { engine } = createEngine();
+            (engine as any)._currentRenderTarget = { width: 256, height: 128 };
+
+            engine.setViewport({ x: 0.5, y: 0, width: 0.5, height: 1 });
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 128, y: 0, width: 128, height: 128 });
+
+            (engine as any)._currentRenderTarget = null;
+            engine.setViewport({ x: 0, y: 0, width: 0.5, height: 1 });
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 0, y: 0, width: 400, height: 600 });
+            engine.setViewport({ x: 0.5, y: 0, width: 0.5, height: 1 });
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 400, y: 0, width: 400, height: 600 });
         });
     });
 });

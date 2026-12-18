@@ -72,7 +72,8 @@ var geometry_thickness: f32 = 0.0;
 #endif
 
 #if defined(ANISOTROPIC) || defined(FUZZ) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
-    let noise = vec3f(2.0) * textureSample(blueNoiseSampler, blueNoiseSamplerSampler, fragmentInputs.position.xy / 256.0).xyz - vec3f(1.0);
+    // the same noise at the same place in each viewport (eyes side by side in a framebuffer)
+    let noise = vec3f(2.0) * textureSample(blueNoiseSampler, blueNoiseSamplerSampler, (fragmentInputs.position.xy - scene.viewportInfo.xy) / 256.0).xyz - vec3f(1.0);
 #endif
 
 #if defined(SPECULAR_ROUGHNESS_FROM_METALNESS_TEXTURE_GREEN) && defined(BASE_METALNESS)
@@ -86,11 +87,8 @@ base_color = uniforms.vBaseColor.rgb;
 #if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
     base_color *= fragmentInputs.vColor.rgb;
 #endif
-#if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
-    alpha *= fragmentInputs.vColor.a;
-#endif
 base_color *= vec3(uniforms.vBaseWeight);
-alpha = uniforms.vBaseColor.a;
+alpha *= uniforms.vBaseColor.a;
 base_metalness = uniforms.vReflectanceInfo.x;
 base_diffuse_roughness = uniforms.vBaseDiffuseRoughness;
 specular_roughness = uniforms.vReflectanceInfo.y;
@@ -117,11 +115,12 @@ geometry_thickness = uniforms.vGeometryThickness;
 #endif
 
 // _____________________________ Alpha Information _______________________________
-#if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
-    alpha *= baseColorFromTexture.a;
-#elif defined(GEOMETRY_OPACITY)
+// Alpha-tested coverage uses the geometry opacity texture, or else the base color texture alpha.
+#ifdef GEOMETRY_OPACITY
     alpha *= opacityFromTexture.r;
     alpha *= uniforms.vGeometryOpacityInfos.y;
+#elif defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
+    alpha *= baseColorFromTexture.a;
 #endif
 
 #ifdef GEOMETRY_THICKNESS
@@ -146,6 +145,18 @@ geometry_thickness = uniforms.vGeometryThickness;
     #endif
 #endif
 
+// Base color texture alpha next to a geometry opacity texture, and vertex or instance color alpha, only affect
+// blending, after the alpha test, so they don't change which fragments an alpha test discards. They apply only
+// when the transparency mode blends: geometry opacity also makes opaque and alpha-tested materials blend.
+#if defined(ALPHABLEND) && defined(TRANSPARENCY_MODE_BLENDS)
+    #if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE) && defined(GEOMETRY_OPACITY)
+        alpha *= baseColorFromTexture.a;
+    #endif
+    #if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+        alpha *= fragmentInputs.vColor.a;
+    #endif
+#endif
+
 #ifdef BASE_METALNESS
     #ifdef BASE_METALNESS_FROM_METALNESS_TEXTURE_BLUE
         base_metalness *= metallicFromTexture.b;
@@ -164,12 +175,12 @@ geometry_thickness = uniforms.vGeometryThickness;
     #else
         specular_color *= specularColorFromTexture.rgb;
     #endif
+#endif
 
-    #ifdef SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE
-        specular_weight *= specularColorFromTexture.a;
-    #elif defined(SPECULAR_WEIGHT)
-        specular_weight *= specularWeightFromTexture;
-    #endif
+#if defined(SPECULAR_COLOR) && defined(SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE)
+    specular_weight *= specularColorFromTexture.a;
+#elif defined(SPECULAR_WEIGHT)
+    specular_weight *= specularWeightFromTexture;
 #endif
 
 #if defined(SPECULAR_ROUGHNESS) || (defined(SPECULAR_ROUGHNESS_FROM_METALNESS_TEXTURE_GREEN) && defined(BASE_METALNESS))

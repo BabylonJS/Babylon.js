@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { createRequire } from "module";
 import { dirname, join } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
-import chalk from "chalk";
+import { styleText } from "util";
 import { build } from "esbuild";
 import webpack from "webpack";
 
@@ -42,7 +42,7 @@ const editorPackages = [
 ];
 
 for (const entry of entries) {
-    console.log(chalk.bold(chalk.blue(`===== Building ES6 smoke test: ${entry.name} =====`)));
+    console.log(styleText(["bold", "blue"], `===== Building ES6 smoke test: ${entry.name} =====`));
 
     await build({
         entryPoints: [entry.entryPoint],
@@ -63,12 +63,12 @@ for (const entry of entries) {
     });
 
     if (entry.execute) {
-        console.log(chalk.bold(chalk.blue(`===== Running ES6 smoke test: ${entry.name} =====`)));
+        console.log(styleText(["bold", "blue"], `===== Running ES6 smoke test: ${entry.name} =====`));
         await import(pathToFileURL(entry.outfile).href);
     }
 }
 
-console.log(chalk.bold(chalk.blue("===== Validating ES6 editor package entries =====")));
+console.log(styleText(["bold", "blue"], "===== Validating ES6 editor package entries ====="));
 
 for (const packageName of editorPackages) {
     const packageJsonPath = require.resolve(`${packageName}/package.json`);
@@ -100,7 +100,7 @@ for (const packageName of editorPackages) {
     console.log(`${packageName}: ${runtimeEntry}, ${typesEntry}`);
 }
 
-console.log(chalk.bold(chalk.blue("===== Building webpack smoke test: node-particle-editor =====")));
+console.log(styleText(["bold", "blue"], "===== Building webpack smoke test: node-particle-editor ====="));
 
 const webpackEntry = join(outputRoot, "nodeParticleEditorWebpackSmoke.ts");
 const webpackOutput = join(outputRoot, "nodeParticleEditorWebpackSmoke.js");

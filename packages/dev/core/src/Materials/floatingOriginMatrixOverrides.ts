@@ -25,9 +25,15 @@ function OffsetWorldToRef(offset: IVector3Like, world: DeepImmutable<IMatrixLike
     for (let i = 0; i < 16; i++) {
         refArray[i] = worldArray[i];
     }
-    refArray[12] -= offset.x;
-    refArray[13] -= offset.y;
-    refArray[14] -= offset.z;
+    // world * translation(-offset): each row moves by its w (its last column) times the offset. For an affine matrix that's
+    // only the translation row, but a projective one (such as CameraGizmo's frustum, drawn through an inverse
+    // projection) has w in the other rows too
+    for (let row = 0; row < 16; row += 4) {
+        const w = refArray[row + 3];
+        refArray[row] -= w * offset.x;
+        refArray[row + 1] -= w * offset.y;
+        refArray[row + 2] -= w * offset.z;
+    }
     ref.markAsUpdated();
     return ref;
 }
@@ -199,6 +205,36 @@ export function OverrideMatrixFunctions() {
     };
     UniformBufferInternal.prototype._updateMatrixForUniformOverride = OriginalUpdateMatrixForUniform;
     UniformBufferInternal.prototype._updateMatrixForUniform = function (uniformName: string, matrix: IMatrixLike) {
-        this._updateMatrixForUniformOverride(uniformName, GetOffsetMatrix(uniformName, matrix));
+        const offsetMatrix = GetOffsetMatrix(uniformName, matrix);
+        if (offsetMatrix === TempFinalMat && OffsetMatrixIsInBuffer(this, uniformName, offsetMatrix)) {
+            return;
+        }
+        this._updateMatrixForUniformOverride(uniformName, offsetMatrix);
     };
+}
+
+// An offset matrix gets a new update flag every time it's computed, so UniformBuffer._cacheMatrix never skips it, and without the check
+// below every offset matrix would be written to its uniform buffer (and the buffer uploaded) on every frame, even when nothing moved.
+// Comparing the computed values with the ones the buffer holds also covers a raw write to the same slot (updateUniformDirectly), a camera
+// restored after a shadow pass, and the worldView / worldViewProjection matrices that callers rebuild on every bind.
+// Dynamic buffers keep their usual behaviour: they don't compare values and are always written.
+function OffsetMatrixIsInBuffer(ubo: any, uniformName: string, offsetMatrix: IMatrixLike): boolean {
+    if (ubo._dynamic || !ubo._buffer) {
+        return false;
+    }
+    // The same frame bookkeeping updateUniform does first, as it can switch the buffer the values are compared with. Values staged in an
+    // earlier frame and not uploaded yet stay marked for upload across the rollover, so skipping an equal write here doesn't drop them
+    ubo._checkNewFrame();
+    const location: number | undefined = ubo._uniformLocations[uniformName];
+    if (location === undefined) {
+        return false;
+    }
+    const bufferData: Float32Array = ubo._bufferData;
+    const values = offsetMatrix.asArray();
+    for (let i = 0; i < 16; i++) {
+        if (bufferData[location + i] !== Math.fround(values[i])) {
+            return false;
+        }
+    }
+    return true;
 }

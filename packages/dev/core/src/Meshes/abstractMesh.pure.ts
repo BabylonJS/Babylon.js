@@ -27,7 +27,7 @@ import { Constants } from "../Engines/constants";
 import { type AbstractActionManager } from "../Actions/abstractActionManager";
 import { UniformBuffer } from "../Materials/uniformBuffer";
 import { _MeshCollisionData } from "../Collisions/meshCollisionData";
-import { _WarnImport, _MissingSideEffect, _MissingSideEffectProperty } from "../Misc/devTools";
+import { _WarnImport, _IsSideEffectImplemented, _MissingSideEffect, _MissingSideEffectProperty } from "../Misc/devTools";
 import { FromHalfFloat } from "../Misc/halfFloat";
 import { type RawTexture } from "../Materials/Textures/rawTexture";
 import { extractMinAndMax } from "../Maths/math.functions";
@@ -46,6 +46,9 @@ import { type Geometry } from "./geometry";
 import { nativeOverride } from "../Misc/decorators";
 import { AbstractEngine } from "core/Engines/abstractEngine.pure";
 import { RegisterClass } from "../Misc/typeStore";
+import { type _OcclusionDataStorage } from "../Engines/AbstractEngine/abstractEngine.query.pure";
+import { type MeshUVSpaceRenderer } from "./meshUVSpaceRenderer.pure";
+import { type PhysicsImpostor } from "../Physics/v1/physicsImpostor.pure";
 
 function ApplyMorph(data: FloatArray, kind: string, morphTargetManager: MorphTargetManager): void {
     let getTargetData: Nullable<(target: MorphTarget) => Nullable<FloatArray>>;
@@ -329,7 +332,7 @@ class _InternalAbstractMeshDataInfo {
     public _meshBlendingTag = 0;
     public _bakedVertexAnimationManager: Nullable<IBakedVertexAnimationManager> = null;
     public _material: Nullable<Material> = null;
-    public _materialForRenderPass: Array<Material | undefined>; // map a render pass id (index in the array) to a Material
+    public _materialForRenderPass: Array<Material | undefined> = undefined!; // map a render pass id (index in the array) to a Material
     public _positions: Nullable<Vector3[]> = null;
     public _pointerOverDisableMeshTesting: boolean = false;
     // Collisions
@@ -348,6 +351,27 @@ class _InternalAbstractMeshDataInfo {
      * Used in frame graph mode only, to know which meshes to update when in frozen mode
      */
     public _wasActiveLastFrame = false;
+    /**
+     * Asynchronous pipeline creation: the last frame in which a draw of the mesh waited for its render pipeline, and the last frame in
+     * which one was done (shared by the draw contexts of all the passes of the mesh)
+     */
+    public _pipelinePendingFrameId = -2;
+    public _pipelineDrawnFrameId = -1;
+    /**
+     * Asynchronous pipeline creation: the mesh whose draws the draws of this mesh wait with (a compositor drawn for another mesh), or
+     * null for its own
+     */
+    public _pipelineWaitOwner: Nullable<_InternalAbstractMeshDataInfo> = null;
+    public _instancedBuffers: any = undefined;
+    public _edgesShareWithInstances: any = undefined;
+    public _thinInstanceEnablePicking: any = undefined;
+    public _thinInstanceAllowAutomaticStaticBufferRecreation: any = undefined;
+    public _renderOutline: boolean | undefined = undefined;
+    public _renderOverlay: boolean | undefined = undefined;
+    public _showBoundingBox = false;
+    public _occlusionDataStorage: Nullable<_OcclusionDataStorage> | undefined = undefined;
+    public _decalMap: Nullable<MeshUVSpaceRenderer> | undefined = undefined;
+    public _physicsImpostor: Nullable<PhysicsImpostor> | undefined = undefined;
 }
 
 /**
@@ -399,6 +423,60 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      *  If not, apply the Bounding Sphere Only strategy. No Bounding Box is tested here.
      */
     public static readonly CULLINGSTRATEGY_OPTIMISTIC_INCLUSION_THEN_BSPHERE_ONLY = Constants.MESHES_CULLINGSTRATEGY_OPTIMISTIC_INCLUSION_THEN_BSPHERE_ONLY;
+
+    private static readonly _OptionalClonePlaceholderProperties = /*#__PURE__*/ new Set<string>([
+        "occlusionRetryCount",
+        "occlusionType",
+        "occlusionQueryAlgorithmType",
+        "isOccluded",
+        "isOcclusionQueryInProgress",
+        "forceRenderingWhenOccluded",
+        "occlusionForRenderPassId",
+        "decalMap",
+        "physicsImpostor",
+        "physicsBody",
+        "showBoundingBox",
+        "renderOutline",
+        "renderOverlay",
+    ]);
+
+    /** @internal */
+    public static _ShouldSkipOptionalClonePlaceholder(source: AbstractMesh, destination: AbstractMesh, prop: string): boolean {
+        if (!AbstractMesh._OptionalClonePlaceholderProperties.has(prop)) {
+            return false;
+        }
+        if (Object.prototype.hasOwnProperty.call(destination, prop)) {
+            return false;
+        }
+        let destIsStub = false;
+        let proto: object | null = Object.getPrototypeOf(destination);
+        while (proto) {
+            const desc = Object.getOwnPropertyDescriptor(proto, prop);
+            if (desc) {
+                destIsStub = Boolean(desc.set && !_IsSideEffectImplemented(desc.set));
+                break;
+            }
+            proto = Object.getPrototypeOf(proto);
+        }
+        if (!destIsStub) {
+            return false;
+        }
+        let sourceObj: object | null = source;
+        while (sourceObj) {
+            const desc = Object.getOwnPropertyDescriptor(sourceObj, prop);
+            if (desc) {
+                return Boolean(desc.get && !_IsSideEffectImplemented(desc.get));
+            }
+            sourceObj = Object.getPrototypeOf(sourceObj);
+        }
+        return false;
+    }
+
+    /**
+     * Object used to store instanced buffers defined by user
+     * @see https://doc.babylonjs.com/features/featuresDeepDive/mesh/copies/instances#custom-buffers
+     */
+    declare public instancedBuffers: { [key: string]: any };
 
     /**
      * No billboard
@@ -681,7 +759,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * Whether this mesh participates in pointer-move ray picking.
      * @internal
      */
-    public _isPointerMovePickable: boolean | undefined;
+    public _isPointerMovePickable: boolean | undefined = undefined;
 
     /**
      * Gets or sets a boolean indicating if the mesh can be near picked (touched by the XR controller or hands). Default is false
@@ -796,7 +874,16 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @returns material used for the render pass. If no specific material is used for this render pass, undefined is returned (meaning mesh.material is used for this pass)
      */
     public getMaterialForRenderPass(renderPassId: number): Material | undefined {
-        return this._internalAbstractMeshDataInfo._materialForRenderPass?.[renderPassId];
+        const materialForRenderPass = this._internalAbstractMeshDataInfo._materialForRenderPass;
+        if (!materialForRenderPass) {
+            return undefined;
+        }
+        const material = materialForRenderPass[renderPassId];
+        if (material !== undefined) {
+            return material;
+        }
+        const basePassId = this.getScene().prePassRenderer?._getBaseRenderPassId?.(renderPassId);
+        return basePassId !== undefined && basePassId !== renderPassId ? materialForRenderPass[basePassId] : undefined;
     }
 
     /**
@@ -806,6 +893,10 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public setMaterialForRenderPass(renderPassId: number, material?: Material): void {
         this.resetDrawCache(renderPassId);
+        const companionPassId = this.getScene().prePassRenderer?._getSuspendedRenderPassId?.(renderPassId);
+        if (companionPassId !== undefined && this._internalAbstractMeshDataInfo._materialForRenderPass?.[companionPassId] === undefined) {
+            this.resetDrawCache(companionPassId);
+        }
         if (!this._internalAbstractMeshDataInfo._materialForRenderPass) {
             this._internalAbstractMeshDataInfo._materialForRenderPass = [];
         }
@@ -842,13 +933,39 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         const materialForRenderPass = this._internalAbstractMeshDataInfo._materialForRenderPass;
         if (materialForRenderPass) {
-            // The array is indexed by render pass id and keeps its length when an override is removed: only the passes with a draw
-            // wrapper matter
-            const passCount = Math.min(drawWrappers.length, materialForRenderPass.length);
-            for (let passId = 0; passId < passCount; passId++) {
-                const passMaterial = materialForRenderPass[passId];
-                if (passMaterial && drawWrappers[passId] && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
-                    return true;
+            const prePassRenderer = this.getScene().prePassRenderer;
+            // Both arrays are indexed by render pass id and can retain sparse trailing lengths after removals:
+            // iterate the shorter table so dirtying stays O(min(drawWrappers.length, materialForRenderPass.length))
+            // while preserving exact-pass precedence over inherited suspended-prepass companion passes.
+            if (materialForRenderPass.length < drawWrappers.length) {
+                for (let passId = 0; passId < materialForRenderPass.length; passId++) {
+                    const passMaterial = materialForRenderPass[passId];
+                    if (!passMaterial || (passMaterial !== material && (passMaterial as MultiMaterial).getSubMaterial === undefined)) {
+                        continue;
+                    }
+                    if (drawWrappers[passId]) {
+                        return true;
+                    }
+                    const companionPassId = prePassRenderer?._getSuspendedRenderPassId?.(passId);
+                    if (companionPassId !== undefined && drawWrappers[companionPassId] && materialForRenderPass[companionPassId] === undefined) {
+                        return true;
+                    }
+                }
+            } else {
+                for (let passId = 0; passId < drawWrappers.length; passId++) {
+                    if (!drawWrappers[passId]) {
+                        continue;
+                    }
+                    let passMaterial = materialForRenderPass[passId];
+                    if (passMaterial === undefined) {
+                        const basePassId = prePassRenderer?._getBaseRenderPassId?.(passId);
+                        if (basePassId !== undefined) {
+                            passMaterial = materialForRenderPass[basePassId];
+                        }
+                    }
+                    if (passMaterial && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1091,7 +1208,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * Gets or sets the list of subMeshes
      * @see https://doc.babylonjs.com/features/featuresDeepDive/materials/using/multiMaterials
      */
-    public subMeshes: SubMesh[];
+    declare public subMeshes: SubMesh[];
 
     /** @internal */
     public _intersectionsInProgress = new Array<AbstractMesh>();
@@ -1165,6 +1282,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @internal Internal use only.
      */
     public _uniformBuffer: UniformBuffer;
+    private _canCreateUniformBuffer = false;
 
     // Constructor
 
@@ -1185,6 +1303,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         // Mesh Uniform Buffer.
         this._uniformBuffer = new UniformBuffer(this.getScene().getEngine(), undefined, undefined, name, !this.getScene().getEngine().isWebGPU);
         this._buildUniformLayout();
+        this._canCreateUniformBuffer = true;
 
         switch (scene.performancePriority) {
             case ScenePerformancePriority.Aggressive:
@@ -1200,7 +1319,6 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     protected _buildUniformLayout(): void {
         this._uniformBuffer.addUniform("world", 16);
         this._uniformBuffer.addUniform("visibility", 1);
-        this._uniformBuffer.create();
     }
 
     /**
@@ -1209,6 +1327,9 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public transferToEffect(world: Matrix): void {
         const ubo = this._uniformBuffer;
+        if (!this._canCreateUniformBuffer && ubo.useUbo) {
+            return;
+        }
 
         ubo.updateMatrix("world", world);
         ubo.updateFloat("visibility", this._internalAbstractMeshDataInfo._visibility);
@@ -1216,11 +1337,22 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         ubo.update();
     }
 
+    /** @internal */
+    public _transferToEffectIfAllocated(world: Matrix): void {
+        if (this.transferToEffect === AbstractMesh.prototype.transferToEffect && this._uniformBuffer.useUbo && !this._uniformBuffer.getBuffer()) {
+            return;
+        }
+        this.transferToEffect(world);
+    }
+
     /**
      * Gets the mesh uniform buffer.
      * @returns the uniform buffer of the mesh.
      */
     public getMeshUniformBuffer(): UniformBuffer {
+        if (this._canCreateUniformBuffer) {
+            this._uniformBuffer.create();
+        }
         return this._uniformBuffer;
     }
 
@@ -1691,7 +1823,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @internal
      */
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    public _activate(renderId: number, intermediateRendering: boolean): boolean {
+    public _activate(renderId: number, intermediateRendering: boolean, lodMesh?: Nullable<AbstractMesh>): boolean {
         this._renderId = renderId;
         return true;
     }
@@ -1911,6 +2043,12 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             return null;
         }
 
+        const transform = !!(
+            (options.applyMorph && this.morphTargetManager) ||
+            (options.applySkeleton && this.skeleton) ||
+            (options.applyBakedVertexAnimation && this.bakedVertexAnimationManager?.isEnabled)
+        );
+
         if (cache) {
             if (cache._outputData) {
                 cache._outputData.set(data);
@@ -1919,11 +2057,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             }
 
             data = cache._outputData;
-        } else if (
-            (options.applyMorph && this.morphTargetManager) ||
-            (options.applySkeleton && this.skeleton) ||
-            (options.applyBakedVertexAnimation && this.bakedVertexAnimationManager?.isEnabled)
-        ) {
+        } else if (transform) {
             data = data.slice();
         }
 
@@ -1966,7 +2100,13 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             }
         }
 
-        if (options.updatePositionsArray !== false && kind === VertexBuffer.PositionKind) {
+        if (options.updatePositionsArray !== false && kind === VertexBuffer.PositionKind && !transform) {
+            // untransformed, these are the geometry's positions: picking and collisions use the geometry's points, made when they
+            // need them and shared by its meshes, so the mesh keeps no Vector3 per vertex of its own. A refresh means the positions
+            // may have changed in place (updateVerticesDataDirectly, VertexBuffer.update), so those points are made again when needed
+            this._internalAbstractMeshDataInfo._positions = null;
+            this.geometry?._resetPointsArrayCache();
+        } else if (options.updatePositionsArray !== false && kind === VertexBuffer.PositionKind) {
             const positions = this._internalAbstractMeshDataInfo._positions || [];
             const previousLength = positions.length;
             positions.length = data.length / 3;
@@ -2558,6 +2698,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             this.disableFacetData();
         }
 
+        this._canCreateUniformBuffer = false;
         this._uniformBuffer.dispose();
 
         this.onAfterWorldMatrixUpdateObservable.clear();
@@ -3044,6 +3185,19 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     }
 }
 
+if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "instancedBuffers")) {
+    Object.defineProperty(AbstractMesh.prototype, "instancedBuffers", {
+        get(this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._instancedBuffers;
+        },
+        set(this: AbstractMesh, value: { [key: string]: any }) {
+            this._internalAbstractMeshDataInfo._instancedBuffers = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+}
+
 let _Registered = false;
 /**
  * Register side effects for abstractMesh.
@@ -3086,9 +3240,6 @@ if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "occlusionForRender
 }
 if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "decalMap")) {
     Object.defineProperty(AbstractMesh.prototype, "decalMap", _MissingSideEffectProperty("AbstractMesh", "decalMap"));
-}
-if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "instancedBuffers")) {
-    Object.defineProperty(AbstractMesh.prototype, "instancedBuffers", _MissingSideEffectProperty("AbstractMesh", "instancedBuffers"));
 }
 if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "physicsImpostor")) {
     Object.defineProperty(AbstractMesh.prototype, "physicsImpostor", _MissingSideEffectProperty("AbstractMesh", "physicsImpostor"));

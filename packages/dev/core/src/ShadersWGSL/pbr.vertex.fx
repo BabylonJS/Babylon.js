@@ -1,6 +1,7 @@
 #define PBR_VERTEX_SHADER
 
 #include<pbrUboDeclaration>
+#include<multiviewEyeDeclaration>
 
 #define CUSTOM_VERTEX_BEGIN
 
@@ -36,6 +37,7 @@ attribute color: vec4f;
 #include<samplerVertexDeclaration>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness)
 #include<samplerVertexDeclaration>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail)
 #include<samplerVertexDeclaration>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient)
+#include<samplerVertexDeclaration>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal)
 #include<samplerVertexDeclaration>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity)
 #include<samplerVertexDeclaration>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive)
 #include<samplerVertexDeclaration>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap)
@@ -120,6 +122,11 @@ varying vViewDepth: f32;
 
 @vertex
 fn main(input : VertexInputs) -> FragmentInputs {
+#ifdef MULTIVIEW
+    // the eye rendered, for the fragment stage, and its position (see multiviewEyeDeclaration)
+    vertexOutputs.vEyeLayer = vertexInputs.viewIndex;
+    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, vertexInputs.viewIndex != 0u).xyz;
+#endif
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN
 
@@ -177,7 +184,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #if defined(PREPASS) && ((defined(PREPASS_VELOCITY) || defined(PREPASS_VELOCITY_LINEAR)) && !defined(BONES_VELOCITY_ENABLED)
     // Compute velocity before bones computation
     vertexOutputs.vCurrentPosition = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
-    vertexOutputs.vPreviousPosition = uniforms.previousViewProjection * finalPreviousWorld * vec4f(positionUpdated, 1.0);
+    vertexOutputs.vPreviousPosition = scene.previousViewProjection * finalPreviousWorld * vec4f(positionUpdated, 1.0);
 #endif
 
 #ifdef USE_VERTEX_PULLING
@@ -230,7 +237,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #define CUSTOM_VERTEX_UPDATE_WORLDPOS
 
 #ifdef MULTIVIEW
-	if (gl_ViewID_OVR == 0u) {
+	if (vertexInputs.viewIndex == 0u) {
 		vertexOutputs.position = scene.viewProjection * worldPos;
 	} else {
 		vertexOutputs.position = scene.viewProjectionR * worldPos;
@@ -248,10 +255,22 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #endif
 
 #if defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0
-    #ifdef RIGHT_HANDED
-        vertexOutputs.vViewDepth = -(scene.view * worldPos).z;
+    // each eye finds the depth slice of a fragment from its own view (the slices of a light cover its depths in both eyes)
+    #ifdef MULTIVIEW
+        var clusteredView = scene.view;
+        if (vertexInputs.viewIndex != 0u) {
+            clusteredView = scene.viewR;
+        }
+        vertexOutputs.vViewDepth = (clusteredView * worldPos).z;
+        #ifdef RIGHT_HANDED
+            vertexOutputs.vViewDepth = -vertexOutputs.vViewDepth;
+        #endif
     #else
-        vertexOutputs.vViewDepth = (scene.view * worldPos).z;
+        #ifdef RIGHT_HANDED
+            vertexOutputs.vViewDepth = -(scene.view * worldPos).z;
+        #else
+            vertexOutputs.vViewDepth = (scene.view * worldPos).z;
+        #endif
     #endif
 #endif
 
@@ -276,6 +295,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
     #include<samplerVertexImplementation>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness,_MATRIXNAME_,baseDiffuseRoughness,_INFONAME_,BaseDiffuseRoughnessInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail,_MATRIXNAME_,detail,_INFONAME_,DetailInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient,_MATRIXNAME_,ambient,_INFONAME_,AmbientInfos.x)
+    #include<samplerVertexImplementation>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal,_MATRIXNAME_,bentNormal,_INFONAME_,BentNormalInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity,_MATRIXNAME_,opacity,_INFONAME_,OpacityInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive,_MATRIXNAME_,emissive,_INFONAME_,EmissiveInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap,_MATRIXNAME_,lightmap,_INFONAME_,LightmapInfos.x)

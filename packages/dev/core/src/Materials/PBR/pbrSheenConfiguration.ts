@@ -133,6 +133,7 @@ export class PBRSheenConfiguration extends MaterialPluginBase {
 
     constructor(material: PBRBaseMaterial, addToPluginList = true) {
         super(material, "Sheen", 120, new MaterialSheenDefines(), addToPluginList);
+        this._bindsMaterialValuesOnly = true;
 
         this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[Constants.MATERIAL_TextureDirtyFlag];
     }
@@ -336,6 +337,14 @@ export class PBRSheenConfiguration extends MaterialPluginBase {
      */
     public override getSamplers(samplers: string[]): void {
         samplers.push("sheenSampler", "sheenRoughnessSampler");
+    }
+
+    /** @internal */
+    public override _getFragmentSamplerCountForLightBudget(defines: MaterialSheenDefines): number {
+        if (!defines.SHEEN) {
+            return 0;
+        }
+        return Number(!!defines.SHEEN_TEXTURE) + Number(!!defines.SHEEN_ROUGHNESS && !!defines.SHEEN_TEXTURE_ROUGHNESS && !defines.SHEEN_USE_ROUGHNESS_FROM_MAINTEXTURE);
     }
 
     public override getUniforms(): { ubo?: Array<{ name: string; size: number; type: string }>; vertex?: string; fragment?: string } {

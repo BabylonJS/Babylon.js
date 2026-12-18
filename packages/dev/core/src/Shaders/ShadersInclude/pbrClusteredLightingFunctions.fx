@@ -6,6 +6,7 @@
         sampler2D lightDataTexture,
         sampler2D tileMaskTexture,
         vec4 lightData,
+        vec2 viewportOrigin,
         ivec2 sliceRange,
         vec3 V,
         vec3 N,
@@ -38,9 +39,14 @@
         #endif
 
         lightingInfo result;
-        ivec2 tilePosition = ivec2(gl_FragCoord.xy * lightData.xy);
+        // The tiles cover the viewport: eyes side by side in a framebuffer each have their own
+        ivec2 tilePosition = ivec2((gl_FragCoord.xy - viewportOrigin) * lightData.xy);
         int maskHeight = int(lightData.z);
         tilePosition.y = min(tilePosition.y, maskHeight - 1);
+        #ifdef MULTIVIEW_EYE_LAYER
+            // Each eye has its masks, after the masks of the eyes before
+            tilePosition.y += maskHeight * int(lightData.w) * int(vEyeLayer);
+        #endif
 
         ivec2 batchRange = sliceRange / CLUSTLIGHT_BATCH;
         int batchOffset = batchRange.x * CLUSTLIGHT_BATCH;
@@ -121,7 +127,7 @@
                     #else
                         preInfo.roughness = adjustRoughnessFromLightProperties(sheenOut.sheenRoughness, light.vLightSpecular.a, preInfo.lightDistance);
                     #endif
-                    info.sheen = computeSheenLighting(preInfo, normalW, sheenOut.sheenColor, specularEnvironmentR90, AARoughnessFactor, light.vLightDiffuse.rgb);
+                    info.sheen = computeSheenLighting(preInfo, N, sheenOut.sheenColor, specularEnvironmentR90, AARoughnessFactor, light.vLightDiffuse.rgb);
                 #endif
 
                 // Clear Coat contribution

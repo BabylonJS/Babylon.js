@@ -39,10 +39,12 @@ export type V2RunnerOptions = {
     importMapId?: string; // default: "pg-v2-import-map"
     runtime?: RuntimeDeps;
     skipDiagnostics?: boolean; // Skip TypeScript diagnostics to avoid timeout issues
+    isRunActive?: () => boolean; // Returns false once a run is superseded, failed, or disposed
+    signal?: AbortSignal; // Optional abort signal to cancel in-flight TS compilation
 };
 
 export type V2Runner = {
-    run(createEngine: () => Promise<ThinEngine | null>, canvas: HTMLCanvasElement): Promise<[Scene, ThinEngine]>;
+    run(createEngine: () => Promise<ThinEngine | null>, canvas: HTMLCanvasElement, signal?: AbortSignal): Promise<[Scene, ThinEngine]>;
     dispose(): void;
     getPackSnapshot(): V2PackSnapshot;
 };
@@ -87,6 +89,184 @@ function SanitizeCode(code: string): string {
     return result;
 }
 
+function FlattenDiagnosticMessage(messageText: unknown): string {
+    if (typeof messageText === "string") {
+        return messageText;
+    }
+    if (messageText && typeof messageText === "object" && "messageText" in messageText) {
+        const chain = messageText as { messageText: string; next?: unknown[] };
+        const parts = [chain.messageText];
+        if (Array.isArray(chain.next)) {
+            for (const next of chain.next) {
+                parts.push(FlattenDiagnosticMessage(next));
+            }
+        }
+        return parts.join("\n");
+    }
+    return String(messageText);
+}
+
+/**
+ * Runs TypeScript syntactic and semantic diagnostics via Monaco's TS worker for
+ * the given manifest, dropping results if the requesting run has been superseded,
+ * failed, or if a model was edited or disposed while diagnostics were in flight.
+ *
+ * When `onDiagnosticError` is provided, unexpected worker/RPC errors are logged
+ * via `Logger.Warn` rather than rejecting so runnable execution stays nonfatal.
+ *
+ * @param manifest Playground manifest containing workspace files.
+ * @param opts Runner diagnostic options.
+ */
+export async function RunTypeScriptDiagnosticsAsync(
+    manifest: V2Manifest,
+    opts: Pick<V2RunnerOptions, "monaco" | "createModelsIfMissing" | "onDiagnosticError" | "isRunActive">
+): Promise<void> {
+    const monaco = opts.monaco as typeof monacoNs;
+    const tsPaths = Object.keys(manifest.files).filter((p) => /[.]tsx?$/i.test(p));
+    if (!tsPaths.length) {
+        return;
+    }
+
+    const isRunActive = () => opts.isRunActive?.() ?? true;
+    if (!isRunActive()) {
+        return;
+    }
+
+    const findExistingModel = (path: string) => {
+        const clean = path.replace(/^\/+/, "");
+        const expectedPath = `/pg/${clean}`;
+        const uri = monaco.Uri.parse(`file://${expectedPath}`);
+        return monaco.editor.getModel(uri) ?? monaco.editor.getModels().find((m) => m.uri.path === expectedPath) ?? null;
+    };
+
+    // Never overwrite existing models with the snapshot captured at Run time —
+    // the user may have kept typing while ATA or worker compilation was running.
+    // Check all existing models first before creating any missing ones so a
+    // stale pass bails out cleanly with zero side effects.
+    const existingByPath = new Map<string, monacoNs.editor.ITextModel | null>();
+    for (const p of tsPaths) {
+        const expectedCode = manifest.files[p];
+        const existing = findExistingModel(p);
+        if (existing && (existing.isDisposed() || existing.getValue() !== expectedCode)) {
+            return;
+        }
+        existingByPath.set(p, existing);
+    }
+
+    const modelsToCheck: Array<{
+        model: monacoNs.editor.ITextModel;
+        uriStr: string;
+        expectedCode: string;
+        versionId: number | undefined;
+    }> = [];
+
+    for (const p of tsPaths) {
+        const expectedCode = manifest.files[p];
+        let model = existingByPath.get(p) ?? null;
+        if (!model && opts.createModelsIfMissing !== false) {
+            const clean = p.replace(/^\/+/, "");
+            const uri = monaco.Uri.parse(`file:///pg/${clean}`);
+            model = monaco.editor.createModel(expectedCode, "typescript", uri);
+        }
+        if (model && !model.isDisposed()) {
+            modelsToCheck.push({
+                model,
+                uriStr: model.uri.toString(),
+                expectedCode,
+                versionId: typeof model.getAlternativeVersionId === "function" ? model.getAlternativeVersionId() : undefined,
+            });
+        }
+    }
+
+    if (!modelsToCheck.length || !isRunActive()) {
+        return;
+    }
+
+    let worker: Awaited<ReturnType<typeof typescript.getTypeScriptWorker>>;
+    try {
+        worker = await typescript.getTypeScriptWorker();
+    } catch (error) {
+        if (!isRunActive()) {
+            return;
+        }
+        if (opts.onDiagnosticError) {
+            Logger.Warn(`TypeScript diagnostics worker failed to initialize: ${error instanceof Error ? error.message : String(error)}`);
+            return;
+        }
+        throw error;
+    }
+
+    const areModelsStillCurrent = () => {
+        if (!isRunActive()) {
+            return false;
+        }
+        for (const item of modelsToCheck) {
+            if (item.model.isDisposed()) {
+                return false;
+            }
+            if (item.versionId !== undefined && typeof item.model.getAlternativeVersionId === "function") {
+                if (item.model.getAlternativeVersionId() !== item.versionId) {
+                    return false;
+                }
+            } else if (item.model.getValue() !== item.expectedCode) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (!areModelsStillCurrent()) {
+        return;
+    }
+
+    for (const entry of modelsToCheck) {
+        if (!areModelsStillCurrent()) {
+            return;
+        }
+
+        let syn: Awaited<ReturnType<Awaited<ReturnType<typeof worker>>["getSyntacticDiagnostics"]>>;
+        let sem: Awaited<ReturnType<Awaited<ReturnType<typeof worker>>["getSemanticDiagnostics"]>>;
+        try {
+            const svc = await worker(entry.model.uri);
+            if (!areModelsStillCurrent()) {
+                return;
+            }
+            [syn, sem] = await Promise.all([svc.getSyntacticDiagnostics(entry.uriStr), svc.getSemanticDiagnostics(entry.uriStr)]);
+        } catch (error) {
+            if (!areModelsStillCurrent()) {
+                return;
+            }
+            if (opts.onDiagnosticError) {
+                Logger.Warn(`TypeScript diagnostics failed for ${entry.uriStr}: ${error instanceof Error ? error.message : String(error)}`);
+                continue;
+            }
+            throw error;
+        }
+
+        if (!areModelsStillCurrent()) {
+            return;
+        }
+
+        const first = [...syn, ...sem][0];
+        if (first) {
+            const pos = entry.model.getPositionAt(first.start ?? 0);
+            const errObj = {
+                path: entry.model.uri.path.split("/pg/")[1] || entry.model.uri.path,
+                message: FlattenDiagnosticMessage(first.messageText),
+                line: pos.lineNumber,
+                column: pos.column,
+            };
+            if (opts.onDiagnosticError) {
+                opts.onDiagnosticError(errObj);
+            } else {
+                const e = new Error(`${errObj.path}:${errObj.line}:${errObj.column} ${errObj.message}`);
+                (e as any).__pgDiag = errObj;
+                throw e;
+            }
+        }
+    }
+}
+
 /**
  * @param manifest
  * @param opts
@@ -95,7 +275,6 @@ function SanitizeCode(code: string): string {
  */
 export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions, pipeline: TsPipeline): Promise<V2Runner> {
     const ts = {};
-    const monaco = opts.monaco as typeof monacoNs;
     const importMapId = opts.importMapId || "pg-v2-import-map";
     const runNonce = Date.now().toString(36) + Math.random().toString(36).slice(2);
     const specKey = (p: string) => `__pg__/${p}?v=${runNonce}`;
@@ -128,78 +307,32 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
     }
 
     // ---------- 1) DIAGNOSTICS (Monaco TS worker) ----------
-    // Ensure Monaco models exist for every TS/TSX file so diagnostics work.
     const tsPaths = Object.keys(manifest.files).filter((p) => /[.]tsx?$/i.test(p));
     if (tsPaths.length && !opts.skipDiagnostics) {
-        const ensureModel = (path: string, code: string) => {
-            const existing = monaco.editor.getModels().find((m) => m.uri.path.endsWith("/" + path));
-            if (existing) {
-                if (existing.getValue() !== code) {
-                    existing.setValue(code);
-                }
-                return existing;
-            }
-            if (opts.createModelsIfMissing !== false) {
-                const lang = path.endsWith(".tsx") ? "typescript" : "typescript";
-                const uri = monaco.Uri.parse(`file:///pg/${path.replace(/^\//, "")}`);
-                return monaco.editor.createModel(code, lang, uri);
-            }
-            return null;
-        };
-
-        for (const p of tsPaths) {
-            ensureModel(p, manifest.files[p]);
-        }
-
-        // Use the worker manager for coordinated access
-        const modelsToCheck = monaco.editor.getModels().filter((m) => /[.]tsx?$/.test(m.uri.path));
-
-        // Wait for ATA completion before running diagnostics to avoid race conditions
-        const worker = await typescript.getTypeScriptWorker();
-
-        // Process models sequentially to avoid worker contention
-        for (let i = 0; i < modelsToCheck.length; i++) {
-            const model = modelsToCheck[i];
-
-            // Check if model still exists and is valid before processing
-            if (model.isDisposed()) {
-                Logger.Warn(`Skipping disposed model: ${model.uri.path}`);
-                continue;
-            }
-            for (const model of monaco.editor.getModels().filter((m) => /[.]tsx?$/.test(m.uri.path))) {
-                const svc = await worker(model.uri);
-                const uriStr = model.uri.toString();
-                const [syn, sem] = await Promise.all([svc.getSyntacticDiagnostics(uriStr), svc.getSemanticDiagnostics(uriStr)]);
-                const first = [...syn, ...sem][0];
-                if (first) {
-                    const pos = model.getPositionAt(first.start ?? 0);
-                    const errObj = {
-                        path: model.uri.path.split("/pg/")[1] || model.uri.path,
-                        message: String(first.messageText),
-                        line: pos.lineNumber,
-                        column: pos.column,
-                    };
-                    if (opts.onDiagnosticError) {
-                        opts.onDiagnosticError(errObj);
-                        // throw new Error("Aborted run due to diagnostics.");
-                    } else {
-                        const e = new Error(`${errObj.path}:${errObj.line}:${errObj.column} ${errObj.message}`);
-                        (e as any).__pgDiag = errObj;
-                        throw e;
-                    }
-                }
-            }
+        if (opts.onDiagnosticError) {
+            // Non-blocking: diagnostics only notify the callback and should not stall
+            // runnable creation on Monaco's TS worker (which can exceed the run timeout
+            // on large TS snippets / mobile CPUs).
+            void RunTypeScriptDiagnosticsAsync(manifest, opts);
+        } else {
+            await RunTypeScriptDiagnosticsAsync(manifest, opts);
         }
     } else if (opts.skipDiagnostics && tsPaths.length) {
         Logger.Log(`Skipping TypeScript diagnostics for ${tsPaths.length} files (skipDiagnostics=true)`);
     }
 
     const cdnBase = String(manifest.cdnBase || "https://esm.sh/");
+    let cdnHostname = "";
+    try {
+        cdnHostname = new URL(cdnBase, window.location.href).hostname;
+    } catch {
+        // Invalid custom bases retain the generic URL concatenation behavior below.
+    }
     const cdnUrl = (spec: string) => {
-        if (cdnBase.includes("esm.sh")) {
+        if (cdnHostname === "esm.sh") {
             return cdnBase.replace(/\/$/, "") + "/" + spec;
         }
-        if (cdnBase.includes("cdn.jsdelivr.net")) {
+        if (cdnHostname === "cdn.jsdelivr.net") {
             return cdnBase.replace(/\/$/, "") + "/" + spec + "/+esm";
         }
         return cdnBase.replace(/\/$/, "") + "/" + spec;
@@ -235,21 +368,43 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
 
     const compiled: Record<string, string> = {};
 
-    // Phase 1: per-file transpile (TS->JS) and shader wrapping
+    // Phase 1: per-file transpile (TS->JS) and shader wrapping.
+    // Pass raw (unsanitized) source to TypeScript so Unicode string literals and
+    // module specifiers (e.g. NFKC-sensitive characters or ZWJ emoji) are preserved.
+    const tsWorkspaceFiles: Record<string, string> = {};
+    let hasTsFilesToEmit = false;
     for (const [path, rawSrc] of Object.entries(manifest.files)) {
-        const src = SanitizeCode(rawSrc);
-        // Shader wrap as raw string
         if (/[.](wgsl|glsl|fx)$/i.test(path)) {
-            compiled[path] = `export default ${JSON.stringify(src)};`;
             continue;
         }
-        let code = src;
-        if (/[.]tsx?$/i.test(path) && ts) {
-            code = (await pipeline.emitOneAsync(path)).js;
-        } else {
-            code += `\n//# sourceURL=file:///pg/${path}`;
+        tsWorkspaceFiles[path] = rawSrc;
+        if (/[.]tsx?$/i.test(path) && !/[.]d[.]tsx?$/i.test(path)) {
+            hasTsFilesToEmit = true;
         }
-        compiled[path] = code;
+    }
+
+    const emittedTs = hasTsFilesToEmit && ts ? await pipeline.emitFilesAsync(tsWorkspaceFiles, opts.signal) : {};
+    if (opts.signal?.aborted || (opts.isRunActive && !opts.isRunActive())) {
+        throw new Error("Run was superseded during TypeScript compilation.");
+    }
+
+    for (const [path, rawSrc] of Object.entries(manifest.files)) {
+        // Shader wrap as raw string
+        if (/[.](wgsl|glsl|fx)$/i.test(path)) {
+            compiled[path] = `export default ${JSON.stringify(SanitizeCode(rawSrc))};`;
+            continue;
+        }
+        if (/[.]tsx?$/i.test(path) && !/[.]d[.]tsx?$/i.test(path) && ts) {
+            const emitted = emittedTs[path];
+            if (!emitted) {
+                throw new Error(`No JS output for ${path}`);
+            }
+            compiled[path] = emitted.js;
+        } else if (/[.]d[.](?:[cm]?ts|tsx)$/i.test(path)) {
+            compiled[path] = "";
+        } else {
+            compiled[path] = SanitizeCode(rawSrc) + `\n//# sourceURL=file:///pg/${path}`;
+        }
     }
 
     // ------ Phase 1.5: map local packages (hot-read from disk) ------
@@ -472,8 +627,9 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
     }
 
     // ---------- 5) Runner ----------
-    async function run(createEngine: () => Promise<ThinEngine | null>, canvas: HTMLCanvasElement): Promise<[Scene, ThinEngine]> {
+    async function run(createEngine: () => Promise<ThinEngine | null>, canvas: HTMLCanvasElement, signal?: AbortSignal): Promise<[Scene, ThinEngine]> {
         await ensureImportShim();
+        signal?.throwIfAborted();
         const importFn: (s: string) => Promise<any> =
             (window as any).importShim ??
             (async (s: string) => {
@@ -481,7 +637,9 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
             });
         const entrySpec = specKey(entryPath);
         await initRuntime();
+        signal?.throwIfAborted();
         const mod = await importFn(entrySpec);
+        signal?.throwIfAborted();
         let engine: ThinEngine | null = null;
         if (typeof mod.createEngine === "function") {
             try {
@@ -490,12 +648,19 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
                     throw new Error("createEngine() returned null.");
                 }
             } catch (e) {
+                signal?.throwIfAborted();
                 Logger.Warn("Failed to call user createEngine(): " + (e as Error).message);
                 Logger.Warn("Falling back to default engine creation.");
             }
         }
         if (!engine) {
             engine = await createEngine();
+        }
+        if (signal?.aborted) {
+            if (engine && !engine.isDisposed) {
+                engine.dispose();
+            }
+            signal.throwIfAborted();
         }
         if (!engine) {
             throw new Error("Failed to create engine.");
@@ -517,6 +682,14 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
             }
         }
         (window as any).engine = engine;
+        const disposeCancelledEngine = () => {
+            if ((window as any).engine === engine) {
+                delete (window as any).engine;
+            }
+            if (!engine.isDisposed) {
+                engine.dispose();
+            }
+        };
 
         let createScene: any = null;
         if (mod.default?.CreateScene) {
@@ -573,9 +746,11 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
         );
 
         let createSceneResult;
+        signal?.addEventListener("abort", disposeCancelledEngine, { once: true });
         try {
             createSceneResult = await (createScene(engine, canvas) ?? createScene());
         } catch (e) {
+            signal?.throwIfAborted();
             Logger.Warn("Initial scene creation failed: " + (e as Error).message);
 
             const shimmed = new Set<string>();
@@ -627,6 +802,7 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
                     createSceneResult = await (createScene(engine, canvas) ?? createScene());
                     break; // success
                 } catch (e2) {
+                    signal?.throwIfAborted();
                     lastErr = e2;
                     continue; // see if there’s another missing global
                 }
@@ -638,7 +814,10 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
                 }
                 throw lastErr;
             }
+        } finally {
+            signal?.removeEventListener("abort", disposeCancelledEngine);
         }
+        signal?.throwIfAborted();
         return [createSceneResult, engine];
     }
 

@@ -115,6 +115,7 @@ export class PBRAnisotropicConfiguration extends MaterialPluginBase {
 
     constructor(material: PBRBaseMaterial, addToPluginList = true) {
         super(material, "PBRAnisotropic", 110, new MaterialAnisotropicDefines(), addToPluginList);
+        this._bindsMaterialValuesOnly = true;
 
         this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[Constants.MATERIAL_TextureDirtyFlag];
         this._internalMarkAllSubMeshesAsMiscDirty = material._dirtyCallbacks[Constants.MATERIAL_MiscDirtyFlag];
@@ -271,6 +272,11 @@ export class PBRAnisotropicConfiguration extends MaterialPluginBase {
      */
     public override getSamplers(samplers: string[]): void {
         samplers.push("anisotropySampler");
+    }
+
+    /** @internal */
+    public override _getFragmentSamplerCountForLightBudget(defines: MaterialAnisotropicDefines): number {
+        return Number(!!defines.ANISOTROPIC && !!defines.ANISOTROPIC_TEXTURE);
     }
 
     public override getUniforms(): { ubo?: Array<{ name: string; size: number; type: string }>; vertex?: string; fragment?: string } {

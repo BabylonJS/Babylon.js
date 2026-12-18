@@ -29,8 +29,6 @@ const TempMatrix = /*#__PURE__*/ Matrix.Identity();
 const TempMatrix2 = /*#__PURE__*/ new Matrix();
 const TempVec1 = /*#__PURE__*/ new Vector3();
 const TempVec2 = /*#__PURE__*/ new Vector3();
-// `Matrix.asArray` returns its internal array, so it can be directly updated
-const TempMatrixArray = /*#__PURE__*/ TempMatrix.asArray();
 
 // BoundingBox copies from it, so it's safe to reuse vectors here
 const DummyBoundingBox = /*#__PURE__*/ new BoundingBox(TempVec1, TempVec1);
@@ -574,7 +572,8 @@ export class BoundingBoxRenderer implements ISceneComponent {
             const diff = max.subtractToRef(min, TempVec2);
             const median = min.addToRef(diff.scaleToRef(0.5, TempVec1), TempVec1);
 
-            const m = TempMatrixArray;
+            // Not cached at module scope: enabling high precision matrices replaces the internal array.
+            const m = TempMatrix.asArray();
 
             // Directly update the matrix values in column-major order
             m[0] = diff._x; // Scale X
@@ -658,6 +657,9 @@ export class BoundingBoxRenderer implements ISceneComponent {
 
         // Draw order
         engine.drawElementsType(Material.LineListDrawMode, 0, 24, instancesCount);
+
+        // Reset the instance divisors of the world attributes, the next non instanced draw could use the same locations
+        engine.unbindInstanceAttributes();
 
         this.onAfterBoxRenderingObservable.notifyObservers(DummyBoundingBox);
 
@@ -800,12 +802,23 @@ export function RegisterBoundingBoxRenderer(): void {
         return this._boundingBoxRenderer;
     };
 
-    Object.defineProperty(AbstractMesh.prototype, "showBoundingBox", {
+    Object.defineProperty(AbstractMesh.prototype, "_showBoundingBox", {
         get: function (this: AbstractMesh) {
-            return this._showBoundingBox || false;
+            return this._internalAbstractMeshDataInfo._showBoundingBox;
         },
         set: function (this: AbstractMesh, value: boolean) {
-            this._showBoundingBox = value;
+            this._internalAbstractMeshDataInfo._showBoundingBox = value;
+        },
+        enumerable: false,
+        configurable: true,
+    });
+
+    Object.defineProperty(AbstractMesh.prototype, "showBoundingBox", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._showBoundingBox || false;
+        },
+        set: function (this: AbstractMesh, value: boolean) {
+            this._internalAbstractMeshDataInfo._showBoundingBox = value;
             // Lazyly creates a BB renderer if needed.
             if (value) {
                 this.getScene().getBoundingBoxRenderer();

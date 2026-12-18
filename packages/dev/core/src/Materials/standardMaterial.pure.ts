@@ -4,6 +4,7 @@ import { serialize, serializeAsColor3, expandToProperty, serializeAsFresnelParam
 import { SmartArray } from "../Misc/smartArray";
 import { type IAnimatable } from "../Animations/animatable.interface";
 import { type Nullable } from "../types";
+import { type UniformBuffer } from "./uniformBuffer";
 import { Scene } from "../scene.pure";
 import { type Matrix } from "../Maths/math.vector.pure";
 import { Color3, TmpColors } from "../Maths/math.color.pure";
@@ -20,13 +21,14 @@ import { type ICustomShaderNameResolveOptions } from "../Materials/material";
 import { MaterialPluginEvent } from "./materialPluginEvent";
 import { MaterialDefines } from "../Materials/materialDefines";
 import { PushMaterial } from "./pushMaterial";
+import { ShaderLanguage } from "./shaderLanguage";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { type CubeTexture } from "../Materials/Textures/cubeTexture.pure";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { MaterialFlags } from "./materialFlags";
 import { Constants } from "../Engines/constants";
 import { EffectFallbacks } from "./effectFallbacks";
-import { type Effect, type IEffectCreationOptions } from "./effect.pure";
+import { type IEffectCreationOptions } from "./effect.pure";
 import { DetailMapConfiguration } from "./material.detailMapConfiguration";
 import { AddClipPlaneUniforms, BindClipPlane } from "./clipPlaneMaterialHelper";
 import { PrepareVertexPullingUniforms, BindVertexPullingUniforms, type IVertexPullingMetadata } from "./vertexPullingHelper.functions";
@@ -46,6 +48,9 @@ import {
     PrepareAttributesForMorphTargets,
     PrepareDefinesForAttributes,
     PrepareDefinesForFrameBoundValues,
+    PrepareDefinesForEyeLayers,
+    PrepareDefinesForReflectionEyeLayers,
+    GetEyeLayersSamplerTexture,
     PrepareDefinesForLights,
     PrepareDefinesForIBL,
     PrepareDefinesForMergedUV,
@@ -57,6 +62,7 @@ import {
     PrepareUniformsAndSamplersList,
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
+    AreLightsReady,
 } from "./materialHelper.functions";
 import { SerializationHelper } from "../Misc/decorators.serialization";
 import { _ShaderImportLoader } from "../Misc/shaderImportLoader";
@@ -67,8 +73,6 @@ import { ImageProcessingMixin } from "./imageProcessing";
 import { RegisterClass } from "../Misc/typeStore";
 
 /* eslint-disable @typescript-eslint/naming-convention */
-
-const onCreatedEffectParameters = { effect: null as unknown as Effect, subMesh: null as unknown as Nullable<SubMesh> };
 
 class StandardMaterialDefinesBase extends PrepassDefinesMixin(UVDefinesMixin(MaterialDefines)) {}
 
@@ -176,6 +180,10 @@ export class StandardMaterialDefines extends ImageProcessingDefinesMixin(Standar
     public RGBDREFLECTION = false;
     public RGBDREFRACTION = false;
     public MULTIVIEW = false;
+    public REFLECTIONMAP_EYE_LAYERS = false;
+    public REFLECTIONMAP_EYE_LAYERS_HIGHP = false;
+    public REFRACTIONMAP_EYE_LAYERS = false;
+    public REFRACTIONMAP_EYE_LAYERS_HIGHP = false;
     public ORDER_INDEPENDENT_TRANSPARENCY = false;
     public ORDER_INDEPENDENT_TRANSPARENCY_16BITS = false;
     public CAMERA_ORTHOGRAPHIC = false;
@@ -663,6 +671,33 @@ export class StandardMaterial extends StandardMaterialBase {
     }
 
     /**
+     * @internal
+     * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
+    /**
+     * @internal
+     * The eye layers are sampled by the reflection in projection mode and by the refraction (2D textures, see _samplesEyeLayers): any other
+     * slot, mode or plugin samples the texture itself
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        const reflects = this._reflectionTexture === texture;
+        if (!reflects && this._refractionTexture !== texture) {
+            return !this.hasTexture(texture);
+        }
+        if (!this._samplesEyeLayers() || texture.isCube || (reflects && texture.coordinatesMode !== Constants.TEXTURE_PROJECTION_MODE)) {
+            return false;
+        }
+        return !this._hasTextureInOtherSlots(texture);
+    }
+
+    /**
      * Gets the current class name of the material e.g. "StandardMaterial"
      * Mainly use in serialization.
      * @returns the class name
@@ -727,6 +762,32 @@ export class StandardMaterial extends StandardMaterialBase {
     }
 
     /**
+     * @internal
+     */
+    public override _getAlphaTestFactor(): number {
+        // With a transparency mode, the alpha test compares the product of every alpha source, the material alpha
+        // included (ALPHATEST_AFTERALLALPHACOMPUTATIONS), and the diffuse alpha only with ALPHAFROMDIFFUSE. Report the
+        // material alpha only when that product is the material alpha times the diffuse alpha. With other sources that
+        // a pass sampling the diffuse texture alone cannot reproduce, or a custom shader, keep 1: the diffuse alpha
+        // alone, as before. Keep 1 as well when parallax or texture repetition moves the color pass's diffuse sample
+        // away from the plain UV that the depth passes sample. Both follow the define preparation's engine checks.
+        const engine = this.getScene().getEngine();
+        const usesParallax = this._useParallax && !!this._bumpTexture && StandardMaterial.BumpTextureEnabled && engine.getCaps().standardDerivatives;
+        const usesTextureRepetition = this.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
+        const testsMaterialTimesDiffuseAlpha =
+            !this.customShaderNameResolve &&
+            !usesParallax &&
+            !usesTextureRepetition &&
+            this.transparencyMode !== null &&
+            this._shouldUseAlphaFromDiffuseTexture() &&
+            StandardMaterial.DiffuseTextureEnabled &&
+            this.getScene().texturesEnabled &&
+            !(this._opacityTexture && StandardMaterial.OpacityTextureEnabled) &&
+            !(this._opacityFresnelParameters?.isEnabled && StandardMaterial.FresnelEnabled);
+        return testsMaterialTimesDiffuseAlpha ? this.alpha : 1;
+    }
+
+    /**
      * Get if the submesh is ready to be used and all its information available.
      * Child classes can use it to update shaders
      * @param mesh defines the mesh to check
@@ -760,8 +821,6 @@ export class StandardMaterial extends StandardMaterialBase {
 
         const engine = scene.getEngine();
 
-        // Lights
-        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
         defines.SKIP_OUT_OF_RANGE_LIGHTING = this._skipOutOfRangeLighting;
 
         if (!AreLightsTexturesReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting)) {
@@ -986,15 +1045,6 @@ export class StandardMaterial extends StandardMaterialBase {
             }
         }
 
-        // Check if lights are ready
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
-        }
-
         // Misc.
         PrepareDefinesForMisc(
             mesh,
@@ -1013,10 +1063,28 @@ export class StandardMaterial extends StandardMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
 
-        // External config
+        // In multiview, a mirror or a refraction (2D textures sampled in projection mode) can hold the view of each eye in a layer
+        const samplesEyeLayers = this._samplesEyeLayers();
+        PrepareDefinesForReflectionEyeLayers(this._reflectionTexture, defines, samplesEyeLayers);
+        PrepareDefinesForEyeLayers(
+            this._refractionTexture,
+            defines,
+            "REFRACTIONMAP_EYE_LAYERS",
+            "REFRACTIONMAP_EYE_LAYERS_HIGHP",
+            samplesEyeLayers && defines.REFRACTION && !defines.REFRACTIONMAP_3D
+        );
+
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
+
+        // Check only the lights in the shader's prepared slots.
+        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, defines["LIGHTCOUNT"], this._disableLighting)) {
+            return false;
+        }
 
         // Attribs
         PrepareDefinesForAttributes(mesh, defines, true, true, true);
@@ -1136,6 +1204,7 @@ export class StandardMaterial extends StandardMaterialBase {
                 "view",
                 "viewProjection",
                 "vEyePosition",
+                "viewportInfo",
                 "vLightsType",
                 "vAmbientColor",
                 "vDiffuseColor",
@@ -1291,14 +1360,12 @@ export class StandardMaterial extends StandardMaterialBase {
             this._eventInfo.customCode = undefined;
 
             if (effect) {
-                if (this._onEffectCreatedObservable) {
-                    onCreatedEffectParameters.effect = effect;
-                    onCreatedEffectParameters.subMesh = subMesh;
-                    this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters);
-                }
+                this._notifyEffectCreated(effect, subMesh);
 
                 // Use previous effect while new one is compiling
                 if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+                    // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                    drawWrapper._holdEffect(effect);
                     defines.markAsUnprocessed();
 
                     forceWasNotReadyPreviously = this.isFrozen;
@@ -1310,7 +1377,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     }
                 } else {
                     scene.resetCachedMaterial();
-                    subMesh.setEffect(effect, defines, this._materialContext);
+                    subMesh._takeEffect(effect, defines, this._materialContext);
                 }
             }
         }
@@ -1326,6 +1393,14 @@ export class StandardMaterial extends StandardMaterialBase {
         this._checkScenePerformancePriority();
 
         return true;
+    }
+
+    /**
+     * @returns the managed uniform buffer of the material, which bindForSubMesh binds to the "Material" uniform block
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffer;
     }
 
     /**
@@ -1584,7 +1659,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     if (this._reflectionTexture.isCube) {
                         effect.setTexture("reflectionCubeSampler", this._reflectionTexture);
                     } else {
-                        effect.setTexture("reflection2DSampler", this._reflectionTexture);
+                        effect.setTexture("reflection2DSampler", GetEyeLayersSamplerTexture(this._reflectionTexture, defines, effect, "REFLECTIONMAP_EYE_LAYERS"));
                     }
                 }
 
@@ -1608,7 +1683,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     if (this._refractionTexture.isCube) {
                         effect.setTexture("refractionCubeSampler", this._refractionTexture);
                     } else {
-                        effect.setTexture("refraction2DSampler", this._refractionTexture);
+                        effect.setTexture("refraction2DSampler", GetEyeLayersSamplerTexture(this._refractionTexture, defines, effect, "REFRACTIONMAP_EYE_LAYERS"));
                     }
                 }
             }
@@ -1667,7 +1742,7 @@ export class StandardMaterial extends StandardMaterialBase {
 
             // image processing
             if (this._imageProcessingConfiguration && !this._imageProcessingConfiguration.applyByPostProcess) {
-                this._imageProcessingConfiguration.bind(this._activeEffect);
+                this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
             }
         }
 
@@ -1719,6 +1794,19 @@ export class StandardMaterial extends StandardMaterialBase {
         }
 
         return results;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: StandardMaterialDefines): number {
+        return (
+            Number(defines.DIFFUSE) +
+            Number(defines.AMBIENT) +
+            Number(defines.OPACITY) +
+            Number(defines.EMISSIVE) +
+            Number(defines.LIGHTMAP) +
+            Number(defines.BUMP) +
+            Number(defines.REFRACTION)
+        );
     }
 
     /**
@@ -1773,6 +1861,11 @@ export class StandardMaterial extends StandardMaterialBase {
      * @returns a boolean specifying if the material uses the texture
      */
     public override hasTexture(texture: BaseTexture): boolean {
+        return this._reflectionTexture === texture || this._refractionTexture === texture || this._hasTextureInOtherSlots(texture);
+    }
+
+    // whether the material uses a texture elsewhere than as its reflection or its refraction (its plugins included)
+    private _hasTextureInOtherSlots(texture: BaseTexture): boolean {
         if (super.hasTexture(texture)) {
             return true;
         }
@@ -1789,10 +1882,6 @@ export class StandardMaterial extends StandardMaterialBase {
             return true;
         }
 
-        if (this._reflectionTexture === texture) {
-            return true;
-        }
-
         if (this._emissiveTexture === texture) {
             return true;
         }
@@ -1806,10 +1895,6 @@ export class StandardMaterial extends StandardMaterialBase {
         }
 
         if (this._lightmapTexture === texture) {
-            return true;
-        }
-
-        if (this._refractionTexture === texture) {
             return true;
         }
 
@@ -1844,7 +1929,7 @@ export class StandardMaterial extends StandardMaterialBase {
     /**
      * Makes a duplicate of the material, and gives it a new name
      * @param name defines the new name for the duplicated material
-     * @param cloneTexturesOnlyOnce - if a texture is used in more than one channel (e.g diffuse and opacity), only clone it once and reuse it on the other channels. Default false.
+     * @param cloneTexturesOnlyOnce - if a texture is used in more than one channel (e.g diffuse and opacity), only clone it once and reuse it on the other channels. Default true.
      * @param rootUrl defines the root URL to use to load textures
      * @returns the cloned material
      */

@@ -42,6 +42,10 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
         }
 
         this._currentRenderTarget = null;
+        if (this._lazyClearPending) {
+            // the default framebuffer is the current target again
+            this._lazyClearArmed = this._lazyClearTarget === null;
+        }
 
         this._mrtAttachments = [];
         this._cacheRenderPipeline.setMRT([]);
@@ -209,7 +213,6 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
         if (depthStencilTexture) {
             depthStencilTexture.incrementReferences();
             textures[textureCount] = depthStencilTexture;
-            this._internalTexturesCache.push(depthStencilTexture);
         }
 
         rtWrapper.setTextures(textures);
@@ -255,6 +258,17 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
             rtWrapper._depthStencilTexture.samples = samples;
         }
 
+        const webgpuRtWrapper = rtWrapper as WebGPURenderTargetWrapper;
+        if (webgpuRtWrapper._clearPendingColorResolves) {
+            webgpuRtWrapper._clearPendingColorResolves();
+            webgpuRtWrapper._clearPendingDepthResolves();
+        } else {
+            webgpuRtWrapper._unresolvedColorSubresources = undefined;
+            webgpuRtWrapper._unresolvedColorSubresourceCount = 0;
+            webgpuRtWrapper._unresolvedDepthLayers = undefined;
+            webgpuRtWrapper._unresolvedDepthLayerCount = 0;
+        }
+
         rtWrapper._samples = samples;
 
         return samples;
@@ -291,6 +305,7 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
         if (this._currentRenderPass) {
             // the render pass has already been created, we need to call setMRTAttachments to update the state of the attachments
             this._cacheRenderPipeline.setMRTAttachments(attachments);
+            this._setActiveMRTMSAAEnabledMask(attachments);
         } else {
             // the render pass is not created yet so we don't need to call setMRTAttachments: it will be called as part of the render pass creation (see WebGPUEngine._startRenderTargetRenderPass)
         }

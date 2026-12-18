@@ -5,9 +5,9 @@ import { WebGPURenderItemBeginOcclusionQuery, WebGPURenderItemEndOcclusionQuery 
 import { type PerfCounter } from "../../../Misc/perfCounter";
 import { type OcclusionQuery } from "../../../Engines/AbstractEngine/abstractEngine.query.pure";
 
-// eslint-disable-next-line import/no-duplicates
+// eslint-disable-next-line no-duplicate-imports
 
-// eslint-disable-next-line import/no-duplicates
+// eslint-disable-next-line no-duplicate-imports
 
 export {};
 
@@ -49,6 +49,11 @@ export function RegisterEnginesWebGPUExtensionsEngineQuery(): void {
     };
 
     ThinWebGPUEngine.prototype.beginOcclusionQuery = function (algorithmType: number, query: OcclusionQuery): boolean {
+        if (this._lazyClearPending) {
+            // a draw in the query that samples the target of the recorded clear would issue it, ending the render pass of the query
+            // (see AbstractEngine.lazyClear)
+            this._flushLazyClear();
+        }
         if (this.compatibilityMode) {
             if (this._occlusionQueryActive) {
                 return false;
@@ -56,12 +61,16 @@ export function RegisterEnginesWebGPUExtensionsEngineQuery(): void {
 
             const renderPass = this._getCurrentRenderPass();
             if (renderPass && this._occlusionQuery.canBeginQuery(query as number)) {
+                // Batched draws issued before the query must not be counted by it.
+                this._flushRenderPassCommands();
                 renderPass.beginOcclusionQuery(query as number);
                 this._occlusionQueryActive = true;
+                this._lazyClearQueryOpen = true;
                 return true;
             }
         } else {
             this._bundleList.addItem(new WebGPURenderItemBeginOcclusionQuery(query as number));
+            this._lazyClearQueryOpen = true;
             return true;
         }
 
@@ -69,8 +78,12 @@ export function RegisterEnginesWebGPUExtensionsEngineQuery(): void {
     };
 
     ThinWebGPUEngine.prototype.endOcclusionQuery = function (): ThinWebGPUEngine {
+        this._lazyClearQueryOpen = false;
         if (this.compatibilityMode) {
             if (this._occlusionQueryActive) {
+                // Batched draws issued while the query was open must be recorded inside it, otherwise the
+                // query reports zero samples and the mesh is wrongly considered occluded.
+                this._flushRenderPassCommands();
                 this._currentRenderPass?.endOcclusionQuery();
                 this._occlusionQueryActive = false;
             }

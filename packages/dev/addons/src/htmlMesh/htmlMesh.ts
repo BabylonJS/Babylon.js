@@ -71,7 +71,7 @@ export class HtmlMesh extends Mesh {
     private _fitStrategy: FitStrategyType = FitStrategy.NONE;
 
     /**
-     * Contruct an instance of HtmlMesh
+     * Construct an instance of HtmlMesh
      * @param scene
      * @param id The id of the mesh.  Will be used as the id of the HTML element as well.
      * @param options object with optional parameters
@@ -163,7 +163,7 @@ export class HtmlMesh extends Mesh {
 
     /**
      * Sets the content of the element to the specified content adjusting the mesh scale to match and making it visible.
-     * If the the specified content is undefined, then it will make the mesh invisible.  In either case it will clear the
+     * If the specified content is undefined, then it will make the mesh invisible.  In either case it will clear the
      * element content first.
      * @param element The element to render as a mesh
      * @param width The width of the mesh in Babylon units

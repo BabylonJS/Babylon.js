@@ -16,6 +16,7 @@ export class WebGPUQuerySet {
     private _querySet: GPUQuerySet;
     private _queryBuffer: GPUBuffer;
     private _dstBuffers: GPUBuffer[] = [];
+    private _disposed = false;
 
     public get querySet(): GPUQuerySet {
         return this._querySet;
@@ -48,12 +49,12 @@ export class WebGPUQuerySet {
         }
     }
 
-    private _getBuffer(firstQuery: number, queryCount: number): GPUBuffer | null {
+    private _getBuffer(firstQuery: number, queryCount: number, encoder?: GPUCommandEncoder): GPUBuffer | null {
         if (!this._canUseMultipleBuffers && this._dstBuffers.length === 0) {
             return null;
         }
 
-        const encoderResult = this._device.createCommandEncoder();
+        const encoderResult = encoder ?? this._device.createCommandEncoder();
 
         let buffer: GPUBuffer;
         if (this._dstBuffers.length === 0) {
@@ -71,29 +72,35 @@ export class WebGPUQuerySet {
         encoderResult.resolveQuerySet(this._querySet, firstQuery, queryCount, this._queryBuffer, 0);
         encoderResult.copyBufferToBuffer(this._queryBuffer, 0, buffer, 0, 8 * queryCount);
 
-        this._device.queue.submit([encoderResult.finish()]);
+        if (!encoder) {
+            this._device.queue.submit([encoderResult.finish()]);
+        }
 
         return buffer;
     }
 
-    public async readValues(firstQuery = 0, queryCount = 1): Promise<BigUint64Array | null> {
-        const buffer = this._getBuffer(firstQuery, queryCount);
+    public async readValues(firstQuery = 0, queryCount = 1, encoder?: GPUCommandEncoder): Promise<BigUint64Array | null> {
+        const buffer = this._getBuffer(firstQuery, queryCount, encoder);
         if (buffer === null) {
             return null;
         }
         const engineId = this._engine.uniqueId;
 
         try {
+            if (encoder) {
+                // resolved in that encoder after its queries: mapped once the engine submits it, a wait its readbacks share
+                await this._engine._whenSubmittedAsync();
+            }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
             const arrayBuf = new BigUint64Array(buffer.getMappedRange()).slice();
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
 
             return arrayBuf;
         } catch (err) {
-            if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
+            if (this._readbackWasAborted(err, engineId)) {
                 // Engine disposed or context loss/restoration
                 return null;
             }
@@ -101,63 +108,102 @@ export class WebGPUQuerySet {
         }
     }
 
-    public async readValue(firstQuery = 0): Promise<number | null> {
-        const buffer = this._getBuffer(firstQuery, 1);
+    public async readValue(firstQuery = 0, encoder?: GPUCommandEncoder): Promise<number | null> {
+        const buffer = this._getBuffer(firstQuery, 1, encoder);
         if (buffer === null) {
             return null;
         }
         const engineId = this._engine.uniqueId;
 
         try {
+            if (encoder) {
+                // resolved in that encoder after its queries: mapped once the engine submits it, a wait its readbacks share
+                await this._engine._whenSubmittedAsync();
+            }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
             const arrayBuf = new BigUint64Array(buffer.getMappedRange());
             const value = Number(arrayBuf[0]);
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
 
             return value;
         } catch (err) {
-            if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
-                // Engine disposed or context loss/restoration
-                return 0;
+            if (this._readbackWasAborted(err, engineId)) {
+                // Engine disposed or context loss/restoration: no sample, so that a cancelled readback is not recorded as a 0 ns duration
+                return null;
             }
             throw err;
         }
     }
 
-    public async readTwoValuesAndSubtract(firstQuery = 0): Promise<number | null> {
-        const buffer = this._getBuffer(firstQuery, 2);
+    public async readTwoValuesAndSubtract(firstQuery = 0, encoder?: GPUCommandEncoder, onRawValues?: (first: bigint, second: bigint) => void): Promise<number | null> {
+        const buffer = this._getBuffer(firstQuery, 2, encoder);
         if (buffer === null) {
             return null;
         }
         const engineId = this._engine.uniqueId;
 
         try {
+            if (encoder) {
+                // resolved in that encoder after its queries: mapped once the engine submits it, a wait its readbacks share
+                await this._engine._whenSubmittedAsync();
+            }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
             const arrayBuf = new BigUint64Array(buffer.getMappedRange());
-            const value = Number(arrayBuf[1] - arrayBuf[0]);
+            const first = arrayBuf[0];
+            const second = arrayBuf[1];
+            const value = Number(second - first);
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
+
+            onRawValues?.(first, second);
 
             return value;
         } catch (err) {
-            if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
-                // Engine disposed or context loss/restoration
-                return 0;
+            if (this._readbackWasAborted(err, engineId)) {
+                // Engine disposed or context loss/restoration: no sample, so that a cancelled readback is not recorded as a 0 ns duration
+                return null;
             }
             throw err;
         }
     }
 
-    public dispose() {
+    // The device can be lost before the engine is restored with a new uniqueId: the pending mapAsync then rejects right away with an
+    // AbortError (the buffer was unmapped or destroyed before the mapping resolved), while the engine still has the old uniqueId
+    private _readbackWasAborted(err: unknown, engineId: number): boolean {
+        return this._engine.isDisposed || this._engine.uniqueId !== engineId || (err as { name?: unknown } | null)?.name === "AbortError";
+    }
+
+    // A buffer whose readback is done goes back to the pool. If the query set was disposed meanwhile, however it was, the buffer is
+    // destroyed: its copy was submitted and it is unmapped, so nothing uses it, and no frame may come to destroy it later.
+    private _recycleBuffer(buffer: GPUBuffer): void {
+        if (!this._disposed) {
+            this._dstBuffers[this._dstBuffers.length] = buffer;
+        } else {
+            buffer.destroy();
+        }
+    }
+
+    /**
+     * Destroys the query set and releases its buffers
+     * @param destroyBuffersNow destroys the buffers now rather than at the end of the next frame; only when no command that is not
+     * submitted yet uses them
+     */
+    public dispose(destroyBuffersNow = false) {
+        this._disposed = true;
         this._querySet.destroy();
-        this._bufferManager.releaseBuffer(this._queryBuffer);
-        for (let i = 0; i < this._dstBuffers.length; ++i) {
-            this._bufferManager.releaseBuffer(this._dstBuffers[i]);
+        const buffers = [this._queryBuffer, ...this._dstBuffers];
+        this._dstBuffers.length = 0;
+        for (const buffer of buffers) {
+            if (destroyBuffersNow) {
+                buffer.destroy();
+            } else {
+                this._bufferManager.releaseBuffer(buffer);
+            }
         }
     }
 }

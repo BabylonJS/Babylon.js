@@ -1,4 +1,13 @@
-import { type AbstractEngine, type Camera, type DirectionalLight, type FrameGraph, type FrameGraphObjectList, type FrameGraphTextureHandle } from "core/index";
+import {
+    type AbstractEngine,
+    type Camera,
+    type DirectionalLight,
+    type Effect,
+    type FrameGraph,
+    type FrameGraphObjectList,
+    type FrameGraphTextureHandle,
+    type Nullable,
+} from "core/index";
 import { FrameGraphVolumetricLightingBlendVolumeTask } from "./volumetricLightingBlendVolumeTask";
 import { Matrix, TmpVectors, Vector2, Vector3, Vector4 } from "core/Maths/math.vector.pure";
 import { Color3, Color4 } from "core/Maths/math.color.pure";
@@ -8,8 +17,10 @@ import { FrameGraphClearTextureTask } from "../Texture/clearTextureTask";
 import { FrameGraphObjectRendererTask } from "../Rendering/objectRendererTask";
 import { ShaderMaterial } from "core/Materials/shaderMaterial.pure";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { ComputeViewportClipToTargetClipToRef } from "core/Cameras/cameraEyes.functions";
 
 const InvViewProjectionMatrix = new Matrix();
+const ClipToTargetMatrix = new Matrix();
 
 /**
  * A frame graph task that performs volumetric lighting.
@@ -159,6 +170,7 @@ export class FrameGraphVolumetricLightingTask extends FrameGraphTask {
     private readonly _renderLightingVolumeTask: FrameGraphObjectRendererTask;
     private readonly _blendLightingVolumeTask: FrameGraphVolumetricLightingBlendVolumeTask;
     private _renderLightingVolumeMaterial: ShaderMaterial;
+    private _materialReverseDepth: boolean;
 
     /**
      * Creates a new FrameGraphVolumetricLightingTask.
@@ -176,6 +188,7 @@ export class FrameGraphVolumetricLightingTask extends FrameGraphTask {
         }
 
         this.enableExtinction = enableExtinction;
+        this._materialReverseDepth = frameGraph.engine.useReverseDepthBuffer;
 
         const isWebGPU = this._frameGraph.engine.isWebGPU;
 
@@ -191,7 +204,9 @@ export class FrameGraphVolumetricLightingTask extends FrameGraphTask {
         this._renderLightingVolumeMaterial.backFaceCulling = false;
         this._renderLightingVolumeMaterial.alphaMode = Constants.ALPHA_ADD;
         this._renderLightingVolumeMaterial.onBindObservable.add(() => {
-            this._renderLightingVolumeMaterial.bindEyePosition(this._renderLightingVolumeMaterial.getEffect());
+            const effect = this._renderLightingVolumeMaterial.getEffect();
+            this._renderLightingVolumeMaterial.bindEyePosition(effect);
+            this._bindInverseViewProjection(effect);
         });
 
         this._clearLightingVolumeTextureTask = new FrameGraphClearTextureTask(`clear lighting volume texture`, frameGraph);
@@ -220,6 +235,7 @@ export class FrameGraphVolumetricLightingTask extends FrameGraphTask {
     }
 
     public override isReady() {
+        this._updateMaterialDepthOrder();
         return (
             this._renderLightingVolumeMaterial.isReady() &&
             this._clearLightingVolumeTextureTask.isReady() &&
@@ -228,8 +244,46 @@ export class FrameGraphVolumetricLightingTask extends FrameGraphTask {
         );
     }
 
+    private _updateMaterialDepthOrder(): void {
+        const reverseDepth = this._frameGraph.engine.useReverseDepthBuffer;
+        if (this._materialReverseDepth === reverseDepth) {
+            return;
+        }
+
+        const drawWrapper = this._renderLightingVolumeMaterial._getDrawWrapper();
+        drawWrapper._releaseEffects(true);
+        drawWrapper.setEffect(null, null);
+        this._renderLightingVolumeMaterial.resetDrawCache();
+        this._materialReverseDepth = reverseDepth;
+    }
+
     public override getClassName(): string {
         return "FrameGraphVolumetricLightingTask";
+    }
+
+    private _volumeTextureWidth = 0;
+    private _volumeTextureHeight = 0;
+
+    /**
+     * Binds the inverse of the view-projection of the camera rendering the lighting volume, which reconstructs the positions of the pixels of the
+     * depth texture. The eyes of a stereo or XR camera render the lighting volume one at a time (the object renderer renders each eye in its viewport),
+     * each with its own view, off-axis projection and viewport: the transformation from the clip space of the viewport of the eye to the clip space
+     * of the texture is part of the inverse, which reconstructs from the coordinates of the texture (gl_FragCoord / outputTextureSize).
+     * @param effect defines the effect of the material rendering the lighting volume
+     */
+    private _bindInverseViewProjection(effect: Nullable<Effect>): void {
+        const scene = this._frameGraph.scene;
+        // the camera the object renderer renders (an eye of the camera, or the camera), and its transformation
+        const camera = scene.activeCamera;
+        if (!effect || !camera) {
+            return;
+        }
+        // the viewport the object renderer renders the camera in
+        const viewport = camera.rigParent ? camera.rigParent.viewport : camera.viewport;
+        ComputeViewportClipToTargetClipToRef(viewport, this._volumeTextureWidth, this._volumeTextureHeight, ClipToTargetMatrix);
+        scene.getTransformMatrix().multiplyToRef(ClipToTargetMatrix, InvViewProjectionMatrix);
+        InvViewProjectionMatrix.invert();
+        effect.setMatrix("invViewProjection", InvViewProjectionMatrix);
     }
 
     public record(skipCreationOfDisabledPasses = false) {
@@ -264,13 +318,14 @@ export class FrameGraphVolumetricLightingTask extends FrameGraphTask {
             new Vector2(targetTextureSize.width / volumeTextureSize.width, targetTextureSize.height / volumeTextureSize.height)
         );
         this._renderLightingVolumeMaterial.setVector2("outputTextureSize", new Vector2(volumeTextureSize.width, volumeTextureSize.height));
+        this._volumeTextureWidth = volumeTextureSize.width;
+        this._volumeTextureHeight = volumeTextureSize.height;
 
         const passUpdateMaterial = this._frameGraph.addPass(this.name);
 
         passUpdateMaterial.setExecuteFunc(() => {
-            this.camera.getTransformationMatrix().invertToRef(InvViewProjectionMatrix);
-
-            this._renderLightingVolumeMaterial.setMatrix("invViewProjection", InvViewProjectionMatrix);
+            this._updateMaterialDepthOrder();
+            // the inverse view-projection is bound for each camera rendering the lighting volume (_bindInverseViewProjection)
             this._renderLightingVolumeMaterial.setVector3("lightDir", this.light.direction.normalizeToRef(TmpVectors.Vector3[0]));
         });
 

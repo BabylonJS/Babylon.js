@@ -1,4 +1,4 @@
-import { type Nullable, type Scene, type EffectWrapperCreationOptions } from "core/index";
+import { type Nullable, type Scene, type EffectWrapperCreationOptions, type Effect } from "core/index";
 import { Constants } from "core/Engines/constants";
 import { EffectWrapper } from "core/Materials/effectRenderer.pure";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
@@ -29,8 +29,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         "projection",
         "near",
         "texelSize",
-        "xViewport",
-        "yViewport",
+        "inverseProjection",
         "viewport",
         "maxZ",
         "minZAspect",
@@ -122,8 +121,48 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         return this._epsilon;
     }
 
+    private _isEffectOrthographic = false;
+
+    // One reference per camera projection mode (perspective, orthographic), so that switching between a perspective and an
+    // orthographic camera reuses the effect already compiled for the other mode instead of releasing it on each switch.
+    // No initializer: the base constructor already calls updateEffect().
+    private _cameraModeEffects?: [Nullable<Effect>, Nullable<Effect>];
+
     public override updateEffect() {
+        this._isEffectOrthographic = this._isCameraOrthographic();
         super.updateEffect(this._getDefinesForSSAO());
+        this._keepEffectForCameraMode();
+    }
+
+    private _keepEffectForCameraMode() {
+        const effect = this._drawWrapper.effect;
+        const index = this._isEffectOrthographic ? 1 : 0;
+        this._cameraModeEffects ??= [null, null];
+        const keptEffect = this._cameraModeEffects[index];
+        if (keptEffect === effect) {
+            return;
+        }
+        if (effect) {
+            effect._refCount++;
+        }
+        this._cameraModeEffects[index] = effect;
+        keptEffect?.dispose();
+    }
+
+    private _releaseCameraModeEffects() {
+        this._cameraModeEffects?.[0]?.dispose();
+        this._cameraModeEffects?.[1]?.dispose();
+        this._cameraModeEffects = undefined;
+    }
+
+    /**
+     * Rebuilds the effect if the camera's projection mode differs from the one the current effect was built for.
+     * Does nothing without a camera.
+     */
+    public updateEffectForCameraMode() {
+        if (this.camera && this._isEffectOrthographic !== this._isCameraOrthographic()) {
+            this.updateEffect();
+        }
     }
 
     private _scene: Scene;
@@ -131,6 +170,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
     private _sampleSphere: number[];
     private readonly _normalWorldToViewMatrix = new Matrix();
     private readonly _normalWorldToView = new Float32Array(9);
+    private readonly _inverseProjection = new Matrix();
 
     constructor(name: string, scene: Scene, options?: EffectWrapperCreationOptions) {
         super({
@@ -178,14 +218,11 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         effect.setFloat("near", camera.minZ);
         if (camera.mode === Camera.PERSPECTIVE_CAMERA) {
             effect.setMatrix3x3("depthProjection", ThinSSAO2PostProcess.PERSPECTIVE_DEPTH_PROJECTION);
-            const viewportSize = Math.tan(camera.fov / 2);
-            if (camera.fovMode === Camera.FOVMODE_VERTICAL_FIXED) {
-                effect.setFloat("xViewport", viewportSize * this._scene.getEngine().getAspectRatio(camera, true));
-                effect.setFloat("yViewport", viewportSize);
-            } else {
-                effect.setFloat("xViewport", viewportSize);
-                effect.setFloat("yViewport", viewportSize / this._scene.getEngine().getAspectRatio(camera, true));
-            }
+            // The view rays of the pixels are unprojected with the inverse of the projection the samples are projected with, rather than built
+            // from the field of view and the aspect ratio: they are also right for off-axis (asymmetric) projections, like the ones of the eyes
+            // of XR headsets, and for tilted projection planes
+            projectionMatrix.invertToRef(this._inverseProjection);
+            effect.setMatrix("inverseProjection", this._inverseProjection);
         } else {
             const halfWidth = this._scene.getEngine().getRenderWidth() / 2.0;
             const halfHeight = this._scene.getEngine().getRenderHeight() / 2.0;
@@ -218,6 +255,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
 
     public override dispose() {
         this._randomTexture.dispose();
+        this._releaseCameraModeEffects();
 
         super.dispose();
     }
@@ -288,13 +326,17 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         return result;
     }
 
+    private _isCameraOrthographic() {
+        return this.camera?.mode === Camera.ORTHOGRAPHIC_CAMERA;
+    }
+
     private _getDefinesForSSAO() {
         const epsilon = this._epsilon ?? 0.02;
         const samples = this._samples ?? 8;
 
         let defines = `#define SSAO\n#define SAMPLES ${samples}\n#define EPSILON ${epsilon.toFixed(4)}`;
 
-        if (this.camera?.mode === Camera.ORTHOGRAPHIC_CAMERA) {
+        if (this._isCameraOrthographic()) {
             defines += `\n#define ORTHOGRAPHIC_CAMERA`;
         }
         if (this._normalsInWorldSpace) {

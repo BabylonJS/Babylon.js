@@ -1,6 +1,8 @@
 ﻿#ifdef ALPHATEST
 varying vec2 vUV;
 uniform sampler2D diffuseSampler;
+uniform float alphaCutOff;
+uniform float alphaTestFactor;
 #endif
 #include<clipPlaneFragmentDeclaration>
 
@@ -21,8 +23,13 @@ void main(void)
 #include<clipPlaneFragment>
 
 #ifdef ALPHATEST
-	if (texture2D(diffuseSampler, vUV).a < 0.4)
-		discard;
+	#ifdef ALPHAFROMRED
+		if (texture2D(diffuseSampler, vUV).r * alphaTestFactor < alphaCutOff)
+			discard;
+	#else
+		if (texture2D(diffuseSampler, vUV).a * alphaTestFactor < alphaCutOff)
+			discard;
+	#endif
 #endif
 
 #ifdef STORE_CAMERASPACE_Z

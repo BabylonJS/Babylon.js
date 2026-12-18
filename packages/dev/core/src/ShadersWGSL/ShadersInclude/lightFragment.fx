@@ -11,10 +11,11 @@
 
         #if defined(PBR) && defined(CLUSTLIGHT{X})
         {
-            let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
+            let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData.xy, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
             info = computeClusteredLighting{X}(
                 lightDataTexture{X},
                 light{X}.vLightData,
+                light{X}.vSliceData.zw,
                 vec2u(light{X}.vSliceRanges[sliceIndex].xy),
                 viewDirectionW,
                 normalW,
@@ -239,7 +240,7 @@
                 info = computeHemisphericLighting(viewDirectionW, normalW, light{X}.vLightData, diffuse{X}.rgb, light{X}.vLightSpecular.rgb, light{X}.vLightGround, glossiness);
             #elif defined(POINTLIGHT{X}) || defined(DIRLIGHT{X})
                 info = computeLighting(viewDirectionW, normalW, light{X}.vLightData, diffuse{X}.rgb, light{X}.vLightSpecular.rgb, diffuse{X}.a, glossiness);
-            #elif define(AREALIGHT{X}) && defined(AREALIGHTSUPPORTED)
+            #elif defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
                 #if defined(RECTAREALIGHTEMISSIONTEXTURE{X})
                         info = computeAreaLightingWithTexture(areaLightsLTC1Sampler, areaLightsLTC1SamplerSampler, areaLightsLTC2Sampler, areaLightsLTC2SamplerSampler, rectAreaLightEmissionTexture{X}, rectAreaLightEmissionTexture{X}Sampler, viewDirectionW, normalW, fragmentInputs.vPositionW, light{X}.vLightData.xyz, light{X}.vLightWidth.xyz, light{X}.vLightHeight.xyz, diffuse{X}.rgb, light{X}.vLightSpecular.rgb,
                     #ifdef AREALIGHTNOROUGHTNESS
@@ -259,8 +260,8 @@
                 #endif
             #elif defined(CLUSTLIGHT{X})
             {
-                let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
-                info = computeClusteredLighting{X}(lightDataTexture{X}, viewDirectionW, normalW, light{X}.vLightData, vec2u(light{X}.vSliceRanges[sliceIndex].xy), glossiness);
+                let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData.xy, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
+                info = computeClusteredLighting{X}(lightDataTexture{X}, viewDirectionW, normalW, light{X}.vLightData, light{X}.vSliceData.zw, vec2u(light{X}.vSliceRanges[sliceIndex].xy), glossiness);
             }
             #endif
         #endif

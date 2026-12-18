@@ -10,10 +10,13 @@ import { type Plane } from "core/Maths/math.plane";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { PickingInfo } from "core/Collisions/pickingInfo";
 import { EngineStore } from "core/Engines/engineStore";
+import { type AbstractEngine } from "core/Engines/abstractEngine";
 import { type Scene } from "core/scene";
 import { type Camera } from "core/Cameras/camera";
 import { type Mesh } from "core/Meshes/mesh";
 import { _ImportHelper } from "core/import.helper";
+
+type RayDepthConvention = Pick<AbstractEngine, "isNDCHalfZRange" | "useReverseDepthBuffer">;
 
 /**
  * Type used to define predicate for selecting meshes and instances (if exist)
@@ -422,6 +425,8 @@ export class Ray {
         segb.subtractToRef(sega, u);
 
         this.direction.scaleToRef(Ray._Rayl, v);
+        // tc runs along direction * Ray._Rayl, so the ray end is at tc = length / Ray._Rayl
+        const tMax = Math.min(this.length / Ray._Rayl, 1);
         o.addToRef(v, rsegb);
 
         sega.subtractToRef(o, w);
@@ -436,6 +441,7 @@ export class Ray {
             sD = discriminant; // sc = sN / sD, default sD = D >= 0
         let tN: number,
             tD = discriminant; // tc = tN / tD, default tD = D >= 0
+        let isClampedAtRayEnd = false;
 
         // compute the line parameters of the two closest points
         if (discriminant < Ray._Smallnum) {
@@ -473,22 +479,31 @@ export class Ray {
                 sN = -d;
                 sD = a;
             }
-        } else if (tN > tD) {
-            // tc > 1 => the t=1 edge is visible
-            tN = tD;
+        } else if (tN > tMax * tD) {
+            // tc > tMax => the ray end is visible
+            isClampedAtRayEnd = true;
+            tN = tMax * tD;
             // recompute sc for this edge
-            if (-d + b < 0.0) {
+            if (-d + b * tMax < 0.0) {
                 sN = 0;
-            } else if (-d + b > a) {
+            } else if (-d + b * tMax > a) {
                 sN = sD;
             } else {
-                sN = -d + b;
+                sN = -d + b * tMax;
                 sD = a;
             }
         }
         // finally do the division to get sc and tc
-        const sc = Math.abs(sN) < Ray._Smallnum ? 0.0 : sN / sD;
-        const tc = Math.abs(tN) < Ray._Smallnum ? 0.0 : tN / tD;
+        let sc: number, tc: number;
+        if (isClampedAtRayEnd) {
+            // tc is tMax and 0 <= sN <= sD, but for a short ray or segment both numerators can be below _Smallnum:
+            // keep the normalized values and only guard the division for a zero-length segment (sD = a = 0)
+            sc = sD > 0.0 ? sN / sD : 0.0;
+            tc = tMax;
+        } else {
+            sc = Math.abs(sN) < Ray._Smallnum ? 0.0 : sN / sD;
+            tc = Math.abs(tN) < Ray._Smallnum ? 0.0 : tN / tD;
+        }
 
         // get the difference of the two closest points
         const qtc = TmpVectors.Vector3[4];
@@ -499,7 +514,7 @@ export class Ray {
         const dP = TmpVectors.Vector3[6];
         qsc.subtractToRef(qtc, dP); // = S1(sc) - S2(tc)
 
-        const isIntersected = tc > 0 && tc <= this.length && dP.lengthSquared() < threshold * threshold; // return intersection result
+        const isIntersected = tc > 0 && tc <= 1 && dP.lengthSquared() < threshold * threshold; // return intersection result
 
         if (isIntersected) {
             return qsc.length();
@@ -517,6 +532,7 @@ export class Ray {
      * @param view view matrix
      * @param projection projection matrix
      * @param enableDistantPicking defines if picking should handle large values for mesh position/scaling (false by default)
+     * @param depthConvention defines the projection's depth range and order (defaults to the last created engine's convention)
      * @returns this ray updated
      */
     public update(
@@ -527,7 +543,8 @@ export class Ray {
         world: DeepImmutable<Matrix>,
         view: DeepImmutable<Matrix>,
         projection: DeepImmutable<Matrix>,
-        enableDistantPicking: boolean = false
+        enableDistantPicking: boolean = false,
+        depthConvention?: RayDepthConvention
     ): Ray {
         if (enableDistantPicking) {
             // With world matrices having great values (like 8000000000 on 1 or more scaling or position axis),
@@ -539,13 +556,13 @@ export class Ray {
                 Ray._RayDistant = Ray.Zero();
             }
 
-            Ray._RayDistant.unprojectRayToRef(x, y, viewportWidth, viewportHeight, Matrix.IdentityReadOnly, view, projection);
+            Ray._RayDistant.unprojectRayToRef(x, y, viewportWidth, viewportHeight, Matrix.IdentityReadOnly, view, projection, depthConvention);
 
             const tm = TmpVectors.Matrix[0];
             world.invertToRef(tm);
             Ray.TransformToRef(Ray._RayDistant, tm, this);
         } else {
-            this.unprojectRayToRef(x, y, viewportWidth, viewportHeight, world, view, projection);
+            this.unprojectRayToRef(x, y, viewportWidth, viewportHeight, world, view, projection, depthConvention);
         }
 
         return this;
@@ -666,6 +683,7 @@ export class Ray {
      * @param world defines the world matrix to use (can be set to Identity to go to world space)
      * @param view defines the view matrix to use
      * @param projection defines the projection matrix to use
+     * @param depthConvention defines the projection's depth range and order (defaults to the last created engine's convention)
      */
     public unprojectRayToRef(
         sourceX: float,
@@ -674,28 +692,33 @@ export class Ray {
         viewportHeight: number,
         world: DeepImmutable<Matrix>,
         view: DeepImmutable<Matrix>,
-        projection: DeepImmutable<Matrix>
+        projection: DeepImmutable<Matrix>,
+        depthConvention?: RayDepthConvention
     ): void {
         const matrix = TmpVectors.Matrix[0];
         world.multiplyToRef(view, matrix);
         matrix.multiplyToRef(projection, matrix);
         matrix.invert();
 
-        const engine = EngineStore.LastCreatedEngine;
+        const convention = depthConvention ?? EngineStore.LastCreatedEngine;
+        const reverseDepth = convention?.useReverseDepthBuffer;
+        const minNdcZ = convention?.isNDCHalfZRange ? 0 : -1;
         const nearScreenSource = TmpVectors.Vector3[0];
         nearScreenSource.x = (sourceX / viewportWidth) * 2 - 1;
         nearScreenSource.y = -((sourceY / viewportHeight) * 2 - 1);
-        nearScreenSource.z = engine?.useReverseDepthBuffer ? 1 : engine?.isNDCHalfZRange ? 0 : -1;
+        nearScreenSource.z = reverseDepth ? 1 : minNdcZ;
 
-        // far Z need to be close but < to 1 or camera projection matrix with maxZ = 0 will NaN
-        const farScreenSource = TmpVectors.Vector3[1].copyFromFloats(nearScreenSource.x, nearScreenSource.y, 1.0 - 1e-8);
-        const nearVec3 = TmpVectors.Vector3[2];
-        const farVec3 = TmpVectors.Vector3[3];
-        Vector3.TransformCoordinatesToRef(nearScreenSource, matrix, nearVec3);
-        Vector3.TransformCoordinatesToRef(farScreenSource, matrix, farVec3);
+        // In reversed Z, a sample too close to the near plane can round to the ray origin after unprojection.
+        // Use the midpoint for reversed depth and stay just short of the far plane for standard depth to avoid infinity.
+        const directionZ = reverseDepth ? (1 + minNdcZ) * 0.5 : 1.0 - 1e-8;
+        const directionScreenSource = TmpVectors.Vector3[1].copyFromFloats(nearScreenSource.x, nearScreenSource.y, directionZ);
+        const nearPoint = TmpVectors.Vector3[2];
+        const directionPoint = TmpVectors.Vector3[3];
+        Vector3.TransformCoordinatesToRef(nearScreenSource, matrix, nearPoint);
+        Vector3.TransformCoordinatesToRef(directionScreenSource, matrix, directionPoint);
 
-        this.origin.copyFrom(nearVec3);
-        farVec3.subtractToRef(nearVec3, this.direction);
+        this.origin.copyFrom(nearPoint);
+        directionPoint.subtractToRef(nearPoint, this.direction);
         this.direction.normalize();
     }
 }
@@ -763,7 +786,8 @@ export function CreatePickingRayToRef(
         world ? world : Matrix.IdentityReadOnly,
         cameraViewSpace ? Matrix.IdentityReadOnly : camera.getViewMatrix(),
         camera.getProjectionMatrix(),
-        enableDistantPicking
+        enableDistantPicking,
+        engine
     );
     return scene;
 }
@@ -813,7 +837,7 @@ export function CreatePickingRayInCameraSpaceToRef(scene: Scene, x: number, y: n
     const levelInv = 1 / engine.getHardwareScalingLevel();
     x = x * levelInv - vx;
     y = y * levelInv - (renderHeight - vy - height);
-    result.update(x, y, width, height, identity, identity, camera.getProjectionMatrix());
+    result.update(x, y, width, height, identity, identity, camera.getProjectionMatrix(), false, engine);
     return scene;
 }
 
@@ -895,12 +919,15 @@ function InternalPick(
     predicate?: MeshPredicate,
     fastCheck?: boolean,
     onlyBoundingInfo?: boolean,
-    trianglePredicate?: TrianglePickingPredicate
+    trianglePredicate?: TrianglePickingPredicate,
+    camera?: Nullable<Camera>
 ): PickingInfo {
     let pickingInfo = null;
 
-    const computeWorldMatrixForCamera = !!(scene.activeCameras && scene.activeCameras.length > 1 && scene.cameraToUseForPointers !== scene.activeCamera);
-    const currentCamera = scene.cameraToUseForPointers || scene.activeCamera;
+    const scenePickingCamera = scene.cameraToUseForPointers || scene.activeCamera;
+    const currentCamera = camera || scenePickingCamera;
+    const computeWorldMatrixForCamera =
+        currentCamera !== scenePickingCamera || !!(scene.activeCameras && scene.activeCameras.length > 1 && scene.cameraToUseForPointers !== scene.activeCamera);
     const picker = PickingCustomization.internalPickerForMesh || InternalPickForMesh;
     const useFastPath = picker === InternalPickForMesh;
 
@@ -1095,7 +1122,7 @@ export function PickWithBoundingInfo(scene: Scene, x: number, y: number, predica
  * @param y position on screen
  * @param predicate Predicate function used to determine eligible meshes. Can be set to null. In this case, a mesh must be enabled, visible and with isPickable set to true. thinInstanceIndex is -1 when the mesh is non-instanced
  * @param fastCheck defines if the first intersection will be used (and not the closest)
- * @param camera to use for computing the picking ray. Can be set to null. In this case, the scene.activeCamera will be used
+ * @param camera to use for the picking ray and camera-dependent mesh transforms. When omitted, the scene's default cameras are used
  * @param trianglePredicate defines an optional predicate used to select faces when a mesh intersection is detected
  * @param _enableDistantPicking defines if picking should handle large values for mesh position/scaling (false by default)
  * @returns a PickingInfo
@@ -1123,7 +1150,8 @@ export function Pick(
         predicate,
         fastCheck,
         false,
-        trianglePredicate
+        trianglePredicate,
+        camera
     );
     if (result) {
         result.ray = CreatePickingRay(scene, x, y, Matrix.Identity(), camera || null);

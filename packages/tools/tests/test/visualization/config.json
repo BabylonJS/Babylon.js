@@ -2,6 +2,42 @@
     "root": "https://cdn.babylonjs.com",
     "tests": [
         {
+            "title": "PBR Bent Normal Reflection Occlusion",
+            "playgroundId": "#ZH5HB3#3",
+            "referenceImage": "pbr-bent-normal-reflection-occlusion.png",
+            "dependsOn": ["PBR", "Textures", "Materials", "glTF", "Loaders", "Meshes"]
+        },
+        {
+            "title": "PBR Bent Normal Regression Cases",
+            "playgroundId": "#R7QHEO#3",
+            "referenceImage": "pbr-bent-normal-regression-cases.png",
+            "dependsOn": ["PBR", "Textures", "Materials", "Meshes", "NodeMaterial"]
+        },
+        {
+            "title": "PBR Bent Normal Visibility Invariants",
+            "playgroundId": "#3PC7QS#0",
+            "referenceImage": "pbr-bent-normal-visibility-invariants.png",
+            "dependsOn": ["PBR", "Textures", "Materials", "Meshes"]
+        },
+        {
+            "title": "PBR Bent Normal Mixed UV Frames",
+            "playgroundId": "#TWCK59#0",
+            "referenceImage": "pbr-bent-normal-mixed-uv-frames.png",
+            "dependsOn": ["PBR", "Textures", "Materials", "Meshes"]
+        },
+        {
+            "title": "PBR Bent Normal Nonuniform Scaling",
+            "playgroundId": "#HFS4KH#0",
+            "referenceImage": "pbr-bent-normal-nonuniform-scaling.png",
+            "dependsOn": ["PBR", "Textures", "Materials", "Meshes"]
+        },
+        {
+            "title": "PBR Bent Normal Mediump Precision",
+            "playgroundId": "#G3UAD8#0",
+            "referenceImage": "pbr-bent-normal-mediump-precision.png",
+            "dependsOn": ["PBR", "Textures", "Materials", "Meshes"]
+        },
+        {
             "title": "Solid Particle System Mixed Model Winding",
             "playgroundId": "#B1NNWI#2",
             "referenceImage": "sps-mixed-model-winding.png",
@@ -86,6 +122,22 @@
             "errorRatio": 5,
             "excludeFromPerformance": true,
             "dependsOn": ["Rendering", "Textures"]
+        },
+        {
+            "title": "MSAA manual resolve of an offscreen target while the canvas is bound",
+            "playgroundId": "#46KKRB#0",
+            "referenceImage": "msaa-manual-resolve-canvas-bound.png",
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Rendering", "Textures"]
+        },
+        {
+            "title": "MSAA manual resolve on the bound render target",
+            "playgroundId": "#009WF3#0",
+            "referenceImage": "msaa-manual-resolve-bound-target.png",
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Rendering", "Textures", "PostProcesses"]
         },
         {
             "title": "Merge Meshes with submeshes",
@@ -175,6 +227,18 @@
             "playgroundId": "#XSNFXP#25",
             "referenceImage": "gsplat-spz-v4-extensions.png",
             "dependsOn": ["GaussianSplatting", "Loaders", "SPLATLoader"]
+        },
+        {
+            "title": "Gaussian Splatting glTF SPZ Compression",
+            "playgroundId": "#GAV8LX#1",
+            "referenceImage": "gsplat-gltf-spz-compression.png",
+            "dependsOn": ["GaussianSplatting", "glTF", "Loaders", "SPLATLoader"]
+        },
+        {
+            "title": "Gaussian Splatting glTF SPZ Compression Compound Part",
+            "playgroundId": "#JXYWHI#1",
+            "referenceImage": "gsplat-gltf-spz-compression-compound-part.png",
+            "dependsOn": ["GaussianSplatting", "glTF", "Loaders", "SPLATLoader"]
         },
         {
             "title": "Gaussian Splatting SPZ SH Order 4",
@@ -377,6 +441,46 @@
             "excludeFromPerformance": true
         },
         {
+            "title": "SOG v3 with SH",
+            "playgroundId": "#J15936#1",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-sh.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 with SH no texture lookup",
+            "playgroundId": "#U18XQI#1",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-sh-nolookup.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 raw textures",
+            "playgroundId": "#9RIN2S#2",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-raw-textures.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 Unicorn",
+            "playgroundId": "#D81LR1#2",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-unicorn.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 LOD work buffer",
+            "playgroundId": "#APTLT7#0",
+            "referenceImage": "gsplat-sog-v3-lod-work-buffer.png",
+            "renderCount": 5,
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
             "title": "Gaussian Splatting Part Test",
             "playgroundId": "#BTS11N#0",
             "errorRatio": 5,
@@ -565,6 +669,13 @@
             "referenceImage": "iesprofile2.png",
             "excludedEngines": ["webgl1"],
             "dependsOn": ["Lights", "Loaders", "glTF"]
+        },
+        {
+            "title": "OpenPBR IES Spot Profile",
+            "playgroundId": "#BUQBKA#1",
+            "referenceImage": "openpbr-ies-spot-profile.png",
+            "excludedEngines": ["webgl1"],
+            "dependsOn": ["Lights", "PBR", "Textures"]
         },
         {
             "title": "Gaussian Splatting NME",
@@ -1350,8 +1461,15 @@
             "dependsOn": ["Animations", "Gizmos", "LibMaterials", "Lights", "Materials", "NodeMaterial", "ProceduralTextures", "Shaders", "Shadows"]
         },
         {
+            "title": "Shadow depth wrappers with normal bias",
+            "playgroundId": "#ASETQ9#0",
+            "referenceImage": "shadowDepthWrappersNormalBias.png",
+            "renderCount": 10,
+            "dependsOn": ["Lights", "Materials", "PBR", "Shadows"]
+        },
+        {
             "title": "Displacement map",
-            "playgroundId": "#WZ8JL4#0",
+            "playgroundId": "#WZ8JL4#1",
             "referenceImage": "displacementMap.png",
             "dependsOn": ["Materials", "Textures"]
         },
@@ -1716,7 +1834,7 @@
         },
         {
             "title": "GLTF Serializer KHR materials clearcoat",
-            "playgroundId": "#9N6CLU#23",
+            "playgroundId": "#9N6CLU#29",
             "referenceImage": "glTFSerializerKhrMaterialsClearcoat.png",
             "excludedEngines": ["webgl1"],
             "dependsOn": ["Loaders", "Meshes", "PBR", "PostProcesses", "Serializers", "Textures", "glTF"]
@@ -1777,29 +1895,25 @@
         },
         {
             "title": "GLTF Serializer camera rotation animation, RH -> LH",
-            "playgroundId": "#3A00GJ#42",
-            "replace": "//options//, roundtripCount = 1; srcRH = true; destRH = false;",
+            "playgroundId": "#DM9YI8#0",
             "referenceImage": "glTFSerializerCameraRotationAnimation.png",
             "dependsOn": ["Animations", "Cameras", "GUI", "Gizmos", "Loaders", "PBR", "Serializers", "Textures", "glTF"]
         },
         {
             "title": "GLTF Serializer camera rotation animation, RH -> RH",
-            "playgroundId": "#3A00GJ#42",
-            "replace": "//options//, roundtripCount = 1; srcRH = true; destRH = true;",
+            "playgroundId": "#9Y82AK#0",
             "referenceImage": "glTFSerializerCameraRotationAnimation.png",
             "dependsOn": ["Animations", "Cameras", "GUI", "Gizmos", "Loaders", "PBR", "Serializers", "Textures", "glTF"]
         },
         {
             "title": "GLTF Serializer camera rotation animation, LH -> RH",
-            "playgroundId": "#3A00GJ#42",
-            "replace": "//options//, roundtripCount = 1; srcRH = false; destRH = true;",
+            "playgroundId": "#ZZQCYZ#0",
             "referenceImage": "glTFSerializerCameraRotationAnimation.png",
             "dependsOn": ["Animations", "Cameras", "GUI", "Gizmos", "Loaders", "PBR", "Serializers", "Textures", "glTF"]
         },
         {
             "title": "GLTF Serializer camera rotation animation, LH -> LH",
-            "playgroundId": "#3A00GJ#42",
-            "replace": "//options//, roundtripCount = 1; srcRH = false; destRH = false;",
+            "playgroundId": "#UUOR2W#0",
             "referenceImage": "glTFSerializerCameraRotationAnimation.png",
             "dependsOn": ["Animations", "Cameras", "GUI", "Gizmos", "Loaders", "PBR", "Serializers", "Textures", "glTF"]
         },
@@ -2721,7 +2835,7 @@
         {
             "title": "Instances + motion blur",
             "renderCount": 10,
-            "playgroundId": "#YB006J#547",
+            "playgroundId": "#YB006J#800",
             "excludedEngines": ["webgl1"],
             "referenceImage": "instances-mb.png",
             "dependsOn": ["Collisions", "Lights", "Loaders", "Materials", "Meshes", "PostProcesses", "Shadows", "Textures"]
@@ -2729,7 +2843,7 @@
         {
             "title": "Instances + GBR + motion blur",
             "renderCount": 10,
-            "playgroundId": "#YB006J#549",
+            "playgroundId": "#YB006J#801",
             "excludedEngines": ["webgl1"],
             "referenceImage": "instances-gbr-mb.png",
             "dependsOn": ["Collisions", "Lights", "Loaders", "Materials", "Meshes", "PostProcesses", "Shadows", "Textures"]
@@ -3044,7 +3158,7 @@
         },
         {
             "title": "Fluid rendering GPU particle system without diffuse texture",
-            "playgroundId": "#NAW8JS#0",
+            "playgroundId": "#NAW8JS#2",
             "referenceImage": "fluidGpuParticleSystemWithoutDiffuseTexture.png",
             "renderCount": 60,
             "excludedEngines": ["webgl1"],
@@ -3052,7 +3166,7 @@
         },
         {
             "title": "Fluid rendering GPU particle system with diffuse texture",
-            "playgroundId": "#NAW8JS#0",
+            "playgroundId": "#NAW8JS#2",
             "replace": "var generateDiffuseTexture = false;, var generateDiffuseTexture = true;",
             "referenceImage": "fluidGpuParticleSystemWithDiffuseTexture.png",
             "renderCount": 60,
@@ -4179,6 +4293,13 @@
             "dependsOn": ["Lights", "Materials", "Meshes", "NodeMaterial", "PBR"]
         },
         {
+            "title": "Clustered Lighting (pbr sheen)",
+            "playgroundId": "#40VFIF#0",
+            "referenceImage": "clustered-lighting-pbr-sheen.png",
+            "excludedEngines": ["webgl1"],
+            "dependsOn": ["Lights", "Materials", "Meshes", "PBR"]
+        },
+        {
             "title": "StandardMaterial skips out-of-range lighting",
             "playgroundId": "#5LPD6E#1",
             "dependsOn": ["Lights", "Materials", "Meshes"]
@@ -4197,6 +4318,14 @@
         {
             "title": "Atmosphere Day",
             "playgroundId": "#VO1Z0C#39",
+            "referenceImage": "atmosphere-day.png",
+            "excludedEngines": ["webgl1"],
+            "dependsOn": ["Atmosphere", "Lights", "PBR", "PostProcesses"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "Atmosphere Day (Reverse Depth)",
+            "playgroundId": "#VO1Z0C#48",
             "referenceImage": "atmosphere-day.png",
             "excludedEngines": ["webgl1"],
             "dependsOn": ["Atmosphere", "Lights", "PBR", "PostProcesses"],
@@ -5994,6 +6123,221 @@
             "playgroundId": "#GRQHVV#341",
             "excludedEngines": ["webgl1"],
             "dependsOn": ["LibMaterials", "Lights", "Loaders", "Materials", "PBR", "Textures", "glTF"]
+        },
+        {
+            "title": "WebGPU snapshot rendering reusing recorded draws - orientation, depth prepass and a light written between passes",
+            "playgroundId": "#5GCWBX#0",
+            "referenceImage": "webgpu-snapshot-reused-draws.png",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Materials", "Meshes", "Textures"]
+        },
+        {
+            "title": "WebGPU snapshot rendering reusing recorded draws - orientation, depth prepass and a light written between passes - every draw recorded in full",
+            "playgroundId": "#5GCWBX#0",
+            "referenceImage": "webgpu-snapshot-reused-draws.png",
+            "replace": "const reuseDraws = true;, const reuseDraws = false;",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Materials", "Meshes", "Textures"]
+        },
+        {
+            "title": "WebGPU snapshot rendering reusing recorded draws - orientation, depth prepass and a light written between passes - without snapshot rendering",
+            "playgroundId": "#5GCWBX#0",
+            "referenceImage": "webgpu-snapshot-reused-draws.png",
+            "replace": "const snapshotRendering = true;, const snapshotRendering = false;",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Materials", "Meshes", "Textures"]
+        },
+        {
+            "title": "WebGPU asynchronous pipeline creation - every mesh in all its passes",
+            "playgroundId": "#XX5SUM#1",
+            "referenceImage": "webgpu-asynchronous-pipeline-creation.png",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Materials", "Meshes", "Shadows", "Textures"]
+        },
+        {
+            "title": "WebGPU asynchronous pipeline creation - every mesh in all its passes - non-compatibility mode",
+            "playgroundId": "#XX5SUM#1",
+            "referenceImage": "webgpu-asynchronous-pipeline-creation.png",
+            "replace": "const compatibilityMode = true;, const compatibilityMode = false;",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Materials", "Meshes", "Shadows", "Textures"]
+        },
+        {
+            "title": "WebGPU asynchronous pipeline creation - every mesh in all its passes - snapshot rendering",
+            "playgroundId": "#XX5SUM#1",
+            "referenceImage": "webgpu-asynchronous-pipeline-creation.png",
+            "replace": "const snapshotRendering = false;, const snapshotRendering = true;",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Materials", "Meshes", "Shadows", "Textures"]
+        },
+        {
+            "title": "WebGPU asynchronous pipeline creation - every mesh in all its passes - synchronous creation",
+            "playgroundId": "#XX5SUM#1",
+            "referenceImage": "webgpu-asynchronous-pipeline-creation.png",
+            "replace": "const asynchronousPipelineCreation = true;, const asynchronousPipelineCreation = false;",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Materials", "Meshes", "Shadows", "Textures"]
+        },
+        {
+            "title": "WebGPU snapshot rendering with clustered lights enabled after the recording",
+            "playgroundId": "#C31BQF#0",
+            "referenceImage": "webgpu-snapshot-clustered-lights-enabled.png",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Lights", "Materials", "Meshes", "PBR"]
+        },
+        {
+            "title": "WebGPU snapshot rendering with a clustered light disabled after the recording",
+            "playgroundId": "#C31BQF#0",
+            "referenceImage": "webgpu-snapshot-clustered-light-disabled.png",
+            "replace": "const recordWithRedLightOn = false;, const recordWithRedLightOn = true;",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Lights", "Materials", "Meshes", "PBR"]
+        },
+        {
+            "title": "SubMesh indirect draw buffer - GPU-written arguments per pass",
+            "playgroundId": "#1GU3CM#2",
+            "referenceImage": "submesh-indirect-draw-buffer.png",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Compute", "Meshes", "Shadows"]
+        },
+        {
+            "title": "SubMesh indirect draw buffer - GPU-written arguments per pass - compatibility mode",
+            "playgroundId": "#1GU3CM#2",
+            "referenceImage": "submesh-indirect-draw-buffer.png",
+            "replace": "const compatibilityMode = false;, const compatibilityMode = true;",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Compute", "Meshes", "Shadows"]
+        },
+        {
+            "title": "WebGL2 half-range depth - fluid particle occlusion",
+            "playgroundId": "#7U2BZN#0",
+            "referenceImage": "webgl2-half-range-depth-fluid.png",
+            "renderCount": 32,
+            "useNDCHalfZRange": true,
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "Rendering", "Particles", "Textures", "PostProcesses"]
+        },
+        {
+            "title": "WebGL2 half-range depth - volumetric lighting occlusion",
+            "playgroundId": "#YAZ8XO#0",
+            "referenceImage": "webgl2-half-range-depth-volumetric.png",
+            "useNDCHalfZRange": true,
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "FrameGraph", "Lights", "Rendering", "Textures"]
+        },
+        {
+            "title": "WebGL2 half-range depth - right-handed fluid particle occlusion",
+            "playgroundId": "#7U2BZN#0",
+            "referenceImage": "webgl2-half-range-depth-fluid-rhs.png",
+            "renderCount": 32,
+            "useNDCHalfZRange": true,
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "Rendering", "Particles", "Textures", "PostProcesses"],
+            "replace": "const scene = new BABYLON.Scene(engine);, const scene = new BABYLON.Scene(engine); scene.useRightHandedSystem = true;"
+        },
+        {
+            "title": "WebGL2 - right-handed orthographic fluid particle occlusion",
+            "playgroundId": "#7U2BZN#0",
+            "referenceImage": "webgl2-orthographic-fluid-occlusion.png",
+            "renderCount": 32,
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "Cameras", "Rendering", "Particles", "Textures", "PostProcesses"],
+            "replace": "const scene = new BABYLON.Scene(engine);, const scene = new BABYLON.Scene(engine); scene.useRightHandedSystem = true;, camera.fov = 0.9;, camera.mode = BABYLON.Camera.ORTHOGRAPHIC_CAMERA; camera.orthoLeft = -2.4; camera.orthoRight = 2.4; camera.orthoBottom = -1.35; camera.orthoTop = 1.35;"
+        },
+        {
+            "title": "WebGPU depth - right-handed fluid particle occlusion",
+            "playgroundId": "#7U2BZN#0",
+            "referenceImage": "webgl2-half-range-depth-fluid-rhs.png",
+            "renderCount": 32,
+            "excludedEngines": ["webgl1", "webgl2"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "Rendering", "Particles", "Textures", "PostProcesses"],
+            "replace": "const scene = new BABYLON.Scene(engine);, const scene = new BABYLON.Scene(engine); scene.useRightHandedSystem = true;, engine.webGLVersion !== 2 || engine.isNDCHalfZRange !== requestedHalfRange, !engine.isWebGPU || !engine.isNDCHalfZRange"
+        },
+        {
+            "title": "WebGL2 half-range depth - right-handed fluid particle occlusion with reversed Z",
+            "playgroundId": "#7U2BZN#0",
+            "referenceImage": "webgl2-half-range-depth-fluid-rhs.png",
+            "renderCount": 32,
+            "useNDCHalfZRange": true,
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "Rendering", "Particles", "Textures", "PostProcesses"],
+            "replace": "const scene = new BABYLON.Scene(engine);, const scene = new BABYLON.Scene(engine); scene.useRightHandedSystem = true;",
+            "useReverseDepthBuffer": "true"
+        },
+        {
+            "title": "WebGPU depth - right-handed fluid particle occlusion with reversed Z",
+            "playgroundId": "#7U2BZN#0",
+            "referenceImage": "webgl2-half-range-depth-fluid-rhs.png",
+            "renderCount": 32,
+            "excludedEngines": ["webgl1", "webgl2"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "Rendering", "Particles", "Textures", "PostProcesses"],
+            "replace": "const scene = new BABYLON.Scene(engine);, const scene = new BABYLON.Scene(engine); scene.useRightHandedSystem = true;, engine.webGLVersion !== 2 || engine.isNDCHalfZRange !== requestedHalfRange, !engine.isWebGPU || !engine.isNDCHalfZRange",
+            "useReverseDepthBuffer": "true"
+        },
+        {
+            "title": "WebGL2 half-range depth - volumetric lighting occlusion with reversed Z",
+            "replace": "output.sourceTexture = volume.outputTexture;, output.sourceTexture = volume.outputTexture; output.depthTest = false;",
+            "playgroundId": "#YAZ8XO#0",
+            "referenceImage": "webgl2-half-range-depth-volumetric.png",
+            "useNDCHalfZRange": true,
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "FrameGraph", "Lights", "Rendering", "Textures"],
+            "useReverseDepthBuffer": "true"
+        },
+        {
+            "title": "WebGL2 half-range depth - infinite-far fluid rendering with fixed thickness",
+            "playgroundId": "#7U2BZN#0",
+            "referenceImage": "webgl2-half-range-depth-fluid.png",
+            "renderCount": 32,
+            "useNDCHalfZRange": true,
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "Rendering", "Particles", "Textures", "PostProcesses"],
+            "useReverseDepthBuffer": "true",
+            "replace": "camera.maxZ = 20;, camera.maxZ = 0;"
+        },
+        {
+            "title": "WebGL2 half-range depth - infinite-far fluid rendering with variable thickness",
+            "playgroundId": "#7U2BZN#0",
+            "referenceImage": "webgl2-half-range-depth-fluid-variable-thickness.png",
+            "renderCount": 32,
+            "useNDCHalfZRange": true,
+            "excludedEngines": ["webgl1", "webgpu"],
+            "excludeFromPerformance": true,
+            "dependsOn": ["Engine", "Rendering", "Particles", "Textures", "PostProcesses"],
+            "useReverseDepthBuffer": "true",
+            "replace": "camera.maxZ = 20;, camera.maxZ = 0;, fluid.targetRenderer.useFixedThickness = true;, fluid.targetRenderer.useFixedThickness = false;, fluid.targetRenderer.minimumThickness = 0.35;, fluid.targetRenderer.minimumThickness = 0;"
+        },
+        {
+            "title": "WebGPU fast snapshot rendering - rendering groups on the canvas and in a render target",
+            "playgroundId": "#PQTZNT#0",
+            "referenceImage": "webgpu-fast-snapshot-rendering-groups.png",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Engine", "Rendering", "Textures"]
+        },
+        {
+            "title": "WebGPU fast snapshot rendering - rendering groups on the canvas and in a render target - non compatibility mode",
+            "playgroundId": "#PQTZNT#0",
+            "referenceImage": "webgpu-fast-snapshot-rendering-groups.png",
+            "useNonCompatibilityMode": "true",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Engine", "Rendering", "Textures"]
+        },
+        {
+            "title": "WebGPU fast snapshot rendering - rendering groups on the canvas and in a render target - without snapshot rendering",
+            "playgroundId": "#PQTZNT#0",
+            "referenceImage": "webgpu-fast-snapshot-rendering-groups.png",
+            "replace": "const snapshotRendering = true;, const snapshotRendering = false;",
+            "excludedEngines": ["webgl1", "webgl2"],
+            "dependsOn": ["Engine", "Rendering", "Textures"]
         }
     ]
 }

@@ -20,8 +20,16 @@ import { type Mesh } from "core/Meshes/mesh";
 import { type InstancedMesh } from "core/Meshes/instancedMesh";
 import { Logger } from "core/Misc/logger";
 import { type Scene } from "core/scene";
-import { type Nullable } from "core/types";
+import { type DeepImmutable, type Nullable } from "core/types";
 import { type Observer } from "core/Misc/observable";
+
+type DepthPickingView = {
+    view: DeepImmutable<Matrix>;
+    projection: DeepImmutable<Matrix>;
+    cameraPosition: Vector3;
+    viewport: { x: number; y: number; width: number; height: number };
+    halfZRange: boolean;
+};
 
 /**
  * Class used to store the result of a GPU picking operation
@@ -267,9 +275,8 @@ export class GPUPicker {
         return (r << 16) + (g << 8) + b;
     }
 
-    private _getReadBufferOffset(x: number, y: number, width: number, height: number): number {
-        const bufferY = this._cachedScene?.getEngine().isWebGPU ? height - y - 1 : y;
-        return (bufferY * width + x) * 4;
+    private _getReadBufferOffset(x: number, y: number, width: number): number {
+        return (y * width + x) * 4;
     }
 
     private _createColorPickingRenderTarget(scene: Scene, width: number, height: number): RenderTargetTexture {
@@ -1051,6 +1058,9 @@ export class GPUPicker {
 
     private _addPickingTextureToRenderTargets(): void {
         this._removePickingTextureFromRenderTargets();
+        // a request reads the one rendering it asks for, which draws every mesh, none waiting for its pipeline (WebGPU asynchronous
+        // pipeline creation); it asks for another only while the picking shaders are not ready (see _checkRenderStatus)
+        this._pickingTexture!.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
         this._cachedScene!.customRenderTargets.push(this._pickingTexture!);
         this._renderPickingTexture = true;
     }
@@ -1104,14 +1114,10 @@ export class GPUPicker {
                         // otherwise the reconstructed pickedPoint/normal may be missing or incorrect.
                         let depthPickingInfo: Nullable<{ pickedPoint?: Vector3; normal?: Vector3 }> = null;
                         if (this._useDepthPicking && pickedMesh) {
-                            const camera = this._cachedScene!.activeCamera;
-                            if (camera) {
-                                const { rttSizeW, rttSizeH } = this._getRenderInfo();
-                                const viewport = camera.viewport.toGlobal(rttSizeW, rttSizeH);
-                                const view = this._cachedScene!.getViewMatrix().clone();
-                                const projection = this._cachedScene!.getProjectionMatrix().clone();
-                                const cameraPosition = camera.globalPosition.clone();
-                                depthPickingInfo = await this._getDepthPickingInfoAsync(x, y, rttSizeW, rttSizeH, view, projection, cameraPosition, viewport);
+                            const { rttSizeW, rttSizeH } = this._getRenderInfo();
+                            const depthView = this._getDepthPickingView(rttSizeW, rttSizeH);
+                            if (depthView !== null) {
+                                depthPickingInfo = await this._getDepthPickingInfoAsync(x, y, rttSizeW, rttSizeH, depthView);
                             }
                         }
                         if (disposeWhenDone) {
@@ -1193,13 +1199,8 @@ export class GPUPicker {
                         }
 
                         if (pickedPoints && normals && pickedMeshes.some((mesh) => !!mesh)) {
-                            const camera = this._cachedScene!.activeCamera;
-                            if (camera) {
-                                const viewport = camera.viewport.toGlobal(rttSizeW, rttSizeH);
-                                const view = this._cachedScene!.getViewMatrix().clone();
-                                const projection = this._cachedScene!.getProjectionMatrix().clone();
-                                const cameraPosition = camera.globalPosition.clone();
-
+                            const depthView = this._getDepthPickingView(rttSizeW, rttSizeH);
+                            if (depthView !== null) {
                                 if (useIndividualReadback) {
                                     for (let i = 0; i < xy.length; i++) {
                                         if (!pickedMeshes[i]) {
@@ -1208,16 +1209,7 @@ export class GPUPicker {
 
                                         const pointY = rttSizeH - xy[i].y - 1;
                                         // eslint-disable-next-line no-await-in-loop
-                                        const depthPickingInfo = await this._getDepthPickingInfoAsync(
-                                            xy[i].x,
-                                            pointY,
-                                            rttSizeW,
-                                            rttSizeH,
-                                            view,
-                                            projection,
-                                            cameraPosition,
-                                            viewport
-                                        );
+                                        const depthPickingInfo = await this._getDepthPickingInfoAsync(xy[i].x, pointY, rttSizeW, rttSizeH, depthView);
                                         pickedPoints[i] = depthPickingInfo?.pickedPoint ?? null;
                                         normals[i] = depthPickingInfo?.normal ?? null;
                                     }
@@ -1230,20 +1222,7 @@ export class GPUPicker {
                                             }
 
                                             const pointY = rttSizeH - xy[i].y - 1;
-                                            const depthPickingInfo = this._getDepthPickingInfoFromBuffer(
-                                                depthPixels,
-                                                xy[i].x,
-                                                pointY,
-                                                readX,
-                                                readY,
-                                                w,
-                                                h,
-                                                rttSizeH,
-                                                view,
-                                                projection,
-                                                cameraPosition,
-                                                viewport
-                                            );
+                                            const depthPickingInfo = this._getDepthPickingInfoFromBuffer(depthPixels, xy[i].x, pointY, readX, readY, w, h, rttSizeH, depthView);
                                             pickedPoints[i] = depthPickingInfo?.pickedPoint ?? null;
                                             normals[i] = depthPickingInfo?.normal ?? null;
                                         }
@@ -1309,7 +1288,7 @@ export class GPUPicker {
                                         continue;
                                     }
 
-                                    const colorId = this._getColorIdFromReadBuffer(this._getReadBufferOffset(bufferX, bufferY, readW, readH));
+                                    const colorId = this._getColorIdFromReadBuffer(this._getReadBufferOffset(bufferX, bufferY, readW));
                                     if (colorId > 0) {
                                         // Thin?
                                         if (this._thinIdMap[colorId]) {
@@ -1337,31 +1316,13 @@ export class GPUPicker {
                         }
 
                         if (pickedPoints && normals && pickedMeshes.length > 0) {
-                            const camera = this._cachedScene!.activeCamera;
+                            const depthView = this._getDepthPickingView(rttSizeW, rttSizeH);
                             const depthPixels = await this._readDepthTexturePixelsAsync(readX, readY, readW, readH);
-                            if (camera && depthPixels) {
-                                const viewport = camera.viewport.toGlobal(rttSizeW, rttSizeH);
-                                const view = this._cachedScene!.getViewMatrix().clone();
-                                const projection = this._cachedScene!.getProjectionMatrix().clone();
-                                const cameraPosition = camera.globalPosition.clone();
-
+                            if (depthView !== null && depthPixels !== null) {
                                 for (let i = 0; i < pickedPixelCoordinates.length; i++) {
                                     const point = pickedPixelCoordinates[i];
                                     const pointY = rttSizeH - point.y - 1;
-                                    const depthPickingInfo = this._getDepthPickingInfoFromBuffer(
-                                        depthPixels,
-                                        point.x,
-                                        pointY,
-                                        readX,
-                                        readY,
-                                        readW,
-                                        readH,
-                                        rttSizeH,
-                                        view,
-                                        projection,
-                                        cameraPosition,
-                                        viewport
-                                    );
+                                    const depthPickingInfo = this._getDepthPickingInfoFromBuffer(depthPixels, point.x, pointY, readX, readY, readW, readH, rttSizeH, depthView);
                                     pickedPoints[i] = depthPickingInfo?.pickedPoint ?? null;
                                     normals[i] = depthPickingInfo?.normal ?? null;
                                 }
@@ -1386,8 +1347,8 @@ export class GPUPicker {
 
     private _enableScissor(x: number, y: number, w = 1, h = 1): void {
         if ((this._engine as WebGPUEngine | Engine).enableScissor) {
-            const scissorY = this._engine?.isWebGPU && this._pickingTexture ? this._pickingTexture.getSize().height - y - h : y;
-            (this._engine as WebGPUEngine | Engine).enableScissor(x, scissorY, w, h);
+            // WebGPU render targets are already Y-flipped by the engine, matching WebGL's bottom-origin coordinates.
+            (this._engine as WebGPUEngine | Engine).enableScissor(x, y, w, h);
         }
     }
     private _disableScissor(): void {
@@ -1412,6 +1373,7 @@ export class GPUPicker {
         }
 
         this._meshRenderingCount = 0;
+        this._pickingTexture!.resetRefreshCounter(); // rendered again in the next frame
         return false; // Wait for shaders to be ready
     }
 
@@ -1458,6 +1420,9 @@ export class GPUPicker {
                         allReady = false;
                     }
                 }
+            } catch (error) {
+                this._pickingInProgress = false;
+                throw error;
             } finally {
                 engine.currentRenderPassId = previousRenderPassId;
             }
@@ -1494,7 +1459,7 @@ export class GPUPicker {
             return { pickedMesh, thinInstanceIndex };
         }
 
-        const colorId = this._getColorIdFromReadBuffer(this._getReadBufferOffset(bufferX, bufferY, readWidth, readHeight));
+        const colorId = this._getColorIdFromReadBuffer(this._getReadBufferOffset(bufferX, bufferY, readWidth));
 
         if (colorId > 0) {
             if (this._thinIdMap[colorId]) {
@@ -1578,8 +1543,7 @@ export class GPUPicker {
             return false;
         }
 
-        const readY = engine.isWebGPU ? texture.height - y - h : y;
-        await engine._readTexturePixels(texture, w, h, -1, 0, this._readbuffer, true, true, x, readY);
+        await engine._readTexturePixels(texture, w, h, -1, 0, this._readbuffer, true, true, x, y);
 
         return true;
     }
@@ -1600,8 +1564,23 @@ export class GPUPicker {
             this._depthReadbuffer = this._depthTextureType === Constants.TEXTURETYPE_UNSIGNED_BYTE ? new Uint8Array(requiredByteLength) : new Float32Array(requiredByteLength / 4);
         }
 
-        const readY = engine.isWebGPU ? texture.height - y - h : y;
-        return await engine._readTexturePixels(texture, w, h, -1, 0, this._depthReadbuffer, true, false, x, readY);
+        return await engine._readTexturePixels(texture, w, h, -1, 0, this._depthReadbuffer, true, false, x, y);
+    }
+
+    private _getDepthPickingView(renderWidth: number, renderHeight: number): Nullable<DepthPickingView> {
+        const scene = this._cachedScene;
+        const camera = scene?.activeCamera;
+        if (scene === null || camera == null) {
+            return null;
+        }
+
+        return {
+            view: scene.getViewMatrix().clone(),
+            projection: scene.getProjectionMatrix().clone(),
+            cameraPosition: camera.globalPosition.clone(),
+            viewport: camera.viewport.toGlobal(renderWidth, renderHeight),
+            halfZRange: scene.getEngine().isNDCHalfZRange,
+        };
     }
 
     private async _getDepthPickingInfoAsync(
@@ -1609,10 +1588,7 @@ export class GPUPicker {
         y: number,
         renderWidth: number,
         renderHeight: number,
-        view: Matrix,
-        projection: Matrix,
-        cameraPosition: Vector3,
-        viewport: { x: number; y: number; width: number; height: number }
+        depthView: DepthPickingView
     ): Promise<Nullable<{ pickedPoint?: Vector3; normal?: Vector3 }>> {
         const radius = GPUPicker._DepthPixelRadius;
         const left = Math.max(x - radius, 0);
@@ -1627,7 +1603,7 @@ export class GPUPicker {
             return null;
         }
 
-        return this._getDepthPickingInfoFromBuffer(pixels, x, y, left, bottom, width, height, renderHeight, view, projection, cameraPosition, viewport);
+        return this._getDepthPickingInfoFromBuffer(pixels, x, y, left, bottom, width, height, renderHeight, depthView);
     }
 
     private _getDepthPickingInfoFromBuffer(
@@ -1639,10 +1615,7 @@ export class GPUPicker {
         bufferWidth: number,
         bufferHeight: number,
         renderHeight: number,
-        view: Matrix,
-        projection: Matrix,
-        cameraPosition: Vector3,
-        viewport: { x: number; y: number; width: number; height: number }
+        depthView: DepthPickingView
     ): Nullable<{ pickedPoint?: Vector3; normal?: Vector3 }> {
         let centerBufferX = x - bufferLeft;
         let centerBufferY = y - bufferBottom;
@@ -1675,6 +1648,7 @@ export class GPUPicker {
         x = bufferLeft + centerBufferX;
         y = bufferBottom + centerBufferY;
 
+        const { view, projection, cameraPosition, viewport, halfZRange } = depthView;
         const viewportTop = renderHeight - viewport.y - viewport.height;
         const centerViewportX = x - viewport.x;
         const centerViewportY = renderHeight - y - 1 - viewportTop;
@@ -1691,7 +1665,8 @@ export class GPUPicker {
             Matrix.IdentityReadOnly,
             view,
             projection,
-            new Vector3()
+            new Vector3(),
+            halfZRange
         );
         const fallbackNormal = (): Vector3 => cameraPosition.subtractToRef(pickedPoint, new Vector3()).normalize();
         let bestOffsetA: Nullable<(typeof GPUPicker._DepthNeighborOffsets)[number]> = null;
@@ -1717,9 +1692,7 @@ export class GPUPicker {
                     bufferWidth,
                     bufferHeight,
                     renderHeight,
-                    view,
-                    projection,
-                    viewport,
+                    depthView,
                     TmpVectors.Vector3[3]
                 )
             ) {
@@ -1744,9 +1717,7 @@ export class GPUPicker {
                 bufferWidth,
                 bufferHeight,
                 renderHeight,
-                view,
-                projection,
-                viewport,
+                depthView,
                 TmpVectors.Vector3[3]
             );
 
@@ -1763,9 +1734,7 @@ export class GPUPicker {
                     bufferWidth,
                     bufferHeight,
                     renderHeight,
-                    view,
-                    projection,
-                    viewport,
+                    depthView,
                     TmpVectors.Vector3[4]
                 );
 
@@ -1804,9 +1773,7 @@ export class GPUPicker {
             bufferWidth,
             bufferHeight,
             renderHeight,
-            view,
-            projection,
-            viewport,
+            depthView,
             TmpVectors.Vector3[3]
         );
         this._getDepthPointFromBufferToRef(
@@ -1820,9 +1787,7 @@ export class GPUPicker {
             bufferWidth,
             bufferHeight,
             renderHeight,
-            view,
-            projection,
-            viewport,
+            depthView,
             TmpVectors.Vector3[4]
         );
 
@@ -1860,9 +1825,7 @@ export class GPUPicker {
         bufferWidth: number,
         bufferHeight: number,
         renderHeight: number,
-        view: Matrix,
-        projection: Matrix,
-        viewport: { x: number; y: number; width: number; height: number },
+        depthView: DepthPickingView,
         result: Vector3
     ): boolean {
         const bufferX = x + offsetX - left;
@@ -1872,6 +1835,7 @@ export class GPUPicker {
             return false;
         }
 
+        const { view, projection, viewport, halfZRange } = depthView;
         const viewportTop = renderHeight - viewport.y - viewport.height;
         const viewportX = x + offsetX - viewport.x;
         const viewportY = renderHeight - (y + offsetY) - 1 - viewportTop;
@@ -1879,7 +1843,7 @@ export class GPUPicker {
             return false;
         }
 
-        Vector3.UnprojectFloatsToRef(viewportX, viewportY, depth, viewport.width, viewport.height, Matrix.IdentityReadOnly, view, projection, result);
+        Vector3.UnprojectFloatsToRef(viewportX, viewportY, depth, viewport.width, viewport.height, Matrix.IdentityReadOnly, view, projection, result, halfZRange);
         return true;
     }
 
@@ -1888,7 +1852,7 @@ export class GPUPicker {
             return null;
         }
 
-        const index = this._getReadBufferOffset(x, y, width, height);
+        const index = this._getReadBufferOffset(x, y, width);
         let depth: number;
         if (pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray) {
             if (this._isDepthTexturePacked) {

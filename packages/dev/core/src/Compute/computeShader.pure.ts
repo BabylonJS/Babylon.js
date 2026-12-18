@@ -54,6 +54,13 @@ export interface IComputeShaderOptions {
      * If true, the engine should create an explicit pipeline layout for this compute shader instead of using an automatic layout.
      */
     useExplicitComputePipelineLayout?: boolean;
+
+    /**
+     * Applies only to the caller that creates the cached compute effect. If true, the effect releases that caller's
+     * `onCompiled` and `onError` callbacks after the first successful or failed compilation. By default, they also run on recompilation.
+     * Callers that reuse a cached effect receive only the current compilation result, regardless of this setting.
+     */
+    releaseCallbacksOnSettle?: boolean;
 }
 
 type ComputeBindingListInternal = { [key: string]: { type: ComputeBindingType; object: any; indexInGroupEntries?: number; buffer?: Nullable<DataBuffer> } };
@@ -117,11 +124,16 @@ export class ComputeShader {
     /**
      * Gets the GPU time spent running the compute shader for the last frame rendered (in nanoseconds).
      * You have to enable the "timestamp-query" extension in the engine constructor options and set engine.enableGPUTimingMeasurements = true.
+     * Unavailable (`undefined`) when the engine was created with `gpuTimingScope: "frame"`.
      */
     public readonly gpuTimeInFrame?: WebGPUPerfCounter;
 
     /**
-     * If set to true, the compute context will be rebuilt at the next dispatch even if in fast mode
+     * If set to true, the next dispatch checks the compute context even if in fast mode: it calls isReady and compares the bindings with the ones the context was built for, as a dispatch does when fast mode is off.
+     * This is a request to check, not a way to force the recreation of GPU resources: the context is rebuilt only if that check finds a changed binding (a different object passed to a setXXX method, changed sampling parameters, a uniform buffer that switched to another GPU buffer, or any external texture).
+     * When the only change found is a uniform buffer that switched to another GPU buffer, the bind groups that still match are reused; a binding replaced through a setXXX method drops them.
+     * A change the check does not detect, such as a bound object that replaced its own GPU resource, is not refreshed by this flag.
+     * The flag is reset to false by the dispatch that runs the check.
      */
     public triggerContextRebuild = false;
 
@@ -140,7 +152,7 @@ export class ComputeShader {
         this.name = name;
         this._engine = engine;
         this.uniqueId = UniqueIdGenerator.UniqueId;
-        if ((engine as WebGPUEngine).enableGPUTimingMeasurements) {
+        if ((engine as WebGPUEngine)._enableGPUPassTimingMeasurements) {
             this.gpuTimeInFrame = new WebGPUPerfCounter();
         }
 
@@ -370,6 +382,7 @@ export class ComputeShader {
                 onCompiled: this.onCompiled,
                 onError: this.onError,
                 useExplicitComputePipelineLayout: this._options.useExplicitComputePipelineLayout,
+                releaseCallbacksOnSettle: this._options.releaseCallbacksOnSettle,
             });
         }
 
@@ -411,6 +424,9 @@ export class ComputeShader {
         if (!this.isReady()) {
             return false;
         }
+
+        // Set by a setXXX method that bound a different object. The checks below only find a new state of the same bindings.
+        const bindingReplaced = this._contextIsDirty;
 
         // If the sampling parameters of a texture bound to the shader have changed, we must clear the compute context so that it is recreated with the updated values
         // Also, if the actual (gpu) buffer used by a uniform buffer has changed, we must clear the compute context so that it is recreated with the updated value
@@ -456,10 +472,13 @@ export class ComputeShader {
         }
 
         if (this._contextIsDirty) {
-            this.triggerContextRebuild = false;
             this._contextIsDirty = false;
-            this._context.clear();
+            // A triggered check drops the retained groups when a binding was replaced, so that they do not keep the old resource alive.
+            // A uniform buffer that only switched GPU buffers keeps them: a uniform buffer updated twice a frame alternates between its buffers.
+            this._context.clear(!this.triggerContextRebuild || !bindingReplaced);
         }
+        // The trigger asks for this check in fast mode. With unchanged bindings there is nothing to rebuild, and the next dispatch skips the check again.
+        this.triggerContextRebuild = false;
         return true;
     }
 

@@ -1,6 +1,5 @@
 // Input
 varying vec3 vPositionW;
-
 #if DEBUGMODE > 0
     varying vec4 vClipSpacePosition;
 #endif

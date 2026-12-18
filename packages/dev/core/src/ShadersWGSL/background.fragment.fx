@@ -1,4 +1,5 @@
 #include<backgroundUboDeclaration>
+#include<multiviewEyeDeclaration>
 #include<helperFunctions>
 
 // Input
@@ -144,6 +145,10 @@ varying vPositionW: vec3f;
 
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
+#ifdef MULTIVIEW
+    // the position of the eye rendered (see multiviewEyeDeclaration)
+    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;
+#endif
 #define CUSTOM_FRAGMENT_MAIN_BEGIN
 
 #include<clipPlaneFragment>

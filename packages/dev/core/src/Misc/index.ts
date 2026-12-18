@@ -57,6 +57,7 @@ export * from "./depthReducer";
 export * from "./dataStorage";
 export * from "./sceneRecorder";
 export * from "./khronosTextureContainer2";
+export * from "./khronosTextureContainer2Encoder";
 export * from "./trajectoryClassifier";
 export * from "./timer";
 export * from "./copyTools";
@@ -68,7 +69,6 @@ export * from "./coroutine";
 export * from "./guid";
 export * from "./error";
 export * from "./snapshotRenderingHelper";
-// eslint-disable-next-line import/export
 export * from "./observableCoroutine";
 export * from "./copyTextureToTexture";
 export * from "./areaLightsTextureTools";

@@ -95,6 +95,9 @@ export function RegisterEnginesWebGPUExtensionsEngineRenderTarget(): void {
         options: DepthTextureCreationOptions,
         wrapper: WebGPURenderTargetWrapper
     ): InternalTexture {
+        if (this._lazyClearPending) {
+            this._flushLazyClearOfRenderTarget(wrapper);
+        }
         const internalOptions = {
             bilinearFiltering: false,
             comparisonFunction: 0,
@@ -158,6 +161,10 @@ export function RegisterEnginesWebGPUExtensionsEngineRenderTarget(): void {
             return samples;
         }
 
+        if (this._lazyClearPending) {
+            this._flushLazyClearOfRenderTarget(rtWrapper);
+        }
+
         samples = Math.min(samples, this.getCaps().maxMSAASamples);
 
         // Releases existing MSAA textures. New ones will be created on demand.
@@ -168,6 +175,17 @@ export function RegisterEnginesWebGPUExtensionsEngineRenderTarget(): void {
         if (rtWrapper._depthStencilTexture) {
             (rtWrapper._depthStencilTexture._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.releaseMSAATextures();
             rtWrapper._depthStencilTexture.samples = samples;
+        }
+
+        const webgpuRtWrapper = rtWrapper as WebGPURenderTargetWrapper;
+        if (webgpuRtWrapper._clearPendingColorResolves) {
+            webgpuRtWrapper._clearPendingColorResolves();
+            webgpuRtWrapper._clearPendingDepthResolves();
+        } else {
+            webgpuRtWrapper._unresolvedColorSubresources = undefined;
+            webgpuRtWrapper._unresolvedColorSubresourceCount = 0;
+            webgpuRtWrapper._unresolvedDepthLayers = undefined;
+            webgpuRtWrapper._unresolvedDepthLayerCount = 0;
         }
 
         rtWrapper._samples = samples;

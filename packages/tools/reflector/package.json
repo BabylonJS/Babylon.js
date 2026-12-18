@@ -10,13 +10,12 @@
         "start:ssl": "node ./dist/index.js --ssl"
     },
     "devDependencies": {
-        "@types/ws": "^8.18.1"
+        "@types/ws": "^8.18.2"
     },
     "dependencies": {
-        "ws": "^8.21.3"
+        "ws": "^8.23.1"
     },
     "optionalDependencies": {
-        "bufferutil": "^4.1.0",
-        "utf-8-validate": "^6.0.6"
+        "bufferutil": "^4.2.0"
     }
 }

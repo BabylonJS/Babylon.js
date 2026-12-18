@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -71,6 +71,16 @@ describe("WebGPUEngine.dispose", () => {
         expect(EngineStore.Instances[0]).toBe(otherEngine);
         expect(resetPipelines).toHaveBeenCalledOnce();
         expect(resetBindGroups).toHaveBeenCalledOnce();
+    });
+
+    it("forgets the pipeline creations the engine waits for, which another WebGPU engine does not wait for", () => {
+        const pipelines = { _forgetAwaitedPipelines: vi.fn() };
+        const engine = Object.assign(CreateWebGPULikeEngine(), { _cacheRenderPipeline: pipelines });
+        CreateWebGPULikeEngine();
+
+        DisposeAsWebGPUEngine(engine);
+
+        expect(pipelines._forgetAwaitedPipelines).toHaveBeenCalledOnce();
     });
 
     it.each([

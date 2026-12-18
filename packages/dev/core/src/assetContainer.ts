@@ -224,9 +224,24 @@ export class InstantiatedEntries {
     public animationGroups: AnimationGroup[] = [];
 
     /**
-     * Disposes the instantiated entries from the scene
+     * The materials (multi materials first), textures and morph target managers cloned for these entries (see dispose)
+     * @internal
      */
-    public dispose() {
+    public _clonedMaterials: Material[] = [];
+    /** @internal */
+    public _clonedTextures: BaseTexture[] = [];
+    /** @internal */
+    public _clonedMorphTargetManagers: MorphTargetManager[] = [];
+    /** @internal */
+    public _scene: Nullable<Scene> = null;
+
+    /**
+     * Disposes the instantiated entries from the scene, and the morph target managers cloned for them that no mesh uses anymore
+     * @param disposeClonedMaterialsAndTextures true to also dispose the materials and textures cloned for them (instantiateModelsToScene
+     * with cloneMaterials) that no mesh uses anymore: only when nothing else uses them, like a particle system, a layer, or the
+     * environment texture or default material of the scene (default: false)
+     */
+    public dispose(disposeClonedMaterialsAndTextures = false) {
         const rootNodes = this.rootNodes;
         for (const rootNode of rootNodes) {
             rootNode.dispose();
@@ -244,6 +259,31 @@ export class InstantiatedEntries {
             animationGroup.dispose();
         }
         animationGroups.length = 0;
+
+        const scene = this._scene;
+        if (scene && disposeClonedMaterialsAndTextures) {
+            for (const material of this._clonedMaterials) {
+                if (!material.getBindedMeshes().length && !scene.multiMaterials.some((multi) => multi.subMaterials.includes(material))) {
+                    material.dispose();
+                }
+            }
+            for (const texture of this._clonedTextures) {
+                if (!scene.materials.some((material) => material.hasTexture(texture))) {
+                    texture.dispose();
+                }
+            }
+        }
+        if (scene) {
+            // Mesh.clone shares the morph target manager of its source
+            for (const manager of this._clonedMorphTargetManagers) {
+                if (!scene.meshes.some((mesh) => mesh.morphTargetManager === manager)) {
+                    manager.dispose();
+                }
+            }
+        }
+        this._clonedMaterials.length = 0;
+        this._clonedTextures.length = 0;
+        this._clonedMorphTargetManagers.length = 0;
     }
 }
 
@@ -488,6 +528,7 @@ export class AssetContainer extends AbstractAssetContainer {
         const conversionMap: { [key: number]: number } = {};
         const storeMap: { [key: number]: any } = {};
         const result = new InstantiatedEntries();
+        result._scene = this.scene;
         const alreadySwappedSkeletons: Skeleton[] = [];
         const alreadySwappedMaterials: Material[] = [];
 
@@ -510,6 +551,7 @@ export class AssetContainer extends AbstractAssetContainer {
                 if (clonedMesh.morphTargetManager) {
                     const oldMorphTargetManager = (source as Mesh).morphTargetManager!;
                     clonedMesh.morphTargetManager = oldMorphTargetManager.clone();
+                    result._clonedMorphTargetManagers.push(clonedMesh.morphTargetManager);
 
                     for (let index = 0; index < oldMorphTargetManager.numTargets; index++) {
                         const oldTarget = oldMorphTargetManager.getTarget(index);
@@ -540,6 +582,19 @@ export class AssetContainer extends AbstractAssetContainer {
         // Topologically sort nodes by parenting/instancing relationships so that all resources are in place
         // when a given node is instantiated.
         const sortedNodes = this._topologicalSort(nodesToSort);
+
+        const cloneMaterial = (source: Material) => {
+            const clone = source.clone(nameFunction ? nameFunction(source.name) : "Clone of " + source.name)!;
+            alreadySwappedMaterials.push(source);
+            conversionMap[source.uniqueId] = clone.uniqueId;
+            storeMap[clone.uniqueId] = clone;
+
+            // The clone owns the textures it does not share with its source (render target textures are not cloned, for example)
+            const sourceTextures = source.getActiveTextures();
+            result._clonedMaterials.push(clone);
+            result._clonedTextures.push(...clone.getActiveTextures().filter((texture) => sourceTextures.indexOf(texture) === -1));
+            return clone;
+        };
 
         const onNewCreated = (source: Node, clone: Node) => {
             onClone(source, clone);
@@ -576,25 +631,10 @@ export class AssetContainer extends AbstractAssetContainer {
                         const sourceMaterial = (source as AbstractMesh).material!;
 
                         if (alreadySwappedMaterials.indexOf(sourceMaterial) === -1) {
-                            let swap = sourceMaterial.clone(nameFunction ? nameFunction(sourceMaterial.name) : "Clone of " + sourceMaterial.name)!;
-                            alreadySwappedMaterials.push(sourceMaterial);
-                            conversionMap[sourceMaterial.uniqueId] = swap.uniqueId;
-                            storeMap[swap.uniqueId] = swap;
+                            const swap = cloneMaterial(sourceMaterial);
 
                             if (sourceMaterial.getClassName() === "MultiMaterial") {
-                                const multi = sourceMaterial as MultiMaterial;
-
-                                for (const material of multi.subMaterials) {
-                                    if (!material) {
-                                        continue;
-                                    }
-                                    swap = material.clone(nameFunction ? nameFunction(material.name) : "Clone of " + material.name)!;
-                                    alreadySwappedMaterials.push(material);
-                                    conversionMap[material.uniqueId] = swap.uniqueId;
-                                    storeMap[swap.uniqueId] = swap;
-                                }
-
-                                multi.subMaterials = multi.subMaterials.map((m) => m && storeMap[conversionMap[m.uniqueId]]);
+                                (swap as MultiMaterial).subMaterials = (sourceMaterial as MultiMaterial).subMaterials.map((m) => m && cloneMaterial(m));
                             }
                         }
 

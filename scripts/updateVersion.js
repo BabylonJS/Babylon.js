@@ -4,6 +4,7 @@ const fs = require("fs");
 const glob = require("glob");
 const generateChangelog = require("./generateChangelog");
 const { runCommand, getCurrentVersion } = require("./versionUtils");
+const { synchronizeMcpRegistryVersions } = require("./updateMcpRegistryVersions");
 
 const branchName = process.argv[2];
 
@@ -153,6 +154,9 @@ const updatePackages = (version) => {
             const packageJson = JSON.parse(data);
 
             const name = packageJson.name;
+            if (name === undefined) {
+                return;
+            }
             if (name.startsWith("babylonjs") || name.startsWith("@babylonjs") || name.startsWith("create-babylonjs")) {
                 // if not private bump the revision.
                 packageJson.version = version;
@@ -193,6 +197,8 @@ async function main() {
 
     // update package.json
     updatePackages(version);
+    // update MCP registry manifests from their adjacent, newly versioned package.json files
+    synchronizeMcpRegistryVersions(baseDirectory);
     // update engine version
     await updateEngineVersion(version);
     // update CDN version in Tools and ktx2Decoder

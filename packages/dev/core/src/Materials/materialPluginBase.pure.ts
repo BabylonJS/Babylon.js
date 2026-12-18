@@ -51,6 +51,17 @@ export class MaterialPluginBase {
     public registerForExtraEvents: boolean = false;
 
     /**
+     * @internal Whether the plugin binds only what is the same for every draw of its material with the same effect: the values of its
+     * material, of the scene and of the defines of the sub mesh, never of the mesh or the sub mesh. A draw a snapshot recorded is encoded
+     * again without binding only when every active plugin of its material does (see Material._canReplayRecordedDraw): the built-in
+     * plugins that do set it
+     */
+    public _bindsMaterialValuesOnly = false;
+
+    /** @internal Whether the plugin is currently enabled, even if it stays registered for define updates. */
+    public _samplersEnabled = false;
+
+    /**
      * Specifies if the material plugin should be serialized, `true` to skip serialization
      */
     public doNotSerialize = false;
@@ -74,6 +85,10 @@ export class MaterialPluginBase {
     }
 
     protected _enable(enable: boolean) {
+        if (this._samplersEnabled !== enable) {
+            this._samplersEnabled = enable;
+            this._material.markAsDirty(Constants.MATERIAL_LightDirtyFlag);
+        }
         if (enable) {
             this._pluginManager._activatePlugin(this);
         }
@@ -266,6 +281,15 @@ export class MaterialPluginBase {
      * @param _samplers list that the sampler names should be added to.
      */
     public getSamplers(_samplers: string[]): void {}
+
+    /**
+     * @internal
+     * @param _defines the prepared material defines
+     * @returns the enabled fragment sampler count, or undefined to reserve all declared plugin samplers
+     */
+    public _getFragmentSamplerCountForLightBudget(_defines: MaterialDefines): number | undefined {
+        return undefined;
+    }
 
     /**
      * Gets the attributes used by the plugin.

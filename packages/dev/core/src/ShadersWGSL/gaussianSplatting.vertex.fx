@@ -25,7 +25,6 @@ uniform alpha: f32;
 #ifdef PREPASS
 #if defined(PREPASS_VELOCITY) || defined(PREPASS_VELOCITY_LINEAR)
 uniform previousWorld: mat4x4f;
-uniform previousViewProjection: mat4x4f;
 #if IS_COMPOUND
 uniform previousPartWorld: array<mat4x4<f32>, MAX_PART_COUNT>;
 #endif
@@ -50,6 +49,7 @@ var colorsTexture: texture_2d<f32>;
 var sogQuatsTexture: texture_2d<f32>;
 uniform sogMeansMin: vec3f;
 uniform sogMeansMax: vec3f;
+uniform sogSplatCount: f32;
 #ifdef USE_SOG_V2
 var sogCodebookTexture: texture_2d<f32>;
 #else
@@ -126,6 +126,15 @@ fn main(input : VertexInputs) -> FragmentInputs {
     let splatIndex: f32 = getSplatIndex(i32(vertexInputs.position.z + 0.5), vertexInputs.splatIndex0, vertexInputs.splatIndex1, vertexInputs.splatIndex2, vertexInputs.splatIndex3);
 
     var splat: Splat = readSplat(splatIndex, uniforms.dataTextureSize);
+#ifdef USE_SOG
+    // Padded draw slots are not real splats: cull them before any SH label texture access (same clip position gaussianSplatting() returns for culled splats)
+    if (splatIndex >= uniforms.sogSplatCount) {
+        vertexOutputs.position = vec4f(0.0, 0.0, 2.0, 1.0);
+        vertexOutputs.vColor = vec4f(0.0);
+        vertexOutputs.vPosition = vertexInputs.position.xy;
+        return vertexOutputs;
+    }
+#endif
     var covA: vec3f = splat.covA.xyz;
     var covB: vec3f = vec3f(splat.covA.w, splat.covB.xy);
 
@@ -228,9 +237,9 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #if defined(PREPASS_VELOCITY) || defined(PREPASS_VELOCITY_LINEAR)
     vertexOutputs.vGeometryCurrentPosition = vertexOutputs.position;
     #if IS_COMPOUND
-        vertexOutputs.vGeometryPreviousPosition = uniforms.previousViewProjection * uniforms.previousPartWorld[splat.partIndex] * vec4f(geometryPlanePositionL, 1.0);
+        vertexOutputs.vGeometryPreviousPosition = scene.previousViewProjection * uniforms.previousPartWorld[splat.partIndex] * vec4f(geometryPlanePositionL, 1.0);
     #else
-        vertexOutputs.vGeometryPreviousPosition = uniforms.previousViewProjection * uniforms.previousWorld * vec4f(geometryPlanePositionL, 1.0);
+        vertexOutputs.vGeometryPreviousPosition = scene.previousViewProjection * uniforms.previousWorld * vec4f(geometryPlanePositionL, 1.0);
     #endif
 #endif
 #endif

@@ -1,5 +1,7 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import { kebabize } from "./utils.js";
+import { PackageNamespaceMapping, type NamespacePackageName } from "./packageNamespaceMapping.js";
+export type { NamespacePackageName } from "./packageNamespaceMapping.js";
 
 export type BuildType = /*"lts" | */ "umd" | "esm" | "es6" | "namespace";
 const privatePackages: DevPackageName[] = ["shared-ui-components"];
@@ -37,6 +39,7 @@ export type DevPackageName =
     | "accessibility"
     | "viewer"
     | "ktx2decoder"
+    | "ktx2encoder"
     | "shared-ui-components"
     | "babylonjs-gltf2interface"
     | "addons"
@@ -59,36 +62,11 @@ export type UMDPackageName =
     | "babylonjs-viewer"
     | "babylonjs-post-process"
     | "babylonjs-ktx2decoder"
+    | "babylonjs-ktx2encoder"
     | "babylonjs-shared-ui-components"
     | "babylonjs-gltf2interface"
     | "babylonjs-addons"
     | "babylonjs-smart-filters";
-export type NamespacePackageName =
-    | "BABYLON"
-    | "BABYLON.GUI"
-    | "BABYLON.GLTF1"
-    | "BABYLON.GLTF2"
-    | "BABYLON.GLTF2.Loader"
-    | "BABYLON.GLTF2.Loader.Extensions"
-    | "BABYLON.Debug"
-    | "BABYLON.NodeEditor"
-    | "BABYLON.NodeGeometryEditor"
-    | "BABYLON.NodeRenderGraphEditor"
-    | "BABYLON.NodeParticleEditor"
-    | "BABYLON.GuiEditor"
-    | "BABYLON.Accessibility"
-    | "ADDONS"
-    | "INSPECTOR"
-    | "BabylonViewer"
-    | "KTX2DECODER"
-    | "INSPECTOR.SharedUIComponents"
-    | "BABYLON.SharedUIComponents"
-    | "BABYLON.NodeEditor.SharedUIComponents"
-    | "BABYLON.NodeGeometryEditor.SharedUIComponents"
-    | "BABYLON.NodeRenderGraphEditor.SharedUIComponents"
-    | "BABYLON.NodeParticleEditor.SharedUIComponents"
-    | "BABYLON.GuiEditor.SharedUIComponents"
-    | "BABYLON.SmartFilters";
 export type ES6PackageName =
     | "@babylonjs/core"
     | "@babylonjs/gui"
@@ -107,12 +85,15 @@ export type ES6PackageName =
     | "@babylonjs/post-processes"
     | "@babylonjs/viewer"
     | "@babylonjs/ktx2decoder"
+    | "@babylonjs/ktx2encoder"
     | "@babylonjs/shared-ui-components"
     | "@babylonjs/addons"
     | "babylonjs-gltf2interface"
     | "@babylonjs/smart-filters";
 
-export const umdPackageMapping: { [key in UMDPackageName]: { sourceDir?: string; baseDir: string; baseFilename: string; isBundle?: boolean } } = {
+export const umdPackageMapping: {
+    [key in UMDPackageName]: { sourceDir?: string; baseDir: string; baseFilename: string; isBundle?: boolean };
+} = {
     babylonjs: {
         baseDir: "",
         baseFilename: "babylon",
@@ -182,6 +163,10 @@ export const umdPackageMapping: { [key in UMDPackageName]: { sourceDir?: string;
     "babylonjs-ktx2decoder": {
         baseDir: "", // keep in root of the cdn
         baseFilename: "babylon.ktx2Decoder",
+    },
+    "babylonjs-ktx2encoder": {
+        baseDir: "", // keep in root of the cdn
+        baseFilename: "babylon.ktx2Encoder",
     },
     "babylonjs-viewer": {
         baseDir: "viewer",
@@ -259,6 +244,7 @@ const packageMapping: {
         "post-processes": "babylonjs-post-process",
         "procedural-textures": "babylonjs-procedural-textures",
         ktx2decoder: "babylonjs-ktx2decoder",
+        ktx2encoder: "babylonjs-ktx2encoder",
         viewer: "babylonjs-viewer",
         "shared-ui-components": "babylonjs-shared-ui-components",
         "babylonjs-gltf2interface": "babylonjs-gltf2interface",
@@ -282,6 +268,7 @@ const packageMapping: {
         "post-processes": "@babylonjs/post-processes",
         "procedural-textures": "@babylonjs/procedural-textures",
         ktx2decoder: "@babylonjs/ktx2decoder",
+        ktx2encoder: "@babylonjs/ktx2encoder",
         viewer: "@babylonjs/viewer",
         "shared-ui-components": "@babylonjs/shared-ui-components",
         "babylonjs-gltf2interface": "babylonjs-gltf2interface",
@@ -305,6 +292,7 @@ const packageMapping: {
         "post-processes": "@babylonjs/esm",
         "procedural-textures": "@babylonjs/esm",
         ktx2decoder: "@babylonjs/esm",
+        ktx2encoder: "@babylonjs/esm",
         viewer: "@babylonjs/esm",
         addons: "@babylonjs/esm",
         "shared-ui-components": "@babylonjs/esm",
@@ -318,133 +306,7 @@ const packageMapping: {
     //     loaders: "@babylonjs/esm",
     //     serializers: "@babylonjs/esm",
     // },
-    namespace: {
-        core: (filePath?: string) => {
-            filePath = filePath?.replaceAll("\\", "/");
-            if (
-                filePath &&
-                (filePath.includes("/Debug/axesViewer") ||
-                    filePath.includes("/Debug/boneAxesViewer") ||
-                    filePath.includes("/Debug/physicsViewer") ||
-                    filePath.includes("/Debug/skeletonViewer"))
-            ) {
-                return "BABYLON.Debug";
-            }
-            return "BABYLON";
-        },
-        gui: "BABYLON.GUI",
-        materials: "BABYLON",
-        loaders: (filePath?: string) => {
-            filePath = filePath?.replaceAll("\\", "/");
-            if (filePath) {
-                if (filePath.includes("/glTF/1.0")) {
-                    // was .endsWith
-                    return "BABYLON.GLTF1";
-                } else if (filePath.includes("/glTF/2.0/Extensions")) {
-                    return "BABYLON.GLTF2.Loader.Extensions";
-                } else if (filePath.includes("/glTF/2.0/glTFLoaderInterfaces")) {
-                    return "BABYLON.GLTF2.Loader";
-                } else if (filePath.includes("/glTF/2.0")) {
-                    return "BABYLON.GLTF2";
-                }
-            }
-            return "BABYLON";
-        },
-        serializers: "BABYLON",
-        "inspector-legacy": (filePath?: string) => {
-            filePath = filePath?.replaceAll("\\", "/");
-            if (filePath) {
-                if (filePath.includes("shared-ui-components/") || filePath.includes("/sharedUiComponents/")) {
-                    // was .endsWith
-                    return "INSPECTOR.SharedUIComponents";
-                } else if (filePath.includes("babylonjs-gltf2interface")) {
-                    return "BABYLON.GLTF2";
-                }
-            }
-            return "INSPECTOR";
-        },
-        inspector: (filePath?: string) => {
-            filePath = filePath?.replaceAll("\\", "/");
-            if (filePath) {
-                if (filePath.includes("shared-ui-components/") || filePath.includes("/sharedUiComponents/")) {
-                    // was .endsWith
-                    return "INSPECTOR.SharedUIComponents";
-                } else if (filePath.includes("babylonjs-gltf2interface")) {
-                    return "BABYLON.GLTF2";
-                }
-            }
-            return "INSPECTOR";
-        },
-        "node-editor": (filePath?: string) => {
-            filePath = filePath?.replaceAll("\\", "/");
-            if (filePath) {
-                if (filePath.includes("shared-ui-components/") || filePath.includes("/sharedUiComponents/")) {
-                    // was .endsWith
-                    return "BABYLON.NodeEditor.SharedUIComponents";
-                } else if (filePath.includes("babylonjs-gltf2interface")) {
-                    return "BABYLON.GLTF2";
-                }
-            }
-            return "BABYLON.NodeEditor";
-        },
-        "node-geometry-editor": (filePath?: string) => {
-            filePath = filePath?.replaceAll("\\", "/");
-            if (filePath) {
-                if (filePath.includes("shared-ui-components/") || filePath.includes("/sharedUiComponents/")) {
-                    // was .endsWith
-                    return "BABYLON.NodeGeometryEditor.SharedUIComponents";
-                } else if (filePath.includes("babylonjs-gltf2interface")) {
-                    return "BABYLON.GLTF2";
-                }
-            }
-            return "BABYLON.NodeGeometryEditor";
-        },
-        "node-render-graph-editor": (filePath?: string) => {
-            filePath = filePath?.replaceAll("\\", "/");
-            if (filePath) {
-                if (filePath.includes("shared-ui-components/") || filePath.includes("/sharedUiComponents/")) {
-                    // was .endsWith
-                    return "BABYLON.NodeRenderGraphEditor.SharedUIComponents";
-                } else if (filePath.includes("babylonjs-gltf2interface")) {
-                    return "BABYLON.GLTF2";
-                }
-            }
-            return "BABYLON.NodeRenderGraphEditor";
-        },
-        "node-particle-editor": (filePath?: string) => {
-            filePath = filePath?.replaceAll("\\", "/");
-            if (filePath) {
-                if (filePath.includes("shared-ui-components/") || filePath.includes("/sharedUiComponents/")) {
-                    // was .endsWith
-                    return "BABYLON.NodeParticleEditor.SharedUIComponents";
-                } else if (filePath.includes("babylonjs-gltf2interface")) {
-                    return "BABYLON.GLTF2";
-                }
-            }
-            return "BABYLON.NodeParticleEditor";
-        },
-        "gui-editor": (filePath?: string) => {
-            filePath = filePath?.replaceAll("\\", "/");
-            if (filePath) {
-                if (filePath.includes("shared-ui-components/") || filePath.includes("/sharedUiComponents/")) {
-                    // was .endsWith
-                    return "BABYLON.GuiEditor.SharedUIComponents";
-                } else if (filePath.includes("babylonjs-gltf2interface")) {
-                    return "BABYLON.GLTF2";
-                }
-            }
-            return "BABYLON";
-        },
-        accessibility: "BABYLON.Accessibility",
-        "post-processes": "BABYLON",
-        "procedural-textures": "BABYLON",
-        addons: "ADDONS",
-        ktx2decoder: "KTX2DECODER",
-        viewer: "BabylonViewer",
-        "shared-ui-components": "BABYLON.SharedUIComponents",
-        "babylonjs-gltf2interface": "BABYLON.GLTF2",
-        "smart-filters": "BABYLON.SmartFilters",
-    },
+    namespace: PackageNamespaceMapping,
 };
 
 export function getAllDevNames(): DevPackageName[] {

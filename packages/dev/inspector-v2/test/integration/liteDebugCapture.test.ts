@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { type AnimationGroup, type EngineContext, type SceneContext, type SurfaceContext } from "@babylonjs/lite";
 import { readFile } from "fs/promises";
-import sharp from "sharp";
+import { DecodePng, RemoveAlpha } from "./png";
 
 type LiteTestWindow = Window &
     typeof globalThis & {
@@ -12,7 +12,7 @@ type LiteTestWindow = Window &
         resumeCaptureEncoding?: () => void;
     };
 
-const TestUrl = `http://localhost:${process.env.INSPECTOR_TEST_PORT ?? "9001"}/?experience=lite`;
+const TestUrl = `http://localhost:${process.env.INSPECTOR_TEST_PORT ?? "9001"}/?experience=lite&physics=off`;
 
 test.skip(!process.env.INSPECTOR_TEST_PORT, "Set INSPECTOR_TEST_PORT to a running Inspector test app to run the Lite WebGPU UI tests.");
 
@@ -44,10 +44,7 @@ async function UndockTools(page: Page): Promise<Page> {
 }
 
 async function GetCanvasPixelsAsync(page: Page): Promise<Buffer> {
-    return await sharp(await page.locator("#canvas").screenshot())
-        .removeAlpha()
-        .raw()
-        .toBuffer();
+    return RemoveAlpha(DecodePng(await page.locator("#canvas").screenshot()).data);
 }
 
 function CountYellowPixels(pixels: Buffer): number {
@@ -84,8 +81,13 @@ test("Lite Inspector screenshots capture the primary and auxiliary surfaces at t
         expect(png.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
         expect(png.readUInt32BE(16)).toBe(dimensions.width);
         expect(png.readUInt32BE(20)).toBe(dimensions.height);
-        const stats = await sharp(png).stats();
-        expect(stats.channels[0].max - stats.channels[0].min).toBeGreaterThan(20);
+        const { data } = DecodePng(png);
+        let [minRed, maxRed] = [255, 0];
+        for (let index = 0; index < data.length; index += 4) {
+            minRed = Math.min(minRed, data[index]);
+            maxRed = Math.max(maxRed, data[index]);
+        }
+        expect(maxRed - minRed).toBeGreaterThan(20);
         await expect(page.getByRole("button", { name: "Capture Screenshot", exact: true })).toBeEnabled();
     }
     expect(errors).toEqual([]);
@@ -217,6 +219,7 @@ test("Lite Inspector debug helpers create non-pickable scene meshes, survive tab
             group.isPlaying = false;
         }
     });
+    const sourceMeshCount = await page.evaluate(() => (window as LiteTestWindow).litePrimaryScene.meshes.length);
     const count = () => page.evaluate(() => (window as LiteTestWindow).litePrimaryScene.meshes.filter((mesh) => mesh.name.startsWith("Inspector ")).length);
     const grid = page.getByRole("switch", { name: "Ground Grid" });
     const bounds = page.getByRole("switch", { name: "Bounding Boxes" });
@@ -233,7 +236,7 @@ test("Lite Inspector debug helpers create non-pickable scene meshes, survive tab
     }
     expect(changedPixels).toBeGreaterThan(1000);
     await bounds.click();
-    await expect.poll(count).toBe(4);
+    await expect.poll(count).toBe(sourceMeshCount + 1);
     await expect.poll(async () => CountYellowPixels(await GetCanvasPixelsAsync(page))).toBeGreaterThan(CountYellowPixels(withGrid) + 20);
     expect(
         await page.evaluate(() => (window as LiteTestWindow).litePrimaryScene.meshes.filter((mesh) => mesh.name.startsWith("Inspector ")).every((mesh) => mesh.pickable === false))
@@ -259,8 +262,11 @@ test("Lite Inspector bounding boxes stay synchronized with animated and parented
     await watchMode.getByRole("combobox").click();
     await page.getByRole("option", { name: "Manual", exact: true }).click();
     await page.locator('[role="radio"][value="Debug"]').click();
+    const sourceMeshCount = await page.evaluate(() => (window as LiteTestWindow).litePrimaryScene.meshes.length);
     await page.getByRole("switch", { name: "Bounding Boxes" }).check();
-    await expect.poll(() => page.evaluate(() => (window as LiteTestWindow).litePrimaryScene.meshes.filter((mesh) => mesh.name.startsWith("Inspector Bounds: ")).length)).toBe(3);
+    await expect
+        .poll(() => page.evaluate(() => (window as LiteTestWindow).litePrimaryScene.meshes.filter((mesh) => mesh.name.startsWith("Inspector Bounds: ")).length))
+        .toBe(sourceMeshCount);
     const result = await page.evaluate(async () => {
         const scene = (window as LiteTestWindow).litePrimaryScene;
         const pairs = scene.meshes

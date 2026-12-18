@@ -24,7 +24,7 @@ import { VertexData } from "core/Meshes/mesh.vertexData";
 import { StandardMaterial } from "core/Materials/standardMaterial.pure";
 import { type SPLATLoadingOptions } from "./splatLoadingOptions";
 import { type GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
-import { ConvertSpzToSplatAsync, GetSpzModule, ParseSpz } from "./spz";
+import { ConvertSpzToSplatAsync, DefaultSpzLibraryUrl, GetSpzModule, ParseSpz } from "./spz";
 import { Mode, type IParsedSplat } from "./splatDefs";
 import { ParseSogMeta, ParseSogMetaAsTextures, type SOGRootData } from "./sog.pure";
 import { Tools } from "core/Misc/tools.pure";
@@ -32,6 +32,19 @@ import { type ArcRotateCamera } from "core/Cameras/arcRotateCamera";
 
 // FFlate access
 declare const fflate: any;
+
+/**
+ * Applies antialiased-training settings to a material, ignoring a null or non-Gaussian-splatting one
+ * (e.g. a caller-supplied mesh with a custom material).
+ * @param material material of the target mesh
+ */
+function EnableAntialiasing(material: Nullable<object>): void {
+    if (material && "kernelSize" in material && "compensation" in material) {
+        const gsMaterial = material as GaussianSplattingMaterial;
+        gsMaterial.kernelSize = 0.1;
+        gsMaterial.compensation = true;
+    }
+}
 
 /**
  * @experimental
@@ -65,7 +78,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
         keepInRam: false,
         flipY: false,
         needsRotationScaleTextures: false,
-        spzLibraryUrl: typeof WebAssembly === "object" ? "https://unpkg.com/@adobe/spz@0.2.2/dist/spz.js" : undefined,
+        spzLibraryUrl: typeof WebAssembly === "object" ? DefaultSpzLibraryUrl : undefined,
     } as const satisfies SPLATLoadingOptions;
 
     /** @internal */
@@ -260,8 +273,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
         }
         return files;
     }
-    // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
-    private _parseAsync(meshesNames: any, scene: Scene, data: any, rootUrl: string): Promise<Array<AbstractMesh>> {
+    private async _parseAsync(meshesNames: any, scene: Scene, data: any, rootUrl: string): Promise<Array<AbstractMesh>> {
         const babylonMeshesArray: Array<Mesh> = []; //The mesh for babylon
 
         const makeGSFromParsedSOG = (parsedSOG: IParsedSplat) => {
@@ -271,11 +283,15 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                     new GaussianSplattingMesh("GaussianSplatting", null, scene, this._loadingOptions.keepInRam, this._loadingOptions.needsRotationScaleTextures);
                 gaussianSplatting._parentContainer = this._assetContainer;
                 babylonMeshesArray.push(gaussianSplatting);
+                if (parsedSOG.trainedWithAntialiasing) {
+                    EnableAntialiasing(gaussianSplatting.material);
+                }
                 if (parsedSOG.sogTextures) {
                     gaussianSplatting.setSogTextureData(parsedSOG.sogTextures);
                 } else {
-                    gaussianSplatting.updateData(parsedSOG.data, parsedSOG.sh, { flipY: false }, undefined, parsedSOG.shDegree);
+                    gaussianSplatting.updateData(parsedSOG.data, parsedSOG.sh, { flipY: false, opacityScale: parsedSOG.opacityScale }, undefined, parsedSOG.shDegree);
                 }
+                gaussianSplatting.opacityScale = parsedSOG.opacityScale ?? 1;
                 gaussianSplatting.scaling.y *= -1;
                 gaussianSplatting.computeWorldMatrix(true);
                 // Expose any parsed safe-orbit limits (SOG does not auto-apply them to the camera).
@@ -295,16 +311,16 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
         if (typeof data === "string") {
             const dataSOG = JSON.parse(data) as SOGRootData;
             if (dataSOG && dataSOG.means && dataSOG.scales && dataSOG.quats && dataSOG.sh0) {
-                return new Promise((resolve, reject) => {
+                return await new Promise((resolve, reject) => {
                     sogParser(dataSOG, rootUrl, scene)
-                        // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+                        // eslint-disable-next-line github/no-then
                         .then((parsedSOG) => {
                             makeGSFromParsedSOG(parsedSOG);
                             resolve(babylonMeshesArray);
                         })
                         // eslint-disable-next-line github/no-then
                         .catch((e) => {
-                            reject(new Error("Failed to parse SOG data.", { cause: e }));
+                            reject(new Error(`Failed to parse SOG data: ${e instanceof Error ? e.message : String(e)}`, { cause: e }));
                         });
                 });
             }
@@ -313,24 +329,24 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
         const u8 = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
         // ZIP signature check for SOG
         if (u8[0] === 0x50 && u8[1] === 0x4b) {
-            return new Promise((resolve, reject) => {
+            return await new Promise((resolve, reject) => {
                 // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
                 this._unzipWithFFlateAsync(u8).then((files) => {
                     sogParser(files, rootUrl, scene)
-                        // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+                        // eslint-disable-next-line github/no-then
                         .then((parsedSOG) => {
                             makeGSFromParsedSOG(parsedSOG);
                             resolve(babylonMeshesArray);
                         }) // eslint-disable-next-line github/no-then
                         .catch((e) => {
-                            reject(new Error("Failed to parse SOG zip data.", { cause: e }));
+                            reject(new Error(`Failed to parse SOG zip data: ${e instanceof Error ? e.message : String(e)}`, { cause: e }));
                         });
                 });
             });
         }
 
-        const handlePLY = (resolve: (value: AbstractMesh[]) => void) => {
-            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+        const handlePLY = () =>
+            // eslint-disable-next-line github/no-then
             SPLATFileLoader._ConvertPLYToSplat(data as ArrayBuffer).then((parsedPLY) => {
                 switch (parsedPLY.mode) {
                     case Mode.Splat:
@@ -382,28 +398,23 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                         throw new Error("Unsupported Splat mode");
                 }
                 this.applyAutoCameraLimits(SPLATFileLoader._ExtractSafeOrbitLimits(parsedPLY), scene);
-                resolve(babylonMeshesArray);
+                return babylonMeshesArray;
             });
-        };
 
         // Check for gzip (before SPZ V4) and NGSP (SPZ V4+) magic bytes to detect SPZ format
         const isGZipped = u8[0] === 0x1f && u8[1] === 0x8b;
         const isNGSP = u8[0] === 0x4e && u8[1] === 0x47 && u8[2] === 0x53 && u8[3] === 0x50;
         if (!isGZipped && !isNGSP) {
-            return new Promise((resolve) => {
-                handlePLY(resolve);
-            });
+            return await handlePLY();
         }
 
-        const applyParsedSPZ = (parsedSPZ: IParsedSplat, resolve: (meshes: typeof babylonMeshesArray) => void) => {
+        const applyParsedSPZ = (parsedSPZ: IParsedSplat) => {
             scene._executeWithBlockedEntityCollection(!!this._assetContainer, () => {
                 const gaussianSplatting =
                     this._loadingOptions.gaussianSplattingMesh ??
                     new GaussianSplattingMesh("GaussianSplatting", null, scene, this._loadingOptions.keepInRam, this._loadingOptions.needsRotationScaleTextures);
                 if (parsedSPZ.trainedWithAntialiasing) {
-                    const gsMaterial = gaussianSplatting.material as GaussianSplattingMaterial;
-                    gsMaterial.kernelSize = 0.1;
-                    gsMaterial.compensation = true;
+                    EnableAntialiasing(gaussianSplatting.material);
                 }
                 gaussianSplatting._parentContainer = this._assetContainer;
                 babylonMeshesArray.push(gaussianSplatting);
@@ -416,31 +427,22 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                 gaussianSplatting.safeOrbitCameraLimits = safeOrbitLimits;
                 this.applyAutoCameraLimits(safeOrbitLimits, scene);
             });
-            resolve(babylonMeshesArray);
+            return babylonMeshesArray;
         };
 
         if (this._loadingOptions.spzLibraryUrl) {
             // WASM path: load spz module from URL, pass raw gzip data directly
-            // eslint-disable-next-line github/no-then
-            return GetSpzModule(this._loadingOptions.spzLibraryUrl).then((spz) => {
-                const cloud = spz.loadSpzFromBuffer(new Uint8Array(data), { to: spz.CoordinateSystem.RUB });
-                // eslint-disable-next-line github/no-then
-                return ConvertSpzToSplatAsync(cloud, scene).then((parsedSPZ) => {
-                    return new Promise<AbstractMesh[]>((resolve) => {
-                        applyParsedSPZ(parsedSPZ, resolve);
-                    });
-                });
-            });
+            const spz = await GetSpzModule(this._loadingOptions.spzLibraryUrl);
+            const cloud = spz.loadSpzFromBuffer(new Uint8Array(data), { to: spz.CoordinateSystem.RUB });
+            return applyParsedSPZ(await ConvertSpzToSplatAsync(cloud, scene));
         }
 
         // NGSP (SPZ V4+) requires WASM — the native fallback only handles legacy gzip formats
         if (isNGSP) {
-            return Promise.reject(
-                new Error(
-                    "SPZ V4+ files (NGSP format) are not supported by the native fallback loader. " +
-                        "Please provide a valid 'spzLibraryUrl' in the loading options to use the WASM-based SPZ library, " +
-                        "or ensure WebAssembly is available in your environment."
-                )
+            throw new Error(
+                "SPZ V4+ files (NGSP format) are not supported by the native fallback loader. " +
+                    "Please provide a valid 'spzLibraryUrl' in the loading options to use the WASM-based SPZ library, " +
+                    "or ensure WebAssembly is available in your environment."
             );
         }
 
@@ -454,21 +456,13 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
         const decompressionStream = new DecompressionStream("gzip");
         const decompressedStream = readableStream.pipeThrough(decompressionStream);
 
-        return new Promise((resolve) => {
-            new Response(decompressedStream)
-                .arrayBuffer()
-                // eslint-disable-next-line github/no-then
-                .then((buffer) => {
-                    // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                    ParseSpz(buffer, scene, this._loadingOptions).then((parsedSPZ) => {
-                        applyParsedSPZ(parsedSPZ, resolve);
-                    });
-                })
-                // eslint-disable-next-line github/no-then
-                .catch(() => {
-                    handlePLY(resolve);
-                });
-        });
+        let buffer: ArrayBuffer;
+        try {
+            buffer = await new Response(decompressedStream).arrayBuffer();
+        } catch {
+            return await handlePLY();
+        }
+        return applyParsedSPZ(await ParseSpz(buffer, scene, this._loadingOptions));
     }
 
     /**
@@ -676,6 +670,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
         const rowVertexLength = rowVertexOffset;
         const rowChunkLength = rowChunkOffset;
 
+        // The core converter validates the chunk and vertex counts before either reader processes the records.
         // eslint-disable-next-line github/no-then
         return (GaussianSplattingMesh.ConvertPLYWithSHToSplatAsync(data) as any).then(async (splatsData: any) => {
             const dataView = new DataView(data, headerEndIndex + headerEnd.length);

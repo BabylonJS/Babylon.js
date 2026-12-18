@@ -5,6 +5,7 @@
 precision highp float;
 
 #include<__decl__pbrVertex>
+#include<multiviewEyeDeclaration>
 
 #define CUSTOM_VERTEX_BEGIN
 
@@ -38,6 +39,7 @@ attribute vec4 color;
 #include<samplerVertexDeclaration>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness)
 #include<samplerVertexDeclaration>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail)
 #include<samplerVertexDeclaration>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient)
+#include<samplerVertexDeclaration>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal)
 #include<samplerVertexDeclaration>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity)
 #include<samplerVertexDeclaration>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive)
 #include<samplerVertexDeclaration>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap)
@@ -78,6 +80,10 @@ attribute vec4 color;
 
 // Output
 varying vec3 vPositionW;
+#if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
+    // the layer of the eye in the textures holding the view of each eye
+    varying float vEyeLayer;
+#endif
 #if DEBUGMODE > 0
     varying vec4 vClipSpacePosition;
 #endif
@@ -121,6 +127,10 @@ varying float vViewDepth;
 void main(void) {
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN
+
+#ifdef MULTIVIEW
+    vEyeLayer = float(gl_ViewID_OVR);
+#endif
 
     vec3 positionUpdated = position;
 #ifdef NORMAL
@@ -202,6 +212,10 @@ void main(void) {
 
 #define CUSTOM_VERTEX_UPDATE_WORLDPOS
 
+#if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
+    vEyeLayer = float(gl_ViewID_OVR);
+#endif
+
 #ifdef MULTIVIEW
 	if (gl_ViewID_OVR == 0u) {
 		gl_Position = viewProjection * worldPos;
@@ -221,7 +235,13 @@ void main(void) {
 #endif
 
 #if defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0
-    #ifdef RIGHT_HANDED
+    #ifdef MULTIVIEW
+        // each eye finds the depth slice of a fragment from its own view (the slices of a light cover its depths in both eyes)
+        vViewDepth = ((gl_ViewID_OVR == 0u ? view : viewR) * worldPos).z;
+        #ifdef RIGHT_HANDED
+            vViewDepth = -vViewDepth;
+        #endif
+    #elif defined(RIGHT_HANDED)
         vViewDepth = -(view * worldPos).z;
     #else
         vViewDepth = (view * worldPos).z;
@@ -249,6 +269,7 @@ void main(void) {
     #include<samplerVertexImplementation>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness,_MATRIXNAME_,baseDiffuseRoughness,_INFONAME_,BaseDiffuseRoughnessInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail,_MATRIXNAME_,detail,_INFONAME_,DetailInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient,_MATRIXNAME_,ambient,_INFONAME_,AmbientInfos.x)
+    #include<samplerVertexImplementation>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal,_MATRIXNAME_,bentNormal,_INFONAME_,BentNormalInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity,_MATRIXNAME_,opacity,_INFONAME_,OpacityInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive,_MATRIXNAME_,emissive,_INFONAME_,EmissiveInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap,_MATRIXNAME_,lightmap,_INFONAME_,LightmapInfos.x)

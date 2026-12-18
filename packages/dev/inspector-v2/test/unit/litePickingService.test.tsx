@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { type EngineContext, type GpuPicker, type Mesh, type PickingInfo, type PickOptions, type SceneContext, type SurfaceContext } from "@babylonjs/lite";
@@ -447,6 +447,8 @@ describe("Babylon Lite picking service", () => {
         document.body.appendChild(frame);
         const auxiliaryDocument = frame.contentDocument!;
         const auxiliary = h.auxiliary(auxiliaryDocument);
+        // happy-dom shares DOM classes between windows, so emulate a canvas created in another realm.
+        Object.setPrototypeOf(auxiliary.canvas, Object.create(HTMLElement.prototype, Object.getOwnPropertyDescriptors(HTMLCanvasElement.prototype)));
         expect(auxiliary.canvas.ownerDocument).toBe(auxiliaryDocument);
         expect(auxiliary.canvas).not.toBeInstanceOf(HTMLCanvasElement);
         auxiliary.canvas.style.cursor = "grab";

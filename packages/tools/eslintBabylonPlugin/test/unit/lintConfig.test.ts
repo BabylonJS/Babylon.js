@@ -17,7 +17,7 @@ describe("repository formatting configuration", () => {
         const commands = JSON.parse(readFileSync(path.join(RepoRoot, "package.json"), "utf8")).scripts;
         expect(commands["format:check"]).toBe("node scripts/format.mjs --check");
         expect(commands["format:fix"]).toBe("node scripts/format.mjs --write");
-        expect(readFileSync(path.join(RepoRoot, ".azure-pipelines/ci-monorepo.yml"), "utf8")).toContain("- script: npm run format:check");
+        expect(readFileSync(path.join(RepoRoot, ".github/workflows/ci.yml"), "utf8")).toContain("run: npm run format:check");
         for (const pattern of FormatOnlyFiles) {
             expect(stagedConfig[pattern]).toBe("prettier --write");
         }

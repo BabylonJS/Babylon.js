@@ -1,5 +1,3 @@
-/* eslint-disable import/export */
-/* eslint-disable import/namespace */
 // eslint-disable-next-line @typescript-eslint/naming-convention
 import * as SERIALIZERS from "./legacy-dev";
 

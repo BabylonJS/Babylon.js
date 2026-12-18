@@ -90,7 +90,7 @@ export class FrameNodePort extends NodePort {
             const portLabel = root.ownerDocument.createElement("div");
             portLabel.classList.add(commonStyles["port-label"]);
 
-            portLabel.innerHTML = portData.name;
+            portLabel.textContent = portData.name;
             portContainer.appendChild(portLabel);
         }
 

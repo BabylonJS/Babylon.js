@@ -2,7 +2,10 @@ import { type Nullable } from "core/types";
 import { type Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { type Scene } from "core/scene";
+import { type Camera } from "core/Cameras/camera";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
+import { type InstancedMesh } from "core/Meshes/instancedMesh";
+import { type Mesh } from "core/Meshes/mesh";
 import { type SubMesh } from "core/Meshes/subMesh";
 import { type Texture } from "core/Materials/Textures/texture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -10,6 +13,7 @@ import { type Observer, Observable } from "core/Misc/observable";
 import { Constants } from "core/Engines/constants";
 import { Tools } from "core/Misc/tools";
 import { type Color4 } from "core/Maths/math.color";
+import { ObjectRenderer } from "core/Rendering/objectRenderer";
 import { type IMaterialLoadingAdapter } from "../materialLoadingAdapter";
 import { type GLTFLoader } from "../glTFLoader";
 
@@ -101,10 +105,75 @@ export class TransmissionHelper {
     private _opaqueRenderTarget: Nullable<RenderTargetTexture> = null;
     private _opaqueMeshesCache: AbstractMesh[] = [];
     private _transparentMeshesCache: AbstractMesh[] = [];
-    private _materialObservers: { [id: string]: Nullable<Observer<AbstractMesh>> } = {};
+    // Tracked meshes, with the observer of their material changes.
+    private _materialObservers = new Map<AbstractMesh, Nullable<Observer<AbstractMesh>>>();
     private _newMeshObserver: Nullable<Observer<AbstractMesh>> = null;
     private _removedMeshObserver: Nullable<Observer<AbstractMesh>> = null;
     private _disposed = false;
+
+    // A mesh added to the scene is classified two SetImmediate ticks later: Scene.addMesh defers onNewMeshAddedObservable,
+    // and _addMesh defers the classification again. Until then the mesh is in neither cache, so the scene must not report
+    // ready: the opaque render target would be rendered without it. Each pending mesh maps to the token of its latest
+    // request; removing the mesh drops the token, so a stale deferred classification does nothing.
+    private _pendingClassifications = new Map<AbstractMesh, object>();
+    private readonly _readyCheck = { isReady: () => this._areAllMeshesClassified() };
+    // The scene's default material that the meshes without a material were classified with, once one was.
+    private _classifiedDefaultMaterial: Nullable<Material> = null;
+    // The meshes without a material that were classified while they had no submeshes, so were drawing nothing. A mesh can get
+    // its geometry later (a ground from a height map gets it when the image is loaded); it is then drawn with the default material.
+    // The scene doesn't notify that, and nothing else need tell (a frozen world matrix isn't updated, an instance copies the
+    // submeshes of its source): the opaque target finds such a mesh in its render list as it prepares a capture (see
+    // _isMeshReadyForCapture), and queues it in _meshesWithNewSubMeshes to be classified again.
+    private readonly _meshesWithoutSubMeshes = new Set<AbstractMesh>();
+    private _meshesWithNewSubMeshes = new Set<AbstractMesh>();
+    // The tracked meshes all the materials of which are translucent, as last classified. They are in the transparent cache, but for
+    // those drawn through LOD levels, which stay in the render list (see _goesInTransparentCache).
+    private readonly _translucentMeshes = new Set<AbstractMesh>();
+    /**
+     * Tell the opaque target whether it can draw a mesh of its render list, as it prepares a pass of a capture or checks its
+     * readiness. It visits each of them, so a mesh without a material that got submeshes since it was classified without any is
+     * found here at no extra cost. It is queued, to be moved between the caches once the target is unbound, or by the scene's ready
+     * check after a readiness check, which renders nothing. Until then it stays in the render list, and each pass visits it again
+     * (the target renders a pass per eye in multiview): it is left out of all of them when the material it is now drawn with is
+     * translucent, since it would sample the capture it draws into. A mesh drawn through LOD levels is drawn as the mesh selected
+     * for its distance to the camera, so the submeshes of that one drawn with a translucent material are left out of a pass (see
+     * _leaveOutTranslucentSubMeshes), and the mesh is skipped if none is left (see _skipMeshInPass), without failing the check, which
+     * would reset the target's refresh counter.
+     * @param mesh - The mesh
+     * @param refreshRate - The target's refresh rate
+     * @param preWarm - Whether the target checks its readiness rather than prepares a pass
+     * @returns Whether the mesh is ready to be drawn into the capture
+     */
+    private readonly _isMeshReadyForCapture = (mesh: AbstractMesh, refreshRate: number, preWarm?: boolean): boolean => {
+        if (this._meshesWithoutSubMeshes.has(mesh) && mesh.subMeshes?.length) {
+            this._meshesWithNewSubMeshes.add(mesh);
+        }
+        const drawnThroughLODLevels = TransmissionHelper._HasLODLevels(mesh) || this._translucentMeshes.has(mesh);
+        if (this._meshesWithNewSubMeshes.has(mesh)) {
+            const classification = this._classifyMeshMaterials(mesh);
+            if (preWarm) {
+                // Nothing of a mesh the next capture leaves out need be ready for it. Failing the check instead would leave the next
+                // such mesh to the next check, since the target's check stops at the first mesh that isn't ready.
+                if (classification === "transparent" && !drawnThroughLODLevels) {
+                    return true;
+                }
+            } else if (classification !== "opaque") {
+                return false;
+            }
+        }
+        if (drawnThroughLODLevels && !preWarm) {
+            const drawnMesh = this._getMeshDrawnInCapture(mesh);
+            // The target draws nothing for the mesh if it draws no submesh of the mesh drawn.
+            if (drawnMesh && this._leaveOutTranslucentSubMeshes(drawnMesh)) {
+                this._skipMeshInPass(mesh);
+                return true;
+            }
+        }
+        // What the target checks without this function.
+        return mesh.isReady(!!preWarm || refreshRate === 0);
+    };
+    // The targets the helper created. A refraction texture that is one of them was bound by the helper, not by the application.
+    private readonly _createdTargets = new WeakSet<object>();
 
     // Material implementations registered by loaders. Each entry maps a material class
     // to its adapter class so the helper can classify and interact with materials
@@ -124,7 +193,17 @@ export class TransmissionHelper {
     // Precomputed opaque-only submesh arrays for mixed meshes, swapped in
     // during the opaque RT render to avoid per-frame allocations.
     private _opaqueOnlySubMeshes: Map<AbstractMesh, SubMesh[]> = new Map();
+    // The submesh arrays of the mixed meshes, swapped out from the opaque RT's bind until it is unbound.
     private _savedSubMeshes: Map<AbstractMesh, SubMesh[]> = new Map();
+    // The submeshes swapped in for a mesh drawn through LOD levels that has translucent ones, reused from a pass to the next (see
+    // _leaveOutTranslucentSubMeshes). Weak, as the mesh may be one the helper doesn't track.
+    private readonly _lodOpaqueSubMeshes = new WeakMap<AbstractMesh, SubMesh[]>();
+    // The meshes drawn through LOD levels the pass the opaque RT dispatches has resolved, mapped to whether it draws none of their
+    // submeshes, and the submesh arrays it swapped out of them, as well as the selections of the frame it unset for the meshes it
+    // skips, mapped to the mesh selected: they get them back once it is dispatched.
+    private readonly _lodMeshesResolvedInPass = new Map<AbstractMesh, boolean>();
+    private readonly _lodSubMeshesSwappedInPass = new Map<AbstractMesh, SubMesh[]>();
+    private readonly _lodSelectionsUnsetInPass = new Map<[Nullable<AbstractMesh>, number], AbstractMesh>();
 
     /**
      * constructor
@@ -143,6 +222,7 @@ export class TransmissionHelper {
         this._scene.onDisposeObservable.addOnce(() => {
             this.dispose();
         });
+        this._scene.addIsReadyCheck(this._readyCheck);
 
         this._parseScene();
         this._setupRenderTargets();
@@ -195,6 +275,8 @@ export class TransmissionHelper {
     }
 
     /**
+     * When the camera renders both eyes at once (WebXR multiview), the target renders the view of each eye in a layer of a texture array
+     * that the transmissive materials sample, and keeps the image it rendered last.
      * @returns the opaque render target texture or null if not available.
      */
     public getOpaqueTarget(): Nullable<Texture> {
@@ -216,31 +298,314 @@ export class TransmissionHelper {
     }
 
     /**
+     * Get the material a mesh is drawn with.
+     * @param mesh - The mesh
+     * @returns The mesh's material or, like SubMesh.getMaterial, the scene's default material for a mesh without one
+     */
+    private _getEffectiveMaterial(mesh: AbstractMesh): Nullable<Material> {
+        if (mesh.material) {
+            this._meshesWithoutSubMeshes.delete(mesh);
+            return mesh.material;
+        }
+        // The default material is created on first use, so it isn't requested for a mesh that draws nothing. The mesh is
+        // classified again when it gets submeshes (see _meshesWithoutSubMeshes).
+        if (!mesh.subMeshes?.length) {
+            this._meshesWithoutSubMeshes.add(mesh);
+            return null;
+        }
+        this._meshesWithoutSubMeshes.delete(mesh);
+        if (!this._scene._hasDefaultMaterial) {
+            return null;
+        }
+        const defaultMaterial = this._scene.defaultMaterial;
+        // Recorded on first use only: a later change is found by _refreshMeshesWithoutMaterial, which reclassifies all the meshes using it.
+        if (!this._classifiedDefaultMaterial) {
+            this._classifiedDefaultMaterial = defaultMaterial;
+        }
+        return defaultMaterial;
+    }
+
+    /**
+     * Reclassify the meshes without a material when the scene's default material, which they are drawn with, has changed, and
+     * the meshes queued since they got submeshes. The scene notifies neither: the default material is compared, and the meshes
+     * are queued by the opaque target (see _isMeshReadyForCapture). This is checked before a mesh is classified or its cache
+     * indices are read, by the ready check, and before and after each capture, and costs a comparison and a queue size unless
+     * something changed (see _reclassifyCachedMeshes otherwise).
+     */
+    private _refreshMeshesWithoutMaterial(): void {
+        // The default material is checked only once it is used, so that the check doesn't create it.
+        const defaultMaterialChanged = !!this._classifiedDefaultMaterial && this._scene.defaultMaterial !== this._classifiedDefaultMaterial;
+        if (!defaultMaterialChanged && !this._meshesWithNewSubMeshes.size) {
+            return;
+        }
+        if (defaultMaterialChanged) {
+            this._classifiedDefaultMaterial = this._scene.defaultMaterial;
+        }
+        // Take the queue before classifying the meshes in it.
+        const meshesWithNewSubMeshes = this._meshesWithNewSubMeshes;
+        if (meshesWithNewSubMeshes.size) {
+            this._meshesWithNewSubMeshes = new Set();
+        }
+        const needsClassification = (mesh: AbstractMesh) => (defaultMaterialChanged && !mesh.material) || meshesWithNewSubMeshes.has(mesh);
+        this._reclassifyCachedMeshes(needsClassification);
+    }
+
+    /**
+     * Reclassify the cached meshes that need it, and move those whose cache changed (see _goesInTransparentCache) to the end of
+     * the other one. The caches are updated in place, in one pass over each: the opaque one is the target's render list.
+     * @param needsClassification - Whether a cached mesh needs to be classified again
+     */
+    private _reclassifyCachedMeshes(needsClassification: (mesh: AbstractMesh) => boolean): void {
+        const opaqueMeshes = this._opaqueMeshesCache;
+        const transparentMeshes = this._transparentMeshesCache;
+        const toTransparent: AbstractMesh[] = [];
+        const toOpaque: AbstractMesh[] = [];
+        let kept = 0;
+        for (let i = 0; i < opaqueMeshes.length; i++) {
+            const mesh = opaqueMeshes[i];
+            if (needsClassification(mesh) && this._goesInTransparentCache(mesh, this._classifyMeshMaterials(mesh))) {
+                toTransparent.push(mesh);
+            } else {
+                opaqueMeshes[kept++] = mesh;
+            }
+        }
+        opaqueMeshes.length = kept;
+        kept = 0;
+        for (let i = 0; i < transparentMeshes.length; i++) {
+            const mesh = transparentMeshes[i];
+            if (needsClassification(mesh) && !this._goesInTransparentCache(mesh, this._classifyMeshMaterials(mesh))) {
+                toOpaque.push(mesh);
+            } else {
+                transparentMeshes[kept++] = mesh;
+            }
+        }
+        transparentMeshes.length = kept;
+        for (const mesh of toOpaque) {
+            opaqueMeshes.push(mesh);
+        }
+        for (const mesh of toTransparent) {
+            transparentMeshes.push(mesh);
+        }
+    }
+
+    /**
+     * Whether a mesh is drawn through LOD levels: as the mesh selected for its distance to the camera, which is the mesh itself (its
+     * source for an instance) or one with its own materials.
+     * @param mesh - The mesh
+     * @returns Whether the mesh, or its source for an instance, has LOD levels
+     */
+    private static _HasLODLevels(mesh: AbstractMesh): boolean {
+        const source = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : mesh;
+        return !!(source as Mesh).hasLODLevels;
+    }
+
+    /**
+     * Tell which cache a classified mesh goes in, and record whether all its materials are translucent. Such a mesh goes in the
+     * transparent cache, out of the target's render list, unless it is drawn through LOD levels (see _HasLODLevels): the mesh it is
+     * drawn as depends on its distance, and may have opaque materials, so it stays in the render list, and the target leaves it out
+     * of the passes where that mesh is translucent (see _isMeshReadyForCapture), as it does a mesh with opaque materials and LOD levels.
+     * @param mesh - The mesh
+     * @param classification - The mesh's classification
+     * @returns Whether the mesh goes in the transparent cache
+     */
+    private _goesInTransparentCache(mesh: AbstractMesh, classification: "transparent" | "opaque" | "mixed"): boolean {
+        if (classification !== "transparent") {
+            this._translucentMeshes.delete(mesh);
+            return false;
+        }
+        this._translucentMeshes.add(mesh);
+        return !TransmissionHelper._HasLODLevels(mesh);
+    }
+
+    /**
+     * Get the mesh the opaque target draws for a mesh of its render list, as it prepares a pass: the LOD level selected for the
+     * mesh's distance to the camera. It is selected as the target selects it next, and recorded for the frame like the target and
+     * the scene record it, so that the target doesn't select it again. A selection that runs application code (the scene's custom
+     * selector, or the callback of the mesh that has the levels) may change the materials meshes are drawn with in the pass, or their
+     * submeshes: the meshes drawn through LOD levels get their own submeshes back before it, and the meshes skipped their selection
+     * for the frame, and they are resolved again after it (see _leaveOutTranslucentSubMeshes). The meshes the target dispatched before
+     * are dispatched already.
+     * @param mesh - The mesh
+     * @returns The mesh drawn, or null if none is
+     */
+    private _getMeshDrawnInCapture(mesh: AbstractMesh): Nullable<AbstractMesh> {
+        const scene = this._scene;
+        const camera = this._getCameraForLOD();
+        if (!camera) {
+            return mesh;
+        }
+        const frameId = scene.getFrameId();
+        const currentLOD = mesh._internalAbstractMeshDataInfo._currentLOD;
+        let selected = currentLOD.get(camera);
+        if (!selected || selected[1] !== frameId) {
+            const source = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : (mesh as Mesh);
+            // Unset unless the application sets them, though typed as always set.
+            if (!!scene.customLODSelector || !!source.onLODLevelSelection) {
+                this._restoreLODSubMeshesAndSelections();
+            }
+            const lod = scene.customLODSelector ? scene.customLODSelector(mesh, camera) : mesh.getLOD(camera);
+            if (selected) {
+                selected[0] = lod;
+                selected[1] = frameId;
+            } else {
+                selected = [lod, frameId];
+                currentLOD.set(camera, selected);
+            }
+        }
+        const drawnMesh = selected[0];
+        // An instance mirrored with respect to that mesh is drawn by itself, with the materials of its source (see InstancedMesh._activate).
+        if (drawnMesh && mesh.isAnInstance && drawnMesh._getWorldMatrixDeterminant() >= 0 !== mesh._getWorldMatrixDeterminant() >= 0) {
+            return mesh;
+        }
+        return drawnMesh;
+    }
+
+    /**
+     * Leave the submeshes of the mesh drawn for a mesh with LOD levels that are drawn with a translucent material out of a pass of the
+     * capture: the others are swapped in until the target has dispatched the pass, so that the mesh has its own submeshes again for
+     * whatever runs after (see _restoreLODSubMeshesAndSelections). They are found by the materials the target draws them with in the
+     * pass, rather than by the classification: the mesh may be one the helper doesn't track, as a level removed from the scene is still
+     * drawn for its source, and a material's transmission can be turned on or off without a notification. They are found once per
+     * pass for all the meshes drawn as the mesh, as the instances of a source that select the same level, unless a selection that may
+     * change the materials comes in between (see _getMeshDrawnInCapture).
+     * @param drawnMesh - The mesh drawn
+     * @returns Whether the target draws none of its submeshes
+     */
+    private _leaveOutTranslucentSubMeshes(drawnMesh: AbstractMesh): boolean {
+        const resolved = this._lodMeshesResolvedInPass.get(drawnMesh);
+        if (resolved !== undefined) {
+            return resolved;
+        }
+        // The mesh's own submeshes, if the swap of a mixed mesh swapped them out.
+        const subMeshes = this._savedSubMeshes.get(drawnMesh) ?? drawnMesh.subMeshes;
+        if (!subMeshes) {
+            return false;
+        }
+        let opaqueSubMeshes: Nullable<SubMesh[]> = null;
+        for (let i = 0; i < subMeshes.length; i++) {
+            const material = subMeshes[i].getMaterial();
+            const adapter = material && this._getOrCreateAdapter(material);
+            if (adapter && adapter.isTranslucent()) {
+                if (!opaqueSubMeshes) {
+                    opaqueSubMeshes = this._lodOpaqueSubMeshes.get(drawnMesh) ?? [];
+                    this._lodOpaqueSubMeshes.set(drawnMesh, opaqueSubMeshes);
+                    opaqueSubMeshes.length = 0;
+                    for (let j = 0; j < i; j++) {
+                        opaqueSubMeshes.push(subMeshes[j]);
+                    }
+                }
+            } else if (opaqueSubMeshes) {
+                opaqueSubMeshes.push(subMeshes[i]);
+            }
+        }
+        const drawnSubMeshes = opaqueSubMeshes ?? subMeshes;
+        if (drawnMesh.subMeshes !== drawnSubMeshes) {
+            this._lodSubMeshesSwappedInPass.set(drawnMesh, drawnMesh.subMeshes);
+            drawnMesh.subMeshes = drawnSubMeshes;
+        }
+        const drawsNothing = !!opaqueSubMeshes && !opaqueSubMeshes.length;
+        this._lodMeshesResolvedInPass.set(drawnMesh, drawsNothing);
+        return drawsNothing;
+    }
+
+    /**
+     * Get the camera the opaque target selects LOD levels for, as it prepares a pass.
+     * @returns The camera, or null if there is none
+     */
+    private _getCameraForLOD(): Nullable<Camera> {
+        return this._opaqueRenderTarget?.cameraForLOD ?? this._scene.activeCamera;
+    }
+
+    /**
+     * Have the opaque target skip a mesh of its render list it draws nothing for in a pass before it activates it, as it skips a mesh
+     * no LOD level is selected for. The first instance activated in a pass for a mesh drawn as instances claims its dispatch, and the
+     * others join its batch (see InstancedMesh._activate): one the target draws nothing for would keep a later instance that draws
+     * some submeshes of the mesh from dispatching them, or be drawn with them. The mesh's selection for the frame is unset until the
+     * target has dispatched the pass (see _restoreLODSubMeshesAndSelections), as the scene and the other targets reuse it.
+     * @param mesh - The mesh
+     */
+    private _skipMeshInPass(mesh: AbstractMesh): void {
+        const camera = this._getCameraForLOD();
+        const selected = camera && mesh._internalAbstractMeshDataInfo._currentLOD.get(camera);
+        if (selected && selected[0]) {
+            this._lodSelectionsUnsetInPass.set(selected, selected[0]);
+            selected[0] = null;
+        }
+    }
+
+    /**
+     * Give the meshes drawn through LOD levels the submeshes the pass the opaque target dispatched swapped out of them (see
+     * _leaveOutTranslucentSubMeshes), and the meshes it skipped their selection for the frame (see _skipMeshInPass): the rendering
+     * manager draws the submeshes dispatched to it, so none is drawn differently, and a submesh the application adds to such a mesh
+     * as the target renders is added to the mesh's own submeshes. The meshes are resolved again in the next pass, or after a selection
+     * that may change their materials (see _getMeshDrawnInCapture).
+     */
+    private _restoreLODSubMeshesAndSelections(): void {
+        // Called for each pass and again once the target is unbound: nothing is allocated when there is nothing to restore.
+        if (this._lodSubMeshesSwappedInPass.size) {
+            this._lodSubMeshesSwappedInPass.forEach(TransmissionHelper._RestoreSubMeshes);
+            this._lodSubMeshesSwappedInPass.clear();
+        }
+        if (this._lodSelectionsUnsetInPass.size) {
+            this._lodSelectionsUnsetInPass.forEach(TransmissionHelper._RestoreSelection);
+            this._lodSelectionsUnsetInPass.clear();
+        }
+        if (this._lodMeshesResolvedInPass.size) {
+            this._lodMeshesResolvedInPass.clear();
+        }
+    }
+
+    private static readonly _RestoreSubMeshes = (subMeshes: SubMesh[], mesh: AbstractMesh): void => {
+        mesh.subMeshes = subMeshes;
+    };
+
+    private static readonly _RestoreSelection = (drawnMesh: AbstractMesh, selected: [Nullable<AbstractMesh>, number]): void => {
+        selected[0] = drawnMesh;
+    };
+
+    /**
+     * Bind the capture to a translucent material. The helper binds the materials the meshes are given. The scene's default
+     * material, used by the meshes without a material, keeps its own refraction texture, which the application owns, unless
+     * the helper bound it to one of its targets: then it is moved to the current one, as the target may have been recreated.
+     * A material already bound to the current target isn't written again: a material such as OpenPBR invalidates its texture
+     * state on each write, and the default material is bound once per mesh without a material.
+     * @param adapter - The adapter of the translucent material
+     * @param isMeshMaterial - Whether the mesh is given the material, rather than drawn with the default one
+     */
+    private _bindCapture(adapter: IMaterialLoadingAdapter, isMeshMaterial: boolean): void {
+        const texture = adapter.refractionBackgroundTexture;
+        if (texture === this._opaqueRenderTarget) {
+            return;
+        }
+        if (isMeshMaterial || (texture && this._createdTargets.has(texture))) {
+            adapter.refractionBackgroundTexture = this._opaqueRenderTarget;
+        }
+    }
+
+    /**
      * Classify a mesh's materials as transparent, opaque, or mixed.
-     * Sets the refraction background texture on any translucent materials found.
+     * Binds the capture to the translucent materials (see _bindCapture).
      * For mixed MultiMaterial meshes, populates _translucentMaterialIndices so
      * their translucent submeshes can be excluded from the opaque render target.
      * @param mesh - The mesh to classify
      * @returns 'transparent' if all materials are translucent, 'opaque' if none are, 'mixed' if both
      */
     private _classifyMeshMaterials(mesh: AbstractMesh): "transparent" | "opaque" | "mixed" {
-        const material = mesh.material;
-        if (!material) {
-            return "opaque";
-        }
+        const material = this._getEffectiveMaterial(mesh);
 
-        // Single material case
+        // A single material, or none
         if (!(material instanceof MultiMaterial)) {
-            const adapter = this._getOrCreateAdapter(material);
-            if (!adapter) {
-                return "opaque";
-            }
-            if (adapter.isTranslucent()) {
-                adapter.refractionBackgroundTexture = this._opaqueRenderTarget;
+            // The mesh isn't mixed any more if it was: its translucent submeshes must no longer be left out of the capture.
+            this._translucentMaterialIndices.delete(mesh);
+            this._opaqueOnlySubMeshes.delete(mesh);
+            const adapter = material && this._getOrCreateAdapter(material);
+            if (adapter && adapter.isTranslucent()) {
+                this._bindCapture(adapter, material === mesh.material);
                 return "transparent";
             }
             return "opaque";
         }
+        const isMeshMaterial = material === mesh.material;
 
         // MultiMaterial case: check each sub-material individually
         let hasTranslucent = false;
@@ -256,7 +621,7 @@ export class TransmissionHelper {
             const adapter = this._getOrCreateAdapter(subMat);
             if (adapter) {
                 if (adapter.isTranslucent()) {
-                    adapter.refractionBackgroundTexture = this._opaqueRenderTarget;
+                    this._bindCapture(adapter, isMeshMaterial);
                     hasTranslucent = true;
                     translucentIndices.add(i);
                 } else {
@@ -293,39 +658,83 @@ export class TransmissionHelper {
     }
 
     private _addMesh(mesh: AbstractMesh): void {
-        this._materialObservers[mesh.uniqueId] = mesh.onMaterialChangedObservable.add(this._onMeshMaterialChanged.bind(this));
+        // _reconcileMeshes can track a mesh before its onNewMeshAddedObservable notification arrives.
+        if (this._materialObservers.has(mesh)) {
+            return;
+        }
+        this._materialObservers.set(mesh, mesh.onMaterialChangedObservable.add(this._onMeshMaterialChanged.bind(this)));
 
         // we need to defer the processing because _addMesh may be called as part as an instance mesh creation, in which case some
         // internal properties are not setup yet, like _sourceMesh (needed when doing mesh.material below)
+        const token = {};
+        this._pendingClassifications.set(mesh, token);
         Tools.SetImmediate(() => {
             // Guard: skip if the helper was disposed before this deferred callback fires.
             // Without this, a disposed helper with a null _opaqueRenderTarget would stamp
             // null onto transmission materials, overriding any texture already assigned by
             // an active frame graph or other external code.
-            if (this._disposed) {
+            // Also skip if the mesh was removed since, even if it was added again: that addition has its own request.
+            if (this._disposed || this._pendingClassifications.get(mesh) !== token) {
                 return;
             }
-            if (mesh.material) {
-                const classification = this._classifyMeshMaterials(mesh);
-                if (classification === "transparent") {
-                    if (this._transparentMeshesCache.indexOf(mesh) === -1) {
-                        this._transparentMeshesCache.push(mesh);
-                    }
-                } else {
-                    // Both 'opaque' and 'mixed' go in the opaque cache.
-                    // For 'mixed', the translucent submeshes are temporarily
-                    // excluded during the opaque render target render.
-                    if (this._opaqueMeshesCache.indexOf(mesh) === -1) {
-                        this._opaqueMeshesCache.push(mesh);
-                    }
+            this._pendingClassifications.delete(mesh);
+            // A mesh without a material is classified by the scene's default material, which it is drawn with.
+            this._refreshMeshesWithoutMaterial();
+            const classification = this._classifyMeshMaterials(mesh);
+            if (this._goesInTransparentCache(mesh, classification)) {
+                if (this._transparentMeshesCache.indexOf(mesh) === -1) {
+                    this._transparentMeshesCache.push(mesh);
+                }
+            } else {
+                // Both 'opaque' and 'mixed' go in the opaque cache, and so do the meshes drawn through LOD levels.
+                // For 'mixed', the translucent submeshes are temporarily
+                // excluded during the opaque render target render.
+                if (this._opaqueMeshesCache.indexOf(mesh) === -1) {
+                    this._opaqueMeshesCache.push(mesh);
                 }
             }
         });
     }
 
+    private _areAllMeshesClassified(): boolean {
+        if (this._pendingClassifications.size > 0) {
+            return false;
+        }
+        // Compare the tracked meshes with the scene's by identity: if every scene mesh is tracked and the counts match,
+        // the sets are equal. Otherwise a notification is late or was stopped, and the mesh lists are reconciled.
+        const meshes = this._scene.meshes;
+        let reconcile = this._materialObservers.size !== meshes.length;
+        for (let i = 0; !reconcile && i < meshes.length; i++) {
+            reconcile = !this._materialObservers.has(meshes[i]);
+        }
+        if (reconcile) {
+            this._reconcileMeshes();
+        }
+        this._refreshMeshesWithoutMaterial();
+        return this._pendingClassifications.size === 0;
+    }
+
+    // Tracks exactly the scene's meshes without relying on onNewMeshAddedObservable and onMeshRemovedObservable,
+    // whose notifications can arrive later or be stopped by an earlier observer.
+    private _reconcileMeshes(): void {
+        const meshes = this._scene.meshes;
+        for (const mesh of meshes) {
+            this._addMesh(mesh);
+        }
+        if (this._materialObservers.size > meshes.length) {
+            const sceneMeshes = new Set(meshes);
+            for (const mesh of Array.from(this._materialObservers.keys())) {
+                if (!sceneMeshes.has(mesh)) {
+                    this._removeMesh(mesh);
+                }
+            }
+        }
+    }
+
     private _removeMesh(mesh: AbstractMesh): void {
-        mesh.onMaterialChangedObservable.remove(this._materialObservers[mesh.uniqueId]);
-        delete this._materialObservers[mesh.uniqueId];
+        mesh.onMaterialChangedObservable.remove(this._materialObservers.get(mesh) ?? null);
+        this._materialObservers.delete(mesh);
+        this._pendingClassifications.delete(mesh);
         let idx = this._transparentMeshesCache.indexOf(mesh);
         if (idx !== -1) {
             this._transparentMeshesCache.splice(idx, 1);
@@ -336,6 +745,9 @@ export class TransmissionHelper {
         }
         this._translucentMaterialIndices.delete(mesh);
         this._opaqueOnlySubMeshes.delete(mesh);
+        this._meshesWithoutSubMeshes.delete(mesh);
+        this._meshesWithNewSubMeshes.delete(mesh);
+        this._translucentMeshes.delete(mesh);
     }
 
     private _parseScene(): void {
@@ -348,12 +760,14 @@ export class TransmissionHelper {
 
     // When one of the meshes in the scene has its material changed, make sure that it's in the correct cache list.
     private _onMeshMaterialChanged(mesh: AbstractMesh) {
+        // Reclassify the meshes using a changed default material first: that moves this mesh too if it has no material any more.
+        this._refreshMeshesWithoutMaterial();
         const transparentIdx = this._transparentMeshesCache.indexOf(mesh);
         const opaqueIdx = this._opaqueMeshesCache.indexOf(mesh);
 
         const classification = this._classifyMeshMaterials(mesh);
 
-        if (classification === "transparent") {
+        if (this._goesInTransparentCache(mesh, classification)) {
             // Fully translucent: move to transparent cache
             if (opaqueIdx !== -1) {
                 this._opaqueMeshesCache.splice(opaqueIdx, 1);
@@ -362,13 +776,29 @@ export class TransmissionHelper {
                 this._transparentMeshesCache.push(mesh);
             }
         } else {
-            // Opaque or mixed: move to opaque cache (mixed meshes have their
+            // Opaque or mixed, or drawn through LOD levels: move to opaque cache (mixed meshes have their
             // translucent submeshes excluded during opaque RT render)
             if (transparentIdx !== -1) {
                 this._transparentMeshesCache.splice(transparentIdx, 1);
                 this._opaqueMeshesCache.push(mesh);
             } else if (opaqueIdx === -1) {
                 this._opaqueMeshesCache.push(mesh);
+            }
+        }
+
+        // The instances of a mesh are drawn with its material, but only the mesh notifies the change. The tracked ones are moved
+        // with it, in one pass over the caches however many there are. An instance still pending is classified with the current
+        // material when its classification runs.
+        const instances = (mesh as { instances?: AbstractMesh[] }).instances;
+        if (instances?.length) {
+            const classifiedInstances = new Set<AbstractMesh>();
+            for (const instance of instances) {
+                if (this._materialObservers.has(instance) && !this._pendingClassifications.has(instance)) {
+                    classifiedInstances.add(instance);
+                }
+            }
+            if (classifiedInstances.size) {
+                this._reclassifyCachedMeshes((cached) => classifiedInstances.has(cached));
             }
         }
     }
@@ -390,14 +820,18 @@ export class TransmissionHelper {
         if (this._opaqueRenderTarget) {
             this._opaqueRenderTarget.dispose();
         }
-        this._opaqueRenderTarget = new RenderTargetTexture(
-            "opaqueSceneTexture",
-            this._options.renderSize,
-            this._scene,
-            this._options.generateMipmaps,
-            undefined,
-            this._options.renderTargetTextureType
-        );
+        const objectRenderer = new ObjectRenderer("opaqueSceneTexture", this._scene);
+        this._opaqueRenderTarget = new RenderTargetTexture("opaqueSceneTexture", this._options.renderSize, this._scene, {
+            generateMipMaps: this._options.generateMipmaps,
+            type: this._options.renderTargetTextureType,
+            existingObjectRenderer: objectRenderer,
+        });
+        this._createdTargets.add(this._opaqueRenderTarget);
+        this._opaqueRenderTarget.onDisposeObservable.addOnce(() => objectRenderer.dispose());
+        objectRenderer.customIsReadyFunction = this._isMeshReadyForCapture;
+        // The submeshes of the meshes drawn through LOD levels are swapped, and the selections of those skipped unset, only for the
+        // target's dispatch (see _isMeshReadyForCapture).
+        objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => this._restoreLODSubMeshesAndSelections());
         this._opaqueRenderTarget.ignoreCameraViewport = true;
         this._opaqueRenderTarget.renderList = this._opaqueMeshesCache;
         // The opaque cache holds every opaque mesh of the scene, regardless of the camera currently rendering.
@@ -413,9 +847,18 @@ export class TransmissionHelper {
         this._opaqueRenderTarget.renderSprites = true;
         this._opaqueRenderTarget.renderParticles = true;
         this._opaqueRenderTarget.disableImageProcessing = true;
+        // The materials sample the background per eye: when the camera renders both eyes at once (multiview), the target renders the
+        // view of each eye in a layer (of its eye layers texture) rather than the left eye's view in itself
+        this._opaqueRenderTarget._renderEyeLayersInMultiview = true;
 
         let saveSceneEnvIntensity: number;
         this._opaqueRenderTarget.onBeforeBindObservable.add((opaqueRenderTarget) => {
+            // Meshes without a material are drawn with the scene's default material, which may have changed since they were classified,
+            // or which they may have started to draw with by getting submeshes.
+            this._refreshMeshesWithoutMaterial();
+            // Scene depth peeling uses the camera's prepass even with no transparent meshes.
+            // Capture only the opaque background when OIT is active, without changing the camera pass.
+            objectRenderer.renderTransparentMeshes = !this._scene._useOrderIndependentTransparency;
             saveSceneEnvIntensity = this._scene.environmentIntensity;
             this._scene.environmentIntensity = 1.0;
             if (!this._options.clearColor) {
@@ -440,26 +883,27 @@ export class TransmissionHelper {
         this._opaqueRenderTarget.onAfterUnbindObservable.add(() => {
             this._scene.environmentIntensity = saveSceneEnvIntensity;
 
+            // A pass the target prepared without dispatching it, if any, swapped submeshes out of meshes drawn through LOD levels, and
+            // unset the selections of the meshes it skipped.
+            this._restoreLODSubMeshesAndSelections();
             // Restore the full submesh list after the opaque RT render
             const savedEntries = this._savedSubMeshes.entries();
             for (let savedEntry = savedEntries.next(); !savedEntry.done; savedEntry = savedEntries.next()) {
                 savedEntry.value[0].subMeshes = savedEntry.value[1];
             }
             this._savedSubMeshes.clear();
+
+            // Move the meshes the capture found with new submeshes (see _isMeshReadyForCapture), now that it's done with its render list.
+            this._refreshMeshesWithoutMaterial();
         });
 
-        // Update refraction textures on transparent and mixed meshes
-        for (const mesh of this._transparentMeshesCache) {
-            if (mesh.material) {
-                this._classifyMeshMaterials(mesh);
-            }
-        }
+        // Bind the new target to the translucent materials of the translucent and mixed meshes (see _bindCapture), once the
+        // meshes without a material are classified with the current default material.
+        this._refreshMeshesWithoutMaterial();
+        this._translucentMeshes.forEach((mesh) => this._classifyMeshMaterials(mesh));
         const mixedEntries = this._translucentMaterialIndices.entries();
         for (let mixedEntry = mixedEntries.next(); !mixedEntry.done; mixedEntry = mixedEntries.next()) {
-            const mesh = mixedEntry.value[0];
-            if (mesh.material) {
-                this._classifyMeshMaterials(mesh);
-            }
+            this._classifyMeshMaterials(mixedEntry.value[0]);
         }
     }
 
@@ -478,28 +922,16 @@ export class TransmissionHelper {
         this._newMeshObserver = null;
         this._removedMeshObserver = null;
 
-        // Remove per-mesh material-change observers for all tracked meshes.
-        const allTracked = [...this._transparentMeshesCache, ...this._opaqueMeshesCache];
-        for (const mesh of allTracked) {
-            const observer = this._materialObservers[mesh.uniqueId];
-            if (observer) {
-                observer.remove();
-                delete this._materialObservers[mesh.uniqueId];
-            }
-        }
+        // Remove the material-change observers of all tracked meshes, including those still waiting for classification.
+        this._materialObservers.forEach((observer) => observer?.remove());
+        this._materialObservers.clear();
+        this._pendingClassifications.clear();
+        this._classifiedDefaultMaterial = null;
+        this._meshesWithoutSubMeshes.clear();
+        this._meshesWithNewSubMeshes.clear();
+        this._translucentMeshes.clear();
 
-        // Also remove any remaining observers that were registered before deferred
-        // classification added their meshes to the caches.
-        for (const mesh of this._scene.meshes) {
-            const observer = this._materialObservers[mesh.uniqueId];
-            if (observer) {
-                observer.remove();
-                delete this._materialObservers[mesh.uniqueId];
-            }
-        }
-
-        this._materialObservers = {};
-
+        this._scene.removeIsReadyCheck(this._readyCheck);
         this._scene._transmissionHelper = undefined;
         if (this._opaqueRenderTarget) {
             this._opaqueRenderTarget.dispose();

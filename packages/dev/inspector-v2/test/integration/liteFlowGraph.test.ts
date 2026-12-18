@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { type AnimationManager, type EngineContext, type FgRuntime, type Mesh, type SceneContext, type getViewProjectionMatrix, type stopAnimationManager } from "@babylonjs/lite";
-import sharp from "sharp";
+import { DecodePng, RemoveAlpha } from "./png";
 
 type LiteTestWindow = Window &
     typeof globalThis & {
@@ -21,7 +21,7 @@ type LiteTestWindow = Window &
         debugNode: object | null;
     };
 
-const TestUrl = `http://localhost:${process.env.INSPECTOR_TEST_PORT ?? "9001"}/?experience=lite`;
+const TestUrl = `http://localhost:${process.env.INSPECTOR_TEST_PORT ?? "9001"}/?experience=lite&physics=off`;
 
 test.skip(!process.env.INSPECTOR_TEST_PORT, "Set INSPECTOR_TEST_PORT to a running Inspector test app to run the Lite WebGPU UI tests.");
 
@@ -138,10 +138,7 @@ test("Lite Inspector default flow graph ignores bounding-box-only and occluded s
         };
     });
     const pixelAt = async (point: { x: number; y: number }) =>
-        sharp(await page.screenshot({ clip: { x: Math.floor(point.x), y: Math.floor(point.y), width: 1, height: 1 } }))
-            .removeAlpha()
-            .raw()
-            .toBuffer();
+        RemoveAlpha(DecodePng(await page.screenshot({ clip: { x: Math.floor(point.x), y: Math.floor(point.y), width: 1, height: 1 } })).data);
     const completedPicks = () => page.evaluate(() => (window as LiteTestWindow).liteBlueSpherePickCount());
     const isGlowing = () => page.evaluate(() => (window as LiteTestWindow).liteBlueSphereGlowing());
 
@@ -243,10 +240,7 @@ test("Lite Inspector default flow graph repeatedly toggles sphere color on click
         }, index);
     const readSpherePixel = async () => {
         const point = await getCanvasPoint();
-        return sharp(await page.screenshot({ clip: { x: Math.floor(point.x), y: Math.floor(point.y), width: 1, height: 1 } }))
-            .removeAlpha()
-            .raw()
-            .toBuffer();
+        return RemoveAlpha(DecodePng(await page.screenshot({ clip: { x: Math.floor(point.x), y: Math.floor(point.y), width: 1, height: 1 } })).data);
     };
     const isGlowing = () => page.evaluate(() => (window as LiteTestWindow).liteBlueSphereGlowing());
     const clickSphere = async (glowing: boolean) => {

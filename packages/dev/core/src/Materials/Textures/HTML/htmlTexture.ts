@@ -25,7 +25,7 @@ function _WarnMissingApi(apiName: string): void {
     }
     _HasWarnedAboutMissingApi = true;
     Logger.Warn(
-        `HTML-in-Canvas: ${apiName} is not available. Enable chrome://flags/#canvas-draw-element, the built-in SVG fallback, or the three-html-render polyfill to use HtmlTexture.`
+        `HTML-in-Canvas: ${apiName} is not available. Enable chrome://flags/#canvas-draw-element, use the built-in SVG fallback (useSvgFallback), or import an HTML-in-Canvas polyfill such as @underglass/html-in-canvas-polyfill to use HtmlTexture.`
     );
 }
 
@@ -294,9 +294,11 @@ export interface IHtmlTextureOptions {
  * The element is hosted as a drawable child of the engine's rendering canvas (marked `content="drawable"`,
  * or `layoutsubtree` on older implementations) so the browser can lay it out and snapshot it.
  * Content is uploaded through `WebGLRenderingContext.texElementSubImage2D` (WebGL) or
- * `GPUQueue.drawElementImageToTexture` (WebGPU), with support for older browsers and the three-html-render
- * polyfill (https://github.com/repalash/three-html-render). When neither is present, a built-in SVG
- * `<foreignObject>` fallback is used instead (see `useSvgFallback`).
+ * `GPUQueue.drawElementImageToTexture` (WebGPU), with support for older browsers. In browsers without native
+ * support, import an HTML-in-Canvas polyfill such as `@underglass/html-in-canvas-polyfill` before creating
+ * the engine. The deprecated `three-html-render` polyfill installed through `InstallHtmlInCanvasPolyfill` is
+ * still supported. When neither is present, a built-in SVG `<foreignObject>` fallback is used instead
+ * (see `useSvgFallback`).
  *
  * As with {@link HtmlElementTexture}, updates are not automatic unless `autoUpdate` is enabled; in
  * that case the texture refreshes whenever the host canvas reports a paint change.
@@ -332,7 +334,7 @@ export class HtmlTexture extends BaseTexture {
     private readonly _samplingMode: number;
     private readonly _useSvgFallback: boolean;
     private readonly _textureMatrix: Matrix;
-    private _paintHandler: Nullable<(event: PaintEvent) => void> = null;
+    private _paintHandler: Nullable<(event: CanvasPaintEvent) => void> = null;
     private _ownsHost: boolean = false;
     private _originalParent: Nullable<Node & ParentNode> = null;
     private _originalNextSibling: Nullable<ChildNode> = null;
@@ -385,7 +387,7 @@ export class HtmlTexture extends BaseTexture {
         // auto-update is disabled; helper div hosts never emit paint.
         if (this.host) {
             let hasPainted = false;
-            this._paintHandler = (event: PaintEvent) => {
+            this._paintHandler = (event: CanvasPaintEvent) => {
                 // A single `paint` event covers every changed child of the shared rendering canvas. When the
                 // browser reports which elements changed, skip the upload unless ours is among them, so that
                 // multiple HTML textures hosted on the same canvas don't all re-upload on every unrelated change.

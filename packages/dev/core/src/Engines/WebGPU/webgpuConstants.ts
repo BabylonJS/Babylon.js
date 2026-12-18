@@ -1,6 +1,5 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 /** @internal */
-// eslint-disable-next-line import/export
 export const enum PowerPreference {
     LowPower = "low-power",
     HighPerformance = "high-performance",
@@ -30,6 +29,7 @@ export const enum FeatureName {
     TextureFormatsTier2 = "texture-formats-tier2",
     PrimitiveIndex = "primitive-index",
     TextureComponentSwizzle = "texture-component-swizzle",
+    ViewInstancing = "view-instancing",
 }
 
 /** @internal */

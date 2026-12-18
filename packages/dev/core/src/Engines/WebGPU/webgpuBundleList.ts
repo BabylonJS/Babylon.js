@@ -132,6 +132,9 @@ export class WebGPUBundleList {
     public numDrawCalls = 0;
 
     /** @internal */
+    public mrtWrittenAttachmentMask = 0;
+
+    /** @internal */
     public get isEmpty(): boolean {
         return this._listLength === 0 && !this._bundleEncoder;
     }
@@ -196,6 +199,7 @@ export class WebGPUBundleList {
         this._listLength = 0;
         this._currentItemIsBundle = false;
         this.numDrawCalls = 0;
+        this.mrtWrittenAttachmentMask = 0;
     }
 
     public clone(): WebGPUBundleList {
@@ -206,6 +210,7 @@ export class WebGPUBundleList {
         cloned._list = new Array(this._listLength);
         cloned._listLength = this._listLength;
         cloned.numDrawCalls = this.numDrawCalls;
+        cloned.mrtWrittenAttachmentMask = this.mrtWrittenAttachmentMask;
 
         for (let i = 0; i < this._listLength; ++i) {
             cloned._list[i] = this._list[i].clone();

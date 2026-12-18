@@ -4,7 +4,6 @@
     "private": true,
     "scripts": {
         "clean": "rimraf dist && rimraf declarations",
-        "static-serve": "http-server ",
         "serve": "node scripts/ensureDeclarationBuilds.mjs && node scripts/ensureUmdBuilds.mjs && vite",
         "serve:live": "node scripts/ensureDeclarationBuilds.mjs && node scripts/ensureUmdBuilds.mjs && ENABLE_LIVE_RELOAD=true vite",
         "serve:no-watch": "node scripts/ensureDeclarationBuilds.mjs && node scripts/ensureUmdBuilds.mjs && NO_WATCH=true vite",
@@ -32,7 +31,8 @@
         "@dev/shared-ui-components": "1.0.0",
         "@tools/node-editor": "1.0.0",
         "@tools/gui-editor": "1.0.0",
-        "@tools/ktx2decoder": "1.0.0"
+        "@tools/ktx2decoder": "1.0.0",
+        "@tools/ktx2encoder": "1.0.0"
     },
     "sideEffects": true
 }

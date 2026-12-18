@@ -43,6 +43,15 @@ describe("Gaussian splatting geometry rendering shaders", () => {
         expect(vertex).toContain("vGeometryPreviousPosition");
     });
 
+    it.each(shaderLanguages)("$name culls padded SOG splats before the SH label texture is read", ({ directory }) => {
+        const vertex = readSource(`${directory}gaussianSplatting.vertex.fx`);
+        const cull = vertex.search(/splatIndex >= (uniforms\.)?sogSplatCount/);
+        const shRead = vertex.indexOf("computeSH(");
+
+        expect(cull).toBeGreaterThanOrEqual(0);
+        expect(shRead).toBeGreaterThan(cull);
+    });
+
     it("makes zero-alpha discard conditional on the blend contract", () => {
         const fragment = readSource("ShadersWGSL/gaussianSplatting.fragment.fx");
 

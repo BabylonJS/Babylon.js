@@ -11,13 +11,14 @@ import { type Mesh } from "../../Meshes/mesh.pure";
 import { NodeMaterialBuildState } from "./nodeMaterialBuildState";
 import { type IEffectCreationOptions, Effect } from "../effect.pure";
 import { type BaseTexture } from "../../Materials/Textures/baseTexture.pure";
-import { Observable } from "../../Misc/observable.pure";
+import { Observable, type Observer } from "../../Misc/observable.pure";
 import { NodeMaterialBlockTargets } from "./Enums/nodeMaterialBlockTargets";
 import { NodeMaterialBuildStateSharedData } from "./nodeMaterialBuildStateSharedData";
 import { type SubMesh } from "../../Meshes/subMesh.pure";
 import { MaterialDefines } from "../../Materials/materialDefines";
 import { type NodeMaterialOptimizer } from "./Optimizers/nodeMaterialOptimizer";
 import { type Nullable } from "../../types";
+import { type Light } from "../../Lights/light";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
 import { Tools } from "../../Misc/tools.pure";
 import { SfeModeDefine } from "./Blocks/Fragment/smartFilterFragmentOutputBlock.pure";
@@ -64,21 +65,31 @@ import { type PrePassOutputBlock } from "./Blocks/Fragment/prePassOutputBlock.pu
 import { type NodeMaterialTeleportOutBlock } from "./Blocks/Teleport/teleportOutBlock.pure";
 import { type NodeMaterialTeleportInBlock } from "./Blocks/Teleport/teleportInBlock.pure";
 import { Logger } from "core/Misc/logger";
-import { PrepareDefinesForCamera, PrepareDefinesForPrePass, AreLightsTexturesReady } from "../materialHelper.functions";
+import {
+    PrepareDefinesForCamera,
+    PrepareDefinesForPrePass,
+    AreLightsTexturesReady,
+    AreLightsReady,
+    _GetEffectLightResourceSlots,
+    _IsLightReadyForEffectResourceSlot,
+    _ResetLightSlotDefines,
+} from "../materialHelper.functions";
 import { ImageProcessingDefinesMixin } from "../imageProcessingConfiguration.defines";
 import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { ShaderLanguage } from "../shaderLanguage";
 import { AbstractEngine } from "../../Engines/abstractEngine.pure";
+import { ShaderStore } from "../../Engines/shaderStore";
 import { type LoopBlock } from "./Blocks/loopBlock.pure";
 import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrendering";
 import { UVDefinesMixin } from "../uv.defines";
 import { ImageProcessingMixin } from "../imageProcessing";
 
-const onCreatedEffectParameters = { effect: null as unknown as Effect, subMesh: null as unknown as Nullable<SubMesh> };
-
 // declare NODEEDITOR namespace for compilation issue
 declare let NODEEDITOR: any;
 declare let BABYLON: any;
+
+// The define of a light slot (LIGHTn), with the index of the slot
+const LightSlotDefineRegex = /^LIGHT(\d+)$/;
 
 /**
  * Interface used to configure the node material editor
@@ -96,6 +107,9 @@ class NodeMaterialDefinesBase extends UVDefinesMixin(MaterialDefines) {}
 
 /** @internal */
 export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMaterialDefinesBase) {
+    /** @internal Reflection samplers not already represented by the block's explicit texture. */
+    public _nodeReflectionSamplers: number | undefined;
+
     /** Normal */
     public NORMAL = false;
     /** Tangent */
@@ -209,8 +223,20 @@ export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMateria
     /** Area light no roughness */
     public AREALIGHTNOROUGHTNESS = true;
 
+    // The defines a light sets for any light slot it is in (prepareLightSpecificDefines). Declared, so that the defines emit them even
+    // when a light of another type in the same slot prepared the defines, and so built their keys, first.
+    /** An area light is in a light slot: the shader declares the LTC textures */
+    public AREALIGHTUSED = false;
+    /** The depth slices of the clustered light containers in the light slots, if any */
+    public CLUSTLIGHT_SLICES = 0;
+    /** The batch size of the clustered light containers in the light slots, if any */
+    public CLUSTLIGHT_BATCH = 0;
+
     /** Position W as varying */
     public POSITIONW_AS_VARYING = false;
+
+    /** @internal The light cap of the material the light defines are prepared for (not a define) */
+    public _maxSimultaneousLights = -1;
 
     /**
      * Creates a new NodeMaterialDefines
@@ -282,6 +308,8 @@ export class NodeMaterial extends NodeMaterialBase {
     private _optimizers = new Array<NodeMaterialOptimizer>();
     private _animationFrame = -1;
     private _buildIsInProgress = false;
+    private _particleInternalBindEffects = new WeakSet<Effect>();
+    private _particleEffectCaches: Nullable<Set<{ getTempName: () => string; release: () => void }>> = null;
 
     /** Define the Url to load node editor script */
     public static EditorURL = `${Tools._DefaultCdnUrl}/v${AbstractEngine.Version}/nodeEditor/babylon.nodeEditor.js`;
@@ -1459,94 +1487,307 @@ export class NodeMaterial extends NodeMaterialBase {
         particleSystem: IParticleSystem,
         blendMode: number,
         onCompiled?: (effect: Effect) => void,
-        onError?: (effect: Effect, errors: string) => void,
-        effect?: Effect,
-        defines?: NodeMaterialDefines,
-        particleSystemDefinesJoined = ""
+        onError?: (effect: Effect, errors: string) => void
     ) {
         let tempName = this.name + this._buildId + "_" + blendMode;
+        let registeredBuildId = this._buildId;
+        const effectsByVariantKey = new Map<string, Effect>();
+        const attachedSlotsBySystem = new WeakMap<IParticleSystem, number>();
+        let attachedCount = 0;
+        let disposedByMaterial = false;
+        let fallbackBindObserverSets: Nullable<Set<Map<Effect, Observer<Effect>>>> = null;
 
-        if (!defines) {
-            defines = new NodeMaterialDefines();
-        }
+        type ParticleResolverState = {
+            defines: NodeMaterialDefines;
+            particleSystemDefines: Array<string>;
+            buildId: number;
+            lastJoin: string;
+            lastNodeDefinesStr: string;
+            lastResolved: Nullable<Effect>;
+            fallbackBindObservers?: Map<Effect, Observer<Effect>>;
+            fallbackDisposeObserverRegistered?: boolean;
+        };
+        const stateBySystem = new WeakMap<IParticleSystem, ParticleResolverState>();
+        const scratchUniforms: Array<string> = [];
+        const scratchAttributes: Array<string> = [];
+        const scratchSamplers: Array<string> = [];
 
-        let buildId = this._buildId;
+        type ParticleEffectResolver = ((targetSystem: IParticleSystem) => Nullable<Effect>) & {
+            _attachSystem?: (targetSystem: IParticleSystem) => void;
+            _detachSystem?: (targetSystem: IParticleSystem) => void;
+        };
 
-        const particleSystemDefines: Array<string> = [];
-        let join = particleSystemDefinesJoined;
+        const resolverTarget = particleSystem as {
+            _setCustomEffectResolver?: (blendMode: number, resolver: Nullable<ParticleEffectResolver>) => void;
+        };
+        const hasPreBindResolver = typeof resolverTarget._setCustomEffectResolver === "function";
 
-        if (!effect) {
-            const result = this._processDefines(defines);
+        const clearFallbackBindObservers = (state: ParticleResolverState): void => {
+            if (!state.fallbackBindObservers) {
+                return;
+            }
+            for (const [boundEffect, observer] of state.fallbackBindObservers) {
+                boundEffect.onBindObservable?.remove?.(observer);
+            }
+            state.fallbackBindObservers.clear();
+        };
 
-            Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, undefined, this.shaderLanguage);
+        const deleteShaderIfUnused = (shaderTempName: string): void => {
+            if (this._particleEffectCaches) {
+                for (const entry of this._particleEffectCaches) {
+                    if (entry.getTempName() === shaderTempName) {
+                        return;
+                    }
+                }
+            }
+            delete ShaderStore.GetShadersStore(this.shaderLanguage)[shaderTempName + "PixelShader"];
+        };
 
-            particleSystem.fillDefines(particleSystemDefines, blendMode, false);
+        const releaseCache = (fromMaterialDispose = false): void => {
+            if (fromMaterialDispose) {
+                disposedByMaterial = true;
+            }
+            if (this._particleEffectCaches) {
+                this._particleEffectCaches.delete(cacheEntry);
+                if (this._particleEffectCaches.size === 0) {
+                    this._particleEffectCaches = null;
+                }
+            }
+            if (fallbackBindObserverSets) {
+                for (const observers of fallbackBindObserverSets) {
+                    for (const [boundEffect, observer] of observers) {
+                        boundEffect.onBindObservable?.remove?.(observer);
+                    }
+                    observers.clear();
+                }
+                fallbackBindObserverSets.clear();
+            }
+            if (effectsByVariantKey.size > 0) {
+                for (const effect of effectsByVariantKey.values()) {
+                    effect.dispose?.();
+                }
+                effectsByVariantKey.clear();
+            }
+            deleteShaderIfUnused(tempName);
+        };
 
-            join = particleSystemDefines.join("\n");
+        const cacheEntry = {
+            getTempName: () => tempName,
+            release: () => releaseCache(true),
+        };
 
-            effect = this.getScene()
-                .getEngine()
-                .createEffectForParticles(
-                    tempName,
-                    this._fragmentCompilationState.uniforms,
-                    this._fragmentCompilationState.samplers,
-                    defines.toString() + "\n" + join,
-                    result?.fallbacks,
-                    onCompiled,
-                    onError,
-                    particleSystem,
-                    this.shaderLanguage
-                );
+        const registerCache = (): void => {
+            if (disposedByMaterial) {
+                return;
+            }
+            if (!this._particleEffectCaches) {
+                this._particleEffectCaches = new Set();
+            }
+            this._particleEffectCaches.add(cacheEntry);
+        };
 
-            particleSystem.setCustomEffect(effect, blendMode);
-        }
+        const attachSystem = (targetSystem: IParticleSystem): void => {
+            if (disposedByMaterial) {
+                return;
+            }
+            const previousSlots = attachedSlotsBySystem.get(targetSystem) ?? 0;
+            attachedSlotsBySystem.set(targetSystem, previousSlots + 1);
+            attachedCount++;
+            registerCache();
+        };
 
-        effect.onBindObservable.add((effect) => {
-            if (buildId !== this._buildId) {
-                delete Effect.ShadersStore[tempName + "PixelShader"];
+        const detachSystem = (targetSystem: IParticleSystem): void => {
+            const previousSlots = attachedSlotsBySystem.get(targetSystem) ?? 0;
+            if (previousSlots <= 0) {
+                return;
+            }
+            if (previousSlots === 1) {
+                attachedSlotsBySystem.delete(targetSystem);
+            } else {
+                attachedSlotsBySystem.set(targetSystem, previousSlots - 1);
+            }
+            attachedCount--;
+            if (attachedCount <= 0) {
+                attachedCount = 0;
+                releaseCache();
+            }
+        };
 
+        const resolveEffect: ParticleEffectResolver = (targetSystem: IParticleSystem): Nullable<Effect> => {
+            let staleBuildEffects: Nullable<Array<Effect>> = null;
+            if (registeredBuildId !== this._buildId) {
+                const previousTempName = tempName;
                 tempName = this.name + this._buildId + "_" + blendMode;
-
-                defines.markAllAsDirty();
-
-                buildId = this._buildId;
+                registeredBuildId = this._buildId;
+                deleteShaderIfUnused(previousTempName);
+                if (effectsByVariantKey.size > 0) {
+                    staleBuildEffects = Array.from(effectsByVariantKey.values());
+                    effectsByVariantKey.clear();
+                }
             }
 
-            particleSystemDefines.length = 0;
-
-            particleSystem.fillDefines(particleSystemDefines, blendMode, false);
-
-            const particleSystemDefinesJoinedCurrent = particleSystemDefines.join("\n");
-
-            if (particleSystemDefinesJoinedCurrent !== join) {
-                defines.markAllAsDirty();
-                join = particleSystemDefinesJoinedCurrent;
+            let state = stateBySystem.get(targetSystem);
+            let needsWrapperEviction = false;
+            if (!state) {
+                state = {
+                    defines: new NodeMaterialDefines(),
+                    particleSystemDefines: [],
+                    buildId: this._buildId,
+                    lastJoin: "",
+                    lastNodeDefinesStr: "",
+                    lastResolved: null,
+                };
+                stateBySystem.set(targetSystem, state);
+            } else if (state.buildId !== this._buildId) {
+                clearFallbackBindObservers(state);
+                state.defines.markAllAsDirty();
+                state.lastResolved = null;
+                state.lastNodeDefinesStr = "";
+                state.lastJoin = "";
+                state.buildId = this._buildId;
+                needsWrapperEviction = true;
             }
 
-            const result = this._processDefines(defines);
+            state.particleSystemDefines.length = 0;
+            targetSystem.fillDefines(state.particleSystemDefines, blendMode, false);
+            const currentJoin = state.particleSystemDefines.join("\n");
 
-            if (result) {
+            const particleDefinesChanged = currentJoin !== state.lastJoin;
+            if (particleDefinesChanged) {
+                state.defines.markAllAsDirty();
+                state.lastJoin = currentJoin;
+            }
+
+            const result = this._processDefines(state.defines);
+            if (!result && !particleDefinesChanged && state.lastResolved) {
+                return state.lastResolved;
+            }
+
+            if (result || !state.lastNodeDefinesStr) {
+                state.lastNodeDefinesStr = state.defines.toString();
+            }
+
+            let systemLayoutKey: string;
+            if (typeof targetSystem.fillUniformsAttributesAndSamplerNames === "function") {
+                scratchUniforms.length = 0;
+                scratchAttributes.length = 0;
+                scratchSamplers.length = 0;
+                targetSystem.fillUniformsAttributesAndSamplerNames(scratchUniforms, scratchAttributes, scratchSamplers);
+                systemLayoutKey = `${targetSystem.vertexShaderName ?? "particles"}|${targetSystem.isAnimationSheetEnabled ? 1 : 0}|${scratchAttributes.join(",")}|${scratchUniforms.join(",")}|${scratchSamplers.join(",")}`;
+            } else {
+                systemLayoutKey = `${targetSystem.vertexShaderName ?? "particles"}|${targetSystem.isAnimationSheetEnabled ? 1 : 0}`;
+            }
+
+            const cacheKey = `${systemLayoutKey}\n---\n${state.lastNodeDefinesStr}\n---\n${currentJoin}`;
+            let resolved = effectsByVariantKey.get(cacheKey);
+            if (!resolved) {
                 Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, undefined, this.shaderLanguage);
 
-                effect = this.getScene()
+                resolved = this.getScene()
                     .getEngine()
                     .createEffectForParticles(
                         tempName,
                         this._fragmentCompilationState.uniforms,
                         this._fragmentCompilationState.samplers,
-                        defines.toString() + "\n" + join,
+                        state.lastNodeDefinesStr + "\n" + currentJoin,
                         result?.fallbacks,
                         onCompiled,
                         onError,
-                        particleSystem
+                        targetSystem,
+                        this.shaderLanguage
                     );
-                particleSystem.setCustomEffect(effect, blendMode);
-                this._createEffectForParticles(particleSystem, blendMode, onCompiled, onError, effect, defines, particleSystemDefinesJoined); // add the effect.onBindObservable observer
-                return;
+                if (disposedByMaterial) {
+                    resolved.dispose?.();
+                    if (staleBuildEffects) {
+                        for (const staleEffect of staleBuildEffects) {
+                            staleEffect.dispose?.();
+                        }
+                    }
+                    return null;
+                }
+                // Register exactly one target-independent internal-binding observer per shared Effect
+                // so cloning/disposing particle systems never accumulates duplicate callbacks or leaks systems.
+                if (!this._particleInternalBindEffects.has(resolved)) {
+                    this._particleInternalBindEffects.add(resolved);
+                    resolved.onBindObservable.add((boundEffect) => {
+                        this._checkInternals(boundEffect);
+                    });
+                }
+                effectsByVariantKey.set(cacheKey, resolved);
             }
 
-            this._checkInternals(effect);
-        });
+            // Release previous build's effect references AFTER acquiring the new build's effect so
+            // warm effect-cache hits stay alive through synchronous onCompiled and stay balanced.
+            if (staleBuildEffects) {
+                for (const staleEffect of staleBuildEffects) {
+                    staleEffect.dispose?.();
+                }
+            }
+
+            // Evict old resolved drawContexts AFTER createEffectForParticles so synchronous onCompiled
+            // callbacks never see an empty/null custom wrapper slot.
+            if (needsWrapperEviction) {
+                (targetSystem as { _invalidateResolvedCustomWrappers?: (blendMode: number) => void })._invalidateResolvedCustomWrappers?.(blendMode);
+            }
+
+            if (!hasPreBindResolver) {
+                if (!state.fallbackBindObservers) {
+                    state.fallbackBindObservers = new Map<Effect, Observer<Effect>>();
+                }
+                if (!fallbackBindObserverSets) {
+                    fallbackBindObserverSets = new Set<Map<Effect, Observer<Effect>>>();
+                }
+                fallbackBindObserverSets.add(state.fallbackBindObservers);
+                if (!state.fallbackBindObservers.has(resolved)) {
+                    const fallbackObserver = resolved.onBindObservable.add((boundEffect) => {
+                        const updated = resolveEffect(targetSystem);
+                        if (updated && updated !== boundEffect) {
+                            targetSystem.setCustomEffect(updated, blendMode);
+                        }
+                    });
+                    if (fallbackObserver) {
+                        state.fallbackBindObservers.set(resolved, fallbackObserver);
+                    }
+                }
+                if (!state.fallbackDisposeObserverRegistered) {
+                    const disposeObservable = (targetSystem as { onDisposeObservable?: Observable<unknown> }).onDisposeObservable;
+                    if (disposeObservable) {
+                        state.fallbackDisposeObserverRegistered = true;
+                        const capturedState = state;
+                        disposeObservable.addOnce(() => {
+                            clearFallbackBindObservers(capturedState);
+                            detachSystem(targetSystem);
+                        });
+                    }
+                }
+            }
+
+            state.lastResolved = resolved;
+            return resolved;
+        };
+
+        resolveEffect._attachSystem = attachSystem;
+        resolveEffect._detachSystem = detachSystem;
+
+        registerCache();
+        try {
+            if (!hasPreBindResolver) {
+                attachSystem(particleSystem);
+            }
+            const initialEffect = resolveEffect(particleSystem);
+            if (disposedByMaterial) {
+                releaseCache(true);
+                return;
+            }
+            particleSystem.setCustomEffect(initialEffect, blendMode);
+
+            if (hasPreBindResolver) {
+                resolverTarget._setCustomEffectResolver!(blendMode, resolveEffect);
+            }
+        } catch (error) {
+            releaseCache();
+            throw error;
+        }
     }
 
     private _checkInternals(effect: Effect) {
@@ -1593,13 +1834,27 @@ export class NodeMaterial extends NodeMaterialBase {
         // ParticleTextureBlock loads shader includes asynchronously. Wait for the build to produce
         // shader code instead of registering an empty fragment shader that falls back to a URL.
         if (!this._buildWasSuccessful) {
+            const disposeObservable = (particleSystem as { onDisposeObservable?: Observable<unknown> }).onDisposeObservable;
+            let disposeObserver: Nullable<Observer<unknown>> = null;
             const buildObserver = this.onBuildObservable.addOnce(() => {
                 this.onBuildErrorObservable.remove(errorObserver);
+                if (disposeObserver) {
+                    disposeObservable?.remove(disposeObserver);
+                }
                 this.createEffectForParticles(particleSystem, onCompiled, onError);
             });
             const errorObserver = this.onBuildErrorObservable.addOnce(() => {
                 this.onBuildObservable.remove(buildObserver);
+                if (disposeObserver) {
+                    disposeObservable?.remove(disposeObserver);
+                }
             });
+            if (disposeObservable) {
+                disposeObserver = disposeObservable.addOnce(() => {
+                    this.onBuildObservable.remove(buildObserver);
+                    this.onBuildErrorObservable.remove(errorObserver);
+                });
+            }
 
             if (!this._buildIsInProgress) {
                 this.build();
@@ -1646,12 +1901,49 @@ export class NodeMaterial extends NodeMaterialBase {
         }
 
         // Shared defines
+        defines._nodeReflectionSamplers = undefined;
         for (const b of this._sharedData.blocksWithDefines) {
             b.initializeDefines(defines);
         }
 
+        // The light blocks prepare the light slots (LIGHTn) they bind, automatic or bound to a block, but nothing removes a slot that no
+        // block prepares any more, such as the slots of the automatic lights after a light is assigned to the block without building
+        // again: the effect would keep it, although nothing binds it. Remove them all before the blocks prepare their lights, so that
+        // the effect has only the slots the blocks prepare now.
+        const preparesLights = !!mesh && defines._areLightsDirty && this._sharedData.lightBlocks.length > 0;
+        if (preparesLights) {
+            for (const key in defines) {
+                const match = defines[key] === true ? LightSlotDefineRegex.exec(key) : null;
+                if (match) {
+                    _ResetLightSlotDefines(defines, Number(match[1]));
+                }
+            }
+        }
+
         for (const b of this._sharedData.blocksWithDefines) {
             b.prepareDefines(defines, this, mesh, useInstances, subMesh);
+        }
+
+        // An area light (AREALIGHTUSED, which declares the LTC textures) or a clustered light container (CLUSTLIGHT_BATCH, which
+        // declares its batches, and CLUSTLIGHT_SLICES, which sizes its uniform buffer) sets these defines for every light slot it is
+        // prepared in, but nothing clears them. Keep them only while a light slot of the effect has such a light.
+        if (preparesLights) {
+            let hasAreaLight = false;
+            let hasClusteredLight = false;
+            for (const key in defines) {
+                const match = defines[key] === true ? LightSlotDefineRegex.exec(key) : null;
+                if (match) {
+                    hasAreaLight ||= !!defines["AREALIGHT" + match[1]];
+                    hasClusteredLight ||= !!defines["CLUSTLIGHT" + match[1]];
+                }
+            }
+            if (!hasAreaLight) {
+                defines.AREALIGHTUSED = false;
+            }
+            if (!hasClusteredLight) {
+                defines.CLUSTLIGHT_BATCH = 0;
+                defines.CLUSTLIGHT_SLICES = 0;
+            }
         }
 
         for (const d in this._sharedData.defines) {
@@ -1717,6 +2009,15 @@ export class NodeMaterial extends NodeMaterialBase {
     }
 
     /**
+     * @internal Whether the light defines of a sub mesh were prepared for another light cap than the material's
+     * @param defines the defines of the sub mesh
+     * @returns true if the defines are outdated
+     */
+    public override _areDefinesOutdated(defines: MaterialDefines): boolean {
+        return (defines as NodeMaterialDefines)._maxSimultaneousLights !== this.maxSimultaneousLights;
+    }
+
+    /**
      * Get if the submesh is ready to be used and all its information available.
      * Child classes can use it to update shaders
      * @param mesh defines the mesh to check
@@ -1757,6 +2058,13 @@ export class NodeMaterial extends NodeMaterialBase {
         const defines = <NodeMaterialDefines>subMesh.materialDefines;
         if (this._isReadyForSubMesh(subMesh)) {
             return true;
+        }
+
+        // The blocks prepare the light defines for the light cap only when the lights are dirty, so prepare them again when the cap
+        // isn't the one they were prepared for.
+        if (this._areDefinesOutdated(defines)) {
+            defines._maxSimultaneousLights = this.maxSimultaneousLights;
+            defines.markAsLightDirty();
         }
 
         const engine = scene.getEngine();
@@ -1802,14 +2110,12 @@ export class NodeMaterial extends NodeMaterialBase {
             );
 
             if (effect) {
-                if (this._onEffectCreatedObservable) {
-                    onCreatedEffectParameters.effect = effect;
-                    onCreatedEffectParameters.subMesh = subMesh;
-                    this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters);
-                }
+                this._notifyEffectCreated(effect, subMesh);
 
                 // Use previous effect while new one is compiling
                 if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+                    // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                    drawWrapper._holdEffect(effect);
                     defines.markAsUnprocessed();
 
                     if (result.lightDisposed) {
@@ -1819,15 +2125,40 @@ export class NodeMaterial extends NodeMaterialBase {
                     }
                 } else {
                     scene.resetCachedMaterial();
-                    subMesh.setEffect(effect, defines, this._materialContext);
+                    subMesh._takeEffect(effect, defines, this._materialContext);
                 }
             }
         }
 
-        // Check if lights are ready
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
+        // Check if the lights in the shader's light slots are ready
+        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, defines["LIGHTCOUNT"] ?? this.maxSimultaneousLights)) {
+            return false;
+        }
+
+        // Check that the effect that draws the submesh can sample the resources of the lights the blocks bind in its light slots, such
+        // as the LTC textures of area lights. While shader hot swapping keeps a previous effect drawing, or after a light is assigned to
+        // a block without building again, they can differ from the lights it was built for, or be missing.
+        const drawingEffect = subMesh.effect;
+        const lightBlocks = this._sharedData.lightBlocks;
+        const resourceSlots = drawingEffect && lightBlocks.length > 0 ? _GetEffectLightResourceSlots(drawingEffect) : null;
+        if (drawingEffect && resourceSlots && resourceSlots.length > 0) {
+            let samplesAreaLights = false;
+            let samplesClusteredLights = false;
+            for (let blockIndex = 0; blockIndex < lightBlocks.length; blockIndex++) {
+                samplesAreaLights ||= lightBlocks[blockIndex]._samplesAreaLightTextures(drawingEffect);
+                samplesClusteredLights ||= lightBlocks[blockIndex]._samplesClusteredLights(drawingEffect);
+            }
+            for (let slotIndex = 0; slotIndex < resourceSlots.length; slotIndex++) {
+                const resourceSlot = resourceSlots[slotIndex];
+                if (!(resourceSlot.kind === "clustered" ? samplesClusteredLights : samplesAreaLights)) {
+                    continue;
+                }
+                // The blocks bind in order, so the last one to bind a light in the slot wins
+                let light: Light | undefined = undefined;
+                for (let blockIndex = 0; blockIndex < lightBlocks.length; blockIndex++) {
+                    light = lightBlocks[blockIndex]._getBoundLight(resourceSlot.slot, mesh, this.maxSimultaneousLights) ?? light;
+                }
+                if (!_IsLightReadyForEffectResourceSlot(light, resourceSlot)) {
                     return false;
                 }
             }
@@ -1901,6 +2232,45 @@ export class NodeMaterial extends NodeMaterialBase {
         for (const inputBlock of this._sharedData.inputBlocks) {
             inputBlock._transmitWorld(this._activeEffect, world, this._cachedWorldViewMatrix, this._cachedWorldViewProjectionMatrix);
         }
+    }
+
+    /**
+     * @internal A full bind of a node material also runs code that is not the material's own when what defines the bind of one of its
+     * bindable blocks does not declare that it writes only values a recorded draw checks (see NodeMaterialBlock._bindsMaterialValuesOnly:
+     * a block of the user, a bind it overrides, or a bind of the block's own), or when an input block has a value callback
+     * @returns true if a full bind runs such code
+     */
+    public override _runsCodeOnBind(): boolean {
+        if (super._runsCodeOnBind()) {
+            return true;
+        }
+        const sharedData = this._sharedData;
+        if (!sharedData) {
+            return true;
+        }
+        for (const blocks of [sharedData.bindableBlocks, sharedData.forcedBindableBlocks]) {
+            for (const block of blocks) {
+                if (!NodeMaterial._BindsMaterialValuesOnly(block)) {
+                    return true;
+                }
+            }
+        }
+        for (const inputBlock of sharedData.inputBlocks) {
+            if (typeof inputBlock.valueCallback === "function") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // whether what defines the bind of the block declares that it writes only values a recorded draw checks: its class, or the block
+    // itself for a bind of its own (a class field of the user, say), which declares nothing
+    private static _BindsMaterialValuesOnly(block: NodeMaterialBlock): boolean {
+        let owner = block;
+        while (owner && !Object.prototype.hasOwnProperty.call(owner, "bind")) {
+            owner = Object.getPrototypeOf(owner);
+        }
+        return !!owner && Object.prototype.hasOwnProperty.call(owner, "_bindsMaterialValuesOnly") && block._bindsMaterialValuesOnly;
     }
 
     /**
@@ -2041,6 +2411,14 @@ export class NodeMaterial extends NodeMaterialBase {
 
         this.onBuildObservable.clear();
         this.onBuildErrorObservable.clear();
+
+        if (this._particleEffectCaches) {
+            const caches = Array.from(this._particleEffectCaches);
+            for (const cache of caches) {
+                cache.release();
+            }
+            this._particleEffectCaches = null;
+        }
 
         if (this._imageProcessingObserver) {
             this._imageProcessingConfiguration.onUpdateParameters.remove(this._imageProcessingObserver);

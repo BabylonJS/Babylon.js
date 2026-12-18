@@ -9,6 +9,7 @@ import { type WebGPUHardwareTexture } from "./webgpuHardwareTexture";
 import { type InternalTexture } from "../../Materials/Textures/internalTexture";
 import { type ExternalTexture } from "../../Materials/Textures/externalTexture";
 import { type WebGPUDrawContext } from "./webgpuDrawContext";
+import { type DataBuffer } from "../../Buffers/dataBuffer";
 
 /**
  * Sampler hash codes are 19 bits long, so using a start value of 2^20 for buffer ids will ensure we can't have any collision with the sampler hash codes
@@ -40,6 +41,15 @@ export class WebGPUCacheBindGroups {
     public static NumBindGroupsNoLookupLastFrame = 0;
 
     private static _Cache: WebGPUBindGroupCacheNode = new WebGPUBindGroupCacheNode();
+    // A whole-set miss often changes a mesh group but leaves the view group untouched. Two eye passes without
+    // multiview alternate the view buffer, so each layout keeps its two most recently used one-buffer groups.
+    private static _RecentBufferGroups = new WeakMap<GPUBindGroupLayout, (GPUBufferBinding & { group: GPUBindGroup })[]>();
+
+    // Cache keys of the buffers and textures released since the last purge of the cache
+    private static _ReleasedIds = new Set<number>();
+    // Number of bind group sets in the cache, and that number right after the last purge
+    private static _NumCachedSets = 0;
+    private static _NumCachedSetsAfterPurge = 0;
 
     private static _NumBindGroupsCreatedCurrentFrame = 0;
     private static _NumBindGroupsLookupCurrentFrame = 0;
@@ -62,6 +72,10 @@ export class WebGPUCacheBindGroups {
 
     public static ResetCache() {
         WebGPUCacheBindGroups._Cache = new WebGPUBindGroupCacheNode();
+        WebGPUCacheBindGroups._RecentBufferGroups = new WeakMap();
+        WebGPUCacheBindGroups._ReleasedIds.clear();
+        WebGPUCacheBindGroups._NumCachedSets = 0;
+        WebGPUCacheBindGroups._NumCachedSetsAfterPurge = 0;
         WebGPUCacheBindGroups.NumBindGroupsCreatedTotal = 0;
         WebGPUCacheBindGroups.NumBindGroupsCreatedLastFrame = 0;
         WebGPUCacheBindGroups.NumBindGroupsLookupLastFrame = 0;
@@ -69,6 +83,45 @@ export class WebGPUCacheBindGroups {
         WebGPUCacheBindGroups._NumBindGroupsCreatedCurrentFrame = 0;
         WebGPUCacheBindGroups._NumBindGroupsLookupCurrentFrame = 0;
         WebGPUCacheBindGroups._NumBindGroupsNoLookupCurrentFrame = 0;
+    }
+
+    /**
+     * Forgets the bind groups that use a buffer, as its id will never be bound again
+     * @param buffer the buffer being released
+     */
+    public static ReleaseBuffer(buffer: DataBuffer): void {
+        WebGPUCacheBindGroups._Release(buffer.uniqueId + BufferIdStart);
+    }
+
+    /**
+     * Forgets the bind groups that use a texture id, as it will never be bound again
+     * @param textureUniqueId the uniqueId of the texture being released or given a new id
+     */
+    public static ReleaseTexture(textureUniqueId: number): void {
+        WebGPUCacheBindGroups._Release(textureUniqueId + TextureIdStart);
+    }
+
+    private static _Release(id: number): void {
+        const releasedIds = WebGPUCacheBindGroups._ReleasedIds;
+        releasedIds.add(id);
+        // A purge walks the whole cache, so it waits until the releases and the sets created since the last purge are as many as the sets that purge kept
+        if (releasedIds.size + WebGPUCacheBindGroups._NumCachedSets >= 2 * WebGPUCacheBindGroups._NumCachedSetsAfterPurge) {
+            WebGPUCacheBindGroups._NumCachedSets = WebGPUCacheBindGroups._NumCachedSetsAfterPurge = WebGPUCacheBindGroups._Purge(WebGPUCacheBindGroups._Cache);
+            releasedIds.clear();
+        }
+    }
+
+    // Removes the branches keyed by a released id and returns the number of bind group sets left under the node
+    private static _Purge(node: WebGPUBindGroupCacheNode): number {
+        let numSets = node.bindGroups ? 1 : 0;
+        for (const key in node.values) {
+            if (WebGPUCacheBindGroups._ReleasedIds.has(+key)) {
+                delete node.values[key];
+            } else {
+                numSets += WebGPUCacheBindGroups._Purge(node.values[key]);
+            }
+        }
+        return numSets;
     }
 
     constructor(device: GPUDevice, cacheSampler: WebGPUCacheSampler, engine: WebGPUEngine) {
@@ -153,6 +206,7 @@ export class WebGPUCacheBindGroups {
 
         if (!cacheIsDisabled) {
             node.bindGroups = bindGroups;
+            WebGPUCacheBindGroups._NumCachedSets++;
         }
 
         WebGPUCacheBindGroups.NumBindGroupsCreatedTotal++;
@@ -163,6 +217,7 @@ export class WebGPUCacheBindGroups {
             const setDefinition = webgpuPipelineContext.shaderProcessingContext.bindGroupLayoutEntries[i];
 
             const entries = webgpuPipelineContext.shaderProcessingContext.bindGroupEntries[i];
+            let singleBuffer: GPUBufferBinding | undefined;
             for (let j = 0; j < setDefinition.length; j++) {
                 const entry = webgpuPipelineContext.shaderProcessingContext.bindGroupLayoutEntries[i][j];
                 const entryInfo = webgpuPipelineContext.shaderProcessingContext.bindGroupLayoutEntryInfo[i][entry.binding];
@@ -273,8 +328,13 @@ export class WebGPUCacheBindGroups {
                     const dataBuffer = drawContext.buffers[name];
                     if (dataBuffer) {
                         const webgpuBuffer = dataBuffer.underlyingResource as GPUBuffer;
-                        (entries[j].resource as GPUBufferBinding).buffer = webgpuBuffer;
-                        (entries[j].resource as GPUBufferBinding).size = dataBuffer.capacity;
+                        const resource = entries[j].resource as GPUBufferBinding;
+                        resource.buffer = webgpuBuffer;
+                        resource.size = dataBuffer.capacity;
+                        // A one-buffer group cannot hold an external texture, so it stays reusable when one forces bind group creation.
+                        if (!this.disabled && setDefinition.length === 1) {
+                            singleBuffer = resource;
+                        }
                     } else {
                         Logger.Error(
                             `Can't find buffer "${name}" in the draw context. Make sure you bound it. entry=${JSON.stringify(entry)}, buffers=${JSON.stringify(drawContext.buffers)}, drawContext.uniqueId=${
@@ -286,13 +346,45 @@ export class WebGPUCacheBindGroups {
                 }
             }
 
-            const groupLayout = bindGroupLayouts[i];
-            bindGroups[i] = this._device.createBindGroup({
-                layout: groupLayout,
-                entries,
-            });
+            const layout = bindGroupLayouts[i];
+            bindGroups[i] = singleBuffer ? this._getSingleBufferGroup(layout, entries, singleBuffer) : this._device.createBindGroup({ layout, entries });
         }
 
         return bindGroups;
+    }
+
+    private _getSingleBufferGroup(layout: GPUBindGroupLayout, entries: GPUBindGroupEntry[], resource: GPUBufferBinding): GPUBindGroup {
+        // The layout fixes the binding number, so the buffer range is all that can differ.
+        const { buffer, offset, size } = resource;
+        let recent = WebGPUCacheBindGroups._RecentBufferGroups.get(layout);
+        if (!recent) {
+            recent = [];
+            WebGPUCacheBindGroups._RecentBufferGroups.set(layout, recent);
+        }
+        // The last slot holds the most recently used group, so a third buffer replaces the least recently used one.
+        for (let slot = 0; slot < recent.length; ++slot) {
+            const cached = recent[slot];
+            if (cached.buffer === buffer && cached.offset === offset && cached.size === size) {
+                if (slot === 0 && recent.length === 2) {
+                    recent[0] = recent[1];
+                    recent[1] = cached;
+                }
+                return cached.group;
+            }
+        }
+
+        const group = this._device.createBindGroup({ layout, entries });
+        if (recent.length === 2) {
+            const record = recent[0];
+            recent[0] = recent[1];
+            recent[1] = record;
+            record.buffer = buffer;
+            record.offset = offset;
+            record.size = size;
+            record.group = group;
+        } else {
+            recent.push({ buffer, offset, size, group });
+        }
+        return group;
     }
 }
