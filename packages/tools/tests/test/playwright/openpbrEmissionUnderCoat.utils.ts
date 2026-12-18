@@ -67,6 +67,10 @@ interface IEmissionCase {
     emissionColor?: [number, number, number];
     /** Textures for the emission and coat inputs, if any. */
     textures?: ITextureInputs;
+    /** A tangent-space normal for geometryCoatNormalTexture, as an 8-bit RGB texel, if any. */
+    coatNormalTexel?: [number, number, number];
+    /** A tangent-space normal for geometryNormalTexture, the base normal, as an 8-bit RGB texel, if any. */
+    baseNormalTexel?: [number, number, number];
     /** A glTF to load and render instead of the plane, as JSON. The coat inputs above are then those of its clearcoat. */
     gltf?: string;
 }
@@ -77,7 +81,7 @@ interface IEmissionCase {
 interface IEmissionCaseResult {
     /** The linear RGB read at the center. */
     color: number[];
-    /** The defines of the shader the case rendered with, among the emission and coat texture defines and EMISSION_COAT. */
+    /** The defines of the shader the case rendered with, among the emission, coat and normal texture defines and EMISSION_COAT. */
     checkedDefines: string[];
     /** The coat weight of the material the case rendered with. */
     coatWeight: number;
@@ -223,7 +227,7 @@ async function renderEmissionCasesAsync(page: Page, cases: IEmissionCase[]): Pro
                 const checkedDefines = effect.defines
                     .split("\n")
                     .map((line) => line.trim())
-                    .filter((line) => /^#define (EMISSION_COLOR|COAT_COLOR|COAT_WEIGHT)(_GAMMA)?$|^#define EMISSION_COAT$/.test(line));
+                    .filter((line) => /^#define (EMISSION_COLOR|COAT_COLOR|COAT_WEIGHT)(_GAMMA)?$|^#define (EMISSION_COAT|GEOMETRY_NORMAL|GEOMETRY_COAT_NORMAL)$/.test(line));
                 return {
                     color: Array.from(pixel.subarray(0, 3), (value) => value / 255),
                     checkedDefines,
@@ -279,6 +283,12 @@ async function renderEmissionCasesAsync(page: Page, cases: IEmissionCase[]): Pro
                     material.coatColorTexture.level = textures.coatColorLevel;
                     material.coatWeightTexture = createTexelTexture([textures.coatWeight, 0, 0]);
                 }
+                if (emissionCase.coatNormalTexel) {
+                    material.geometryCoatNormalTexture = createTexelTexture(emissionCase.coatNormalTexel);
+                }
+                if (emissionCase.baseNormalTexel) {
+                    material.geometryNormalTexture = createTexelTexture(emissionCase.baseNormalTexel);
+                }
                 plane.material = material;
                 results.push(await renderMeshAsync(emissionCase.name, plane, material));
                 material.dispose(false, true);
@@ -307,7 +317,14 @@ function expectedEmission(emissionCase: IEmissionCase): number[] {
     // Babylon scales the coat's grazing reflectance down below an IOR of 1.5 (dielectricReflectance), for the coat
     // reflection and the light it lets through alike.
     const f90 = Math.min(2 * Math.abs(coatIor - 1), 1);
-    const fresnel = f0 + (f90 - f0) * (1 - Math.cos((emissionCase.viewAngleDegrees * Math.PI) / 180)) ** 5;
+    // The Fresnel follows the angle between the view direction and the coat normal. A coat normal texel tilts it from the
+    // geometric normal, which faces the camera in these cases, so the cosine is the decoded normal's normalized z.
+    let coatCosine = Math.cos((emissionCase.viewAngleDegrees * Math.PI) / 180);
+    if (emissionCase.coatNormalTexel) {
+        const normal = emissionCase.coatNormalTexel.map((value) => (value / 255) * 2 - 1);
+        coatCosine = normal[2] / Math.hypot(normal[0], normal[1], normal[2]);
+    }
+    const fresnel = f0 + (f90 - f0) * (1 - coatCosine) ** 5;
     return emission.map((value, channel) => value * (1 - coatWeight + coatWeight * coatColor[channel] * (1 - fresnel)));
 }
 
@@ -382,6 +399,26 @@ export function evaluateOpenPBREmissionUnderCoatTests(engineName: "webgl2" | "we
         for (const result of results) {
             expect(result.checkedDefines.sort()).toEqual(["#define COAT_COLOR", "#define COAT_WEIGHT", "#define EMISSION_COLOR"]);
         }
+    });
+
+    test(`OpenPBR coat Fresnel on the emission follows the coat normal (${engineName})`, async ({ page }) => {
+        await prepareEmissionPageAsync(page, engineName);
+        const coatColor: [number, number, number] = [0.9, 0.6, 0.3];
+        // A normal tilted 75 degrees about the tangent-space y axis: (sin 75, 0, cos 75) encoded as 8-bit RGB. It decodes
+        // to a normal about 75.3 degrees from the geometric one.
+        const tilted: [number, number, number] = [251, 128, 160];
+        const cases: IEmissionCase[] = [
+            // The plane faces the camera, so the emission leaves through the coat head-on unless the coat normal turns.
+            { name: "coat normal tilted, head-on plane", coatWeight: 1, coatColor, viewAngleDegrees: 0, coatNormalTexel: tilted },
+            // The base normal doesn't affect the coat Fresnel, so tilting it alone leaves the head-on attenuation.
+            { name: "base normal tilted, head-on plane", coatWeight: 1, coatColor, viewAngleDegrees: 0, baseNormalTexel: tilted },
+        ];
+        const results = await checkEmissionCasesAsync(page, cases);
+        // Each case sampled the one normal texture it set.
+        expect(results[0].checkedDefines).toContain("#define GEOMETRY_COAT_NORMAL");
+        expect(results[0].checkedDefines).not.toContain("#define GEOMETRY_NORMAL");
+        expect(results[1].checkedDefines).toContain("#define GEOMETRY_NORMAL");
+        expect(results[1].checkedDefines).not.toContain("#define GEOMETRY_COAT_NORMAL");
     });
 
     test(`OpenPBR emission of a glTF with volumetric transmission lies under its clearcoat only (${engineName})`, async ({ page }) => {
