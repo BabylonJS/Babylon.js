@@ -2371,6 +2371,12 @@ export class ShadowGenerator implements IShadowGenerator {
         serializationObject.forceBackFacesOnly = this.forceBackFacesOnly;
         serializationObject.darkness = this.getDarkness();
         serializationObject.transparencyShadow = this._transparencyShadow;
+        if (this.enableSoftTransparentShadow) {
+            serializationObject.enableSoftTransparentShadow = true;
+        }
+        if (this.useOpacityTextureForTransparentShadow) {
+            serializationObject.useOpacityTextureForTransparentShadow = true;
+        }
         serializationObject.frustumEdgeFalloff = this.frustumEdgeFalloff;
         serializationObject.bias = this.bias;
         serializationObject.normalBias = this.normalBias;
@@ -2443,6 +2449,14 @@ export class ShadowGenerator implements IShadowGenerator {
 
         if (parsedShadowGenerator.transparencyShadow) {
             shadowGenerator.setTransparencyShadow(true);
+        }
+
+        if (parsedShadowGenerator.enableSoftTransparentShadow) {
+            shadowGenerator.enableSoftTransparentShadow = true;
+        }
+
+        if (parsedShadowGenerator.useOpacityTextureForTransparentShadow) {
+            shadowGenerator.useOpacityTextureForTransparentShadow = true;
         }
 
         if (parsedShadowGenerator.frustumEdgeFalloff !== undefined) {
