@@ -4,7 +4,8 @@ import { ThinParticleSystem } from "./thinParticleSystem.pure";
 import { type IParticleEmitterType } from "./EmitterTypes/IParticleEmitterType";
 import { SubEmitter, SubEmitterType } from "./subEmitter";
 import { Color3, Color4 } from "../Maths/math.color.pure";
-import { Vector3 } from "../Maths/math.vector.pure";
+import { Vector2, Vector3 } from "../Maths/math.vector.pure";
+import { type BaseParticleSystem } from "./baseParticleSystem.pure";
 import { type IParticleSystem } from "./IParticleSystem";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { type Nullable } from "../types";
@@ -30,6 +31,9 @@ import { _IsSideEffectImplemented } from "../Misc/devTools";
 
 import { type FlowMap } from "./flowMap";
 import { type NodeParticleSystemSet } from "./Node/nodeParticleSystemSet";
+
+// Settings every particle system has that are not part of the IParticleSystem interface.
+type ParticleSystemRenderingSettings = IParticleSystem & Pick<BaseParticleSystem, "applyFog" | "forceDepthWrite">;
 
 // Names of the particle texture display settings persisted alongside `textureName` when the texture
 // pixels are serialized by reference (serializeTexture === false), so a serialize/parse round-trip
@@ -425,6 +429,22 @@ export class ParticleSystem extends ThinParticleSystem {
 
         if (parsedParticleSystem.useLogarithmicDepth !== undefined) {
             particleSystem.useLogarithmicDepth = parsedParticleSystem.useLogarithmicDepth;
+        }
+
+        if (parsedParticleSystem.layerMask !== undefined) {
+            particleSystem.layerMask = parsedParticleSystem.layerMask;
+        }
+
+        if (parsedParticleSystem.translationPivot !== undefined) {
+            particleSystem.translationPivot = Vector2.FromArray(parsedParticleSystem.translationPivot);
+        }
+
+        if (parsedParticleSystem.applyFog !== undefined) {
+            (particleSystem as ParticleSystemRenderingSettings).applyFog = parsedParticleSystem.applyFog;
+        }
+
+        if (parsedParticleSystem.forceDepthWrite !== undefined) {
+            (particleSystem as ParticleSystemRenderingSettings).forceDepthWrite = parsedParticleSystem.forceDepthWrite;
         }
 
         // Animations
@@ -897,6 +917,10 @@ export class ParticleSystem extends ThinParticleSystem {
         serializationObject.spriteRandomStartCell = particleSystem.spriteRandomStartCell;
         serializationObject.isAnimationSheetEnabled = particleSystem.isAnimationSheetEnabled;
         serializationObject.useLogarithmicDepth = particleSystem.useLogarithmicDepth;
+        serializationObject.layerMask = particleSystem.layerMask;
+        serializationObject.translationPivot = particleSystem.translationPivot.asArray();
+        serializationObject.applyFog = (particleSystem as ParticleSystemRenderingSettings).applyFog;
+        serializationObject.forceDepthWrite = (particleSystem as ParticleSystemRenderingSettings).forceDepthWrite;
 
         const colorGradients = particleSystem.getColorGradients();
         if (colorGradients) {
@@ -1139,17 +1163,13 @@ export class ParticleSystem extends ThinParticleSystem {
     public override clone(name: string, newEmitter: any, cloneTexture = false): ParticleSystem {
         const custom = { ...this._customWrappers };
         let program: any = null;
+        let customShaderEffect: Nullable<Effect> = null;
         const engine = this._engine;
         if (_IsSideEffectImplemented(engine.createEffectForParticles)) {
             if (this.customShader != null) {
                 program = this.customShader;
                 const defines: string = program.shaderOptions.defines.length > 0 ? program.shaderOptions.defines.join("\n") : "";
-                const effect = engine.createEffectForParticles(program.shaderPath.fragmentElement, program.shaderOptions.uniforms, program.shaderOptions.samplers, defines);
-                if (!custom[0]) {
-                    this.setCustomEffect(effect, 0);
-                } else {
-                    custom[0].effect = effect;
-                }
+                customShaderEffect = engine.createEffectForParticles(program.shaderPath.fragmentElement, program.shaderOptions.uniforms, program.shaderOptions.samplers, defines);
             }
         }
 
@@ -1166,6 +1186,10 @@ export class ParticleSystem extends ThinParticleSystem {
         result.name = name;
         result.customShader = program;
         result._customWrappers = custom;
+        if (customShaderEffect) {
+            result._customWrappers[0] = result._createOwnedCustomWrapper(customShaderEffect);
+        }
+        result._copyCustomEffectResolversFrom(this, program != null);
 
         if (clonedTexture) {
             result.particleTexture = clonedTexture;

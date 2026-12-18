@@ -136,7 +136,12 @@ vec4 applyImageProcessing(vec4 result) {
 
 #ifdef VIGNETTE
 		//vignette
-		vec2 viewportXY = gl_FragCoord.xy * vInverseScreenSize;
+		#ifdef SCENE_VIEWPORT_INFO
+			// relative to the viewport: eyes side by side in a framebuffer each have their vignette
+			vec2 viewportXY = (gl_FragCoord.xy - viewportInfo.xy) * viewportInfo.zw;
+		#else
+			vec2 viewportXY = gl_FragCoord.xy * vInverseScreenSize;
+		#endif
 		viewportXY = viewportXY * 2.0 - 1.0;
 		vec3 vignetteXY1 = vec3(viewportXY * vignetteSettings1.xy + vignetteSettings1.zw, 1.0);
 		float vignetteTerm = dot(vignetteXY1, vignetteXY1);
@@ -206,7 +211,12 @@ vec4 applyImageProcessing(vec4 result) {
 #endif
 
 #ifdef DITHER
-	float rand = getRand(gl_FragCoord.xy * vInverseScreenSize);
+	#ifdef SCENE_VIEWPORT_INFO
+		// relative to the viewport: eyes side by side in a framebuffer get the same noise at the same place
+		float rand = getRand((gl_FragCoord.xy - viewportInfo.xy) * viewportInfo.zw);
+	#else
+		float rand = getRand(gl_FragCoord.xy * vInverseScreenSize);
+	#endif
 	float dither = mix(-ditherIntensity, ditherIntensity, rand);
 	result.rgb = saturate(result.rgb + vec3(dither));
 #endif

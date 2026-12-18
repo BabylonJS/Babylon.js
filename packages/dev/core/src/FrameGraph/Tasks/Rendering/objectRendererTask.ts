@@ -471,6 +471,7 @@ export class FrameGraphObjectRendererTask extends FrameGraphTaskMultiRenderTarge
                     const rigCamera = camera._rigCameras[index];
 
                     rigCamera.rigParent = undefined; // for some reasons, ObjectRenderer uses the rigParent viewport if rigParent is defined (we want to use rigCamera.viewport instead)
+                    rigCamera._detachedEyeIndex = index; // the eye keeps its identity: what is kept per eye from frame to frame (see GetEyeIndex)
 
                     this._renderer.activeCamera = rigCamera;
 
@@ -481,6 +482,7 @@ export class FrameGraphObjectRendererTask extends FrameGraphTaskMultiRenderTarge
                     context.popDebugGroup();
 
                     rigCamera.rigParent = camera;
+                    rigCamera._detachedEyeIndex = -1;
                 }
                 this._renderer.activeCamera = camera;
             } else {

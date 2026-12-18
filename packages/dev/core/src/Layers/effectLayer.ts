@@ -575,6 +575,41 @@ export abstract class EffectLayer {
     }
 
     /**
+     * Returns whether this effect layer can capture and compose into a multiview render target.
+     * @internal
+     */
+    public _supportsMultiview(): boolean {
+        return false;
+    }
+
+    /**
+     * Returns whether cached effect-layer textures must be recaptured because the rendering camera or mono/multiview mode changed.
+     * @internal
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _needsCaptureForCamera(camera: Camera, isMultiview: boolean): boolean {
+        return false;
+    }
+
+    /**
+     * Notifies the layer right before a mono main-texture capture runs.
+     * @internal
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _beforeMonoCapture(camera: Camera): void {
+        // Nothing to do by default.
+    }
+
+    /**
+     * Renders both stereo views into per-eye effect textures for layers that support multiview.
+     * @internal
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _renderMultiviewMainTexture(camera: Camera): void {
+        // Nothing to do by default.
+    }
+
+    /**
      * Returns true if the layer contains information to display, otherwise false.
      * @returns true if the glow layer should be rendered
      */

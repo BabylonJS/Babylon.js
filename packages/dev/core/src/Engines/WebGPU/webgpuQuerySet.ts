@@ -138,7 +138,7 @@ export class WebGPUQuerySet {
         }
     }
 
-    public async readTwoValuesAndSubtract(firstQuery = 0, encoder?: GPUCommandEncoder): Promise<number | null> {
+    public async readTwoValuesAndSubtract(firstQuery = 0, encoder?: GPUCommandEncoder, onRawValues?: (first: bigint, second: bigint) => void): Promise<number | null> {
         const buffer = this._getBuffer(firstQuery, 2, encoder);
         if (buffer === null) {
             return null;
@@ -152,11 +152,15 @@ export class WebGPUQuerySet {
             }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
             const arrayBuf = new BigUint64Array(buffer.getMappedRange());
-            const value = Number(arrayBuf[1] - arrayBuf[0]);
+            const first = arrayBuf[0];
+            const second = arrayBuf[1];
+            const value = Number(second - first);
 
             buffer.unmap();
 
             this._recycleBuffer(buffer);
+
+            onRawValues?.(first, second);
 
             return value;
         } catch (err) {
