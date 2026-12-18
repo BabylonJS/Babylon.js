@@ -177,6 +177,17 @@ export function RegisterEnginesWebGPUExtensionsEngineRenderTarget(): void {
             rtWrapper._depthStencilTexture.samples = samples;
         }
 
+        const webgpuRtWrapper = rtWrapper as WebGPURenderTargetWrapper;
+        if (webgpuRtWrapper._clearPendingColorResolves) {
+            webgpuRtWrapper._clearPendingColorResolves();
+            webgpuRtWrapper._clearPendingDepthResolves();
+        } else {
+            webgpuRtWrapper._unresolvedColorSubresources = undefined;
+            webgpuRtWrapper._unresolvedColorSubresourceCount = 0;
+            webgpuRtWrapper._unresolvedDepthLayers = undefined;
+            webgpuRtWrapper._unresolvedDepthLayerCount = 0;
+        }
+
         rtWrapper._samples = samples;
         rtWrapper.texture.samples = samples;
 

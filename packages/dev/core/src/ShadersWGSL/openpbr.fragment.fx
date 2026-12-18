@@ -12,6 +12,7 @@
 
 // Declaration
 #include<openpbrUboDeclaration>
+#include<multiviewEyeDeclaration>
 
 #include<pbrFragmentExtraDeclaration>
 #include<lightUboDeclaration>[0..maxSimultaneousLights]
@@ -62,6 +63,10 @@ fn layer(slab_bottom: vec3f, slab_top: vec3f, lerp_factor: f32, bottom_multiplie
 // _____________________________ MAIN FUNCTION ____________________________
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
+#ifdef MULTIVIEW
+    // the position of the eye rendered (see multiviewEyeDeclaration)
+    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;
+#endif
 
     #ifdef PREPASS_IRRADIANCE
         var total_direct_diffuse: vec3f = vec3f(0.0f);
@@ -268,11 +273,13 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                 var iso_scatter_density: vec3f = vec3f(1.0f);
             #else
 
-                #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING
+                // With multiview, the geometry buffer holds the view of the left eye only: the right eye would convolve the irradiance
+                // of other pixels
+                #if defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) && !defined(MULTIVIEW)
                     // If we have a precomputed multi-scatter texture, we can use the scatter vector to sample it and get a more accurate scattered environment light.
                     // This allows us to capture higher order scattering effects that aren't possible with just a single scatter sample.
                     let mfp: vec3f = vec3f(100.0f) / volumeParams.extinction_coeff;
-                    var scattered_light_from_irradiance_texture: vec3f = sss_convolve(sceneIrradianceSampler, sceneDepthSampler, uniforms.renderTargetSize, mfp, scene.projection, scene.inverseProjection, SSS_SAMPLE_COUNT, noise.xy);
+                    var scattered_light_from_irradiance_texture: vec3f = sss_convolve(sceneIrradianceSampler, sceneDepthSampler, uniforms.renderTargetSize, uniforms.sssFragmentViewport, uniforms.sssTextureViewport, mfp, scene.projection, scene.inverseProjection, SSS_SAMPLE_COUNT, noise.xy);
                     var numLights = f32(LIGHTCOUNT);
                     #ifdef REFLECTION
                         numLights += 1.0f;

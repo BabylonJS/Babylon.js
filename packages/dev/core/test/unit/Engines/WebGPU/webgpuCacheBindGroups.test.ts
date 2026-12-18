@@ -176,6 +176,46 @@ describe("WebGPUCacheBindGroups", () => {
         expect(createBindGroup).toHaveBeenCalledTimes(5);
     });
 
+    it("forgets the bind groups of released buffers and textures", () => {
+        const { cache, createBindGroup, layouts } = createFixture();
+        const shader = {
+            bufferNames: ["mesh"],
+            samplerNames: [],
+            textureNames: ["diffuse"],
+            bindGroupLayoutEntries: [[{ binding: 0, buffer: {} }], [{ binding: 0, texture: {} }]],
+            bindGroupLayoutEntryInfo: [[{ name: "mesh" }], [{ name: "diffuse" }]],
+            bindGroupEntries: [[{ binding: 0, resource: { buffer: {} as GPUBuffer, offset: 0, size: 32 } }], [{ binding: 0, resource: undefined }]],
+        };
+        let nextId = 1000;
+        const draw = (mesh: object, texture: object) =>
+            cache.getBindGroups(
+                { shaderProcessingContext: shader, bindGroupLayouts: [layouts] } as never,
+                { buffers: { mesh }, isDirty: () => true, resetIsDirty: () => {} } as never,
+                { textureState: 0, textures: { diffuse: { texture } } } as never
+            );
+        const newMesh = () => ({ uniqueId: nextId++, underlyingResource: {} as GPUBuffer, capacity: 32 });
+        const newTexture = () => ({ uniqueId: nextId++, _hardwareTexture: { view: {} } });
+        const cacheNodes = (node = (WebGPUCacheBindGroups as any)._Cache): number => Object.values(node.values).reduce((count: number, child) => count + 1 + cacheNodes(child), 0);
+
+        const kept = { mesh: newMesh(), texture: newTexture() };
+        const keptGroups = draw(kept.mesh, kept.texture);
+        // Draw and release a new mesh and texture each time, as when a scene is created and disposed in a loop.
+        for (let i = 0; i < 50; i++) {
+            const mesh = newMesh();
+            const texture = newTexture();
+            draw(mesh, texture);
+            draw(kept.mesh, texture);
+            WebGPUCacheBindGroups.ReleaseBuffer(mesh as never);
+            WebGPUCacheBindGroups.ReleaseTexture(texture.uniqueId);
+        }
+        expect(cacheNodes()).toBeLessThan(20);
+
+        // The bind groups of the resources still alive are kept.
+        createBindGroup.mockClear();
+        expect(draw(kept.mesh, kept.texture)).toBe(keptGroups);
+        expect(createBindGroup).not.toHaveBeenCalled();
+    });
+
     it("honors the disabled cache", () => {
         const { draw, cache } = createFixture();
         const ordinary = draw()[0];

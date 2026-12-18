@@ -271,17 +271,25 @@ export class UniformBuffer {
         this._uniformLocationPointer = 0;
         this._needSync = false;
         this._dataGeneration = 0;
-        this._trackUBOsInFrame = false;
+        this._buffer = null;
+        this._bufferData = undefined as any;
+        this._bufferDataUInt32 = undefined as any;
+        this._currentEffect = undefined as any;
+        this._currentEffectName = "";
 
-        if ((trackUBOsInFrame === undefined && this._engine._features.trackUbosInFrame) || trackUBOsInFrame === true) {
-            this._buffers = [];
-            this._bufferIndex = -1;
-            this._bufferUpdatedLastFrame = false;
-            this._createBufferOnWrite = false;
-            this._currentFrameId = 0;
-            this._trackUBOsInFrame = true;
-            this._resetOwnerSlots();
-        }
+        const trackInFrame = (trackUBOsInFrame === undefined && this._engine._features.trackUbosInFrame) || trackUBOsInFrame === true;
+        this._trackUBOsInFrame = trackInFrame;
+        this._buffers = trackInFrame ? [] : (undefined as any);
+        this._bufferIndex = -1;
+        this._bufferUpdatedLastFrame = false;
+        this._createBufferOnWrite = false;
+        this._currentFrameId = 0;
+        this._ownerListsBySlot = trackInFrame ? new Map() : (undefined as any);
+        this._slotByOwner = trackInFrame ? new WeakMap() : (undefined as any);
+        this._slotFrameId = trackInFrame ? [] : (undefined as any);
+        this._ownerCount = 0;
+        this._freeSlots = trackInFrame ? [] : (undefined as any);
+        this._slotGeneration = trackInFrame ? [] : (undefined as any);
 
         if (this._noUBO) {
             this.updateMatrix3x3 = this._updateMatrix3x3ForEffect;
@@ -1056,21 +1064,41 @@ export class UniformBuffer {
             // Cache for static uniform buffers
             let changed = false;
 
-            for (let i = 0; i < size; i++) {
+            if (words) {
+                const dst = this._bufferDataUInt32;
+                for (let i = 0; i < size; i++) {
+                    if (dst[location + i] !== words[i]) {
+                        if (!changed) {
+                            changed = true;
+                            if (this._createBufferOnWrite) {
+                                this._createNewBuffer();
+                            }
+                        }
+                        dst[location + i] = words[i];
+                    }
+                }
+            } else if (size === 16 && !this._engine._features.uniformBufferHardCheckMatrix) {
                 // We are checking the matrix cache before calling updateUniform so we do not need to check it here
                 // Hence the test for size === 16 to simply commit the matrix values
-                if (
-                    (size === 16 && !this._engine._features.uniformBufferHardCheckMatrix) ||
-                    (words ? this._bufferDataUInt32[location + i] !== words[i] : this._bufferData[location + i] !== Math.fround(data[i]))
-                ) {
-                    changed = true;
-                    if (this._createBufferOnWrite) {
-                        this._createNewBuffer();
-                    }
-                    if (words) {
-                        this._bufferDataUInt32[location + i] = words[i];
-                    } else {
-                        this._bufferData[location + i] = data[i];
+                changed = true;
+                if (this._createBufferOnWrite) {
+                    this._createNewBuffer();
+                }
+                const dst = this._bufferData;
+                for (let i = 0; i < 16; i++) {
+                    dst[location + i] = data[i];
+                }
+            } else {
+                const dst = this._bufferData;
+                for (let i = 0; i < size; i++) {
+                    if (dst[location + i] !== Math.fround(data[i])) {
+                        if (!changed) {
+                            changed = true;
+                            if (this._createBufferOnWrite) {
+                                this._createNewBuffer();
+                            }
+                        }
+                        dst[location + i] = data[i];
                     }
                 }
             }
@@ -1081,14 +1109,16 @@ export class UniformBuffer {
             }
         } else if (words) {
             // No cache for dynamic
+            const dst = this._bufferDataUInt32;
             for (let i = 0; i < size; i++) {
-                this._bufferDataUInt32[location + i] = words[i];
+                dst[location + i] = words[i];
             }
             this._dataGeneration++;
         } else {
             // No cache for dynamic
+            const dst = this._bufferData;
             for (let i = 0; i < size; i++) {
-                this._bufferData[location + i] = data[i];
+                dst[location + i] = data[i];
             }
             this._dataGeneration++;
         }
