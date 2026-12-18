@@ -3623,7 +3623,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.GLTF_TRANSMISSION_SURFACE_TO_COAT = transmissionSurfaceToCoat;
             defines.GLTF_DIFFUSE_TRANSMISSION_SURFACE_TO_COAT = diffuseTransmissionSurfaceToCoat;
             defines.GLTF_COAT_NORMAL_INDEPENDENT_TBN = independentCoatNormalTBN;
-            defines.markAsUnprocessed();
+            defines.markAsTexturesDirty();
         }
 
         // Multiview
@@ -3648,7 +3648,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 // Loop through samplers and prepare defines for each texture
                 for (const key in this._samplersList) {
                     const sampler = this._samplersList[key];
-                    if (sampler.value) {
+                    if (sampler.value && (sampler !== this._gltfDiffuseTransmissionColorSampler || diffuseTransmissionSurfaceToCoat)) {
                         PrepareDefinesForMergedUV(sampler.value, defines, sampler.textureDefine);
                         defines[sampler.textureDefine + "_GAMMA"] = sampler.value.gammaSpace;
                     } else {

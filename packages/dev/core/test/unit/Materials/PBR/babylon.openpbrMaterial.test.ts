@@ -86,6 +86,63 @@ describe("OpenPBRMaterial", () => {
         }
     });
 
+    it("leaves the last sampler for an IES spotlight when the retained coat tint is inactive", () => {
+        const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+        try {
+            engine.getCaps().maxTexturesImageUnits = 4;
+            engine.getCaps().textureLOD = true;
+            const environment = new RenderTargetTexture("environment", 16, scene);
+            vi.spyOn(environment, "isReadyOrNotBlocking").mockReturnValue(true);
+            scene.environmentTexture = environment;
+            const material = new OpenPBRMaterial("coat tint budget", scene);
+            const tint = new Texture(null, scene);
+            material._gltfDiffuseTransmissionSurfaceToCoat = true;
+            material._gltfDiffuseTransmissionColorTexture = tint;
+            material.subsurfaceColorTexture = tint;
+            material.subsurfaceWeight = 1;
+            material.geometryThinWalled = 1;
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = material;
+            const light = new SpotLight("IES spotlight", Vector3.Zero(), new Vector3(0, -1, 0), Math.PI / 4, 2, scene);
+            light.iesProfileTexture = new Texture(null, scene);
+            const subMesh = mesh.subMeshes[0];
+            material.isReadyForSubMesh(mesh, subMesh);
+            const defines = subMesh.materialDefines as OpenPBRMaterialDefines;
+            expect(defines.LIGHTCOUNT).toBe(1);
+            expect(defines.IESLIGHTTEXTURE0).toBe(true);
+            expect(material._getMaterialSamplerCountForLightBudget(defines)).toBe(1);
+
+            material.geometryThinWalled = 0;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, subMesh);
+            expect(material._getMaterialSamplerCountForLightBudget(defines)).toBe(2);
+            expect(defines.LIGHTCOUNT).toBe(0);
+
+            material._gltfDiffuseTransmissionSurfaceToCoat = false;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, subMesh);
+            expect(material._getMaterialSamplerCountForLightBudget(defines)).toBe(1);
+            expect(defines.LIGHTCOUNT).toBe(1);
+
+            material._gltfDiffuseTransmissionSurfaceToCoat = true;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, subMesh);
+            expect(material._getMaterialSamplerCountForLightBudget(defines)).toBe(2);
+            expect(defines.LIGHTCOUNT).toBe(0);
+
+            material.subsurfaceWeight = 0;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, subMesh);
+            expect(material._getMaterialSamplerCountForLightBudget(defines)).toBe(1);
+            expect(defines.LIGHTCOUNT).toBe(1);
+            expect(material._gltfDiffuseTransmissionColorTexture).toBe(tint);
+        } finally {
+            textureReadiness.mockRestore();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
     describe("SSS texture readiness blocking", () => {
         it("isReadyForSubMesh returns false when sssIrradianceTexture is assigned but not ready", () => {
             const material = new OpenPBRMaterial("mat", scene);
