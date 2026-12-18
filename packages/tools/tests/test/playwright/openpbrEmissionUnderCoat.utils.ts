@@ -38,6 +38,18 @@ interface ITextureInputs {
 }
 
 /**
+ * The material of a glTF quad, built in the test so that no asset is fetched.
+ */
+interface IGltfMaterial {
+    /** The base color factor. Volumetric transmission moves it into a coat, as a tint over the whole surface. */
+    baseColor: [number, number, number];
+    /** Whether the material has volumetric transmission, from KHR_materials_transmission and KHR_materials_volume. */
+    volumetricTransmission: boolean;
+    /** The KHR_materials_clearcoat factor, if the material has a clearcoat. */
+    clearcoat?: number;
+}
+
+/**
  * An emissive plane setup to render without any light.
  */
 interface IEmissionCase {
@@ -55,6 +67,8 @@ interface IEmissionCase {
     emissionColor?: [number, number, number];
     /** Textures for the emission and coat inputs, if any. */
     textures?: ITextureInputs;
+    /** A glTF to load and render instead of the plane, as JSON. The coat inputs above are then those of its clearcoat. */
+    gltf?: string;
 }
 
 /**
@@ -63,8 +77,67 @@ interface IEmissionCase {
 interface IEmissionCaseResult {
     /** The linear RGB read at the center. */
     color: number[];
-    /** The defines of the shader the case rendered with, for the texture defines. */
-    textureDefines: string[];
+    /** The defines of the shader the case rendered with, among the emission and coat texture defines and EMISSION_COAT. */
+    checkedDefines: string[];
+    /** The coat weight of the material the case rendered with. */
+    coatWeight: number;
+    /** The coat color of the material the case rendered with. */
+    coatColor: number[];
+}
+
+/**
+ * Builds a glTF of an 8x8 quad in the XY plane, facing +Z, with an emissive material.
+ * @param name names the material
+ * @param emission the emissive factor, as linear RGB
+ * @param material the rest of the material
+ * @returns the glTF as JSON, with its buffer embedded
+ */
+function createGltf(name: string, emission: [number, number, number], material: IGltfMaterial): string {
+    const positions = new Float32Array([-4, -4, 0, 4, -4, 0, 4, 4, 0, -4, 4, 0]);
+    const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);
+    const buffer = Buffer.concat([Buffer.from(positions.buffer), Buffer.from(normals.buffer), Buffer.from(indices.buffer)]);
+    const extensions: Record<string, object> = {};
+    if (material.volumetricTransmission) {
+        extensions.KHR_materials_transmission = { transmissionFactor: 1 };
+        // A finite attenuation distance makes the volume absorb, which is when the base color goes into the coat.
+        extensions.KHR_materials_volume = { thicknessFactor: 1, attenuationDistance: 1 };
+    }
+    if (material.clearcoat !== undefined) {
+        extensions.KHR_materials_clearcoat = { clearcoatFactor: material.clearcoat };
+    }
+    return JSON.stringify({
+        asset: { version: "2.0" },
+        extensionsUsed: Object.keys(extensions),
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ mesh: 0 }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }] }],
+        materials: [{ name, pbrMetallicRoughness: { baseColorFactor: [...material.baseColor, 1], metallicFactor: 0 }, emissiveFactor: emission, extensions }],
+        buffers: [{ byteLength: buffer.length, uri: "data:application/octet-stream;base64," + buffer.toString("base64") }],
+        bufferViews: [
+            { buffer: 0, byteOffset: 0, byteLength: positions.byteLength, target: 34962 },
+            { buffer: 0, byteOffset: positions.byteLength, byteLength: normals.byteLength, target: 34962 },
+            { buffer: 0, byteOffset: positions.byteLength + normals.byteLength, byteLength: indices.byteLength, target: 34963 },
+        ],
+        accessors: [
+            { bufferView: 0, componentType: 5126, count: 4, type: "VEC3", min: [-4, -4, 0], max: [4, 4, 0] },
+            { bufferView: 1, componentType: 5126, count: 4, type: "VEC3" },
+            { bufferView: 2, componentType: 5123, count: 6, type: "SCALAR" },
+        ],
+    });
+}
+
+/**
+ * Returns a case that loads an emissive glTF quad. Its expected emission is that under its clearcoat alone, which has
+ * glTF's IOR of 1.5 and no color.
+ * @param name names the case
+ * @param material the material of the quad
+ * @param viewAngleDegrees the angle in degrees between the quad's normal and the direction to the camera
+ * @returns the case
+ */
+function gltfCase(name: string, material: IGltfMaterial, viewAngleDegrees: number): IEmissionCase {
+    return { name, coatWeight: material.clearcoat ?? 0, coatColor: [1, 1, 1], viewAngleDegrees, gltf: createGltf(name, Emission, material) };
 }
 
 /**
@@ -103,10 +176,11 @@ async function renderEmissionCasesAsync(page: Page, cases: IEmissionCase[]): Pro
             camera.fov = 0.02;
             camera.setTarget(BABYLON.Vector3.Zero());
             const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 8 }, scene);
+            // Turns the glTF cases, whose quad faces the camera as loaded.
+            const pivot = new BABYLON.TransformNode("pivot", scene);
 
             const target = new BABYLON.RenderTargetTexture("target", size, scene);
             target.activeCamera = camera;
-            target.renderList = [plane];
 
             // Creates a 1x1 texture of the given 8-bit RGB values, sampled as linear data rather than sRGB.
             const createTexelTexture = (rgb: number[]) => {
@@ -123,10 +197,72 @@ async function renderEmissionCasesAsync(page: Page, cases: IEmissionCase[]): Pro
                 return texture;
             };
 
+            // Renders the mesh alone and reads the center pixel and what the material rendered with.
+            const renderMeshAsync = async (name: string, mesh: InstanceType<typeof BABYLON.AbstractMesh>, material: InstanceType<typeof BABYLON.OpenPBRMaterial>) => {
+                target.renderList = [mesh];
+                // Each render is a new frame, so the material prepares its defines again.
+                scene.incrementRenderId();
+                const deadline = performance.now() + readyTimeoutMs;
+                while (!target.isReadyForRendering()) {
+                    if (performance.now() > deadline) {
+                        throw new Error(`The "${name}" case did not become ready within ${readyTimeoutMs} ms`);
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 16));
+                }
+                target.render();
+                const pixel = new Uint8Array(4);
+                const read = await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1);
+                if (!read) {
+                    throw new Error(`The "${name}" case could not be read back`);
+                }
+                // Read the effect the target's render pass drew with, to check which inputs it used.
+                const effect = mesh.subMeshes[0]._getDrawWrapper(target.renderPassId)?.effect;
+                if (!effect) {
+                    throw new Error(`The "${name}" case has no effect for the render target's pass ${target.renderPassId}`);
+                }
+                const checkedDefines = effect.defines
+                    .split("\n")
+                    .map((line) => line.trim())
+                    .filter((line) => /^#define (EMISSION_COLOR|COAT_COLOR|COAT_WEIGHT)(_GAMMA)?$|^#define EMISSION_COAT$/.test(line));
+                return {
+                    color: Array.from(pixel.subarray(0, 3), (value) => value / 255),
+                    checkedDefines,
+                    coatWeight: material.coatWeight,
+                    coatColor: material.coatColor.asArray(),
+                };
+            };
+
             const results = [];
             for (const emissionCase of cases) {
+                const viewAngle = (emissionCase.viewAngleDegrees * Math.PI) / 180;
+                if (emissionCase.gltf) {
+                    // The loader finishes the materials (OpenPBRMaterialLoadingAdapter.finalizeAsync) after the load
+                    // resolves, by the time it completes.
+                    let completed: Promise<void> | undefined;
+                    BABYLON.SceneLoader.OnPluginActivatedObservable.addOnce((plugin) => {
+                        completed = (plugin as unknown as { whenCompleteAsync(): Promise<void> }).whenCompleteAsync();
+                    });
+                    const options = { pluginExtension: ".gltf", pluginOptions: { gltf: { useOpenPBR: true } } } as Parameters<typeof BABYLON.LoadAssetContainerAsync>[2];
+                    const container = await BABYLON.LoadAssetContainerAsync("data:" + emissionCase.gltf, scene, options);
+                    if (!completed) {
+                        throw new Error(`The "${emissionCase.name}" case did not activate a loader`);
+                    }
+                    await completed;
+                    container.addAllToScene();
+                    container.meshes[0].parent = pivot;
+                    pivot.rotation.y = viewAngle;
+                    const mesh = container.meshes.find((candidate) => candidate.getTotalVertices() > 0);
+                    if (!mesh || mesh.material?.getClassName() !== "OpenPBRMaterial") {
+                        throw new Error(`The "${emissionCase.name}" case did not load a quad with an OpenPBR material`);
+                    }
+                    (mesh.material as InstanceType<typeof BABYLON.OpenPBRMaterial>).allowShaderHotSwapping = false;
+                    const result = await renderMeshAsync(emissionCase.name, mesh, mesh.material as InstanceType<typeof BABYLON.OpenPBRMaterial>);
+                    container.dispose();
+                    results.push(result);
+                    continue;
+                }
                 // Face the plane toward the camera, then turn it away by the case's view angle.
-                plane.rotation.y = Math.PI + (emissionCase.viewAngleDegrees * Math.PI) / 180;
+                plane.rotation.y = Math.PI + viewAngle;
                 const material = new BABYLON.OpenPBRMaterial(emissionCase.name, scene);
                 // Render with the shader the current inputs require, not the previous one while it compiles.
                 material.allowShaderHotSwapping = false;
@@ -144,32 +280,8 @@ async function renderEmissionCasesAsync(page: Page, cases: IEmissionCase[]): Pro
                     material.coatWeightTexture = createTexelTexture([textures.coatWeight, 0, 0]);
                 }
                 plane.material = material;
-                // Each render is a new frame, so the material prepares its defines again.
-                scene.incrementRenderId();
-                const deadline = performance.now() + readyTimeoutMs;
-                while (!target.isReadyForRendering()) {
-                    if (performance.now() > deadline) {
-                        throw new Error(`The "${emissionCase.name}" case did not become ready within ${readyTimeoutMs} ms`);
-                    }
-                    await new Promise((resolve) => setTimeout(resolve, 16));
-                }
-                target.render();
-                const pixel = new Uint8Array(4);
-                const read = await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1);
-                if (!read) {
-                    throw new Error(`The "${emissionCase.name}" case could not be read back`);
-                }
-                // Read the effect the target's render pass drew with, to check which texture inputs it sampled.
-                const effect = plane.subMeshes[0]._getDrawWrapper(target.renderPassId)?.effect;
-                if (!effect) {
-                    throw new Error(`The "${emissionCase.name}" case has no effect for the render target's pass ${target.renderPassId}`);
-                }
-                const textureDefines = effect.defines
-                    .split("\n")
-                    .map((line) => line.trim())
-                    .filter((line) => /^#define (EMISSION_COLOR|COAT_COLOR|COAT_WEIGHT)(_GAMMA)?$/.test(line));
+                results.push(await renderMeshAsync(emissionCase.name, plane, material));
                 material.dispose(false, true);
-                results.push({ color: Array.from(pixel.subarray(0, 3), (value) => value / 255), textureDefines });
             }
             return results;
         },
@@ -268,7 +380,40 @@ export function evaluateOpenPBREmissionUnderCoatTests(engineName: "webgl2" | "we
         ]);
         // The shader sampled all three textures, as linear data.
         for (const result of results) {
-            expect(result.textureDefines.sort()).toEqual(["#define COAT_COLOR", "#define COAT_WEIGHT", "#define EMISSION_COLOR"]);
+            expect(result.checkedDefines.sort()).toEqual(["#define COAT_COLOR", "#define COAT_WEIGHT", "#define EMISSION_COLOR"]);
+        }
+    });
+
+    test(`OpenPBR emission of a glTF with volumetric transmission lies under its clearcoat only (${engineName})`, async ({ page }) => {
+        await prepareEmissionPageAsync(page, engineName);
+        // For volumetric transmission the loader moves the base color into a coat over the whole surface, with weight 1. A
+        // black base color makes that coat black, so the emission would vanish under it, and so would the transmitted
+        // background, which leaves the emission alone in the image.
+        const black: [number, number, number] = [0, 0, 0];
+        const cases = [
+            // Without transmission the base color stays the base color, and the clearcoat is the coat.
+            gltfCase("glTF, no clearcoat", { baseColor: black, volumetricTransmission: false }, 0),
+            gltfCase("glTF, clearcoat", { baseColor: black, volumetricTransmission: false, clearcoat: 1 }, 0),
+            // With volumetric transmission the emission is left as it is without a clearcoat...
+            gltfCase("glTF volume, no clearcoat, head-on", { baseColor: black, volumetricTransmission: true }, 0),
+            gltfCase("glTF volume, no clearcoat, 75 degrees", { baseColor: black, volumetricTransmission: true }, 75),
+            // ...and lies under the clearcoat, untinted, with one.
+            gltfCase("glTF volume, clearcoat, head-on", { baseColor: black, volumetricTransmission: true, clearcoat: 1 }, 0),
+            gltfCase("glTF volume, clearcoat, 75 degrees", { baseColor: black, volumetricTransmission: true, clearcoat: 1 }, 75),
+            gltfCase("glTF volume, half clearcoat, 75 degrees", { baseColor: black, volumetricTransmission: true, clearcoat: 0.5 }, 75),
+        ];
+        const results = await checkEmissionCasesAsync(page, cases);
+        for (let index = 0; index < cases.length; index++) {
+            if (index < 2) {
+                // Without transmission the coat is the clearcoat, and the emission lies under it.
+                expect(results[index].coatWeight, cases[index].name).toBe(cases[index].coatWeight);
+                expect(results[index].checkedDefines, cases[index].name).not.toContain("#define EMISSION_COAT");
+            } else {
+                // With volumetric transmission the loader made the black coat, and the emission has a coat of its own.
+                expect(results[index].coatWeight, cases[index].name).toBe(1);
+                expect(results[index].coatColor, cases[index].name).toEqual(black);
+                expect(results[index].checkedDefines, cases[index].name).toContain("#define EMISSION_COAT");
+            }
         }
     });
 }

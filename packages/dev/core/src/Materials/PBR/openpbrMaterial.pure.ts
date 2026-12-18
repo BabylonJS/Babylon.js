@@ -297,6 +297,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public FUZZ_ROUGHNESS_FROM_TEXTURE_ALPHA = false;
     public SUBSURFACE_WEIGHT_FROM_TEXTURE_ALPHA = false;
     public GEOMETRY_THICKNESS_FROM_GREEN_CHANNEL = false;
+    public EMISSION_COAT = false;
 
     public ENVIRONMENTBRDF = false;
     public ENVIRONMENTBRDF_RGBD = false;
@@ -1217,6 +1218,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     private _emissionColorTexture: Sampler = new Sampler("emission_color", "emissionColor", "EMISSION_COLOR");
 
+    // The coat the emission lies under when _setEmissionCoat gives it one of its own.
+    private _emissionCoatColor: Property<Color3> = new Property<Color3>("emission_coat_color", Color3.White(), "vEmissionCoat", 4, 0, "EMISSION_COAT");
+    private _emissionCoatWeight: Property<number> = new Property<number>("emission_coat_weight", 0.0, "vEmissionCoat", 4, 3, "EMISSION_COAT");
+    private _emissionCoatIor: Property<number> = new Property<number>("emission_coat_ior", 1.5, "vEmissionCoatIor", 1, 0, "EMISSION_COAT");
+
     /**
      * Defines the weight of the thin film layer on top of the base layer for iridescent effects.
      */
@@ -1853,6 +1859,25 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * @internal
      */
     public _useGeometryThicknessFromGreenChannel = false;
+
+    private _hasEmissionCoat = false;
+
+    /**
+     * Puts the emission under a coat of its own, rather than under this material's coat. The emission coat takes the
+     * coat's normal but its own weight, color and IOR. The glTF loader uses it when it turns the coat into a tint
+     * over the whole surface: glTF puts emission under its clearcoat, but not under that tint.
+     * @param weight the weight of the emission coat
+     * @param color the color of the emission coat
+     * @param ior the IOR of the emission coat
+     * @internal
+     */
+    public _setEmissionCoat(weight: number, color: Color3, ior: number): void {
+        this._emissionCoatWeight.value = weight;
+        this._emissionCoatColor.value = color.clone();
+        this._emissionCoatIor.value = ior;
+        this._hasEmissionCoat = true;
+        this._markAllSubMeshesAsTexturesDirty();
+    }
 
     /**
      * Defines the  falloff type used in this material.
@@ -3600,6 +3625,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         if (defines._areTexturesDirty) {
             defines.TEXTURE_REPETITION_MODE = engine.version > 1 || engine.isWebGPU ? this.textureRepetitionMode : 0;
+            defines.EMISSION_COAT = this._hasEmissionCoat;
         }
 
         if (defines._areImageProcessingDirty && this._imageProcessingConfiguration) {
