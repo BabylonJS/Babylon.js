@@ -7130,6 +7130,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         this.detachControl();
+        this._inputManager._clearSimulatedPresses();
 
         // Detach cameras
         const canvas = this._engine.getInputElement?.();

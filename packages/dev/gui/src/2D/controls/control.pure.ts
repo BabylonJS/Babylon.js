@@ -1259,6 +1259,7 @@ export class Control implements IAnimatable, IFocusableControl {
                 if (control === this.host._lastControlOver[pointer]) {
                     control._onPointerOut(control, null, true);
                     delete control.host._lastControlOver[pointer];
+                    delete control.host._lastControlOverGeneration[pointer];
                 }
             }
             if ((control as Container).children !== undefined) {
@@ -2441,6 +2442,11 @@ export class Control implements IAnimatable, IFocusableControl {
 
         delete this._downPointerIds[pointerId];
 
+        // Before the observers run: a press one of them starts for this pointer is a new one, and keeps its capture
+        if (pi && this.uniqueId !== this._host.rootContainer.uniqueId) {
+            this._host._capturedPointerIds.delete((pi.event as IPointerEvent).pointerId);
+        }
+
         let canNotifyClick: boolean = notifyClick;
         if (notifyClick && (this._enterCount > 0 || this._enterCount === -1)) {
             if (!this._host.usePointerTapForClickEvent) {
@@ -2451,10 +2457,6 @@ export class Control implements IAnimatable, IFocusableControl {
 
         if (canNotify && this.parent != null && !this.isPointerBlocker) {
             this.parent._onPointerUp(target, coordinates, pointerId, buttonIndex, canNotifyClick, pi);
-        }
-
-        if (pi && this.uniqueId !== this._host.rootContainer.uniqueId) {
-            this._host._capturedPointerIds.delete((pi.event as IPointerEvent).pointerId);
         }
 
         if (this._host.usePointerTapForClickEvent && this.isPointerBlocker) {
@@ -2484,14 +2486,19 @@ export class Control implements IAnimatable, IFocusableControl {
     }
 
     /**
+     * Releases the control without the pointer being over it.
+     * @param pointerId the pointer to release, or null for every pointer that holds the control
+     * @param notifyClick whether the release can be a click
+     * @param pi the pointer info of the pointer up that ends the press, if any: the pointer up notifications carry it, so
+     * that observers can tell, for example, a canceled press
      * @internal
      */
-    public _forcePointerUp(pointerId: Nullable<number> = null) {
+    public _forcePointerUp(pointerId: Nullable<number> = null, notifyClick = true, pi: Nullable<PointerInfoBase> = null) {
         if (pointerId !== null) {
-            this._onPointerUp(this, Vector2.Zero(), pointerId, 0, true);
+            this._onPointerUp(this, Vector2.Zero(), pointerId, 0, notifyClick, pi);
         } else {
             for (const key in this._downPointerIds) {
-                this._onPointerUp(this, Vector2.Zero(), +key, 0, true);
+                this._onPointerUp(this, Vector2.Zero(), +key, 0, notifyClick, pi);
             }
         }
     }
@@ -2543,6 +2550,7 @@ export class Control implements IAnimatable, IFocusableControl {
             }
 
             this._host._lastControlOver[pointerId] = this;
+            this._host._recordControlOverGeneration(pointerId);
             return true;
         } else if (type === PointerEventTypes.POINTERDOWN) {
             this._onPointerDown(this, this._dummyVector2, pointerId, buttonIndex, pi);
@@ -2550,10 +2558,13 @@ export class Control implements IAnimatable, IFocusableControl {
             this._host._lastPickedControl = this;
             return true;
         } else if (type === PointerEventTypes.POINTERUP) {
+            // The pointer up of a canceled press (e.g. an XR session that ends with the trigger held) releases the control
+            // it holds, but is not a click, and no tap follows it.
+            const canceled = !!pi && !!(pi.event as IPointerEvent)._pressCanceled;
             if (this._host._lastControlDown[pointerId]) {
-                this._host._lastControlDown[pointerId]._onPointerUp(this, this._dummyVector2, pointerId, buttonIndex, true, pi);
+                this._host._lastControlDown[pointerId]._onPointerUp(this, this._dummyVector2, pointerId, buttonIndex, !canceled, pi);
             }
-            if (!this._host.usePointerTapForClickEvent) {
+            if (!this._host.usePointerTapForClickEvent || canceled) {
                 delete this._host._lastControlDown[pointerId];
             }
             return true;
