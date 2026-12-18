@@ -73,6 +73,12 @@ export class FrameGraphClearTextureTask extends FrameGraphTaskMultiRenderTarget 
         return "FrameGraphClearTextureTask";
     }
 
+    /**
+     * Records the clear texture task into the frame graph.
+     * @param skipCreationOfDisabledPasses defines whether disabled passes should be skipped
+     * @param additionalExecute defines an optional callback executed by the pass
+     * @returns the recorded render pass
+     */
     public record(skipCreationOfDisabledPasses = false, additionalExecute?: (context: FrameGraphRenderContext) => void): FrameGraphRenderPass {
         if (this.targetTexture === undefined && this.depthTexture === undefined) {
             throw new Error(`FrameGraphClearTextureTask ${this.name}: targetTexture and depthTexture can't both be undefined.`);
