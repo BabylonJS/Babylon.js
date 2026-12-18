@@ -85,6 +85,7 @@
         "ShadersWGSL/ShadersInclude/openpbrDielectricReflectance.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrDirectLighting.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrDirectLightingInit.ts": ["shader-store-write"],
+        "ShadersWGSL/ShadersInclude/openpbrDirectLightingShadow.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrEnvironmentLighting.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrFragmentSamplersDeclaration.ts": ["bare-import", "shader-store-write"],
         "ShadersWGSL/ShadersInclude/openpbrFuzzLayerData.ts": ["shader-store-write"],
