@@ -10,6 +10,7 @@ import { Tags } from "../Misc/tags";
 import { type Coroutine, runCoroutineSync, runCoroutineAsync, createYieldingScheduler } from "../Misc/coroutine";
 import { type Nullable, type FloatArray, type IndicesArray, type DeepImmutable } from "../types";
 import { Camera } from "../Cameras/camera.pure";
+import { GetEyeIndex } from "../Cameras/cameraEyes.functions";
 import { type Scene, ScenePerformancePriority } from "../scene.pure";
 import { type Vector4, Quaternion, Matrix, Vector3, Vector2 } from "../Maths/math.vector.pure";
 import { type Color4, Color3 } from "../Maths/math.color.pure";
@@ -94,7 +95,7 @@ let _NextPackedInstancesEpoch = 0;
  **/
 class _InstanceDataStorageRenderPass {
     /** @internal */
-    public visibleInstances: Nullable<IInstanceDataStorageRenderPassVisibleInstances>;
+    public visibleInstances: Nullable<IInstanceDataStorageRenderPassVisibleInstances> = null;
     /** @internal */
     public batchCache = new _InstancesBatch(this);
     /** @internal */
@@ -102,21 +103,23 @@ class _InstanceDataStorageRenderPass {
     /** @internal */
     public instancesBufferSize = 32 * 16 * 4; // let's start with a maximum of 32 instances
     /** @internal */
-    public instancesBuffer: Nullable<Buffer>;
+    public instancesBuffer: Nullable<Buffer> = null;
     /** @internal */
-    public instancesPreviousBuffer: Nullable<Buffer>;
+    public instancesPreviousBuffer: Nullable<Buffer> = null;
     /** @internal */
     public _instancesBufferCapacity = 0;
     /** @internal */
     public _instancesPreviousBufferCapacity = 0;
     /** @internal */
-    public instancesData: Float32Array;
+    public instancesData: Float32Array = undefined!;
     /** @internal */
-    public instancesPreviousData: Float32Array;
+    public instancesPreviousData: Float32Array = undefined!;
     /** @internal */
-    public previousBatch: Nullable<_InstancesBatch>;
+    public previousBatch: Nullable<_InstancesBatch> = null;
     /** @internal */
-    public previousRenderId: number;
+    public previousRenderId: number = undefined!;
+    /** @internal the frame the automatic previous matrices of a manual update were given for */
+    public previousMatricesFrameId = -1;
     /** @internal */
     public _batchRevision = 0;
     /** @internal */
@@ -178,25 +181,27 @@ class _InstanceDataStorage {
     /** @internal */
     public renderPasses: { [id: number]: _InstanceDataStorageRenderPass } = {};
     /** @internal */
-    public dataStorageRenderPass: _InstanceDataStorageRenderPass; // used over renderPasses when useMonoDataStorageRenderPass is true
+    public dataStorageRenderPass: _InstanceDataStorageRenderPass = undefined!; // used over renderPasses when useMonoDataStorageRenderPass is true
     /** @internal */
-    public useMonoDataStorageRenderPass: boolean;
+    public useMonoDataStorageRenderPass: boolean = false;
     /** @internal */
-    public overridenInstanceCount: number;
+    public overridenInstanceCount: number = undefined!;
     /** @internal */
-    public isFrozen: boolean;
+    public isFrozen: boolean = false;
     /** @internal */
-    public forceMatrixUpdates: boolean;
+    public forceMatrixUpdates: boolean = false;
     /** @internal */
-    public hardwareInstancedRendering: boolean;
+    public hardwareInstancedRendering: boolean = false;
     /** @internal */
-    public manualUpdate: boolean;
+    public manualUpdate: boolean = false;
     /** @internal */
-    public previousManualUpdate: boolean;
+    public previousManualUpdate: boolean = false;
     /** @internal */
-    public masterMeshPreviousWorldMatrix: Nullable<Matrix>;
+    public masterMeshPreviousWorldMatrix: Nullable<Matrix> = null;
     /** @internal */
-    public engine: AbstractEngine;
+    public masterMeshPreviousWorldMatricesOfEyes: Nullable<Matrix[]> = null;
+    /** @internal */
+    public engine: AbstractEngine = undefined!;
     /** @internal */
     public _trackedAlternateInstances: Nullable<Set<InstancedMesh>> = null;
     /** @internal */
@@ -238,15 +243,113 @@ class _ThinInstanceDataStorage {
     /** @internal */
     public matrixData: Nullable<Float32Array> = null;
     /** @internal */
-    public previousMatrixData: Nullable<Float32Array>;
+    public previousMatrixData: Nullable<Float32Array> = null;
     /** @internal */
     public boundingVectors: Array<Vector3> = [];
     /** @internal */
     public worldMatrices: Nullable<Matrix[]> = null;
     /** @internal */
-    public masterMeshPreviousWorldMatrix: Nullable<Matrix>;
+    public masterMeshPreviousWorldMatrix: Nullable<Matrix> = null;
+    /** @internal the version of the matrices, increased each time they are given to the matrix buffer */
+    public matrixDataVersion = 0;
+    /** @internal the automatic previous matrices: the matrices drawn in the last frame, and their version */
+    public previousMatrixSnapshot: Nullable<Float32Array> = null;
+    /** @internal */
+    public previousMatrixSnapshotVersion = -1;
+    /** @internal the version of the matrices the previous matrix buffer holds (-1: not known) */
+    public previousMatrixBufferVersion = -1;
+    /** @internal how many leading matrices in the previous matrix buffer hold previousMatrixBufferVersion */
+    public previousMatrixBufferUploadedCount = 0;
+    /** @internal the frame the previous matrix buffer was given its matrices for, and that buffer */
+    public previousMatrixFrameId = -1;
+    /** @internal */
+    public previousMatrixHistoryBuffer: Nullable<Buffer> = null;
     /** @internal */
     public userBuffersStorage: any = undefined;
+
+    /** @internal resets automatic previous-matrix snapshot and upload bookkeeping */
+    public resetPreviousMatrixHistory(): void {
+        this.previousMatrixSnapshot = null;
+        this.previousMatrixSnapshotVersion = -1;
+        this.previousMatrixBufferVersion = -1;
+        this.previousMatrixBufferUploadedCount = 0;
+        this.previousMatrixFrameId = -1;
+        this.previousMatrixHistoryBuffer = null;
+    }
+}
+
+// Gives the previous matrix buffer of thin instances the matrices drawn in the previous frame (automatic previous matrices). The first draw of
+// a frame does it, in whatever view, before drawing: all the views of the frame (the eyes of a rig, not all of which may draw the mesh) read
+// the same previous frame, and nothing is written between two draws of a frame. The matrices drawn are kept for the next frame, copied only
+// when they changed, and uploaded only when the buffer does not hold them: a steady frame copies and uploads nothing, and allocates nothing
+function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, frameId: number): void {
+    const buffer = storage.previousMatrixBuffer!;
+    const matrixData = storage.matrixData!;
+    const instancesCount = Math.min(storage.instancesCount, Math.floor(matrixData.length / 16));
+    let snapshot = storage.previousMatrixSnapshot;
+    if (storage.previousMatrixHistoryBuffer !== buffer) {
+        // a new buffer, created with the matrices of its time: it gets the matrices of the previous frame, or the current ones when no frame
+        // was drawn yet
+        storage.previousMatrixHistoryBuffer = buffer;
+        storage.previousMatrixFrameId = frameId;
+        if (snapshot) {
+            const snapshotCount = Math.min(instancesCount, Math.floor(snapshot.length / 16));
+            if (snapshotCount > 0) {
+                buffer.updateDirectly(snapshot, 0, snapshotCount);
+            }
+            if (instancesCount > snapshotCount) {
+                buffer.updateDirectly(matrixData.subarray(snapshotCount * 16, instancesCount * 16), snapshotCount * 16, instancesCount - snapshotCount);
+            }
+            storage.previousMatrixBufferVersion = storage.previousMatrixSnapshotVersion;
+            storage.previousMatrixBufferUploadedCount = snapshotCount;
+        } else {
+            if (instancesCount > 0) {
+                buffer.updateDirectly(matrixData, 0, instancesCount);
+            }
+            storage.previousMatrixBufferVersion = storage.matrixDataVersion;
+            storage.previousMatrixBufferUploadedCount = instancesCount;
+        }
+    } else if (storage.previousMatrixFrameId !== frameId) {
+        storage.previousMatrixFrameId = frameId;
+        if (snapshot) {
+            const snapshotCount = Math.min(instancesCount, Math.floor(snapshot.length / 16));
+            if (storage.previousMatrixBufferVersion !== storage.previousMatrixSnapshotVersion) {
+                if (snapshotCount > 0) {
+                    buffer.updateDirectly(snapshot, 0, snapshotCount);
+                }
+                if (instancesCount > snapshotCount) {
+                    buffer.updateDirectly(matrixData.subarray(snapshotCount * 16, instancesCount * 16), snapshotCount * 16, instancesCount - snapshotCount);
+                }
+                storage.previousMatrixBufferVersion = storage.previousMatrixSnapshotVersion;
+                storage.previousMatrixBufferUploadedCount = snapshotCount;
+            } else if (storage.previousMatrixBufferUploadedCount < snapshotCount) {
+                const uploaded = storage.previousMatrixBufferUploadedCount;
+                buffer.updateDirectly(snapshot.subarray(uploaded * 16, snapshotCount * 16), uploaded * 16, snapshotCount - uploaded);
+                storage.previousMatrixBufferUploadedCount = snapshotCount;
+            }
+        }
+    }
+    if (storage.previousMatrixSnapshotVersion !== storage.matrixDataVersion) {
+        if (!snapshot || snapshot.length !== matrixData.length) {
+            snapshot = storage.previousMatrixSnapshot = new Float32Array(matrixData.length);
+        }
+        snapshot.set(matrixData);
+        storage.previousMatrixSnapshotVersion = storage.matrixDataVersion;
+    }
+}
+
+// After a context loss, the buffers of thin instances whose matrices were given by parts (they do not keep their data) are created again by
+// their size only: gives them their matrices again, and the automatic previous matrices on the next draw (the matrices drawn in the last frame)
+function RestoreThinInstanceMatrices(storage: _ThinInstanceDataStorage): void {
+    const instancesCount = storage.instancesCount || undefined;
+    if (storage.matrixData) {
+        storage.matrixBuffer?.updateDirectly(storage.matrixData, 0, instancesCount);
+    }
+    if (storage.previousMatrixData) {
+        storage.previousMatrixBuffer?.updateDirectly(storage.previousMatrixData, 0, instancesCount);
+    }
+    storage.previousMatrixHistoryBuffer = null;
+    storage.previousMatrixBufferUploadedCount = 0;
 }
 
 /**
@@ -254,16 +357,16 @@ class _ThinInstanceDataStorage {
  **/
 class _InternalMeshDataInfo {
     // Events
-    public _onBeforeRenderObservable: Nullable<Observable<Mesh>>;
-    public _onBeforeBindObservable: Nullable<Observable<Mesh>>;
-    public _onAfterRenderObservable: Nullable<Observable<Mesh>>;
-    public _onBeforeDrawObservable: Nullable<Observable<Mesh>>;
+    public _onBeforeRenderObservable: Nullable<Observable<Mesh>> = null;
+    public _onBeforeBindObservable: Nullable<Observable<Mesh>> = null;
+    public _onAfterRenderObservable: Nullable<Observable<Mesh>> = null;
+    public _onBeforeDrawObservable: Nullable<Observable<Mesh>> = null;
     public _onBeforeDrawObserver: Nullable<Observer<Mesh>> = null;
-    public _onBetweenPassObservable: Nullable<Observable<SubMesh>>;
+    public _onBetweenPassObservable: Nullable<Observable<SubMesh>> = null;
 
     public _areNormalsFrozen: boolean = false; // Will be used by ribbons mainly
-    public _sourcePositions: Nullable<Float32Array>; // Will be used to save original positions when using software skinning
-    public _sourceNormals: Nullable<Float32Array>; // Will be used to save original normals when using software skinning
+    public _sourcePositions: Nullable<Float32Array> = null; // Will be used to save original positions when using software skinning
+    public _sourceNormals: Nullable<Float32Array> = null; // Will be used to save original normals when using software skinning
 
     // Will be used to save a source mesh reference, If any
     public _source: Nullable<Mesh> = null;
@@ -275,9 +378,9 @@ class _InternalMeshDataInfo {
     public _LODLevels = new Array<MeshLODLevel>();
     /** Alternative definition of LOD level, using screen coverage instead of distance */
     public _useLODScreenCoverage: boolean = false;
-    public _checkReadinessObserver: Nullable<Observer<Scene>>;
+    public _checkReadinessObserver: Nullable<Observer<Scene>> = null;
 
-    public _onMeshReadyObserverAdded: (observer: Observer<Mesh>) => void;
+    public _onMeshReadyObserverAdded: (observer: Observer<Mesh>) => void = undefined!;
 
     public _effectiveMaterial: Nullable<Material> = null;
 
@@ -285,9 +388,9 @@ class _InternalMeshDataInfo {
 
     public _overrideRenderingFillMode: Nullable<number> = null;
 
-    public _sideOrientation: number;
+    public _sideOrientation: number = undefined!;
 
-    public _effectiveSideOrientation: number;
+    public _effectiveSideOrientation: number = undefined!;
 }
 
 /**
@@ -603,51 +706,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         this._internalMeshDataInfo._forcedInstanceCount = count;
     }
 
-    private static readonly _OptionalClonePlaceholderProperties = /*#__PURE__*/ new Set<string>([
-        "occlusionRetryCount",
-        "occlusionType",
-        "occlusionQueryAlgorithmType",
-        "isOccluded",
-        "isOcclusionQueryInProgress",
-        "forceRenderingWhenOccluded",
-        "occlusionForRenderPassId",
-        "decalMap",
-        "showBoundingBox",
-        "renderOutline",
-        "renderOverlay",
-    ]);
-
-    private static _ShouldSkipOptionalClonePlaceholder(source: Mesh, destination: Mesh, prop: string): boolean {
-        if (!Mesh._OptionalClonePlaceholderProperties.has(prop)) {
-            return false;
-        }
-        if (Object.prototype.hasOwnProperty.call(destination, prop)) {
-            return false;
-        }
-        let destIsStub = false;
-        let proto: object | null = Object.getPrototypeOf(destination);
-        while (proto) {
-            const desc = Object.getOwnPropertyDescriptor(proto, prop);
-            if (desc) {
-                destIsStub = Boolean(desc.set && !_IsSideEffectImplemented(desc.set));
-                break;
-            }
-            proto = Object.getPrototypeOf(proto);
-        }
-        if (!destIsStub) {
-            return false;
-        }
-        let sourceObj: object | null = source;
-        while (sourceObj) {
-            const desc = Object.getOwnPropertyDescriptor(sourceObj, prop);
-            if (desc) {
-                return Boolean(desc.get && !_IsSideEffectImplemented(desc.get));
-            }
-            sourceObj = Object.getPrototypeOf(sourceObj);
-        }
-        return false;
-    }
-
     /**
      * true to use the edge renderer for all instances of this mesh
      */
@@ -924,7 +982,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // resolve to unregistered stub descriptors (without invoking any getters), so cloning does not
         // invoke stub setters that add shadowing own properties while still copying properties whose
         // real accessors were already installed or registered during an earlier getter in the copy.
-        DeepCopier._DeepCopy(source, this, doNotCopyList, ["_poseMatrix"], false, (prop) => Mesh._ShouldSkipOptionalClonePlaceholder(source, this, prop));
+        DeepCopier._DeepCopy(source, this, doNotCopyList, ["_poseMatrix"], false, (prop) => AbstractMesh._ShouldSkipOptionalClonePlaceholder(source, this, prop));
 
         // Source mesh
         this._internalMeshDataInfo._source = source;
@@ -2593,6 +2651,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this._havePackedInstanceInputsChanged(instanceStorage, renderSelf, visibleInstances, visibleInstanceCount, needsTransparentSort, floatingOriginOffset);
 
         const shouldPack = !this._instanceDataStorage.manualUpdate && (!instanceDataStorage.isFrozen || needUpdateBuffer || packedInputsChanged);
+        // the eye of a rig being rendered: the eyes after the first keep the previous world matrices of their own (see GetEyeIndex)
+        const previousWorldEye = trackPreviousMatrices ? GetEyeIndex(this._scene.activeCamera) : 0;
         let submittedInstances = visibleInstances;
         let stagedWorldData: Nullable<Float64Array> = null;
         let ownsSampledScratch = false;
@@ -2631,7 +2691,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 if (renderSelf) {
                     const worldM = world.asArray();
                     if (trackPreviousMatrices) {
-                        const prevMasterWorld = instanceDataStorage.masterMeshPreviousWorldMatrix ?? world;
+                        const prevMasterWorld =
+                            previousWorldEye > 0
+                                ? (instanceDataStorage.masterMeshPreviousWorldMatricesOfEyes?.[previousWorldEye - 1] ?? world)
+                                : (instanceDataStorage.masterMeshPreviousWorldMatrix ?? world);
                         prevMasterWorld.copyToArray(instanceStorage.instancesPreviousData, offset);
                         for (let k = 0; k < 16; k++) {
                             stagedWorldData![offset + k] = worldM[k];
@@ -2761,7 +2824,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
                                 const matrixM = matrix.asArray();
                                 if (trackPreviousMatrices) {
-                                    const prevMatrix = instance._previousWorldMatrix ?? matrix;
+                                    const prevMatrix =
+                                        previousWorldEye > 0
+                                            ? (instance._previousWorldMatricesOfEyes?.[previousWorldEye - 1] ?? matrix)
+                                            : (instance._previousWorldMatrix ?? matrix);
                                     prevMatrix.copyToArray(instanceStorage.instancesPreviousData, offset);
                                     for (let k = 0; k < 16; k++) {
                                         stagedWorldData![offset + k] = matrixM[k];
@@ -2884,7 +2950,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (instancesCount === 0) {
                 return;
             }
-
             instancesBuffer = instanceStorage.instancesBuffer;
             instancesPreviousBuffer = instanceStorage.instancesPreviousBuffer;
             const latestMainGpuBuffer = instancesBuffer?.getBuffer();
@@ -2964,6 +3029,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     instancesBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
                     if (trackPreviousMatrices && (!this._instanceDataStorage.manualUpdate || this._instanceDataStorage.previousManualUpdate)) {
                         instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
+                    } else if (trackPreviousMatrices && instanceStorage.previousMatricesFrameId !== this._scene._getPreviousWorldMatricesFrameId()) {
+                        // manual update: the first draw of a frame gives the previous matrices the matrices of the previous frame (kept below)
+                        instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
                     }
                 }
             }
@@ -3021,20 +3089,40 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
                 if (trackPreviousMatrices && stagedWorldData) {
                     if (renderSelf) {
-                        if (!instanceDataStorage.masterMeshPreviousWorldMatrix) {
-                            instanceDataStorage.masterMeshPreviousWorldMatrix = Matrix.FromArray(stagedWorldData, 0);
+                        if (previousWorldEye > 0) {
+                            const eyeMatrices = (instanceDataStorage.masterMeshPreviousWorldMatricesOfEyes ??= []);
+                            const slot = previousWorldEye - 1;
+                            if (!eyeMatrices[slot]) {
+                                eyeMatrices[slot] = Matrix.FromArray(stagedWorldData, 0);
+                            } else {
+                                Matrix.FromArrayToRef(stagedWorldData, 0, eyeMatrices[slot]);
+                            }
                         } else {
-                            Matrix.FromArrayToRef(stagedWorldData, 0, instanceDataStorage.masterMeshPreviousWorldMatrix);
+                            if (!instanceDataStorage.masterMeshPreviousWorldMatrix) {
+                                instanceDataStorage.masterMeshPreviousWorldMatrix = Matrix.FromArray(stagedWorldData, 0);
+                            } else {
+                                Matrix.FromArrayToRef(stagedWorldData, 0, instanceDataStorage.masterMeshPreviousWorldMatrix);
+                            }
                         }
                     }
                     if (stagedPackedCount > 0 && submittedInstances) {
                         for (let i = 0; i < stagedPackedCount; i++) {
                             const inst = submittedInstances[i];
                             const slotOffset = stagedBaseOffset + i * 16;
-                            if (!inst._previousWorldMatrix) {
-                                inst._previousWorldMatrix = Matrix.FromArray(stagedWorldData, slotOffset);
+                            if (previousWorldEye > 0) {
+                                const eyeMatrices = (inst._previousWorldMatricesOfEyes ??= []);
+                                const slot = previousWorldEye - 1;
+                                if (!eyeMatrices[slot]) {
+                                    eyeMatrices[slot] = Matrix.FromArray(stagedWorldData, slotOffset);
+                                } else {
+                                    Matrix.FromArrayToRef(stagedWorldData, slotOffset, eyeMatrices[slot]);
+                                }
                             } else {
-                                Matrix.FromArrayToRef(stagedWorldData, slotOffset, inst._previousWorldMatrix);
+                                if (!inst._previousWorldMatrix) {
+                                    inst._previousWorldMatrix = Matrix.FromArray(stagedWorldData, slotOffset);
+                                } else {
+                                    Matrix.FromArrayToRef(stagedWorldData, slotOffset, inst._previousWorldMatrix);
+                                }
                             }
                         }
                     }
@@ -3056,15 +3144,17 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             // Write current matrices as previous matrices in case of manual update
             // Default behaviour when previous matrices are not specified explicitly
             // Will break if instances number/order changes
+            // Kept in place once per frame, for the first draw of the next frame: the eyes of a rig rendering one after the other all read the
+            // matrices of the previous frame
             if (
                 trackPreviousMatrices &&
-                !shouldCreateBuffers &&
-                instancesPreviousBuffer &&
                 this._instanceDataStorage.manualUpdate &&
                 (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates || packedInputsChanged) &&
-                !this._instanceDataStorage.previousManualUpdate
+                !this._instanceDataStorage.previousManualUpdate &&
+                instanceStorage.previousMatricesFrameId !== this._scene._getPreviousWorldMatricesFrameId()
             ) {
-                instancesPreviousBuffer.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
+                instanceStorage.previousMatricesFrameId = this._scene._getPreviousWorldMatricesFrameId();
+                instanceStorage.instancesPreviousData.set(instanceStorage.instancesData);
             }
         } finally {
             if (stableSubmitted) {
@@ -3121,19 +3211,21 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         if (engine._currentDrawContext) {
             engine._currentDrawContext.useInstancing = true;
         }
-        this._bind(subMesh, effect, fillMode);
-        this._draw(subMesh, fillMode, instancesCount);
 
         // Write current matrices as previous matrices
         // Default behaviour when previous matrices are not specified explicitly
         // Will break if instances number/order changes
+        // Written once per frame, before its first draw: the eyes of a rig rendering one after the other all read the matrices of the previous
+        // frame, whichever of them draw the mesh
         if (this._scene.needsPreviousWorldMatrices && !this._thinInstanceDataStorage.previousMatrixData && this._thinInstanceDataStorage.matrixData) {
             if (!this._thinInstanceDataStorage.previousMatrixBuffer) {
                 this._thinInstanceDataStorage.previousMatrixBuffer = this._thinInstanceCreateMatrixBuffer("previousWorld", this._thinInstanceDataStorage.matrixData, false);
-            } else {
-                this._thinInstanceDataStorage.previousMatrixBuffer.updateDirectly(this._thinInstanceDataStorage.matrixData, 0, instancesCount);
             }
+            AdvanceThinInstancePreviousMatrices(this._thinInstanceDataStorage, this._scene._getPreviousWorldMatricesFrameId());
         }
+
+        this._bind(subMesh, effect, fillMode);
+        this._draw(subMesh, fillMode, instancesCount);
 
         engine.unbindInstanceAttributes();
     }
@@ -3449,6 +3541,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 this._userInstancedBuffersStorage.vertexArrayObjects = {};
             }
         }
+        RestoreThinInstanceMatrices(this._thinInstanceDataStorage);
         this._internalMeshDataInfo._effectiveMaterial = null;
         super._rebuild(dispose);
     }

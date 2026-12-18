@@ -375,11 +375,12 @@
             #else
                 var iblRefractionCoords: vec3f = refractedViewVector;
             #endif
+            // The refraction samples the reflection texture, so a local cubemap uses the reflection's box, in world space as the reflection does.
+            #ifdef REFRACTED_ENVIRONMENT_LOCAL_CUBE
+                iblRefractionCoords = parallaxCorrectNormal(fragmentInputs.vPositionW, iblRefractionCoords, uniforms.vReflectionSize, uniforms.vReflectionPosition);
+            #endif
             #ifdef REFRACTED_ENVIRONMENT_OPPOSITEZ
                 iblRefractionCoords.z *= -1.0f;
-            #endif
-            #ifdef REFRACTED_ENVIRONMENT_LOCAL_CUBE
-                iblRefractionCoords = parallaxCorrectNormal(fragmentInputs.vPositionW, refractedViewVector, uniforms.refractionSize, uniforms.refractionPosition);
             #endif
 
             iblRefractionCoords = (uniforms.reflectionMatrix * vec4f(iblRefractionCoords, 0.0f)).xyz;

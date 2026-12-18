@@ -3,6 +3,7 @@
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
 import { Mesh } from "../Meshes/mesh.pure";
+import { AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { type _InstancesBatch } from "../Meshes/mesh";
 import { Scene } from "../scene.pure";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
@@ -335,7 +336,7 @@ export class OutlineRenderer implements ISceneComponent {
 
             AddClipPlaneUniforms(uniforms);
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this.scene.getEngine().createEffect(
                     "outline",
                     <IEffectCreationOptions>{
@@ -453,16 +454,60 @@ export function RegisterOutlineRenderer(): void {
         return this._outlineRenderer;
     };
 
+    Object.defineProperty(AbstractMesh.prototype, "_renderOutline", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._renderOutline;
+        },
+        set: function (this: AbstractMesh, value: boolean) {
+            this._internalAbstractMeshDataInfo._renderOutline = value;
+        },
+        enumerable: false,
+        configurable: true,
+    });
+
+    Object.defineProperty(AbstractMesh.prototype, "renderOutline", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._renderOutline;
+        },
+        set: function (this: AbstractMesh, value: boolean) {
+            this._internalAbstractMeshDataInfo._renderOutline = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+
     Object.defineProperty(Mesh.prototype, "renderOutline", {
         get: function (this: Mesh) {
-            return this._renderOutline;
+            return this._internalAbstractMeshDataInfo._renderOutline;
         },
         set: function (this: Mesh, value: boolean) {
             if (value) {
                 // Lazy Load the component.
                 this.getScene().getOutlineRenderer();
             }
-            this._renderOutline = value;
+            this._internalAbstractMeshDataInfo._renderOutline = value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+
+    Object.defineProperty(AbstractMesh.prototype, "_renderOverlay", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._renderOverlay;
+        },
+        set: function (this: AbstractMesh, value: boolean) {
+            this._internalAbstractMeshDataInfo._renderOverlay = value;
+        },
+        enumerable: false,
+        configurable: true,
+    });
+
+    Object.defineProperty(AbstractMesh.prototype, "renderOverlay", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._renderOverlay;
+        },
+        set: function (this: AbstractMesh, value: boolean) {
+            this._internalAbstractMeshDataInfo._renderOverlay = value;
         },
         enumerable: true,
         configurable: true,
@@ -470,14 +515,14 @@ export function RegisterOutlineRenderer(): void {
 
     Object.defineProperty(Mesh.prototype, "renderOverlay", {
         get: function (this: Mesh) {
-            return this._renderOverlay;
+            return this._internalAbstractMeshDataInfo._renderOverlay;
         },
         set: function (this: Mesh, value: boolean) {
             if (value) {
                 // Lazy Load the component.
                 this.getScene().getOutlineRenderer();
             }
-            this._renderOverlay = value;
+            this._internalAbstractMeshDataInfo._renderOverlay = value;
         },
         enumerable: true,
         configurable: true,

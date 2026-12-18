@@ -42,6 +42,8 @@ export class InstancedMesh extends AbstractMesh {
     public _distanceToCamera: number = 0;
     /** @internal */
     public _previousWorldMatrix: Nullable<Matrix> = null;
+    /** @internal the previous world matrices kept by the eyes of a rig after the first (see GetEyeIndex) */
+    public _previousWorldMatricesOfEyes: Nullable<Matrix[]> = null;
 
     /**
      * Creates a new InstancedMesh object from the mesh source.
@@ -691,7 +693,7 @@ export class InstancedMesh extends AbstractMesh {
         const result = (newSourceMesh || this._sourceMesh).createInstance(name);
 
         // Deep copy
-        DeepCopier.DeepCopy(
+        DeepCopier._DeepCopy(
             this,
             result,
             [
@@ -727,7 +729,9 @@ export class InstancedMesh extends AbstractMesh {
                 "hasBoundingInfo",
                 "geometry",
             ],
-            []
+            [],
+            false,
+            (prop) => AbstractMesh._ShouldSkipOptionalClonePlaceholder(this, result, prop)
         );
 
         // Parent

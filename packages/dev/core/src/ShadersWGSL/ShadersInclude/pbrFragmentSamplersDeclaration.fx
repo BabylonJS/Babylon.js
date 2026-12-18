@@ -64,6 +64,10 @@
                 var refractionHighSamplerSampler: sampler;
                 var refractionHighSampler: texture_cube<f32>;
             #endif
+        #elif defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
+            // the view of each eye in a layer, rendered with the eye's view-projection
+            var refractionSamplerSampler: sampler;
+            var refractionSampler: texture_2d_array<f32>;
         #else
 
             var refractionSamplerSampler: sampler;

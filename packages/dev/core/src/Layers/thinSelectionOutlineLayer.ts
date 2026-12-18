@@ -353,7 +353,7 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
             AddClipPlaneUniforms(uniforms);
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this._engine.createEffect(
                     "selection",
                     <IEffectCreationOptions>{
