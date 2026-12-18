@@ -162,19 +162,19 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
             }
             const scene = renderTargetTexture.getScene();
             const isImmersiveAR = this._xrSessionManager.sessionMode === "immersive-ar";
-            // When autoClear is disabled the scene does not clear render targets; match that so this observer
-            // does not force a clear the user opted out of. Immersive AR is the exception: the experience
-            // helper disables autoClear because WebGL XR is cleared by the user agent, while WebGPU is not.
-            if (scene && !scene.autoClear && !isImmersiveAR) {
+            const renderingScene = state.target ?? scene;
+            // Honor scene.autoClear for color (except immersive AR, where WebXRExperienceHelper disables
+            // autoClear for WebGL's UA clear while WebGPU must explicitly clear to transparent), while
+            // still clearing depth/stencil when autoClearDepthAndStencil is enabled — WebGPU depth
+            // textures are zero-initialized rather than 1.0, so skipping depth clear drops all draws.
+            const wantsColorClear = !scene || scene.autoClear || scene.forceWireframe || scene.forcePointsCloud || isImmersiveAR;
+            const clearColor = wantsColorClear && engine.frameId !== lastColorClearedFrameId;
+            const clearDepthStencil = renderingScene?.autoClearDepthAndStencil ?? true;
+            if (!clearColor && !clearDepthStencil) {
                 return;
             }
-            const clearColor = engine.frameId !== lastColorClearedFrameId;
             const color = isImmersiveAR && scene && !scene.autoClear ? this._transparentClearColor : (renderTargetTexture.clearColor ?? scene?.clearColor ?? null);
-            const renderingScene = state.target ?? scene;
-            const clearDepthStencil = renderingScene?.autoClearDepthAndStencil ?? true;
-            if (clearColor || clearDepthStencil) {
-                engine.clear(color, clearColor, clearDepthStencil, clearDepthStencil);
-            }
+            engine.clear(color, clearColor, clearDepthStencil, clearDepthStencil);
             if (clearColor) {
                 lastColorClearedFrameId = engine.frameId;
             }

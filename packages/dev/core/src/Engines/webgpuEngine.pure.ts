@@ -1081,6 +1081,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     this._device.features?.forEach((feature) => {
                         this._deviceEnabledExtensions.push(feature as GPUFeatureName);
                     });
+                    // a feature the WebGPU types do not declare yet (view instancing proposal)
+                    (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).viewInstancing = (this._deviceEnabledExtensions as string[]).includes(
+                        WebGPUConstants.FeatureName.ViewInstancing
+                    );
                     this._deviceLimits = device.limits;
                     if (this._deviceLimits?.maxInterStageShaderVariables !== undefined) {
                         (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).maxInterStageShaderVariables = this._deviceLimits.maxInterStageShaderVariables;
@@ -1821,6 +1825,14 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._flushRenderPassCommands();
             this._getCurrentRenderPass().setViewport(x, y, w, h, 0, 1);
         }
+    }
+
+    /**
+     * @internal
+     * The position builtin starts at the top of the framebuffer: the viewport is flipped vertically on the canvas (see _applyViewport)
+     */
+    protected override _getViewportFragmentY(y: number, height: number): number {
+        return this._currentRenderTarget ? y : this.getRenderHeight(true) - y - height;
     }
 
     /**

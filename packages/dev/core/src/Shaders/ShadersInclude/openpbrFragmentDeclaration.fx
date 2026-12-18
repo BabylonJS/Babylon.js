@@ -37,6 +37,8 @@ uniform float vGeometryThinWalled;
 uniform vec4 vLightingIntensity;
 uniform float visibility;
 uniform vec2 renderTargetSize;
+uniform vec4 sssFragmentViewport;
+uniform vec4 sssTextureViewport;
 
 // Samplers
 #ifdef BASE_COLOR
@@ -189,6 +191,9 @@ uniform vec2 vThinFilmThicknessInfos;
 
 // Scene uniforms (view, viewProjection, etc.) are included via sceneFragmentDeclaration or sceneUboDeclaration
 #include<sceneFragmentDeclaration>
+// the viewport in fragment coordinates: its origin (xy) and the inverse of its size (zw)
+uniform vec4 viewportInfo;
+#define SCENE_VIEWPORT_INFO
 
 // Reflection
 #ifdef REFLECTION

@@ -199,3 +199,107 @@ describe("Multiview framebuffer binding (WebGL)", () => {
         expect(bind()).toEqual(expected);
     });
 });
+
+describe("Multiview layer copy framebuffers (WebGL)", () => {
+    function createCopyFixture() {
+        const engine = new NullEngine({ renderWidth: 128, renderHeight: 128, textureSize: 128, deterministicLockstep: false, lockstepMaxSteps: 1, enableMultiview: true });
+        let nextFbId = 0;
+        const createdFramebuffers: Array<{ name: string }> = [];
+        const deletedFramebuffers: Array<{ name: string }> = [];
+        let contextLost = false;
+        const gl = {
+            FRAMEBUFFER: 0x8d40,
+            READ_FRAMEBUFFER: 0x8ca8,
+            DRAW_FRAMEBUFFER: 0x8ca9,
+            COLOR_ATTACHMENT0: 0x8ce0,
+            TEXTURE_2D: 0x0de1,
+            COLOR_BUFFER_BIT: 0x4000,
+            NEAREST: 0x2600,
+            createFramebuffer: () => {
+                const fb = { name: `copyFb${nextFbId++}` };
+                createdFramebuffers.push(fb);
+                return fb;
+            },
+            deleteFramebuffer: (fb: { name: string }) => {
+                deletedFramebuffers.push(fb);
+            },
+            bindFramebuffer: () => {},
+            framebufferTextureLayer: () => {},
+            framebufferTexture2D: () => {},
+            blitFramebuffer: () => {},
+            isContextLost: () => contextLost,
+            getExtension: () => null,
+            disableVertexAttribArray: () => {},
+        };
+        (engine as any)._gl = gl;
+        (engine as any)._webGLVersion = 2;
+        engine._copyMultiviewLayer = Engine.prototype._copyMultiviewLayer;
+
+        const sourceTexture = new InternalTexture(engine, InternalTextureSource.Unknown, true);
+        sourceTexture.width = 64;
+        sourceTexture.height = 64;
+        sourceTexture._hardwareTexture = { underlyingResource: { name: "srcArray" } } as any;
+        const targetTexture = new InternalTexture(engine, InternalTextureSource.Unknown, true);
+        targetTexture.width = 64;
+        targetTexture.height = 64;
+        targetTexture._hardwareTexture = { underlyingResource: { name: "dstTex" } } as any;
+        const layerWrapper = { texture: sourceTexture } as any;
+
+        const copy = () => engine._copyMultiviewLayer([layerWrapper], 0, [targetTexture]);
+        const setContextLost = (lost: boolean) => {
+            contextLost = lost;
+        };
+
+        return { engine, createdFramebuffers, deletedFramebuffers, copy, setContextLost };
+    }
+
+    it("deletes both cached layer-copy framebuffers on engine disposal", () => {
+        const { engine, createdFramebuffers, deletedFramebuffers, copy } = createCopyFixture();
+
+        copy();
+        copy();
+        expect(createdFramebuffers).toHaveLength(2);
+        expect(deletedFramebuffers).toHaveLength(0);
+        expect((engine as Engine)._multiviewLayerCopyFramebuffers).toEqual(createdFramebuffers);
+
+        engine.dispose();
+
+        expect(deletedFramebuffers).toEqual(createdFramebuffers);
+        expect((engine as Engine)._multiviewLayerCopyFramebuffers).toBeUndefined();
+    });
+
+    it("does not delete lost-context framebuffers on disposal, and deletes recreated ones", () => {
+        const { engine, createdFramebuffers, deletedFramebuffers, copy } = createCopyFixture();
+
+        copy();
+        const lostPair = createdFramebuffers.slice();
+        expect(lostPair).toHaveLength(2);
+
+        engine.onContextLostObservable.notifyObservers(engine);
+        expect((engine as Engine)._multiviewLayerCopyFramebuffers).toBeUndefined();
+        expect(deletedFramebuffers).toHaveLength(0);
+
+        // Recreate after context restoration, then dispose: only the new pair should be deleted.
+        copy();
+        const restoredPair = createdFramebuffers.slice(2);
+        expect(restoredPair).toHaveLength(2);
+
+        engine.dispose();
+
+        expect(deletedFramebuffers).toEqual(restoredPair);
+        expect((engine as Engine)._multiviewLayerCopyFramebuffers).toBeUndefined();
+    });
+
+    it("skips deleting cached framebuffers during disposal if the GL context is already lost", () => {
+        const { engine, createdFramebuffers, deletedFramebuffers, copy, setContextLost } = createCopyFixture();
+
+        copy();
+        expect(createdFramebuffers).toHaveLength(2);
+        setContextLost(true);
+
+        engine.dispose();
+
+        expect(deletedFramebuffers).toHaveLength(0);
+        expect((engine as Engine)._multiviewLayerCopyFramebuffers).toBeUndefined();
+    });
+});
