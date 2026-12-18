@@ -422,7 +422,8 @@ export class Grid extends Container {
         }
 
         let top = 0;
-        // Round where each row ends rather than each height, so the rounded heights add up to the available height
+        // Round where each row ends rather than each height so sizes add up tightly.
+        // Cap the final endpoint at availableHeight so a fractional span cannot round up past the grid.
         let heightPercentage = 0;
         index = 0;
         for (const rowDefinition of this._rowDefinitions) {
@@ -431,7 +432,8 @@ export class Grid extends Container {
             if (!rowDefinition.isPixel) {
                 const start = Math.round((heightPercentage / globalHeightPercentage) * availableHeight);
                 heightPercentage += rowDefinition.value;
-                const height = Math.round((heightPercentage / globalHeightPercentage) * availableHeight) - start;
+                const end = Math.min(Math.round((heightPercentage / globalHeightPercentage) * availableHeight), availableHeight);
+                const height = end - start;
                 top += height;
                 heights[index] = height;
             } else {
@@ -461,7 +463,8 @@ export class Grid extends Container {
             if (!columnDefinition.isPixel) {
                 const start = Math.round((widthPercentage / globalWidthPercentage) * availableWidth);
                 widthPercentage += columnDefinition.value;
-                const width = Math.round((widthPercentage / globalWidthPercentage) * availableWidth) - start;
+                const end = Math.min(Math.round((widthPercentage / globalWidthPercentage) * availableWidth), availableWidth);
+                const width = end - start;
                 left += width;
                 widths[index] = width;
             } else {

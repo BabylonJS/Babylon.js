@@ -44,4 +44,19 @@ describe("Grid", () => {
         expect(widths).toEqual([25, 75]);
         expect(lefts).toEqual([0, 25]);
     });
+
+    it("does not let the final edge exceed a fractional grid span", () => {
+        // Math.round(1.0 * 50.5) = 51, which is past the 50.5px grid.
+        // The fix caps each endpoint at availableHeight/availableWidth.
+        const grid = new Grid("grid");
+        grid.addRowDefinition(0.5);
+        grid.addRowDefinition(0.5);
+        grid.addColumnDefinition(0.5);
+        grid.addColumnDefinition(0.5);
+
+        const { tops, heights, lefts, widths } = getDefinitions(grid, 50.5, 50.5);
+
+        expect(tops[1] + heights[1]).toBeLessThanOrEqual(50.5);
+        expect(lefts[1] + widths[1]).toBeLessThanOrEqual(50.5);
+    });
 });
