@@ -424,6 +424,18 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
      */
     public REFRACTED_ENVIRONMENT = false;
 
+    /**
+     * Refraction of the environment texture with the Z axis flipped.
+     * @deprecated The environment refraction now follows REFLECTIONMAP_OPPOSITEZ. This define is no longer set and stays false.
+     */
+    public REFRACTED_ENVIRONMENT_OPPOSITEZ = false;
+
+    /**
+     * Refraction of the environment texture parallax-corrected as a local cubemap.
+     * @deprecated The environment refraction now follows REFLECTIONMAP_CUBIC and USE_LOCAL_REFLECTIONMAP_CUBIC. This define is no longer set and stays false.
+     */
+    public REFRACTED_ENVIRONMENT_LOCAL_CUBE = false;
+
     public RADIANCEOCCLUSION = false;
     public HORIZONOCCLUSION = false;
 

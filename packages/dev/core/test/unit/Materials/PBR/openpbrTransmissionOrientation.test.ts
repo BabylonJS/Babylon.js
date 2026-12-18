@@ -104,7 +104,10 @@ describe("OpenPBR environment refraction orientation", () => {
         expect(defines.REFLECTIONMAP_CUBIC).toBe(true);
         expect(defines.REFLECTIONMAP_OPPOSITEZ).toBe(true);
         expect(defines.INVERTCUBICMAP).toBe(true);
-        expect(Object.keys(defines)).not.toContain("REFRACTED_ENVIRONMENT_OPPOSITEZ");
+        // The deprecated define is kept for compatibility but is never set, so it emits no #define.
+        expect(defines.REFRACTED_ENVIRONMENT_OPPOSITEZ).toBe(false);
+        expect(defines.toString()).toContain("#define REFRACTED_ENVIRONMENT\n");
+        expect(defines.toString()).not.toContain("REFRACTED_ENVIRONMENT_OPPOSITEZ");
     });
 
     it.each(languages)(

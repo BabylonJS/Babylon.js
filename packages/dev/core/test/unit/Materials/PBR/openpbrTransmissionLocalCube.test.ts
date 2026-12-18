@@ -99,6 +99,9 @@ describe("OpenPBR transmission with a local cubemap environment", () => {
             expect(defines.REFLECTIONMAP_CUBIC).toBe(true);
             expect(defines.USE_LOCAL_REFLECTIONMAP_CUBIC).toBe(true);
             expect(defines.REFRACTED_ENVIRONMENT).toBe(true);
+            // The deprecated define is kept for compatibility but is never set, so it emits no #define.
+            expect(defines.REFRACTED_ENVIRONMENT_LOCAL_CUBE).toBe(false);
+            expect(defines.toString()).not.toContain("REFRACTED_ENVIRONMENT_LOCAL_CUBE");
             // The refraction maps its direction with the reflection's function, which corrects it with the reflection's box.
             const lighting = preprocess(environmentLighting, platformName, defines);
             expect(lighting).toContain(refraction);
