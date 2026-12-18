@@ -27,12 +27,18 @@ const AreaLight = ["AREALIGHT0", "AREALIGHTUSED", "AREALIGHTSUPPORTED", "SPECULA
 
 // The compensation statements of the punctual lobes, written as `statements` returns them.
 const PunctualSpecular = [
-    "specularEnergyConservationFactor=getEnergyConservationFactor(specularLobeFresnel,baseGeoInfo.environmentBrdf)",
+    "specularEnergyConservationFactor=getEnergyConservationFactor(specularLobeFresnel,baseLightEnvironmentBrdf)",
     "specularColoredFresnel*=specularEnergyConservationFactor",
     "specularLobeFresnel=min(specularLobeFresnel*specularEnergyConservationFactor,vec3(1.0))",
 ];
-const PunctualMetal = "slab_metal*=getEnergyConservationFactor(coloredFresnel,baseGeoInfo.environmentBrdf)";
-const PunctualCoat = "coatFresnel=min(coatFresnel*getEnergyConservationFactor(vec3(coatFresnel),coatGeoInfo.environmentBrdf).x,1.0)";
+const PunctualMetal = "slab_metal*=getEnergyConservationFactor(coloredFresnel,baseLightEnvironmentBrdf)";
+const PunctualCoat = "coatFresnel=min(coatFresnel*getEnergyConservationFactor(vec3(coatFresnel),coatLightEnvironmentBrdf).x,1.0)";
+
+// The lookups of the punctual lobes, at the roughness the light's radius broadens them to.
+const BroadenedBase = "baseLightEnvironmentBrdf=getBroadenedBRDFLookup(baseGeoInfo.environmentBrdf,baseGeoInfo.NdotV,specular_roughness,preInfo0.roughness)";
+const BroadenedCoat = "coatLightEnvironmentBrdf=getBroadenedBRDFLookup(coatGeoInfo.environmentBrdf,coatGeoInfo.NdotV,coat_roughness,preInfoCoat0.roughness)";
+// The coat's Fresnel for a punctual light, at the microfacets' V.H like the base lobes.
+const PunctualCoatFresnel = "coatFresnel=fresnelSchlickGGX(preInfoCoat0.VdotH,coatReflectance.F0,coatReflectance.F90)";
 
 // Under an area light, the normal-incidence reflectance stands in for the Fresnel.
 const AreaLightStatements = [
@@ -96,6 +102,10 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
         return all.filter((statement) => statement.includes("EnergyConservationFactor"));
     }
 
+    function broadenedLookups(all: string[]): string[] {
+        return all.filter((statement) => statement.includes("getBroadenedBRDFLookup("));
+    }
+
     // Returns the index of the only statement that starts with the given prefix.
     function indexOf(all: string[], prefix: string): number {
         const matches = all.flatMap((statement, index) => (statement.startsWith(prefix) ? [index] : []));
@@ -113,13 +123,43 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             const dielectricFactor = indexOf(all, "specularEnergyConservationFactor=");
             const metalLobe = indexOf(all, "slab_metal=computeSpecularLighting(");
             const metalFactor = indexOf(all, "slab_metal*=");
-            const coatFresnel = indexOf(all, "coatFresnel=fresnelSchlickGGX(");
+            const coatFresnel = indexOf(all, PunctualCoatFresnel);
             const coatFactor = indexOf(all, "coatFresnel=min(");
             const composition = indexOf(all, "material_dielectric_gloss=");
             expect(dielectricFresnel).toBeLessThan(dielectricFactor);
             expect(metalLobe).toBeLessThan(metalFactor);
             expect(coatFresnel).toBeLessThan(coatFactor);
             expect(Math.max(dielectricFactor, metalFactor, coatFactor)).toBeLessThan(composition);
+        });
+
+        it(`in ${language}, compensates the lobes a punctual light's radius broadens, without sampling the lookup table again`, () => {
+            const all = statements(source, Compensation, platformName);
+            expect(broadenedLookups(all)).toEqual([BroadenedBase, BroadenedCoat]);
+            // Each lobe's factor reads the lookup at the broadened roughness, which only rescales the table's Ess.
+            expect(indexOf(all, BroadenedBase)).toBeLessThan(indexOf(all, "specularEnergyConservationFactor="));
+            expect(indexOf(all, BroadenedBase)).toBeLessThan(indexOf(all, "slab_metal*="));
+            expect(indexOf(all, BroadenedCoat)).toBeLessThan(indexOf(all, "coatFresnel=min("));
+            expect(preprocess(source, Compensation, platformName)).not.toMatch(/getBRDFLookup\(|\btexture\w*\(/);
+            const functions = preprocess(functionsSource, ["MS_BRDF_ENERGY_CONSERVATION"], platformName);
+            const broadened = functions.slice(functions.indexOf("getGGXDirectionalAlbedoAnalytic"));
+            expect(broadened).toContain("getBroadenedBRDFLookup");
+            expect(broadened).not.toMatch(/\btexture\w*\(/);
+            // Without the compensation, for the anisotropic lobes, and for area lights, which don't broaden the lobes, nothing is looked up.
+            expect(broadenedLookups(statements(source, ["MS_BRDF_ENERGY_CONSERVATION"], platformName))).toEqual([]);
+            expect(broadenedLookups(statements(source, [...Compensation, "ANISOTROPIC", "ANISOTROPIC_BASE"], platformName))).toEqual([BroadenedCoat]);
+            expect(broadenedLookups(statements(source, [...Compensation, "ANISOTROPIC", "ANISOTROPIC_COAT"], platformName))).toEqual([BroadenedBase]);
+            expect(broadenedLookups(statements(source, [...Compensation, ...AreaLight], platformName))).toEqual([]);
+        });
+
+        it(`in ${language}, takes the coat's Fresnel for a punctual light at V.H with or without the compensation`, () => {
+            for (const defines of [Compensation, [], [...Compensation, "ANISOTROPIC", "ANISOTROPIC_COAT"]]) {
+                const all = statements(source, defines, platformName);
+                expect(indexOf(all, PunctualCoatFresnel), defines.join(",")).toBeLessThan(indexOf(all, "material_coated_base="));
+                expect(
+                    all.filter((statement) => statement.includes("NdotH")),
+                    defines.join(",")
+                ).toEqual([]);
+            }
         });
 
         it(`in ${language}, leaves the anisotropic lobes of punctual lights uncompensated`, () => {

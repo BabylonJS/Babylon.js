@@ -1,9 +1,6 @@
 import { expect, type Page, test } from "@playwright/test";
-import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
-import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
-
-// OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
-const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+import { evaluateDisposeEngine } from "@tools/test-tools";
+import { prepareCoatAreaLightPageAsync } from "./openpbrCoatAreaLight.utils";
 
 // How long each case may take to compile its shaders before the test fails.
 const ReadyTimeoutMs = 10000;
@@ -13,35 +10,63 @@ const MinimumVariance = 0.0005;
 
 /**
  * The single-scattering directional albedo Ess of the GGX lobe that Babylon evaluates (GGX distribution, height-correlated
- * Smith visibility, white Fresnel), seen along the normal, by numerical integration.
+ * Smith visibility, white Fresnel), by numerical integration over the half vectors.
+ * @param NdotV the cosine of the view angle
  * @param alpha the GGX alpha, the squared roughness
  * @returns the fraction of the light that the lobe reflects
  */
-function directionalAlbedoAtNormalIncidence(alpha: number): number {
+function directionalAlbedo(NdotV: number, alpha: number): number {
     const a2 = alpha * alpha;
-    const steps = 20000;
-    const step = Math.PI / 2 / steps;
+    const viewX = Math.sqrt(Math.max(0, 1 - NdotV * NdotV));
+    const thetaSteps = 3000;
+    const phiSteps = 360;
+    const thetaStep = Math.PI / 2 / thetaSteps;
+    const phiStep = (2 * Math.PI) / phiSteps;
     let sum = 0;
-    for (let i = 0; i < steps; i++) {
-        const theta = (i + 0.5) * step;
-        const NdotL = Math.cos(theta);
-        // With V along the normal, the half vector bisects the angle between N and L.
-        const NdotH = Math.cos(theta / 2);
+    for (let i = 0; i < thetaSteps; i++) {
+        const theta = (i + 0.5) * thetaStep;
+        const NdotH = Math.cos(theta);
+        const sinTheta = Math.sin(theta);
         const distribution = a2 / (Math.PI * (NdotH * NdotH * (a2 - 1) + 1) ** 2);
-        const visibility = 0.5 / (NdotL + Math.sqrt(NdotL * NdotL * (1 - a2) + a2));
-        sum += distribution * visibility * NdotL * Math.sin(theta) * step;
+        for (let j = 0; j < phiSteps; j++) {
+            const VdotH = viewX * sinTheta * Math.cos((j + 0.5) * phiStep) + NdotV * NdotH;
+            // L is V reflected about H.
+            const NdotL = 2 * VdotH * NdotH - NdotV;
+            if (VdotH <= 0 || NdotL <= 0) {
+                continue;
+            }
+            const visibility = 0.5 / (NdotL * Math.sqrt(NdotV * NdotV * (1 - a2) + a2) + NdotV * Math.sqrt(NdotL * NdotL * (1 - a2) + a2));
+            // 4 V.H is the Jacobian from half vectors to light directions.
+            sum += distribution * visibility * NdotL * 4 * VdotH * sinTheta * thetaStep * phiStep;
+        }
     }
-    return 2 * Math.PI * sum;
+    return sum;
 }
 
 /**
- * Opens an empty page with the given engine, serving a local blue noise texture, and collects the console and page errors.
+ * The single-scattering GGX lobe that Babylon evaluates for a directional light mirrored about the normal (N.H = 1), so that
+ * N.L = N.V = V.H, with a unit light.
+ * @param fresnel the Fresnel of the lobe at V.H
+ * @param roughness the roughness of the lobe drawn
+ * @param NdotV the cosine of the view angle
+ * @returns the reflected radiance
+ */
+function singleScatteringLobe(fresnel: number, roughness: number, NdotV: number): number {
+    const alpha = roughness * roughness + MinimumVariance;
+    const a2 = alpha * alpha;
+    const distribution = 1 / (Math.PI * a2);
+    const visibility = 0.5 / (2 * NdotV * Math.sqrt(NdotV * NdotV * (1 - a2) + a2));
+    return fresnel * distribution * visibility * NdotV;
+}
+
+/**
+ * Opens an empty page with the given engine and collects the console and page errors. The page serves a local blue noise
+ * texture and the deterministic LTC table of the area light tests.
  * @param page the Playwright page
  * @param engineName the engine to create ("webgl2" or "webgpu")
  * @returns the errors reported so far and from now on
  */
 async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Promise<string[]> {
-    await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
     // Shader compilation failures and WebGPU validation errors are reported on the console.
     const errors: string[] = [];
     page.on("console", (message) => {
@@ -50,13 +75,7 @@ async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Prom
         }
     });
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
-    await page.waitForSelector("#babylon-canvas");
-    // Check the version first: a published build older than OpenPBRMaterial would never pass the wait below.
-    await page.waitForFunction(() => !!window.BABYLON?.Engine);
-    await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
-    await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
-    await page.evaluate(evaluateInitEngine, { engineName });
+    await prepareCoatAreaLightPageAsync(page, engineName);
     return errors;
 }
 
@@ -68,6 +87,10 @@ interface ICase {
     fresnel: number | null;
     // Whether a uniform environment also lights the plane.
     environment?: boolean;
+    // The angle between the view and the normal, in degrees, with the light mirrored about the normal. Defaults to 0.
+    viewAngle?: number;
+    // The radius of the directional light, which broadens the lobes by as much roughness. Defaults to the light's own.
+    lightRadius?: number;
 }
 
 const Cases: ICase[] = [
@@ -76,6 +99,11 @@ const Cases: ICase[] = [
     // A specular IOR of 3 has F0 = 0.25, large enough for the compensation of the dielectric lobe to show.
     { name: "rough dielectric", lobe: "dielectric", roughness: 0.7, fresnel: 0.25 },
     { name: "rough coat", lobe: "coat", roughness: 0.7, fresnel: 0.25 },
+    // Where V.H differs from N.H, the coat's Fresnel and its compensation must follow V.H.
+    { name: "rough coat seen at 60 degrees, with the light mirrored", lobe: "coat", roughness: 0.7, fresnel: 0.25, viewAngle: 60 },
+    // A light's radius broadens the lobes, which must be compensated as the broader lobe they draw.
+    { name: "white metal broadened from 0.3 to 0.7 by the light's radius", lobe: "metal", roughness: 0.3, fresnel: 1, lightRadius: 0.4 },
+    { name: "coat broadened from 0.3 to 0.7 by the light's radius", lobe: "coat", roughness: 0.3, fresnel: 0.25, lightRadius: 0.4 },
     // A substrate IOR of 1 reflects nothing, so only the thin film's Fresnel can drive the compensation.
     { name: "rough thin film on a substrate of IOR 1", lobe: "thin film", roughness: 0.7, fresnel: null },
     // The environment lighting must also stop reading the lookup table when textures are disabled.
@@ -85,11 +113,12 @@ const Cases: ICase[] = [
 ];
 
 /**
- * Renders OpenPBR planes lit head-on by a directional light, and checks that each GGX lobe (metal, dielectric specular and
- * coat) gets the multiple-scattering energy compensation that MaterialX applies: the single-scattering lobe scaled by
- * 1 + F (1 - Ess) / Ess. With the view, the light and the normal aligned, the single-scattering lobe is
- * F / (4 pi alpha^2) times the light's illuminance. Each case is rendered again with the scene's textures disabled, which
- * unbinds the BRDF lookup table: the material must then drop the compensation, and render the single-scattering lobe.
+ * Renders OpenPBR planes lit by a directional light mirrored about the normal toward the camera, and checks that each GGX lobe
+ * (metal, dielectric specular and coat) gets the multiple-scattering energy compensation that MaterialX applies: the
+ * single-scattering lobe scaled by 1 + F (1 - Ess) / Ess. With the light mirrored, N.H = 1, and the single-scattering lobe is
+ * known in closed form (F / (4 pi alpha^2) times the light's illuminance head-on). Each case is rendered again with the scene's
+ * textures disabled, which unbinds the BRDF lookup table: the material must then drop the compensation, and render the
+ * single-scattering lobe.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "webgpu") {
@@ -111,10 +140,9 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     scene.imageProcessingConfiguration.applyByPostProcess = true;
                     // The narrow lobe of the control is far above the default [0, 30] output clamp.
                     scene.imageProcessingConfiguration.skipFinalColorClamp = true;
-                    // A distant orthographic camera, so the view direction at the center pixel is the normal to within 1e-3 rad,
+                    // A distant orthographic camera, so the view direction at the center pixel is the case's to within 1e-3 rad,
                     // well inside the narrowest lobe.
                     const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -100), scene);
-                    camera.setTarget(BABYLON.Vector3.Zero());
                     camera.mode = BABYLON.Camera.ORTHOGRAPHIC_CAMERA;
                     camera.orthoLeft = -1;
                     camera.orthoRight = 1;
@@ -122,10 +150,10 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     camera.orthoBottom = -1;
                     camera.minZ = 1;
                     camera.maxZ = 200;
-                    // The light travels along the view direction, so the plane reflects it straight back to the camera.
-                    new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
-                    // The plane faces -Z, toward the camera.
-                    const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 4 }, scene);
+                    const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
+                    const defaultLightRadius = light.radius;
+                    // The plane faces -Z, toward the camera. It is large enough to fill the view at 60 degrees.
+                    const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 8 }, scene);
 
                     const size = 16;
                     const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
@@ -163,8 +191,17 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     };
 
                     const results: { name: string; value: number[]; defines: string; uncompensated: number[]; uncompensatedDefines: string }[] = [];
-                    for (const { name, lobe, roughness, fresnel, environment } of cases) {
+                    for (const { name, lobe, roughness, fresnel, environment, viewAngle, lightRadius } of cases) {
                         scene.environmentTexture = environment ? uniformEnvironment : null;
+                        // The camera looks at the plane from the case's angle, and the light travels the mirrored direction, so
+                        // the plane reflects it to the camera through microfacets along the normal. Head-on by default.
+                        const angle = ((viewAngle ?? 0) * Math.PI) / 180;
+                        camera.position.set(100 * Math.sin(angle), 0, -100 * Math.cos(angle));
+                        camera.setTarget(BABYLON.Vector3.Zero());
+                        light.direction = new BABYLON.Vector3(Math.sin(angle), 0, Math.cos(angle));
+                        // Physical light falloff, OpenPBR's default, adds radius / distance to the roughness, with a distance of 1
+                        // for a directional light of unit direction.
+                        light.radius = lightRadius ?? defaultLightRadius;
                         const material = new BABYLON.OpenPBRMaterial(name, scene);
                         // Render with the shader the current inputs require, not the previous one while it compiles.
                         material.allowShaderHotSwapping = false;
@@ -224,7 +261,7 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
             expect(errors).toEqual([]);
             const hasDefine = (defines: string, define: string) => defines.split("\n").includes(`#define ${define}`);
             for (const [index, { name, value, defines, uncompensated, uncompensatedDefines }] of results.results.entries()) {
-                const { roughness, fresnel, environment } = Cases[index];
+                const { roughness, fresnel, environment, viewAngle, lightRadius } = Cases[index];
                 // The compensation needs the BRDF lookup table, which OpenPBR binds even without an environment.
                 expect(hasDefine(defines, "MS_BRDF_ENERGY_CONSERVATION"), name).toBe(true);
                 expect(hasDefine(defines, "ENVIRONMENTBRDF"), name).toBe(true);
@@ -233,12 +270,16 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                 expect(hasDefine(uncompensatedDefines, "ENVIRONMENTBRDF"), name).toBe(false);
                 expect(hasDefine(uncompensatedDefines, "REFLECTION"), name).toBe(false);
 
-                const alpha = roughness * roughness + MinimumVariance;
-                const albedo = directionalAlbedoAtNormalIncidence(roughness * roughness);
+                // The lobe drawn, broadened by the light's radius.
+                const drawnRoughness = Math.min(1, roughness + (lightRadius ?? 0));
+                // N.V = N.L = V.H
+                const cosine = Math.cos(((viewAngle ?? 0) * Math.PI) / 180);
+                const albedo = directionalAlbedo(cosine, drawnRoughness * drawnRoughness);
                 for (let channel = 0; channel < 3; channel++) {
-                    // The Fresnel of a thin film is read back from the single-scattering lobe, F / (4 pi alpha^2).
-                    const channelFresnel = fresnel ?? uncompensated[channel] * 4 * Math.PI * alpha * alpha;
-                    const singleScattering = channelFresnel / (4 * Math.PI * alpha * alpha);
+                    // Schlick's Fresnel at V.H, with F90 = 1. The Fresnel of a thin film is read back from the single-scattering lobe.
+                    const channelFresnel =
+                        fresnel === null ? uncompensated[channel] / singleScatteringLobe(1, drawnRoughness, cosine) : fresnel + (1 - fresnel) * (1 - cosine) ** 5;
+                    const singleScattering = singleScatteringLobe(channelFresnel, drawnRoughness, cosine);
                     const expected = singleScattering * (1 + (channelFresnel * (1 - albedo)) / albedo);
                     const message = `${name}, channel ${channel}: read ${JSON.stringify(value)}, without textures ${JSON.stringify(uncompensated)}, F ${channelFresnel.toFixed(4)}, Ess ${albedo.toFixed(4)}, expected ${expected.toFixed(4)}`;
                     // Without textures, the single-scattering lobe alone, with no environment light.
@@ -253,7 +294,7 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                 }
                 if (fresnel === null) {
                     // The film must reflect enough for the compensation to exceed the tolerance, or the case proves nothing.
-                    expect(Math.max(...uncompensated) * 4 * Math.PI * alpha * alpha, name).toBeGreaterThan(0.1);
+                    expect(Math.max(...uncompensated) / singleScatteringLobe(1, drawnRoughness, cosine), name).toBeGreaterThan(0.1);
                 }
             }
         } finally {
