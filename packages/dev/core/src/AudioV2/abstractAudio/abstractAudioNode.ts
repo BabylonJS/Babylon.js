@@ -199,7 +199,6 @@ export abstract class AbstractNamedAudioNode extends AbstractAudioNode {
     /**
      * Gets or sets an object used to store user defined information for the node
      */
-    @serialize()
     public metadata: any = null;
 
     public override dispose(): void {
