@@ -1,7 +1,7 @@
 /** This file must only contain pure code and pure imports */
 
 /* eslint-disable @typescript-eslint/naming-convention */
-import { serialize, expandToProperty, addAccessorsForMaterialProperty } from "../../Misc/decorators";
+import { serialize, serializeAsColor3, serializeAsTexture, expandToProperty, addAccessorsForMaterialProperty } from "../../Misc/decorators";
 import { GetEnvironmentFuzzBRDFTexture, GetOpenPBREnvironmentBRDFTexture } from "../../Misc/brdfTextureTools";
 import { type Nullable } from "../../types";
 import { type Scene } from "../../scene.pure";
@@ -300,6 +300,9 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public FUZZ_ROUGHNESS_FROM_TEXTURE_ALPHA = false;
     public SUBSURFACE_WEIGHT_FROM_TEXTURE_ALPHA = false;
     public GEOMETRY_THICKNESS_FROM_GREEN_CHANNEL = false;
+    public GLTF_TRANSMISSION_SURFACE_TO_COAT = false;
+    public GLTF_DIFFUSE_TRANSMISSION_SURFACE_TO_COAT = false;
+    public GLTF_COAT_NORMAL_INDEPENDENT_TBN = false;
 
     public ENVIRONMENTBRDF = false;
     public ENVIRONMENTBRDF_RGBD = false;
@@ -1841,7 +1844,41 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * This is for compatibility with glTF's KHR_materials_clearcoat and KHR_materials_coat extensions.
      * @internal
      */
+    @serialize()
     public _useCoatRoughnessFromGreenChannel = false;
+
+    /**
+     * Evaluates glTF volumetric transmission's surface tint in the coat without replacing authored inputs.
+     * @internal
+     */
+    @serialize()
+    public _gltfTransmissionSurfaceToCoat = false;
+
+    /**
+     * Evaluates glTF volumetric diffuse transmission's surface tint in the coat.
+     * @internal
+     */
+    @serialize()
+    public _gltfDiffuseTransmissionSurfaceToCoat = false;
+
+    /** @internal */
+    @serializeAsColor3()
+    @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty", "_gltfDiffuseTransmissionColorProperty")
+    accessor _gltfDiffuseTransmissionColor: Color3;
+    private _gltfDiffuseTransmissionColorProperty = new Property<Color3>(
+        "gltf_diffuse_transmission_color",
+        Color3.White(),
+        "vGltfDiffuseTransmissionColor",
+        3,
+        0,
+        "GLTF_DIFFUSE_TRANSMISSION_SURFACE_TO_COAT"
+    );
+
+    /** @internal */
+    @serializeAsTexture()
+    @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty", "_gltfDiffuseTransmissionColorSampler")
+    accessor _gltfDiffuseTransmissionColorTexture: Nullable<BaseTexture>;
+    private _gltfDiffuseTransmissionColorSampler = new Sampler("gltf_diffuse_transmission_color", "gltfDiffuseTransmissionColor", "GLTF_DIFFUSE_TRANSMISSION_COLOR");
 
     /**
      * Assume the anisotropy data is stored in the format specified by
@@ -2272,6 +2309,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         // Arg. Why do I have to add these references to get rid of the linting errors?
         this._baseWeight;
+        this._gltfDiffuseTransmissionColorProperty;
+        this._gltfDiffuseTransmissionColorSampler;
         this._baseWeightTexture;
         this._baseColor;
         this._baseColorTexture;
@@ -3559,6 +3598,34 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const scene = this.getScene();
         const engine = scene.getEngine();
 
+        const transmissionSurfaceToCoat =
+            this._gltfTransmissionSurfaceToCoat &&
+            !this.geometryThinWalled &&
+            this.transmissionDepth > 0 &&
+            this.transmissionWeight > 0 &&
+            (!!this.baseColorTexture || !this.baseColor.equalsFloats(1, 1, 1));
+        const diffuseTransmissionSurfaceToCoat =
+            this._gltfDiffuseTransmissionSurfaceToCoat &&
+            !this.geometryThinWalled &&
+            this.subsurfaceWeight > 0 &&
+            (!!this._gltfDiffuseTransmissionColorTexture || !this._gltfDiffuseTransmissionColor.equalsFloats(1, 1, 1));
+        const independentCoatNormalTBN =
+            (transmissionSurfaceToCoat || diffuseTransmissionSurfaceToCoat) &&
+            !!this.geometryNormalTexture &&
+            !!this.geometryCoatNormalTexture &&
+            (this.geometryNormalTexture.coordinatesIndex !== this.geometryCoatNormalTexture.coordinatesIndex ||
+                !this.geometryNormalTexture.getTextureMatrix().equals(this.geometryCoatNormalTexture.getTextureMatrix()));
+        if (
+            defines.GLTF_TRANSMISSION_SURFACE_TO_COAT !== transmissionSurfaceToCoat ||
+            defines.GLTF_DIFFUSE_TRANSMISSION_SURFACE_TO_COAT !== diffuseTransmissionSurfaceToCoat ||
+            defines.GLTF_COAT_NORMAL_INDEPENDENT_TBN !== independentCoatNormalTBN
+        ) {
+            defines.GLTF_TRANSMISSION_SURFACE_TO_COAT = transmissionSurfaceToCoat;
+            defines.GLTF_DIFFUSE_TRANSMISSION_SURFACE_TO_COAT = diffuseTransmissionSurfaceToCoat;
+            defines.GLTF_COAT_NORMAL_INDEPENDENT_TBN = independentCoatNormalTBN;
+            defines.markAsTexturesDirty();
+        }
+
         // Multiview
         PrepareDefinesForMultiview(scene, defines);
 
@@ -3581,7 +3648,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 // Loop through samplers and prepare defines for each texture
                 for (const key in this._samplersList) {
                     const sampler = this._samplersList[key];
-                    if (sampler.value) {
+                    if (sampler.value && (sampler !== this._gltfDiffuseTransmissionColorSampler || diffuseTransmissionSurfaceToCoat)) {
                         PrepareDefinesForMergedUV(sampler.value, defines, sampler.textureDefine);
                         defines[sampler.textureDefine + "_GAMMA"] = sampler.value.gammaSpace;
                     } else {
