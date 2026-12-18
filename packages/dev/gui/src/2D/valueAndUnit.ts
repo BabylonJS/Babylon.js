@@ -164,7 +164,9 @@ export class ValueAndUnit {
             case ValueAndUnit.UNITMODE_REM:
                 return (decimals === undefined ? this._value : this._value.toFixed(decimals)) + (this._unit === ValueAndUnit.UNITMODE_EM ? "em" : "rem");
             case ValueAndUnit.UNITMODE_PERCENTAGE: {
-                const percentage = this.getValue(host) * 100;
+                // "7%" is stored as 0.07, and 0.07 * 100 is 7.000000000000001. 15 significant digits
+                // drop that error and give back any percentage that was set with up to 15 digits.
+                const percentage = parseFloat((this.getValue(host) * 100).toPrecision(15));
                 return (decimals ? percentage.toFixed(decimals) : percentage) + "%";
             }
             case ValueAndUnit.UNITMODE_PIXEL: {
