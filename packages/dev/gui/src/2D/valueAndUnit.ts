@@ -164,14 +164,18 @@ export class ValueAndUnit {
             case ValueAndUnit.UNITMODE_REM:
                 return (decimals === undefined ? this._value : this._value.toFixed(decimals)) + (this._unit === ValueAndUnit.UNITMODE_EM ? "em" : "rem");
             case ValueAndUnit.UNITMODE_PERCENTAGE: {
+                const pct = this.getValue(host) * 100;
+                if (decimals !== undefined) {
+                    // Use the raw product so toFixed rounds the full float, matching master behavior.
+                    return pct.toFixed(decimals) + "%";
+                }
                 // "7%" is stored as 0.07, and 0.07 * 100 is 7.000000000000001. 15 significant digits
                 // drop that error for any percentage that was set with up to 15 digits.
                 // Guard: only use the rounded form when it parses back to the same stored fraction,
                 // so intentional sub-ULP values like "50.00000000000001%" are not silently collapsed.
-                const pct = this.getValue(host) * 100;
                 const candidate = parseFloat(pct.toPrecision(15));
                 const percentage = candidate / 100 === this._value ? candidate : pct;
-                return (decimals ? percentage.toFixed(decimals) : percentage) + "%";
+                return percentage + "%";
             }
             case ValueAndUnit.UNITMODE_PIXEL: {
                 const pixels = this.getValue(host);
