@@ -34,4 +34,16 @@ describe("ValueAndUnit percentage", () => {
         expect(serialized.height).toBe("57%");
         expect(serialized.left).toBe("29%");
     });
+
+    it("does not collapse a sub-ULP percentage on reassignment", () => {
+        // "50.00000000000001%" stores a fraction that toPrecision(15) would shorten to "50%".
+        // The setter compares the getter result with the new value string; if toString collapses
+        // the stored fraction to "50%", assigning "50%" later hits the early-return and silently
+        // leaves 0.5000000000000001 in memory instead of updating to 0.5.
+        const rectangle = new Rectangle("rectangle");
+        rectangle.width = "50.00000000000001%";
+        // Reassign the rounded value; the setter must see a different getter string and update.
+        rectangle.width = "50%";
+        expect(rectangle.width).toBe("50%");
+    });
 });
