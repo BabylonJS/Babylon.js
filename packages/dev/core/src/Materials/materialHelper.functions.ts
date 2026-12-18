@@ -1986,6 +1986,53 @@ export function PrepareUniformsAndSamplersForLight(
 }
 
 /**
+ * @internal
+ * Adds the uniforms and samplers of the light's kind that the lists of a light slot lack: those PrepareUniformsAndSamplersForLight adds
+ * after the ones every light of the slot uses. A node material keeps its lists from one effect to the next, so they hold the slot's
+ * resources from the light the slot had then, which can be of another kind, and it updates only their buffers (updateOnlyBuffersList).
+ * @param lightIndex defines the light index
+ * @param uniformsList The uniform list
+ * @param samplersList The sampler list
+ * @param projectedLightTexture defines if projected texture must be used
+ * @param iesLightTexture defines if IES texture must be used
+ * @param clusteredLightTextures defines if the clustered light textures must be used
+ * @param rectAreaLightTexture defines if rect area light is using a emission texture.
+ * @param clusteredLightStorageBuffer defines if the clustered light tile mask uses a storage buffer instead of a texture
+ */
+export function AddMissingUniformsAndSamplersOfLightKind(
+    lightIndex: number,
+    uniformsList: string[],
+    samplersList: string[],
+    projectedLightTexture?: any,
+    iesLightTexture = false,
+    clusteredLightTextures = false,
+    rectAreaLightTexture = false,
+    clusteredLightStorageBuffer = false
+): void {
+    const addIfMissing = (list: string[], name: string) => {
+        if (list.indexOf(name) === -1) {
+            list.push(name);
+        }
+    };
+    if (projectedLightTexture) {
+        addIfMissing(samplersList, "projectionLightTexture" + lightIndex);
+        addIfMissing(uniformsList, "textureProjectionMatrix" + lightIndex);
+    }
+    if (iesLightTexture) {
+        addIfMissing(samplersList, "iesLightTexture" + lightIndex);
+    }
+    if (rectAreaLightTexture) {
+        addIfMissing(samplersList, "rectAreaLightEmissionTexture" + lightIndex);
+    }
+    if (clusteredLightTextures) {
+        addIfMissing(samplersList, "lightDataTexture" + lightIndex);
+        if (!clusteredLightStorageBuffer) {
+            addIfMissing(samplersList, "tileMaskTexture" + lightIndex);
+        }
+    }
+}
+
+/**
  * Append uniforms and samplers related to IBL to the provided lists
  * @param uniformsList The list of uniforms to append to
  * @param samplersList The list of samplers to append to
