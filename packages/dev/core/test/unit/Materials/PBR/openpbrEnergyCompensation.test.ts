@@ -16,13 +16,15 @@ import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Scene } from "core/scene";
 import { openpbrDirectLighting } from "core/Shaders/ShadersInclude/openpbrDirectLighting";
+import { openpbrDirectLightingFunctions } from "core/Shaders/ShadersInclude/openpbrDirectLightingFunctions";
 import { pbrBRDFFunctions } from "core/Shaders/ShadersInclude/pbrBRDFFunctions";
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
+import { openpbrDirectLightingFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLightingFunctions";
 import { pbrBRDFFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrBRDFFunctions";
 
 const Languages = [
-    ["GLSL", openpbrDirectLighting.shader, pbrBRDFFunctions.shader, "WEBGL2"],
-    ["WGSL", openpbrDirectLightingWGSL.shader, pbrBRDFFunctionsWGSL.shader, "WEBGPU"],
+    ["GLSL", openpbrDirectLighting.shader, openpbrDirectLightingFunctions.shader, pbrBRDFFunctions.shader, "WEBGL2"],
+    ["WGSL", openpbrDirectLightingWGSL.shader, openpbrDirectLightingFunctionsWGSL.shader, pbrBRDFFunctionsWGSL.shader, "WEBGPU"],
 ] as const;
 
 const Compensation = ["MS_BRDF_ENERGY_CONSERVATION", "ENVIRONMENTBRDF"];
@@ -116,7 +118,7 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
         return matches[0];
     }
 
-    for (const [language, source, functionsSource, platformName] of Languages) {
+    for (const [language, source, functionsSource, pbrFunctionsSource, platformName] of Languages) {
         it(`in ${language}, scales each punctual lobe by 1 + F (1 - Ess) / Ess with the lobe's Fresnel for the light`, () => {
             const all = statements(source, Compensation, platformName);
             expect(compensationStatements(all)).toEqual([...PunctualSpecular, PunctualMetal, PunctualCoat]);
@@ -147,6 +149,9 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             const broadened = functions.slice(functions.indexOf("getGGXDirectionalAlbedoAnalytic"));
             expect(broadened).toContain("getBroadenedBRDFLookup");
             expect(broadened).not.toMatch(/\btexture\w*\(/);
+            // Only OpenPBR includes them, so the classic PBR shaders don't carry them.
+            expect(pbrFunctionsSource).toContain("getEnergyConservationFactor");
+            expect(pbrFunctionsSource).not.toMatch(/getBroadenedBRDFLookup|getGGXDirectionalAlbedoAnalytic/);
             // Without the compensation, for the anisotropic lobes, and for area lights, which don't broaden the lobes, nothing is looked up.
             expect(broadenedLookups(statements(source, ["MS_BRDF_ENERGY_CONSERVATION"], platformName))).toEqual([]);
             expect(broadenedLookups(statements(source, [...Compensation, "ANISOTROPIC", "ANISOTROPIC_BASE"], platformName))).toEqual([BroadenedCoat]);
@@ -210,8 +215,10 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             }
         });
 
-        it(`in ${language}, defines the factor under the same define as the lighting that calls it`, () => {
-            const code = preprocess(functionsSource, ["MS_BRDF_ENERGY_CONSERVATION"], platformName).replace(/\s+/g, "");
+        it(`in ${language}, defines the factor and the broadened lookup under the same define as the lighting that calls them`, () => {
+            expect(preprocess(functionsSource, ["MS_BRDF_ENERGY_CONSERVATION"], platformName)).toContain("getBroadenedBRDFLookup");
+            expect(preprocess(functionsSource, ["ENVIRONMENTBRDF"], platformName)).not.toContain("getBroadenedBRDFLookup");
+            const code = preprocess(pbrFunctionsSource, ["MS_BRDF_ENERGY_CONSERVATION"], platformName).replace(/\s+/g, "");
             expect(code).toMatch(/(?:fn|vec3)getEnergyConservationFactor\([^)]*\)(?:->vec3f)?\{return1\.0\+specularEnvironmentR0\*\(1\.0\/environmentBrdf\.y-1\.0\);\}/);
         });
     }
