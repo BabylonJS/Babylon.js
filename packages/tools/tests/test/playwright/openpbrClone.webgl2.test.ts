@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
+import { type BaseTexture } from "core/Materials/Textures/baseTexture";
+import { type Nullable } from "core/types";
 
 test("OpenPBR clones can sample live texture bindings", async ({ page }) => {
     await page.goto(getGlobalConfig().baseUrl + "/empty.html");
@@ -28,7 +30,7 @@ test("OpenPBR clones can sample live texture bindings", async ({ page }) => {
             const context = canvas.getContext("2d")!;
             context.fillStyle = "lime";
             context.fillRect(0, 0, size, size);
-            const canvasTexture = new B.HtmlElementTexture("live canvas", canvas, { scene });
+            const canvasTexture = new B.HtmlElementTexture("live canvas", canvas, { engine, scene });
 
             const dynamicTexture = new B.DynamicTexture("dynamic canvas", size, scene, false);
             const paintDynamicTexture = (color: string) => {
@@ -55,7 +57,7 @@ test("OpenPBR clones can sample live texture bindings", async ({ page }) => {
             });
             await copy.effect.whenCompiledAsync();
 
-            const sample = async (texture: typeof material.baseColorTexture) => {
+            const sample = async (texture: Nullable<BaseTexture>) => {
                 const observer = copy.onApplyObservable.add(() => copy.effect.setTexture("source", texture));
                 renderer.render(copy, output);
                 copy.onApplyObservable.remove(observer);
