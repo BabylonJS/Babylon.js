@@ -422,12 +422,16 @@ export class Grid extends Container {
         }
 
         let top = 0;
+        // Round where each row ends rather than each height, so the rounded heights add up to the available height
+        let heightPercentage = 0;
         index = 0;
         for (const rowDefinition of this._rowDefinitions) {
             tops.push(top);
 
             if (!rowDefinition.isPixel) {
-                const height = Math.round((rowDefinition.value / globalHeightPercentage) * availableHeight);
+                const start = Math.round((heightPercentage / globalHeightPercentage) * availableHeight);
+                heightPercentage += rowDefinition.value;
+                const height = Math.round((heightPercentage / globalHeightPercentage) * availableHeight) - start;
                 top += height;
                 heights[index] = height;
             } else {
@@ -450,11 +454,14 @@ export class Grid extends Container {
         }
 
         let left = 0;
+        let widthPercentage = 0;
         index = 0;
         for (const columnDefinition of this._columnDefinitions) {
             lefts.push(left);
             if (!columnDefinition.isPixel) {
-                const width = Math.round((columnDefinition.value / globalWidthPercentage) * availableWidth);
+                const start = Math.round((widthPercentage / globalWidthPercentage) * availableWidth);
+                widthPercentage += columnDefinition.value;
+                const width = Math.round((widthPercentage / globalWidthPercentage) * availableWidth) - start;
                 left += width;
                 widths[index] = width;
             } else {

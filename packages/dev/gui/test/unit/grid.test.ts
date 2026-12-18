@@ -1,0 +1,47 @@
+import { describe, expect, it } from "vitest";
+import { Grid } from "../../src/2D/controls/grid";
+
+function getDefinitions(grid: Grid, width: number, height: number) {
+    grid._currentMeasure.copyFromFloats(0, 0, width, height);
+    let result: { lefts: number[]; tops: number[]; widths: number[]; heights: number[] } | undefined;
+    grid["_getGridDefinitions"]((lefts: number[], tops: number[], widths: number[], heights: number[]) => {
+        result = { lefts, tops, widths, heights };
+    });
+    return result!;
+}
+
+describe("Grid", () => {
+    it("fills the grid exactly with rows and columns whose sizes are not whole pixels", () => {
+        const grid = new Grid("grid");
+        for (let i = 0; i < 3; i++) {
+            grid.addRowDefinition(1 / 3);
+        }
+        for (let i = 0; i < 6; i++) {
+            grid.addColumnDefinition(1 / 6);
+        }
+
+        const { lefts, tops, widths, heights } = getDefinitions(grid, 100, 200);
+
+        // 200 / 3 is 66.67 and 100 / 6 is 16.67, which rounded one by one add up to 201 and 102 pixels
+        expect(heights).toEqual([67, 66, 67]);
+        expect(tops).toEqual([0, 67, 133]);
+        expect(widths).toEqual([17, 16, 17, 17, 16, 17]);
+        expect(lefts).toEqual([0, 17, 33, 50, 67, 83]);
+    });
+
+    it("shares what pixel rows and columns leave between the others", () => {
+        const grid = new Grid("grid");
+        grid.addRowDefinition(0.5);
+        grid.addRowDefinition(10, true);
+        grid.addRowDefinition(0.5);
+        grid.addColumnDefinition(25, true);
+        grid.addColumnDefinition(1);
+
+        const { lefts, tops, widths, heights } = getDefinitions(grid, 100, 101);
+
+        expect(heights).toEqual([46, 10, 45]);
+        expect(tops).toEqual([0, 46, 56]);
+        expect(widths).toEqual([25, 75]);
+        expect(lefts).toEqual([0, 25]);
+    });
+});
