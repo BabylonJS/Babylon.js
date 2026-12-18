@@ -59,4 +59,19 @@ describe("Grid", () => {
         expect(tops[1] + heights[1]).toBeLessThanOrEqual(50.5);
         expect(lefts[1] + widths[1]).toBeLessThanOrEqual(50.5);
     });
+
+    it("does not produce a negative row or column size when the fraction is above 0.5", () => {
+        // With availableHeight=50.7 and rows [0.998, 0.002], the first endpoint rounds to 51.
+        // Before the start cap, row 2 starts at 51 but ends at min(51, 50.7)=50.7, giving height -0.3.
+        const grid = new Grid("grid");
+        grid.addRowDefinition(0.998);
+        grid.addRowDefinition(0.002);
+
+        const { tops, heights } = getDefinitions(grid, 100, 50.7);
+
+        expect(heights[0]).toBeGreaterThanOrEqual(0);
+        expect(heights[1]).toBeGreaterThanOrEqual(0);
+        // Each row starts where the previous one ends.
+        expect(tops[1]).toBe(tops[0] + heights[0]);
+    });
 });

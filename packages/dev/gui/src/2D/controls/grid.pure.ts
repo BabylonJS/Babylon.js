@@ -430,7 +430,7 @@ export class Grid extends Container {
             tops.push(top);
 
             if (!rowDefinition.isPixel) {
-                const start = Math.round((heightPercentage / globalHeightPercentage) * availableHeight);
+                const start = Math.min(Math.round((heightPercentage / globalHeightPercentage) * availableHeight), availableHeight);
                 heightPercentage += rowDefinition.value;
                 const end = Math.min(Math.round((heightPercentage / globalHeightPercentage) * availableHeight), availableHeight);
                 const height = end - start;
@@ -461,7 +461,7 @@ export class Grid extends Container {
         for (const columnDefinition of this._columnDefinitions) {
             lefts.push(left);
             if (!columnDefinition.isPixel) {
-                const start = Math.round((widthPercentage / globalWidthPercentage) * availableWidth);
+                const start = Math.min(Math.round((widthPercentage / globalWidthPercentage) * availableWidth), availableWidth);
                 widthPercentage += columnDefinition.value;
                 const end = Math.min(Math.round((widthPercentage / globalWidthPercentage) * availableWidth), availableWidth);
                 const width = end - start;
