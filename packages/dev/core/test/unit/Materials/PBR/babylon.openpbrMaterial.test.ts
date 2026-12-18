@@ -11,6 +11,8 @@ import { openpbrDirectLighting as openpbrDirectLightingGLSL } from "core/Shaders
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
 import { pbrDirectLightingFunctions as pbrDirectLightingFunctionsGLSL } from "core/Shaders/ShadersInclude/pbrDirectLightingFunctions";
 import { pbrDirectLightingFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrDirectLightingFunctions";
+import { openpbrEnvironmentLighting as openpbrEnvironmentLightingGLSL } from "core/Shaders/ShadersInclude/openpbrEnvironmentLighting";
+import { openpbrEnvironmentLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrEnvironmentLighting";
 import { openpbrIblFunctions as openpbrIblFunctionsGLSL } from "core/Shaders/ShadersInclude/openpbrIblFunctions";
 import { openpbrIblFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrIblFunctions";
 import { openpbrDirectLightingInit as openpbrDirectLightingInitGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLightingInit";
@@ -204,7 +206,9 @@ describe("OpenPBRMaterial", () => {
             expect(shader).toContain("slab_coat=computeOpenPBRAreaSpecularLighting(");
             expect(shader).toContain("baseDielectricReflectance.coloredF0");
             expect(shader).toContain("baseConductorReflectance.coloredF0");
-            expect(shader).toMatch(/material_dielectric_gloss(?:: vec3f)?\s*=\s*material_dielectric_base\s*\*\s*\(1\.0f?\s*-\s*specularFresnel\)\s*\+\s*slab_glossy\s*;/);
+            expect(shader).toMatch(
+                /material_dielectric_gloss(?:: vec3f)?\s*=\s*material_dielectric_base\s*\*\s*\(1\.0f?\s*-\s*specularFresnel\)\s*\+\s*slab_glossy\s*\*\s*coat_base_darkening\s*;/
+            );
         });
 
         it.each([
@@ -256,6 +260,54 @@ describe("OpenPBRMaterial", () => {
             expect(openpbrDirectLightingWGSL.shader).toContain(
                 "slab_metal=computeSpecularLighting(preInfo{X},normalW,vec3f(1.0f),coloredFresnel,specular_roughness,shadowedLightColor)"
             );
+        });
+    });
+
+    describe("Coat darkening", () => {
+        it.each([
+            ["GLSL", openpbrPixelShaderGLSL.shader, openpbrDirectLightingGLSL.shader, openpbrEnvironmentLightingGLSL.shader],
+            ["WGSL", openpbrPixelShaderWGSL.shader, openpbrDirectLightingWGSL.shader, openpbrEnvironmentLightingWGSL.shader],
+        ])("computes the spec's darkening once and applies it in both lighting paths in %s", (_language, fragment, direct, environment) => {
+            // Delta = (1 - K) / (1 - E_b * K), weighted by coat_weight * coat_darkening, before either lighting path runs.
+            const darkening = fragment.search(/coat_base_darkening=mix\(vec3f?\(1\.0f?\),\(1\.0f?-K\)\/\(1\.0f?-baseAlbedo\*K\),coat_darkening_weight\)/);
+            expect(darkening).toBeGreaterThan(-1);
+            expect(fragment).toMatch(/coat_darkening_weight(?:: f32)?=coat_weight\*coat_darkening;/);
+            expect(fragment.indexOf("#include<openpbrEnvironmentLighting>")).toBeGreaterThan(darkening);
+            expect(fragment.indexOf("#include<openpbrDirectLighting>[0..maxSimultaneousLights]")).toBeGreaterThan(darkening);
+            // E_b weights the slabs as the lighting composes them, which is only known once the translucency weight is.
+            const blockStart = fragment.indexOf("coat_darkening_weight>0.0");
+            const block = fragment.slice(blockStart, darkening);
+            expect(blockStart).toBeGreaterThan(fragment.lastIndexOf("surface_translucency_weight="));
+            expect(block).toMatch(/baseDiffuseAlbedo(?:: vec3f)?=\(1\.0f?-surface_translucency_weight\)\*base_color;/);
+            // The subsurface uniforms are not uploaded without SUBSURFACE_SLAB, so they are only read under it.
+            expect(block).toMatch(/#ifdef SUBSURFACE_SLAB\n[^#]*subsurface_color;\n#endif/);
+            expect(block.replace(/#ifdef SUBSURFACE_SLAB\n[^#]*\n#endif/, "")).not.toContain("subsurface_");
+            // K_s uses the coat's own F0 and F90, so an index-matched coat returns no light.
+            expect(block).toMatch(/coatInterfaceReflectance(?:: ReflectanceParams)?=dielectricReflectance\(coat_ior,1\.0f?,vec3f?\(1\.0f?\),1\.0f?\)/);
+            expect(block).toContain("coatInterfaceReflectance.F0,coatInterfaceReflectance.F90)");
+            for (const lighting of [direct, environment]) {
+                // The coat's absorption keeps only its tint; the darkening goes on the parts of the base that reflect.
+                expect(lighting).toContain("coatAbsorption=colored_transmission;");
+                // The translucent slab keeps the light that passed straight through its transmission share and darkens the rest.
+                expect(lighting).toMatch(
+                    /slab_diffuse(?:_ibl)?\*base_color\.rgb\*coat_base_darkening,mix\(slab_translucent_forward(?:_ibl)?\*coat_darkening_transmission_share,slab_translucent(?:_base_ibl)?,coat_base_darkening\),surface_translucency_weight\)/
+                );
+                expect(lighting).toMatch(/slab_metal(?:_ibl)?\*coat_base_darkening,base_metalness\)/);
+                expect(lighting).not.toContain("darkened_transmission");
+            }
+            expect(direct).toContain("slab_glossy*specularColoredFresnel*coat_base_darkening;");
+            expect(environment).toContain("slab_glossy_ibl*dielectricIblColoredFresnel*coat_base_darkening;");
+            // Every assignment of the translucent slab has a matching forward part, outside the branch without the environment.
+            expect(direct.match(/[;{}\n]slab_translucent=/g)?.length).toBe(4);
+            expect(direct.match(/[;{}\n]slab_translucent_forward=/g)?.length).toBe(3);
+            expect(direct).toContain("slab_translucent_forward=slab_translucent;");
+            // Without the environment, the translucent slab is all light that came straight through, so only its subsurface
+            // share is darkened.
+            expect(environment).toContain(
+                "mix(slab_translucent_base_ibl.rgb*coat_darkening_transmission_share,slab_translucent_base_ibl.rgb,coat_base_darkening),surface_translucency_weight)"
+            );
+            expect(fragment).toMatch(/coat_darkening_transmission_share(?:: f32)?=coat_darkening_transmission_fraction\/max\(surface_translucency_weight,1e-6f?\);/);
+            expect(environment.match(/[;{}\n]slab_translucent_forward_ibl\+?=/g)?.length).toBe(3);
         });
     });
 

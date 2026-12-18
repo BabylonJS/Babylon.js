@@ -1,0 +1,343 @@
+import { expect, test, type Page } from "@playwright/test";
+import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
+
+// OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
+const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+
+// How long each case may take to compile its shaders before the test fails.
+const ReadyTimeoutMs = 10000;
+
+// Size of the square render target the cases render to. It is odd, so the center pixel looks straight down the view axis.
+const TargetSize = 17;
+
+// A diffuse base with a different albedo in each channel, so the albedo-dependent darkening differs per channel.
+const BaseColor: [number, number, number] = [0.8, 0.4, 0.1];
+
+const CoatIor = 1.5;
+
+// The cosine of the angle between the light and the normal when the light is offset from the mirror direction.
+const OffsetNdotL = Math.SQRT1_2;
+
+/**
+ * The Fresnel-weighted hemispherical albedo of a dielectric interface, from the d'Eon (2021) fit the OpenPBR spec gives.
+ * @param eta the IOR relative to the outside medium, in [1, 3]
+ * @returns the albedo
+ */
+function fresnelAlbedo(eta: number): number {
+    return Math.log((10893 * eta - 1438.2) / (-774.4 * eta * eta + 10212 * eta + 1));
+}
+
+/**
+ * The coat darkening factor of the OpenPBR 1.1 spec (coat darkening section): Delta = (1 - K) / (1 - E_b * K).
+ * @param baseAlbedo the albedo of the base at normal incidence, E_b
+ * @param k the fraction of the light leaving the base that the coat returns to it
+ * @returns the darkening factor
+ */
+function specCoatDarkening(baseAlbedo: number, k: number): number {
+    return (1 - k) / (1 - baseAlbedo * k);
+}
+
+/**
+ * The spec's internal reflection coefficient of a coat over a rough base: K_r = 1 - (1 - E_F(eta)) / eta^2.
+ * @param eta the coat IOR relative to the outside medium
+ * @returns K_r
+ */
+function roughBaseK(eta: number): number {
+    return 1 - (1 - fresnelAlbedo(eta)) / (eta * eta);
+}
+
+/** OpenPBRMaterial properties to set, by name. Colors are linear RGB triplets. */
+type MaterialInputs = Record<string, number | [number, number, number]>;
+
+/**
+ * One material, rendered after each stage of inputs is applied to it in turn.
+ */
+interface ICoatCase {
+    /** Names the case in failure messages. */
+    name: string;
+    /** The inputs to apply before each render; every stage after the first changes the same material. */
+    stages: MaterialInputs[];
+}
+
+/**
+ * How the plane is seen and lit.
+ */
+interface ICoatSceneSetup {
+    /** The cosine of the angle between the view direction and the plane's normal at the center pixel. */
+    ndotV: number;
+    /** Where the light comes from: 45 degrees off the normal away from the mirror direction, the mirror direction of the view, or behind the plane. */
+    light: "offset" | "mirror" | "behind";
+    /** The light's intensity. Defaults to pi, which makes a white Lambert base under a light along its normal read 1. */
+    intensity?: number;
+}
+
+/**
+ * Loads Babylon.js with the asset requests served locally, and creates the engine.
+ * @param page the page to prepare
+ * @param engineName the engine to create
+ */
+async function preparePageAsync(page: Page, engineName: "webgl2" | "webgpu"): Promise<void> {
+    await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
+    await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
+    await page.waitForSelector("#babylon-canvas");
+    // Check the version first: a published build older than OpenPBRMaterial would never pass the wait below.
+    await page.waitForFunction(() => !!window.BABYLON?.Engine);
+    await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+    await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
+    await page.evaluate(evaluateInitEngine, { engineName });
+}
+
+/**
+ * Renders each case on an OpenPBR plane lit by a directional light, into a float target with linear
+ * output, and reads the center pixel after each stage. Skips the test when the engine cannot render to float textures.
+ * @param page a page prepared by preparePageAsync
+ * @param setup how the plane is seen and lit
+ * @param cases the materials to render
+ * @returns the center pixel's linear RGB after each stage of each case, by case name
+ */
+async function renderCoatCasesAsync(page: Page, setup: ICoatSceneSetup, cases: ICoatCase[]): Promise<Record<string, number[][]>> {
+    const result = await page.evaluate(
+        async ({ setup, cases, offsetNdotL, readyTimeoutMs, size }) => {
+            const BABYLON = window.BABYLON;
+            const engine = window.engine!;
+            if (!engine.getCaps().textureFloatRender) {
+                return null;
+            }
+            const scene = new BABYLON.Scene(engine);
+            // A clear color that no case renders, so a plane that is not drawn fails the checks.
+            scene.clearColor = new BABYLON.Color4(0.9, 0, 0.9, 1);
+            // Write linear lighting to the float target, with no tone mapping or gamma.
+            scene.imageProcessingConfiguration.applyByPostProcess = true;
+            const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -2), scene);
+            camera.setTarget(BABYLON.Vector3.Zero());
+            // The plane faces -Z, toward the camera, then turns about Y until its normal makes the requested angle with the view.
+            const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 2 }, scene);
+            plane.rotation.y = Math.acos(setup.ndotV);
+            const normal = BABYLON.Vector3.TransformNormal(new BABYLON.Vector3(0, 0, -1), plane.computeWorldMatrix(true)).normalize();
+            const toCamera = new BABYLON.Vector3(0, 0, -1);
+            const tangent = BABYLON.Vector3.Cross(normal, BABYLON.Vector3.Up()).normalize();
+            let toLight: InstanceType<typeof BABYLON.Vector3>;
+            if (setup.light === "mirror") {
+                toLight = normal.scale(2 * BABYLON.Vector3.Dot(normal, toCamera)).subtract(toCamera);
+            } else if (setup.light === "behind") {
+                toLight = normal.scale(-Math.cos(Math.PI / 6)).add(tangent.scale(Math.sin(Math.PI / 6)));
+            } else {
+                toLight = normal.scale(offsetNdotL).add(tangent.scale(Math.sqrt(1 - offsetNdotL * offsetNdotL)));
+            }
+            const light = new BABYLON.DirectionalLight("light", toLight.normalize().negate(), scene);
+            light.intensity = setup.intensity ?? Math.PI;
+
+            const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
+            target.activeCamera = camera;
+            target.renderList = [plane];
+
+            const readings: Record<string, number[][]> = {};
+            for (const coatCase of cases) {
+                const material = new BABYLON.OpenPBRMaterial(coatCase.name, scene);
+                // Render with the shader the current inputs require, not the previous one while it compiles.
+                material.allowShaderHotSwapping = false;
+                plane.material = material;
+                readings[coatCase.name] = [];
+                for (const stage of coatCase.stages) {
+                    for (const [name, value] of Object.entries(stage)) {
+                        (material as unknown as Record<string, unknown>)[name] = Array.isArray(value) ? BABYLON.Color3.FromArray(value) : value;
+                    }
+                    // Each render is a new frame, so the material prepares its defines again.
+                    scene.incrementRenderId();
+                    const deadline = performance.now() + readyTimeoutMs;
+                    while (!target.isReadyForRendering()) {
+                        if (performance.now() > deadline) {
+                            throw new Error(`The "${coatCase.name}" case did not become ready within ${readyTimeoutMs} ms`);
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 16));
+                    }
+                    target.render();
+                    const pixel = new Float32Array(4);
+                    const read = await target.readPixels(0, 0, pixel, true, false, (size - 1) / 2, (size - 1) / 2, 1, 1);
+                    if (!read) {
+                        throw new Error(`The "${coatCase.name}" case could not be read back`);
+                    }
+                    // Every stage must draw the plane: the clear color showing means nothing was rendered.
+                    if (Math.abs(pixel[0] - 0.9) < 1e-3 && Math.abs(pixel[1]) < 1e-3 && Math.abs(pixel[2] - 0.9) < 1e-3) {
+                        throw new Error(`Stage ${readings[coatCase.name].length} of the "${coatCase.name}" case shows the clear color, so nothing was drawn`);
+                    }
+                    readings[coatCase.name].push(Array.from(pixel).slice(0, 3));
+                }
+                material.dispose();
+            }
+            scene.dispose();
+            return readings;
+        },
+        { setup, cases, offsetNdotL: OffsetNdotL, readyTimeoutMs: ReadyTimeoutMs, size: TargetSize }
+    );
+    test.skip(result === null, "Rendering to float textures is not supported");
+    return result!;
+}
+
+// A purely diffuse base under a full clear coat: no specular lobe of its own, and an albedo that equals the base color.
+const CoatedDiffuse: MaterialInputs = { baseColor: BaseColor, specularWeight: 0, coatWeight: 1, coatIor: CoatIor, coatRoughness: 0.1 };
+
+/**
+ * Registers the OpenPBR coat darkening tests.
+ * @param engineName the engine to run the tests with ("webgl2" or "webgpu")
+ */
+export function evaluateOpenPBRCoatDarkeningTests(engineName: "webgl2" | "webgpu") {
+    test.beforeEach(async ({ page }) => {
+        await preparePageAsync(page, engineName);
+    });
+
+    test.afterEach(async ({ page }) => {
+        await page.evaluate(evaluateDisposeEngine);
+    });
+
+    test(`OpenPBR coat darkening follows the base albedo as the spec defines (${engineName})`, async ({ page }) => {
+        const readings = await renderCoatCasesAsync(page, { ndotV: 1, light: "offset" }, [
+            { name: "uncoated", stages: [{ ...CoatedDiffuse, coatWeight: 0 }] },
+            { name: "darkened", stages: [{ ...CoatedDiffuse, coatDarkening: 1 }] },
+            { name: "undarkened", stages: [{ ...CoatedDiffuse, coatDarkening: 0 }] },
+            // A black base leaves only the coat's own reflection, which both coated cases share.
+            { name: "coatOnly", stages: [{ ...CoatedDiffuse, baseColor: [0, 0, 0] }] },
+        ]);
+        const [uncoated, darkened, undarkened, coatOnly] = ["uncoated", "darkened", "undarkened", "coatOnly"].map((name) => readings[name][0]);
+        const message = JSON.stringify(readings);
+
+        for (let channel = 0; channel < 3; channel++) {
+            // Without a coat, the base is plain Lambert: albedo / pi * irradiance, with the light's intensity of pi.
+            // This also fails when the plane is not drawn and the clear color shows.
+            expect(uncoated[channel], `uncoated channel ${channel}: ${message}`).toBeCloseTo(BaseColor[channel] * OffsetNdotL, 3);
+            // The coat's own reflection is small here, so the base dominates the coated cases.
+            expect(coatOnly[channel], message).toBeLessThan(0.01);
+        }
+
+        // coat_darkening = 0 must leave no albedo-dependent darkening: the coat then dims every channel of the base by
+        // the same transmission.
+        const undarkenedBase = undarkened.map((value, channel) => value - coatOnly[channel]);
+        const transmission = undarkenedBase.map((value, channel) => value / uncoated[channel]);
+        expect(transmission[0], message).toBeGreaterThan(0.9);
+        for (let channel = 1; channel < 3; channel++) {
+            expect(transmission[channel], `coat transmission of channel ${channel} without darkening: ${message}`).toBeCloseTo(transmission[0], 3);
+        }
+
+        // With coat_darkening = 1, the base is further scaled by the spec's Delta, which darkens a dark base more. The base
+        // has no specular lobe, so it counts as rough and K = K_r.
+        for (let channel = 0; channel < 3; channel++) {
+            const darkening = (darkened[channel] - coatOnly[channel]) / undarkenedBase[channel];
+            const expected = specCoatDarkening(BaseColor[channel], roughBaseK(CoatIor));
+            expect(Math.abs(darkening - expected), `darkening of channel ${channel}, expected ${expected}: ${message}`).toBeLessThan(0.005);
+        }
+    });
+
+    test(`OpenPBR coat darkening ignores the subsurface inputs once subsurface is disabled (${engineName})`, async ({ page }) => {
+        const readings = await renderCoatCasesAsync(page, { ndotV: 1, light: "offset" }, [
+            // A green subsurface color, then a subsurface weight of 0 on the same material. The subsurface uniforms are not
+            // uploaded once SUBSURFACE_SLAB is off, so the shader must not read them.
+            { name: "disabled", stages: [{ ...CoatedDiffuse, subsurfaceWeight: 1, subsurfaceColor: [0.1, 0.9, 0.1] }, { subsurfaceWeight: 0 }] },
+            { name: "fresh", stages: [CoatedDiffuse] },
+        ]);
+        const [withSubsurface, disabled] = readings.disabled;
+        const [fresh] = readings.fresh;
+        const message = JSON.stringify(readings);
+
+        // The subsurface slab really rendered first, and the fresh material really is lit.
+        expect(Math.max(...withSubsurface.map((value, channel) => Math.abs(value - fresh[channel]))), message).toBeGreaterThan(0.01);
+        expect(fresh[0], message).toBeGreaterThan(0.1);
+        for (let channel = 0; channel < 3; channel++) {
+            expect(Math.abs(disabled[channel] - fresh[channel]), `channel ${channel} after disabling subsurface: ${message}`).toBeLessThan(1e-4);
+        }
+    });
+
+    test(`OpenPBR coat darkening leaves the light a fully transmitting base passes through (${engineName})`, async ({ page }) => {
+        // A clear dielectric that transmits fully, lit from behind: its diffuse slab, and so its base color, has no weight.
+        const transmitting: MaterialInputs = { ...CoatedDiffuse, specularWeight: 1, baseMetalness: 0, transmissionWeight: 1, baseColor: [0.9, 0.05, 0.05] };
+        const readings = await renderCoatCasesAsync(page, { ndotV: 1, light: "behind", intensity: 10 * Math.PI }, [
+            { name: "red", stages: [transmitting] },
+            { name: "blue", stages: [{ ...transmitting, baseColor: [0.05, 0.05, 0.9] }] },
+            { name: "undarkened", stages: [{ ...transmitting, coatDarkening: 0 }] },
+            { name: "uncoated", stages: [{ ...transmitting, coatWeight: 0 }] },
+            { name: "tinted", stages: [{ ...transmitting, coatColor: [1, 0.5, 0.25] }] },
+        ]);
+        const [red, blue, undarkened, uncoated, tinted] = ["red", "blue", "undarkened", "uncoated", "tinted"].map((name) => readings[name][0]);
+        const message = JSON.stringify(readings);
+
+        // Light reaches the camera through the plane.
+        expect(uncoated[1], message).toBeGreaterThan(0.01);
+        // The coat's own Fresnel transmission still dims the transmitted light, equally in every channel.
+        const coatTransmission = red.map((value, channel) => value / uncoated[channel]);
+        expect(coatTransmission[0], message).toBeGreaterThan(0.5);
+        expect(coatTransmission[0], message).toBeLessThan(0.999);
+        for (let channel = 0; channel < 3; channel++) {
+            const tolerance = 1e-4 + 1e-3 * red[channel];
+            expect(coatTransmission[channel], `coat transmission of channel ${channel}: ${message}`).toBeCloseTo(coatTransmission[0], 3);
+            // No darkening factor reaches the transmitted light, so neither coat_darkening nor the base color changes it.
+            expect(Math.abs(red[channel] - undarkened[channel]), `channel ${channel} with and without coat darkening: ${message}`).toBeLessThan(tolerance);
+            expect(Math.abs(red[channel] - blue[channel]), `channel ${channel} with a red and a blue base color: ${message}`).toBeLessThan(tolerance);
+        }
+        // The coat color still tints it; at normal incidence the path through the coat is its thickness, so by exactly the coat color.
+        [1, 0.5, 0.25].forEach((coatColor, channel) => {
+            expect(tinted[channel] / red[channel], `coat tint of channel ${channel}: ${message}`).toBeCloseTo(coatColor, 3);
+        });
+    });
+
+    test(`OpenPBR coat darkening still darkens the light a scattering transmission volume sends back (${engineName})`, async ({ page }) => {
+        // Lit from the front: a clear glass passes the light through, while an optically thick, strongly scattering volume
+        // scatters much of it back toward the viewer.
+        const glass: MaterialInputs = { ...CoatedDiffuse, specularWeight: 1, baseMetalness: 0, transmissionWeight: 1 };
+        const milky: MaterialInputs = { ...glass, transmissionDepth: 0.01, transmissionScatter: [0.8, 0.8, 0.8] };
+        const readings = await renderCoatCasesAsync(page, { ndotV: 1, light: "offset" }, [
+            { name: "glass", stages: [glass] },
+            { name: "glassUndarkened", stages: [{ ...glass, coatDarkening: 0 }] },
+            { name: "milky", stages: [milky] },
+            { name: "milkyUndarkened", stages: [{ ...milky, coatDarkening: 0 }] },
+        ]);
+        const [glassDarkened, glassUndarkened, milkyDarkened, milkyUndarkened] = ["glass", "glassUndarkened", "milky", "milkyUndarkened"].map((name) => readings[name][0]);
+        const message = JSON.stringify(readings);
+
+        // The scattered-back light is visible, and coat darkening reduces it like any light the base sends back up.
+        expect(milkyUndarkened[1], message).toBeGreaterThan(0.01);
+        expect(milkyDarkened[1] / milkyUndarkened[1], message).toBeLessThan(0.9);
+        // The clear glass sends nothing back but its Fresnel reflection, which is zero against a coat of the same IOR, so
+        // coat darkening leaves it unchanged.
+        for (let channel = 0; channel < 3; channel++) {
+            expect(Math.abs(glassDarkened[channel] - glassUndarkened[channel]), `glass channel ${channel}: ${message}`).toBeLessThan(1e-4 + 1e-3 * glassUndarkened[channel]);
+        }
+    });
+
+    test(`OpenPBR coat darkening vanishes for an index-matched coat at grazing incidence (${engineName})`, async ({ page }) => {
+        // A gray metal seen at N.V = 0.1, lit from the mirror direction. Its own roughness keeps the highlight broad.
+        const ndotV = 0.1;
+        const metal: MaterialInputs = { baseColor: [0.5, 0.5, 0.5], baseMetalness: 1, specularRoughness: 0.3, coatWeight: 1, coatRoughness: 0.2 };
+        const readings = await renderCoatCasesAsync(page, { ndotV, light: "mirror", intensity: 0.01 }, [
+            { name: "matchedDarkened", stages: [{ ...metal, coatIor: 1, coatDarkening: 1 }] },
+            { name: "matchedUndarkened", stages: [{ ...metal, coatIor: 1, coatDarkening: 0 }] },
+            { name: "coatedDarkened", stages: [{ ...metal, coatIor: CoatIor, coatDarkening: 1 }] },
+            { name: "coatedUndarkened", stages: [{ ...metal, coatIor: CoatIor, coatDarkening: 0 }] },
+            // Without specular weight the metal reflects nothing, which leaves the coat's own reflection.
+            { name: "coatOnly", stages: [{ ...metal, coatIor: CoatIor, specularWeight: 0 }] },
+        ]);
+        const [matchedDarkened, matchedUndarkened, coatedDarkened, coatedUndarkened, coatOnly] = [
+            "matchedDarkened",
+            "matchedUndarkened",
+            "coatedDarkened",
+            "coatedUndarkened",
+            "coatOnly",
+        ].map((name) => readings[name][0]);
+        const message = JSON.stringify(readings);
+
+        // Positive control: a real coat does darken this metal, by the spec's Delta. The metal is smooth enough to blend
+        // in the smooth-base K_s = F(N.V), here Schlick with F0 = 0.04, by 1 - roughness.
+        const smoothK = 0.04 + 0.96 * Math.pow(1 - ndotV, 5);
+        const k = smoothK + (roughBaseK(CoatIor) - smoothK) * 0.3;
+        const expected = specCoatDarkening(0.5, k);
+        const coatedDarkening = (coatedDarkened[1] - coatOnly[1]) / (coatedUndarkened[1] - coatOnly[1]);
+        expect(coatedUndarkened[1] - coatOnly[1], message).toBeGreaterThan(0.01);
+        expect(Math.abs(coatedDarkening - expected), `darkening by a coat of IOR ${CoatIor}, expected ${expected}: ${message}`).toBeLessThan(0.01);
+
+        // A coat with the IOR of air reflects nothing, so it returns nothing to the base. Only the rough-base term's fit
+        // residual, about 0.2% of the rough part, remains.
+        expect(matchedUndarkened[1], message).toBeGreaterThan(0.01);
+        for (let channel = 0; channel < 3; channel++) {
+            expect(Math.abs(matchedDarkened[channel] / matchedUndarkened[channel] - 1), `channel ${channel} under an index-matched coat: ${message}`).toBeLessThan(0.002);
+        }
+    });
+}

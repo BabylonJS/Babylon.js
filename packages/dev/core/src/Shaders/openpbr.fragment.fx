@@ -133,6 +133,8 @@ void main(void) {
     #endif
 
     // _____________________________ Compute Geometry info for base layer _________________________
+    // Coat darkening depends on the roughness of the base itself, before the coat is accounted for.
+    float coat_darkening_base_roughness = specular_roughness;
     // Adjust the base roughness to account for the coat layer. Equation 61 in OpenPBR spec.
     specular_roughness = mix(specular_roughness, pow(min(1.0, pow(specular_roughness, 4.0) + 2.0 * pow(coat_roughness, 4.0)), 0.25), coat_weight);
 
@@ -345,6 +347,55 @@ void main(void) {
 
         float transmission_roughness_alpha = transmission_roughness * transmission_roughness;
     #endif
+    // _____________________________ Coat Darkening _______________________________
+    // The coat reflects part of the light leaving the base back down into it, which darkens the base. Following the
+    // OpenPBR spec (coat darkening section), the whole base is scaled by mix(1, Delta, coat_weight * coat_darkening)
+    // with Delta = (1 - K) / (1 - E_b * K), where E_b is the albedo of the base at normal incidence and K the fraction of
+    // the light leaving the base that the coat returns to it. Both lighting paths apply it to the light the base reflects or
+    // scatters back. Unlike the spec, which scales the whole base, they leave the light that passes straight through the
+    // transmission slab alone: it leaves the base as a beam, so the coat reflects back only its Fresnel share (already
+    // counted by the coat's own transmission), not the diffuse internal reflection K describes.
+    vec3 coat_base_darkening = vec3(1.0);
+    // The share of the base's dielectric weight that the transmission slab takes.
+    #ifdef TRANSMISSION_SLAB
+        float coat_darkening_transmission_fraction = min(transmission_weight, surface_translucency_weight);
+    #else
+        float coat_darkening_transmission_fraction = 0.0;
+    #endif
+    float coat_darkening_weight = coat_weight * coat_darkening;
+    if (coat_darkening_weight > 0.0) {
+        // For a rough base, K_r = 1 - (1 - E_F) / eta^2, where E_F is the hemispherical albedo of the coat's Fresnel
+        // factor, from the d'Eon (2021) fit given by the spec for eta in [1, 3]. Below 1, K_r reduces to E_F(1 / eta).
+        float coatEta = coat_ior >= 1.0 ? coat_ior : 1.0 / max(coat_ior, 0.01);
+        float fitEta = min(coatEta, 3.0);
+        float coatFresnelAlbedo = log((10893.0 * fitEta - 1438.2) / (-774.4 * fitEta * fitEta + 10212.0 * fitEta + 1.0));
+        float roughBaseK = coat_ior >= 1.0 ? 1.0 - (1.0 - coatFresnelAlbedo) / (coatEta * coatEta) : coatFresnelAlbedo;
+        // For a smooth base, K_s is the coat's Fresnel factor in the view direction, from the coat's own F0 and F90 (not
+        // weighted by coat_weight). dielectricReflectance takes F90 to 0 as the coat's IOR approaches air's, so an
+        // index-matched coat returns no light.
+        ReflectanceParams coatInterfaceReflectance = dielectricReflectance(coat_ior, 1.0, vec3(1.0), 1.0);
+        float smoothBaseK = fresnelSchlickGGX(clamp(coatGeoInfo.NdotV, 0.0, 1.0), coatInterfaceReflectance.F0, coatInterfaceReflectance.F90);
+        // Blend the two by the base roughness. The dielectric base counts as rough except where its specular lobe reflects.
+        float baseDielectricRoughness = mix(1.0, coat_darkening_base_roughness, clamp(baseDielectricReflectance.F0, 0.0, 1.0));
+        float baseRoughness = mix(baseDielectricRoughness, coat_darkening_base_roughness, base_metalness);
+        // Keep K below 1 so that a white base at grazing incidence gets Delta = 1 rather than 0 / 0.
+        float K = min(mix(smoothBaseK, roughBaseK, baseRoughness), 0.9999);
+        // E_b blends the normal-incidence albedos of the base slabs with the weights the lighting composes them with. The
+        // dielectric reflects specularly over the diffuse slab (base_color), the subsurface slab (subsurface_color) and
+        // the transmission slab, which adds no albedo of its own: the light it refracts leaves through the volume. The
+        // metal's albedo is its F0.
+        vec3 baseDiffuseAlbedo = (1.0 - surface_translucency_weight) * base_color;
+        #ifdef SUBSURFACE_SLAB
+            // The subsurface uniforms are only uploaded while SUBSURFACE_SLAB is defined.
+            baseDiffuseAlbedo += (surface_translucency_weight - coat_darkening_transmission_fraction) * subsurface_color;
+        #endif
+        vec3 baseDielectricAlbedo = baseDielectricReflectance.coloredF0 + (1.0 - baseDielectricReflectance.F0) * baseDiffuseAlbedo;
+        vec3 baseAlbedo = clamp(mix(baseDielectricAlbedo, baseConductorReflectance.coloredF0, base_metalness), 0.0, 1.0);
+        coat_base_darkening = mix(vec3(1.0), (1.0 - K) / (1.0 - baseAlbedo * K), coat_darkening_weight);
+    }
+    // The transmission slab's share of the translucent light, whose straight-through part is not darkened.
+    float coat_darkening_transmission_share = coat_darkening_transmission_fraction / max(surface_translucency_weight, 1e-6);
+
     // __________________ Transmitted Light From Background Refraction ___________________________
     #include<openpbrBackgroundTransmission>
     

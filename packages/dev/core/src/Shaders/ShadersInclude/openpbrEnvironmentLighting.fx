@@ -9,22 +9,6 @@
     float coatIblFresnel = 0.0;
     if (coat_weight > 0.0) {
         coatIblFresnel = computeDielectricIblFresnel(coatReflectance, coatGeoInfo.environmentBrdf);
-    
-        // __________ Coat Darkening _____________
-        // Hemisphere-averaged Fresnel (empirical approximation)
-        float hemisphere_avg_fresnel = coatReflectance.F0 + 0.5 * (1.0 - coatReflectance.F0);
-        float averageReflectance = (coatIblFresnel + hemisphere_avg_fresnel) * 0.5;
-        
-        // Account for roughness - rougher surfaces have more diffuse internal reflections
-        // This reduces the darkening effect as roughness increases
-        float roughnessFactor = 1.0 - coat_roughness * 0.5;
-        averageReflectance *= roughnessFactor;
-
-        // Calculate transmission through multiple internal reflections
-        // This uses the geometric series for infinite reflections:
-        // T = (1-R) / (1 + R + R² + R³ + ...) = (1-R) / (1/(1-R)) = (1-R)²
-        float darkened_transmission = (1.0 - averageReflectance) * (1.0 - averageReflectance);
-        darkened_transmission = mix(1.0, darkened_transmission, coat_darkening);
 
         // View-dependent coat absorption.
         // At normal incidence, coat absorption is simply the coat_color.
@@ -39,7 +23,7 @@
         // a strongly-absorbing coat_color retains significant color at reduced weight.
         float effectivePathLength = coatPathLength * coat_weight;
         vec3 colored_transmission = pow(coat_color, vec3(effectivePathLength));
-        coatAbsorption = colored_transmission * mix(1.0, darkened_transmission, coat_weight);
+        coatAbsorption = colored_transmission;
     }
 #endif
 // _____________________________ Base Diffuse Layer IBL _______________________________________
@@ -341,6 +325,8 @@
     #endif
 
     vec3 slab_translucent_base_ibl = vec3(0.0);
+    // The part of slab_translucent_base_ibl that passes straight through the base, which coat darkening leaves alone.
+    vec3 slab_translucent_forward_ibl = vec3(0.0);
     vec3 slab_subsurface_ibl = vec3(0., 0., 0.);
     #ifdef REFRACTED_ENVIRONMENT
         
@@ -477,6 +463,7 @@
                 vec3 back_scattered_light = scatteredEnvironmentLight * volumeParams.multi_scatter_color;
                 // Lerp between the back and forward scattering.
                 slab_translucent_base_ibl = mix(back_scattered_light, forward_scattered_light, 0.5 + 0.5 * volumeParams.anisotropy);
+                slab_translucent_forward_ibl = forward_scattered_light * (0.5 + 0.5 * volumeParams.anisotropy);
             #else
                 // Direct Transmission (aka forward-scattered light from back side)
                 vec3 forward_scattered_light = forwardScatteredEnvironmentLight * volume_absorption;
@@ -488,9 +475,12 @@
                 // Lerp between the three based on the anisotropy
                 slab_translucent_base_ibl = mix(back_scattered_light, iso_scattered_light, back_to_iso_scattering_blend);
                 slab_translucent_base_ibl = mix(slab_translucent_base_ibl, forward_scattered_light, iso_to_forward_scattering_blend) * transmission_tint;
+                // The same blend without the scattered light leaves the part that passed straight through.
+                slab_translucent_forward_ibl = mix((1.0 - iso_scatter_density) * forward_scattered_light, forward_scattered_light, iso_to_forward_scattering_blend) * transmission_tint;
             #endif
         #else
             slab_translucent_base_ibl += forwardScatteredEnvironmentLight * transmission_tint * volume_absorption;
+            slab_translucent_forward_ibl += forwardScatteredEnvironmentLight * transmission_tint * volume_absorption;
         #endif
     #endif
     
@@ -502,9 +492,11 @@
     slab_glossy_ibl *= specular_ambient_occlusion;
     slab_coat_ibl *= coat_specular_ambient_occlusion;
 
-    vec3 material_dielectric_base_ibl = mix(slab_diffuse_ibl * base_color.rgb, slab_translucent_base_ibl, surface_translucency_weight);
-    vec3 material_dielectric_gloss_ibl = material_dielectric_base_ibl * (1.0 - dielectricIblFresnel) + slab_glossy_ibl * dielectricIblColoredFresnel;
-    vec3 material_base_substrate_ibl = mix(material_dielectric_gloss_ibl, slab_metal_ibl, base_metalness);
+    // Coat darkening scales the light the base reflects or scatters back, but not the light that passes straight through
+    // its transmission slab.
+    vec3 material_dielectric_base_ibl = mix(slab_diffuse_ibl * base_color.rgb * coat_base_darkening, mix(slab_translucent_forward_ibl * coat_darkening_transmission_share, slab_translucent_base_ibl, coat_base_darkening), surface_translucency_weight);
+    vec3 material_dielectric_gloss_ibl = material_dielectric_base_ibl * (1.0 - dielectricIblFresnel) + slab_glossy_ibl * dielectricIblColoredFresnel * coat_base_darkening;
+    vec3 material_base_substrate_ibl = mix(material_dielectric_gloss_ibl, slab_metal_ibl * coat_base_darkening, base_metalness);
     vec3 material_coated_base_ibl = layer(material_base_substrate_ibl, slab_coat_ibl, coatIblFresnel, coatAbsorption, vec3(1.0));
     #if defined(FUZZ) && defined(FUZZENVIRONMENTBRDF)
         slab_fuzz_ibl *= min(vec3(specular_ambient_occlusion), ambient_occlusion);
@@ -538,8 +530,10 @@
             slab_translucent_base_ibl = slab_translucent_background.rgb * volume_absorption * transmission_tint;
         #endif
     #endif
-    
-    vec3 material_dielectric_base_ibl = mix(black, slab_translucent_base_ibl.rgb, surface_translucency_weight);
+
+    // Without the environment, all of this light came straight through the base, so coat darkening only scales the
+    // subsurface slab's share of it.
+    vec3 material_dielectric_base_ibl = mix(black, mix(slab_translucent_base_ibl.rgb * coat_darkening_transmission_share, slab_translucent_base_ibl.rgb, coat_base_darkening), surface_translucency_weight);
     vec3 material_dielectric_gloss_ibl = material_dielectric_base_ibl * (baseGeoInfo.NdotV);
     vec3 material_base_substrate_ibl = mix(material_dielectric_gloss_ibl, black, base_metalness);
     vec3 material_coated_base_ibl = layer(material_base_substrate_ibl, black, coatIblFresnel, coatAbsorption, vec3(1.0));
