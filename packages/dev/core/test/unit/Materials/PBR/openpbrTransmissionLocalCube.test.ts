@@ -12,7 +12,9 @@ import { Vector3 } from "core/Maths/math.vector";
 import { CreateSphere } from "core/Meshes/Builders/sphereBuilder";
 import { Scene } from "core/scene";
 import { openpbrEnvironmentLighting } from "core/Shaders/ShadersInclude/openpbrEnvironmentLighting";
+import { openpbrIblFunctions } from "core/Shaders/ShadersInclude/openpbrIblFunctions";
 import { openpbrEnvironmentLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrEnvironmentLighting";
+import { openpbrIblFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrIblFunctions";
 // Loaded up front so the effect that isReadyForSubMesh starts does not import them after the test ends.
 import "core/Shaders/openpbr.vertex";
 import "core/Shaders/openpbr.fragment";
@@ -49,37 +51,9 @@ describe("OpenPBR transmission with a local cubemap environment", () => {
         return mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
     }
 
-    it("parallax-corrects the refraction when the reflection is", () => {
-        const defines = prepareDefines();
-
-        expect(defines.REFLECTIONMAP_CUBIC).toBe(true);
-        expect(defines.USE_LOCAL_REFLECTIONMAP_CUBIC).toBe(true);
-        expect(defines.REFRACTED_ENVIRONMENT).toBe(true);
-        expect(defines.REFRACTED_ENVIRONMENT_LOCAL_CUBE).toBe(true);
-    });
-
-    it("doesn't parallax-correct the refraction of a cubemap that isn't sampled as a local cube", () => {
-        // A skybox-mode cube texture with a bounding box: the reflection declares and uses no box uniforms.
-        environment.coordinatesMode = Constants.TEXTURE_SKYBOX_MODE;
-
-        const defines = prepareDefines();
-
-        expect(defines.REFLECTIONMAP_CUBIC).toBe(false);
-        expect(defines.REFRACTED_ENVIRONMENT).toBe(true);
-        expect(defines.REFRACTED_ENVIRONMENT_LOCAL_CUBE).toBe(false);
-    });
-
-    it.each([
-        ["GLSL", openpbrEnvironmentLighting.shader, "WEBGL2", "parallaxCorrectNormal(vPositionW,iblRefractionCoords,vReflectionSize,vReflectionPosition)"],
-        [
-            "WGSL",
-            openpbrEnvironmentLightingWGSL.shader,
-            "WEBGPU",
-            "parallaxCorrectNormal(fragmentInputs.vPositionW,iblRefractionCoords,uniforms.vReflectionSize,uniforms.vReflectionPosition)",
-        ],
-    ])("in %s, parallax-corrects the refracted direction with the reflection's box", (_language, source, platformName, expectedCall) => {
+    function preprocess(source: string, platformName: string, defines: OpenPBRMaterialDefines): string {
         const options = {
-            defines: prepareDefines().toString().split("\n"),
+            defines: defines.toString().split("\n"),
             indexParameters: {},
             isFragment: true,
             shouldUseHighPrecisionShader: true,
@@ -95,9 +69,56 @@ describe("OpenPBR transmission with a local cubemap environment", () => {
         } as unknown as _IProcessingOptions;
         let code = "";
         PreProcess(source, options, (processed) => (code = processed), engine);
-        code = code.replace(/\s+/g, "");
+        return code.replace(/\s+/g, "");
+    }
 
-        expect(code).toContain(expectedCall);
-        expect(code).not.toMatch(/refractionSize|refractionPosition/);
-    });
+    const languages = [
+        {
+            language: "GLSL",
+            platformName: "WEBGL2",
+            environmentLighting: openpbrEnvironmentLighting.shader,
+            iblFunctions: openpbrIblFunctions.shader,
+            refraction: "createReflectionCoordsFromDirection(vPositionW,refractedViewVector)",
+            parallaxCorrection: "parallaxCorrectNormal(vPositionW,directionW,vReflectionSize,vReflectionPosition)",
+        },
+        {
+            language: "WGSL",
+            platformName: "WEBGPU",
+            environmentLighting: openpbrEnvironmentLightingWGSL.shader,
+            iblFunctions: openpbrIblFunctionsWGSL.shader,
+            refraction: "createReflectionCoordsFromDirection(fragmentInputs.vPositionW,refractedViewVector)",
+            parallaxCorrection: "parallaxCorrectNormal(vPositionW,directionW,uniforms.vReflectionSize,uniforms.vReflectionPosition)",
+        },
+    ];
+
+    it.each(languages)(
+        "in $language, parallax-corrects the refracted direction with the reflection's box",
+        ({ platformName, environmentLighting, iblFunctions, refraction, parallaxCorrection }) => {
+            const defines = prepareDefines();
+
+            expect(defines.REFLECTIONMAP_CUBIC).toBe(true);
+            expect(defines.USE_LOCAL_REFLECTIONMAP_CUBIC).toBe(true);
+            expect(defines.REFRACTED_ENVIRONMENT).toBe(true);
+            // The refraction maps its direction with the reflection's function, which corrects it with the reflection's box.
+            const lighting = preprocess(environmentLighting, platformName, defines);
+            expect(lighting).toContain(refraction);
+            expect(lighting).not.toMatch(/refractionSize|refractionPosition/);
+            expect(preprocess(iblFunctions, platformName, defines)).toContain(parallaxCorrection);
+        }
+    );
+
+    it.each(languages)(
+        "in $language, doesn't parallax-correct the refraction of a cubemap that isn't sampled as a local cube",
+        ({ platformName, environmentLighting, iblFunctions, refraction }) => {
+            // A skybox-mode cube texture with a bounding box: the reflection declares and uses no box uniforms.
+            environment.coordinatesMode = Constants.TEXTURE_SKYBOX_MODE;
+
+            const defines = prepareDefines();
+
+            expect(defines.REFLECTIONMAP_CUBIC).toBe(false);
+            expect(defines.REFRACTED_ENVIRONMENT).toBe(true);
+            expect(preprocess(environmentLighting, platformName, defines)).toContain(refraction);
+            expect(preprocess(iblFunctions, platformName, defines)).not.toContain("parallaxCorrectNormal");
+        }
+    );
 });

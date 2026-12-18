@@ -423,8 +423,6 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
      * Refraction of the environment texture (IBL).
      */
     public REFRACTED_ENVIRONMENT = false;
-    public REFRACTED_ENVIRONMENT_OPPOSITEZ = false;
-    public REFRACTED_ENVIRONMENT_LOCAL_CUBE = false;
 
     public RADIANCEOCCLUSION = false;
     public HORIZONOCCLUSION = false;
@@ -3548,9 +3546,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     const radianceTexture = this._getRadianceTexture();
                     if (radianceTexture) {
                         defines.REFRACTED_ENVIRONMENT = MaterialFlags.RefractionTextureEnabled;
-                        defines.REFRACTED_ENVIRONMENT_OPPOSITEZ = this.getScene().useRightHandedSystem ? !radianceTexture.invertZ : radianceTexture.invertZ;
-                        // Parallax-correct the refraction exactly when the reflection is, as both read the same box uniforms.
-                        defines.REFRACTED_ENVIRONMENT_LOCAL_CUBE = !!defines.REFLECTIONMAP_CUBIC && !!defines.USE_LOCAL_REFLECTIONMAP_CUBIC;
                     } else {
                         defines.REFRACTED_ENVIRONMENT = false;
                     }
