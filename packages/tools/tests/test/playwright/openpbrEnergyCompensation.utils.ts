@@ -521,7 +521,21 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     BABYLON.MaterialFlags.ReflectionTextureEnabled = true;
                     scene.texturesEnabled = true;
                     const reenabled = await renderUntilAsync(true);
-                    return { hotSwapping: material.allowShaderHotSwapping, enabled, texturesDisabled, reflectionDisabling, reflectionDisabled, reenabled };
+                    // Without a table at all, nothing can be bound for the shader that reads it, so it must not keep drawing
+                    // while its replacement compiles, and the replacement must draw without the table.
+                    material.environmentBRDFTexture = null;
+                    const tableRemoving = await renderHeldFramesAsync();
+                    const tableRemoved = await renderUntilAsync(false);
+                    return {
+                        hotSwapping: material.allowShaderHotSwapping,
+                        enabled,
+                        texturesDisabled,
+                        reflectionDisabling,
+                        reflectionDisabled,
+                        reenabled,
+                        tableRemoving,
+                        tableRemoved,
+                    };
                 } finally {
                     BABYLON.Effect.prototype.setTexture = effectSetTexture;
                     BABYLON.MaterialFlags.ReflectionTextureEnabled = true;
@@ -551,8 +565,15 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                 expectValue(frame.value, compensated);
             }
             // Once the shader without the table draws, the single-scattering lobe.
-            expect(readsLookupTable(results.reflectionDisabled.defines), message).toBe(false);
-            expectValue(results.reflectionDisabled.value, singleScattering);
+            for (const frame of [results.reflectionDisabled, results.tableRemoved]) {
+                expect(readsLookupTable(frame.defines), message).toBe(false);
+                expectValue(frame.value, singleScattering);
+            }
+            // With the table removed, the held frames draw nothing, which leaves the clear color.
+            for (const frame of results.tableRemoving) {
+                expect(frame.defines, message).toBeNull();
+                expect(Math.abs(frame.value - 0.3), message).toBeLessThan(1e-3);
+            }
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }

@@ -5,6 +5,7 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
 import { DirectionalLight } from "core/Lights/directionalLight";
+import { Effect } from "core/Materials/effect";
 import { Material } from "core/Materials/material";
 import { MaterialFlags } from "core/Materials/materialFlags";
 import { OpenPBRMaterial, type OpenPBRMaterialDefines } from "core/Materials/PBR/openpbrMaterial";
@@ -257,6 +258,89 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             expect(definesFor(new OpenPBRMaterial("disabled before rendering", scene)).ENVIRONMENTBRDF).toBe(true);
             scene.texturesEnabled = true;
             expect(prepareAgain(toggled).ENVIRONMENTBRDF).toBe(true);
+        });
+
+        /**
+         * Waits until a condition holds, failing after a deadline.
+         * @param condition the condition to wait for
+         * @param description what is waited for, for the failure message
+         */
+        async function waitForAsync(condition: () => boolean, description: string) {
+            const deadline = performance.now() + 5000;
+            while (!condition()) {
+                if (performance.now() > deadline) {
+                    throw new Error(`Timed out waiting until ${description}`);
+                }
+                await new Promise((resolve) => setTimeout(resolve, 1));
+            }
+        }
+
+        it("doesn't keep drawing with an effect that reads the BRDF lookup table once the table is removed", async () => {
+            const material = new OpenPBRMaterial("table removed", scene);
+            definesFor(material);
+            const mesh = scene.meshes.find((candidate) => candidate.material === material)!;
+            const isReady = () => {
+                scene.incrementRenderId();
+                return material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            };
+            await waitForAsync(isReady, "the effect with the lookup table is ready");
+            const effectWithTable = mesh.subMeshes[0].effect!;
+            expect(effectWithTable.defines).toContain("#define ENVIRONMENTBRDF\n");
+
+            // Hold back the compilation of the replacement, so that shader hot swapping would keep the effect with the table.
+            const effectIsReady = Effect.prototype.isReady;
+            const heldEffects = vi.spyOn(Effect.prototype, "isReady").mockImplementation(function (this: Effect) {
+                return this === effectWithTable && effectIsReady.call(this);
+            });
+            material.environmentBRDFTexture = null;
+            for (let check = 0; check < 3; check++) {
+                // Nothing would be bound to the table that effect divides by.
+                expect(isReady()).toBe(false);
+                expect(mesh.subMeshes[0].effect).not.toBe(effectWithTable);
+            }
+
+            // The replacement doesn't read the table, so once it compiles the material is ready without one.
+            heldEffects.mockRestore();
+            await waitForAsync(isReady, "the material is ready with the replacement");
+            expect(mesh.subMeshes[0].effect!.defines).not.toContain("#define ENVIRONMENTBRDF\n");
+        });
+
+        it("waits for the BRDF lookup table only when the effect reads it", async () => {
+            const table = new Texture(null, scene);
+            let tableReady = false;
+            // An own property: spying on the instance would reuse the spy on Texture.prototype that the other textures need.
+            table.isReady = () => tableReady;
+            const reflectionTextureEnabled = vi.spyOn(MaterialFlags, "ReflectionTextureEnabled", "get");
+
+            // Without reflection textures, the material doesn't use the table, so it doesn't wait for it.
+            reflectionTextureEnabled.mockReturnValue(false);
+            const withoutTable = new OpenPBRMaterial("without the table", scene);
+            withoutTable.environmentBRDFTexture = table;
+            definesFor(withoutTable);
+            const withoutTableMesh = scene.meshes.find((candidate) => candidate.material === withoutTable)!;
+            await waitForAsync(() => {
+                scene.incrementRenderId();
+                return withoutTable.isReadyForSubMesh(withoutTableMesh, withoutTableMesh.subMeshes[0]);
+            }, "the material without the table is ready while the table isn't");
+            expect(withoutTableMesh.subMeshes[0].effect!.defines).not.toContain("#define ENVIRONMENTBRDF\n");
+
+            // Positive control: with reflection textures, the same table keeps the material waiting until it is ready.
+            reflectionTextureEnabled.mockReturnValue(true);
+            const withTable = new OpenPBRMaterial("with the table", scene);
+            withTable.environmentBRDFTexture = table;
+            definesFor(withTable);
+            const withTableMesh = scene.meshes.find((candidate) => candidate.material === withTable)!;
+            const withTableReady = () => {
+                scene.incrementRenderId();
+                return withTable.isReadyForSubMesh(withTableMesh, withTableMesh.subMeshes[0]);
+            };
+            // Long enough for the effect to compile.
+            await waitForAsync(() => !!withTableMesh.subMeshes[0].effect?.isReady(), "the effect with the table is compiled");
+            for (let check = 0; check < 3; check++) {
+                expect(withTableReady()).toBe(false);
+            }
+            tableReady = true;
+            await waitForAsync(withTableReady, "the material is ready with the table");
         });
 
         it("drops the compensation with the BRDF lookup table when reflection textures are disabled", () => {

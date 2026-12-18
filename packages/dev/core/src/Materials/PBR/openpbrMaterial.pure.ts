@@ -2548,6 +2548,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
+     * Tells whether bindForSubMesh binds the BRDF lookup table an effect reads, so that shader hot swapping can keep it drawing
+     * while its replacement compiles. Setting environmentBRDFTexture to null leaves nothing to bind, and the direct lighting of
+     * an effect compiled with ENVIRONMENTBRDF divides by the table.
+     * @param effect the previous effect
+     * @returns true if the effect doesn't read the table, or if there is one to bind
+     */
+    private _bindsLookupTableOf(effect: Effect): boolean {
+        return !!this._environmentBRDFTexture || !EffectHasDefine(effect, "ENVIRONMENTBRDF");
+    }
+
+    /**
      * Specifies that the submesh is ready to be used.
      * @param mesh - BJS mesh.
      * @param subMesh - A submesh of the BJS mesh.  Used to check if it is ready.
@@ -2587,11 +2598,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             this._eventInfo.hasRenderTargetTextures = false;
             this._callbackPluginEventHasRenderTargetTextures(this._eventInfo);
             this._cacheHasRenderTargetTextures = this._eventInfo.hasRenderTargetTextures;
-            // The BRDF lookup table is used, and bound, even while the scene's textures are disabled (see _prepareDefines).
-            // This is blocking.
-            if (this._environmentBRDFTexture && !this._environmentBRDFTexture.isReady()) {
-                return false;
-            }
             if (scene.texturesEnabled) {
                 // Loop through samplers, check MaterialFlag and whether the texture is ready or not.
                 for (const key in this._samplersList) {
@@ -2695,8 +2701,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
 
-            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
-            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
+            // Use previous effect while new one is compiling, unless its light slots or its BRDF lookup table would no longer be bound
+            if (
+                this.allowShaderHotSwapping &&
+                previousEffect &&
+                !effect.isReady() &&
+                this._bindsLightSlotsOf(scene, mesh, previousEffect) &&
+                this._bindsLookupTableOf(previousEffect)
+            ) {
                 // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
                 drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
@@ -2722,6 +2734,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {
+            return false;
+        }
+
+        // The BRDF lookup table is blocking, and bound whether or not the scene's textures are enabled (see _prepareDefines).
+        // Wait for it only if the effect drawing reads it, so that a table that never loads doesn't hide a material without it.
+        if (EffectHasDefine(subMesh.effect, "ENVIRONMENTBRDF") && !this._environmentBRDFTexture?.isReady()) {
             return false;
         }
 
