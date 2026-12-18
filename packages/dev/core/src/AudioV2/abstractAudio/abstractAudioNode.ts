@@ -204,8 +204,6 @@ export abstract class AbstractNamedAudioNode extends AbstractAudioNode {
     public override dispose(): void {
         super.dispose();
 
-        this.metadata = null;
-
         this.onNameChangedObservable.clear();
     }
 }
