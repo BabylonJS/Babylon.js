@@ -265,15 +265,68 @@ describe("WebXRWebGPUProjectionLayer", () => {
             expect(clearSpy).not.toHaveBeenCalled();
         });
 
-        it("the per-eye clear observer does not clear when scene.autoClear is disabled", () => {
+        it("clears depth and stencil without clearing color when scene.autoClear is disabled and autoClearDepthAndStencil is enabled", () => {
             const provider = createProvider(createSubImage(512, 512));
             const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
             scene.autoClear = false;
+            scene.autoClearDepthAndStencil = true;
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            rtt!.onClearObservable.notifyObservers(engine);
+
+            expect(clearSpy).toHaveBeenCalledWith(scene.clearColor, false, true, true);
+        });
+
+        it("does not clear when both scene.autoClear and scene.autoClearDepthAndStencil are disabled", () => {
+            const provider = createProvider(createSubImage(512, 512));
+            const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
+            scene.autoClear = false;
+            scene.autoClearDepthAndStencil = false;
 
             const clearSpy = vi.spyOn(engine, "clear");
             rtt!.onClearObservable.notifyObservers(engine);
 
             expect(clearSpy).not.toHaveBeenCalled();
+        });
+
+        it("clears color when scene.autoClear is disabled but forceWireframe is enabled", () => {
+            const provider = createProvider(createSubImage(512, 512));
+            const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
+            scene.autoClear = false;
+            scene.forceWireframe = true;
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            rtt!.onClearObservable.notifyObservers(engine);
+
+            expect(clearSpy).toHaveBeenCalledWith(scene.clearColor, true, true, true);
+        });
+
+        it("respects a second scene's depth/stencil policy when the owning scene disables autoClear", () => {
+            const provider = createProvider(createSubImage(512, 512));
+            const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView)!;
+            scene.autoClear = false;
+            scene.autoClearDepthAndStencil = true;
+
+            const xrCamera = new FreeCamera("xr", Vector3.Zero(), scene);
+            const eyeCamera = new FreeCamera("eye", Vector3.Zero(), scene);
+            eyeCamera.isRigCamera = true;
+            eyeCamera.outputRenderTarget = rtt;
+            xrCamera.rigCameras.push(eyeCamera);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(eyeCamera);
+            expect(clearSpy).toHaveBeenCalledTimes(1);
+            expect(clearSpy).toHaveBeenLastCalledWith(scene.clearColor, false, true, true);
+
+            const utilityScene = new Scene(engine);
+            utilityScene.autoClear = false;
+            utilityScene.autoClearDepthAndStencil = false;
+            (utilityScene as any)._checkCameraRenderTarget(xrCamera);
+            (utilityScene as any)._clearFrameBuffer(eyeCamera);
+            expect(clearSpy).toHaveBeenCalledTimes(1);
+
+            utilityScene.dispose();
         });
 
         it("clears immersive AR projection textures to transparent when scene.autoClear is disabled", () => {
