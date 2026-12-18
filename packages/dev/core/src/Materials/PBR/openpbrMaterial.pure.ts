@@ -524,9 +524,6 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     }
 }
 
-// The defines under which bindForSubMesh binds the environment, the BRDF lookup tables and the background refraction texture.
-const DefinesOfBoundTextures = ["REFLECTION", "ENVIRONMENTBRDF", "FUZZENVIRONMENTBRDF", "REFRACTED_BACKGROUND"] as const;
-
 function UsesBlueNoiseSampler(defines: OpenPBRMaterialDefines): boolean {
     return defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING;
 }
@@ -2551,24 +2548,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
-     * Tells whether bindForSubMesh binds the textures that an effect samples among those it binds only when the defines ask for
-     * them, so that shader hot swapping can keep the effect drawing while its replacement compiles. Disabling textures, or removing
-     * the environment or the background, drops these defines, and an effect compiled with them would read a stale or missing
-     * texture, such as a BRDF lookup table whose green channel the direct lighting divides by.
-     * @param effect the previous effect
-     * @param defines the defines prepared for its replacement
-     * @returns true if every such texture the effect samples is bound for the defines
-     */
-    private _bindsTexturesOf(effect: Effect, defines: OpenPBRMaterialDefines): boolean {
-        for (const define of DefinesOfBoundTextures) {
-            if (!defines[define] && EffectHasDefine(effect, define)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
      * Specifies that the submesh is ready to be used.
      * @param mesh - BJS mesh.
      * @param subMesh - A submesh of the BJS mesh.  Used to check if it is ready.
@@ -2608,6 +2587,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             this._eventInfo.hasRenderTargetTextures = false;
             this._callbackPluginEventHasRenderTargetTextures(this._eventInfo);
             this._cacheHasRenderTargetTextures = this._eventInfo.hasRenderTargetTextures;
+            // The BRDF lookup table is used, and bound, even while the scene's textures are disabled (see _prepareDefines).
+            // This is blocking.
+            if (this._environmentBRDFTexture && !this._environmentBRDFTexture.isReady()) {
+                return false;
+            }
             if (scene.texturesEnabled) {
                 // Loop through samplers, check MaterialFlag and whether the texture is ready or not.
                 for (const key in this._samplersList) {
@@ -2634,13 +2618,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                         if (!radianceTexture.sphericalPolynomial && internalTexture?._sphericalPolynomialPromise && !internalTexture._sphericalPolynomialComputed) {
                             return false;
                         }
-                    }
-                }
-
-                if (this._environmentBRDFTexture && MaterialFlags.ReflectionTextureEnabled) {
-                    // This is blocking.
-                    if (!this._environmentBRDFTexture.isReady()) {
-                        return false;
                     }
                 }
 
@@ -2718,14 +2695,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
 
-            // Use previous effect while new one is compiling, unless its light slots or its textures would no longer all be bound
-            if (
-                this.allowShaderHotSwapping &&
-                previousEffect &&
-                !effect.isReady() &&
-                this._bindsLightSlotsOf(scene, mesh, previousEffect) &&
-                this._bindsTexturesOf(previousEffect, defines)
-            ) {
+            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
+            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
                 // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
                 drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
@@ -2966,10 +2937,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
                 BindIBLSamplers(scene, defines, ubo, radianceTexture, this.realTimeFiltering);
 
-                if (defines.ENVIRONMENTBRDF) {
-                    ubo.setTexture("environmentBrdfSampler", this._environmentBRDFTexture);
-                }
-
                 if (defines.FUZZENVIRONMENTBRDF) {
                     ubo.setTexture("environmentFuzzBrdfSampler", this._environmentFuzzBRDFTexture);
                 }
@@ -3000,6 +2967,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                         ubo.updateFloat2("renderTargetSize", renderTargetWidth, renderTargetHeight);
                     }
                 }
+            }
+
+            // Bound whether or not textures are enabled, for the effect drawing, which shader hot swapping can keep from before
+            // the defines last changed.
+            if (EffectHasDefine(effect, "ENVIRONMENTBRDF")) {
+                ubo.setTexture("environmentBrdfSampler", this._environmentBRDFTexture);
             }
 
             // OIT with depth peeling
@@ -3507,8 +3480,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             for (let i = 1; i <= Constants.MAX_SUPPORTED_UV_SETS; ++i) {
                 defines["MAINUV" + i] = false;
             }
-            // The light transmitted directly through the surface samples no texture, so it doesn't depend on whether textures are enabled.
-            defines.REFRACTED_LIGHTS = this.hasTransparency;
             if (scene.texturesEnabled) {
                 // Loop through samplers and prepare defines for each texture
                 for (const key in this._samplersList) {
@@ -3562,17 +3533,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     defines.OBJECTSPACE_NORMALMAP = false;
                 }
 
-                if (this._environmentBRDFTexture && MaterialFlags.ReflectionTextureEnabled) {
-                    defines.ENVIRONMENTBRDF = true;
-                    defines.ENVIRONMENTBRDF_RGBD = this._environmentBRDFTexture.isRGBD;
-                } else {
-                    defines.ENVIRONMENTBRDF = false;
-                    defines.ENVIRONMENTBRDF_RGBD = false;
-                }
-
                 if (this.hasTransparency) {
                     defines.REFRACTED_BACKGROUND = !!this._backgroundRefractionTexture && MaterialFlags.RefractionTextureEnabled;
                     defines.REFRACTION_HIGH_QUALITY_BLUR = this._refractionHighQualityBlur;
+                    defines.REFRACTED_LIGHTS = true;
                     const radianceTexture = this._getRadianceTexture();
                     if (radianceTexture) {
                         defines.REFRACTED_ENVIRONMENT = MaterialFlags.RefractionTextureEnabled;
@@ -3583,6 +3547,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     }
                 } else {
                     defines.REFRACTED_BACKGROUND = false;
+                    defines.REFRACTED_LIGHTS = false;
                     defines.REFRACTED_ENVIRONMENT = false;
                 }
 
@@ -3591,14 +3556,18 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 } else {
                     defines.ALPHA_FROM_BASE_COLOR_TEXTURE = false;
                 }
+            }
+
+            // The BRDF lookup table is the material's own data rather than a scene texture, like the LTC tables of area
+            // lights, so it doesn't follow scene.texturesEnabled: the direct lighting divides by it to compensate its lobes.
+            // The environment lighting reads it whenever it runs, including with the REFLECTION or REFRACTED_BACKGROUND
+            // that disabled textures leave as they were.
+            if (this._environmentBRDFTexture && (MaterialFlags.ReflectionTextureEnabled || defines.REFLECTION || defines.REFRACTED_BACKGROUND)) {
+                defines.ENVIRONMENTBRDF = true;
+                defines.ENVIRONMENTBRDF_RGBD = this._environmentBRDFTexture.isRGBD;
             } else {
-                // bindForSubMesh binds no texture while textures are disabled, so nothing may sample the environment, the
-                // background or the BRDF lookup table. The environment lighting also needs the table whenever it runs.
-                PrepareDefinesForIBL(scene, null, defines);
                 defines.ENVIRONMENTBRDF = false;
                 defines.ENVIRONMENTBRDF_RGBD = false;
-                defines.REFRACTED_BACKGROUND = false;
-                defines.REFRACTED_ENVIRONMENT = false;
             }
 
             if (this._lightFalloff === Material.LIGHTFALLOFF_STANDARD) {

@@ -104,7 +104,6 @@ const Cases: ICase[] = [
     // A light's radius broadens the lobes, which must be compensated as the broader lobe they draw.
     { name: "white metal broadened from 0.3 to 0.7 by the light's radius", lobe: "metal", roughness: 0.3, fresnel: 1, lightRadius: 0.4 },
     { name: "coat broadened from 0.3 to 0.7 by the light's radius", lobe: "coat", roughness: 0.3, fresnel: 0.25, lightRadius: 0.4 },
-    // A substrate IOR of 1 reflects nothing, so only the thin film's Fresnel can drive the compensation.
     // At grazing angles the analytic albedo the broadening relies on is least accurate, and must not undo the compensation.
     {
         name: "white metal seen with N.V = 0.1, broadened from 0.05 to 0.2 by the light's radius",
@@ -126,9 +125,9 @@ const Cases: ICase[] = [
  * Renders OpenPBR planes lit by a directional light mirrored about the normal toward the camera, and checks that each GGX lobe
  * (metal, dielectric specular and coat) gets the multiple-scattering energy compensation that MaterialX applies: the
  * single-scattering lobe scaled by 1 + F (1 - Ess) / Ess. With the light mirrored, N.H = 1, and the single-scattering lobe is
- * known in closed form (F / (4 pi alpha^2) times the light's illuminance head-on). Each case is rendered again with the scene's
- * textures disabled, which unbinds the BRDF lookup table: the material must then drop the compensation, and render the
- * single-scattering lobe.
+ * known in closed form (F / (4 pi alpha^2) times the light's illuminance head-on). Each case is rendered again with reflection
+ * textures disabled (MaterialFlags.ReflectionTextureEnabled), which drops the BRDF lookup table: the material must then
+ * render the single-scattering lobe.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "webgpu") {
@@ -248,10 +247,14 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                         plane.material = material;
 
                         const compensated = await renderCenter(name, material);
-                        // The same material, once its scene stops binding textures.
-                        scene.texturesEnabled = false;
-                        const uncompensated = await renderCenter(name, material);
-                        scene.texturesEnabled = true;
+                        // The same material without the lookup table.
+                        BABYLON.MaterialFlags.ReflectionTextureEnabled = false;
+                        let uncompensated;
+                        try {
+                            uncompensated = await renderCenter(name, material);
+                        } finally {
+                            BABYLON.MaterialFlags.ReflectionTextureEnabled = true;
+                        }
                         results.push({
                             name,
                             ...compensated,
@@ -278,7 +281,7 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                 expect(hasDefine(defines, "MS_BRDF_ENERGY_CONSERVATION"), name).toBe(true);
                 expect(hasDefine(defines, "ENVIRONMENTBRDF"), name).toBe(true);
                 expect(hasDefine(defines, "REFLECTION"), name).toBe(!!environment);
-                // Without textures nothing binds the table or the environment, so the shader must not read them.
+                // Without reflection textures, neither the table nor the environment.
                 expect(hasDefine(uncompensatedDefines, "ENVIRONMENTBRDF"), name).toBe(false);
                 expect(hasDefine(uncompensatedDefines, "REFLECTION"), name).toBe(false);
 
@@ -293,8 +296,8 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                         fresnel === null ? uncompensated[channel] / singleScatteringLobe(1, drawnRoughness, cosine) : fresnel + (1 - fresnel) * (1 - cosine) ** 5;
                     const singleScattering = singleScatteringLobe(channelFresnel, drawnRoughness, cosine);
                     const factor = 1 + (channelFresnel * (1 - albedo)) / albedo;
-                    const message = `${name}, channel ${channel}: read ${JSON.stringify(value)}, without textures ${JSON.stringify(uncompensated)}, F ${channelFresnel.toFixed(4)}, Ess ${albedo.toFixed(4)}, expected factor ${factor.toFixed(4)}`;
-                    // Without textures, the single-scattering lobe alone, with no environment light.
+                    const message = `${name}, channel ${channel}: read ${JSON.stringify(value)}, without the table ${JSON.stringify(uncompensated)}, F ${channelFresnel.toFixed(4)}, Ess ${albedo.toFixed(4)}, expected factor ${factor.toFixed(4)}`;
+                    // Without the table, the single-scattering lobe alone, with no environment light.
                     expect(Math.abs(uncompensated[channel] - singleScattering), message).toBeLessThanOrEqual(0.02 * singleScattering);
                     if (environment) {
                         // The environment adds light that this test doesn't predict.
@@ -376,10 +379,14 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     plane.material = material;
                     const compensated = await renderCenter(name);
                     const defines = material.getEffect()?.defines ?? "";
-                    // Without textures, the lookup table is unbound and the lobe is not compensated.
-                    scene.texturesEnabled = false;
-                    const uncompensated = await renderCenter(name);
-                    scene.texturesEnabled = true;
+                    // Without reflection textures, there is no lookup table and the lobe is not compensated.
+                    BABYLON.MaterialFlags.ReflectionTextureEnabled = false;
+                    let uncompensated;
+                    try {
+                        uncompensated = await renderCenter(name);
+                    } finally {
+                        BABYLON.MaterialFlags.ReflectionTextureEnabled = true;
+                    }
                     results[name] = { compensated, uncompensated, defines };
                     material.dispose();
                 }
@@ -409,7 +416,7 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
         }
     });
 
-    test(`OpenPBR doesn't keep drawing a shader that reads the BRDF lookup table once textures are disabled (${engineName})`, async ({ page }) => {
+    test(`OpenPBR binds the BRDF lookup table for every shader that reads it, whatever the texture toggles (${engineName})`, async ({ page }) => {
         const errors = await setUpPageAsync(page, engineName);
         try {
             const results = await page.evaluate(async (readyTimeoutMs) => {
@@ -445,18 +452,28 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                 material.specularRoughness = 0.7;
                 plane.material = material;
 
-                // The defines of the effect each frame draws with, or null if the frame draws nothing.
+                // For each frame: the defines of the effect it draws with (null if it draws nothing), and whether the lookup
+                // table was bound to that effect.
                 let drawnDefines: string | null = null;
+                let tableBound = false;
                 material.onBindObservable.add(() => (drawnDefines = material.getEffect()?.defines ?? ""));
+                const effectSetTexture = BABYLON.Effect.prototype.setTexture;
+                BABYLON.Effect.prototype.setTexture = function (this: InstanceType<typeof BABYLON.Effect>, channel, texture) {
+                    if (channel === "environmentBrdfSampler" && texture && this === material.getEffect()) {
+                        tableBound = true;
+                    }
+                    effectSetTexture.call(this, channel, texture);
+                };
                 const renderFrameAsync = async () => {
                     drawnDefines = null;
+                    tableBound = false;
                     // Renders what the material reports ready, as a frame does, without waiting for a shader to compile.
                     target.render();
                     const pixel = new Float32Array(4);
                     if (!(await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1))) {
                         throw new Error("Could not read the center pixel");
                     }
-                    return { value: pixel[0], defines: drawnDefines as string | null };
+                    return { value: pixel[0], defines: drawnDefines as string | null, tableBound };
                 };
                 const deadline = performance.now() + readyTimeoutMs;
                 const renderUntilAsync = async (lookupTable: boolean) => {
@@ -473,7 +490,7 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                 };
 
                 // Keeps every effect but the one drawing from being ready for a few frames, as a compilation in progress
-                // does, so that shader hot swapping can keep the drawing effect whether the next one is cached or not.
+                // does, so that shader hot swapping keeps the drawing effect whether the next one is cached or not.
                 const effectIsReady = BABYLON.Effect.prototype.isReady;
                 const renderHeldFramesAsync = async () => {
                     const drawing = material.getEffect();
@@ -491,18 +508,25 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     }
                 };
 
-                const enabled = await renderUntilAsync(true);
-                // Textures off: the lookup table is no longer bound, so the shader that reads it must not keep drawing.
-                scene.texturesEnabled = false;
-                const disabling = await renderHeldFramesAsync();
-                const disabled = await renderUntilAsync(false);
-                // Control, textures back on: the shader without the lookup table needs nothing that isn't bound, so shader
-                // hot swapping keeps it drawing until the one with the table is ready.
-                scene.texturesEnabled = true;
-                const enabling = await renderHeldFramesAsync();
-                const reenabled = await renderUntilAsync(true);
-                scene.dispose();
-                return { hotSwapping: material.allowShaderHotSwapping, enabled, disabling, disabled, enabling, reenabled };
+                try {
+                    const enabled = await renderUntilAsync(true);
+                    // Textures off: the lookup table is the material's own data and stays bound.
+                    scene.texturesEnabled = false;
+                    const texturesDisabled = await renderHeldFramesAsync();
+                    // Reflection textures off as well: the defines drop the table, and while the shader without it compiles,
+                    // shader hot swapping keeps drawing with the one that reads it, which must still get it.
+                    BABYLON.MaterialFlags.ReflectionTextureEnabled = false;
+                    const reflectionDisabling = await renderHeldFramesAsync();
+                    const reflectionDisabled = await renderUntilAsync(false);
+                    BABYLON.MaterialFlags.ReflectionTextureEnabled = true;
+                    scene.texturesEnabled = true;
+                    const reenabled = await renderUntilAsync(true);
+                    return { hotSwapping: material.allowShaderHotSwapping, enabled, texturesDisabled, reflectionDisabling, reflectionDisabled, reenabled };
+                } finally {
+                    BABYLON.Effect.prototype.setTexture = effectSetTexture;
+                    BABYLON.MaterialFlags.ReflectionTextureEnabled = true;
+                    scene.dispose();
+                }
             }, ReadyTimeoutMs);
             if ("unsupported" in results) {
                 test.skip(true, results.unsupported);
@@ -510,29 +534,25 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
             }
 
             expect(errors).toEqual([]);
-            const message = JSON.stringify(results);
-            const readsLookupTable = (defines: string) => defines.split("\n").includes("#define ENVIRONMENTBRDF");
+            const message = JSON.stringify(results).replace(/"defines":"[^"]*"/g, (match) =>
+                match.includes("#define ENVIRONMENTBRDF\\n") ? '"defines":"…ENVIRONMENTBRDF…"' : '"defines":"…"'
+            );
+            const readsLookupTable = (defines: string | null) => defines !== null && defines.split("\n").includes("#define ENVIRONMENTBRDF");
             expect(results.hotSwapping, message).toBe(true);
             // The compensated lobe of the rough white metal, and its single-scattering lobe F / (4 pi alpha^2) with F = 1.
             const alpha = 0.7 * 0.7 + MinimumVariance;
             const singleScattering = 1 / (4 * Math.PI * alpha * alpha);
             const compensated = singleScattering / directionalAlbedo(1, 0.7 * 0.7);
-            for (const frame of [results.enabled, results.reenabled]) {
-                expect(Math.abs(frame.value - compensated), message).toBeLessThanOrEqual(0.02 * compensated);
+            const expectValue = (value: number, expected: number) => expect(Math.abs(value - expected), message).toBeLessThanOrEqual(0.02 * expected);
+            // Every frame that draws with a shader that reads the table binds the table to it, and is compensated.
+            for (const frame of [results.enabled, ...results.texturesDisabled, ...results.reflectionDisabling, results.reenabled]) {
+                expect(readsLookupTable(frame.defines), message).toBe(true);
+                expect(frame.tableBound, message).toBe(true);
+                expectValue(frame.value, compensated);
             }
-            expect(Math.abs(results.disabled.value - singleScattering), message).toBeLessThanOrEqual(0.02 * singleScattering);
-            for (const frame of results.disabling) {
-                // While the new shader compiles, the plane isn't drawn, which leaves the clear color, rather than drawn by the
-                // shader that reads the unbound lookup table.
-                expect(frame.defines, message).toBeNull();
-                expect(Math.abs(frame.value - 0.3), message).toBeLessThan(1e-3);
-            }
-            for (const frame of results.enabling) {
-                // Shader hot swapping is in effect: the shader without the table keeps drawing.
-                expect(frame.defines, message).not.toBeNull();
-                expect(readsLookupTable(frame.defines!), message).toBe(false);
-                expect(Math.abs(frame.value - singleScattering), message).toBeLessThanOrEqual(0.02 * singleScattering);
-            }
+            // Once the shader without the table draws, the single-scattering lobe.
+            expect(readsLookupTable(results.reflectionDisabled.defines), message).toBe(false);
+            expectValue(results.reflectionDisabled.value, singleScattering);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }

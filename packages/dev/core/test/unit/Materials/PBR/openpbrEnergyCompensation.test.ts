@@ -5,6 +5,7 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
 import { DirectionalLight } from "core/Lights/directionalLight";
+import { Material } from "core/Materials/material";
 import { MaterialFlags } from "core/Materials/materialFlags";
 import { OpenPBRMaterial, type OpenPBRMaterialDefines } from "core/Materials/PBR/openpbrMaterial";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -234,6 +235,13 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             return mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
         }
 
+        function prepareAgain(material: OpenPBRMaterial): OpenPBRMaterialDefines {
+            const mesh = scene.meshes.find((candidate) => candidate.material === material)!;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            return mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
+        }
+
         it("enables the compensation for direct lights without an environment", () => {
             const defines = definesFor(new OpenPBRMaterial("direct only", scene));
             expect(defines.REFLECTION).toBe(false);
@@ -241,102 +249,48 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             expect(defines.ENVIRONMENTBRDF).toBe(true);
         });
 
-        it("drops the BRDF lookup table and the environment when an existing submesh's scene disables textures", () => {
-            const environment = new RenderTargetTexture("environment", 16, scene);
-            vi.spyOn(environment, "isReadyOrNotBlocking").mockReturnValue(true);
-            scene.environmentTexture = environment;
-            const material = new OpenPBRMaterial("textures toggled", scene);
-            // Transmission with a background texture, so that the refraction defines are set too.
-            material.transmissionWeight = 1;
-            const background = new RenderTargetTexture("background", 16, scene);
-            vi.spyOn(background, "isReadyOrNotBlocking").mockReturnValue(true);
-            material.backgroundRefractionTexture = background;
-            const defines = definesFor(material);
-            const mesh = scene.getMeshByName("box")!;
-            const prepare = () => {
-                scene.incrementRenderId();
-                material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
-                return {
-                    ENVIRONMENTBRDF: defines.ENVIRONMENTBRDF,
-                    REFLECTION: defines.REFLECTION,
-                    REFRACTED_BACKGROUND: defines.REFRACTED_BACKGROUND,
-                    REFRACTED_ENVIRONMENT: defines.REFRACTED_ENVIRONMENT,
-                    REFRACTED_LIGHTS: defines.REFRACTED_LIGHTS,
-                };
-            };
-            const allSet = { ENVIRONMENTBRDF: true, REFLECTION: true, REFRACTED_BACKGROUND: true, REFRACTED_ENVIRONMENT: true, REFRACTED_LIGHTS: true };
-            expect(prepare()).toEqual(allSet);
-
-            // bindForSubMesh no longer binds the lookup table, the environment or the background, so the shader must not
-            // read them. The light transmitted directly through the surface needs no texture, so it stays.
+        it("keeps the BRDF lookup table whether the scene disables textures before or after the first render", () => {
+            const toggled = new OpenPBRMaterial("disabled after rendering", scene);
+            expect(definesFor(toggled).ENVIRONMENTBRDF).toBe(true);
             scene.texturesEnabled = false;
-            expect(prepare()).toEqual({ ENVIRONMENTBRDF: false, REFLECTION: false, REFRACTED_BACKGROUND: false, REFRACTED_ENVIRONMENT: false, REFRACTED_LIGHTS: true });
-            expect(defines.ENVIRONMENTBRDF_RGBD).toBe(false);
-
+            expect(prepareAgain(toggled).ENVIRONMENTBRDF).toBe(true);
+            expect(definesFor(new OpenPBRMaterial("disabled before rendering", scene)).ENVIRONMENTBRDF).toBe(true);
             scene.texturesEnabled = true;
-            expect(prepare()).toEqual(allSet);
-        });
-
-        it("transmits direct light the same whether textures were disabled before or after the first render", () => {
-            const environment = new RenderTargetTexture("environment", 16, scene);
-            vi.spyOn(environment, "isReadyOrNotBlocking").mockReturnValue(true);
-            scene.environmentTexture = environment;
-            const createTransmissive = (name: string) => {
-                const material = new OpenPBRMaterial(name, scene);
-                material.transmissionWeight = 1;
-                const mesh = CreateBox(name, {}, scene);
-                mesh.material = material;
-                return { material, mesh };
-            };
-            new DirectionalLight("light", new Vector3(0, -1, 0), scene);
-            const prepare = ({ material, mesh }: ReturnType<typeof createTransmissive>) => {
-                scene.incrementRenderId();
-                material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
-                return mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
-            };
-
-            const transmission = (defines: OpenPBRMaterialDefines) => ({
-                TRANSMISSION_SLAB: defines.TRANSMISSION_SLAB,
-                REFRACTED_LIGHTS: defines.REFRACTED_LIGHTS,
-                REFRACTED_BACKGROUND: defines.REFRACTED_BACKGROUND,
-                REFRACTED_ENVIRONMENT: defines.REFRACTED_ENVIRONMENT,
-                REFLECTION: defines.REFLECTION,
-                ENVIRONMENTBRDF: defines.ENVIRONMENTBRDF,
-            });
-
-            const toggled = createTransmissive("disabled after rendering");
-            expect(transmission(prepare(toggled))).toEqual({
-                TRANSMISSION_SLAB: true,
-                REFRACTED_LIGHTS: true,
-                REFRACTED_BACKGROUND: false,
-                REFRACTED_ENVIRONMENT: true,
-                REFLECTION: true,
-                ENVIRONMENTBRDF: true,
-            });
-            scene.texturesEnabled = false;
-            const fresh = createTransmissive("disabled before rendering");
-            const disabled = {
-                TRANSMISSION_SLAB: true,
-                REFRACTED_LIGHTS: true,
-                REFRACTED_BACKGROUND: false,
-                REFRACTED_ENVIRONMENT: false,
-                REFLECTION: false,
-                ENVIRONMENTBRDF: false,
-            };
-            expect(transmission(prepare(fresh))).toEqual(disabled);
-            expect(transmission(prepare(toggled))).toEqual(disabled);
-
-            // The transmission weight still controls the direct transmission while textures are disabled.
-            toggled.material.transmissionWeight = 0;
-            expect(prepare(toggled).REFRACTED_LIGHTS).toBe(false);
-            toggled.material.transmissionWeight = 1;
-            expect(prepare(toggled).REFRACTED_LIGHTS).toBe(true);
+            expect(prepareAgain(toggled).ENVIRONMENTBRDF).toBe(true);
         });
 
         it("drops the compensation with the BRDF lookup table when reflection textures are disabled", () => {
             vi.spyOn(MaterialFlags, "ReflectionTextureEnabled", "get").mockReturnValue(false);
             const defines = definesFor(new OpenPBRMaterial("no lookup table", scene));
             expect(defines.ENVIRONMENTBRDF).toBe(false);
+        });
+
+        it("keeps the BRDF lookup table for the environment lighting that disabled textures leave in place", () => {
+            // Disabled textures leave REFLECTION and REFRACTED_BACKGROUND as they were, and the environment lighting can't
+            // compile without the table, so turning reflection textures off then must keep it.
+            const environment = new RenderTargetTexture("environment", 16, scene);
+            vi.spyOn(environment, "isReadyOrNotBlocking").mockReturnValue(true);
+            scene.environmentTexture = environment;
+            const material = new OpenPBRMaterial("environment", scene);
+            material.transmissionWeight = 1;
+            const background = new RenderTargetTexture("background", 16, scene);
+            vi.spyOn(background, "isReadyOrNotBlocking").mockReturnValue(true);
+            material.backgroundRefractionTexture = background;
+            const defines = definesFor(material);
+            expect([defines.REFLECTION, defines.REFRACTED_BACKGROUND, defines.ENVIRONMENTBRDF]).toEqual([true, true, true]);
+
+            scene.texturesEnabled = false;
+            const reflectionTextureEnabled = vi.spyOn(MaterialFlags, "ReflectionTextureEnabled", "get").mockReturnValue(false);
+            material.markAsDirty(Material.TextureDirtyFlag);
+            prepareAgain(material);
+            expect([defines.REFLECTION, defines.REFRACTED_BACKGROUND, defines.ENVIRONMENTBRDF]).toEqual([true, true, true]);
+
+            // With textures enabled, turning reflection textures off removes the environment, and the table with it.
+            scene.texturesEnabled = true;
+            material.backgroundRefractionTexture = null;
+            prepareAgain(material);
+            expect([defines.REFLECTION, defines.REFRACTED_BACKGROUND, defines.ENVIRONMENTBRDF]).toEqual([false, false, false]);
+            reflectionTextureEnabled.mockRestore();
         });
     });
 });
