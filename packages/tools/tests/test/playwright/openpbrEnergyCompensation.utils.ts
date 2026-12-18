@@ -395,4 +395,133 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
             await page.evaluate(evaluateDisposeEngine);
         }
     });
+
+    test(`OpenPBR doesn't keep drawing a shader that reads the BRDF lookup table once textures are disabled (${engineName})`, async ({ page }) => {
+        const errors = await setUpPageAsync(page, engineName);
+        try {
+            const results = await page.evaluate(async (readyTimeoutMs) => {
+                const BABYLON = window.BABYLON;
+                if (!window.engine!.getCaps().textureFloatRender) {
+                    return { unsupported: "Requires float render targets" };
+                }
+                const scene = new BABYLON.Scene(window.engine!);
+                // Not black, so a frame that draws nothing can be told from one that draws.
+                scene.clearColor = new BABYLON.Color4(0.3, 0.2, 0.1, 1);
+                scene.imageProcessingConfiguration.applyByPostProcess = true;
+                const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -100), scene);
+                camera.setTarget(BABYLON.Vector3.Zero());
+                camera.mode = BABYLON.Camera.ORTHOGRAPHIC_CAMERA;
+                camera.orthoLeft = -1;
+                camera.orthoRight = 1;
+                camera.orthoTop = 1;
+                camera.orthoBottom = -1;
+                camera.minZ = 1;
+                camera.maxZ = 200;
+                new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
+                const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 4 }, scene);
+                const size = 16;
+                const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
+                target.activeCamera = camera;
+                target.renderList = [plane];
+
+                // A rough white metal, whose compensation is large. Shader hot swapping is left on, as by default.
+                const material = new BABYLON.OpenPBRMaterial("hot swapped", scene);
+                material.baseMetalness = 1;
+                material.baseColor = new BABYLON.Color3(1, 1, 1);
+                material.specularColor = new BABYLON.Color3(1, 1, 1);
+                material.specularRoughness = 0.7;
+                plane.material = material;
+
+                // The defines of the effect each frame draws with, or null if the frame draws nothing.
+                let drawnDefines: string | null = null;
+                material.onBindObservable.add(() => (drawnDefines = material.getEffect()?.defines ?? ""));
+                const renderFrameAsync = async () => {
+                    drawnDefines = null;
+                    // Renders what the material reports ready, as a frame does, without waiting for a shader to compile.
+                    target.render();
+                    const pixel = new Float32Array(4);
+                    if (!(await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1))) {
+                        throw new Error("Could not read the center pixel");
+                    }
+                    return { value: pixel[0], defines: drawnDefines as string | null };
+                };
+                const deadline = performance.now() + readyTimeoutMs;
+                const renderUntilAsync = async (lookupTable: boolean) => {
+                    for (;;) {
+                        const frame = await renderFrameAsync();
+                        if (frame.defines !== null && frame.defines.split("\n").includes("#define ENVIRONMENTBRDF") === lookupTable) {
+                            return frame;
+                        }
+                        if (performance.now() > deadline) {
+                            throw new Error(`No shader ${lookupTable ? "with" : "without"} the lookup table drew within ${readyTimeoutMs} ms`);
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 16));
+                    }
+                };
+
+                // Keeps every effect but the one drawing from being ready for a few frames, as a compilation in progress
+                // does, so that shader hot swapping can keep the drawing effect whether the next one is cached or not.
+                const effectIsReady = BABYLON.Effect.prototype.isReady;
+                const renderHeldFramesAsync = async () => {
+                    const drawing = material.getEffect();
+                    BABYLON.Effect.prototype.isReady = function (this: InstanceType<typeof BABYLON.Effect>) {
+                        return this === drawing && effectIsReady.call(this);
+                    };
+                    try {
+                        const frames = [];
+                        for (let frame = 0; frame < 3; frame++) {
+                            frames.push(await renderFrameAsync());
+                        }
+                        return frames;
+                    } finally {
+                        BABYLON.Effect.prototype.isReady = effectIsReady;
+                    }
+                };
+
+                const enabled = await renderUntilAsync(true);
+                // Textures off: the lookup table is no longer bound, so the shader that reads it must not keep drawing.
+                scene.texturesEnabled = false;
+                const disabling = await renderHeldFramesAsync();
+                const disabled = await renderUntilAsync(false);
+                // Control, textures back on: the shader without the lookup table needs nothing that isn't bound, so shader
+                // hot swapping keeps it drawing until the one with the table is ready.
+                scene.texturesEnabled = true;
+                const enabling = await renderHeldFramesAsync();
+                const reenabled = await renderUntilAsync(true);
+                scene.dispose();
+                return { hotSwapping: material.allowShaderHotSwapping, enabled, disabling, disabled, enabling, reenabled };
+            }, ReadyTimeoutMs);
+            if ("unsupported" in results) {
+                test.skip(true, results.unsupported);
+                return;
+            }
+
+            expect(errors).toEqual([]);
+            const message = JSON.stringify(results);
+            const readsLookupTable = (defines: string) => defines.split("\n").includes("#define ENVIRONMENTBRDF");
+            expect(results.hotSwapping, message).toBe(true);
+            // The compensated lobe of the rough white metal, and its single-scattering lobe F / (4 pi alpha^2) with F = 1.
+            const alpha = 0.7 * 0.7 + MinimumVariance;
+            const singleScattering = 1 / (4 * Math.PI * alpha * alpha);
+            const compensated = singleScattering / directionalAlbedo(1, 0.7 * 0.7);
+            for (const frame of [results.enabled, results.reenabled]) {
+                expect(Math.abs(frame.value - compensated), message).toBeLessThanOrEqual(0.02 * compensated);
+            }
+            expect(Math.abs(results.disabled.value - singleScattering), message).toBeLessThanOrEqual(0.02 * singleScattering);
+            for (const frame of results.disabling) {
+                // While the new shader compiles, the plane isn't drawn, which leaves the clear color, rather than drawn by the
+                // shader that reads the unbound lookup table.
+                expect(frame.defines, message).toBeNull();
+                expect(Math.abs(frame.value - 0.3), message).toBeLessThan(1e-3);
+            }
+            for (const frame of results.enabling) {
+                // Shader hot swapping is in effect: the shader without the table keeps drawing.
+                expect(frame.defines, message).not.toBeNull();
+                expect(readsLookupTable(frame.defines!), message).toBe(false);
+                expect(Math.abs(frame.value - singleScattering), message).toBeLessThanOrEqual(0.02 * singleScattering);
+            }
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
 }
