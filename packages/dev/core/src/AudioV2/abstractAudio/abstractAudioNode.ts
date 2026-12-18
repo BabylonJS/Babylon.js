@@ -205,7 +205,7 @@ export abstract class AbstractNamedAudioNode extends AbstractAudioNode {
         super.dispose();
 
         this.metadata = null;
-        
+
         this.onNameChangedObservable.clear();
     }
 }
