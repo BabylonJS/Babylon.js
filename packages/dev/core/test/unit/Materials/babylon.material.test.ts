@@ -156,16 +156,16 @@ describe("Babylon Material", function () {
             const onCompiled = vi.fn();
             material.onCompiled = onCompiled;
             // Holds the compilation of the effect, so that forceCompilation polls the material several times before it is compiled
-            const prepare = subject._preparePipelineContextAsync.bind(subject);
+            const prepare = subject._preparePipelineContextAsync;
             let compile: (() => void) | undefined;
             vi.spyOn(subject, "_preparePipelineContextAsync").mockImplementationOnce((...args) => {
-                compile = () => prepare(...args);
+                compile = () => prepare.call(subject, ...args);
             });
             // The effect of the temporary submesh after each poll (forceCompilation then gives it to the material and clears the submesh)
-            const isReadyForSubMeshOriginal = material.isReadyForSubMesh.bind(material);
+            const isReadyForSubMeshOriginal = material.isReadyForSubMesh;
             const polledEffects: unknown[] = [];
             const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh").mockImplementation((polledMesh, subMesh, useInstances) => {
-                const isReady = isReadyForSubMeshOriginal(polledMesh, subMesh, useInstances);
+                const isReady = isReadyForSubMeshOriginal.call(material, polledMesh, subMesh, useInstances);
                 polledEffects.push(subMesh.effect);
                 return isReady;
             });
@@ -195,10 +195,10 @@ describe("Babylon Material", function () {
             await vi.waitFor(() => expect(texture.isReady()).toBe(true));
 
             // Hold the first compilation so that forceCompilation polls several times
-            const prepare = subject._preparePipelineContextAsync.bind(subject);
+            const prepare = subject._preparePipelineContextAsync;
             let firstCompile: (() => void) | undefined;
             vi.spyOn(subject, "_preparePipelineContextAsync").mockImplementationOnce((...args) => {
-                firstCompile = () => prepare(...args);
+                firstCompile = () => prepare.call(subject, ...args);
             });
             const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh");
 
@@ -227,9 +227,9 @@ describe("Babylon Material", function () {
             // before the program is compiled, _executeWhenRenderingStateIsCompiled only chains the action to onCompiled, and the
             // compilation calls onCompiled once, later
             type AsyncPipelineContext = IPipelineContext & { onCompiled?: () => void; complete: () => void };
-            const createPipelineContext = subject.createPipelineContext.bind(subject);
+            const createPipelineContext = subject.createPipelineContext;
             vi.spyOn(subject, "createPipelineContext").mockImplementation((shaderProcessingContext) => {
-                const pipelineContext = createPipelineContext(shaderProcessingContext) as AsyncPipelineContext;
+                const pipelineContext = createPipelineContext.call(subject, shaderProcessingContext) as AsyncPipelineContext;
                 let isCompiled = false;
                 Object.defineProperty(pipelineContext, "isAsync", { get: () => true });
                 Object.defineProperty(pipelineContext, "isReady", { get: () => isCompiled });
@@ -239,10 +239,10 @@ describe("Babylon Material", function () {
                 };
                 return pipelineContext;
             });
-            const prepare = subject._preparePipelineContextAsync.bind(subject);
+            const prepare = subject._preparePipelineContextAsync;
             vi.spyOn(subject, "_preparePipelineContextAsync").mockImplementation((pipelineContext, ...args) => {
                 setTimeout(() => (pipelineContext as AsyncPipelineContext).complete(), 50);
-                prepare(pipelineContext, ...args);
+                prepare.call(subject, pipelineContext, ...args);
             });
             vi.spyOn(subject, "_executeWhenRenderingStateIsCompiled").mockImplementation((pipelineContext, action) => {
                 const asyncPipelineContext = pipelineContext as AsyncPipelineContext;
@@ -256,28 +256,38 @@ describe("Babylon Material", function () {
             });
 
             const scene = new Scene(subject);
-            const mesh = MeshBuilder.CreateBox("mesh", { size: 1 }, scene);
-            const material = new ShaderMaterial(
-                "material",
-                scene,
-                { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: "void main() { gl_FragColor = vec4(1.0); }" },
-                { attributes: ["position"], uniforms: [] }
-            );
-            mesh.material = material;
-            const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh");
+            // The test drives the shader completion and the forceCompilation retries, so that a failure leaves no retry running
+            vi.useFakeTimers();
+            try {
+                const mesh = MeshBuilder.CreateBox("mesh", { size: 1 }, scene);
+                const material = new ShaderMaterial(
+                    "material",
+                    scene,
+                    { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: "void main() { gl_FragColor = vec4(1.0); }" },
+                    { attributes: ["position"], uniforms: [] }
+                );
+                mesh.material = material;
+                const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh");
 
-            let compiled = false;
-            const compilation = material.forceCompilationAsync(mesh).then(() => {
-                compiled = true;
-            });
-            // The compilation completes after the first poll, which then finds the effect not ready
-            await vi.waitFor(() => expect(compiled).toBe(true), { timeout: 2000 });
-            await compilation;
+                let compiled = false;
+                const compilation = material.forceCompilationAsync(mesh).then(() => {
+                    compiled = true;
+                });
+                // The compilation completes after the first poll, which then finds the effect not ready
+                await vi.advanceTimersByTimeAsync(50);
+                expect(compiled).toBe(false);
+                // The next poll (every 16 ms) must find the compiled effect
+                await vi.advanceTimersByTimeAsync(16);
+                expect(compiled).toBe(true);
+                await compilation;
 
-            expect(isReadyForSubMesh.mock.calls.length).toBeGreaterThan(1);
-            expect(material.isReadyForSubMesh(mesh, mesh.subMeshes[0])).toBe(true);
-
-            scene.dispose();
+                expect(isReadyForSubMesh.mock.calls.length).toBeGreaterThan(1);
+                expect(material.isReadyForSubMesh(mesh, mesh.subMeshes[0])).toBe(true);
+            } finally {
+                vi.clearAllTimers();
+                vi.useRealTimers();
+                scene.dispose();
+            }
         });
     });
 });
