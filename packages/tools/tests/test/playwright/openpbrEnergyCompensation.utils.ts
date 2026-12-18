@@ -524,4 +524,164 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
             await page.evaluate(evaluateDisposeEngine);
         }
     });
+
+    test(`OpenPBR compensates rough lobes under a rect area light and attenuates the base once (${engineName})`, async ({ page }) => {
+        const errors = await setUpPageAsync(page, engineName);
+        // Rough enough for a large compensation, with a dielectric and coat F0 of 0.25 (IOR 3) and a white metal.
+        const roughness = 0.85;
+        try {
+            const results = await page.evaluate(
+                async ({ roughness, readyTimeoutMs }) => {
+                    const BABYLON = window.BABYLON;
+                    if (!window.engine!.getCaps().textureFloatRender) {
+                        return { unsupported: "Requires float render targets" };
+                    }
+                    const scene = new BABYLON.Scene(window.engine!);
+                    // Not black, so a plane that isn't drawn can't pass for a dark lobe.
+                    scene.clearColor = new BABYLON.Color4(0.3, 0.2, 0.1, 1);
+                    scene.imageProcessingConfiguration.applyByPostProcess = true;
+                    scene.imageProcessingConfiguration.skipFinalColorClamp = true;
+                    // The scene of the coat area light tests, which the page's fixed LTC table lights deterministically: the light
+                    // emits along -Z from between the camera and the plane, so the center of the plane mirrors it to the camera.
+                    const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, 3), scene);
+                    camera.setTarget(BABYLON.Vector3.Zero());
+                    const light = new BABYLON.RectAreaLight("light", new BABYLON.Vector3(0, 0, 2), 1, 1, scene);
+                    light.intensity = 3;
+                    const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 4 }, scene);
+                    plane.rotation.y = Math.PI;
+                    const size = 16;
+                    const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
+                    target.activeCamera = camera;
+                    target.renderList = [plane];
+
+                    type Setup = (material: InstanceType<typeof BABYLON.OpenPBRMaterial>) => void;
+                    const black = new BABYLON.Color3(0, 0, 0);
+                    const white = new BABYLON.Color3(0.8, 0.8, 0.8);
+                    const dielectric: Setup = (material) => {
+                        material.specularIor = 3;
+                        material.specularRoughness = roughness;
+                    };
+                    const coat: Setup = (material) => {
+                        material.specularWeight = 0;
+                        material.coatWeight = 1;
+                        material.coatIor = 3;
+                        material.coatRoughness = roughness;
+                    };
+                    const setups: Record<string, Setup> = {
+                        metal: (material) => {
+                            material.baseMetalness = 1;
+                            material.baseColor = new BABYLON.Color3(1, 1, 1);
+                            material.specularColor = new BABYLON.Color3(1, 1, 1);
+                            material.specularRoughness = roughness;
+                        },
+                        // The lobe alone, over a black base.
+                        dielectric: (material) => {
+                            material.baseColor = black;
+                            dielectric(material);
+                        },
+                        coat: (material) => {
+                            material.baseColor = black;
+                            coat(material);
+                        },
+                        // The lobe over a lit base.
+                        "dielectric over the base": (material) => {
+                            material.baseColor = white;
+                            dielectric(material);
+                        },
+                        "coat over the base": (material) => {
+                            material.baseColor = white;
+                            coat(material);
+                        },
+                        // The base alone, without a specular lobe.
+                        base: (material) => {
+                            material.baseColor = white;
+                            material.specularWeight = 0;
+                        },
+                    };
+
+                    const results: Record<string, { value: number; defines: string }[]> = {};
+                    try {
+                        // With the BRDF lookup table, then without it.
+                        for (const lookupTable of [true, false]) {
+                            BABYLON.MaterialFlags.ReflectionTextureEnabled = lookupTable;
+                            for (const [name, setup] of Object.entries(setups)) {
+                                const material = new BABYLON.OpenPBRMaterial(name, scene);
+                                material.allowShaderHotSwapping = false;
+                                setup(material);
+                                plane.material = material;
+                                const deadline = performance.now() + readyTimeoutMs;
+                                while (!target.isReadyForRendering() || !scene.isReady()) {
+                                    if (performance.now() > deadline) {
+                                        throw new Error(`The "${name}" case did not become ready within ${readyTimeoutMs} ms`);
+                                    }
+                                    await new Promise((resolve) => setTimeout(resolve, 16));
+                                }
+                                target.render();
+                                const pixel = new Float32Array(4);
+                                if (!(await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1))) {
+                                    throw new Error(`The "${name}" case could not read its pixel`);
+                                }
+                                // The planes are gray, so one channel is enough.
+                                (results[name] ??= []).push({ value: pixel[0], defines: material.getEffect()?.defines ?? "" });
+                                material.dispose();
+                            }
+                        }
+                    } finally {
+                        BABYLON.MaterialFlags.ReflectionTextureEnabled = true;
+                    }
+                    scene.dispose();
+                    return { results };
+                },
+                { roughness, readyTimeoutMs: ReadyTimeoutMs }
+            );
+            if ("unsupported" in results) {
+                test.skip(true, results.unsupported);
+                return;
+            }
+
+            expect(errors).toEqual([]);
+            const message = JSON.stringify(results.results);
+            const hasDefine = (defines: string, define: string) => defines.split("\n").includes(`#define ${define}`);
+            for (const [name, [withTable, withoutTable]] of Object.entries(results.results)) {
+                // The area light path, with its specular lighting, and the lookup table only when reflection textures are enabled.
+                for (const define of ["AREALIGHT0", "AREALIGHTUSED", "SPECULARTERM", "MS_BRDF_ENERGY_CONSERVATION"]) {
+                    expect(hasDefine(withTable.defines, define), `${name}: ${define}`).toBe(true);
+                    expect(hasDefine(withoutTable.defines, define), `${name}: ${define}`).toBe(true);
+                }
+                expect(hasDefine(withTable.defines, "ENVIRONMENTBRDF"), name).toBe(true);
+                expect(hasDefine(withoutTable.defines, "ENVIRONMENTBRDF"), name).toBe(false);
+                // Every plane is lit: well away from the clear color and from black.
+                expect(withoutTable.value, `${name}: ${message}`).toBeGreaterThan(0.01);
+            }
+            const value = (name: string, lookupTable: boolean) => results.results[name][lookupTable ? 0 : 1].value;
+            const expectClose = (name: string, actual: number, expected: number, tolerance: number) =>
+                expect(Math.abs(actual - expected), `${name}: ${actual.toFixed(4)}, expected ${expected.toFixed(4)}, ${message}`).toBeLessThanOrEqual(tolerance * expected);
+
+            // At the center, N.V is 1 to within 1e-3, so the LTC Fresnel is F0: 1 for the white metal and 0.25 for IOR 3. The
+            // white metal's lobe grows by 1 / Ess, about 2.06 here. 3% covers the 8-bit lookup table at this roughness.
+            const metalFactor = value("metal", true) / value("metal", false);
+            expectClose("metal lobe", metalFactor, 1 / directionalAlbedo(1, roughness * roughness), 0.03);
+            // The other lobes must use the same Ess, 1 / metalFactor: 1 + F (1 - Ess) / Ess = 1 + F (metalFactor - 1).
+            const factor = (fresnel: number) => 1 + fresnel * (metalFactor - 1);
+            expectClose("dielectric lobe", value("dielectric", true) / value("dielectric", false), factor(0.25), 0.01);
+            expectClose("coat lobe", value("coat", true) / value("coat", false), factor(0.25), 0.01);
+
+            // The base under the dielectric lobe, without the lobe's own light, loses the Fresnel (0.25) without the lookup
+            // table, and the compensated Fresnel (about 0.32) with it. A missing correction leaves 0.75, and one applied twice
+            // about 0.6.
+            const base = value("base", false);
+            expectClose("base without a specular lobe", value("base", true), base, 0.005);
+            const dielectricBase = (lookupTable: boolean) => (value("dielectric over the base", lookupTable) - value("dielectric", lookupTable)) / base;
+            expectClose("base under the uncompensated dielectric", dielectricBase(false), 1 - 0.25, 0.01);
+            expectClose("base under the compensated dielectric", dielectricBase(true), 1 - 0.25 * factor(0.25), 0.01);
+
+            // Under the coat, the base also goes through the coat's absorption, which the lookup table doesn't change, so
+            // compare the two: (1 - 0.25 k) / (1 - 0.25).
+            const coatBase = (lookupTable: boolean) => value("coat over the base", lookupTable) - value("coat", lookupTable);
+            expect(coatBase(false) / base, `the coat attenuates the base: ${message}`).toBeLessThan(0.8);
+            expectClose("base under the coat", coatBase(true) / coatBase(false), (1 - 0.25 * factor(0.25)) / (1 - 0.25), 0.01);
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
 }
