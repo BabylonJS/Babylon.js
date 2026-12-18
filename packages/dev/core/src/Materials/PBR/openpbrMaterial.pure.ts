@@ -3639,7 +3639,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         defines.THIN_FILM = this.thinFilmWeight > 0.0;
         defines.IRIDESCENCE = this.thinFilmWeight > 0.0;
-        defines.DISPERSION = this.transmissionDispersionScale > 0.0;
+        defines.GEOMETRY_THIN_WALLED = this.geometryThinWalled != 0;
+        // A thin wall transmits light without bending it, so it has no refraction for dispersion to spread over wavelengths.
+        defines.DISPERSION = this.transmissionDispersionScale > 0.0 && !defines.GEOMETRY_THIN_WALLED;
         defines.SCATTERING = this.hasScattering;
         const _sssSampleCounts = [8, 16, 32];
         defines.SSS_SAMPLE_COUNT = _sssSampleCounts[this._sssQuality] ?? 16;
@@ -3669,7 +3671,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             }
         }
         defines.FUZZ = this.fuzzWeight > 0 && MaterialFlags.ReflectionTextureEnabled;
-        defines.GEOMETRY_THIN_WALLED = this.geometryThinWalled != 0;
 
         if (defines.FUZZ) {
             if (!mesh.isVerticesDataPresent(VertexBuffer.TangentKind)) {
