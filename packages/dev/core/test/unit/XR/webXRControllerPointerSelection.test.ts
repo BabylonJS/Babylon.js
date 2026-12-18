@@ -4,16 +4,14 @@
 
 import { ActionManager, ExecuteCodeAction } from "core/Actions";
 import { Ray } from "core/Culling/ray";
-import { PickingInfo as RayPick } from "core/Collisions/pickingInfo";
+import { PickingInfo, PickingInfo as RayPick } from "core/Collisions/pickingInfo";
 import { NullEngine } from "core/Engines";
 import { type Material } from "core/Materials/material";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { StandardMaterial } from "core/Materials/standardMaterial";
-import { Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
-import { PickingInfo } from "core/Collisions/pickingInfo";
 import { PointerEventTypes } from "core/Events/pointerEvents";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
