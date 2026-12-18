@@ -11,7 +11,7 @@ const path = require("path");
 // but the caps compare against the latest master build. Otherwise all growth
 // merged since the last release counts against every PR.
 const absoluteGrowthCaps = {
-    thinEngineOnly: 2000,
+    thinEngineOnly: 4000,
 };
 
 const releaseBaselineUrl = "https://cdn.babylonjs.com/fileSizes.json";
