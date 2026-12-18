@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { type Engine } from "core/Engines/engine";
+import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
@@ -365,6 +366,98 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             loaded = true;
             await waitForAsync(isReady, "the material is ready with the loaded table");
             expect(defines.ENVIRONMENTBRDF_RGBD).toBe(true);
+            expect(mesh.subMeshes[0].effect!.defines).toContain("#define ENVIRONMENTBRDF_RGBD\n");
+        });
+
+        /**
+         * Creates a lookup texture whose readiness and RGBD encoding the test controls. Own properties: spying on the instance
+         * would reuse the spy on Texture.prototype that the other textures need.
+         * @param state whether the table is ready and whether it is RGBD
+         * @param state.ready whether the table is ready
+         * @param state.rgbd whether the table is RGBD
+         * @returns the table
+         */
+        function createTable(state: { ready: boolean; rgbd: boolean }): Texture {
+            const table = new Texture(null, scene);
+            table.isReady = () => state.ready;
+            Object.defineProperty(table, "isRGBD", { get: () => state.rgbd, configurable: true });
+            return table;
+        }
+
+        /**
+         * Prepares a material until it is ready.
+         * @param material the material
+         * @returns a function that checks again whether the material is ready, as a new frame does, and the mesh
+         */
+        async function readyMaterialAsync(material: OpenPBRMaterial) {
+            definesFor(material);
+            const mesh = scene.meshes.find((candidate) => candidate.material === material)!;
+            const isReady = () => {
+                scene.incrementRenderId();
+                return material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            };
+            await waitForAsync(isReady, `the "${material.name}" material is ready`);
+            return { isReady, mesh };
+        }
+
+        it("stops reporting ready while the BRDF lookup table it uses becomes unavailable again", async () => {
+            const state = { ready: true, rgbd: false };
+            const material = new OpenPBRMaterial("table reloading", scene);
+            material.environmentBRDFTexture = createTable(state);
+            const { isReady, mesh } = await readyMaterialAsync(material);
+            expect(mesh.subMeshes[0].effect!.defines).toContain("#define ENVIRONMENTBRDF\n");
+
+            // Without marking anything dirty, as when the table starts loading again.
+            state.ready = false;
+            for (let check = 0; check < 3; check++) {
+                expect(isReady()).toBe(false);
+            }
+            state.ready = true;
+            expect(isReady()).toBe(true);
+
+            // A material that doesn't use the table doesn't wait for it.
+            vi.spyOn(MaterialFlags, "ReflectionTextureEnabled", "get").mockReturnValue(false);
+            const unused = new OpenPBRMaterial("table unused", scene);
+            unused.environmentBRDFTexture = material.environmentBRDFTexture;
+            const unusedMaterial = await readyMaterialAsync(unused);
+            state.ready = false;
+            expect(unusedMaterial.isReady()).toBe(true);
+        });
+
+        it("prepares the defines that read the BRDF lookup table again when the table is reloaded", async () => {
+            const state = { ready: true, rgbd: false };
+            const table = createTable(state);
+            const material = new OpenPBRMaterial("table reloaded", scene);
+            material.environmentBRDFTexture = table;
+            const { isReady, mesh } = await readyMaterialAsync(material);
+            expect(mesh.subMeshes[0].effect!.defines).not.toContain("#define ENVIRONMENTBRDF_RGBD\n");
+
+            // The table reloads as RGBD. Texture.updateURL and the isRGBD setter mark the materials that have the texture.
+            state.rgbd = true;
+            scene.markAllMaterialsAsDirty(Constants.MATERIAL_TextureDirtyFlag, (candidate) => candidate.hasTexture(table));
+            await waitForAsync(() => isReady() && mesh.subMeshes[0].effect!.defines.includes("#define ENVIRONMENTBRDF_RGBD\n"), "the material decodes the table as RGBD");
+        });
+
+        it("doesn't keep drawing with an effect that decodes the BRDF lookup table differently from the table now set", async () => {
+            const material = new OpenPBRMaterial("table encoding changed", scene);
+            material.environmentBRDFTexture = createTable({ ready: true, rgbd: false });
+            const { isReady, mesh } = await readyMaterialAsync(material);
+            const linearEffect = mesh.subMeshes[0].effect!;
+            expect(linearEffect.defines).not.toContain("#define ENVIRONMENTBRDF_RGBD\n");
+
+            // Hold back the replacement, so that shader hot swapping would keep the effect that doesn't decode RGBD.
+            const effectIsReady = Effect.prototype.isReady;
+            const heldEffects = vi.spyOn(Effect.prototype, "isReady").mockImplementation(function (this: Effect) {
+                return this === linearEffect && effectIsReady.call(this);
+            });
+            material.environmentBRDFTexture = createTable({ ready: true, rgbd: true });
+            for (let check = 0; check < 3; check++) {
+                expect(isReady()).toBe(false);
+                expect(mesh.subMeshes[0].effect).not.toBe(linearEffect);
+            }
+
+            heldEffects.mockRestore();
+            await waitForAsync(isReady, "the material is ready with the replacement");
             expect(mesh.subMeshes[0].effect!.defines).toContain("#define ENVIRONMENTBRDF_RGBD\n");
         });
 

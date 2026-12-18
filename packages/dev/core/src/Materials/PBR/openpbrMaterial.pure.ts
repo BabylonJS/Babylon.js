@@ -2550,14 +2550,21 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Tells whether bindForSubMesh binds a usable BRDF lookup table for an effect that reads it, so that shader hot swapping can
      * keep it drawing while its replacement compiles. The direct lighting of an effect compiled with ENVIRONMENTBRDF divides by
-     * the table, and setting environmentBRDFTexture to null, or to a table still loading, leaves nothing usable to bind.
+     * the table. Setting environmentBRDFTexture to null, or to a table still loading, leaves nothing usable to bind, and the
+     * effect decodes the table as RGBD only if it was compiled for an RGBD table.
      * @param effect the previous effect
-     * @returns true if the effect doesn't read the table, or if the table is ready
+     * @returns true if the effect doesn't read the table, or if the table is ready and decoded as the effect expects
      */
     private _bindsLookupTableOf(effect: Effect): boolean {
         // Read from the effect as it is now rather than through EffectHasDefine's cache: a shader fallback can still remove
         // ENVIRONMENTBRDF from an effect that is compiling.
-        return effect.defines.indexOf("#define ENVIRONMENTBRDF\n") === -1 || !!this._environmentBRDFTexture?.isReady();
+        const defines = effect.defines;
+        if (defines.indexOf("#define ENVIRONMENTBRDF\n") === -1) {
+            return true;
+        }
+        const table = this._environmentBRDFTexture;
+        const decodesRGBD = defines.indexOf("#define ENVIRONMENTBRDF_RGBD\n") !== -1;
+        return !!table && table.isReady() && table.isRGBD === decodesRGBD;
     }
 
     /**
@@ -2770,6 +2777,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {
+            return false;
+        }
+
+        // The BRDF lookup table can stop being ready after the defines that use it were prepared, for example while it reloads.
+        // An effect kept by shader hot swapping was checked by _bindsLookupTableOf.
+        if (!keptPreviousEffect && defines.ENVIRONMENTBRDF && !this._environmentBRDFTexture?.isReady()) {
             return false;
         }
 
@@ -3149,6 +3162,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         if (this._radianceTexture === texture || this._backgroundRefractionTexture === texture) {
+            return true;
+        }
+
+        // So that reloading the BRDF lookup table, or changing whether it is RGBD, prepares the defines that read it again.
+        if (this._environmentBRDFTexture === texture) {
             return true;
         }
 
