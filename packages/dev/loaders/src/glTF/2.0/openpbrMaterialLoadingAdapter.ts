@@ -1589,7 +1589,9 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
 
         // glTF puts emission under its clearcoat but not under the tint this coat is about to carry, so the emission keeps
         // the glTF coat alone. Only the first call sees that coat; a second one sees the tint coat of the first.
-        // The emission coat has no textures, so a textured coat weight or color reaches the emission as its factor alone.
+        // The emission coat has factors only. Below, a textured coat color is baked into one texture with the tint and the
+        // coat weight texture is dropped, so neither can be recovered for the emission: it follows the glTF coat's weight
+        // and color factors. That is exact without a glTF coat or with an untextured one.
         if (!this._hasSurfaceTintCoat) {
             this._hasSurfaceTintCoat = true;
             this._material._setEmissionCoat(origCoatWeight, origCoatColor, this._material.coatIor);
