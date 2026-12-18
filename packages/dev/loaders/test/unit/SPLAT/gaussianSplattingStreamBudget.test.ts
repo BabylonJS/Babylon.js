@@ -64,8 +64,8 @@ describe("GaussianSplattingStream budget-driven LOD", () => {
     });
 
     // Builds a standalone stream with an identity transform (local == world) and the given leaves injected.
-    const makeStream = (splatBudget: number | "auto" | undefined, nodes: TestNode[]): any => {
-        const s = new GaussianSplattingStream("s", METADATA, "", scene, { splatBudget }) as any;
+    const makeStream = (splatBudget: number | "auto" | undefined, nodes: TestNode[], options = {}): any => {
+        const s = new GaussianSplattingStream("s", METADATA, "", scene, { splatBudget, ...options }) as any;
         s.scaling.set(1, 1, 1);
         s.rotation.set(0, 0, 0);
         s.computeWorldMatrix(true);
@@ -424,6 +424,31 @@ describe("GaussianSplattingStream budget-driven LOD", () => {
         const dirty = s._applyDesiredLods();
         expect(dirty).toBe(false);
         expect(node.activeLod).toBe(0); // untouched — the cooldown was respected
+    });
+
+    it.each([3, 1.5])("whenSettledAsync waits for the switch a cooldown of %s frames delays, made by the LOD frame loop", async (lodCooldownFrames) => {
+        const node: any = {
+            bound: { min: [2, -1, -1], max: [4, 1, 1] },
+            lods: { "0": { file: 0, offset: 0, count: 1000 }, "1": { file: 1, offset: 0, count: 100 }, "2": { file: 2, offset: 0, count: 10 } },
+            availableLevels: [0, 1, 2],
+            baseLod: 2,
+            inFrustum: true,
+            activeLod: 2,
+            activeFile: 2,
+        };
+        node.cullBounds = new BoundingInfo(Vector3.FromArray(node.bound.min), Vector3.FromArray(node.bound.max));
+        const s = makeStream(undefined, [node], { lodCooldownFrames });
+        // just switched to the base level, every level is resident: nothing loads, the node refines once its cooldown ends
+        node.lodCooldown = s._lodCooldownFrames;
+        s._decodedFiles.add(0).add(1).add(2);
+        s._metadataReady = true;
+        Object.defineProperty(s, "_sinkIsDepthSortSettled", { get: () => true });
+        vi.spyOn(s, "_refreshActiveRanges").mockImplementation(() => {});
+        s._lodObserver = scene.onBeforeRenderObservable.add(() => s._onLodFrame());
+
+        await s.whenSettledAsync(1);
+        expect(node.targetLevel).toBeLessThan(2);
+        expect(node.activeLod).toBe(node.targetLevel);
     });
 
     it("enforces the cap even before the exact target downloads: falls back to the resident base", () => {

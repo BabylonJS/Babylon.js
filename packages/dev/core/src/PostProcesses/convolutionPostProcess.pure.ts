@@ -76,6 +76,7 @@ export class ConvolutionPostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinConvolutionPostProcess(name, engine, kernel, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this.onApply = (_effect: Effect) => {
             this._effectWrapper.textureWidth = this.width;

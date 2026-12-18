@@ -4,7 +4,6 @@ import { NativeRenderTargetWrapper } from "core/Engines/Native/nativeRenderTarge
 import { NullEngine } from "core/Engines/nullEngine";
 import { RegisterNativeEngineCubeTexture } from "core/Engines/Native/Extensions/nativeEngine.cubeTexture.pure";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
-import "core/Materials/Textures/baseTexture.polynomial";
 import { InternalTextureSource, type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { Constants } from "core/Engines/constants";
 import { EngineStore } from "core/Engines/engineStore";
@@ -422,7 +421,7 @@ describe("ThinNativeEngine", () => {
             vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({
                 writeNativeData: (data: Uint32Array) => commands.push(...data),
                 writeFloat32: (value: number) => commands.push(value),
-            } as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
+            } as unknown as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
             vi.stubGlobal("_native", {
                 Engine: class {
                     public static PROTOCOL_VERSION = -1;
@@ -884,17 +883,47 @@ describe("ThinNativeEngine", () => {
             expect(cube.isReady()).toBe(true);
         });
 
-        const createEnvData = () => {
+        const createEnvData = (includeIrradiance = false) => {
             // smallest .env: magic bytes, JSON manifest, null terminator, one byte per face of a 1x1 cube
             const manifest = JSON.stringify({
                 version: 2,
                 width: 1,
                 imageType: "image/png",
+                irradiance: includeIrradiance
+                    ? {
+                          x: [1, 2, 3],
+                          y: [4, 5, 6],
+                          z: [7, 8, 9],
+                          xx: [10, 11, 12],
+                          yy: [13, 14, 15],
+                          zz: [16, 17, 18],
+                          yz: [19, 20, 21],
+                          zx: [22, 23, 24],
+                          xy: [25, 26, 27],
+                      }
+                    : undefined,
                 specular: { mipmaps: [0, 1, 2, 3, 4, 5].map((position) => ({ position, length: 1 })) },
             });
             const magic = [0x86, 0x16, 0x87, 0x96, 0xf6, 0xd6, 0x96, 0x36];
             return new Uint8Array([...magic, ...Array.from(manifest, (c) => c.charCodeAt(0)), 0, 1, 2, 3, 4, 5, 6]).buffer;
         };
+
+        it("exposes supplied ENV irradiance through the public texture", async () => {
+            const engine = createCubeEngine(1);
+            Object.assign(engine, { updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, {
+                loadCubeTextureWithMips: vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess()),
+            });
+
+            const cube = new CubeTexture("environment", engine, { forcedExtension: ".env", buffer: new Uint8Array(createEnvData(true)) });
+            await flushAsync();
+
+            const polynomial = cube.sphericalPolynomial;
+            const components = ["x", "y", "z", "xx", "yy", "zz", "yz", "zx", "xy"] as const;
+            expect(cube.isReady()).toBe(true);
+            expect(polynomial).toBe(cube.getInternalTexture()?._sphericalPolynomial);
+            expect(components.flatMap((component) => polynomial?.[component].asArray())).toEqual(Array.from({ length: 27 }, (_, index) => index + 1));
+        });
 
         it.each(["environment.env?v=1.2", "environment.ENV?v=1.2"])("loads the ENV of %s from that URL, not from face files", async (url) => {
             const engine = createCubeEngine(1);
@@ -2503,7 +2532,11 @@ describe("ThinNativeEngine", () => {
 
             (rtWrapper as any)._rebuild();
 
-            const allocations = nativeEngine.initializeTexture.mock.calls.map((call: unknown[]) => ({ resource: call[0], srgb: call[6], samples: call[7] }));
+            const allocations: { resource: unknown; srgb: unknown; samples: unknown }[] = nativeEngine.initializeTexture.mock.calls.map((call: unknown[]) => ({
+                resource: call[0],
+                srgb: call[6],
+                samples: call[7],
+            }));
             expect(allocations.map(({ srgb, samples }) => [srgb, samples])).toEqual([
                 [false, 4],
                 [true, 4],
@@ -3503,6 +3536,8 @@ describe("ThinNativeEngine", () => {
                 Constants.TEXTURETYPE_UNSIGNED_BYTE,
                 true,
                 () => faces,
+                null,
+                null,
                 null
             );
             await flushAsync();
@@ -3525,6 +3560,73 @@ describe("ThinNativeEngine", () => {
 
             expect(setViewport.mock.calls[0][0]).toBe(setViewport.mock.calls[1][0]);
             expect(setViewport.mock.calls[0][0]).toEqual({ x: 0, y: 0, width: 1, height: 1 });
+        });
+    });
+    // The native side sets the viewport from fractions of the bound framebuffer (COMMAND_SETVIEWPORT), and gives the shaders their fragment
+    // coordinates from the bottom of the whole framebuffer, as WebGL does (render target transform). What is indexed by the position of a
+    // fragment relative to the viewport (the tiles of clustered lights, which cover the viewport of the camera) reads the viewport in fragment
+    // coordinates: with two cameras side by side, each has its own origin and size, not the whole framebuffer.
+    describe("viewport in fragment coordinates", () => {
+        beforeEach(() => {
+            vi.stubGlobal("_native", { Engine: new Proxy({}, { get: (_target, name) => String(name) }) });
+        });
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+            vi.unstubAllGlobals();
+        });
+
+        const createEngine = () => {
+            const commands: unknown[][] = [];
+            let currentCommand: unknown[] = [];
+            const engine = Object.assign(Object.create(ThinNativeEngine.prototype), {
+                _engine: { getRenderWidth: () => 800, getRenderHeight: () => 600 },
+                _currentRenderTarget: null,
+                // the fields an engine initializes when constructed
+                _viewportCached: { x: 0, y: 0, z: 0, w: 0 },
+                _fragmentViewport: { x: 0, y: 0, width: 0, height: 0 },
+                _commandBufferEncoder: {
+                    startEncodingCommand: (command: unknown) => {
+                        currentCommand = [command];
+                    },
+                    encodeCommandArgAsFloat32: (arg: unknown) => currentCommand.push(arg),
+                    finishEncodingCommand: () => commands.push(currentCommand),
+                },
+            }) as ThinNativeEngine;
+            return { engine, commands };
+        };
+
+        it("is the whole framebuffer until a viewport is set", () => {
+            const { engine } = createEngine();
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 0, y: 0, width: 800, height: 600 });
+        });
+
+        it.each([
+            ["the left half", { x: 0, y: 0, width: 0.5, height: 1 }, { x: 0, y: 0, width: 400, height: 600 }],
+            ["the right half", { x: 0.5, y: 0, width: 0.5, height: 1 }, { x: 400, y: 0, width: 400, height: 600 }],
+            ["the top half (from the bottom, as WebGL)", { x: 0, y: 0.5, width: 1, height: 0.5 }, { x: 0, y: 300, width: 800, height: 300 }],
+            ["the whole framebuffer", { x: 0, y: 0, width: 1, height: 1 }, { x: 0, y: 0, width: 800, height: 600 }],
+        ])("is the viewport in pixels of the canvas for %s, and still sends the fractions to the native side", (_name, viewport, expected) => {
+            const { engine, commands } = createEngine();
+
+            engine.setViewport(viewport);
+
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual(expected);
+            expect(commands).toEqual([["COMMAND_SETVIEWPORT", viewport.x, viewport.y, viewport.width, viewport.height]]);
+        });
+
+        it("is in pixels of the bound render target, and follows the viewports of the cameras rendered one after the other", () => {
+            const { engine } = createEngine();
+            (engine as any)._currentRenderTarget = { width: 256, height: 128 };
+
+            engine.setViewport({ x: 0.5, y: 0, width: 0.5, height: 1 });
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 128, y: 0, width: 128, height: 128 });
+
+            (engine as any)._currentRenderTarget = null;
+            engine.setViewport({ x: 0, y: 0, width: 0.5, height: 1 });
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 0, y: 0, width: 400, height: 600 });
+            engine.setViewport({ x: 0.5, y: 0, width: 0.5, height: 1 });
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 400, y: 0, width: 400, height: 600 });
         });
     });
 });

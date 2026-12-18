@@ -1386,12 +1386,69 @@ export abstract class AbstractEngine {
     public abstract generateMipmaps(texture: InternalTexture): void;
 
     /**
+     * Generates mipmaps for a single cubemap face when supported by the backend.
+     * @internal
+     * @param _texture The cubemap texture to generate mipmaps for
+     * @param _faceIndex The integer cube face index (0..5)
+     * @returns true if per-face mipmaps were generated; false if the backend only supports whole-cubemap mipmap generation
+     */
+    public _generateCubeFaceMipmaps(_texture: InternalTexture, _faceIndex: number): boolean {
+        return false;
+    }
+
+    /**
      * Force a flush (ie. a flush of all waiting commands)
      */
     public abstract flushFramebuffer(): void;
 
     /** @internal */
     public abstract _currentFrameBufferIsDefaultFrameBuffer(): boolean;
+
+    /**
+     * @internal
+     * Reports whether the underlying backend framebuffer for the currently bound render target wrapper is still active.
+     * Subclasses override this to verify backend-specific framebuffer or attachment state.
+     * @param _rtWrapper the render target wrapper expected to be bound
+     * @param _isMultiview whether multiview attachments are required
+     * @returns true if the backend framebuffer matches the wrapper
+     */
+    protected _isRenderTargetFramebufferBound(_rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     * Reports whether the given render target wrapper, subresource, and resulting viewport are already bound,
+     * allowing callers to skip a redundant physical bind (and any MSAA resolve or mipmap generation it triggers).
+     * @param rtWrapper the render target wrapper expected to be bound
+     * @param faceIndex the cube face index (0 for non-cube)
+     * @param lodLevel the mip level
+     * @param layer the array layer or 3D slice
+     * @param forceFullscreenViewport whether bindFramebuffer uses the full render target viewport
+     * @param isMultiview whether multiview attachments are required
+     * @returns true if framebuffer, subresource, and viewport already match
+     */
+    public _isRenderTargetBound(rtWrapper: RenderTargetWrapper, faceIndex = 0, lodLevel = 0, layer = 0, forceFullscreenViewport = false, isMultiview = false): boolean {
+        if (this._currentRenderTarget !== rtWrapper) {
+            return false;
+        }
+        if (this._currentSubTarget !== AbstractEngine._GetSubTarget(faceIndex, lodLevel, layer)) {
+            return false;
+        }
+        if (!this._isRenderTargetFramebufferBound(rtWrapper, isMultiview)) {
+            return false;
+        }
+        const width = lodLevel ? rtWrapper.width / Math.pow(2, lodLevel) : rtWrapper.width;
+        const height = lodLevel ? rtWrapper.height / Math.pow(2, lodLevel) : rtWrapper.height;
+        const vp = this._cachedViewport && !forceFullscreenViewport ? this._cachedViewport : null;
+        const expectedX = vp ? (vp.x || 0) * width : 0;
+        const expectedY = vp ? (vp.y || 0) * height : 0;
+        const expectedWidth = vp ? width * vp.width : width;
+        const expectedHeight = vp ? height * vp.height : height;
+        return (
+            this._viewportCached.x === expectedX && this._viewportCached.y === expectedY && this._viewportCached.z === expectedWidth && this._viewportCached.w === expectedHeight
+        );
+    }
 
     /**
      * Creates an internal texture without binding it to a framebuffer
@@ -1713,6 +1770,48 @@ export abstract class AbstractEngine {
      */
     public get currentViewport(): Nullable<IViewportLike> {
         return this._cachedViewport;
+    }
+
+    private readonly _fragmentViewport = { x: 0, y: 0, width: 0, height: 0 };
+
+    /**
+     * @internal
+     * Gets the current viewport in the coordinates the shaders give their fragments (gl_FragCoord in GLSL, the position builtin in WGSL), in
+     * pixels of the bound framebuffer. A viewport that does not start at the corner of the framebuffer (the eyes of a stereo rig side by side
+     * in one framebuffer) gets fragment coordinates that start at its origin: what is indexed by the position of a fragment on the screen
+     * (a tile of lights, a noise pattern) must be indexed relative to that origin and size to be the same in each viewport.
+     * The full framebuffer is returned until a viewport is set.
+     * @returns the origin and the size of the viewport (a shared object, read it right away)
+     */
+    public _getViewportInFragmentCoordinates(): Readonly<{ x: number; y: number; width: number; height: number }> {
+        const viewport = this._viewportCached;
+        const result = this._fragmentViewport;
+        // the viewport of the graphics API is made of integers
+        const width = Math.floor(viewport.z);
+        const height = Math.floor(viewport.w);
+        if (width <= 0 || height <= 0) {
+            result.x = 0;
+            result.y = 0;
+            result.width = this.getRenderWidth();
+            result.height = this.getRenderHeight();
+            return result;
+        }
+        result.x = Math.floor(viewport.x);
+        result.y = this._getViewportFragmentY(Math.floor(viewport.y), height);
+        result.width = width;
+        result.height = height;
+        return result;
+    }
+
+    /**
+     * @internal
+     * Gets the vertical origin of a viewport in fragment coordinates, from its origin in the coordinates of setViewport (from the bottom)
+     * @param y the vertical origin of the viewport, in pixels from the bottom of the framebuffer
+     * @param _height the height of the viewport, in pixels
+     * @returns the vertical origin of the viewport in fragment coordinates (gl_FragCoord starts at the bottom of the framebuffer)
+     */
+    protected _getViewportFragmentY(y: number, _height: number): number {
+        return y;
     }
 
     /**
@@ -2250,14 +2349,14 @@ export abstract class AbstractEngine {
      */
     // Not mixed with Version for tooling purpose.
     public static get NpmPackage(): string {
-        return "babylonjs@9.39.0";
+        return "babylonjs@9.40.0";
     }
 
     /**
      * Returns the current version of the framework
      */
     public static get Version(): string {
-        return "9.39.0";
+        return "9.40.0";
     }
 
     /**

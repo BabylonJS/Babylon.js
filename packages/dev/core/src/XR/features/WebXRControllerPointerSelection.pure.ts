@@ -157,7 +157,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         const { laserPointer, selectionMesh } = this._generateNewMeshPair(this._options.forceGripIfAvailable && xrController.grip ? xrController.grip : xrController.pointer);
 
         // get two new meshes
-        this._controllers[xrController.uniqueId] = {
+        const controllerData: (typeof this._controllers)[string] = {
             xrController,
             laserPointer,
             selectionMesh,
@@ -165,8 +165,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             pick: null,
             tmpRay: new Ray(new Vector3(), new Vector3()),
             disabledByNearInteraction: false,
-            id: this._xrSessionManager._allocatePointerId(),
+            id: 0,
         };
+        controllerData.id = this._xrSessionManager._allocatePointerId(controllerData);
+        this._controllers[xrController.uniqueId] = controllerData;
 
         if (this._attachedController) {
             if (
@@ -198,7 +200,6 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         // An input source that is disposed without its removal being reported first (XR torn down, or the application
         // disposed it) is gone all the same: its controller is detached, which ends a held press. Only a release the input
         // already made (see releasedByInput) completes it. A removal detaches the controller first, which removes this.
-        const controllerData = this._controllers[xrController.uniqueId];
         controllerData.sourceDisposeObserver = xrController._onDisposedObservable.addOnce(() => {
             controllerData.sourceDisposeObserver = null;
             this._detachController(xrController.uniqueId);
@@ -274,8 +275,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     private _pointerDispatchDepth = 0;
     private _teardownDepth = 0;
     private _deferredReleases: Array<(typeof this._controllers)[string]> = [];
+    // detached controllers with no held press whose hover retirement waits only for the current teardown batch to finish
+    private _deferredHoverRetirements: Array<(typeof this._controllers)[string]> = [];
     // set while those releases are being delivered: there is one drain of the queue at a time
     private _deliveringDeferredReleases = false;
+    private _deliveringHoverRetirements = false;
 
     private _attachedController: string;
 
@@ -415,7 +419,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 
             const { laserPointer, selectionMesh } = this._generateNewMeshPair(webXRCamera);
 
-            this._controllers["camera"] = {
+            const gazeControllerData: (typeof this._controllers)[string] = {
                 webXRCamera,
                 laserPointer,
                 selectionMesh,
@@ -423,8 +427,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 pick: null,
                 tmpRay: new Ray(new Vector3(), new Vector3()),
                 disabledByNearInteraction: false,
-                id: this._xrSessionManager._allocatePointerId(),
+                id: 0,
             };
+            gazeControllerData.id = this._xrSessionManager._allocatePointerId(gazeControllerData);
+            this._controllers["camera"] = gazeControllerData;
             this._attachGazeMode();
         }
 
@@ -669,15 +675,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 if (camera) {
                     camera.viewport.toGlobalToRef(scene.getEngine().getRenderWidth() / camera.rigCameras.length, scene.getEngine().getRenderHeight(), this._viewportRef);
                     Vector3.ProjectToRef(controllerGlobalPosition, this._identityMatrix, camera.getTransformationMatrix(), this._viewportRef, this._screenCoordinatesRef);
-                    // stay safe
-                    if (
-                        typeof this._screenCoordinatesRef.x === "number" &&
-                        typeof this._screenCoordinatesRef.y === "number" &&
-                        !isNaN(this._screenCoordinatesRef.x) &&
-                        !isNaN(this._screenCoordinatesRef.y) &&
-                        this._screenCoordinatesRef.x !== Infinity &&
-                        this._screenCoordinatesRef.y !== Infinity
-                    ) {
+                    // stay safe: a non-finite value (e.g. -Infinity from hand tracking) would make PointerEvent construction throw
+                    if (isFinite(this._screenCoordinatesRef.x) && isFinite(this._screenCoordinatesRef.y)) {
                         scene.pointerX = this._screenCoordinatesRef.x;
                         scene.pointerY = this._screenCoordinatesRef.y;
 
@@ -1117,6 +1116,25 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             firstError = error;
         }
         this._teardownDepth--;
+        if (!this._deliveringHoverRetirements && this._teardownDepth === 0 && this._deferredHoverRetirements.length) {
+            this._deliveringHoverRetirements = true;
+            const hoverRetirements = this._deferredHoverRetirements;
+            try {
+                while (hoverRetirements.length) {
+                    const controllerData = hoverRetirements.shift()!;
+                    try {
+                        this._retireDetachedHover(controllerData);
+                    } catch (error) {
+                        if (!failed) {
+                            failed = true;
+                            firstError = error;
+                        }
+                    }
+                }
+            } finally {
+                this._deliveringHoverRetirements = false;
+            }
+        }
         this._deliverDeferredReleases(failed, firstError);
     }
 
@@ -1199,6 +1217,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         const input = this._options.xrInput;
         const beingRemoved = input._controllerBeingRemoved;
         if (!controllerData.pointerDownTriggered) {
+            if (controllerData.hovering) {
+                this._deferredHoverRetirements.push(controllerData);
+            } else {
+                this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id, controllerData);
+            }
             this._releaseDetachedController(controllerData);
         } else if (beingRemoved) {
             controllerData.releaseWaitObservable = input._onControllerDisposedObservable;
@@ -1291,8 +1314,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * @param pick the pick to deliver the event with; a pointer down or move always has one
      * @param pointerEventInit the event's init
      * @param canceled for a pointer up: the press was canceled rather than completed, so nothing is picked or clicked
+     * @param owner for a pointer move: the controller owner recorded for hover ownership tracking
      */
-    private _dispatchPointerEvent(type: number, pick: Nullable<PickingInfo>, pointerEventInit: PointerEventInit, canceled = false): void {
+    private _dispatchPointerEvent(type: number, pick: Nullable<PickingInfo>, pointerEventInit: PointerEventInit, canceled = false, owner?: object): void {
         this._pointerDispatchDepth++;
         let failed = false;
         let firstError: unknown;
@@ -1308,7 +1332,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     this._scene.simulatePointerUp(pick, pointerEventInit);
                 }
             } else {
-                this._scene.simulatePointerMove(pick!, pointerEventInit);
+                this._scene._inputManager._simulatePointerMove(pick!, pointerEventInit, owner ?? null, this._xrSessionManager);
             }
         } catch (error) {
             failed = true;
@@ -1389,8 +1413,27 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      */
     private _pointerMove(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit): void {
         // Do not gate on pick.hit: utility layers (with their own camera) and fullscreen 2D GUI can hover even when the far ray missed.
+        if (!controllerData.hovering) {
+            this._xrSessionManager._registerSessionPointerId?.(controllerData.id, controllerData);
+        }
         controllerData.hovering = true;
-        this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, pick, pointerEventInit);
+        this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, pick, pointerEventInit, false, controllerData);
+    }
+
+    /**
+     * Retires hover owned by a detached controller and removes its pointer id registration from the active XR session.
+     * @param controllerData the detached controller
+     */
+    private _retireDetachedHover(controllerData: (typeof this._controllers)[string]): void {
+        const wasHovering = !!controllerData.hovering;
+        controllerData.hovering = false;
+        try {
+            if (wasHovering && !this._scene.isDisposed) {
+                this._scene._inputManager._simulatePointerOut(controllerData.id, controllerData);
+            }
+        } finally {
+            this._xrSessionManager._unregisterSessionPointerId?.(controllerData.id, controllerData);
+        }
     }
 
     /**
@@ -1405,7 +1448,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             return;
         }
         controllerData.hovering = false;
-        this._scene._inputManager._simulatePointerOut(controllerData.id);
+        this._scene._inputManager._simulatePointerOut(controllerData.id, controllerData);
     }
 
     /**
@@ -1527,33 +1570,50 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         const takeoverPick = controllerData.takeoverPick;
         controllerData.switchEndPending = 0;
         controllerData.takeoverPick = null;
-        if (!controllerData.pointerDownTriggered) {
-            return;
+        let failed = false;
+        let firstError: unknown;
+        if (controllerData.pointerDownTriggered) {
+            controllerData.finalPointerUpTriggered = true;
+            if (this._scene.isDisposed) {
+                // An application observer of the session end disposed the scene; there is nothing left to release the pointer in.
+                controllerData.pointerDownTriggered = false;
+            } else {
+                const pointerEventInit: PointerEventInit = {
+                    pointerId: controllerData.id,
+                    pointerType: "xr",
+                };
+                this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+                controllerData.pointerDownTriggered = false;
+                try {
+                    if (switchEnd === 3) {
+                        // The completion of a press near interaction took over, which waited for a pointer event (see _endPressOnNearTakeover).
+                        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, takeoverPick || null, pointerEventInit);
+                    } else if (switchEnd) {
+                        // The pointer up of a switch of selection that waited for a pointer event (see _endPressOnSwitch).
+                        const pick = this._switchPick(controllerData, switchEnd === 2 ? controllerData.pick : null, switchEnd === 2);
+                        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit, this._switchCancelsPress(controllerData, switchEnd === 2));
+                    } else {
+                        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, controllerData.pick, pointerEventInit, !controllerData.releasedByInput);
+                    }
+                } catch (error) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
         }
-        controllerData.finalPointerUpTriggered = true;
-        if (this._scene.isDisposed) {
-            // An application observer of the session end disposed the scene; there is nothing left to release the pointer in.
-            controllerData.pointerDownTriggered = false;
-            return;
+        if (controllerData.detached) {
+            try {
+                this._retireDetachedHover(controllerData);
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
         }
-        const pointerEventInit: PointerEventInit = {
-            pointerId: controllerData.id,
-            pointerType: "xr",
-        };
-        this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-        controllerData.pointerDownTriggered = false;
-        if (switchEnd === 3) {
-            // The completion of a press near interaction took over, which waited for a pointer event (see _endPressOnNearTakeover).
-            this._dispatchPointerEvent(PointerEventTypes.POINTERUP, takeoverPick || null, pointerEventInit);
-            return;
+        if (failed) {
+            throw firstError;
         }
-        if (switchEnd) {
-            // The pointer up of a switch of selection that waited for a pointer event (see _endPressOnSwitch).
-            const pick = this._switchPick(controllerData, switchEnd === 2 ? controllerData.pick : null, switchEnd === 2);
-            this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit, this._switchCancelsPress(controllerData, switchEnd === 2));
-            return;
-        }
-        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, controllerData.pick, pointerEventInit, !controllerData.releasedByInput);
     }
 
     /**

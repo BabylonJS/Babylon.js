@@ -1259,6 +1259,7 @@ export class Control implements IAnimatable, IFocusableControl {
                 if (control === this.host._lastControlOver[pointer]) {
                     control._onPointerOut(control, null, true);
                     delete control.host._lastControlOver[pointer];
+                    delete control.host._lastControlOverGeneration[pointer];
                 }
             }
             if ((control as Container).children !== undefined) {
@@ -2552,6 +2553,7 @@ export class Control implements IAnimatable, IFocusableControl {
             }
 
             this._host._lastControlOver[pointerId] = this;
+            this._host._recordControlOverGeneration(pointerId);
             return true;
         } else if (type === PointerEventTypes.POINTERDOWN) {
             this._onPointerDown(this, this._dummyVector2, pointerId, buttonIndex, pi);

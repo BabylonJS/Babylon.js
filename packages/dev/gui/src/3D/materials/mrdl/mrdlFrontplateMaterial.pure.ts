@@ -426,7 +426,7 @@ export class MRDLFrontplateMaterial extends PushMaterial {
                 maxSimultaneousLights: 4,
             });
 
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     <IEffectCreationOptions>{

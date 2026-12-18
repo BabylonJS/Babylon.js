@@ -163,6 +163,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * Current XR frame
      */
     public currentFrame: Nullable<XRFrame>;
+    private _currentFrameViewCountFrame: Nullable<XRFrame> = null;
+    private _currentFrameViewCount: number | undefined;
     /** WebXR timestamp updated every frame */
     public currentTimestamp: number = -1;
     /**
@@ -192,6 +194,10 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     public readonly _onSessionCleanupObservable = new Observable<void>();
     // The pointer ids given to the controllers of the XR features (see _allocatePointerId)
     private static _NextPointerId = 200;
+    private static readonly _DefaultPointerOwner = {};
+    // Pointer ids used during the current XR session, keyed by controller owner so near and far features
+    // sharing a numeric id do not unregister each other's session-end hover sweep entry.
+    private readonly _sessionPointerIds = new Map<number, Set<object>>();
     // The frame observers of the runInXRFrame callbacks the current session queued (see runInXRFrame), in their places among
     // the other frame observers: the session's end removes those that have not run, so that none reaches a frame of a later
     // session. Weak: an observer that has run is removed from the frame observable, and from here with it.
@@ -400,6 +406,32 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         return this._eyeRTTProvider?.getRenderTargetTextureForView(view) || null;
     }
 
+    /** @internal */
+    public _setCurrentFrameViewCount(frame: Nullable<XRFrame>, viewCount: number): void {
+        this._currentFrameViewCountFrame = frame;
+        this._currentFrameViewCount = viewCount;
+    }
+
+    /** @internal */
+    public _getCurrentFrameViewCount(): number | undefined {
+        const frame = this.currentFrame;
+        if (!frame) {
+            return undefined;
+        }
+        if (this._currentFrameViewCountFrame === frame) {
+            return this._currentFrameViewCount;
+        }
+        if (this.referenceSpace && typeof frame.getViewerPose === "function") {
+            const pose = frame.getViewerPose(this.referenceSpace);
+            if (pose) {
+                this._currentFrameViewCountFrame = frame;
+                this._currentFrameViewCount = pose.views.length;
+                return this._currentFrameViewCount;
+            }
+        }
+        return undefined;
+    }
+
     /**
      * The base layer's render target provider, or null in an XR frame whose render state does not hold the base layer:
      * the camera then has no eye render target, as in a session without a base layer.
@@ -576,6 +608,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         this._baseLayerNotInEffect = false;
         // No XR frame of this session has started yet (see _useBaseLayerWrapperWhenInEffect).
         this.currentFrame = null;
+        this._currentFrameViewCountFrame = null;
+        this._currentFrameViewCount = undefined;
         this._sessionEndConfirmed = true;
         this._referenceSpaceInitialized = false;
         this._sessionMode = xrSessionMode;
@@ -589,6 +623,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             }
             sessionCleanupComplete = true;
             this._sessionCleanup = null;
+            this._currentFrameViewCountFrame = null;
+            this._currentFrameViewCount = undefined;
             this.inXRSession = false;
             this._referenceSpaceInitialized = false;
 
@@ -618,6 +654,17 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                     this.scene._inputManager._cancelSimulatedPresses(this);
                 } catch (error) {
                     failure ||= { error };
+                }
+                if (this._sessionPointerIds.size > 0) {
+                    const sessionPointerIds = Array.from(this._sessionPointerIds.keys());
+                    this._sessionPointerIds.clear();
+                    for (const pointerId of sessionPointerIds) {
+                        try {
+                            this.scene._inputManager._simulatePointerOut(pointerId, this);
+                        } catch (error) {
+                            failure ||= { error };
+                        }
+                    }
                 }
                 if (failure) {
                     throw failure.error;
@@ -1527,11 +1574,46 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * gets its own, so that two inputs never share a pointer (Pointer Events: a pointerId identifies one pointer). The presses
      * the features dispatch belong to this manager (see InputManager._simulatePointerDown): when the session ends, those
      * still held are canceled, and no other press is.
+     * @param owner optional controller registration owner for per-controller unregistration
      * @returns the pointer id
      * @internal
      */
-    public _allocatePointerId(): number {
-        return WebXRSessionManager._NextPointerId++;
+    public _allocatePointerId(owner?: object): number {
+        const id = WebXRSessionManager._NextPointerId++;
+        this._registerSessionPointerId(id, owner);
+        return id;
+    }
+
+    /**
+     * Records a feature-allocated pointer id as belonging to the active XR session so its hover is retired when the session ends.
+     * @param pointerId the pointer id
+     * @param owner optional controller registration owner for per-controller unregistration
+     * @internal
+     */
+    public _registerSessionPointerId(pointerId: number, owner: object = WebXRSessionManager._DefaultPointerOwner): void {
+        let owners = this._sessionPointerIds.get(pointerId);
+        if (!owners) {
+            owners = new Set<object>();
+            this._sessionPointerIds.set(pointerId, owners);
+        }
+        owners.add(owner);
+    }
+
+    /**
+     * Removes a controller's pointer id registration from the active XR session once its detach cleanup has finished.
+     * @param pointerId the pointer id
+     * @param owner optional controller registration owner for per-controller unregistration
+     * @internal
+     */
+    public _unregisterSessionPointerId(pointerId: number, owner: object = WebXRSessionManager._DefaultPointerOwner): void {
+        const owners = this._sessionPointerIds.get(pointerId);
+        if (!owners) {
+            return;
+        }
+        owners.delete(owner);
+        if (owners.size === 0) {
+            this._sessionPointerIds.delete(pointerId);
+        }
     }
 
     /**

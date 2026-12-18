@@ -9,6 +9,7 @@ import { NullEngine } from "core/Engines";
 import { type Material } from "core/Materials/material";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
@@ -3309,6 +3310,30 @@ describe("WebXRControllerPointerSelection", () => {
             expect(frame()).toBe(main);
         });
 
+        // What GUI3DManager.dispose() does on a live XR scene: the next frames must not bring an empty overlay back.
+        it("does not create a replacement utility layer once the default one is disposed", () => {
+            const frame = prepareFrame();
+            const main = createPick(2);
+            vi.spyOn(scene, "pickWithRay").mockReturnValue(main);
+            const layer = UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(scene);
+            const utility = createPick(1);
+            const utilityPick = vi.spyOn(layer.utilityLayerScene, "pickWithRay").mockReturnValue(utility);
+            expect(frame()).toBe(utility);
+            const afterCameraRenderObservers = scene.onAfterRenderCameraObservable.observers.length;
+            const created = vi.spyOn(UtilityLayerRenderer, "_CreateDefaultUtilityLayerFromScene");
+
+            layer.dispose();
+            utilityPick.mockClear();
+            for (let i = 0; i < 3; i++) {
+                expect(frame()).toBe(main);
+            }
+
+            expect(created).not.toHaveBeenCalled();
+            expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
+            expect(utilityPick).not.toHaveBeenCalled();
+            expect(scene.onAfterRenderCameraObservable.observers.filter((observer) => !observer._willBeUnregistered).length).toBe(afterCameraRenderObservers - 1);
+        });
+
         it("picks the custom utility scene instead of the default", () => {
             const defaultPick = vi.spyOn(UtilityLayerRenderer.DefaultUtilityLayer.utilityLayerScene, "pickWithRay");
             const customScene = new Scene(engine);
@@ -3473,10 +3498,66 @@ describe("WebXRControllerPointerSelection", () => {
                 const frame = prepareFrame();
                 defaultLayerFor(scene).dispose();
 
-                // the disposed utility scene is still the default layer: it has nothing left to pick
-                expect(UtilityLayerRenderer._DefaultUtilityLayer!.utilityLayerScene.isDisposed).toBe(true);
+                // the disposed layer is no longer the default one, and picking does not create another
+                expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
                 expect(frame()).toBe(main);
+                expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
             });
+        });
+    });
+
+    describe("scene pointer coordinates", () => {
+        function prepareFrame() {
+            const xrInput = createMockXRInput();
+            xrInput.xrCamera = {
+                viewport: { toGlobalToRef: vi.fn() },
+                rigCameras: [{}],
+                getTransformationMatrix: vi.fn(),
+            };
+            const feature = createFeature({ xrInput, disableScenePointerVectorUpdate: false });
+            injectControllers(feature, [{ uniqueId: "right", handedness: "right" }], "right");
+            const data = (feature as any)._controllers.right;
+            data.xrController.getWorldPointerRayToRef = vi.fn();
+            data.laserPointer.scaling = {};
+            data.laserPointer.position = {};
+            vi.spyOn(scene, "pickWithRay").mockReturnValue(null);
+            return { data, frame: () => (feature as any)._onXRFrame({}) };
+        }
+
+        function projectTo(x: number, y: number) {
+            vi.spyOn(Vector3, "ProjectToRef").mockImplementation((_v, _w, _t, _vp, result) => {
+                result.set(x, y, 0);
+                return result;
+            });
+        }
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+        });
+
+        it("stores finite screen coordinates", () => {
+            const { data, frame } = prepareFrame();
+            projectTo(12, 34);
+            frame();
+            expect(data.screenCoordinates).toEqual({ x: 12, y: 34 });
+            expect(scene.pointerX).toBe(12);
+            expect(scene.pointerY).toBe(34);
+        });
+
+        it.each([
+            [-Infinity, 5],
+            [5, -Infinity],
+            [Infinity, 5],
+            [NaN, 5],
+        ])("ignores non-finite screen coordinates (%s, %s) and keeps the last finite ones", (x, y) => {
+            const { data, frame } = prepareFrame();
+            projectTo(1, 2);
+            frame();
+            projectTo(x, y);
+            frame();
+            expect(data.screenCoordinates).toEqual({ x: 1, y: 2 });
+            expect(scene.pointerX).toBe(1);
+            expect(scene.pointerY).toBe(2);
         });
     });
 });

@@ -490,7 +490,8 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
 
             this._host._lastControlOver[pointerId] = this;
             if (originalType === PointerEventTypes.POINTERMOVE) {
-                this._host._lastControlOverGeneration[pointerId] = ++this._host._nextControlOverGeneration;
+                this._host._lastControlOverGeneration[pointerId] =
+                    this._host.utilityLayer?.utilityLayerScene._inputManager?._advanceHoverGeneration?.() ?? ++this._host._nextControlOverGeneration;
             }
             return true;
         }

@@ -2,7 +2,9 @@
  * @vitest-environment happy-dom
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ActionManager } from "core/Actions/actionManager";
+import { ExecuteCodeAction } from "core/Actions/directActions";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Ray } from "core/Culling/ray";
@@ -10,11 +12,15 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { type IPointerEvent } from "core/Events/deviceInputEvents";
 import { type PointerInfoBase, PointerEventTypes } from "core/Events/pointerEvents";
 import { StandardMaterial } from "core/Materials/standardMaterial";
-import { Vector3 } from "core/Maths/math.vector";
+import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
+import { TransformNode } from "core/Meshes/transformNode";
+import { Observable } from "core/Misc/observable";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { Scene } from "core/scene";
+import { WebXRControllerPointerSelection } from "core/XR/features/WebXRControllerPointerSelection";
+import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 
 // jsdom does not provide PointerEvent; polyfill it for the simulated pointer events
 if (typeof PointerEvent === "undefined") {
@@ -447,6 +453,484 @@ describe("UtilityLayerRenderer and a canceled press", () => {
         expect([...(layer as any)._overlayPresses]).toEqual([]);
         // A pointer whose press completed still hovers; one whose press was canceled went away with it.
         expect(Object.keys((layer as any)._lastPointerEvents).filter((id) => canceledIds.includes(id))).toEqual([]);
+        layer.dispose();
+    });
+
+    it("notifies onPointerOutObservable with undefined userInfo on pickless simulated pointer-out (never a non-PointerInfoPre object)", () => {
+        const layer = createLayer("a depth-tested layer (as GUI3D sets it up)");
+        const layerMesh = createBox("layerMesh", layer.utilityLayerScene);
+        const mainMesh = createBox("mainMesh", scene);
+        mainMesh.position.y = 5;
+        mainMesh.computeWorldMatrix(true);
+
+        const rayOnLayer = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+        const rayOnMain = new Ray(new Vector3(0, 5, -5), new Vector3(0, 0, 1), 100);
+        const onLayer = layer.utilityLayerScene.pickWithRay(rayOnLayer)!;
+        const onMain = scene.pickWithRay(rayOnMain)!;
+        expect(onLayer.pickedMesh).toBe(layerMesh);
+        expect(onMain.pickedMesh).toBe(mainMesh);
+
+        const observedUserInfos: unknown[] = [];
+        const observedPressCanceled: boolean[] = [];
+        layer.onPointerOutObservable.add((_pointerId, eventState) => {
+            observedUserInfos.push(eventState.userInfo);
+            // Subscribers that guard `if (eventState.userInfo)` and read `.event` must never throw on pickless exit
+            if (eventState.userInfo) {
+                observedPressCanceled.push(Boolean(((eventState.userInfo as PointerInfoBase).event as IPointerEvent)._pressCanceled));
+            }
+        });
+
+        const xrOwner = { kind: "xr-controller" };
+        const xrSession = { kind: "xr-session" };
+        const xrInit = { pointerId: 510, pointerType: "xr" };
+
+        // 1. Pickless simulated pointer-out -> userInfo is undefined
+        scene._inputManager._simulatePointerMove(onLayer, xrInit, xrOwner, xrSession);
+        scene._inputManager._simulatePointerOut(xrInit.pointerId, xrOwner);
+        expect(observedUserInfos).toEqual([undefined]);
+        expect(observedPressCanceled).toEqual([]);
+
+        // 2. Normal move off layer onto main scene -> userInfo is PointerInfoPre with .event
+        scene._inputManager._simulatePointerMove(onLayer, xrInit, xrOwner, xrSession);
+        scene._inputManager._simulatePointerMove(onMain, xrInit, xrOwner, xrSession);
+        expect(observedUserInfos.length).toBe(2);
+        expect((observedUserInfos[1] as PointerInfoBase).event).toBeDefined();
+        expect(observedPressCanceled).toEqual([false]);
+
+        layer.dispose();
+    });
+
+    it("only retires utility-scene hover established via forwarding, leaving independently driven utility-scene hovers intact", () => {
+        const layer = createLayer("a depth-tested layer (as GUI3D sets it up)");
+        const layerMesh = createBox("layerMesh", layer.utilityLayerScene);
+        layerMesh.actionManager = new ActionManager(layer.utilityLayerScene);
+        let layerMeshOutCount = 0;
+        layerMesh.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                layerMeshOutCount++;
+            })
+        );
+        const mainMesh = createBox("mainMesh", scene);
+        mainMesh.position.y = 5;
+        mainMesh.computeWorldMatrix(true);
+
+        const rayOnLayer = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+        const onLayer = layer.utilityLayerScene.pickWithRay(rayOnLayer)!;
+        const mainMissOnLayerRay = scene.pickWithRay(rayOnLayer)!;
+        const onMain = scene.pickWithRay(new Ray(new Vector3(0, 5, -5), new Vector3(0, 0, 1), 100))!;
+        const layerOuts: number[] = [];
+        layer.onPointerOutObservable.add((id) => layerOuts.push(id));
+
+        const xrOwner = { kind: "xr-controller" };
+        const xrSession = { kind: "xr-session" };
+
+        // Case 1: direct utility-scene hover while originalScene's XR pointer only hovers mainMesh (wasOverUtilityLayer === false)
+        layer.utilityLayerScene.simulatePointerMove(onLayer, { pointerId: 601, pointerType: "mouse" });
+        scene._inputManager._simulatePointerMove(onMain, { pointerId: 601, pointerType: "xr" }, xrOwner, xrSession);
+        scene._inputManager._simulatePointerOut(601, xrOwner);
+        expect((layer.utilityLayerScene._inputManager as any)._meshUnderPointerId[601]).toBe(layerMesh);
+        expect(layerMeshOutCount).toBe(0);
+        expect(layerOuts).toEqual([]);
+
+        // Case 2: forwarded XR hover later taken over by a direct utilityLayerScene.simulatePointerMove with the same pointer id
+        scene._inputManager._simulatePointerMove(mainMissOnLayerRay, { pointerId: 602, pointerType: "xr" }, xrOwner, xrSession);
+        expect(layer.utilityLayerScene._inputManager._isHoverOwnedBy(602, layer)).toBe(true);
+        layer.utilityLayerScene.simulatePointerMove(onLayer, { pointerId: 602, pointerType: "mouse" });
+        expect(layer.utilityLayerScene._inputManager._isHoverOwnedBy(602, layer)).toBe(false);
+        scene._inputManager._simulatePointerOut(602, xrOwner);
+        expect((layer.utilityLayerScene._inputManager as any)._meshUnderPointerId[602]).toBe(layerMesh);
+        expect(layerMeshOutCount).toBe(0);
+        expect(layerOuts).toEqual([]);
+
+        // Case 3: forwarded overlay hover survives a normal click (down+up still on layer) and retires on XR pointer-out without leaking
+        const overlayLayer = createLayer("an overlay layer (the default)");
+        const overlayMesh = createBox("overlayMesh", overlayLayer.utilityLayerScene);
+        const onOverlay = overlayLayer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+        expect(onOverlay.pickedMesh).toBe(overlayMesh);
+        const overlayOuts: Array<{ id: number; userInfo: unknown }> = [];
+        overlayLayer.onPointerOutObservable.add((id, state) => overlayOuts.push({ id, userInfo: state.userInfo }));
+
+        const overlayInit = { pointerId: 603, pointerType: "xr" };
+        scene._inputManager._simulatePointerMove(onOverlay, overlayInit, xrOwner, xrSession);
+        scene._inputManager._simulatePointerDown(onOverlay, overlayInit, xrSession);
+        scene.simulatePointerUp(onOverlay, overlayInit);
+        scene._inputManager._simulatePointerOut(603, xrOwner);
+
+        expect(overlayOuts).toEqual([{ id: 603, userInfo: undefined }]);
+        expect((overlayLayer as any)._forwardedHoverPointers.size).toBe(0);
+        expect((overlayLayer.utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
+
+        // Case 4 (reverse order): direct utility-scene hover on mesh A, then forwarded XR move to utility mesh B,
+        // then XR exit must NOT detach mesh A or fire mesh A's OnPointerOutTrigger.
+        const layerMeshB = createBox("layerMeshB", layer.utilityLayerScene);
+        layerMeshB.position.x = 4;
+        layerMeshB.computeWorldMatrix(true);
+        const rayOnLayerB = new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100);
+        const mainMissOnLayerBRay = scene.pickWithRay(rayOnLayerB)!;
+        layer.utilityLayerScene.simulatePointerMove(onLayer, { pointerId: 604, pointerType: "mouse" });
+        expect((layer.utilityLayerScene._inputManager as any)._meshUnderPointerId[604]).toBe(layerMesh);
+        scene._inputManager._simulatePointerMove(mainMissOnLayerBRay, { pointerId: 604, pointerType: "xr" }, xrOwner, xrSession);
+        scene._inputManager._simulatePointerOut(604, xrOwner);
+        expect((layer.utilityLayerScene._inputManager as any)._meshUnderPointerId[604]).toBe(layerMesh);
+        expect(layerMeshOutCount).toBe(0);
+
+        overlayLayer.dispose();
+        layer.dispose();
+    });
+
+    it.each([
+        ["an overlay layer (the default)", false],
+        ["an overlay layer (the default)", true],
+        ["a depth-tested layer (as GUI3D sets it up)", false],
+    ] as const)(
+        "%s (onlyCheckPointerDownEvents %s) retires forwarded hover state on unowned touch forwarded move -> hit-up -> terminal miss",
+        (kind, onlyCheckPointerDownEvents) => {
+            const layer = createLayer(kind);
+            layer.onlyCheckPointerDownEvents = onlyCheckPointerDownEvents;
+            createBox("touchLayerMesh", layer.utilityLayerScene);
+
+            const hitRay = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            const missRay = new Ray(new Vector3(10, 0, -5), new Vector3(0, 0, 1), 100);
+            const mainMissOnHitRay = scene.pickWithRay(hitRay)!;
+            const mainMissOnMissRay = scene.pickWithRay(missRay)!;
+
+            const touchInit = { pointerId: 710, pointerType: "touch" };
+            // Forwarded unowned touch move -> ordinary hit-up -> terminal miss with the same pointer ID
+            scene.simulatePointerMove(mainMissOnHitRay, touchInit);
+            scene.simulatePointerUp(mainMissOnHitRay, touchInit);
+            expect((layer as any)._forwardedHoverPointers.size).toBe(0);
+            expect((layer.utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
+            expect((scene._inputManager as any)._simulatedHovers.size).toBe(0);
+
+            scene.simulatePointerMove(mainMissOnMissRay, touchInit);
+            expect((layer as any)._forwardedHoverPointers.size).toBe(0);
+            expect((layer.utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
+            expect((scene._inputManager as any)._simulatedHovers.size).toBe(0);
+
+            layer.dispose();
+        }
+    );
+
+    it("keeps move delivery and hover ownership in sync across vetoed and accepted nested same-ID moves driven through far selection and detach", async () => {
+        const meshA = createBox("nestedMeshA", scene);
+        const meshB = createBox("nestedMeshB", scene);
+        meshB.position.x = 4;
+        meshA.computeWorldMatrix(true);
+        meshB.computeWorldMatrix(true);
+
+        const events: string[] = [];
+        for (const [label, mesh] of [
+            ["A", meshA],
+            ["B", meshB],
+        ] as const) {
+            mesh.actionManager = new ActionManager(scene);
+            mesh.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => events.push(`over:${label}`)));
+            mesh.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => events.push(`out:${label}`)));
+        }
+
+        const pickB = scene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+        expect(pickB.pickedMesh).toBe(meshB);
+
+        const sessionManager = new WebXRSessionManager(scene);
+        let endListener: (() => void) | undefined;
+        const session = {
+            addEventListener: (type: string, listener: any) => {
+                if (type === "end") {
+                    endListener = listener;
+                }
+            },
+            removeEventListener: () => {},
+            end: vi.fn(async () => {}),
+        };
+        (sessionManager as any)._xrNavigator = { xr: { requestSession: vi.fn().mockResolvedValue(session) } };
+        const frame = () => {
+            sessionManager.inXRFrameLoop = true;
+            try {
+                sessionManager.onXRFrameObservable.notifyObservers({} as any);
+            } finally {
+                sessionManager.inXRFrameLoop = false;
+            }
+        };
+
+        const runTrackedCase = async (mode: "veto" | "accept") => {
+            events.length = 0;
+            await sessionManager.initializeSessionAsync("immersive-vr", {});
+            const controllerPointer = new TransformNode(`nestedFarPointer_${mode}`, scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const input = {
+                uniqueId: `nested-far-input-${mode}`,
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            const controller = (far as any)._controllers[`nested-far-input-${mode}`];
+            const pointerId: number = controller.id;
+
+            let inNested = false;
+            const reentryObserver = scene.onPrePointerObservable.add((preInfo) => {
+                if (preInfo.type !== PointerEventTypes.POINTERMOVE) {
+                    return;
+                }
+                if (inNested) {
+                    if (mode === "veto") {
+                        preInfo.skipOnPointerObservable = true;
+                    }
+                    return;
+                }
+                inNested = true;
+                try {
+                    scene.simulatePointerMove(pickB, { pointerId: (preInfo.event as IPointerEvent).pointerId, pointerType: "mouse" });
+                } finally {
+                    inNested = false;
+                }
+            });
+
+            // Drive a tracked far-selection frame aimed at meshA while the pre-pointer observer sends a nested move on meshB.
+            frame();
+            scene.onPrePointerObservable.remove(reentryObserver);
+
+            const expectedBeforeDetachMesh = mode === "veto" ? meshA : meshB;
+            const expectedAfterDetachMesh = mode === "veto" ? undefined : meshB;
+            expect((scene._inputManager as any)._meshUnderPointerId[pointerId]).toBe(expectedBeforeDetachMesh);
+            expect(scene._inputManager._isHoverOwnedBy(pointerId, controller)).toBe(mode === "veto");
+            expect(events).toEqual([mode === "veto" ? "over:A" : "over:B"]);
+
+            // far.detach() itself must retire A after a vetoed nested move and leave B alone after an accepted nested move
+            // (assert before session shutdown so session end cannot mask a missing detach exit).
+            far.detach();
+            expect((scene._inputManager as any)._meshUnderPointerId[pointerId]).toBe(expectedAfterDetachMesh);
+            expect(scene._inputManager._isHoverOwnedBy(pointerId, controller)).toBe(false);
+            expect(events).toEqual(mode === "veto" ? ["over:A", "out:A"] : ["over:B"]);
+            endListener?.();
+            expect((scene._inputManager as any)._meshUnderPointerId[pointerId]).toBe(expectedAfterDetachMesh);
+            expect(events).toEqual(mode === "veto" ? ["over:A", "out:A"] : ["over:B"]);
+            if (mode === "accept") {
+                scene._inputManager._simulatePointerOut(pointerId);
+            }
+
+            far.dispose();
+            controllerPointer.dispose();
+        };
+
+        await runTrackedCase("veto");
+        await runTrackedCase("accept");
+        sessionManager.dispose();
+    });
+
+    it.each([
+        { label: "listener registered after overlay", insertFirst: false, skipOuter: false },
+        { label: "listener registered before overlay", insertFirst: true, skipOuter: false },
+        { label: "listener dispatches accepted overlay move and skips outer event", insertFirst: true, skipOuter: true },
+    ])("retires old main-scene XR hover on hit -> reentrant miss consumed by overlay -> detach ($label)", async ({ insertFirst, skipOuter }) => {
+        const meshA = createBox("reentrantMissMainA", scene);
+        meshA.computeWorldMatrix(true);
+        const mainEvents: string[] = [];
+        meshA.actionManager = new ActionManager(scene);
+        meshA.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => mainEvents.push("over:A")));
+        meshA.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => mainEvents.push("out:A")));
+
+        const overlay = createLayer("an overlay layer (the default)");
+        overlay.onlyCheckPointerDownEvents = false;
+        const overlayMeshB = createBox("reentrantMissOverlayB", overlay.utilityLayerScene);
+        overlayMeshB.position.x = 4;
+        overlayMeshB.computeWorldMatrix(true);
+
+        const overlayMoves: unknown[] = [];
+        overlay.utilityLayerScene.onPointerObservable.add((pi) => {
+            if (pi.type === PointerEventTypes.POINTERMOVE) {
+                overlayMoves.push(pi.pickInfo?.pickedMesh ?? null);
+            }
+        });
+        let overlayOuts = 0;
+        overlay.onPointerOutObservable.add(() => {
+            overlayOuts++;
+        });
+
+        const sessionManager = new WebXRSessionManager(scene);
+        let endListener: (() => void) | undefined;
+        const session = {
+            addEventListener: (type: string, listener: any) => {
+                if (type === "end") {
+                    endListener = listener;
+                }
+            },
+            removeEventListener: () => {},
+            end: vi.fn(async () => {}),
+        };
+        (sessionManager as any)._xrNavigator = { xr: { requestSession: vi.fn().mockResolvedValue(session) } };
+        await sessionManager.initializeSessionAsync("immersive-vr", {});
+        const frame = () => {
+            sessionManager.inXRFrameLoop = true;
+            try {
+                sessionManager.onXRFrameObservable.notifyObservers({} as any);
+            } finally {
+                sessionManager.inXRFrameLoop = false;
+            }
+        };
+
+        let rayX = 0;
+        const controllerPointer = new TransformNode("reentrantMissFarPointer", scene);
+        controllerPointer.rotationQuaternion = Quaternion.Identity();
+        const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+        const input = {
+            uniqueId: "reentrant-miss-far-input",
+            inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+            pointer: controllerPointer,
+            grip: null,
+            motionController: { getComponent: () => null, getMainComponent: () => component },
+            onMotionControllerInitObservable: new Observable(),
+            onDisposeObservable: new Observable(),
+            _onDisposedObservable: new Observable(),
+            getWorldPointerRayToRef: (ray: Ray) => {
+                ray.origin.set(rayX, 0, -5);
+                ray.direction.set(0, 0, 1);
+                ray.length = 100;
+            },
+        } as any;
+        const xrInput = {
+            controllers: [input],
+            xrCamera: {},
+            onControllerAddedObservable: new Observable<any>(),
+            onControllerRemovedObservable: new Observable<any>(),
+            _onControllerDisposedObservable: new Observable<any>(),
+            _controllerBeingRemoved: null,
+        } as any;
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput,
+            customUtilityLayerScene: overlay.utilityLayerScene,
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const pointerId: number = (far as any)._controllers["reentrant-miss-far-input"].id;
+
+        // Frame 1: XR ray hits main-scene meshA.
+        rayX = 0;
+        frame();
+        expect(mainEvents).toEqual(["over:A"]);
+        expect((scene._inputManager as any)._meshUnderPointerId[pointerId]).toBe(meshA);
+
+        // Frame 2: XR ray misses both scenes while a pre-pointer observer dispatches a same-ID application move
+        // consumed only by the overlay on overlayMeshB.
+        const overlayPickRay = new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100);
+        const mainMissOnOverlayB = scene.pickWithRay(overlayPickRay)!;
+        let triggerOnce = true;
+        const reentryObs = scene.onPrePointerObservable.add(
+            (preInfo) => {
+                if (triggerOnce && preInfo.type === PointerEventTypes.POINTERMOVE) {
+                    triggerOnce = false;
+                    scene.simulatePointerMove(mainMissOnOverlayB, {
+                        pointerId: (preInfo.event as IPointerEvent).pointerId,
+                        pointerType: "mouse",
+                    });
+                    if (skipOuter) {
+                        preInfo.skipOnPointerObservable = true;
+                    }
+                }
+            },
+            undefined,
+            insertFirst
+        );
+
+        rayX = 10;
+        frame();
+        scene.onPrePointerObservable.remove(reentryObs);
+
+        // Main-scene meshA must be retired on the miss while the replacement overlay hover on B stays intact.
+        expect(mainEvents).toEqual(["over:A", "out:A"]);
+        expect((scene._inputManager as any)._meshUnderPointerId[pointerId]).toBeUndefined();
+        expect(overlayMoves).toEqual([overlayMeshB]);
+        expect((overlay as any)._forwardedHoverPointers.has(pointerId)).toBe(true);
+        expect(overlayOuts).toBe(0);
+
+        // Detach must not emit a duplicate out for A or disturb the replacement overlay hover on B
+        // (assert immediately after far.detach(), before session shutdown).
+        far.detach();
+        expect(mainEvents).toEqual(["over:A", "out:A"]);
+        expect((scene._inputManager as any)._meshUnderPointerId[pointerId]).toBeUndefined();
+        expect((overlay as any)._forwardedHoverPointers.has(pointerId)).toBe(true);
+        expect(overlayOuts).toBe(0);
+        endListener?.();
+        expect(mainEvents).toEqual(["over:A", "out:A"]);
+        expect((overlay as any)._forwardedHoverPointers.has(pointerId)).toBe(true);
+        expect(overlayOuts).toBe(0);
+
+        far.dispose();
+        controllerPointer.dispose();
+        overlay.dispose();
+        sessionManager.dispose();
+    });
+
+    it("reuses active-move slots in LIFO order and skips forwarded move context when utility scene has no pre-pointer listeners", () => {
+        const layer = createLayer("an overlay layer (the default)");
+        createBox("allocBox", scene);
+        const pick = scene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+        const xrOwner = { kind: "xr-controller" };
+        const xrSession = { kind: "xr-session" };
+
+        const forwardSpy = vi.spyOn(layer.utilityLayerScene._inputManager, "_notifyForwardedPrePointerMove");
+        expect(layer.utilityLayerScene.onPrePointerObservable.hasObservers()).toBe(false);
+
+        scene._inputManager._simulatePointerMove(pick, { pointerId: 730, pointerType: "xr" }, xrOwner, xrSession);
+        const firstSlot = (scene._inputManager as any)._activeMoves[0];
+        expect(firstSlot).toBeDefined();
+        expect((scene._inputManager as any)._activeMoves).toHaveLength(1);
+        expect((scene._inputManager as any)._activeMoveDepth).toBe(0);
+        expect(firstSlot.owner).toBeNull();
+
+        // Steady repeated moves reuse the exact same depth-0 slot without growing the array or calling forwarded context.
+        for (let i = 0; i < 5; i++) {
+            scene._inputManager._simulatePointerMove(pick, { pointerId: 730, pointerType: "xr" }, xrOwner, xrSession);
+        }
+        expect((scene._inputManager as any)._activeMoves).toHaveLength(1);
+        expect((scene._inputManager as any)._activeMoves[0]).toBe(firstSlot);
+        expect((scene._inputManager as any)._activeMoveDepth).toBe(0);
+        expect(firstSlot.owner).toBeNull();
+        expect(forwardSpy).not.toHaveBeenCalled();
+
+        // Nested move allocates depth-1 once and pops in LIFO order back to depth 0.
+        let triggerNested = true;
+        const nestObs = scene.onPrePointerObservable.add((preInfo) => {
+            if (triggerNested && preInfo.type === PointerEventTypes.POINTERMOVE) {
+                triggerNested = false;
+                scene.simulatePointerMove(pick, { pointerId: 730, pointerType: "mouse" });
+            }
+        });
+        scene._inputManager._simulatePointerMove(pick, { pointerId: 730, pointerType: "xr" }, xrOwner, xrSession);
+        expect((scene._inputManager as any)._activeMoves).toHaveLength(2);
+        expect((scene._inputManager as any)._activeMoves[0]).toBe(firstSlot);
+        expect((scene._inputManager as any)._activeMoveDepth).toBe(0);
+        expect((scene._inputManager as any)._activeMoves[0].owner).toBeNull();
+        expect((scene._inputManager as any)._activeMoves[1].owner).toBeNull();
+
+        scene.onPrePointerObservable.remove(nestObs);
+        forwardSpy.mockRestore();
         layer.dispose();
     });
 });
