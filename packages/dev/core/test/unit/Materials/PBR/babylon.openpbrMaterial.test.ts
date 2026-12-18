@@ -278,7 +278,10 @@ describe("OpenPBRMaterial", () => {
             const blockStart = fragment.indexOf("coat_darkening_weight>0.0");
             const block = fragment.slice(blockStart, darkening);
             expect(blockStart).toBeGreaterThan(fragment.lastIndexOf("surface_translucency_weight="));
-            expect(block).toMatch(/baseDiffuseAlbedo(?:: vec3f)?=\(1\.0f?-surface_translucency_weight\)\*base_color;/);
+            // The transmission slab adds the albedo of the light its volume scatters back, by its share of the dielectric.
+            expect(block).toMatch(
+                /baseDiffuseAlbedo(?:: vec3f)?=\(1\.0f?-surface_translucency_weight\)\*base_color\+coat_darkening_transmission_fraction\*coat_darkening_transmission_albedo;/
+            );
             // The subsurface uniforms are not uploaded without SUBSURFACE_SLAB, so they are only read under it.
             expect(block).toMatch(/#ifdef SUBSURFACE_SLAB\n[^#]*subsurface_color;\n#endif/);
             expect(block.replace(/#ifdef SUBSURFACE_SLAB\n[^#]*\n#endif/, "")).not.toContain("subsurface_");
@@ -306,8 +309,39 @@ describe("OpenPBRMaterial", () => {
             expect(environment).toContain(
                 "mix(slab_translucent_base_ibl.rgb*coat_darkening_transmission_share,slab_translucent_base_ibl.rgb,coat_base_darkening),surface_translucency_weight)"
             );
-            expect(fragment).toMatch(/coat_darkening_transmission_share(?:: f32)?=coat_darkening_transmission_fraction\/max\(surface_translucency_weight,1e-6f?\);/);
             expect(environment.match(/[;{}\n]slab_translucent_forward_ibl\+?=/g)?.length).toBe(3);
+        });
+
+        it.each([
+            ["GLSL", openpbrPixelShaderGLSL.shader],
+            ["WGSL", openpbrPixelShaderWGSL.shader],
+        ])("separates the transmission slab from the subsurface slab it is blended with in %s", (_language, fragment) => {
+            // Both quantities come from the slabs' own anisotropies, once the volume is set up and before the darkening uses them.
+            const darkening = fragment.indexOf("coat_darkening_weight>0.0");
+            expect(fragment).toContain("transmission_slab_anisotropy=transmissionVolumeParams.anisotropy;");
+            expect(fragment).toContain("subsurface_slab_anisotropy=subsurfaceVolumeParams.anisotropy;");
+            const albedoAssignments = [...fragment.matchAll(/[;{}\n]coat_darkening_transmission_albedo=/g)].map((match) => match.index);
+            const shareAssignments = [...fragment.matchAll(/[;{}\n]coat_darkening_transmission_share=/g)].map((match) => match.index);
+            expect(albedoAssignments.length).toBe(2);
+            expect(shareAssignments.length).toBe(2);
+            for (const index of [...albedoAssignments, ...shareAssignments]) {
+                expect(index).toBeGreaterThan(fragment.indexOf("multi_scatter_color=mix(volumeParams.ss_albedo"));
+                expect(index).toBeLessThan(darkening);
+            }
+            // The albedo is the light the volume scatters back, without the light that passes straight through.
+            expect(fragment).toMatch(/coat_darkening_transmission_albedo=\(0\.5f?-0\.5f?\*transmission_slab_anisotropy\)\*volumeParams\.multi_scatter_color;/);
+            expect(fragment).toMatch(
+                /coat_darkening_transmission_albedo=iso_scatter_density\*\(1\.0f?-max\(transmission_slab_anisotropy,0\.0f?\)\)\*mix\(backscatter_color,volumeParams\.multi_scatter_color,min\(1\.0f?\+transmission_slab_anisotropy,1\.0f?\)\)\*transmission_tint;/
+            );
+            // The straight-through light is split between the slabs by what each passes for its own anisotropy. All of it
+            // belongs to the transmission slab when there is no subsurface slab.
+            expect(fragment).toMatch(/transmission_straight_through=vec3f?\(0\.5f?\+0\.5f?\*transmission_slab_anisotropy\);/);
+            expect(fragment).toMatch(/subsurface_straight_through=vec3f?\(0\.5f?\+0\.5f?\*subsurface_slab_anisotropy\);/);
+            expect(fragment).toMatch(/transmission_straight_through=1\.0f?-iso_scatter_density\*\(1\.0f?-abs\(transmission_slab_anisotropy\)\);/);
+            expect(fragment).toMatch(/subsurface_straight_through=1\.0f?-iso_scatter_density\*\(1\.0f?-abs\(subsurface_slab_anisotropy\)\);/);
+            expect(fragment).toMatch(
+                /#ifdef SUBSURFACE_SLAB\n[^#]*coat_darkening_transmission_share=transmission_straight_through_weight\/max\(transmission_straight_through_weight\+\(surface_translucency_weight-coat_darkening_transmission_fraction\)\*subsurface_straight_through,vec3f?\(1e-6f?\)\);\n#else\ncoat_darkening_transmission_share=vec3f?\(1\.0f?\);\n#endif/
+            );
         });
     });
 

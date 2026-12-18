@@ -47,6 +47,16 @@ function roughBaseK(eta: number): number {
     return 1 - (1 - fresnelAlbedo(eta)) / (eta * eta);
 }
 
+/**
+ * The multi-scatter albedo of a volume from its single-scatter albedo, with the fit the OpenPBR shader uses for its volumes.
+ * @param singleScatterAlbedo the volume's single-scatter albedo
+ * @returns the multi-scatter albedo
+ */
+function multiScatterAlbedo(singleScatterAlbedo: number): number {
+    const s = Math.sqrt(1 - singleScatterAlbedo);
+    return ((1 - s) * (1 - 0.139 * s)) / (1 + 1.17 * s);
+}
+
 /** OpenPBRMaterial properties to set, by name. Colors are linear RGB triplets. */
 type MaterialInputs = Record<string, number | [number, number, number]>;
 
@@ -279,27 +289,102 @@ export function evaluateOpenPBRCoatDarkeningTests(engineName: "webgl2" | "webgpu
         });
     });
 
-    test(`OpenPBR coat darkening still darkens the light a scattering transmission volume sends back (${engineName})`, async ({ page }) => {
+    test(`OpenPBR coat darkening follows the albedo of the light a scattering transmission volume sends back (${engineName})`, async ({ page }) => {
         // Lit from the front: a clear glass passes the light through, while an optically thick, strongly scattering volume
-        // scatters much of it back toward the viewer.
+        // scatters much of it back toward the viewer. The geometry is a thickness of 1 deep, 100 times the transmission
+        // depth, so the volume scatters all the light (the shader's scatter density is 1 - exp(-0.2 * 80), within 2e-7 of 1)
+        // and passes none of it straight through.
         const glass: MaterialInputs = { ...CoatedDiffuse, specularWeight: 1, baseMetalness: 0, transmissionWeight: 1 };
-        const milky: MaterialInputs = { ...glass, transmissionDepth: 0.01, transmissionScatter: [0.8, 0.8, 0.8] };
+        const transmissionDepth = 0.01;
+        const transmissionScatter = 0.8;
+        const milky: MaterialInputs = { ...glass, transmissionDepth, transmissionScatter: [transmissionScatter, transmissionScatter, transmissionScatter] };
+        // The transmission color sets the extinction, -ln(color) / depth, of which the scatter, 0.8 / depth, is the
+        // single-scatter albedo's share. A different absorption in each channel gives each a different albedo.
+        const transmissionColor: [number, number, number] = [0.44, 0.3, 0.1];
+        const absorbing: MaterialInputs = { ...milky, transmissionColor };
         const readings = await renderCoatCasesAsync(page, { ndotV: 1, light: "offset" }, [
             { name: "glass", stages: [glass] },
             { name: "glassUndarkened", stages: [{ ...glass, coatDarkening: 0 }] },
             { name: "milky", stages: [milky] },
             { name: "milkyUndarkened", stages: [{ ...milky, coatDarkening: 0 }] },
+            { name: "absorbing", stages: [absorbing] },
+            { name: "absorbingUndarkened", stages: [{ ...absorbing, coatDarkening: 0 }] },
+            // A black base leaves only the coat's own reflection, which the coated cases share.
+            { name: "coatOnly", stages: [{ ...CoatedDiffuse, baseColor: [0, 0, 0] }] },
         ]);
-        const [glassDarkened, glassUndarkened, milkyDarkened, milkyUndarkened] = ["glass", "glassUndarkened", "milky", "milkyUndarkened"].map((name) => readings[name][0]);
+        const [glassDarkened, glassUndarkened, milkyDarkened, milkyUndarkened, absorbingDarkened, absorbingUndarkened, coatOnly] = [
+            "glass",
+            "glassUndarkened",
+            "milky",
+            "milkyUndarkened",
+            "absorbing",
+            "absorbingUndarkened",
+            "coatOnly",
+        ].map((name) => readings[name][0]);
         const message = JSON.stringify(readings);
 
-        // The scattered-back light is visible, and coat darkening reduces it like any light the base sends back up.
-        expect(milkyUndarkened[1], message).toBeGreaterThan(0.01);
-        expect(milkyDarkened[1] / milkyUndarkened[1], message).toBeLessThan(0.9);
+        // The absorbing volume's E_b is its multi-scatter albedo: the specular F0 is zero against a coat of the same IOR, and
+        // the transmission slab has the whole dielectric weight. It reflects no specular light, so it counts as rough and K = K_r.
+        // Brighter channels are darkened less.
+        const darkenings: number[] = [];
+        for (let channel = 0; channel < 3; channel++) {
+            const singleScatterAlbedo = transmissionScatter / -Math.log(transmissionColor[channel]);
+            const expected = specCoatDarkening(multiScatterAlbedo(singleScatterAlbedo), roughBaseK(CoatIor));
+            const undarkenedBase = absorbingUndarkened[channel] - coatOnly[channel];
+            expect(undarkenedBase, `absorbing volume channel ${channel} without darkening: ${message}`).toBeGreaterThan(0.01);
+            const darkening = (absorbingDarkened[channel] - coatOnly[channel]) / undarkenedBase;
+            expect(Math.abs(darkening - expected), `darkening of the absorbing volume's channel ${channel}, expected ${expected}: ${message}`).toBeLessThan(0.005);
+            darkenings.push(darkening);
+        }
+        expect(darkenings[0], message).toBeGreaterThan(darkenings[1] + 0.05);
+        expect(darkenings[1], message).toBeGreaterThan(darkenings[2] + 0.02);
+
+        // A volume that absorbs nothing scatters all the light back: its albedo is 1, so the coat returns nothing that the
+        // base loses, and there is no darkening.
+        expect(milkyUndarkened[1], message).toBeGreaterThan(0.1);
+        for (let channel = 0; channel < 3; channel++) {
+            const darkening = (milkyDarkened[channel] - coatOnly[channel]) / (milkyUndarkened[channel] - coatOnly[channel]);
+            expect(Math.abs(darkening - 1), `darkening of the non-absorbing volume's channel ${channel}: ${message}`).toBeLessThan(0.005);
+        }
+
         // The clear glass sends nothing back but its Fresnel reflection, which is zero against a coat of the same IOR, so
         // coat darkening leaves it unchanged.
         for (let channel = 0; channel < 3; channel++) {
             expect(Math.abs(glassDarkened[channel] - glassUndarkened[channel]), `glass channel ${channel}: ${message}`).toBeLessThan(1e-4 + 1e-3 * glassUndarkened[channel]);
+        }
+    });
+
+    test(`OpenPBR coat darkening leaves the transmission share of a thin wall's light alone when blended with subsurface (${engineName})`, async ({ page }) => {
+        // A thin wall lit from behind, half transmission over a full isotropic subsurface. The lighting blends both into one
+        // volume whose anisotropy is 0.5: the transmission slab's own (1 on thin walls) and the subsurface slab's (0) by
+        // weight. It passes (1 + 0.5) / 2 = 0.75 of the light through: 0.5 from the transmission slab and 0.25 from the
+        // subsurface slab, which scatters the other 0.25 back toward the light.
+        const subsurfaceColor: [number, number, number] = [0.8, 0.4, 0.1];
+        const wall: MaterialInputs = {
+            ...CoatedDiffuse,
+            specularWeight: 1,
+            baseMetalness: 0,
+            geometryThinWalled: 1,
+            transmissionWeight: 0.5,
+            subsurfaceWeight: 1,
+            subsurfaceColor,
+        };
+        const readings = await renderCoatCasesAsync(page, { ndotV: 1, light: "behind", intensity: 10 * Math.PI }, [
+            { name: "darkened", stages: [wall] },
+            { name: "undarkened", stages: [{ ...wall, coatDarkening: 0 }] },
+        ]);
+        const [darkened, undarkened] = ["darkened", "undarkened"].map((name) => readings[name][0]);
+        const message = JSON.stringify(readings);
+
+        // Only the subsurface slab's third of the transmitted light is darkened. Its E_b is the subsurface color over half
+        // the dielectric weight (the transmission slab sends nothing back on a thin wall), and with no specular reflection
+        // against a coat of the same IOR, K = K_r.
+        for (let channel = 0; channel < 3; channel++) {
+            expect(undarkened[channel], `channel ${channel} without darkening: ${message}`).toBeGreaterThan(0.01);
+            const delta = specCoatDarkening(0.5 * subsurfaceColor[channel], roughBaseK(CoatIor));
+            const expected = (0.5 + 0.25 * delta) / 0.75;
+            const darkening = darkened[channel] / undarkened[channel];
+            expect(Math.abs(darkening - expected), `darkening of channel ${channel}, expected ${expected}: ${message}`).toBeLessThan(0.005);
         }
     });
 
