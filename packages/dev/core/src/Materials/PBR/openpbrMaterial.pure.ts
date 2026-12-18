@@ -2448,6 +2448,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public override clone(name: string, cloneTexturesOnlyOnce: boolean = true, rootUrl = ""): OpenPBRMaterial {
         const clone = SerializationHelper.Clone(() => new OpenPBRMaterial(name, this.getScene()), this, { cloneTexturesOnlyOnce });
 
+        if (this._hasEmissionCoat) {
+            clone._setEmissionCoat(this._emissionCoatWeight.value, this._emissionCoatColor.value, this._emissionCoatIor.value);
+        }
+
         clone.id = name;
         clone.name = name;
 
@@ -2466,6 +2470,15 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const serializationObject = super.serialize();
         serializationObject.customType = "BABYLON.OpenPBRMaterial";
 
+        // Written only when _setEmissionCoat has been called, so other materials serialize as before.
+        if (this._hasEmissionCoat) {
+            serializationObject._emissionCoat = {
+                weight: this._emissionCoatWeight.value,
+                color: this._emissionCoatColor.value.asArray(),
+                ior: this._emissionCoatIor.value,
+            };
+        }
+
         return serializationObject;
     }
 
@@ -2482,6 +2495,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         if (source.stencil) {
             material.stencil.parse(source.stencil, scene, rootUrl);
+        }
+
+        const emissionCoat = source._emissionCoat;
+        if (emissionCoat) {
+            material._setEmissionCoat(emissionCoat.weight, Color3.FromArray(emissionCoat.color), emissionCoat.ior);
         }
 
         Material._ParsePlugins(source, material, scene, rootUrl);
