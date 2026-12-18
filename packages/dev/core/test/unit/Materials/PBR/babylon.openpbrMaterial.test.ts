@@ -32,6 +32,7 @@ import { lightFragmentWGSL } from "core/ShadersWGSL/ShadersInclude/lightFragment
 import { openpbrPixelShader as openpbrPixelShaderGLSL } from "core/Shaders/openpbr.fragment";
 import { openpbrPixelShaderWGSL } from "core/ShadersWGSL/openpbr.fragment";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
+import { type Effect } from "core/Materials/effect";
 import { PointLight } from "core/Lights/pointLight";
 import { SpotLight } from "core/Lights/spotLight";
 import { DirectionalLight } from "core/Lights/directionalLight";
@@ -780,6 +781,64 @@ describe("OpenPBRMaterial", () => {
             setGBuffer(null);
             const afterGBuffer = await nextFrame();
             expect(afterGBuffer.defines).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
+        });
+
+        it("rebuilds a compiled effect when replacing the geometry buffer renderer changes the source of the bound irradiance", async () => {
+            new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const material = new OpenPBRMaterial("mat", scene);
+            material.subsurfaceWeight = 0.5;
+            // Report readiness only once the effect for the current inputs has compiled.
+            material.allowShaderHotSwapping = false;
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = material;
+            const subMesh = mesh.subMeshes[0];
+            const readyTexture = () => {
+                const texture = new ThinTexture(null);
+                vi.spyOn(texture, "isReady").mockReturnValue(true);
+                return texture;
+            };
+            const irradiance = readyTexture();
+            material.sssIrradianceTexture = irradiance;
+            material.sssDepthTexture = readyTexture();
+            const useRenderer = (irradianceTexture: ThinTexture) => {
+                const textures = [irradianceTexture, readyTexture()];
+                Object.defineProperty(scene, "geometryBufferRenderer", {
+                    configurable: true,
+                    value: {
+                        enableIrradiance: true,
+                        enableScreenspaceDepth: true,
+                        getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
+                        getGBuffer: () => ({ textures }),
+                    },
+                });
+            };
+            const nextFrame = async () => {
+                scene.incrementRenderId();
+                await material.forceCompilationAsync(mesh);
+                expect(material.isReadyForSubMesh(mesh, subMesh)).toBe(true);
+                const effect = subMesh.effect!;
+                // both inputs stay bound throughout, so the effect always samples them
+                expect(effect.defines.split("\n")).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
+                return effect;
+            };
+            const usesGBufferIrradiance = (effect: Effect) => effect.defines.split("\n").includes("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+            useRenderer(readyTexture());
+            const assigned = await nextFrame();
+            expect(usesGBufferIrradiance(assigned)).toBe(false);
+            expect(await nextFrame()).toBe(assigned);
+
+            // The new renderer's G-buffer holds the irradiance texture already bound to the material.
+            useRenderer(irradiance);
+            const fromGBuffer = await nextFrame();
+            expect(fromGBuffer).not.toBe(assigned);
+            expect(usesGBufferIrradiance(fromGBuffer)).toBe(true);
+            expect(await nextFrame()).toBe(fromGBuffer);
+
+            useRenderer(readyTexture());
+            const assignedAgain = await nextFrame();
+            expect(assignedAgain).not.toBe(fromGBuffer);
+            expect(usesGBufferIrradiance(assignedAgain)).toBe(false);
         });
 
         it("preserves authored quality settings and environment BRDF overrides", () => {
