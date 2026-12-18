@@ -1388,16 +1388,16 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Gets the geometry buffer of the scene when the textures of the subsurface scattering are its textures
      * @param irradiance defines the resolved irradiance texture
-     * @param depth defines the resolved depth texture
+     * @param depth defines the resolved depth texture, if it must be a texture of the geometry buffer as well
      * @returns the multi render target of the geometry buffer, or null
      */
-    private _getScatteringGeometryBuffer(irradiance: ThinTexture, depth: ThinTexture): Nullable<MultiRenderTarget> {
+    private _getScatteringGeometryBuffer(irradiance: ThinTexture, depth?: ThinTexture): Nullable<MultiRenderTarget> {
         const gBuffer = this.getScene().geometryBufferRenderer?.getGBuffer();
         if (!gBuffer?.textures) {
             return null;
         }
         const textures = gBuffer.textures as ThinTexture[];
-        return textures.indexOf(irradiance) !== -1 && textures.indexOf(depth) !== -1 ? gBuffer : null;
+        return textures.indexOf(irradiance) !== -1 && (!depth || textures.indexOf(depth) !== -1) ? gBuffer : null;
     }
 
     /**
@@ -3858,9 +3858,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         defines.TRANSMISSION_SLAB_VOLUME = this.transmissionWeight > 0 && this.transmissionDepth > 0;
         defines.SUBSURFACE_SLAB = this.subsurfaceWeight > 0;
         defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING = this._usesScatteringTextures(defines.PREPASS);
+        const irradiance = defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING ? this.sssIrradianceTexture : null;
+        // The geometry buffer's irradiance has no direct light, so the shader adds it analytically. This depends on the irradiance alone.
+        defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER = !!irradiance && !!this._getScatteringGeometryBuffer(irradiance);
         // the geometry buffer when both inputs are its textures, whether resolved from it or assigned
-        const geometryBuffer = defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING ? this._getScatteringGeometryBuffer(this.sssIrradianceTexture!, this.sssDepthTexture!) : null;
-        defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER = !!geometryBuffer;
+        const geometryBuffer = irradiance ? this._getScatteringGeometryBuffer(irradiance, this.sssDepthTexture!) : null;
         // with multiview, both eyes convolve their own view when the geometry buffer holds the view of each eye
         // (see RenderTargetTexture._renderEyeTargetsInMultiview)
         const scatteringEyeTargets = !!defines.MULTIVIEW && !!geometryBuffer?._renderEyeTargetsInMultiview;

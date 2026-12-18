@@ -681,6 +681,39 @@ describe("OpenPBRMaterial", () => {
             expect(mixed.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(false);
         });
 
+        it("follows the irradiance input's source for G-buffer direct lighting when only depth is assigned", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            material.subsurfaceWeight = 0.5;
+            const mesh = new Mesh("mesh", scene);
+            const prepare = () => {
+                const defines = new OpenPBRMaterialDefines();
+                material["_prepareDefines"](mesh, mesh, defines);
+                return defines;
+            };
+            const irradiance = new ThinTexture(null);
+            Object.defineProperty(scene, "geometryBufferRenderer", {
+                configurable: true,
+                value: {
+                    enableIrradiance: true,
+                    enableScreenspaceDepth: true,
+                    getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
+                    getGBuffer: () => ({ textures: [irradiance, new ThinTexture(null)] }),
+                },
+            });
+            material.sssDepthTexture = new ThinTexture(null);
+
+            // The G-buffer's irradiance has no direct light, so the shader must still add it.
+            const defines = prepare();
+            expect(material.sssIrradianceTexture).toBe(irradiance);
+            expect(defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING).toBe(true);
+            expect(defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(true);
+            expect(defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS).toBe(false);
+
+            // An irradiance texture from elsewhere carries its own direct light.
+            material.sssIrradianceTexture = new ThinTexture(null);
+            expect(prepare().USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(false);
+        });
+
         it("rebuilds a compiled effect when the G-buffer scattering inputs appear or disappear", async () => {
             new FreeCamera("camera", new Vector3(0, 0, -5), scene);
             const material = new OpenPBRMaterial("mat", scene);
