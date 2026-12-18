@@ -305,7 +305,7 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             expect(mesh.subMeshes[0].effect!.defines).not.toContain("#define ENVIRONMENTBRDF\n");
         });
 
-        it("waits for the BRDF lookup table only when the effect reads it", async () => {
+        it("waits for the BRDF lookup table only when the material uses it", async () => {
             const table = new Texture(null, scene);
             let tableReady = false;
             // An own property: spying on the instance would reuse the spy on Texture.prototype that the other textures need.
@@ -334,13 +334,38 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
                 scene.incrementRenderId();
                 return withTable.isReadyForSubMesh(withTableMesh, withTableMesh.subMeshes[0]);
             };
-            // Long enough for the effect to compile.
-            await waitForAsync(() => !!withTableMesh.subMeshes[0].effect?.isReady(), "the effect with the table is compiled");
             for (let check = 0; check < 3; check++) {
                 expect(withTableReady()).toBe(false);
+                await new Promise((resolve) => setTimeout(resolve, 10));
             }
             tableReady = true;
             await waitForAsync(withTableReady, "the material is ready with the table");
+        });
+
+        it("reads whether the BRDF lookup table is RGBD once the table has loaded", async () => {
+            // A table that only knows it is RGBD once loaded, as when its load callback sets isRGBD. Own properties: spying on
+            // the instance would reuse the spy on Texture.prototype that the other textures need.
+            const table = new Texture(null, scene);
+            let loaded = false;
+            table.isReady = () => loaded;
+            Object.defineProperty(table, "isRGBD", { get: () => loaded, configurable: true });
+            const material = new OpenPBRMaterial("RGBD table", scene);
+            material.environmentBRDFTexture = table;
+            const defines = definesFor(material);
+            const mesh = scene.meshes.find((candidate) => candidate.material === material)!;
+            const isReady = () => {
+                scene.incrementRenderId();
+                return material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            };
+            for (let check = 0; check < 3; check++) {
+                expect(isReady()).toBe(false);
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+
+            loaded = true;
+            await waitForAsync(isReady, "the material is ready with the loaded table");
+            expect(defines.ENVIRONMENTBRDF_RGBD).toBe(true);
+            expect(mesh.subMeshes[0].effect!.defines).toContain("#define ENVIRONMENTBRDF_RGBD\n");
         });
 
         it("drops the compensation with the BRDF lookup table when reflection textures are disabled", () => {

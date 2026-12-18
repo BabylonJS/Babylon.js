@@ -2548,14 +2548,46 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
-     * Tells whether bindForSubMesh binds the BRDF lookup table an effect reads, so that shader hot swapping can keep it drawing
-     * while its replacement compiles. Setting environmentBRDFTexture to null leaves nothing to bind, and the direct lighting of
-     * an effect compiled with ENVIRONMENTBRDF divides by the table.
+     * Tells whether bindForSubMesh binds a usable BRDF lookup table for an effect that reads it, so that shader hot swapping can
+     * keep it drawing while its replacement compiles. The direct lighting of an effect compiled with ENVIRONMENTBRDF divides by
+     * the table, and setting environmentBRDFTexture to null, or to a table still loading, leaves nothing usable to bind.
      * @param effect the previous effect
-     * @returns true if the effect doesn't read the table, or if there is one to bind
+     * @returns true if the effect doesn't read the table, or if the table is ready
      */
     private _bindsLookupTableOf(effect: Effect): boolean {
-        return !!this._environmentBRDFTexture || !EffectHasDefine(effect, "ENVIRONMENTBRDF");
+        // Read from the effect as it is now rather than through EffectHasDefine's cache: a shader fallback can still remove
+        // ENVIRONMENTBRDF from an effect that is compiling.
+        return effect.defines.indexOf("#define ENVIRONMENTBRDF\n") === -1 || !!this._environmentBRDFTexture?.isReady();
+    }
+
+    /**
+     * Tells whether the material renders the background refraction texture, as _prepareDefines sets REFRACTED_BACKGROUND while
+     * the scene's textures are enabled.
+     * @returns true if the material refracts the background
+     */
+    private _refractsBackground(): boolean {
+        return this.hasTransparency && !!this._backgroundRefractionTexture && MaterialFlags.RefractionTextureEnabled;
+    }
+
+    /**
+     * Tells whether the defines prepared for the material's current state read the BRDF lookup table (ENVIRONMENTBRDF), so that
+     * readiness can wait for the table before _prepareDefines reads its isRGBD.
+     * The table is the material's own data rather than a scene texture, like the LTC tables of area lights, so it doesn't
+     * follow scene.texturesEnabled: the direct lighting divides by it to compensate its lobes. Without reflection textures, the
+     * environment lighting still reads it whenever it runs, for the background refraction, or for the REFLECTION or
+     * REFRACTED_BACKGROUND that disabled textures leave as they were.
+     * @param scene the scene of the material
+     * @param defines the defines of the submesh
+     * @returns true if the prepared defines use the table
+     */
+    private _usesEnvironmentBRDF(scene: Scene, defines: OpenPBRMaterialDefines): boolean {
+        if (!this._environmentBRDFTexture) {
+            return false;
+        }
+        if (MaterialFlags.ReflectionTextureEnabled) {
+            return true;
+        }
+        return scene.texturesEnabled ? this._refractsBackground() : defines.REFLECTION || defines.REFRACTED_BACKGROUND;
     }
 
     /**
@@ -2598,6 +2630,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             this._eventInfo.hasRenderTargetTextures = false;
             this._callbackPluginEventHasRenderTargetTextures(this._eventInfo);
             this._cacheHasRenderTargetTextures = this._eventInfo.hasRenderTargetTextures;
+            // Before the defines read the table's isRGBD. This is blocking.
+            if (this._usesEnvironmentBRDF(scene, defines) && !this._environmentBRDFTexture!.isReady()) {
+                return false;
+            }
             if (scene.texturesEnabled) {
                 // Loop through samplers, check MaterialFlag and whether the texture is ready or not.
                 for (const key in this._samplersList) {
@@ -2734,12 +2770,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {
-            return false;
-        }
-
-        // The BRDF lookup table is blocking, and bound whether or not the scene's textures are enabled (see _prepareDefines).
-        // Wait for it only if the effect drawing reads it, so that a table that never loads doesn't hide a material without it.
-        if (EffectHasDefine(subMesh.effect, "ENVIRONMENTBRDF") && !this._environmentBRDFTexture?.isReady()) {
             return false;
         }
 
@@ -3552,7 +3582,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
 
                 if (this.hasTransparency) {
-                    defines.REFRACTED_BACKGROUND = !!this._backgroundRefractionTexture && MaterialFlags.RefractionTextureEnabled;
+                    defines.REFRACTED_BACKGROUND = this._refractsBackground();
                     defines.REFRACTION_HIGH_QUALITY_BLUR = this._refractionHighQualityBlur;
                     defines.REFRACTED_LIGHTS = true;
                     const radianceTexture = this._getRadianceTexture();
@@ -3576,13 +3606,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
             }
 
-            // The BRDF lookup table is the material's own data rather than a scene texture, like the LTC tables of area
-            // lights, so it doesn't follow scene.texturesEnabled: the direct lighting divides by it to compensate its lobes.
-            // The environment lighting reads it whenever it runs, including with the REFLECTION or REFRACTED_BACKGROUND
-            // that disabled textures leave as they were.
-            if (this._environmentBRDFTexture && (MaterialFlags.ReflectionTextureEnabled || defines.REFLECTION || defines.REFRACTED_BACKGROUND)) {
+            // The BRDF lookup table, whether or not the scene's textures are enabled (see _usesEnvironmentBRDF).
+            if (this._usesEnvironmentBRDF(scene, defines)) {
                 defines.ENVIRONMENTBRDF = true;
-                defines.ENVIRONMENTBRDF_RGBD = this._environmentBRDFTexture.isRGBD;
+                defines.ENVIRONMENTBRDF_RGBD = this._environmentBRDFTexture!.isRGBD;
             } else {
                 defines.ENVIRONMENTBRDF = false;
                 defines.ENVIRONMENTBRDF_RGBD = false;
