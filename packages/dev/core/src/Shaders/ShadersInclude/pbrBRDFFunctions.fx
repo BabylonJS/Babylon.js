@@ -44,12 +44,18 @@
     }
 
     // The BRDF lookup for a GGX lobe that a punctual light broadens from roughness to lightRoughness
-    // (adjustRoughnessFromLightProperties), given the lookup at roughness. getEnergyConservationFactor reads only its directional
-    // albedo, y, which is scaled by the ratio of the analytic albedos at the two roughnesses. This doesn't sample the table again,
-    // and it leaves the lookup unchanged without broadening, so the compensation doesn't jump when a light starts broadening.
+    // (adjustRoughnessFromLightProperties), given the lookup at roughness, without sampling the table again.
+    // getEnergyConservationFactor reads only its directional albedo, y. Without broadening it is the table's. As the broadening
+    // grows, it hands over from the table's albedo scaled by the ratio of the analytic albedos at the two roughnesses, to the
+    // analytic albedo at the broadened roughness, by BROADENED_ALBEDO_HANDOVER of roughness. Near grazing angles the fit's
+    // trend between two roughnesses is less accurate than its value: against numerical integration, the ratio alone is off by
+    // up to 12% for N.V >= 0.1, and this by up to 7%. The albedo is at most 1, so that the compensation never removes light.
+    #define BROADENED_ALBEDO_HANDOVER 0.1
     vec3 getBroadenedBRDFLookup(vec3 environmentBrdf, float NdotV, float roughness, float lightRoughness) {
-        float albedoRatio = getGGXDirectionalAlbedoAnalytic(NdotV, lightRoughness * lightRoughness) / getGGXDirectionalAlbedoAnalytic(NdotV, roughness * roughness);
-        return vec3(environmentBrdf.x, environmentBrdf.y * albedoRatio, environmentBrdf.z);
+        float broadenedAlbedo = getGGXDirectionalAlbedoAnalytic(NdotV, lightRoughness * lightRoughness);
+        float scaledTableAlbedo = environmentBrdf.y * broadenedAlbedo / getGGXDirectionalAlbedoAnalytic(NdotV, roughness * roughness);
+        float handover = clamp((lightRoughness - roughness) / BROADENED_ALBEDO_HANDOVER, 0.0, 1.0);
+        return vec3(environmentBrdf.x, min(mix(scaledTableAlbedo, broadenedAlbedo, handover), 1.0), environmentBrdf.z);
     }
 #endif
 

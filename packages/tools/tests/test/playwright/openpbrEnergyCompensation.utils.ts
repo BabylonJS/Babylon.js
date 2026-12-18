@@ -105,6 +105,16 @@ const Cases: ICase[] = [
     { name: "white metal broadened from 0.3 to 0.7 by the light's radius", lobe: "metal", roughness: 0.3, fresnel: 1, lightRadius: 0.4 },
     { name: "coat broadened from 0.3 to 0.7 by the light's radius", lobe: "coat", roughness: 0.3, fresnel: 0.25, lightRadius: 0.4 },
     // A substrate IOR of 1 reflects nothing, so only the thin film's Fresnel can drive the compensation.
+    // At grazing angles the analytic albedo the broadening relies on is least accurate, and must not undo the compensation.
+    {
+        name: "white metal seen with N.V = 0.1, broadened from 0.05 to 0.2 by the light's radius",
+        lobe: "metal",
+        roughness: 0.05,
+        fresnel: 1,
+        viewAngle: (Math.acos(0.1) * 180) / Math.PI,
+        lightRadius: 0.15,
+    },
+    // A substrate IOR of 1 reflects nothing, so only the thin film's Fresnel can drive the compensation.
     { name: "rough thin film on a substrate of IOR 1", lobe: "thin film", roughness: 0.7, fresnel: null },
     // The environment lighting must also stop reading the lookup table when textures are disabled.
     { name: "rough white metal with an environment", lobe: "metal", roughness: 0.7, fresnel: 1, environment: true },
@@ -152,10 +162,12 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     camera.maxZ = 200;
                     const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
                     const defaultLightRadius = light.radius;
-                    // The plane faces -Z, toward the camera. It is large enough to fill the view at 60 degrees.
-                    const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 8 }, scene);
+                    // The plane faces -Z, toward the camera. It is large enough to fill the view at N.V = 0.1.
+                    const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 24 }, scene);
 
-                    const size = 16;
+                    // Odd, so that the center pixel sees the center of the plane, where the view and the light are exact even at
+                    // a grazing angle.
+                    const size = 17;
                     const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
                     target.activeCamera = camera;
                     target.renderList = [plane];
@@ -184,7 +196,7 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                         target.render();
                         const pixel = new Float32Array(4);
                         // A failed read leaves the buffer zeroed.
-                        if (!(await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1))) {
+                        if (!(await target.readPixels(0, 0, pixel, true, false, (size - 1) / 2, (size - 1) / 2, 1, 1))) {
                             throw new Error(`The "${name}" case could not read its pixel`);
                         }
                         return { value: Array.from(pixel.slice(0, 3)), defines: material.getEffect()?.defines ?? "" };
@@ -280,16 +292,17 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     const channelFresnel =
                         fresnel === null ? uncompensated[channel] / singleScatteringLobe(1, drawnRoughness, cosine) : fresnel + (1 - fresnel) * (1 - cosine) ** 5;
                     const singleScattering = singleScatteringLobe(channelFresnel, drawnRoughness, cosine);
-                    const expected = singleScattering * (1 + (channelFresnel * (1 - albedo)) / albedo);
-                    const message = `${name}, channel ${channel}: read ${JSON.stringify(value)}, without textures ${JSON.stringify(uncompensated)}, F ${channelFresnel.toFixed(4)}, Ess ${albedo.toFixed(4)}, expected ${expected.toFixed(4)}`;
+                    const factor = 1 + (channelFresnel * (1 - albedo)) / albedo;
+                    const message = `${name}, channel ${channel}: read ${JSON.stringify(value)}, without textures ${JSON.stringify(uncompensated)}, F ${channelFresnel.toFixed(4)}, Ess ${albedo.toFixed(4)}, expected factor ${factor.toFixed(4)}`;
                     // Without textures, the single-scattering lobe alone, with no environment light.
                     expect(Math.abs(uncompensated[channel] - singleScattering), message).toBeLessThanOrEqual(0.02 * singleScattering);
                     if (environment) {
                         // The environment adds light that this test doesn't predict.
-                        expect(value[channel], message).toBeGreaterThan(expected);
+                        expect(value[channel], message).toBeGreaterThan(uncompensated[channel] * factor);
                     } else {
-                        // 2% covers the 8-bit lookup table. The rough cases sit 10% to 43% above the single-scattering lobe.
-                        expect(Math.abs(value[channel] - expected), message).toBeLessThanOrEqual(0.02 * expected);
+                        // The compensation is the ratio of the two renders. 2% covers the 8-bit lookup table, and near grazing
+                        // angles the analytic albedo of broadened lobes. The rough cases are compensated by 7% to 43%.
+                        expect(Math.abs(value[channel] / uncompensated[channel] - factor), message).toBeLessThanOrEqual(0.02 * factor);
                     }
                 }
                 if (fresnel === null) {
