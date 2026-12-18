@@ -257,10 +257,11 @@ export function evaluateOpenPBREmissionUnderCoatTests(engineName: "webgl2" | "we
 
     test(`OpenPBR coat attenuates textured emission with textured coat inputs (${engineName})`, async ({ page }) => {
         await prepareEmissionPageAsync(page, engineName);
-        // Texel values that are exact in 8 bits: 204 = 0.8, 153 = 0.6, 102 = 0.4.
-        const textures: ITextureInputs = { emissionColor: [204, 255, 102], coatColor: [255, 153, 255], coatColorLevel: 0.9, coatWeight: 204 };
+        // Texel values that are exact in 8 bits: 204 = 0.8, 153 = 0.6, 102 = 0.4. The coat weight's 179 (about 0.702) matches no
+        // other texel, so a coat weight sampled from another texture would show.
+        const textures: ITextureInputs = { emissionColor: [204, 255, 102], coatColor: [255, 153, 255], coatColorLevel: 0.9, coatWeight: 179 };
         // The emission is (1, 0.8, 1) * (0.8, 1, 0.4) = (0.8, 0.8, 0.4), the coat color (1, 1, 0.5) * (1, 0.6, 1) * 0.9 =
-        // (0.9, 0.54, 0.45), and the coat weight 0.75 * 0.8 = 0.6.
+        // (0.9, 0.54, 0.45), and the coat weight 0.75 * 179 / 255, about 0.53.
         const results = await checkEmissionCasesAsync(page, [
             { name: "textured, head-on", coatWeight: 0.75, coatColor: [1, 1, 0.5], emissionColor: [1, 0.8, 1], viewAngleDegrees: 0, textures },
             { name: "textured, 75 degrees", coatWeight: 0.75, coatColor: [1, 1, 0.5], emissionColor: [1, 0.8, 1], viewAngleDegrees: 75, textures },
