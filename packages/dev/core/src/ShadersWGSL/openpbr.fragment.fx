@@ -354,6 +354,11 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         material_surface_emission *=  uniforms.vEmissionColorInfos.y;
     #endif
     material_surface_emission *= uniforms.vLightingIntensity.y;
+    // OpenPBR puts emission beneath the coat. As in the reference open_pbr_surface graph, the coat tints it by
+    // coat_color and passes its Fresnel transmission: lerp(1, coat_color * (1 - F_coat(NdotV)), coat_weight).
+    // coatReflectance already has coat_weight folded into F0 and F90, so its Schlick value is coat_weight * F_coat.
+    let coatEmissionFresnel: f32 = fresnelSchlickGGX(min(coatGeoInfo.NdotV, 1.0f), coatReflectance.F0, coatReflectance.F90);
+    material_surface_emission *= mix(vec3f(1.0f), coat_color, coat_weight) - coat_color * coatEmissionFresnel;
 
     // _____________________________ Final Color Composition ________________________
     #define CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION
