@@ -80,6 +80,11 @@ interface ICoatSceneSetup {
     light: "offset" | "mirror" | "behind";
     /** The light's intensity. Defaults to pi, which makes a white Lambert base under a light along its normal read 1. */
     intensity?: number;
+    /**
+     * Uniform gray light for the transmission slab to refract, from either an environment whose irradiance is zero (so only
+     * its refracted radiance reaches the base) or a background refraction texture with no environment.
+     */
+    refracted?: "environment" | "background";
 }
 
 /**
@@ -138,6 +143,18 @@ async function renderCoatCasesAsync(page: Page, setup: ICoatSceneSetup, cases: I
             const light = new BABYLON.DirectionalLight("light", toLight.normalize().negate(), scene);
             light.intensity = setup.intensity ?? Math.PI;
 
+            // A 4x4 gray texture, the same in every texel, so every lookup reads the same light.
+            const gray = () => new Uint8Array(4 * 4 * 4).fill(128);
+            let backgroundTexture: InstanceType<typeof BABYLON.RawTexture> | null = null;
+            if (setup.refracted === "environment") {
+                const environment = new BABYLON.RawCubeTexture(scene, [gray(), gray(), gray(), gray(), gray(), gray()], 4);
+                // No irradiance, so the scattered and diffuse environment light is zero and only refracted radiance remains.
+                environment.sphericalPolynomial = new BABYLON.SphericalPolynomial();
+                scene.environmentTexture = environment;
+            } else if (setup.refracted === "background") {
+                backgroundTexture = BABYLON.RawTexture.CreateRGBATexture(gray(), 4, 4, scene, false);
+            }
+
             const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
             target.activeCamera = camera;
             target.renderList = [plane];
@@ -147,6 +164,7 @@ async function renderCoatCasesAsync(page: Page, setup: ICoatSceneSetup, cases: I
                 const material = new BABYLON.OpenPBRMaterial(coatCase.name, scene);
                 // Render with the shader the current inputs require, not the previous one while it compiles.
                 material.allowShaderHotSwapping = false;
+                material.backgroundRefractionTexture = backgroundTexture;
                 plane.material = material;
                 readings[coatCase.name] = [];
                 for (const stage of coatCase.stages) {
@@ -385,6 +403,63 @@ export function evaluateOpenPBRCoatDarkeningTests(engineName: "webgl2" | "webgpu
             const expected = (0.5 + 0.25 * delta) / 0.75;
             const darkening = darkened[channel] / undarkened[channel];
             expect(Math.abs(darkening - expected), `darkening of channel ${channel}, expected ${expected}: ${message}`).toBeLessThan(0.005);
+        }
+    });
+
+    test(`OpenPBR coat darkening exempts the transmission share of each refraction path's straight-through light under backward scattering (${engineName})`, async ({ page }) => {
+        // Half transmission scattering backward (g = -0.8) over a full isotropic subsurface, thick, lit only by refracted gray
+        // light. The lighting blends the slabs into one volume with g = -0.4 and a scatter density d of about 0.4, and with no
+        // scattered light coming in, all of its translucent light is straight-through light. Each path composes that light from
+        // the anisotropy in its own way, so the transmission slab's share of it differs:
+        // - the environment passes 1 - d of the light whenever g <= 0, so both slabs pass the same and the share is 0.5;
+        // - the refracted background alone passes (1 + g)(1 - d), so the transmission slab passes 0.2 of what the subsurface
+        //   slab does, and the share is 0.2 / 1.2.
+        const expectedShares = { environment: 0.5, background: 0.2 / 1.2 };
+        const volume: MaterialInputs = {
+            ...CoatedDiffuse,
+            transmissionWeight: 0.5,
+            transmissionScatterAnisotropy: -0.8,
+            subsurfaceWeight: 1,
+            subsurfaceColor: [0.8, 0.8, 0.8],
+            subsurfaceRadiusScale: [1, 1, 1],
+            geometryThickness: 0.5,
+        };
+        // The base has no specular weight, so it counts as rough (K = K_r) and E_b does not depend on the coat's IOR.
+        const coatIors = [1.5, 2.5];
+        for (const refracted of ["environment", "background"] as const) {
+            const readings = await renderCoatCasesAsync(
+                page,
+                { ndotV: 1, light: "offset", intensity: 0, refracted },
+                coatIors.flatMap((coatIor) => [
+                    { name: `darkened${coatIor}`, stages: [{ ...volume, coatIor }] },
+                    { name: `undarkened${coatIor}`, stages: [{ ...volume, coatIor, coatDarkening: 0 }] },
+                    // A black base leaves only the coat's own reflection.
+                    { name: `coatOnly${coatIor}`, stages: [{ ...CoatedDiffuse, coatIor, baseColor: [0, 0, 0] }] },
+                ])
+            );
+            const message = `${refracted}: ${JSON.stringify(readings)}`;
+            const [k1, k2] = coatIors.map(roughBaseK);
+            for (let channel = 0; channel < 3; channel++) {
+                // The darkening is share + (1 - share) * Delta, so the loss q = 1 - darkening = (1 - share)(1 - Delta), with
+                // 1 - Delta = K (1 - E) / (1 - E K). E is the same under both coats, so the two losses give E, then the share.
+                const [q1, q2] = coatIors.map((coatIor) => {
+                    const coatOnly = readings[`coatOnly${coatIor}`][0][channel];
+                    const undarkened = readings[`undarkened${coatIor}`][0][channel] - coatOnly;
+                    expect(undarkened, `undarkened channel ${channel} under a coat of IOR ${coatIor}, ${message}`).toBeGreaterThan(0.01);
+                    return 1 - (readings[`darkened${coatIor}`][0][channel] - coatOnly) / undarkened;
+                });
+                const c = (q1 / q2) * (k2 / k1);
+                const albedo = (1 - c) / (k2 - c * k1);
+                const share = 1 - (q1 * (1 - albedo * k1)) / (k1 * (1 - albedo));
+                // Positive control: the darkening is real, and the base albedo it implies is a plausible one.
+                expect(q1, message).toBeGreaterThan(0.05);
+                expect(albedo, message).toBeGreaterThanOrEqual(0);
+                expect(albedo, message).toBeLessThan(1);
+                expect(
+                    Math.abs(share - expectedShares[refracted]),
+                    `${refracted} share of channel ${channel} (albedo ${albedo}), expected ${expectedShares[refracted]}: ${message}`
+                ).toBeLessThan(0.01);
+            }
         }
     });
 

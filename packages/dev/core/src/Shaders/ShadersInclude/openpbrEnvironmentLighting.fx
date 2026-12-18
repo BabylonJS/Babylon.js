@@ -494,7 +494,7 @@
 
     // Coat darkening scales the light the base reflects or scatters back, but not the light that passes straight through
     // its transmission slab.
-    vec3 material_dielectric_base_ibl = mix(slab_diffuse_ibl * base_color.rgb * coat_base_darkening, mix(slab_translucent_forward_ibl * coat_darkening_transmission_share, slab_translucent_base_ibl, coat_base_darkening), surface_translucency_weight);
+    vec3 material_dielectric_base_ibl = mix(slab_diffuse_ibl * base_color.rgb * coat_base_darkening, mix(slab_translucent_forward_ibl * coat_darkening_transmission_share_ibl, slab_translucent_base_ibl, coat_base_darkening), surface_translucency_weight);
     vec3 material_dielectric_gloss_ibl = material_dielectric_base_ibl * (1.0 - dielectricIblFresnel) + slab_glossy_ibl * dielectricIblColoredFresnel * coat_base_darkening;
     vec3 material_base_substrate_ibl = mix(material_dielectric_gloss_ibl, slab_metal_ibl * coat_base_darkening, base_metalness);
     vec3 material_coated_base_ibl = layer(material_base_substrate_ibl, slab_coat_ibl, coatIblFresnel, coatAbsorption, vec3(1.0));
@@ -533,7 +533,7 @@
 
     // Without the environment, all of this light came straight through the base, so coat darkening only scales the
     // subsurface slab's share of it.
-    vec3 material_dielectric_base_ibl = mix(black, mix(slab_translucent_base_ibl.rgb * coat_darkening_transmission_share, slab_translucent_base_ibl.rgb, coat_base_darkening), surface_translucency_weight);
+    vec3 material_dielectric_base_ibl = mix(black, mix(slab_translucent_base_ibl.rgb * coat_darkening_transmission_share_background, slab_translucent_base_ibl.rgb, coat_base_darkening), surface_translucency_weight);
     vec3 material_dielectric_gloss_ibl = material_dielectric_base_ibl * (baseGeoInfo.NdotV);
     vec3 material_base_substrate_ibl = mix(material_dielectric_gloss_ibl, black, base_metalness);
     vec3 material_coated_base_ibl = layer(material_base_substrate_ibl, black, coatIblFresnel, coatAbsorption, vec3(1.0));
