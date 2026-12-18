@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
-import { NullEngine } from "core/Engines";
+import { Engine, NullEngine } from "core/Engines";
 import { AbstractEngine } from "core/Engines/abstractEngine";
+import { CreateMockWebGL2Canvas } from "./mockWebGL2Canvas";
 // Side-effect import: registers the texture-selector augmentation on AbstractEngine.prototype.
 import "core/Engines/AbstractEngine/abstractEngine.textureSelector";
 
@@ -64,6 +65,25 @@ describe("AbstractEngine texture selector", () => {
             expect(transformed).toBe("https://example.com/path/texture-dxt.ktx?v=1");
         });
 
+        it.each([
+            { url: "../textures/grass.PNG", expected: "../textures/grass-dxt.ktx" },
+            { url: "https://example.com/textures/grass.png?v=1.2", expected: "https://example.com/textures/grass-dxt.ktx?v=1.2" },
+            { url: "textures/grass.png?v=1.2#a.b", expected: "textures/grass-dxt.ktx?v=1.2#a.b" },
+            { url: "textures/grass.png?a=1?b=2", expected: "textures/grass-dxt.ktx?a=1?b=2" },
+            { url: "textures/grass.png#a.b", expected: "textures/grass-dxt.ktx" },
+            { url: "textures/grass.png#a", expected: "textures/grass-dxt.ktx" },
+            { url: "https://assets.example.com/textures/skybox", expected: "https://assets.example.com/textures/skybox-dxt.ktx" },
+            { url: "https://assets.example.com/textures/skybox?v=1.2", expected: "https://assets.example.com/textures/skybox-dxt.ktx?v=1.2" },
+            { url: "textures.v2/skybox", expected: "textures.v2/skybox-dxt.ktx" },
+            { url: "./skybox", expected: "./skybox-dxt.ktx" },
+            { url: "../textures/skybox", expected: "../textures/skybox-dxt.ktx" },
+        ])("rewrites $url to $expected", ({ url, expected }) => {
+            engine.getCaps().s3tc = true as any;
+            engine.setTextureFormatToUse(["-dxt.ktx"]);
+
+            expect(engine._transformTextureUrl!(url)).toBe(expected);
+        });
+
         it("setCompressedTextureExclusions skips the URL rewrite for excluded files", () => {
             engine.getCaps().s3tc = true as any;
             engine.setTextureFormatToUse(["-dxt.ktx"]);
@@ -71,6 +91,41 @@ describe("AbstractEngine texture selector", () => {
 
             const transformed = engine._transformTextureUrl!("https://example.com/skybox.env");
             expect(transformed).toBe("https://example.com/skybox.env");
+        });
+    });
+
+    describe("createTexture", () => {
+        beforeEach(() => {
+            vi.stubGlobal("WebGL2RenderingContext", { SRGB: 0x8c40, SRGB8: 0x8c41, SRGB8_ALPHA8: 0x8c43 });
+        });
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+            vi.unstubAllGlobals();
+        });
+
+        it("loads the compressed texture when the query string has a dot", () => {
+            const { canvas, context } = CreateMockWebGL2Canvas();
+            (context as unknown as { createTexture: () => object }).createTexture = () => ({});
+            const engine = new Engine(canvas, false);
+            const pendingLoader = new Promise<never>(() => {});
+            const getLoader = vi.spyOn(AbstractEngine, "GetCompatibleTextureLoader").mockImplementation((extension) => (extension === ".ktx" ? pendingLoader : null));
+            const loadFile = vi.spyOn(engine, "_loadFile").mockImplementation(vi.fn());
+            const loadImage = vi.spyOn(AbstractEngine, "_FileToolsLoadImage").mockImplementation(() => null);
+
+            try {
+                engine.getCaps().s3tc = true as any;
+                engine.setTextureFormatToUse(["-dxt.ktx"]);
+                engine.createTexture("textures/grass.png?v=1.2", true, false, null);
+
+                expect(getLoader).toHaveLastReturnedWith(pendingLoader);
+                expect(getLoader).toHaveBeenLastCalledWith(".ktx", undefined);
+                expect(loadFile).toHaveBeenCalledOnce();
+                expect(loadFile.mock.calls[0][0]).toBe("textures/grass-dxt.ktx?v=1.2");
+                expect(loadImage).not.toHaveBeenCalled();
+            } finally {
+                engine.dispose();
+            }
         });
     });
 });
