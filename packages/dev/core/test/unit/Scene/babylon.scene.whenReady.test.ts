@@ -1662,14 +1662,21 @@ describe("Scene readiness polling", () => {
         ["a render", (texture: RenderTargetTexture) => texture.render()],
     ])("keeps the effect that a render list predicate requests out of the ordinary wait during %s", (_, run) => {
         const state: { ready: boolean; effect?: Effect } = { ready: false };
+        let predicateRequests = false;
         engine.areAllEffectsReady = ThinEngine.prototype.areAllEffectsReady;
         const mesh = new Mesh("empty", scene);
         const texture = new RenderTargetTexture("predicate", 8, scene);
+        const request = () => (state.effect = requestEffect("predicateOnly", () => state.ready));
         texture.renderListPredicate = () => {
-            state.effect ??= requestEffect("predicateOnly", () => state.ready);
+            if (predicateRequests) {
+                request();
+            }
             return false;
         };
-        texture._objectRenderer._checkReadiness = () => state.ready;
+        texture._objectRenderer._checkReadiness = () => {
+            request();
+            return state.ready;
+        };
         (texture as unknown as { _renderToTarget: () => void })._renderToTarget = () => {};
         scene.customRenderTargets.push(texture);
         readyAfter(50);
@@ -1679,6 +1686,8 @@ describe("Scene readiness polling", () => {
         scene.executeWhenReady(ordinary);
         vi.advanceTimersByTime(20);
         expect(state.effect).toBeDefined();
+        // the retry between two polls: the predicate requests the pending effect again, and it must stay a request of the target
+        predicateRequests = true;
         run(texture);
         vi.advanceTimersByTime(200);
 
