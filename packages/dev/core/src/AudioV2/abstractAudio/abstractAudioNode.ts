@@ -196,9 +196,17 @@ export abstract class AbstractNamedAudioNode extends AbstractAudioNode {
         this.onNameChangedObservable.notifyObservers({ newName, oldName, node: this });
     }
 
+    /**
+     * Gets or sets an object used to store user defined information for the node
+     */
+    @serialize()
+    public metadata: any = null;
+
     public override dispose(): void {
         super.dispose();
 
+        this.metadata = null;
+        
         this.onNameChangedObservable.clear();
     }
 }
