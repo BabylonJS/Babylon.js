@@ -30,11 +30,11 @@
         "@dev/loaders": "1.0.0",
         "@dev/shared-ui-components": "1.0.0",
         "@fluentui-contrib/react-resize-handle": "^0.8.4",
-        "@fluentui/react-components": "^9.74.11",
-        "@fluentui/react-icons": "^2.0.344",
-        "@fluentui/react-positioning": "^9.23.4",
+        "@fluentui/react-components": "^9.75.3",
+        "@fluentui/react-icons": "^2.0.347",
+        "@fluentui/react-positioning": "^9.23.5",
         "@tools/snippet-loader": "1.0.0",
-        "@types/react": "^18.3.31",
+        "@types/react": "^18.3.32",
         "@types/react-dom": "^18.3.7"
     },
     "sideEffects": true

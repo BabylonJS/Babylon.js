@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { createStandardMaterial, type EngineContext, type Material, type RenderTaskGpuTimings, type SceneContext, type Texture2D } from "@babylonjs/lite";

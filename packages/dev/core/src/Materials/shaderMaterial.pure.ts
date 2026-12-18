@@ -648,6 +648,14 @@ export class ShaderMaterial extends PushMaterial {
     }
 
     /**
+     * @returns the buffer set with setUniformBuffer for the "Material" uniform block, if any
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffers["Material"] ?? null;
+    }
+
+    /**
      * Set a uniform buffer in the shader
      * @param name Define the name of the uniform as defined in the shader
      * @param buffer Define the value to give to the uniform
@@ -1012,9 +1020,9 @@ export class ShaderMaterial extends PushMaterial {
             );
 
             if (storeEffectOnSubMeshes) {
-                subMesh.setEffect(effect, join, this._materialContext);
+                subMesh._takeEffect(effect, join, this._materialContext);
             } else if (drawWrapper) {
-                drawWrapper.setEffect(effect, join);
+                drawWrapper._takeEffect(effect, join);
             }
 
             this._notifyEffectCreated(effect, subMesh ?? mesh?.subMeshes?.[0] ?? null);

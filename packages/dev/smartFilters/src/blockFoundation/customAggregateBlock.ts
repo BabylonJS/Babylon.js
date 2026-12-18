@@ -1,4 +1,3 @@
-/* eslint-disable import/no-internal-modules */
 import { type ThinEngine } from "core/Engines/thinEngine.js";
 import { type SmartFilterDeserializer, type SerializedBlockDefinition } from "../serialization/index.js";
 import { type SmartFilter } from "../smartFilter.js";

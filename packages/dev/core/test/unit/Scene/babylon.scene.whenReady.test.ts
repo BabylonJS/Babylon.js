@@ -8,6 +8,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import type { Effect } from "core/Materials/effect";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { Mesh } from "core/Meshes/mesh";
 import type { EventState } from "core/Misc/observable";
 import { PrecisionDate } from "core/Misc/precisionDate";
 import { SmartArray } from "core/Misc/smartArray";
@@ -1550,7 +1551,60 @@ describe("Scene readiness polling", () => {
         }
     );
 
-    it("keeps the effect out of the ordinary wait when a render target renders another one while it is probed", () => {
+    it("keeps the effect out of the ordinary wait when a render target renders another one that requests it while it is probed", () => {
+        const target = liveRenderTarget();
+        const inner = new RenderTargetTexture("inner", 8, scene);
+        (inner as unknown as { _renderToTarget: () => void })._renderToTarget = target.request;
+        target.texture._objectRenderer._checkReadiness = () => {
+            inner.render();
+            return target.state.ready;
+        };
+        readyAfter(50);
+        const ordinary = vi.fn();
+
+        scene.executeWhenReady(vi.fn(), true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        inner.dispose();
+        target.release();
+    });
+
+    it.each(["onBeforeBindObservable", "onAfterUnbindObservable"] as const)(
+        "holds the ordinary wait back when an %s callback of a nested render target requests a main pass effect during a probe",
+        (observable) => {
+            const target = liveRenderTarget();
+            const inner = new RenderTargetTexture("inner", 8, scene);
+            (inner as unknown as { _renderToTarget: () => void })._renderToTarget = () => {};
+            const main: { ready: boolean; effect?: Effect } = { ready: false };
+            inner[observable].add(() => (main.effect = requestEffect("mainPass", () => main.ready)));
+            target.texture._objectRenderer._checkReadiness = () => {
+                target.request();
+                inner.render();
+                return target.state.ready;
+            };
+            readyAfter(50);
+            const ordinary = vi.fn();
+
+            scene.executeWhenReady(vi.fn(), true);
+            scene.executeWhenReady(ordinary);
+            vi.advanceTimersByTime(200);
+
+            expect(main.effect).toBeDefined();
+            expect(ordinary).not.toHaveBeenCalled();
+
+            main.ready = true;
+            vi.advanceTimersByTime(200);
+
+            expect(ordinary).toHaveBeenCalledTimes(1);
+            removeEffect(main.effect);
+            inner.dispose();
+            target.release();
+        }
+    );
+
+    it("holds the ordinary wait back when an unbind callback of a nested render target requests an effect that the outer one created", () => {
         const target = liveRenderTarget();
         const inner = new RenderTargetTexture("inner", 8, scene);
         (inner as unknown as { _renderToTarget: () => void })._renderToTarget = () => {};
@@ -1567,9 +1621,72 @@ describe("Scene readiness polling", () => {
         scene.executeWhenReady(ordinary);
         vi.advanceTimersByTime(200);
 
-        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(ordinary).not.toHaveBeenCalled();
         inner.dispose();
         target.release();
+    });
+
+    it("keeps the effect of an isReadyForRendering override out of the ordinary wait when the scene probes the target", () => {
+        const state: { ready: boolean; effect?: Effect } = { ready: false };
+        engine.areAllEffectsReady = ThinEngine.prototype.areAllEffectsReady;
+        const texture = new RenderTargetTexture("override", 8, scene);
+        // compiles a shader of its own and never calls the base class
+        texture.isReadyForRendering = () => {
+            state.effect ??= requestEffect("overrideOnly", () => state.ready);
+            return state.ready;
+        };
+        scene.customRenderTargets.push(texture);
+        readyAfter(50);
+        const ordinary = vi.fn();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(state.effect).toBeDefined();
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+
+        state.ready = true;
+        vi.advanceTimersByTime(200);
+
+        expect(strict).toHaveBeenCalledTimes(1);
+        removeEffect(state.effect);
+        scene.customRenderTargets.length = 0;
+        texture.dispose();
+    });
+
+    it.each([
+        ["a probe", (texture: RenderTargetTexture) => texture.isReadyForRendering()],
+        ["a render", (texture: RenderTargetTexture) => texture.render()],
+    ])("keeps the effect that a render list predicate requests out of the ordinary wait during %s", (_, run) => {
+        const state: { ready: boolean; effect?: Effect } = { ready: false };
+        engine.areAllEffectsReady = ThinEngine.prototype.areAllEffectsReady;
+        const mesh = new Mesh("empty", scene);
+        const texture = new RenderTargetTexture("predicate", 8, scene);
+        texture.renderListPredicate = () => {
+            state.effect ??= requestEffect("predicateOnly", () => state.ready);
+            return false;
+        };
+        texture._objectRenderer._checkReadiness = () => state.ready;
+        (texture as unknown as { _renderToTarget: () => void })._renderToTarget = () => {};
+        scene.customRenderTargets.push(texture);
+        readyAfter(50);
+        const ordinary = vi.fn();
+
+        scene.executeWhenReady(vi.fn(), true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(20);
+        expect(state.effect).toBeDefined();
+        run(texture);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        removeEffect(state.effect);
+        scene.customRenderTargets.length = 0;
+        texture.dispose();
+        mesh.dispose();
     });
 
     it.each(["complete", "time out", "are dropped with the scene"])("lets the engine go of the recorded effects when the waits %s", (ending) => {
@@ -1600,10 +1717,20 @@ describe("Scene readiness polling", () => {
     it("registers nothing with an engine whose readiness does not leave effects out", () => {
         const registry = (engine as unknown as { _effectCollections: Set<Set<Effect>> })._effectCollections;
         const created = new Set<Effect>();
+        const state: { effect?: Effect } = {};
+        // NullEngine replaces areAllEffectsReady and does not say how to leave effects out: the check keeps all of them
+        const texture = new RenderTargetTexture("optOut", 8, scene);
+        texture._objectRenderer._checkReadiness = () => {
+            state.effect ??= requestEffect("probe", () => false);
+            return false;
+        };
 
-        engine._collectCreatedEffects(() => requestEffect("probe", () => false), created);
+        engine._collectCreatedEffects(() => texture.isReadyForRendering(), created);
 
+        expect(state.effect).toBeDefined();
         expect(created.size).toBe(0);
         expect(registry.size).toBe(0);
+        removeEffect(state.effect);
+        texture.dispose();
     });
 });

@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 import { type Bone, type Mesh, type MorphTargetData, type SceneContext, type Skeleton } from "@babylonjs/lite";
 import { act } from "react";

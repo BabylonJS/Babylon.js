@@ -3,8 +3,9 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { type Engine } from "core/Engines/engine";
 import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
-import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
+import { OpenPBRMaterial, type OpenPBRMaterialDefines } from "core/Materials/PBR/openpbrMaterial";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
+import { Texture } from "core/Materials/Textures/texture";
 import { Scene } from "core/scene";
 import { openpbrDirectLighting as openpbrDirectLightingGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLighting";
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
@@ -14,6 +15,28 @@ import { openpbrIblFunctions as openpbrIblFunctionsGLSL } from "core/Shaders/Sha
 import { openpbrIblFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrIblFunctions";
 import { openpbrDirectLightingInit as openpbrDirectLightingInitGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLightingInit";
 import { openpbrDirectLightingInitWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLightingInit";
+import { openpbrDirectLightingShadow as openpbrDirectLightingShadowGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLightingShadow";
+import { openpbrDirectLightingShadowWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLightingShadow";
+import { lightFragment as lightFragmentGLSL } from "core/Shaders/ShadersInclude/lightFragment";
+import { lightFragmentWGSL } from "core/ShadersWGSL/ShadersInclude/lightFragment";
+import { openpbrPixelShader as openpbrPixelShaderGLSL } from "core/Shaders/openpbr.fragment";
+import { openpbrPixelShaderWGSL } from "core/ShadersWGSL/openpbr.fragment";
+import { EffectFallbacks } from "core/Materials/effectFallbacks";
+import { PointLight } from "core/Lights/pointLight";
+import { SpotLight } from "core/Lights/spotLight";
+import { DirectionalLight } from "core/Lights/directionalLight";
+import { CascadedShadowGenerator } from "core/Lights/Shadows/cascadedShadowGenerator";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
+import { Vector3 } from "core/Maths/math.vector";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+// Load the shadow map shaders that ShadowGenerator imports on construction before the test environment is torn down.
+import "core/Shaders/shadowMap.fragment";
+import "core/Shaders/shadowMap.vertex";
+import "core/Shaders/depthBoxBlur.fragment";
+import "core/Shaders/ShadersInclude/shadowMapFragmentSoftTransparentShadow";
 
 describe("OpenPBRMaterial", () => {
     let engine: Engine;
@@ -28,6 +51,39 @@ describe("OpenPBRMaterial", () => {
             lockstepMaxSteps: 1,
         });
         scene = new Scene(engine);
+    });
+
+    it("reserves the fuzz BRDF and blue noise samplers when fuzz is enabled", () => {
+        const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+        try {
+            engine.getCaps().maxTexturesImageUnits = 4;
+            engine.getCaps().textureLOD = true;
+            const environment = new RenderTargetTexture("environment", 16, scene);
+            vi.spyOn(environment, "isReadyOrNotBlocking").mockReturnValue(true);
+            scene.environmentTexture = environment;
+            const material = new OpenPBRMaterial("fuzz budget", scene);
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = material;
+            const light = new SpotLight("IES spotlight", Vector3.Zero(), new Vector3(0, -1, 0), Math.PI / 4, 2, scene);
+            light.iesProfileTexture = new Texture(null, scene);
+            const subMesh = mesh.subMeshes[0];
+            material.isReadyForSubMesh(mesh, subMesh);
+            const defines = subMesh.materialDefines as OpenPBRMaterialDefines;
+            expect(defines.REFLECTION).toBe(true);
+            expect(defines.LIGHTCOUNT).toBe(1);
+
+            material.fuzzWeight = 1;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, subMesh);
+
+            expect(defines.ENVIRONMENTBRDF).toBe(true);
+            expect(defines.FUZZENVIRONMENTBRDF).toBe(true);
+            expect(defines.LIGHTCOUNT).toBe(0);
+        } finally {
+            textureReadiness.mockRestore();
+            scene.dispose();
+            engine.dispose();
+        }
     });
 
     describe("SSS texture readiness blocking", () => {
@@ -195,11 +251,154 @@ describe("OpenPBRMaterial", () => {
 
         it("uses the same precomputed conductor Fresnel input in GLSL and WGSL", () => {
             expect(openpbrDirectLightingGLSL.shader).toContain(
-                "slab_metal=computeSpecularLighting(preInfo{X},normalW,vec3(1.0),coloredFresnel,specular_roughness,lightColor{X}.rgb)"
+                "slab_metal=computeSpecularLighting(preInfo{X},normalW,vec3(1.0),coloredFresnel,specular_roughness,shadowedLightColor)"
             );
             expect(openpbrDirectLightingWGSL.shader).toContain(
-                "slab_metal=computeSpecularLighting(preInfo{X},normalW,vec3f(1.0f),coloredFresnel,specular_roughness,lightColor{X}.rgb)"
+                "slab_metal=computeSpecularLighting(preInfo{X},normalW,vec3f(1.0f),coloredFresnel,specular_roughness,shadowedLightColor)"
             );
+        });
+    });
+
+    describe("Shadows", () => {
+        it.each([
+            ["GLSL", openpbrPixelShaderGLSL.shader],
+            ["WGSL", openpbrPixelShaderWGSL.shader],
+        ])("evaluates each light's shadow between its setup and its lighting in %s", (_language, shader) => {
+            const init = shader.indexOf("#include<openpbrDirectLightingInit>[0..maxSimultaneousLights]");
+            const shadow = shader.indexOf("#include<openpbrDirectLightingShadow>[0..maxSimultaneousLights]");
+            const lighting = shader.indexOf("#include<openpbrDirectLighting>[0..maxSimultaneousLights]");
+            expect(init).toBeGreaterThan(-1);
+            expect(shadow).toBeGreaterThan(init);
+            expect(lighting).toBeGreaterThan(shadow);
+        });
+
+        it.each([
+            ["GLSL", lightFragmentGLSL.shader, openpbrDirectLightingShadowGLSL.shader],
+            ["WGSL", lightFragmentWGSL.shader, openpbrDirectLightingShadowWGSL.shader],
+        ])("evaluates shadows exactly as PBRMaterial does in %s", (_language, pbrLighting, openpbrShadow) => {
+            // PBRMaterial's per-light shadow block, with its shared `shadow` variable renamed to OpenPBR's per-light one.
+            const start = pbrLighting.indexOf("#ifdef SHADOW{X}");
+            const end = pbrLighting.indexOf("aggShadow+=shadow;") + "aggShadow+=shadow;".length;
+            expect(start).toBeGreaterThan(-1);
+            expect(end).toBeGreaterThan(start);
+            const pbrShadow = pbrLighting.slice(start, end).replace(/\bshadow\b/g, "shadow{X}");
+            expect(openpbrShadow).toContain(pbrShadow);
+        });
+
+        it.each([
+            [
+                "GLSL",
+                openpbrDirectLightingGLSL.shader,
+                "vec3 lightShadow=index{X}>=0 ? shadowDebug{X} : vec3(shadow{X});",
+                "vec3 lightShadow=vec3(shadow{X});",
+                "vec3 shadowedLightColor=lightColor{X}.rgb*lightShadow;vec3 shadowedLightSpecular=light{X}.vLightSpecular.rgb*lightShadow;",
+            ],
+            [
+                "WGSL",
+                openpbrDirectLightingWGSL.shader,
+                "let lightShadow: vec3f=select(vec3f(shadow{X}),shadowDebug{X},index{X}>=0);",
+                "let lightShadow: vec3f=vec3f(shadow{X});",
+                "let shadowedLightColor: vec3f=lightColor{X}.rgb*lightShadow;let shadowedLightSpecular: vec3f=light{X}.vLightSpecular.rgb*lightShadow;",
+            ],
+        ])("shadows each light's color before its lobes are evaluated in %s", (_language, shader, debugShadow, shadow, shadowedColors) => {
+            // Past the last cascade no debug color is written, so the neutral shadow is used. A shadow fallback removes
+            // SHADOW{X} and the cascade state with it, so the debug color is read only while the light has its shadow.
+            expect(shader).toContain(`#if defined(SHADOW{X}) && defined(SHADOWCSMDEBUG{X})\n${debugShadow}\n#else\n${shadow}\n#endif\n${shadowedColors}`);
+            // Every lobe takes the shadowed colors: the unshadowed ones appear only where the shadowed ones are made.
+            expect(shader.match(/lightColor\{X\}\.rgb/g)).toHaveLength(1);
+            expect(shader.match(/light\{X\}\.vLightSpecular\.rgb/g)).toHaveLength(1);
+            expect(shader.match(/shadowedLightColor/g)!.length).toBeGreaterThan(10);
+            // Light scattered in from the irradiance texture carries its own shadowing and is not shadowed again.
+            expect(shader).toMatch(
+                /iso_scattering(?:: vec3f)?=mix\(forward_scattered_light,scattered_light_from_irradiance_texture\*volumeParams\.multi_scatter_color,iso_scatter_density\)/
+            );
+            expect(shader).toContain("total_direct_diffuse+=slab_diffuse;");
+            expect(shader).toMatch(/material_surface_direct\+=layer\(material_coated_base,slab_fuzz,fuzzFresnel\*fuzz_weight,vec3f?\(1\.0f?\),fuzz_color\);/);
+        });
+
+        // The fallback ranks the material registers for a receiver lit by the given lights: a point light with or
+        // without a shadow, or a directional light with a cascaded shadow.
+        const fallbackRanksFor = (lights: (boolean | "cascaded")[], multiview = false) => {
+            const caster = CreateBox("caster", {}, scene);
+            const camera = new FreeCamera("camera", new Vector3(0, 5, -10), scene);
+            if (multiview) {
+                // Only the view count of the camera's output target decides MULTIVIEW.
+                camera.outputRenderTarget = { getViewCount: () => 2 } as unknown as RenderTargetTexture;
+            }
+            lights.forEach((shadow, index) => {
+                if (shadow === "cascaded") {
+                    // NullEngine reports no CSM support and cannot allocate the depth texture CSM asks for.
+                    engine._features.supportCSM = true;
+                    vi.spyOn(engine, "_createDepthStencilTexture").mockImplementation(() => new InternalTexture(engine, InternalTextureSource.DepthStencil));
+                    const light = new DirectionalLight("light" + index, new Vector3(0, -1, 0), scene);
+                    new CascadedShadowGenerator(64, light).addShadowCaster(caster);
+                    return;
+                }
+                const light = new PointLight("light" + index, new Vector3(index, 2, 0), scene);
+                if (shadow) {
+                    new ShadowGenerator(64, light).addShadowCaster(caster);
+                }
+            });
+
+            const material = new OpenPBRMaterial("mat", scene);
+            const mesh = CreateBox("receiver", {}, scene);
+            mesh.receiveShadows = true;
+            mesh.material = material;
+
+            const addFallback = vi.spyOn(EffectFallbacks.prototype, "addFallback");
+            material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            const calls = addFallback.mock.calls.slice();
+            addFallback.mockRestore();
+            return {
+                rankOf: (define: string) => calls.filter(([, name]) => name === define).map(([rank]) => rank),
+                ranks: calls.map(([rank]) => rank),
+                definesAt: (rank: number) => calls.filter(([fallbackRank]) => fallbackRank === rank).map(([, name]) => name),
+            };
+        };
+
+        it("falls back to dropping every shadow first, and keeps the lights", () => {
+            // Two shadowed lights around an unshadowed one.
+            const { rankOf, ranks, definesAt } = fallbackRanksFor([true, false, true]);
+
+            const [shadowRank] = rankOf("SHADOW0");
+            expect(shadowRank).toBeDefined();
+            // The first retry removes the shadows and nothing else.
+            expect(Math.min(...ranks)).toBe(shadowRank);
+            expect(definesAt(shadowRank).sort()).toEqual(["SHADOW0", "SHADOW2"]);
+            // The first light is never removed, and the others only after the shadows.
+            expect(rankOf("LIGHT0")).toEqual([]);
+            expect(rankOf("LIGHT1")[0]).toBeGreaterThan(shadowRank);
+            expect(rankOf("LIGHT2")[0]).toBeGreaterThan(rankOf("LIGHT1")[0]);
+        });
+
+        it("falls back to dropping a single light's shadow on its own", () => {
+            const { rankOf, ranks, definesAt } = fallbackRanksFor([true]);
+
+            const [shadowRank] = rankOf("SHADOW0");
+            expect(Math.min(...ranks)).toBe(shadowRank);
+            expect(definesAt(shadowRank)).toEqual(["SHADOW0"]);
+            // HandleFallbacksForShadows returns 0 with a single light: what follows it still comes after the shadow.
+            expect(rankOf("SPECULARTERM")[0]).toBeGreaterThan(shadowRank);
+            expect(rankOf("NORMAL")[0]).toBeGreaterThan(shadowRank);
+        });
+
+        it("falls back to dropping the shadows before multiview", () => {
+            const { rankOf, definesAt } = fallbackRanksFor([true], true);
+
+            const [shadowRank] = rankOf("SHADOW0");
+            expect(definesAt(shadowRank)).toEqual(["SHADOW0"]);
+            expect(rankOf("MULTIVIEW")[0]).toBeGreaterThan(shadowRank);
+        });
+
+        it("falls back to dropping a cascaded shadow with its cascades", () => {
+            // The vertex shader writes the cascades' varyings under SHADOWCSM alone, so it goes with SHADOW.
+            const { rankOf } = fallbackRanksFor([false, "cascaded"]);
+
+            const [shadowRank] = rankOf("SHADOW1");
+            expect(shadowRank).toBeDefined();
+            expect(rankOf("SHADOWCSM1")).toEqual([shadowRank]);
+            expect(rankOf("SHADOW0")).toEqual([]);
+            expect(rankOf("SHADOWCSM0")).toEqual([]);
         });
     });
 

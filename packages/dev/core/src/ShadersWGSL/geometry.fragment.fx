@@ -19,7 +19,7 @@ varying vCurrentPosition: vec4f;
 varying vPreviousPosition: vec4f;
 #endif
 
-#ifdef NEED_UV
+#if defined(ALPHATEST) && defined(NEED_UV)
 varying vUV: vec2f;
 #endif
 
@@ -62,12 +62,24 @@ uniform vTangentSpaceParams: vec2f;
     #if defined(ROUGHNESS) || defined(GLOSSINESS)
         uniform glossiness: f32;
     #endif
+    #ifdef MICROSURFACEAUTOMATIC
+        uniform autoMicroSurfaceColorFactor: vec3f;
+    #endif
+    #ifdef MICROSURFACEMAP
+        var microSurfaceSamplerSampler: sampler;
+        var microSurfaceSampler: texture_2d<f32>;
+        varying vMicroSurfaceUV: vec2f;
+        uniform microSurfaceLevel: f32;
+    #endif
 #endif
 
 #if defined(ALPHATEST) && defined(NEED_UV)
 var diffuseSamplerSampler: sampler;
 var diffuseSampler: texture_2d<f32>;
 uniform alphaCutOff: f32;
+#ifdef ALPHATESTFACTOR
+uniform alphaTestFactor: f32;
+#endif
 #endif
 
 #ifdef OBJECT_ID
@@ -124,7 +136,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     #include<clipPlaneFragment>
 
     #ifdef ALPHATEST
-        if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a < uniforms.alphaCutOff) {
+        #ifdef ALPHAFROMRED
+            var alphaTestValue: f32 = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).r;
+        #else
+            var alphaTestValue: f32 = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a;
+        #endif
+        #ifdef ALPHATESTFACTOR
+            alphaTestValue *= uniforms.alphaTestFactor;
+        #endif
+        if (alphaTestValue < uniforms.alphaCutOff) {
             discard;
         }
     #endif
@@ -228,7 +248,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
             #ifdef ALBEDOTEXTURE
                 color = textureSample(albedoSampler, albedoSamplerSampler, input.vAlbedoUV).rgb;
                 #ifdef GAMMAALBEDO
-                    color = toLinearSpaceVec4(color);
+                    color = toLinearSpaceVec3(color);
                 #endif
             #endif
             #ifdef ALBEDOCOLOR
@@ -244,13 +264,26 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                 #ifdef GAMMAREFLECTIVITYTEXTURE
                     reflectivity = vec4f(toLinearSpaceVec3(reflectivity.rgb), reflectivity.a);
                 #endif
+                // The glossiness sources of PBRMaterial's reflectivity texture, with the same precedence as the material: the
+                // texture's alpha, or else the luminance of its color and the micro-surface texture.
+                #ifdef REFLECTIVITY_ALPHA_UNUSED
+                    reflectivity = vec4f(reflectivity.rgb, 1.0);
+                #endif
+                #ifdef MICROSURFACEAUTOMATIC
+                    // As computeDefaultMicroSurface, from the reflectivity color the material derives from the texture.
+                    reflectivity = vec4f(reflectivity.rgb, sqrt(getLuminance(uniforms.autoMicroSurfaceColorFactor * reflectivity.rgb)) * 0.95);
+                #endif
+                #ifdef MICROSURFACEMAP
+                    reflectivity = vec4f(reflectivity.rgb, reflectivity.a * textureSample(microSurfaceSampler, microSurfaceSamplerSampler, input.vMicroSurfaceUV).r * uniforms.microSurfaceLevel);
+                #endif
             #else 
                 #ifdef REFLECTIVITYCOLOR
                     reflectivity = vec4f(toLinearSpaceVec3(uniforms.reflectivityColor.xyz), 1.0);
                 #endif
             #endif
-            #ifdef GLOSSINESSS
-                reflectivity = vec4f(reflectivity.rgb, reflectivity.a * glossiness); 
+            #ifdef GLOSSINESS
+                // As the materials clamp their micro-surface.
+                reflectivity = vec4f(reflectivity.rgb, clamp(reflectivity.a * uniforms.glossiness, 0.0, 1.0));
             #endif
         #endif
         fragData[REFLECTIVITY_INDEX] = reflectivity;

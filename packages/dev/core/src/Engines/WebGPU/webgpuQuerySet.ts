@@ -16,6 +16,7 @@ export class WebGPUQuerySet {
     private _querySet: GPUQuerySet;
     private _queryBuffer: GPUBuffer;
     private _dstBuffers: GPUBuffer[] = [];
+    private _disposed = false;
 
     public get querySet(): GPUQuerySet {
         return this._querySet;
@@ -95,11 +96,11 @@ export class WebGPUQuerySet {
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
 
             return arrayBuf;
         } catch (err) {
-            if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
+            if (this._readbackWasAborted(err, engineId)) {
                 // Engine disposed or context loss/restoration
                 return null;
             }
@@ -125,19 +126,19 @@ export class WebGPUQuerySet {
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
 
             return value;
         } catch (err) {
-            if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
-                // Engine disposed or context loss/restoration
-                return 0;
+            if (this._readbackWasAborted(err, engineId)) {
+                // Engine disposed or context loss/restoration: no sample, so that a cancelled readback is not recorded as a 0 ns duration
+                return null;
             }
             throw err;
         }
     }
 
-    public async readTwoValuesAndSubtract(firstQuery = 0, encoder?: GPUCommandEncoder): Promise<number | null> {
+    public async readTwoValuesAndSubtract(firstQuery = 0, encoder?: GPUCommandEncoder, onRawValues?: (first: bigint, second: bigint) => void): Promise<number | null> {
         const buffer = this._getBuffer(firstQuery, 2, encoder);
         if (buffer === null) {
             return null;
@@ -151,27 +152,58 @@ export class WebGPUQuerySet {
             }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
             const arrayBuf = new BigUint64Array(buffer.getMappedRange());
-            const value = Number(arrayBuf[1] - arrayBuf[0]);
+            const first = arrayBuf[0];
+            const second = arrayBuf[1];
+            const value = Number(second - first);
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
+
+            onRawValues?.(first, second);
 
             return value;
         } catch (err) {
-            if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
-                // Engine disposed or context loss/restoration
-                return 0;
+            if (this._readbackWasAborted(err, engineId)) {
+                // Engine disposed or context loss/restoration: no sample, so that a cancelled readback is not recorded as a 0 ns duration
+                return null;
             }
             throw err;
         }
     }
 
-    public dispose() {
+    // The device can be lost before the engine is restored with a new uniqueId: the pending mapAsync then rejects right away with an
+    // AbortError (the buffer was unmapped or destroyed before the mapping resolved), while the engine still has the old uniqueId
+    private _readbackWasAborted(err: unknown, engineId: number): boolean {
+        return this._engine.isDisposed || this._engine.uniqueId !== engineId || (err as { name?: unknown } | null)?.name === "AbortError";
+    }
+
+    // A buffer whose readback is done goes back to the pool. If the query set was disposed meanwhile, however it was, the buffer is
+    // destroyed: its copy was submitted and it is unmapped, so nothing uses it, and no frame may come to destroy it later.
+    private _recycleBuffer(buffer: GPUBuffer): void {
+        if (!this._disposed) {
+            this._dstBuffers[this._dstBuffers.length] = buffer;
+        } else {
+            buffer.destroy();
+        }
+    }
+
+    /**
+     * Destroys the query set and releases its buffers
+     * @param destroyBuffersNow destroys the buffers now rather than at the end of the next frame; only when no command that is not
+     * submitted yet uses them
+     */
+    public dispose(destroyBuffersNow = false) {
+        this._disposed = true;
         this._querySet.destroy();
-        this._bufferManager.releaseBuffer(this._queryBuffer);
-        for (let i = 0; i < this._dstBuffers.length; ++i) {
-            this._bufferManager.releaseBuffer(this._dstBuffers[i]);
+        const buffers = [this._queryBuffer, ...this._dstBuffers];
+        this._dstBuffers.length = 0;
+        for (const buffer of buffers) {
+            if (destroyBuffersNow) {
+                buffer.destroy();
+            } else {
+                this._bufferManager.releaseBuffer(buffer);
+            }
         }
     }
 }

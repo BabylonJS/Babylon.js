@@ -12,6 +12,7 @@ import { type AbstractMesh } from "../../Meshes/abstractMesh.pure";
 import { type SubMesh } from "../../Meshes/subMesh.pure";
 import { type InternalTexture } from "../../Materials/Textures/internalTexture";
 import { Texture } from "../../Materials/Textures/texture.pure";
+import { ThinTexture } from "./thinTexture";
 import { PostProcessManager } from "../../PostProcesses/postProcessManager";
 import { type PostProcess } from "../../PostProcesses/postProcess.pure";
 import { Constants } from "../../Engines/constants";
@@ -315,6 +316,22 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     }
 
     /**
+     * True while a render of this texture leaves the preparation of the post-processes of its camera to its prepass, which prepares them
+     * before the texture draws, once its prepass target is their input (see PrePassRenderer._beforeDraw)
+     * @internal
+     */
+    public _prePassPreparesFrame = false;
+
+    /**
+     * True during a render of this texture that its scheduler asked for (the scene, a camera, the frame graph), false during a render by
+     * hand (render() called by the app, from an observer say, even during the render of another texture)
+     * @internal
+     */
+    public get _isRenderScheduled(): boolean {
+        return this._objectRenderer._renderScheduled;
+    }
+
+    /**
      * An event triggered before the texture is bound to the output.
      */
     public onBeforeBindObservable = new Observable<RenderTargetTexture>();
@@ -409,6 +426,18 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     /** @internal */
     public _cleared = false;
     /**
+     * @internal
+     * When set to an integer in 0..5 on a cubemap RTT, `render()` renders only that single face per call
+     * (ignored while `engine.snapshotRendering` is active so snapshot bundles stay aligned across frames).
+     * On backends that support per-face cubemap mip generation (WebGPU), only that face's mip chain is updated;
+     * on whole-cubemap backends (WebGL), single-face mode treats updates as an ordered 0..5 sweep ending at
+     * face 5, and callers performing partial or out-of-order updates can call `_flushCubeMipMaps()` to rebuild
+     * the cubemap mipmaps once their batch finishes.
+     */
+    public _singleCubeFaceIndex = -1;
+    private _cubeMipMapsDirty = false;
+
+    /**
      * Skip the initial clear of the rtt at the beginning of the frame render loop
      */
     public skipInitialClear = false;
@@ -434,6 +463,27 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     private _currentUseCameraPostProcess: boolean;
     private _currentDumpForDebug: boolean;
     private _dontDisposeObjectRenderer = false;
+    private _eyeLayers: Nullable<{ renderTarget: RenderTargetWrapper; texture: ThinTexture }> = null;
+
+    // the eye layers are being rendered: their mipmaps are generated once, after the last eye
+    private _renderingEyeLayers = false;
+
+    /**
+     * @internal
+     * Set by the owner of a capture that materials sample in screen space for each eye (the opaque background of transmission), when
+     * nothing else uses the texture itself: when a camera renders both eyes at once (multiview), the texture then renders each eye's
+     * view in a layer of _eyeLayersTexture instead of rendering itself, which keeps the image it rendered last.
+     */
+    public _renderEyeLayersInMultiview = false;
+
+    /**
+     * @internal
+     * The views of the eyes of the multiview camera that rendered this texture last, one per layer, if it rendered them (see
+     * _renderEyeLayersInMultiview): null once it renders without them. Each eye's view is rendered with the matrices of that eye.
+     */
+    public get _eyeLayersTexture(): Nullable<ThinTexture> {
+        return this._eyeLayers?.texture ?? null;
+    }
 
     /**
      * Current render pass id of the render target texture. Note it can change over the rendering as there's a separate id for each face of a cube / each layer of an array layer!
@@ -671,6 +721,14 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                 }
             }
 
+            // The prepass does not render this draw after all (the stages above created its target and updated the prepass, and left that
+            // target disabled; or opted out since): prepared as without a prepass
+            if (this._prePassPreparesFrame && (!this._prePassEnabled || this.noPrePassRenderer)) {
+                this._prePassPreparesFrame = false;
+                scene.prePassRenderer?._unlinkCameraInput();
+                this._prepareFrame(scene, this._currentFaceIndex, this._currentLayer, true);
+            }
+
             // Clear
             if (this.onClearObservable.hasObservers()) {
                 this.onClearObservable.notifyObservers(engine);
@@ -715,9 +773,16 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             }
 
             if (this._postProcessManager) {
-                this._postProcessManager._finalizeFrame(false, this._renderTarget ?? undefined, this._currentFaceIndex, this._postProcesses, this.ignoreCameraViewport);
+                this._postProcessManager._finalizeFrame(
+                    false,
+                    this._renderTarget ?? undefined,
+                    this._currentFaceIndex,
+                    this._postProcesses,
+                    this.ignoreCameraViewport,
+                    this._currentLayer
+                );
             } else if (this._currentUseCameraPostProcess) {
-                this._scene!.postProcessManager._finalizeFrame(false, this._renderTarget ?? undefined, this._currentFaceIndex);
+                this._scene!.postProcessManager._finalizeFrame(false, this._renderTarget ?? undefined, this._currentFaceIndex, undefined, false, this._currentLayer);
             }
 
             if (!this._disableEngineStages) {
@@ -1028,6 +1093,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this._renderTarget?.dispose();
         this._renderTarget = null;
+        this._cubeMipMapsDirty = false;
+        this._disposeEyeLayers();
 
         const scene = this.getScene();
 
@@ -1077,23 +1144,47 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             import("../../Misc/dumpTools.pure").then((module) => (this._dumpTools = module));
         }
 
-        this._objectRenderer.prepareRenderList();
+        const scene = this.getScene()!;
+        const engine = scene.getEngine();
+
+        // The effects requested while the target prepares and checks its own content are requests of the target. The bind and unbind
+        // observers stay outside of that: an application can request effects of the ordinary scene from them.
+        engine._renderTargetWorkDepth++;
+        try {
+            this._objectRenderer.prepareRenderList();
+        } finally {
+            engine._renderTargetWorkDepth--;
+        }
 
         // no draw: the view histories must not advance
-        const scene = this.getScene()!;
         const viewHistoryIsReadOnly = scene._viewHistoryIsReadOnly;
         scene._viewHistoryIsReadOnly = true;
 
-        this.onBeforeBindObservable.notifyObservers(this);
+        this._notifyOutsideRenderTargetWork(engine, this.onBeforeBindObservable);
 
-        const isReady = this._runAsRenderTargetWork(scene.getEngine(), () => {
+        // the passes of the eyes are alike: the first one tells if they are ready
+        const eyes = this._getMultiviewEyes();
+        let isReady: boolean;
+        engine._renderTargetWorkDepth++;
+        try {
+            if (eyes) {
+                this._objectRenderer.activeCamera = eyes[0];
+            }
+
             this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
-            return this._objectRenderer._checkReadiness();
-        });
 
-        this.onAfterUnbindObservable.notifyObservers(this);
+            isReady = this._objectRenderer._checkReadiness();
+        } finally {
+            engine._renderTargetWorkDepth--;
+        }
+
+        this._notifyOutsideRenderTargetWork(engine, this.onAfterUnbindObservable);
 
         this._objectRenderer.finishRender();
+
+        if (eyes) {
+            this._objectRenderer.activeCamera = null;
+        }
 
         scene._viewHistoryIsReadOnly = viewHistoryIsReadOnly;
 
@@ -1117,11 +1208,38 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             engine._debugPushGroup(`Render to ${this.name}`);
         }
 
-        this._objectRenderer.prepareRenderList();
+        engine._renderTargetWorkDepth++;
+        try {
+            this._objectRenderer.prepareRenderList();
+        } finally {
+            engine._renderTargetWorkDepth--;
+        }
 
-        this.onBeforeBindObservable.notifyObservers(this);
+        this._notifyOutsideRenderTargetWork(engine, this.onBeforeBindObservable);
 
-        this._runAsRenderTargetWork(engine, () => {
+        const eyes = this._getMultiviewEyes();
+        if (eyes && this._canRenderEyeLayers(useCameraPostProcess)) {
+            engine._renderTargetWorkDepth++;
+            try {
+                this._renderEyeLayers(eyes, useCameraPostProcess, dumpForDebug);
+            } finally {
+                engine._renderTargetWorkDepth--;
+            }
+            this._notifyOutsideRenderTargetWork(engine, this.onAfterUnbindObservable);
+            if (engine._debugPopGroup) {
+                engine._debugPopGroup();
+            }
+            return;
+        }
+
+        engine._renderTargetWorkDepth++;
+        try {
+            // without eye layers, the texture holds the view of the left eye; the materials stop sampling layers rendered before
+            this._disposeEyeLayers();
+            if (eyes) {
+                this._objectRenderer.activeCamera = eyes[0];
+            }
+
             this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
 
             // a fresh render id before each pass: a submesh skips its draw when its render id is the scene's (so that a pass draws it
@@ -1133,34 +1251,146 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                     scene.resetCachedMaterial();
                 }
             } else if (this.isCube && !this.isMulti) {
-                for (let face = 0; face < 6; face++) {
+                const selectedFace = this._singleCubeFaceIndex;
+                const singleFaceMode = !engine.snapshotRendering && Number.isInteger(selectedFace) && selectedFace >= 0 && selectedFace < 6;
+                if (singleFaceMode) {
+                    const face = selectedFace === 0 ? 0 : selectedFace;
                     scene.incrementRenderId();
-                    this._renderToTarget(face, useCameraPostProcess, dumpForDebug);
+                    this._renderToTarget(face, useCameraPostProcess, dumpForDebug, 0, face, true);
                     scene.resetCachedMaterial();
+                } else {
+                    for (let face = 0; face < 6; face++) {
+                        scene.incrementRenderId();
+                        this._renderToTarget(face, useCameraPostProcess, dumpForDebug, 0, face, false);
+                        scene.resetCachedMaterial();
+                    }
                 }
             } else {
                 scene.incrementRenderId();
                 this._renderToTarget(0, useCameraPostProcess, dumpForDebug);
             }
-        });
+        } finally {
+            engine._renderTargetWorkDepth--;
+        }
 
-        this.onAfterUnbindObservable.notifyObservers(this);
+        this._notifyOutsideRenderTargetWork(engine, this.onAfterUnbindObservable);
 
         this._objectRenderer.finishRender();
+
+        if (eyes) {
+            this._objectRenderer.activeCamera = null;
+        }
 
         if (engine._debugPopGroup) {
             engine._debugPopGroup();
         }
     }
 
-    // Marks the effects requested by the action as requests of this render target. The bind and unbind observers stay outside,
-    // since an application can request effects of the ordinary scene from them.
-    private _runAsRenderTargetWork<T>(engine: AbstractEngine, action: () => T): T {
-        engine._renderTargetWorkDepth++;
+    // The observers of a target run application code: an effect that they request belongs to the ordinary scene, also when this
+    // target is itself drawn from the work of another one.
+    private _notifyOutsideRenderTargetWork(engine: AbstractEngine, observable: Observable<RenderTargetTexture>): void {
+        const depth = engine._renderTargetWorkDepth;
+        engine._renderTargetWorkDepth = 0;
         try {
-            return action();
+            observable.notifyObservers(this);
         } finally {
-            engine._renderTargetWorkDepth--;
+            engine._renderTargetWorkDepth = depth;
+        }
+    }
+
+    /**
+     * Gets the eyes of the scene's camera when it renders both eyes at once (multiview) and this texture renders its view (it has no
+     * camera of its own). This texture is not a multiview target: it renders the view of each eye, or of the left eye, separately.
+     * @returns the cameras of the eyes, or null
+     */
+    private _getMultiviewEyes(): Nullable<Camera[]> {
+        const camera = this.getScene()?.activeCamera;
+        if (this.activeCamera || !camera || this.getViewCount() > 1) {
+            return null;
+        }
+        const output = camera.outputRenderTarget;
+        return output && output.getViewCount() > 1 && camera._rigCameras.length > 1 ? camera._rigCameras : null;
+    }
+
+    // The post processes of a texture or of a camera render to the texture itself: they have no eye layers
+    private _canRenderEyeLayers(useCameraPostProcess: boolean): boolean {
+        return this._renderEyeLayersInMultiview && !this.isCube && !this.is2DArray && !this.is3D && !this.isMulti && !this._postProcessManager && !useCameraPostProcess;
+    }
+
+    private _renderEyeLayers(eyes: Camera[], useCameraPostProcess: boolean, dumpForDebug: boolean): void {
+        const scene = this.getScene()!;
+        const eyeLayers = this._getEyeLayersRenderTarget(eyes.length);
+        const renderTarget = this._renderTarget;
+        this._renderingEyeLayers = true;
+        try {
+            for (let eye = 0; eye < eyes.length; eye++) {
+                this._objectRenderer.activeCamera = eyes[eye];
+                this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
+                scene.incrementRenderId();
+                this._renderTarget = eyeLayers;
+                // each eye is a layer of the same pass
+                this._renderToTarget(0, useCameraPostProcess, dumpForDebug, eye, 0);
+                this._renderTarget = renderTarget;
+                scene.resetCachedMaterial();
+                this._objectRenderer.finishRender();
+            }
+        } finally {
+            this._renderTarget = renderTarget;
+            this._objectRenderer.activeCamera = null;
+            this._renderingEyeLayers = false;
+        }
+
+        // once for all the layers
+        if (eyeLayers.texture?.generateMipMaps) {
+            scene.getEngine().generateMipmaps(eyeLayers.texture);
+        }
+    }
+
+    private _getEyeLayersRenderTarget(layers: number): RenderTargetWrapper {
+        const width = this.getRenderWidth();
+        const height = this.getRenderHeight();
+        // the samples of the texture, which can change after it is created
+        const samples = this.samples;
+        const current = this._eyeLayers?.renderTarget;
+        if (current && (current.width !== width || current.height !== height || current.layers !== layers)) {
+            this._disposeEyeLayers();
+        }
+        if (!this._eyeLayers) {
+            // a texture array of its own, never an attachment supplied for the texture
+            const { colorAttachment: _colorAttachment, noColorAttachment: _noColorAttachment, ...options } = this._renderTargetOptions;
+            const renderTarget = this.getScene()!
+                .getEngine()
+                .createRenderTargetTexture({ width, height, layers }, { ...options, samples, label: `${this.name} (eyes)` });
+            const texture = new ThinTexture(renderTarget.texture);
+            texture.wrapU = Constants.TEXTURE_CLAMP_ADDRESSMODE;
+            texture.wrapV = Constants.TEXTURE_CLAMP_ADDRESSMODE;
+            this._eyeLayers = { renderTarget, texture };
+            this._markMaterialsDirty();
+        } else if (this._eyeLayers.renderTarget.samples !== samples) {
+            this._eyeLayers.renderTarget.setSamples(samples);
+        }
+        return this._eyeLayers.renderTarget;
+    }
+
+    private _disposeEyeLayers(): void {
+        if (!this._eyeLayers) {
+            return;
+        }
+        this._eyeLayers.renderTarget.dispose();
+        this._eyeLayers = null;
+        this._markMaterialsDirty();
+    }
+
+    // The materials sampling this texture compile and bind another sampler when the eye layers appear or go, frozen or not
+    private _markMaterialsDirty(): void {
+        const materials = this.getScene()?.materials;
+        if (!materials) {
+            return;
+        }
+        for (const material of materials) {
+            if (material.hasTexture(this)) {
+                material.markDirty(true);
+            }
         }
     }
 
@@ -1177,8 +1407,9 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      * @internal
      * @param faceIndex face index to bind to if this is a cubetexture
      * @param layer defines the index of the texture to bind in the array
+     * @param forceFullscreenViewport overrides the target's viewport policy for an explicit bind
      */
-    public _bindFrameBuffer(faceIndex: number = 0, layer = 0) {
+    public _bindFrameBuffer(faceIndex: number = 0, layer = 0, forceFullscreenViewport = this.ignoreCameraViewport) {
         const scene = this.getScene();
         if (!scene) {
             return;
@@ -1186,7 +1417,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         const engine = scene.getEngine();
         if (this._renderTarget) {
-            engine.bindFramebuffer(this._renderTarget, this.isCube ? faceIndex : undefined, undefined, undefined, this.ignoreCameraViewport, 0, layer);
+            engine.bindFramebuffer(this._renderTarget, this.isCube ? faceIndex : undefined, undefined, undefined, forceFullscreenViewport, 0, layer);
         }
     }
 
@@ -1194,7 +1425,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         if (!this._renderTarget) {
             return;
         }
-        engine.unBindFramebuffer(this._renderTarget, this.isCube, () => {
+        engine.unBindFramebuffer(this._renderTarget, this.isCube || this._renderingEyeLayers, () => {
             this.onAfterRenderObservable.notifyObservers(faceIndex);
         });
     }
@@ -1214,7 +1445,28 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         }
     }
 
-    private _renderToTarget(faceIndex: number, useCameraPostProcess: boolean, dumpForDebug: boolean, layer = 0): void {
+    /**
+     * Flushes deferred cubemap mipmap regeneration after partial or non-ordered single-face updates
+     * on backends without per-face cubemap mipmap generation (e.g. WebGL). No-op when mipmaps are
+     * already up to date (such as on WebGPU after per-face mipgen or after face 5 on WebGL), unless
+     * `force` is true.
+     * @internal
+     * @param force When true, regenerates cubemap mipmaps even if no deferred single-face updates are pending
+     */
+    public _flushCubeMipMaps(force = false): void {
+        if (!force && !this._cubeMipMapsDirty) {
+            return;
+        }
+        const scene = this.getScene();
+        if (!scene || !this.isCube || !this._texture || !this._texture.generateMipMaps) {
+            this._cubeMipMapsDirty = false;
+            return;
+        }
+        scene.getEngine().generateMipMapsForCubemap(this._texture, true);
+        this._cubeMipMapsDirty = false;
+    }
+
+    private _renderToTarget(faceIndex: number, useCameraPostProcess: boolean, dumpForDebug: boolean, layer = 0, passIndex = faceIndex + layer, singleCubeFace = false): void {
         const scene = this.getScene();
 
         if (!scene) {
@@ -1228,14 +1480,42 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         this._currentUseCameraPostProcess = useCameraPostProcess;
         this._currentDumpForDebug = dumpForDebug;
 
-        this._prepareFrame(scene, faceIndex, layer, useCameraPostProcess);
+        // With a prepass that renders this draw, the prepass renderer prepares the post-processes of the camera before the texture draws, with
+        // its prepass target as their input: preparing them here too would activate them twice per render, the first time with whatever input
+        // they last had. Whether the prepass renders it is known once the clear stage has created its target and updated the prepass (in the
+        // first render of the scene, its targets start disabled): until then, the preparation is left to it; the clear stage prepares the
+        // texture as without a prepass if it does not. The fast path of snapshot rendering runs none of these stages: prepared here.
+        const prePass = scene.prePassRenderer;
+        const fastPath = engine.snapshotRendering && engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
+        this._prePassPreparesFrame = !!prePass && !!this.useCameraPostProcesses && !this._postProcessManager && !this._disableEngineStages && !this.noPrePassRenderer && !fastPath;
+        if (!this._prePassPreparesFrame) {
+            // (drawn without its prepass, into the input of the first post-process of the camera: its own, not a prepass target linked to it)
+            if (useCameraPostProcess && !this._postProcessManager && !fastPath) {
+                prePass?._unlinkCameraInput();
+            }
+            this._prepareFrame(scene, faceIndex, layer, useCameraPostProcess);
+        }
 
-        this._objectRenderer.render(faceIndex + layer, true); // only faceIndex or layer (if any) will be different from 0 (we don't support array of cubes), so it's safe to add them to get the pass index
+        this._objectRenderer.render(passIndex, true); // only faceIndex or layer (if any) will be different from 0 (we don't support array of cubes), so it's safe to add them to get the pass index
 
         this._unbindFrameBuffer(engine, faceIndex);
 
-        if (this._texture && this.isCube && faceIndex === 5) {
-            engine.generateMipMapsForCubemap(this._texture, true);
+        if (this._texture && this.isCube) {
+            if (singleCubeFace) {
+                if (this._texture.generateMipMaps) {
+                    if (engine._generateCubeFaceMipmaps(this._texture, faceIndex)) {
+                        this._cubeMipMapsDirty = false;
+                    } else if (faceIndex === 5) {
+                        engine.generateMipMapsForCubemap(this._texture, true);
+                        this._cubeMipMapsDirty = false;
+                    } else {
+                        this._cubeMipMapsDirty = true;
+                    }
+                }
+            } else if (faceIndex === 5) {
+                engine.generateMipMapsForCubemap(this._texture, true);
+                this._cubeMipMapsDirty = false;
+            }
         }
     }
 
@@ -1345,6 +1625,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      * Dispose the texture and release its associated resources.
      */
     public override dispose(): void {
+        this._cubeMipMapsDirty = false;
         this.onResizeObservable.clear();
         this.onClearObservable.clear();
         this.onAfterUnbindObservable.clear();
@@ -1398,6 +1679,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         this._renderTarget?.dispose();
         this._renderTarget = null;
         this._texture = null;
+        this._disposeEyeLayers();
 
         super.dispose();
     }
@@ -1405,6 +1687,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     /** @internal */
     public override _rebuild(): void {
         this._objectRenderer._rebuild();
+        // created again by the next multiview render
+        this._disposeEyeLayers();
 
         if (this._postProcessManager) {
             this._postProcessManager._rebuild();

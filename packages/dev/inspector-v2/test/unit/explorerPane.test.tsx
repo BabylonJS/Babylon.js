@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+// @vitest-environment happy-dom
 
 import { act, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";

@@ -2,7 +2,7 @@
 import { type DataBuffer } from "../../Buffers/dataBuffer";
 import { WebGPUDataBuffer } from "../../Meshes/WebGPU/webgpuDataBuffer";
 import { FromHalfFloat } from "../../Misc/textureTools";
-import { type Nullable } from "../../types";
+import { type Nullable, type TypedArray } from "../../types";
 import { allocateAndCopyTypedBuffer } from "../abstractEngine.functions";
 import { Constants } from "../constants";
 import { type WebGPUEngine } from "../webgpuEngine";
@@ -11,6 +11,8 @@ import * as WebGPUConstants from "./webgpuConstants";
 
 // Float16Array (ES2025) where the browser has it: it is not in the TypeScript libraries the engine builds with
 type Float16ArrayConstructor = new (buffer: ArrayBufferLike, byteOffset?: number, length?: number) => ArrayLike<number>;
+
+type NumericTypedArray = Exclude<TypedArray, BigInt64Array | BigUint64Array>;
 
 /** @internal */
 export class WebGPUBufferManager {
@@ -114,29 +116,27 @@ export class WebGPUBufferManager {
         this.setRawData(buffer, dstByteOffset, src, srcByteOffset, byteLength);
     }
 
-    private _getHalfFloatAsFloatRGBAArrayBuffer(dataLength: number, arrayBuffer: ArrayBuffer, destArray?: Float32Array): Float32Array {
-        if (!destArray) {
-            destArray = new Float32Array(dataLength);
-        } else {
-            dataLength = Math.min(dataLength, destArray.length);
-        }
+    private _copyHalfFloats(mapped: ArrayBuffer, rowSize: number, stride: number, packedSize: number, destination: NumericTypedArray): ArrayBufferView {
+        const count = Math.min(packedSize / 2, destination.length);
         // eslint-disable-next-line @typescript-eslint/naming-convention -- the name of the global
         const float16Array = (globalThis as { Float16Array?: Float16ArrayConstructor }).Float16Array;
-        if (float16Array) {
-            // the browser converts the values: the same as FromHalfFloat, except that a NaN may keep its sign and payload
-            destArray.set(new float16Array(arrayBuffer, 0, dataLength));
-            return destArray;
+        const writeRow = float16Array
+            ? (sourceOffset: number, destOffset: number, length: number) => destination.set(new float16Array(mapped, sourceOffset, length), destOffset)
+            : (sourceOffset: number, destOffset: number, length: number) => {
+                  const bits = new Uint16Array(mapped, sourceOffset, length);
+                  for (let i = 0; i < length; ++i) {
+                      destination[destOffset + i] = FromHalfFloat(bits[i]);
+                  }
+              };
+        const rowLength = rowSize / 2;
+        for (let written = 0, sourceOffset = 0; written < count; written += rowLength, sourceOffset += stride) {
+            writeRow(sourceOffset, written, Math.min(rowLength, count - written));
         }
-        const srcData = new Uint16Array(arrayBuffer);
-        while (dataLength--) {
-            destArray[dataLength] = FromHalfFloat(srcData[dataLength]);
-        }
-
-        return destArray;
+        return count === destination.length ? destination : destination.subarray(0, count);
     }
 
-    // eslint-disable-next-line @typescript-eslint/naming-convention, @typescript-eslint/promise-function-async
-    public readDataFromBuffer(
+    // eslint-disable-next-line @typescript-eslint/naming-convention -- keep the existing method name
+    public async readDataFromBuffer(
         gpuBuffer: GPUBuffer,
         size: number,
         width: number,
@@ -149,92 +149,48 @@ export class WebGPUBufferManager {
         destroyBuffer = true,
         noDataConversion = false
     ): Promise<ArrayBufferView> {
-        const floatFormat = type === Constants.TEXTURETYPE_FLOAT ? 2 : type === Constants.TEXTURETYPE_HALF_FLOAT ? 1 : 0;
         const engineId = this._engine.uniqueId;
-        return new Promise((resolve, reject) => {
-            // eslint-disable-next-line github/no-then
-            gpuBuffer.mapAsync(WebGPUConstants.MapMode.Read, offset, size).then(
-                () => {
-                    const copyArrayBuffer = gpuBuffer.getMappedRange(offset, size);
-                    let data: Nullable<ArrayBufferView> | Uint8Array | Float32Array = buffer;
-                    if (noDataConversion) {
-                        if (data === null) {
-                            data = allocateAndCopyTypedBuffer(type, size, true, copyArrayBuffer);
-                        } else {
-                            data = allocateAndCopyTypedBuffer(type, data.buffer, undefined, copyArrayBuffer);
-                        }
-                    } else {
-                        if (data === null) {
-                            switch (floatFormat) {
-                                case 0: // byte format
-                                    data = new Uint8Array(size);
-                                    (data as Uint8Array).set(new Uint8Array(copyArrayBuffer));
-                                    break;
-                                case 1: // half float
-                                    // TODO WEBGPU use computer shaders (or render pass) to make the conversion?
-                                    data = this._getHalfFloatAsFloatRGBAArrayBuffer(size / 2, copyArrayBuffer);
-                                    break;
-                                case 2: // float
-                                    data = new Float32Array(size / 4);
-                                    (data as Float32Array).set(new Float32Array(copyArrayBuffer));
-                                    break;
-                            }
-                        } else {
-                            switch (floatFormat) {
-                                case 0: // byte format
-                                    data = new Uint8Array(data.buffer);
-                                    (data as Uint8Array).set(new Uint8Array(copyArrayBuffer, 0, Math.min(data.byteLength, size)));
-                                    break;
-                                case 1: // half float
-                                    // TODO WEBGPU use computer shaders (or render pass) to make the conversion?
-                                    data = this._getHalfFloatAsFloatRGBAArrayBuffer(size / 2, copyArrayBuffer, buffer as Float32Array);
-                                    break;
-                                case 2: // float
-                                    data = new Float32Array(data.buffer);
-                                    (data as Float32Array).set(new Float32Array(copyArrayBuffer, 0, data.byteLength / 4));
-                                    break;
-                            }
-                        }
-                    }
-                    if (bytesPerRow !== bytesPerRowAligned) {
-                        // TODO WEBGPU use computer shaders (or render pass) to build the final buffer data?
-                        if (floatFormat === 1 && !noDataConversion) {
-                            // half float have been converted to float above
-                            bytesPerRow *= 2;
-                            bytesPerRowAligned *= 2;
-                        }
-                        const data2 = new Uint8Array(data.buffer);
-                        let offset = bytesPerRow,
-                            offset2: number;
-                        for (let y = 1; y < height; ++y) {
-                            offset2 = y * bytesPerRowAligned;
-                            for (let x = 0; x < bytesPerRow; ++x) {
-                                data2[offset++] = data2[offset2++];
-                            }
-                        }
-                        if (floatFormat !== 0 && !noDataConversion) {
-                            data = new Float32Array(data2.buffer, 0, offset / 4);
-                        } else {
-                            data = new Uint8Array(data2.buffer, 0, offset);
-                        }
-                    }
-                    gpuBuffer.unmap();
-                    if (destroyBuffer) {
-                        this.releaseBuffer(gpuBuffer);
-                    }
-                    resolve(data);
-                },
-                (reason) => {
-                    if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
-                        // The engine was disposed while waiting for the promise, or a context loss/restoration has occurred: don't reject
-                        resolve(new Uint8Array());
-                    } else {
-                        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-                        reject(reason);
-                    }
-                }
-            );
-        });
+        try {
+            await gpuBuffer.mapAsync(WebGPUConstants.MapMode.Read, offset, size);
+        } catch (reason) {
+            if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
+                return new Uint8Array();
+            }
+            throw reason;
+        }
+
+        try {
+            const mapped = gpuBuffer.getMappedRange(offset, size);
+            const packedSize = height * bytesPerRow;
+            const convertHalfFloats = !noDataConversion && type === Constants.TEXTURETYPE_HALF_FLOAT;
+            const convertedType = convertHalfFloats || type === Constants.TEXTURETYPE_FLOAT ? Constants.TEXTURETYPE_FLOAT : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+            const destination = buffer ?? allocateAndCopyTypedBuffer(noDataConversion ? type : convertedType, convertHalfFloats ? packedSize * 2 : packedSize, true);
+            // Copy contiguous pixels together. For padded rows, skip the staging padding before writing into the caller's view.
+            const rowSize = bytesPerRow === bytesPerRowAligned ? packedSize : bytesPerRow;
+            if (convertHalfFloats) {
+                return this._copyHalfFloats(mapped, rowSize, bytesPerRowAligned, packedSize, destination as NumericTypedArray);
+            }
+
+            const source = new Uint8Array(mapped);
+            const target = new Uint8Array(destination.buffer, destination.byteOffset, destination.byteLength);
+            const copySize = Math.min(packedSize, destination.byteLength);
+            for (let written = 0, sourceOffset = 0; written < copySize; written += rowSize, sourceOffset += bytesPerRowAligned) {
+                target.set(source.subarray(sourceOffset, sourceOffset + Math.min(rowSize, copySize - written)), written);
+            }
+            if (copySize === destination.byteLength) {
+                return destination;
+            }
+            const typed = destination as TypedArray;
+            if (typed.BYTES_PER_ELEMENT && copySize % typed.BYTES_PER_ELEMENT === 0) {
+                return typed.subarray(0, copySize / typed.BYTES_PER_ELEMENT);
+            }
+            return target.subarray(0, copySize);
+        } finally {
+            gpuBuffer.unmap();
+            if (destroyBuffer) {
+                this.releaseBuffer(gpuBuffer);
+            }
+        }
     }
 
     public releaseBuffer(buffer: DataBuffer | GPUBuffer): boolean {

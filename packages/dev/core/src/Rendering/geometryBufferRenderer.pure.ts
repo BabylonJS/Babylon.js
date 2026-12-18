@@ -7,15 +7,19 @@ import { Constants } from "../Engines/constants";
 import { type SmartArray } from "../Misc/smartArray";
 import { Texture } from "../Materials/Textures/texture.pure";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
+import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { MultiRenderTarget } from "../Materials/Textures/multiRenderTarget.pure";
 import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type Scene } from "../scene.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
+import { type Mesh } from "../Meshes/mesh.pure";
 import { Color4 } from "../Maths/math.color.pure";
 import { _WarnImport } from "../Misc/devTools";
 import { type Observer } from "../Misc/observable.pure";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { type ThinEngine } from "../Engines/thinEngine.pure";
+import { type WebGPUEngine } from "../Engines/webgpuEngine.pure";
+import { _GetVertexBufferCount } from "../Engines/WebGPU/webgpuVertexBufferLayout.functions";
 import { type Nullable } from "../types";
 import { Material } from "../Materials/material.pure";
 import { MaterialFlags } from "../Materials/materialFlags";
@@ -40,6 +44,8 @@ import {
     type GeometryRenderingMeshBlendTagProvider,
     type GeometryRenderingObjectIdProvider,
 } from "../Materials/materialHelper.geometryrendering";
+
+const TempDimensions = { width: 0, height: 0 };
 
 /** @internal */
 interface ISavedTransformationMatrix {
@@ -66,8 +72,10 @@ export const Samplers = [
     "metallicSampler",
     "roughnessSampler",
     "albedoSampler",
+    "microSurfaceSampler",
     "morphTargets",
     "boneSampler",
+    "bakedVertexAnimationTexture",
     "transmissionWeightSampler",
     "subsurfaceWeightSampler",
     "iblShadowSampler",
@@ -80,6 +88,7 @@ export const Uniforms = [
     "viewProjection",
     "diffuseMatrix",
     "alphaCutOff",
+    "alphaTestFactor",
     "view",
     "previousWorld",
     "previousViewProjection",
@@ -89,6 +98,7 @@ export const Uniforms = [
     "metallicMatrix",
     "roughnessMatrix",
     "albedoMatrix",
+    "microSurfaceMatrix",
     "transmissionWeightMatrix",
     "subsurfaceWeightMatrix",
     "reflectivityColor",
@@ -102,6 +112,8 @@ export const Uniforms = [
     "shadowTextureSize",
     "metallic",
     "glossiness",
+    "autoMicroSurfaceColorFactor",
+    "microSurfaceLevel",
     "vTangentSpaceParams",
     "vBumpInfos",
     "morphTargetInfluences",
@@ -109,6 +121,9 @@ export const Uniforms = [
     "morphTargetTextureInfo",
     "morphTargetTextureIndices",
     "boneTextureInfo",
+    "bakedVertexAnimationSettings",
+    "bakedVertexAnimationTextureSizeInverted",
+    "bakedVertexAnimationTime",
     "objectId",
     "meshBlendTag",
 ];
@@ -273,6 +288,9 @@ export class GeometryBufferRenderer {
     private _irradianceIndex: number = -1;
     private _objectIdIndex: number = -1;
     private _meshBlendTagIndex: number = -1;
+    // Number of color attachments in the layout above. The texture list of the render target cannot give it: it also holds the depth texture
+    // where the engine creates one, and MultiRenderTarget.count follows that list once setInternalTexture has been called.
+    private _colorAttachmentCount: number = 0;
 
     private _linkedWithPrePass: boolean = false;
     private _prePassRenderer: PrePassRenderer;
@@ -793,6 +811,45 @@ export class GeometryBufferRenderer {
     }
 
     /**
+     * Tells which of the glossiness sources of a PBRMaterial's reflectivity texture, other than its alpha, the G buffer reproduces:
+     * those the material uses while specular textures are enabled, as far as the geometry pass can sample them where the material
+     * does. It doesn't displace texture coordinates as the material's parallax does, nor break their repetition as its texture
+     * repetition modes do, so it keeps the micro-surface alone under either, and it leaves out a source whose UV set the mesh
+     * doesn't have.
+     * @param material the PBRMaterial, with a reflectivity texture
+     * @param mesh the mesh rendered
+     * @returns whether it reproduces the automatic micro-surface, and the micro-surface texture
+     */
+    private _getMicroSurfaceSources(material: any, mesh: AbstractMesh): { automatic: boolean; map: boolean } {
+        const scene = this._scene;
+        const engine = scene.getEngine();
+        if (material.useMicroSurfaceFromReflectivityMapAlpha || !scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
+            return NoMicroSurfaceSources;
+        }
+        // The conditions of PBRMaterial's PARALLAX define, with a scale that displaces the coordinates
+        const parallax =
+            material.useParallax &&
+            material.parallaxScaleBias !== 0 &&
+            !!material.bumpTexture &&
+            MaterialFlags.BumpTextureEnabled &&
+            !material.disableBumpMap &&
+            !!material.albedoTexture &&
+            MaterialFlags.DiffuseTextureEnabled &&
+            engine.getCaps().standardDerivatives;
+        // The conditions of PBRMaterial's TEXTURE_REPETITION_MODE define, under which it samples both textures with TEXRD
+        const textureRepetition = material.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
+        if (parallax || textureRepetition) {
+            return NoMicroSurfaceSources;
+        }
+        // The automatic micro-surface derives from the reflectivity texture's color as the geometry pass samples it, with the first
+        // two UV sets only, as all the textures it writes. The micro-surface texture, which only the glossiness reads, brings any of
+        // the material's UV sets.
+        const automatic = material.useAutoMicroSurfaceFromReflectivityMap && HasUVSet(material.reflectivityTexture, mesh, 2);
+        const map = HasUVSet(material.microSurfaceTexture, mesh, UVKinds.length);
+        return MicroSurfaceSources[(automatic ? 1 : 0) + (map ? 2 : 0)];
+    }
+
+    /**
      * Checks whether everything is ready to render a submesh to the G buffer.
      * @param subMesh the submesh to check readiness for
      * @param useInstances is the mesh drawn using instance or not
@@ -820,6 +877,7 @@ export class GeometryBufferRenderer {
         const defines = [];
         const attribs = [VertexBuffer.PositionKind];
         const mesh = subMesh.getMesh();
+        const useBakedVertexAnimation = mesh.bakedVertexAnimationManager?.isEnabled;
         const hasNormals = mesh.isVerticesDataPresent(VertexBuffer.NormalKind);
 
         if (hasNormals) {
@@ -830,13 +888,27 @@ export class GeometryBufferRenderer {
         let uv1 = false;
         let uv2 = false;
         const color = false;
+        let microSurfaceMap: Nullable<BaseTexture> = null;
+        // Where the UV set the micro-surface texture brings, if it brings one, goes in attribs
+        let microSurfaceUVIndex = -1;
 
         if (material) {
             let needUv = false;
             // Alpha test
-            if (material.needAlphaTestingForMesh(mesh) && material.getAlphaTestTexture()) {
+            const needAlphaTest = material.needAlphaTestingForMesh(mesh);
+            const redChannelAlphaTexture = needAlphaTest ? material._getRedChannelAlphaTestTexture() : null;
+            const alphaTexture = needAlphaTest ? (redChannelAlphaTexture ?? material.getAlphaTestTexture()) : null;
+            if (alphaTexture) {
                 defines.push("#define ALPHATEST");
-                defines.push(`#define ALPHATEST_UV${material.getAlphaTestTexture().coordinatesIndex + 1}`);
+                // Only the first two UV sets are available: a texture on a later set is sampled, untransformed, with the second
+                // set if the mesh has one, or else the first, as for every material.
+                defines.push(`#define ALPHATEST_UV${alphaTexture.coordinatesIndex + 1}`);
+                if (redChannelAlphaTexture) {
+                    defines.push("#define ALPHAFROMRED");
+                }
+                if (material._alphaTestsAllPassesAlike()) {
+                    defines.push("#define ALPHATESTFACTOR");
+                }
                 needUv = true;
             }
 
@@ -890,6 +962,10 @@ export class GeometryBufferRenderer {
                     if (material.specularGlossinessTexture) {
                         defines.push("#define SPECULARGLOSSINESSTEXTURE");
                         defines.push(`#define REFLECTIVITY_UV${material.specularGlossinessTexture.coordinatesIndex + 1}`);
+                        // As the material, which ignores the texture's glossiness while specular textures are disabled
+                        if (!this._scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
+                            defines.push("#define REFLECTIVITY_ALPHA_UNUSED");
+                        }
                         needUv = true;
                         if (material.specularGlossinessTexture.gammaSpace) {
                             defines.push("#define GAMMAREFLECTIVITYTEXTURE");
@@ -945,6 +1021,19 @@ export class GeometryBufferRenderer {
                             defines.push(`#define REFLECTIVITY_UV${material.reflectivityTexture.coordinatesIndex + 1}`);
                             if (material.reflectivityTexture.gammaSpace) {
                                 defines.push("#define GAMMAREFLECTIVITYTEXTURE");
+                            }
+                            // As the material, which reads its glossiness from the texture's alpha, or else derives it from the
+                            // texture's color and from its micro-surface texture, while specular textures are enabled
+                            if (!material.useMicroSurfaceFromReflectivityMapAlpha || !this._scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
+                                defines.push("#define REFLECTIVITY_ALPHA_UNUSED");
+                            }
+                            const microSurfaceSources = this._getMicroSurfaceSources(material, mesh);
+                            if (microSurfaceSources.automatic) {
+                                defines.push("#define MICROSURFACEAUTOMATIC");
+                            }
+                            if (microSurfaceSources.map) {
+                                // Kept once all the attributes are known, if the engine can draw with them
+                                microSurfaceMap = material.microSurfaceTexture;
                             }
                             needUv = true;
                         } else if (material.reflectivityColor) {
@@ -1034,6 +1123,12 @@ export class GeometryBufferRenderer {
                     defines.push("#define UV2");
                     uv2 = true;
                 }
+                // The micro-surface texture brings its UV set when it is a later one, which only it reads. It goes preferably
+                // next to the other UV sets, so that WebGPU reads it with them when the mesh interleaves them in one buffer, once the
+                // other attributes are known.
+                if (microSurfaceMap && microSurfaceMap.coordinatesIndex > 1) {
+                    microSurfaceUVIndex = attribs.length;
+                }
             }
         }
 
@@ -1053,20 +1148,20 @@ export class GeometryBufferRenderer {
             defines.push("#define POSITION_INDEX " + this._positionIndex);
         }
 
+        // VAT has no previous bone matrices; keep the rigid-body velocity path for these meshes.
+        const useBonesVelocity = (this._enableVelocity || this._enableVelocityLinear) && !useBakedVertexAnimation && this.excludedSkinnedMeshesFromVelocity.indexOf(mesh) === -1;
         if (this._enableVelocity) {
             defines.push("#define VELOCITY");
             defines.push("#define VELOCITY_INDEX " + this._velocityIndex);
-            if (this.excludedSkinnedMeshesFromVelocity.indexOf(mesh) === -1) {
-                defines.push("#define BONES_VELOCITY_ENABLED");
-            }
         }
 
         if (this._enableVelocityLinear) {
             defines.push("#define VELOCITY_LINEAR");
             defines.push("#define VELOCITY_LINEAR_INDEX " + this._velocityLinearIndex);
-            if (this.excludedSkinnedMeshesFromVelocity.indexOf(mesh) === -1) {
-                defines.push("#define BONES_VELOCITY_ENABLED");
-            }
+        }
+
+        if (useBonesVelocity) {
+            defines.push("#define BONES_VELOCITY_ENABLED");
         }
 
         if (this._enableReflectivity) {
@@ -1178,12 +1273,25 @@ export class GeometryBufferRenderer {
               )
             : 0;
 
-        // Instances
+        // Instances. Their attributes come from buffers of their own: the four rows of the world matrix from one, those of the
+        // previous world matrix from another, and the baked vertex animation settings from a third.
+        const meshAttributeCount = attribs.length;
+        let instanceVertexBufferCount = 0;
         if (useInstances) {
             defines.push("#define INSTANCES");
-            PushAttributesForInstances(attribs, this._enableVelocity || this._enableVelocityLinear);
+            const needsPreviousMatrices = this._enableVelocity || this._enableVelocityLinear;
+            PushAttributesForInstances(attribs, needsPreviousMatrices);
+            instanceVertexBufferCount = needsPreviousMatrices ? 2 : 1;
             if (subMesh.getRenderingMesh().hasThinInstances) {
                 defines.push("#define THIN_INSTANCES");
+            }
+        }
+
+        if (useBakedVertexAnimation) {
+            defines.push("#define BAKED_VERTEX_ANIMATION_TEXTURE");
+            if (useInstances) {
+                attribs.push("bakedVertexAnimationSettingsInstanced");
+                instanceVertexBufferCount++;
             }
         }
 
@@ -1191,18 +1299,54 @@ export class GeometryBufferRenderer {
         if (this._linkedWithPrePass) {
             defines.push("#define SCENE_MRT_COUNT " + this._attachmentsFromPrePass.length);
         } else {
-            defines.push("#define SCENE_MRT_COUNT " + this._multiRenderTarget.textures.length);
+            defines.push("#define SCENE_MRT_COUNT " + this._colorAttachmentCount);
         }
 
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);
 
-        // Get correct effect
+        const camera = this._multiRenderTarget.activeCamera ?? this._scene.activeCamera;
+        const colorPassId = this._scene._getColorRenderPassId(camera);
+        const colorMaterial = subMesh.getMaterial(true, colorPassId) ?? material;
+        if (colorMaterial?._usesWorldViewProjectionForGeometryPass?.(subMesh, colorPassId, useInstances)) {
+            defines.push("#define PROJECT_WORLD_VIEW_PROJECTION");
+        }
+
         const engine = this._scene.getEngine();
+
+        // The micro-surface texture, once the other attributes are known. The UV set it brings goes next to the other UV sets or, where
+        // it doesn't fit within what the engine can draw with there, after the mesh's other attributes. When it fits in neither place,
+        // it is left out with that set, keeping the scalar micro-surface, rather than failing the effect or the draw and dropping the
+        // mesh from the G buffer.
+        if (microSurfaceMap) {
+            let fits = true;
+            if (microSurfaceUVIndex !== -1) {
+                const index = AddMeshAttribute(
+                    engine,
+                    attribs,
+                    UVKinds[microSurfaceMap.coordinatesIndex],
+                    microSurfaceUVIndex,
+                    subMesh.getRenderingMesh(),
+                    meshAttributeCount,
+                    instanceVertexBufferCount
+                );
+                fits = index !== -1;
+                if (fits) {
+                    // Where the UV set goes, so that meshes with it in different places don't share an effect.
+                    defines.push(`#define MICROSURFACEMAP_ATTRIBUTE ${index}`);
+                }
+            }
+            if (fits) {
+                defines.push("#define MICROSURFACEMAP");
+                defines.push(`#define MICROSURFACEMAP_UV${microSurfaceMap.coordinatesIndex + 1}`);
+            }
+        }
+
+        // Get correct effect
         const drawWrapper = subMesh._getDrawWrapper(undefined, true)!;
         const cachedDefines = drawWrapper.defines;
         const join = defines.join("\n");
         if (cachedDefines !== join) {
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 engine.createEffect(
                     "geometry",
                     {
@@ -1354,6 +1498,8 @@ export class GeometryBufferRenderer {
             });
         }
 
+        this._colorAttachmentCount = count;
+
         return [count, textureNames, textureTypesAndFormats];
     }
 
@@ -1437,10 +1583,12 @@ export class GeometryBufferRenderer {
             engine.bindAttachments(attachmentsAll);
         });
 
+        this._multiRenderTarget.onBeforeBindObservable.add(() => {
+            this._syncRenderTargetDimensions();
+        });
+
         this._resizeObserver = engine.onResizeObservable.add(() => {
-            if (this._multiRenderTarget) {
-                this._multiRenderTarget.resize(this._getRenderTargetDimensions());
-            }
+            this._syncRenderTargetDimensions();
         });
 
         // Custom render function
@@ -1524,11 +1672,14 @@ export class GeometryBufferRenderer {
 
                 // Alpha test
                 if (material.needAlphaTestingForMesh(effectiveMesh)) {
-                    const alphaTexture = material.getAlphaTestTexture();
+                    const alphaTexture = material._getRedChannelAlphaTestTexture() ?? material.getAlphaTestTexture();
                     if (alphaTexture) {
                         effect.setTexture("diffuseSampler", alphaTexture);
                         effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());
                         effect.setFloat("alphaCutOff", material.alphaCutOff ?? 0.4);
+                        if (material._alphaTestsAllPassesAlike()) {
+                            effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
+                        }
                     }
                 }
 
@@ -1608,6 +1759,19 @@ export class GeometryBufferRenderer {
                             if (material.reflectivityTexture !== null) {
                                 effect.setTexture("reflectivitySampler", material.reflectivityTexture);
                                 effect.setMatrix("reflectivityMatrix", material.reflectivityTexture.getTextureMatrix());
+                                // As the effect has them: isReady can leave the micro-surface texture out of it
+                                if (effect.defines.indexOf("#define MICROSURFACEAUTOMATIC") !== -1) {
+                                    // The material derives its micro-surface from its reflectivity color times the texture's
+                                    // color, scaled by the texture's level
+                                    const reflectivityColor = material.reflectivityColor;
+                                    const level = material.reflectivityTexture.level;
+                                    effect.setFloat3("autoMicroSurfaceColorFactor", reflectivityColor.r * level, reflectivityColor.g * level, reflectivityColor.b * level);
+                                }
+                                if (effect.defines.indexOf("#define MICROSURFACEMAP") !== -1) {
+                                    effect.setTexture("microSurfaceSampler", material.microSurfaceTexture);
+                                    effect.setMatrix("microSurfaceMatrix", material.microSurfaceTexture.getTextureMatrix());
+                                    effect.setFloat("microSurfaceLevel", material.microSurfaceTexture.level);
+                                }
                             } else if (material.reflectivityColor !== null) {
                                 effect.setColor3("reflectivityColor", material.reflectivityColor);
                             }
@@ -1727,8 +1891,10 @@ export class GeometryBufferRenderer {
                 // Clip plane
                 BindClipPlane(effect, material, this._scene);
 
-                // Bones
-                if (renderingMesh.useBones && renderingMesh.computeBonesUsingShaders && renderingMesh.skeleton) {
+                const bakedVertexAnimationManager = subMesh.getMesh().bakedVertexAnimationManager;
+                if (bakedVertexAnimationManager?.isEnabled) {
+                    bakedVertexAnimationManager.bind(effect, hardwareInstancedRendering);
+                } else if (renderingMesh.useBones && renderingMesh.computeBonesUsingShaders && renderingMesh.skeleton) {
                     const skeleton = renderingMesh.skeleton;
 
                     if (skeleton.isUsingTextureForMatrices && effect.getUniformIndex("boneTextureInfo") > -1) {
@@ -1860,19 +2026,34 @@ export class GeometryBufferRenderer {
         };
     }
 
-    private _getRenderTargetDimensions(): { width: number; height: number } {
+    private _syncRenderTargetDimensions(): void {
+        if (!this._multiRenderTarget || !this._multiRenderTarget.renderTarget || this._linkedWithPrePass || typeof this._ratioOrDimensions === "object") {
+            return;
+        }
+
+        this._getRenderTargetDimensions(TempDimensions);
+        const width = TempDimensions.width;
+        const height = TempDimensions.height;
+        if (this._multiRenderTarget.getRenderWidth() !== width || this._multiRenderTarget.getRenderHeight() !== height) {
+            this._multiRenderTarget.resize({ width, height });
+        }
+    }
+
+    private _getRenderTargetDimensions(result: { width: number; height: number } = { width: 0, height: 0 }): { width: number; height: number } {
         if (typeof this._ratioOrDimensions === "object") {
-            return {
-                width: Math.max(1, Math.floor(this._ratioOrDimensions.width)),
-                height: Math.max(1, Math.floor(this._ratioOrDimensions.height)),
-            };
+            result.width = Math.max(1, Math.floor(this._ratioOrDimensions.width));
+            result.height = Math.max(1, Math.floor(this._ratioOrDimensions.height));
+            return result;
         }
 
         const engine = this._scene.getEngine();
-        return {
-            width: Math.max(1, Math.floor(engine.getRenderWidth() * this._ratioOrDimensions)),
-            height: Math.max(1, Math.floor(engine.getRenderHeight() * this._ratioOrDimensions)),
-        };
+        const activeCamera = this._scene.activeCamera;
+        const outputTarget = activeCamera?.outputRenderTarget ?? activeCamera?.rigCameras?.[0]?.outputRenderTarget;
+        const baseWidth = outputTarget ? outputTarget.getRenderWidth() : engine.getRenderWidth(true);
+        const baseHeight = outputTarget ? outputTarget.getRenderHeight() : engine.getRenderHeight(true);
+        result.width = Math.max(1, Math.floor(baseWidth * this._ratioOrDimensions));
+        result.height = Math.max(1, Math.floor(baseHeight * this._ratioOrDimensions));
+        return result;
     }
 
     // Copies the bones transformation matrices into the target array and returns the target's reference
@@ -1884,6 +2065,95 @@ export class GeometryBufferRenderer {
         return target;
     }
 }
+
+// The UV sets of a mesh, by the coordinates index of a texture
+const UVKinds = [VertexBuffer.UVKind, VertexBuffer.UV2Kind, VertexBuffer.UV3Kind, VertexBuffer.UV4Kind, VertexBuffer.UV5Kind, VertexBuffer.UV6Kind];
+
+/**
+ * Tells whether a texture is on one of the first count UV sets, and the mesh has that set.
+ * @param texture the texture, if any
+ * @param mesh the mesh rendered
+ * @param count the number of UV sets the texture can be on
+ * @returns whether the texture has its coordinates
+ */
+function HasUVSet(texture: Nullable<BaseTexture>, mesh: AbstractMesh, count: number): boolean {
+    return !!texture && texture.coordinatesIndex < count && mesh.isVerticesDataPresent(UVKinds[texture.coordinatesIndex]);
+}
+
+/**
+ * Tells whether a WebGPU engine can draw with attributes within its vertex buffers, as its render pipelines group the attributes
+ * into them.
+ * @param engine the engine
+ * @param attribs the attributes, the mesh's then the instances'
+ * @param mesh the mesh rendered, which has the vertex buffers of its attributes
+ * @param meshAttributeCount the number of the mesh's attributes, at the start of attribs
+ * @param instanceVertexBufferCount the number of vertex buffers of the instances' attributes, which follow
+ * @returns whether the attributes fit within the engine's vertex buffers
+ */
+function FitsWithinVertexBuffers(engine: WebGPUEngine, attribs: string[], mesh: Mesh, meshAttributeCount: number, instanceVertexBufferCount: number): boolean {
+    const limits = engine.currentLimits;
+    // The instanced buffers registered on the mesh replace its own buffers of those kinds when it is bound, as buffers of their own,
+    // which the instances may not have allocated yet.
+    const instancedBufferStrides = mesh.hasThinInstances ? undefined : mesh._userInstancedBuffersStorage?.strides;
+    const vertexBuffers = ScratchVertexBuffers;
+    for (let index = 0; index < meshAttributeCount; index++) {
+        const kind = attribs[index];
+        vertexBuffers.push(instancedBufferStrides?.[kind] !== undefined ? null : mesh.getVertexBuffer(kind, true));
+    }
+    const vertexBufferCount = _GetVertexBufferCount(vertexBuffers, limits.maxVertexBufferArrayStride);
+    // Emptied so the scratch array doesn't keep the mesh's vertex buffers alive.
+    vertexBuffers.length = 0;
+    return vertexBufferCount + instanceVertexBufferCount <= limits.maxVertexBuffers;
+}
+
+/**
+ * Adds an attribute of the mesh where the engine can draw with it: at a preferred index or, on WebGPU, after the mesh's other
+ * attributes. There, an attribute between two that its render pipelines read with one vertex buffer splits that buffer in two,
+ * which it can't do after them.
+ * @param engine the engine
+ * @param attribs the attributes, the mesh's then the instances'
+ * @param kind the kind of the attribute
+ * @param preferredIndex where the attribute goes preferably, among the mesh's attributes
+ * @param mesh the mesh rendered, which has the vertex buffers of its attributes
+ * @param meshAttributeCount the number of the mesh's other attributes, at the start of attribs
+ * @param instanceVertexBufferCount the number of vertex buffers of the instances' attributes, which follow
+ * @returns where the attribute was added, or -1 if the engine can draw with it in neither place and it was left out
+ */
+function AddMeshAttribute(
+    engine: AbstractEngine,
+    attribs: string[],
+    kind: string,
+    preferredIndex: number,
+    mesh: Mesh,
+    meshAttributeCount: number,
+    instanceVertexBufferCount: number
+): number {
+    // It is one attribute more wherever it goes, so when that is too many, it is left out without changing the list.
+    if (attribs.length + 1 > engine.getCaps().maxVertexAttribs) {
+        return -1;
+    }
+    attribs.splice(preferredIndex, 0, kind);
+    // Only WebGPU limits the vertex buffers, which the order of the attributes can change.
+    if (!engine.isWebGPU || FitsWithinVertexBuffers(engine as WebGPUEngine, attribs, mesh, meshAttributeCount + 1, instanceVertexBufferCount)) {
+        return preferredIndex;
+    }
+    attribs.splice(preferredIndex, 1);
+    if (preferredIndex !== meshAttributeCount) {
+        attribs.splice(meshAttributeCount, 0, kind);
+        if (FitsWithinVertexBuffers(engine as WebGPUEngine, attribs, mesh, meshAttributeCount + 1, instanceVertexBufferCount)) {
+            return meshAttributeCount;
+        }
+        attribs.splice(meshAttributeCount, 1);
+    }
+    return -1;
+}
+
+// The vertex buffers FitsWithinVertexBuffers counts, shared rather than allocated on each readiness check
+const ScratchVertexBuffers: Nullable<VertexBuffer>[] = [];
+
+// The results of GeometryBufferRenderer._getMicroSurfaceSources, shared rather than allocated on each call
+const NoMicroSurfaceSources = { automatic: false, map: false };
+const MicroSurfaceSources = [NoMicroSurfaceSources, { automatic: true, map: false }, { automatic: false, map: true }, { automatic: true, map: true }];
 
 let _Registered = false;
 /**

@@ -196,6 +196,101 @@ describe("Mesh recorded draws", () => {
         expect(unchanged()).toBe(true);
     });
 
+    it("sees the light cap of a node material changed after a draw of another mesh, which doesn't mark the material dirty (A and B share it)", async () => {
+        // A node material lit by the light of the meshes, through a light block, with a cap of one light
+        const node = new NodeMaterial("node", scene);
+        const lightBlock = new LightBlock("light");
+        const position = new InputBlock("position");
+        position.setAsAttribute("position");
+        const normal = new InputBlock("normal");
+        normal.setAsAttribute("normal");
+        const world = new InputBlock("world");
+        world.setAsSystemValue(NodeMaterialSystemValues.World);
+        const viewProjection = new InputBlock("viewProjection");
+        viewProjection.setAsSystemValue(NodeMaterialSystemValues.ViewProjection);
+        const worldPosition = new TransformBlock("worldPosition");
+        position.output.connectTo(worldPosition.vector);
+        world.output.connectTo(worldPosition.transform);
+        worldPosition.output.connectTo(lightBlock.worldPosition);
+        const worldNormal = new TransformBlock("worldNormal");
+        normal.output.connectTo(worldNormal.vector);
+        world.output.connectTo(worldNormal.transform);
+        worldNormal.output.connectTo(lightBlock.worldNormal);
+        const clipPosition = new TransformBlock("clipPosition");
+        worldPosition.output.connectTo(clipPosition.vector);
+        viewProjection.output.connectTo(clipPosition.transform);
+        const vertexOutput = new VertexOutputBlock("vertexOutput");
+        clipPosition.output.connectTo(vertexOutput.vector);
+        const fragmentOutput = new FragmentOutputBlock("fragmentOutput");
+        lightBlock.diffuseOutput.connectTo(fragmentOutput.rgb);
+        node.addOutputNode(vertexOutput);
+        node.addOutputNode(fragmentOutput);
+        const built = new Promise<void>((resolve, reject) => {
+            node.onBuildObservable.addOnce(() => resolve());
+            node.onBuildErrorObservable.addOnce((error) => reject(new Error(error)));
+        });
+        node.build();
+        await built;
+        node.maxSimultaneousLights = 1;
+
+        const a = mesh;
+        const b = MeshBuilder.CreateBox("B", {}, scene);
+        a.material = node;
+        b.material = node;
+        const readyAsync = async (drawn: Mesh) => {
+            for (let attempt = 0; attempt < 1000 && !node.isReadyForSubMesh(drawn, drawn.subMeshes[0]); attempt++) {
+                await new Promise((resolve) => setTimeout(resolve, 1));
+            }
+            expect(node.isReadyForSubMesh(drawn, drawn.subMeshes[0])).toBe(true);
+            return drawn.subMeshes[0].effect!;
+        };
+        // a full draw of the mesh, as fullDraw
+        const draw = (drawn: Mesh) => {
+            const drawnWrapper = drawn.subMeshes[0]._drawWrapper;
+            engine._keepInheritedState(drawnWrapper);
+            light._renderId = scene.getRenderId();
+            drawn._keepRecordedDraw(drawnWrapper, drawn.subMeshes[0], node, drawn, true);
+        };
+        const replays = (drawn: Mesh) => drawn._isRecordedDrawUnchanged(drawn.subMeshes[0]._drawWrapper, drawn.subMeshes[0], node, drawn, true);
+
+        // Both draws are recorded with the effect for the light: B's is encoded again, also after setting the same cap
+        expect((await readyAsync(a)).defines).toContain("#define LIGHT0\n");
+        expect((await readyAsync(b)).defines).toContain("#define LIGHT0\n");
+        draw(a);
+        draw(b);
+        expect(replays(b)).toBe(true);
+        node.maxSimultaneousLights = 1;
+        expect(replays(b)).toBe(true);
+
+        // Lowering the cap in the pass: B's effect is for the light, which a full bind no longer binds. Setting the cap back before
+        // anything is drawn again leaves B's effect matching it
+        node.maxSimultaneousLights = 0;
+        expect(replays(b)).toBe(false);
+        node.maxSimultaneousLights = 1;
+        expect(replays(b)).toBe(true);
+
+        // Lowering it for the next pass: A is drawn in full with the effect without the light, B is not encoded again until its own
+        // readiness check gives it that effect
+        node.maxSimultaneousLights = 0;
+        nextFrame();
+        expect((await readyAsync(a)).defines).not.toContain("#define LIGHT0\n");
+        draw(a);
+        expect(replays(b)).toBe(false);
+        expect((await readyAsync(b)).defines).not.toContain("#define LIGHT0\n");
+        draw(b);
+        expect(replays(b)).toBe(true);
+
+        // and raising it back, the same way
+        node.maxSimultaneousLights = 1;
+        nextFrame();
+        expect((await readyAsync(a)).defines).toContain("#define LIGHT0\n");
+        draw(a);
+        expect(replays(b)).toBe(false);
+        expect((await readyAsync(b)).defines).toContain("#define LIGHT0\n");
+        draw(b);
+        expect(replays(b)).toBe(true);
+    });
+
     it("sees a texture that swaps its GPU texture without dirtying the material, even between two passes of a frame", () => {
         // a later frame: another draw of the material binds (the reference of the frame) and the lights are bound
         const reference = new DrawWrapper(engine);
@@ -1228,8 +1323,10 @@ describe("Mesh recorded draws", () => {
         expect(stencils[1]).not.toBe(b.stencil);
     });
 
-    it("draws in full the shadow map casters recorded before forceBackFacesOnly or useOpacityTextureForTransparentShadow changed, which the full draw sets", () => {
+    it("draws shadow casters in full when the generator's per-draw options change, then reuses them again", () => {
         const generator = new ShadowGenerator(256, new DirectionalLight("sun", new Vector3(0, -1, 0), scene));
+        generator.normalBias = 0.1;
+        material.backFaceCulling = false;
         vi.spyOn(engine, "_recordsDraws", "get").mockReturnValue(true);
         const replay = vi.spyOn(engine, "_replayRecordedDraw").mockReturnValue(true);
         // the full draws go through with an effect that takes any value (without uniform buffers, the mesh's values are set on the
@@ -1273,6 +1370,12 @@ describe("Mesh recorded draws", () => {
         expect(replay).toHaveBeenCalledTimes(3);
         frame();
         expect(replay).toHaveBeenCalledTimes(4);
+        // Toggling just the normal bias orientation selects a different depth shader variant.
+        generator.useLightFacingNormalBias = true;
+        frame();
+        expect(replay).toHaveBeenCalledTimes(4);
+        frame();
+        expect(replay).toHaveBeenCalledTimes(5);
     });
     it("needs a full draw after code of the user ran around a draw of another mesh in the frame, which can change a shared material in place (A, B, C)", () => {
         vi.spyOn(engine, "_recordsDraws", "get").mockReturnValue(true);

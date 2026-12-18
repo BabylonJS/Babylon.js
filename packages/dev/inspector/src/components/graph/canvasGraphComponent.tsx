@@ -1,7 +1,7 @@
 import { type PerformanceViewerCollector } from "core/Misc/PerformanceViewer/performanceViewerCollector";
 import { type Observable } from "core/Misc/observable";
 import { type Vector2 } from "core/Maths/math.vector";
-import * as React from "react";
+import type * as React from "react";
 import { useEffect, useRef } from "react";
 import { CanvasGraphService } from "./canvasGraphService";
 import { type IPerfLayoutSize, type IVisibleRangeChangedObservableProps } from "./graphSupportingTypes";

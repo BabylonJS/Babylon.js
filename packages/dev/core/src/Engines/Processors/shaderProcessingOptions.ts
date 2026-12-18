@@ -14,6 +14,24 @@ export interface _IShaderProcessingContext {
     vertexBufferKindToNumberOfComponents?: { [kind: string]: number };
 }
 
+/** @internal The value of each index parameter the indexed includes of a shader stage were expanded with, by stage and parameter name. */
+export interface _IStageIndexParameters {
+    vertex: { [key: string]: any };
+    fragment: { [key: string]: any };
+}
+
+/** @internal What the prepared sources of an effect, whose conditionals Babylon evaluated, were prepared with. */
+export interface _IPreparedSources {
+    /** The defines they were prepared with. */
+    defines: string;
+    /** The includes they expanded, if recorded, by name. */
+    includes?: { [key: string]: string };
+    /** The index parameters each stage expanded its indexed includes with, if recorded. */
+    indexParameters?: _IStageIndexParameters;
+    /** The integer vertex inputs they were prepared for. */
+    integerVertexInputs?: { [kind: string]: number };
+}
+
 /** @internal */
 export interface _IProcessingOptions {
     defines: string[];
@@ -32,4 +50,14 @@ export interface _IProcessingOptions {
     isNDCHalfZRange: boolean;
     useReverseDepthBuffer: boolean;
     processCodeAfterIncludes?: ShaderCustomProcessingFunction;
+    /** If set, the content of each include the sources expand is recorded here, by include name. */
+    includesUsed?: { [key: string]: string };
+    /** If set, the value of each index parameter the sources expand an indexed include with is recorded here, by stage and parameter name. */
+    indexParametersUsed?: _IStageIndexParameters;
+    /** If set, the index parameter values each stage expands its indexed includes with ahead of `indexParameters`, by stage and parameter name. */
+    recordedIndexParameters?: _IStageIndexParameters;
+    /** If set, an include missing from the includes store throws instead of being loaded. */
+    failOnMissingInclude?: boolean;
+    /** Set once the preprocessor conditionals of a shader were evaluated with the defines, rather than left to the driver. */
+    conditionalsEvaluated?: boolean;
 }

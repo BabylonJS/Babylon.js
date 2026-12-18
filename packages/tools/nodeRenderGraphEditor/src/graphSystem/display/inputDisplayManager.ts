@@ -46,7 +46,7 @@ export class InputDisplayManager implements IDisplayManager {
                 break;
         }
 
-        contentArea.innerHTML = value;
+        contentArea.textContent = value;
         contentArea.classList.add(styles["input-block"]);
     }
 }

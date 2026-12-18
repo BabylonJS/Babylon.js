@@ -46,4 +46,10 @@ export class PointerPickingConfiguration {
      * Gets or sets a boolean indicating if the user want to entirely skip the picking phase when a pointer up event occurs.  Off by default.
      */
     public skipPointerUpPicking = false;
+
+    /**
+     * Gets or sets whether to defer observer-only pointer-up picks after a drag until `PointerInfo.pickInfo` is read.
+     * Defaults to false.
+     */
+    public lazyPointerUpPicking = false;
 }

@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+// @vitest-environment happy-dom
 
 import * as React from "react";
 import { flushSync } from "react-dom";

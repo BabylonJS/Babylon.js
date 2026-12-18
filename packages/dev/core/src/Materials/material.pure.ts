@@ -960,6 +960,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     public _materialContext: IMaterialContext | undefined;
 
     protected _drawWrapper: DrawWrapper;
+    // the draw wrapper the material created, which it disposes: _drawWrapper can be one a renderer lends it (see _setDrawWrapper)
+    private _ownDrawWrapper: DrawWrapper;
     /** @internal */
     public _getDrawWrapper(): DrawWrapper {
         return this._drawWrapper;
@@ -1150,6 +1152,17 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
+     * @internal Whether the defines of a sub mesh were prepared for a value of the material that changed since then without marking
+     * them dirty (the light cap of a node material). The readiness check prepares them again, and a recorded draw that was drawn with
+     * them is not encoded again
+     * @param _defines the defines of the sub mesh
+     * @returns true if the defines are outdated
+     */
+    public _areDefinesOutdated(_defines: MaterialDefines): boolean {
+        return false;
+    }
+
+    /**
      * Stores the fill mode state
      */
     private _fillMode = Material.TriangleFillMode;
@@ -1260,7 +1273,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         this.id = name || Tools.RandomId();
         this.uniqueId = this._scene.getUniqueId();
         this._materialContext = this._scene.getEngine().createMaterialContext();
-        this._drawWrapper = new DrawWrapper(this._scene.getEngine(), false);
+        this._drawWrapper = this._ownDrawWrapper = new DrawWrapper(this._scene.getEngine(), false);
         this._drawWrapper.materialContext = this._materialContext;
 
         this._uniformBuffer = new UniformBuffer(this._scene.getEngine(), undefined, undefined, name);
@@ -1313,6 +1326,20 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      */
     public getClassName(): string {
         return "Material";
+    }
+
+    /**
+     * @internal
+     * Indicates whether the material's color vertex shader associates its clip-space projection as
+     * `(viewProjection * finalWorld) * position` instead of `viewProjection * (finalWorld * position)`,
+     * so `GeometryBufferRenderer` selects the matching projection order.
+     * @param _subMesh optional submesh whose active color effect is being matched
+     * @param _renderPassId optional render pass id of the camera's color pass
+     * @param _useInstances optional flag indicating whether instancing is active for the draw
+     * @returns true when the material's color shader projects via `(viewProjection * finalWorld) * position`
+     */
+    public _usesWorldViewProjectionForGeometryPass(_subMesh?: SubMesh, _renderPassId?: number, _useInstances?: boolean): boolean {
+        return false;
     }
 
     /** @internal */
@@ -1537,6 +1564,45 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
+     * Gets the factor by which the material's alpha test multiplies the alpha of its alpha test texture before comparing
+     * it with the cutoff. Passes that alpha test with that texture alone, such as the depth renderer, use it to discard
+     * the same texels as the material does.
+     * @returns 1, unless the material's alpha test includes a constant alpha such as the material alpha
+     * @internal
+     */
+    public _getAlphaTestFactor(): number {
+        return 1;
+    }
+
+    /**
+     * Gets the texture whose red channel holds the alpha that the material alpha tests. getAlphaTestTexture() does not
+     * return such a texture, because the passes that use it read the alpha channel. The depth renderer and the geometry
+     * buffer renderer can read the red channel, and use this texture first. The shadow generator uses it to alpha test a
+     * material that alpha tests all passes alike (see _alphaTestsAllPassesAlike()), as a material that returns one should,
+     * and as the material's opacity texture when useOpacityTextureForTransparentShadow is set.
+     * @returns the texture whose red channel the alpha test reads, or null if the alpha test does not read a red channel
+     * @internal
+     */
+    public _getRedChannelAlphaTestTexture(): Nullable<BaseTexture> {
+        return null;
+    }
+
+    /**
+     * Gets whether the shadow generator and the geometry buffer renderer alpha test the material as the depth renderer
+     * does: the red channel of _getRedChannelAlphaTestTexture(), or else the alpha channel of getAlphaTestTexture(), times
+     * _getAlphaTestFactor(). The shadow generator then takes that texture and channel to alpha test the material, whatever
+     * its transparent shadow options. When the material only blends, the shadow generator selects the texture from its own
+     * options, as for any material, but the stock shadow map only samples it to dither a soft transparent shadow. When
+     * false, the default, those two passes compare the texture alone, and the shadow generator always selects the texture
+     * from its own options.
+     * @returns true if the shadow generator and the geometry buffer renderer alpha test the material as the depth renderer does
+     * @internal
+     */
+    public _alphaTestsAllPassesAlike(): boolean {
+        return false;
+    }
+
+    /**
      * Marks the material to indicate that it needs to be re-calculated
      * @param forceMaterialDirty - Forces the material to be marked as dirty for all components (same as this.markAsDirty(Material.AllDirtyFlag)). You should use this flag if the material is frozen and you want to force a recompilation.
      */
@@ -1627,6 +1693,16 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      */
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     public bind(world: Matrix, mesh?: Mesh): void {}
+
+    /**
+     * Gets the uniform buffer that bindForSubMesh binds to the "Material" uniform block of the effect.
+     * Materials that bind a buffer to that block must override it (a shadow depth wrapper leaves out a material that binds none)
+     * @returns the buffer, or null if the material binds no buffer to that block
+     * @internal
+     */
+    public _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return null;
+    }
 
     /**
      * Initializes the uniform buffer layout for the shader.
@@ -1793,6 +1869,15 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
+     * @internal Counts the material's own fragment samplers other than those for lighting, IBL, OIT and color grading. Plugins are counted separately.
+     * @param _defines the prepared material defines
+     * @returns the sampler count, or undefined to estimate it from the material's textures
+     */
+    public _getMaterialSamplerCountForLightBudget(_defines: MaterialDefines): number | undefined {
+        return undefined;
+    }
+
+    /**
      * Specifies if the material uses a texture
      * @param texture defines the texture to check against the material
      * @returns a boolean specifying if the material uses the texture
@@ -1875,6 +1960,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         const scene = this.getScene();
         const currentHotSwapingState = this.allowShaderHotSwapping;
         this.allowShaderHotSwapping = false; // Turned off to let us evaluate the real compilation state
+        // the references of this compilation until it is done, given to the material then: the material keeps its last effects only
+        let compilationDrawWrapper: Nullable<DrawWrapper> = null;
 
         const checkReady = () => {
             if (!this._scene || !this._scene.getEngine()) {
@@ -1895,9 +1982,16 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                     if (tempSubMesh.materialDefines) {
                         tempSubMesh.materialDefines._renderId = -1;
                     }
-                    if (!this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances)) {
-                        if (tempSubMesh.effect && tempSubMesh.effect.getCompilationError() && tempSubMesh.effect.allFallbacksProcessed()) {
-                            lastError = tempSubMesh.effect.getCompilationError();
+                    const isReady = this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances);
+                    const effect = tempSubMesh.effect;
+                    // the material keeps the reference the scratch sub mesh took, so that the first draw finds the effect compiled
+                    compilationDrawWrapper ??= new DrawWrapper(scene.getEngine(), false);
+                    for (const drawWrapper of tempSubMesh._drawWrappers) {
+                        drawWrapper?._giveEffectsTo(compilationDrawWrapper);
+                    }
+                    if (!isReady) {
+                        if (effect && effect.getCompilationError() && effect.allFallbacksProcessed()) {
+                            lastError = effect.getCompilationError();
                         } else {
                             allDone = false;
                             setTimeout(checkReady, 16);
@@ -1905,6 +1999,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                     }
                 }
                 if (allDone) {
+                    compilationDrawWrapper?._giveEffectsTo(this._ownDrawWrapper);
                     this.allowShaderHotSwapping = currentHotSwapingState;
                     if (lastError) {
                         if (onError) {
@@ -2249,14 +2344,9 @@ export class Material implements IAnimatable, IClipPlanesHolder {
 
         this._uniformBuffer.dispose();
 
-        // Shader are kept in cache for further use but we can get rid of this by using forceDisposeEffect
-        if (this._drawWrapper.effect) {
-            if (!this._storeEffectOnSubMeshes) {
-                this._drawWrapper.effect.dispose();
-            }
-
-            this._drawWrapper.effect = null;
-        }
+        // The material releases the effects its draw wrapper took (like ShaderMaterial.isReady without a sub mesh, or forceCompilation),
+        // and its current effect when it keeps its effect itself (the sub meshes release theirs)
+        this._ownDrawWrapper._releaseEffects(true, !this._storeEffectOnSubMeshes);
 
         this.metadata = null;
 

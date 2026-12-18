@@ -4,6 +4,7 @@ import { serialize, serializeAsColor3, expandToProperty, serializeAsFresnelParam
 import { SmartArray } from "../Misc/smartArray";
 import { type IAnimatable } from "../Animations/animatable.interface";
 import { type Nullable } from "../types";
+import { type UniformBuffer } from "./uniformBuffer";
 import { Scene } from "../scene.pure";
 import { type Matrix } from "../Maths/math.vector.pure";
 import { Color3, TmpColors } from "../Maths/math.color.pure";
@@ -57,6 +58,7 @@ import {
     PrepareUniformsAndSamplersList,
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
+    AreLightsReady,
 } from "./materialHelper.functions";
 import { SerializationHelper } from "../Misc/decorators.serialization";
 import { _ShaderImportLoader } from "../Misc/shaderImportLoader";
@@ -725,6 +727,32 @@ export class StandardMaterial extends StandardMaterialBase {
     }
 
     /**
+     * @internal
+     */
+    public override _getAlphaTestFactor(): number {
+        // With a transparency mode, the alpha test compares the product of every alpha source, the material alpha
+        // included (ALPHATEST_AFTERALLALPHACOMPUTATIONS), and the diffuse alpha only with ALPHAFROMDIFFUSE. Report the
+        // material alpha only when that product is the material alpha times the diffuse alpha. With other sources that
+        // a pass sampling the diffuse texture alone cannot reproduce, or a custom shader, keep 1: the diffuse alpha
+        // alone, as before. Keep 1 as well when parallax or texture repetition moves the color pass's diffuse sample
+        // away from the plain UV that the depth passes sample. Both follow the define preparation's engine checks.
+        const engine = this.getScene().getEngine();
+        const usesParallax = this._useParallax && !!this._bumpTexture && StandardMaterial.BumpTextureEnabled && engine.getCaps().standardDerivatives;
+        const usesTextureRepetition = this.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
+        const testsMaterialTimesDiffuseAlpha =
+            !this.customShaderNameResolve &&
+            !usesParallax &&
+            !usesTextureRepetition &&
+            this.transparencyMode !== null &&
+            this._shouldUseAlphaFromDiffuseTexture() &&
+            StandardMaterial.DiffuseTextureEnabled &&
+            this.getScene().texturesEnabled &&
+            !(this._opacityTexture && StandardMaterial.OpacityTextureEnabled) &&
+            !(this._opacityFresnelParameters?.isEnabled && StandardMaterial.FresnelEnabled);
+        return testsMaterialTimesDiffuseAlpha ? this.alpha : 1;
+    }
+
+    /**
      * Get if the submesh is ready to be used and all its information available.
      * Child classes can use it to update shaders
      * @param mesh defines the mesh to check
@@ -758,8 +786,6 @@ export class StandardMaterial extends StandardMaterialBase {
 
         const engine = scene.getEngine();
 
-        // Lights
-        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
         defines.SKIP_OUT_OF_RANGE_LIGHTING = this._skipOutOfRangeLighting;
 
         if (!AreLightsTexturesReady(scene, mesh, this._maxSimultaneousLights, this._disableLighting)) {
@@ -984,15 +1010,6 @@ export class StandardMaterial extends StandardMaterialBase {
             }
         }
 
-        // Check if lights are ready
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
-        }
-
         // Misc.
         PrepareDefinesForMisc(
             mesh,
@@ -1011,10 +1028,17 @@ export class StandardMaterial extends StandardMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
 
-        // External config
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
+
+        // Check only the lights in the shader's prepared slots.
+        if ((defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) && !AreLightsReady(scene, mesh, defines["LIGHTCOUNT"], this._disableLighting)) {
+            return false;
+        }
 
         // Attribs
         PrepareDefinesForAttributes(mesh, defines, true, true, true);
@@ -1293,6 +1317,8 @@ export class StandardMaterial extends StandardMaterialBase {
 
                 // Use previous effect while new one is compiling
                 if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+                    // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                    drawWrapper._holdEffect(effect);
                     defines.markAsUnprocessed();
 
                     forceWasNotReadyPreviously = this.isFrozen;
@@ -1304,7 +1330,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     }
                 } else {
                     scene.resetCachedMaterial();
-                    subMesh.setEffect(effect, defines, this._materialContext);
+                    subMesh._takeEffect(effect, defines, this._materialContext);
                 }
             }
         }
@@ -1320,6 +1346,14 @@ export class StandardMaterial extends StandardMaterialBase {
         this._checkScenePerformancePriority();
 
         return true;
+    }
+
+    /**
+     * @returns the managed uniform buffer of the material, which bindForSubMesh binds to the "Material" uniform block
+     * @internal
+     */
+    public override _getMaterialBlockUniformBuffer(): Nullable<UniformBuffer> {
+        return this._uniformBuffer;
     }
 
     /**
@@ -1713,6 +1747,19 @@ export class StandardMaterial extends StandardMaterialBase {
         }
 
         return results;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: StandardMaterialDefines): number {
+        return (
+            Number(defines.DIFFUSE) +
+            Number(defines.AMBIENT) +
+            Number(defines.OPACITY) +
+            Number(defines.EMISSIVE) +
+            Number(defines.LIGHTMAP) +
+            Number(defines.BUMP) +
+            Number(defines.REFRACTION)
+        );
     }
 
     /**

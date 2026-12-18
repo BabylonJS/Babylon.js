@@ -2,9 +2,9 @@ import { type Observer } from "../../Misc/observable";
 import { type AbstractEngine } from "../abstractEngine";
 import { type Nullable, type int } from "../../types";
 import { type _TimeToken } from "../../Instrumentation/timeToken";
-// eslint-disable-next-line import/no-duplicates
+// eslint-disable-next-line no-duplicate-imports
 
-// eslint-disable-next-line import/no-duplicates
+// eslint-disable-next-line no-duplicate-imports
 
 declare module "../../Engines/thinEngine.pure" {
     // eslint-disable-next-line @typescript-eslint/naming-convention

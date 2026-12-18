@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  *
  * Offline tests for WebXR Body Tracking bone-local computation.
  *

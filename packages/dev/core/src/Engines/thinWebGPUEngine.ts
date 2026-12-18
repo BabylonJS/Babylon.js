@@ -36,6 +36,8 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
     public _occlusionQuery: WebGPUOcclusionQuery;
     /** @internal */
     public _occlusionQueryActive = false;
+    /** @internal Whether an occlusion query is begun and not ended, in compatibility mode or not: a clear is then issued at once (see lazyClear) */
+    public _lazyClearQueryOpen = false;
 
     // Frame Life Cycle (recreated each frame)
     /** @internal */
@@ -72,6 +74,7 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
      * Gets the GPU time spent in the main render pass for the last frame rendered (in nanoseconds).
      * You have to enable the "timestamp-query" extension in the engine constructor options and set engine.enableGPUTimingMeasurements = true.
      * It will only return time spent in the main pass, not additional render target / compute passes (if any)!
+     * Unavailable (`undefined`) when the engine was created with `gpuTimingScope: "frame"`.
      */
     public readonly gpuTimeInFrameForMainPass?: WebGPUPerfCounter;
 
@@ -84,17 +87,27 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
     /**
      * Enables or disables GPU timing measurements.
      * Note that this is only supported if the "timestamp-query" extension is enabled in the options.
+     * Before engine initialization completes (for example, before awaiting `initAsync()`), the getter returns `false`
+     * and writes are ignored rather than deferred, so callers must set this property to `true` after `initAsync()` resolves.
      */
     public get enableGPUTimingMeasurements(): boolean {
-        return this._timestampQuery.enable;
+        return this._timestampQuery?.enable ?? false;
     }
 
     public set enableGPUTimingMeasurements(enable: boolean) {
-        if (this._timestampQuery.enable === enable) {
+        if (!this._timestampQuery || this._timestampQuery.enable === enable) {
             return;
         }
-        (this.gpuTimeInFrameForMainPass as any) = enable ? new WebGPUPerfCounter() : undefined;
         this._timestampQuery.enable = enable;
+        (this.gpuTimeInFrameForMainPass as any) = this._timestampQuery.passTimingEnabled ? new WebGPUPerfCounter() : undefined;
+    }
+
+    /**
+     * Gets whether per-pass GPU timing measurements are active (timing is enabled and scope includes passes).
+     * @internal
+     */
+    public get _enableGPUPassTimingMeasurements(): boolean {
+        return !!this._timestampQuery?.passTimingEnabled;
     }
 
     protected _currentPassIsMainPass() {
@@ -156,6 +169,10 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
             return;
         }
 
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
+
         if (commandEncoder === this._renderEncoder) {
             // We must close the current pass (if any) because we are going to use the render encoder to generate the mipmaps (so, we are going to create a new render pass)
             this._endCurrentRenderPass();
@@ -176,6 +193,42 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
         } else {
             this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, 0, commandEncoder);
         }
+    }
+
+    /**
+     * Generates mipmaps for a single cubemap face.
+     * @internal
+     * @param texture The cubemap texture to generate mipmaps for
+     * @param faceIndex The integer cube face index (0..5)
+     * @param commandEncoder Optional command encoder to record mipmap passes into
+     * @returns true if mipmaps were generated for the requested face; false if the texture is not a cubemap or faceIndex is not an integer in 0..5
+     */
+    public override _generateCubeFaceMipmaps(texture: InternalTexture, faceIndex: number, commandEncoder?: GPUCommandEncoder): boolean {
+        if (!texture.isCube || !Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= 6) {
+            return false;
+        }
+
+        const normalizedFaceIndex = faceIndex === 0 ? 0 : faceIndex;
+        commandEncoder = commandEncoder ?? this._renderEncoder;
+
+        const gpuHardwareTexture = texture._hardwareTexture as Nullable<WebGPUHardwareTexture>;
+
+        if (!gpuHardwareTexture) {
+            return false;
+        }
+
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
+
+        if (commandEncoder === this._renderEncoder) {
+            // We must close the current pass (if any) because we are going to use the render encoder to generate the mipmaps (so, we are going to create a new render pass)
+            this._endCurrentRenderPass();
+        }
+
+        const mipmapCount = WebGPUTextureHelper.ComputeNumMipmapLevels(texture.width, texture.height, 1);
+        this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, normalizedFaceIndex, commandEncoder);
+        return true;
     }
 
     protected _debugPopBeforeEndOfEncoder() {

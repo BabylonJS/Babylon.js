@@ -25,6 +25,6 @@ export class CurveDisplayManager implements IDisplayManager {
         const curveBlock = nodeData.data as CurveBlock;
 
         contentArea.classList.add(styles["curve-block"]);
-        contentArea.innerHTML = CurveBlockTypes[curveBlock.type];
+        contentArea.textContent = CurveBlockTypes[curveBlock.type];
     }
 }

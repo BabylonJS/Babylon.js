@@ -6,7 +6,7 @@ import { SerializationHelper } from "../../../Misc/decorators.serialization";
 import { type Camera } from "../../../Cameras/camera.pure";
 import { type Effect } from "../../../Materials/effect.pure";
 import { Texture } from "../../../Materials/Textures/texture.pure";
-import { PostProcess } from "../../../PostProcesses/postProcess.pure";
+import { PostProcess, type PostProcessOptions } from "../../../PostProcesses/postProcess.pure";
 import { PostProcessRenderPipeline } from "../../../PostProcesses/RenderPipeline/postProcessRenderPipeline";
 import { PostProcessRenderEffect } from "../../../PostProcesses/RenderPipeline/postProcessRenderEffect";
 import { PassPostProcess } from "../../../PostProcesses/passPostProcess.pure";
@@ -29,6 +29,29 @@ import { RegisterPrePassRendererSceneComponent } from "../../../Rendering/prePas
 import { RegisterGeometryBufferRendererSceneComponent } from "../../../Rendering/geometryBufferRendererSceneComponent.pure";
 
 /* eslint-disable @typescript-eslint/naming-convention */
+
+/**
+ * The SSAO pass of SSAO2RenderingPipeline. It calls the pipeline back at the start of apply(), before the effect readiness
+ * check, so the pipeline prepares the effect only for a pass that is about to be drawn.
+ */
+class SSAO2PassPostProcess extends PostProcess {
+    constructor(
+        name: string,
+        options: PostProcessOptions,
+        private readonly _prepareEffect: () => void
+    ) {
+        super(name, ThinSSAO2PostProcess.FragmentUrl, options);
+    }
+
+    /**
+     * Prepares the SSAO effect, then binds all textures and uniforms to it.
+     * @returns the effect, or null if it is not ready
+     */
+    public override apply(): Nullable<Effect> {
+        this._prepareEffect();
+        return super.apply();
+    }
+}
 
 /**
  * Render pipeline to produce ssao effect
@@ -313,7 +336,7 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
     private _blurHPostProcess: PostProcess;
     private _blurVPostProcess: PostProcess;
     private _ssaoCombinePostProcess: PostProcess;
-    private _currentCameraMode = -1;
+    private _isSSAOEffectPrepared = false;
 
     /**
      * Gets active scene
@@ -374,15 +397,6 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
         this._syncNormalsInWorldSpace();
 
         this._originalColorPostProcess = new PassPostProcess("SSAOOriginalSceneColor", 1.0, null, Texture.BILINEAR_SAMPLINGMODE, scene.getEngine(), undefined, this._textureType);
-        this._originalColorPostProcess.onBeforeRenderObservable.add(() => {
-            this._syncNormalsInWorldSpace();
-            const camera = this._scene.activeCamera;
-            this._thinSSAORenderingPipeline._ssaoPostProcess.camera = camera;
-            if (camera && this._currentCameraMode !== camera.mode) {
-                this._currentCameraMode = camera.mode;
-                this._thinSSAORenderingPipeline._ssaoPostProcess.updateEffect();
-            }
-        });
         this._originalColorPostProcess.samples = this.textureSamples;
         this._createSSAOPostProcess(1.0, textureType);
         this._createBlurPostProcess(ssaoRatio, blurRatio, this._textureType);
@@ -487,10 +501,41 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
 
     // Private Methods
 
-    private _syncNormalsInWorldSpace(): void {
+    // Runs when the SSAO pass is applied, before its effect readiness check. Not when the original color pass is applied: that
+    // pass is skipped while its effect compiles, and the SSAO effect may already be ready; without a camera,
+    // ThinSSAO2PostProcess.bind returns before binding its uniforms and random texture. Not when the SSAO pass is activated:
+    // an intermediate camera activates it without applying it, so cameras of different modes sharing the pipeline would
+    // switch the shader variant every frame. Set the camera before any effect update: the defines read its mode. The first draw
+    // rebuilds the effect, which the thin pipeline built under the pipeline name before the SSAO pass renamed it "ssao", so that
+    // defines customized by shader code processing registered for "ssao" apply. A normal-space sync on that draw rebuilds it for
+    // this camera already, so it is not rebuilt again. Code-only hooks that leave the defines unchanged get the engine's cached
+    // effect, as for any effect. Later draws compare the camera's mode with the mode the effect was built for, not with the last
+    // camera's: other effect updates (epsilon, samples) build the variant of whatever camera the SSAO pass holds.
+    private _prepareSSAOEffect(): void {
+        const ssaoPostProcess = this._thinSSAORenderingPipeline._ssaoPostProcess;
+        const camera = this._scene.activeCamera;
+        ssaoPostProcess.camera = camera;
+        const isEffectUpdated = this._syncNormalsInWorldSpace();
+        if (camera && !this._isSSAOEffectPrepared) {
+            this._isSSAOEffectPrepared = true;
+            if (!isEffectUpdated) {
+                ssaoPostProcess.updateEffect();
+            }
+        } else {
+            ssaoPostProcess.updateEffectForCameraMode();
+        }
+    }
+
+    // Returns true if the normal space changed, which updates the SSAO effect.
+    private _syncNormalsInWorldSpace(): boolean {
         const renderer = this._forceGeometryBuffer ? this._geometryBufferRenderer : this._prePassRenderer;
         const normalsInWorldSpace = !!renderer?.generateNormalsInWorldSpace;
-        this._thinSSAORenderingPipeline._ssaoPostProcess.normalsInWorldSpace = normalsInWorldSpace;
+        const ssaoPostProcess = this._thinSSAORenderingPipeline._ssaoPostProcess;
+        if (ssaoPostProcess.normalsInWorldSpace === normalsInWorldSpace) {
+            return false;
+        }
+        ssaoPostProcess.normalsInWorldSpace = normalsInWorldSpace;
+        return true;
     }
 
     /** @internal */
@@ -553,13 +598,17 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
     }
 
     private _createSSAOPostProcess(ratio: number, textureType: number): void {
-        this._ssaoPostProcess = new PostProcess("ssao", ThinSSAO2PostProcess.FragmentUrl, {
-            size: ratio,
-            samplingMode: Constants.TEXTURE_BILINEAR_SAMPLINGMODE,
-            engine: this._scene.getEngine(),
-            textureType,
-            effectWrapper: this._thinSSAORenderingPipeline._ssaoPostProcess,
-        });
+        this._ssaoPostProcess = new SSAO2PassPostProcess(
+            "ssao",
+            {
+                size: ratio,
+                samplingMode: Constants.TEXTURE_BILINEAR_SAMPLINGMODE,
+                engine: this._scene.getEngine(),
+                textureType,
+                effectWrapper: this._thinSSAORenderingPipeline._ssaoPostProcess,
+            },
+            () => this._prepareSSAOEffect()
+        );
         this._ssaoPostProcess.autoClear = false;
 
         this._ssaoPostProcess.onApply = (effect: Effect) => {

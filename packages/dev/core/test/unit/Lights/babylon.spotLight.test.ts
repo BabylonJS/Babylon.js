@@ -35,6 +35,39 @@ describe("SpotLight", () => {
         engine.dispose();
     });
 
+    it("reserves the StandardMaterial diffuse sampler only while the map is enabled", () => {
+        engine.getCaps().maxTexturesImageUnits = 16;
+        const material = new StandardMaterial("mat", scene);
+        const mesh = CreateBox("mesh", {}, scene);
+        mesh.material = material;
+        material.maxSimultaneousLights = 8;
+        const readyTexture = () => {
+            const texture = new Texture(null, scene);
+            vi.spyOn(texture, "isReady").mockReturnValue(true);
+            return texture;
+        };
+        material.diffuseTexture = readyTexture();
+        for (let index = 0; index < 8; index++) {
+            const light = new SpotLight(`spot ${index}`, new Vector3(0, 5, 0), new Vector3(0, -1, 0), Math.PI / 4, 2, scene);
+            light.projectionTexture = readyTexture();
+            light.iesProfileTexture = readyTexture();
+        }
+
+        const previous = StandardMaterial.DiffuseTextureEnabled;
+        try {
+            for (const enabled of [false, true, false]) {
+                StandardMaterial.DiffuseTextureEnabled = enabled;
+                scene.incrementRenderId();
+                const subMesh = mesh.subMeshes[0];
+                material.isReadyForSubMesh(mesh, subMesh);
+                expect(subMesh.materialDefines?.["DIFFUSE"]).toBe(enabled);
+                expect(subMesh.materialDefines?.["LIGHTCOUNT"]).toBe(enabled ? 7 : 8);
+            }
+        } finally {
+            StandardMaterial.DiffuseTextureEnabled = previous;
+        }
+    });
+
     describe("light texture readiness", () => {
         // When a light owns texture resources that are not yet ready (e.g. a SpotLight's
         // projectionTexture or iesProfileTexture), material readiness must reflect that

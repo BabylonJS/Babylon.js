@@ -123,8 +123,8 @@ function GetModuleDeclaration(
                             const group = match[1];
                             if (group[0] === ".") {
                                 const newLocation = path.join(sourceDir, group).replace(/\\/g, "/");
-                                // replaceAll only avaialable by modifying the typescript lib
-                                // which we prefered to not change for now
+                                // replaceAll only available by modifying the typescript lib
+                                // which we preferred to not change for now
                                 line = (line as any).replace(group, newLocation);
                                 // while (line.indexOf("//") > -1) {}
                             } else {

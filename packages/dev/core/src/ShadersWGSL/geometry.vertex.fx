@@ -50,10 +50,11 @@ attribute position : vec3<f32>;
 #endif
 
 #ifdef NEED_UV
-	varying vUV: vec2f;
-
+	// The UV varyings are declared only where the fragment shader reads them, as they count against the engine's limit on
+	// varyings
 	#ifdef ALPHATEST
 	uniform diffuseMatrix: mat4x4f;
+	varying vUV: vec2f;
 	#endif
 	#ifdef BUMP
 	uniform bumpMatrix: mat4x4f;
@@ -62,12 +63,20 @@ attribute position : vec3<f32>;
 	#ifdef REFLECTIVITY
 	uniform reflectivityMatrix: mat4x4f;
 	uniform albedoMatrix: mat4x4f;
+	#if defined(ORMTEXTURE) || defined(SPECULARGLOSSINESSTEXTURE) || defined(REFLECTIVITYTEXTURE)
 	varying vReflectivityUV: vec2f;
+	#endif
+	#ifdef ALBEDOTEXTURE
 	varying vAlbedoUV: vec2f;
+	#endif
 	#endif
 	#ifdef METALLIC_TEXTURE
 	varying vMetallicUV: vec2f;
 	uniform metallicMatrix: mat4x4f;
+	#endif
+	#ifdef MICROSURFACEMAP
+	varying vMicroSurfaceUV: vec2f;
+	uniform microSurfaceMatrix: mat4x4f;
 	#endif
 	#ifdef ROUGHNESS_TEXTURE
 	varying vRoughnessUV: vec2f;
@@ -88,6 +97,20 @@ attribute position : vec3<f32>;
 
 	#ifdef UV2
 	attribute uv2: vec2f;
+	#endif
+
+	// The micro-surface texture brings its UV set when it is a later one, which only it reads
+	#ifdef MICROSURFACEMAP_UV3
+	attribute uv3: vec2f;
+	#endif
+	#ifdef MICROSURFACEMAP_UV4
+	attribute uv4: vec2f;
+	#endif
+	#ifdef MICROSURFACEMAP_UV5
+	attribute uv5: vec2f;
+	#endif
+	#ifdef MICROSURFACEMAP_UV6
+	attribute uv6: vec2f;
 	#endif
 #endif
 
@@ -142,8 +165,8 @@ fn main(input : VertexInputs) -> FragmentInputs {
 
 	#if (defined(VELOCITY) || defined(VELOCITY_LINEAR)) && !defined(BONES_VELOCITY_ENABLED)
 	// Compute velocity before bones computation
-	vCurrentPosition = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
-	vPreviousPosition = uniforms.previousViewProjection * finalPreviousWorld *  vec4f(positionUpdated, 1.0);
+	vertexOutputs.vCurrentPosition = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
+	vertexOutputs.vPreviousPosition = uniforms.previousViewProjection * finalPreviousWorld * vec4f(positionUpdated, 1.0);
 	#endif
 
 #include<bonesVertex>
@@ -208,7 +231,11 @@ fn main(input : VertexInputs) -> FragmentInputs {
 	vertexOutputs.vPositionW = worldPos.xyz / worldPos.w;
 	#endif
 
-	vertexOutputs.position = scene.viewProjection * finalWorld *  vec4f(positionUpdated, 1.0);
+	#ifdef PROJECT_WORLD_VIEW_PROJECTION
+		vertexOutputs.position = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
+	#else
+		vertexOutputs.position = scene.viewProjection * worldPos;
+	#endif
 
 	#include<clipPlaneVertex>
 
@@ -216,7 +243,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 		#ifdef UV1
 			#if defined(ALPHATEST) && defined(ALPHATEST_UV1)
 			vertexOutputs.vUV = (uniforms.diffuseMatrix *  vec4f(uvUpdated, 1.0, 0.0)).xy;
-			#else
+			#elif defined(ALPHATEST)
 			vertexOutputs.vUV = uvUpdated;
 			#endif
 
@@ -236,6 +263,9 @@ fn main(input : VertexInputs) -> FragmentInputs {
 			#ifdef ALBEDO_UV1
 			vertexOutputs.vAlbedoUV = (uniforms.albedoMatrix *  vec4f(uvUpdated, 1.0, 0.0)).xy;
 			#endif
+			#ifdef MICROSURFACEMAP_UV1
+			vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(uvUpdated, 1.0, 0.0)).xy;
+			#endif
 			#ifdef SUBSURFACE_WEIGHT_UV1
 			vertexOutputs.vSubsurfaceWeightUV = (uniforms.subsurfaceWeightMatrix *  vec4f(uvUpdated, 1.0, 0.0)).xy;
 			#endif
@@ -246,7 +276,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 		#ifdef UV2
 			#if defined(ALPHATEST) && defined(ALPHATEST_UV2)
 			vertexOutputs.vUV = (uniforms.diffuseMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;
-			#else
+			#elif defined(ALPHATEST) && (!defined(UV1) || !defined(ALPHATEST_UV1))
 			vertexOutputs.vUV = uv2Updated;
 			#endif
 
@@ -266,12 +296,27 @@ fn main(input : VertexInputs) -> FragmentInputs {
 			#ifdef ALBEDO_UV2
 			vertexOutputs.vAlbedoUV = (uniforms.albedoMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;
 			#endif
+			#ifdef MICROSURFACEMAP_UV2
+			vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(uv2Updated, 1.0, 0.0)).xy;
+			#endif
 			#ifdef SUBSURFACE_WEIGHT_UV2
 			vertexOutputs.vSubsurfaceWeightUV = (uniforms.subsurfaceWeightMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;
 			#endif
 			#ifdef TRANSMISSION_WEIGHT_UV2
 			vertexOutputs.vTransmissionWeightUV = (uniforms.transmissionWeightMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;
 			#endif
+		#endif
+		#ifdef MICROSURFACEMAP_UV3
+		vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(vertexInputs.uv3, 1.0, 0.0)).xy;
+		#endif
+		#ifdef MICROSURFACEMAP_UV4
+		vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(vertexInputs.uv4, 1.0, 0.0)).xy;
+		#endif
+		#ifdef MICROSURFACEMAP_UV5
+		vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(vertexInputs.uv5, 1.0, 0.0)).xy;
+		#endif
+		#ifdef MICROSURFACEMAP_UV6
+		vertexOutputs.vMicroSurfaceUV = (uniforms.microSurfaceMatrix * vec4f(vertexInputs.uv6, 1.0, 0.0)).xy;
 		#endif
 	#endif
 

@@ -19,7 +19,7 @@ import { readFile } from "node:fs/promises";
 import { get as httpsGet } from "node:https";
 import { get as httpGet } from "node:http";
 import { resolve } from "node:path";
-import sharp from "sharp";
+import { chromium } from "@playwright/test";
 
 const inputPath = process.argv[2];
 if (!inputPath) {
@@ -82,24 +82,34 @@ if (isUrl) {
     inputBuffer = await fetchUrl(avatarUrl);
 }
 
-const pipeline = sharp(inputBuffer);
-
-if (zoom !== undefined && zoom < 1) {
-    const { width, height } = await pipeline.metadata();
-    if (width === undefined || height === undefined) {
-        console.error("Unable to determine image dimensions.");
-        process.exit(1);
-    }
-    const cropWidth = Math.round(width * zoom);
-    const cropHeight = Math.round(height * zoom);
-    const left = Math.round((width - cropWidth) / 2);
-    const top = Math.round((height - cropHeight) / 2);
-    pipeline.extract({ left, top, width: cropWidth, height: cropHeight });
+// Decode, crop and resize with the browser's image pipeline (supports PNG, JPEG, WebP, ...).
+const browser = await chromium.launch();
+try {
+    const page = await browser.newPage();
+    const base64 = await page.evaluate(
+        async ({ data, zoom }) => {
+            const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))]));
+            let [sx, sy, sw, sh] = [0, 0, bitmap.width, bitmap.height];
+            if (zoom !== null && zoom < 1) {
+                // Keep at least one source pixel so a small zoom cannot produce an empty crop.
+                sw = Math.max(1, Math.round(bitmap.width * zoom));
+                sh = Math.max(1, Math.round(bitmap.height * zoom));
+                sx = Math.round((bitmap.width - sw) / 2);
+                sy = Math.round((bitmap.height - sh) / 2);
+            }
+            // Fit ("contain") into a transparent 32x32 canvas.
+            const scale = Math.min(32 / sw, 32 / sh);
+            const [dw, dh] = [Math.max(1, Math.round(sw * scale)), Math.max(1, Math.round(sh * scale))];
+            const canvas = new OffscreenCanvas(32, 32);
+            const context = canvas.getContext("2d");
+            context.imageSmoothingQuality = "high";
+            context.drawImage(bitmap, sx, sy, sw, sh, Math.floor((32 - dw) / 2), Math.floor((32 - dh) / 2), dw, dh);
+            const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
+            return btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""));
+        },
+        { data: inputBuffer.toString("base64"), zoom: zoom ?? null }
+    );
+    console.log(base64);
+} finally {
+    await browser.close();
 }
-
-const resizedBuffer = await pipeline
-    .resize(32, 32, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
-    .png()
-    .toBuffer();
-
-console.log(resizedBuffer.toString("base64"));

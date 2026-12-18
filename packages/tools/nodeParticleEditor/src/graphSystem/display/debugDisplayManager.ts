@@ -36,7 +36,7 @@ export class DebugDisplayManager implements IDisplayManager {
         visual.classList.add(styles.debugBlock);
         headerContainer.classList.add(styles.hidden);
         content.classList.add(styles.debugContent);
-        content.innerHTML = "?";
+        content.textContent = "?";
         connections.classList.add(styles.translatedConnections);
         selectionBorder.classList.add(styles.roundSelectionBorder);
     }

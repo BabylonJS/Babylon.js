@@ -14,14 +14,15 @@ import typescript from "@rollup/plugin-typescript";
 import { nodeResolve } from "@rollup/plugin-node-resolve";
 import commonjs from "@rollup/plugin-commonjs";
 import terser from "@rollup/plugin-terser";
-import postcss from "rollup-plugin-postcss";
 import url from "@rollup/plugin-url";
+import { stylesPlugin } from "./rollupStyles.mjs";
 import { copyFileSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { resolve, join, dirname, relative as pathRelative } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import { transform as esbuildTransform } from "esbuild";
 import { downlevelJavaScriptToEs5 } from "../../scripts/downlevelJavaScriptToEs5.mjs";
 import { createTypeScriptEmitPlugins } from "./rollupTypeScript.mjs";
+import { legacyStaticMethodsPlugin } from "./umdLegacyStaticMethods.mjs";
 
 // Repo root — used as the filterRoot for @rollup/plugin-typescript so that
 // `**/*.ts` patterns are matched against repo-relative paths (which never start
@@ -731,6 +732,9 @@ function shouldSuppressRollupWarning(warning) {
  *   When true, uses esbuild for TypeScript transpilation instead of tsc.
  *   ~10x faster builds at the cost of no type checking (types are already
  *   verified by the separate `tsc -b` step).  Defaults to false.
+ * @param {boolean} [options.legacyStaticMethods]
+ *   When true, static methods of exported classes stay constructible in UMD output, as in the
+ *   former ES5 bundles (`new BABYLON.Vector3.Zero()`). Defaults to true, except in es6Mode.
  */
 export function commonUMDRollupConfiguration(options) {
     const {
@@ -748,6 +752,7 @@ export function commonUMDRollupConfiguration(options) {
         es5EntryPoint,
         devMode = false,
         es6Mode = false,
+        legacyStaticMethods = !es6Mode,
     } = options;
 
     const production = mode === "production";
@@ -843,16 +848,16 @@ export function commonUMDRollupConfiguration(options) {
         externalsPlugin,
         aliasPlugin({ entries: aliasEntries }),
         // Rewrite `import * as styles from "*.module.scss"` to a default import
-        // before TS/postcss see it (see plugin doc above).
+        // before TS/the styles plugin see it (see plugin doc above).
         cssModuleNamespaceInteropPlugin(),
         // Inline SVG/PNG/image assets imported from dist/ files as data URIs.
         url({ include: ["**/*.svg", "**/*.png", "**/*.jpg", "**/*.gif"], limit: Infinity }),
         // Handle SCSS/CSS imports from compiled dist/ files (tool packages).
         // Inject styles into <head> at runtime to match the previous bundler
         // style-loader behavior - the editor UMDs do not have a companion
-        // <link> element loading a separate .css file. autoModules treats
-        // *.module.scss / *.module.css as CSS Modules with named exports.
-        postcss({ inject: true, extract: false, minimize: production, use: ["sass"], autoModules: true }),
+        // <link> element loading a separate .css file. *.module.scss / *.module.css
+        // are CSS Modules whose default export is the class-name map.
+        stylesPlugin({ minify: production }),
         ...transpilePlugins,
         nodeResolve({ mainFields: ["browser", "module", "main"], browser: true, extensions: [".ts", ".tsx", ".js", ".jsx"] }),
         commonjs(),
@@ -860,6 +865,7 @@ export function commonUMDRollupConfiguration(options) {
         ...(production ? [createTerserPlugin()] : []),
         ...(minToMax && production ? [copyMinToMaxPlugin(resolve(outputPath), primaryFilename, chunkNames)] : []),
         ...(es5EntryPoint && production ? [generateEs5Plugin(resolve(outputPath), primaryFilename, es5EntryPoint)] : []),
+        ...(legacyStaticMethods ? [legacyStaticMethodsPlugin()] : []),
     ];
 
     /**
@@ -963,7 +969,7 @@ export function commonUMDRollupConfiguration(options) {
                 aliasPlugin({ entries: aliasEntries }),
                 cssModuleNamespaceInteropPlugin(),
                 url({ include: ["**/*.svg", "**/*.png", "**/*.jpg", "**/*.gif"], limit: Infinity }),
-                postcss({ inject: true, extract: false, minimize: production, use: ["sass"], autoModules: true }),
+                stylesPlugin({ minify: production }),
                 ...perEntryTranspilePlugins,
                 nodeResolve({ mainFields: ["browser", "module", "main"], browser: true, extensions: [".ts", ".tsx", ".js", ".jsx"] }),
                 commonjs(),
@@ -971,6 +977,7 @@ export function commonUMDRollupConfiguration(options) {
                 ...(production ? [createTerserPlugin()] : []),
                 ...(minToMax && production ? [copyMinToMaxPlugin(resolve(outputPath), primaryFilename, [chunkName])] : []),
                 ...(es5EntryPoint === chunkName && production ? [generateEs5Plugin(resolve(outputPath), primaryFilename, chunkName)] : []),
+                ...(legacyStaticMethods ? [legacyStaticMethodsPlugin()] : []),
             ];
             return {
                 input: inputFile,

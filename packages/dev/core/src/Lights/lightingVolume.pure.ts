@@ -1,6 +1,16 @@
 /** This file must only contain pure code and pure imports */
 
-import { type AbstractEngine, type Engine, type InternalTexture, type Nullable, type RenderTargetWrapper, type Scene, type ShadowGenerator, type WebGPUEngine } from "core/index";
+import {
+    type AbstractEngine,
+    type DataBuffer,
+    type Engine,
+    type InternalTexture,
+    type Nullable,
+    type RenderTargetWrapper,
+    type Scene,
+    type ShadowGenerator,
+    type WebGPUEngine,
+} from "core/index";
 import { AbortError } from "core/Misc/error";
 import { Constants } from "core/Engines/constants";
 import { Matrix, Vector3, TmpVectors } from "core/Maths/math.vector.pure";
@@ -36,11 +46,21 @@ export class LightingVolume {
     private _readPixelAbortController: Nullable<AbortController> = null;
     private _numFrames = 0;
     private _firstUpdate = true;
+    // Set once a far plane held back by a pending initial update has been asked to prepare its shader (see update).
+    private _farPlanePreparationRequested = false;
     private _currentLightDirection = new Vector3();
+    // Inputs of the side planes as of their last update: the shadow view and the orthographic bounds of the light.
+    private _currentViewMatrix = Matrix.Zero();
+    private _currentOrthoMin = new Vector3();
+    private _currentOrthoMax = new Vector3();
+    // The side planes must be updated whatever their inputs are (new vertex buffer, new shadow map, fast mode activation).
+    private _geometryDirty = true;
     private _positions: Float32Array;
     private _indices: number[];
     private _needFullUpdateUBO = true;
     private _currentShadowDepthTexture: Nullable<InternalTexture>;
+    // GPU buffer the uniform buffer last uploaded to. The uniform buffer can switch to another one on any upload.
+    private _currentParamsBuffer: Nullable<DataBuffer> = null;
 
     private _shadowGenerator?: ShadowGenerator;
     /**
@@ -129,14 +149,48 @@ export class LightingVolume {
 
     /** @internal */
     public _setComputeShaderFastMode(enabled: boolean) {
+        if (enabled && this._cs && !this._cs.fastMode) {
+            this._geometryDirty = true;
+        }
         if (this._cs) {
-            this._cs.fastMode = enabled;
-            this._cs.triggerContextRebuild = enabled;
+            LightingVolume._SetFastMode(this._cs, enabled);
         }
         if (this._cs2) {
-            this._cs2.fastMode = enabled;
-            this._cs2.triggerContextRebuild = enabled;
+            LightingVolume._SetFastMode(this._cs2, enabled);
         }
+    }
+
+    private static _SetFastMode(cs: ComputeShader, enabled: boolean) {
+        // Readiness checks enable fast mode again on each call: only entering it asks for a context check.
+        // A check already requested for a new shadow map, uniform buffer or storage buffer stays pending.
+        cs.triggerContextRebuild = enabled && (cs.triggerContextRebuild || !cs.fastMode);
+        cs.fastMode = enabled;
+    }
+
+    // In fast mode a dispatch does not look at its bindings: every binding change must ask for the check.
+    // The request stays pending until the shader is dispatched, which can be much later for the side planes.
+    private _requestContextCheck() {
+        if (this._cs!.fastMode) {
+            this._cs!.triggerContextRebuild = true;
+        }
+        if (this._cs2!.fastMode) {
+            this._cs2!.triggerContextRebuild = true;
+        }
+    }
+
+    // The only place that binds the shadow map: the generator setter and the per-update check both go through it.
+    private _bindShadowDepthTexture(depthTexture: Nullable<InternalTexture>) {
+        if (depthTexture === this._currentShadowDepthTexture) {
+            return;
+        }
+        this._currentShadowDepthTexture = depthTexture;
+        if (!depthTexture || !this._cs || !this._cs2) {
+            return;
+        }
+        this._cs.setInternalTexture("shadowMap", depthTexture);
+        this._cs2.setInternalTexture("shadowMap", depthTexture);
+        this._requestContextCheck();
+        this._geometryDirty = true;
     }
 
     /**
@@ -224,37 +278,54 @@ export class LightingVolume {
             }
 
             const depthTexture = this._shadowGenerator.getShadowMap()?.depthStencilTexture;
-            if (depthTexture && depthTexture !== this._currentShadowDepthTexture) {
-                this._currentShadowDepthTexture = depthTexture!;
-                this._cs!.triggerContextRebuild = this._cs!.fastMode;
-                this._cs2!.triggerContextRebuild = this._cs2!.fastMode;
-                this._cs!.setInternalTexture("shadowMap", depthTexture);
-                this._cs2!.setInternalTexture("shadowMap", depthTexture);
+            if (depthTexture) {
+                this._bindShadowDepthTexture(depthTexture);
             }
 
+            // A dispatch returns false while its shader or one of its resources is not ready: the update it carried stays pending.
+            let dispatched = true;
+            let sidePlanesPending = false;
             if (this._needUpdateGeometry()) {
                 this._fullUpdateUBO(true);
 
                 const dispatchSize = Math.ceil((this._tesselation + 1) / 32);
 
                 this._engine._debugPushGroup?.(`Update vertices of other planes`);
-                this._cs2!.dispatch(dispatchSize, 1, 1);
+                if (!this._cs2!.dispatch(dispatchSize, 1, 1)) {
+                    this._geometryDirty = true;
+                    dispatched = false;
+                    sidePlanesPending = true;
+                }
                 this._engine._debugPopGroup?.();
             } else {
                 this._fullUpdateUBO();
             }
 
-            const dispatchSize = Math.ceil((this._tesselation + 1) / 8);
+            // The initial update is retried on every call until the side planes run. Unless the frequency asks for the far plane
+            // on every update, it waits for them: a one-shot or throttled volume must not submit it again on each retry.
+            if (!sidePlanesPending || !this._firstUpdate || this._frequency === 1) {
+                const dispatchSize = Math.ceil((this._tesselation + 1) / 8);
 
-            this._engine._debugPushGroup?.(`Update vertices of far plane`);
-            this._cs!.dispatch(dispatchSize, dispatchSize, 1);
-            this._engine._debugPopGroup?.();
+                this._engine._debugPushGroup?.(`Update vertices of far plane`);
+                if (!this._cs!.dispatch(dispatchSize, dispatchSize, 1)) {
+                    dispatched = false;
+                }
+                this._engine._debugPopGroup?.();
+            } else if (!this._farPlanePreparationRequested) {
+                // Not submitted yet, but compiled meanwhile: the far plane can then run as soon as the side planes do.
+                // Asked once: the retries that follow cannot submit it either, and its dispatch checks readiness itself.
+                this._farPlanePreparationRequested = true;
+                this._cs!.isReady();
+            }
 
             if (this._engine._enableGPUDebugMarkers) {
                 this._engine._debugPopGroup?.();
             }
 
-            this._firstUpdate = false;
+            // Until both shaders have run, the next update is not delayed by the frequency (which, at 0, would never come).
+            if (dispatched) {
+                this._firstUpdate = false;
+            }
         } else {
             try {
                 void this._fallbackReadPixelAsync();
@@ -282,15 +353,43 @@ export class LightingVolume {
     }
 
     private _needUpdateGeometry() {
-        if (this._cs?.triggerContextRebuild || (this._light && !this._currentLightDirection.equals(this._light.direction))) {
-            this._currentLightDirection.copyFrom(this._light!.direction);
-            return true;
+        let needUpdate = this._geometryDirty;
+        this._geometryDirty = false;
+
+        const light = this._light;
+        if (!light || !this._shadowGenerator) {
+            return needUpdate;
         }
 
-        return false;
+        if (!this._currentLightDirection.equals(light.direction)) {
+            this._currentLightDirection.copyFrom(light.direction);
+            needUpdate = true;
+        }
+
+        // The side planes are the orthographic bounds of the light transformed by the inverse shadow view:
+        // moving the light or changing its bounds moves them, with the same direction and the same shadow map.
+        const viewMatrix = this._shadowGenerator.viewMatrix;
+        if (!this._currentViewMatrix.equals(viewMatrix)) {
+            this._currentViewMatrix.copyFrom(viewMatrix);
+            needUpdate = true;
+        }
+
+        const minZ = light.shadowMinZ ?? Constants.ShadowMinZ;
+        const maxZ = light.shadowMaxZ ?? Constants.ShadowMaxZ;
+        if (!this._currentOrthoMin.equalsToFloats(light.orthoLeft, light.orthoBottom, minZ)) {
+            this._currentOrthoMin.set(light.orthoLeft, light.orthoBottom, minZ);
+            needUpdate = true;
+        }
+        if (!this._currentOrthoMax.equalsToFloats(light.orthoRight, light.orthoTop, maxZ)) {
+            this._currentOrthoMax.set(light.orthoRight, light.orthoTop, maxZ);
+            needUpdate = true;
+        }
+
+        return needUpdate;
     }
 
     private _createComputeShader() {
+        this._farPlanePreparationRequested = false;
         this._cs = new ComputeShader("updateFarPlaneVertices", this._engine, "lightingVolume", {
             bindingsMapping: {
                 shadowMap: { group: 0, binding: 0 },
@@ -319,12 +418,7 @@ export class LightingVolume {
         }
 
         if (this._shadowGenerator) {
-            const depthTexture = this._shadowGenerator.getShadowMap()?.depthStencilTexture;
-            this._currentShadowDepthTexture = depthTexture || null;
-            if (depthTexture) {
-                this._cs?.setInternalTexture("shadowMap", depthTexture);
-                this._cs2?.setInternalTexture("shadowMap", depthTexture);
-            }
+            this._bindShadowDepthTexture(this._shadowGenerator.getShadowMap()?.depthStencilTexture ?? null);
         }
 
         if (this._uBuffer) {
@@ -461,7 +555,7 @@ export class LightingVolume {
         const light = this._light;
 
         if ((!force && !this._needFullUpdateUBO) || !light || !this._shadowGenerator) {
-            this._uBuffer!.update();
+            this._uploadUBO();
             return;
         }
 
@@ -479,7 +573,21 @@ export class LightingVolume {
         this._uBuffer!.updateVector3("orthoMin", min);
         this._uBuffer!.updateVector3("orthoMax", max);
         this._uBuffer!.updateMatrix("invViewMatrix", invViewMatrix);
-        this._uBuffer!.update();
+        this._uploadUBO();
+    }
+
+    private _uploadUBO() {
+        const uBuffer = this._uBuffer!;
+
+        uBuffer.update();
+
+        // A second upload in a frame goes to another GPU buffer, and the next frame returns to the first one.
+        // Only the buffer current after the upload tells which one the dispatches of this update must bind.
+        const buffer = uBuffer.getBuffer();
+        if (buffer !== this._currentParamsBuffer) {
+            this._currentParamsBuffer = buffer;
+            this._requestContextCheck();
+        }
     }
 
     private _createGeometry() {
@@ -515,6 +623,7 @@ export class LightingVolume {
             this._cs2!.triggerContextRebuild = true;
 
             this._needFullUpdateUBO = true;
+            this._geometryDirty = true;
         }
 
         this._updateGeometry();

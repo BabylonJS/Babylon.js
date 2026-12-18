@@ -1,13 +1,16 @@
 /* eslint-disable no-console */
 import * as fs from "fs";
 import * as path from "path";
-import * as dotenv from "dotenv";
 import * as crypto from "crypto";
 import { globSync } from "glob";
 
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export function populateEnvironment() {
-    dotenv.config({ path: path.resolve(findRootDirectory(), "./.env"), quiet: true });
+    const envFile = path.resolve(findRootDirectory(), "./.env");
+    if (fs.existsSync(envFile)) {
+        // Like dotenv, this does not override variables that are already set.
+        process.loadEnvFile(envFile);
+    }
 }
 
 populateEnvironment();

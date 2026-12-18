@@ -1,0 +1,58 @@
+name: Closure Compiler
+
+# Nightly check that the UMD bundles, built for ES2020, compile with the Google
+# Closure Compiler.
+
+on:
+  schedule:
+    # 1:00 AM PST
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  closure-compile:
+    name: Compile with Closure
+    if: github.event_name != 'schedule' || github.repository == 'BabylonJS/Babylon.js'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Node.js and install dependencies
+        uses: ./.github/actions/setup-node-and-install
+
+      # Install Closure Compiler outside the workspace. Installing it into the
+      # repository re-resolves the whole tree and fails on peer conflicts.
+      - name: Install Closure Compiler
+        run: npm install --prefix "$RUNNER_TEMP/closure-compiler" --no-save --package-lock=false google-closure-compiler
+
+      - name: Change UMD targets to ES2020
+        run: |
+          sed -i 's/ES5/ES2020/g' ./packages/public/umd/babylonjs/tsconfig.build.json
+          sed -i 's/ES5/ES2020/g' ./packages/public/umd/babylonjs-loaders/tsconfig.build.json
+          sed -i 's/ES5/ES2020/g' ./packages/public/umd/babylonjs-serializers/tsconfig.build.json
+
+      - name: Build UMD packages
+        run: npm run build:umd
+
+      - name: Test core
+        run: '"$RUNNER_TEMP/closure-compiler/node_modules/.bin/google-closure-compiler" --js ./packages/public/umd/babylonjs/babylon.max.js --js_output_file file.out.js'
+
+      - name: Test loaders
+        run: '"$RUNNER_TEMP/closure-compiler/node_modules/.bin/google-closure-compiler" --js ./packages/public/umd/babylonjs-loaders/babylonjs.loaders.js --js_output_file loaders.out.js'
+
+      - name: Test serializers
+        run: '"$RUNNER_TEMP/closure-compiler/node_modules/.bin/google-closure-compiler" --js ./packages/public/umd/babylonjs-serializers/babylonjs.serializers.js --js_output_file serializers.out.js'

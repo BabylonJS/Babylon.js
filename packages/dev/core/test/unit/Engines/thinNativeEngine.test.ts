@@ -4,7 +4,6 @@ import { NativeRenderTargetWrapper } from "core/Engines/Native/nativeRenderTarge
 import { NullEngine } from "core/Engines/nullEngine";
 import { RegisterNativeEngineCubeTexture } from "core/Engines/Native/Extensions/nativeEngine.cubeTexture.pure";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
-import "core/Materials/Textures/baseTexture.polynomial";
 import { InternalTextureSource, type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { Constants } from "core/Engines/constants";
 import { EngineStore } from "core/Engines/engineStore";
@@ -415,6 +414,34 @@ describe("ThinNativeEngine", () => {
     });
 
     describe("command scope", () => {
+        const createEngineWithEncoder = () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as ThinNativeEngine;
+            const commands: number[] = [];
+            const submissions: number[][] = [];
+            vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({
+                writeNativeData: (data: Uint32Array) => commands.push(...data),
+                writeFloat32: (value: number) => commands.push(value),
+            } as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
+            vi.stubGlobal("_native", {
+                Engine: class {
+                    public static PROTOCOL_VERSION = -1;
+                    public static COMMAND_SETSCISSOR = new Uint32Array([42]);
+                    public setCommandDataStream() {}
+                    public submitCommands() {
+                        submissions.push(commands.splice(0));
+                    }
+                },
+            });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+                vi.restoreAllMocks();
+            });
+
+            const internals = engine as unknown as { _initializeNativeEngine: (adaptToDeviceRatio: boolean) => void };
+            expect(() => internals._initializeNativeEngine(false)).toThrow("Protocol version mismatch");
+            return { engine, submissions };
+        };
+
         const createEngineWithScope = (onSubmit?: () => void) => {
             const engine = Object.create(ThinNativeEngine.prototype) as TestCommandScopeEngine;
             let active = false;
@@ -437,6 +464,130 @@ describe("ThinNativeEngine", () => {
 
             return engine;
         };
+
+        it("submits commands immediately outside a scope and in order when the scope ends", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+
+            engine.enableScissor(1, 2, 3, 4);
+            engine.beginCommandScope();
+            engine.enableScissor(5, 6, 7, 8);
+            engine.disableScissor();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4]]);
+
+            engine.endCommandScope();
+            engine.enableScissor(9, 10, 11, 12);
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 5, 6, 7, 8, 42, 0, 0, 0, 0],
+                [42, 9, 10, 11, 12],
+            ]);
+        });
+
+        it("rejects nested scopes, including scene renders, without ending the active scope", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const render = vi.fn();
+            const scene = { render };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            engine.beginCommandScope();
+            engine.enableScissor(1, 2, 3, 4);
+            expect(() => engine.beginCommandScope()).toThrow("Command scope already active");
+            expect(() => scene.render()).toThrow("Command scope already active");
+            expect(render).not.toHaveBeenCalled();
+            expect(submissions).toEqual([]);
+            engine.endCommandScope();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4]]);
+            expect(() => engine.endCommandScope()).toThrow("Command scope is not active");
+        });
+
+        it("continues to batch scene renders without an explicit scope", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    engine.disableScissor();
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            scene.render();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4, 42, 0, 0, 0, 0]]);
+        });
+
+        it("rejects ending a scene render's scope without submitting early", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    expect(() => engine.endCommandScope()).toThrow("Cannot end a command scope begun by Scene.render");
+                    engine.disableScissor();
+                    expect(submissions).toEqual([]);
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            scene.render();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4, 42, 0, 0, 0, 0]]);
+            expect(() => engine.endCommandScope()).toThrow("Command scope is not active");
+        });
+
+        it("submits encoded commands after a render exception and permits later frames", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const renderError = new Error("render failed");
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    throw renderError;
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            expect(() => scene.render()).toThrow(renderError);
+            engine.beginCommandScope();
+            engine.disableScissor();
+            engine.endCommandScope();
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 0, 0, 0, 0],
+            ]);
+        });
+
+        it("allows scene-less callers to close a scope after an exception", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const renderError = new Error("render failed");
+
+            expect(() => {
+                engine.beginCommandScope();
+                try {
+                    engine.enableScissor(1, 2, 3, 4);
+                    throw renderError;
+                } finally {
+                    engine.endCommandScope();
+                }
+            }).toThrow(renderError);
+
+            engine.beginCommandScope();
+            engine.disableScissor();
+            engine.endCommandScope();
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 0, 0, 0, 0],
+            ]);
+        });
+
+        it("closes the scope even if native submission throws", () => {
+            const { engine } = createEngineWithEncoder();
+            const native = (engine as unknown as { _engine: { submitCommands: () => void } })._engine;
+            const submitError = new Error("submit failed");
+            vi.spyOn(native, "submitCommands").mockImplementationOnce(() => {
+                throw submitError;
+            });
+
+            engine.beginCommandScope();
+            expect(() => engine.endCommandScope()).toThrow(submitError);
+            expect(() => engine.beginCommandScope()).not.toThrow();
+            expect(() => engine.endCommandScope()).not.toThrow();
+        });
 
         it("closes the command scope when the scene render throws, so later frames still work", () => {
             const engine = createEngineWithScope();
@@ -732,6 +883,113 @@ describe("ThinNativeEngine", () => {
             expect(cube.isReady()).toBe(true);
         });
 
+        const createEnvData = (includeIrradiance = false) => {
+            // smallest .env: magic bytes, JSON manifest, null terminator, one byte per face of a 1x1 cube
+            const manifest = JSON.stringify({
+                version: 2,
+                width: 1,
+                imageType: "image/png",
+                irradiance: includeIrradiance
+                    ? {
+                          x: [1, 2, 3],
+                          y: [4, 5, 6],
+                          z: [7, 8, 9],
+                          xx: [10, 11, 12],
+                          yy: [13, 14, 15],
+                          zz: [16, 17, 18],
+                          yz: [19, 20, 21],
+                          zx: [22, 23, 24],
+                          xy: [25, 26, 27],
+                      }
+                    : undefined,
+                specular: { mipmaps: [0, 1, 2, 3, 4, 5].map((position) => ({ position, length: 1 })) },
+            });
+            const magic = [0x86, 0x16, 0x87, 0x96, 0xf6, 0xd6, 0x96, 0x36];
+            return new Uint8Array([...magic, ...Array.from(manifest, (c) => c.charCodeAt(0)), 0, 1, 2, 3, 4, 5, 6]).buffer;
+        };
+
+        it("exposes supplied ENV irradiance through the public texture", async () => {
+            const engine = createCubeEngine(1);
+            Object.assign(engine, { updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, {
+                loadCubeTextureWithMips: vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess()),
+            });
+
+            const cube = new CubeTexture("environment", engine, { forcedExtension: ".env", buffer: new Uint8Array(createEnvData(true)) });
+            await flushAsync();
+
+            const polynomial = cube.sphericalPolynomial;
+            const components = ["x", "y", "z", "xx", "yy", "zz", "yz", "zx", "xy"] as const;
+            expect(cube.isReady()).toBe(true);
+            expect(polynomial).toBe(cube.getInternalTexture()?._sphericalPolynomial);
+            expect(components.flatMap((component) => polynomial?.[component].asArray())).toEqual(Array.from({ length: 27 }, (_, index) => index + 1));
+        });
+
+        it.each(["environment.env?v=1.2", "environment.ENV?v=1.2"])("loads the ENV of %s from that URL, not from face files", async (url) => {
+            const engine = createCubeEngine(1);
+            const loadFile = vi.fn((_url: string, onSuccess: (data: ArrayBuffer) => void) => onSuccess(createEnvData()));
+            const loadCubeTextureWithMips = vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess());
+            Object.assign(engine, { _loadFile: loadFile, updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, { loadCubeTextureWithMips });
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(loadFile).toHaveBeenCalledTimes(1);
+            expect(loadFile.mock.calls[0][0]).toBe(url);
+            expect(engine._loadFileAsync).not.toHaveBeenCalled();
+            expect(loadCubeTextureWithMips).toHaveBeenCalledTimes(1);
+            expect(loadCubeTextureWithMips.mock.calls[0][1]).toHaveLength(1);
+            expect(cube.gammaSpace).toBe(false);
+            expect(cube.isReady()).toBe(true);
+        });
+
+        it("loads environment.env?fallback=preview.basis as a linear RGBD ENV", async () => {
+            const engine = createCubeEngine(1);
+            const url = "environment.env?fallback=preview.basis";
+            const loadFile = vi.fn((_url: string, onSuccess: (data: ArrayBuffer) => void) => onSuccess(createEnvData()));
+            const loadCubeTextureWithMips = vi.fn((_texture, _data, _invertY, _srgb, onSuccess: () => void) => onSuccess());
+            Object.assign(engine, { _loadFile: loadFile, updateTextureSamplingMode: vi.fn() });
+            Object.assign(engine._engine, { loadCubeTextureWithMips });
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(loadFile).toHaveBeenCalledTimes(1);
+            expect(loadFile.mock.calls[0][0]).toBe(url);
+            expect(loadCubeTextureWithMips).toHaveBeenCalledTimes(1);
+            expect(cube.isReady()).toBe(true);
+            expect(cube.isRGBD).toBe(true);
+            expect(cube.gammaSpace).toBe(false);
+        });
+
+        it("loads the DDS of environment.dds?v=1.2 from that URL, not from face files", async () => {
+            const engine = createCubeEngine();
+            const url = "environment.dds?v=1.2";
+
+            const cube = new CubeTexture(url, engine, { createPolynomials: false });
+            await flushAsync();
+
+            expect(engine._loadFileAsync).toHaveBeenCalledTimes(1);
+            expect(engine._loadFileAsync).toHaveBeenCalledWith(url, undefined, true);
+            expect(engine._engine.loadCubeTexture.mock.calls[0][1]).toHaveLength(1);
+            expect(cube.isReady()).toBe(true);
+        });
+
+        it("keeps six faces for a pathname that only starts like .env (sky.environment?v=1.2)", async () => {
+            const engine = createCubeEngine();
+            const url = "sky.environment?v=1.2";
+            const cube = new CubeTexture(url, engine);
+
+            await flushAsync();
+
+            expect(engine._loadFileAsync).toHaveBeenCalledTimes(6);
+            expect(engine._loadFileAsync).toHaveBeenNthCalledWith(1, `${url}_px.jpg`, undefined, true);
+            expect(engine._engine.loadCubeTexture.mock.calls[0][1]).toHaveLength(6);
+            expect(cube.gammaSpace).toBe(true);
+            expect(cube.isReady()).toBe(true);
+        });
+
         it("preserves explicit six-face loading for a KTX root", async () => {
             const engine = createCubeEngine();
             const files = ["px.ktx", "py.ktx", "pz.ktx", "nx.ktx", "ny.ktx", "nz.ktx"];
@@ -974,6 +1232,7 @@ describe("ThinNativeEngine", () => {
                 initializeTexture: vi.fn(),
                 loadRawTexture: vi.fn(),
                 loadRawTexture3D: vi.fn(),
+                loadRawTexture2DArray: vi.fn(),
                 updateTextureData: vi.fn(),
                 deleteTexture: vi.fn(),
                 getTextureWidth: () => 64,
@@ -2472,6 +2731,242 @@ describe("ThinNativeEngine", () => {
             expect(internalTexture.invertY).toBe(true);
         });
 
+        it("updates raw 2D arrays natively, including individual mip levels", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(null, 4, 4, 2, Constants.TEXTUREFORMAT_RGBA, true, false, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+            const base = new Uint8Array(4 * 4 * 4 * 2);
+            engine.updateRawTexture2DArray(texture, base, Constants.TEXTUREFORMAT_RGBA, true);
+
+            const baseCall = nativeEngine.loadRawTexture2DArray.mock.lastCall!;
+            expect([baseCall[1], baseCall[2], baseCall[3], baseCall[4], baseCall[6], baseCall[7]]).toEqual([base, 4, 4, 2, true, true]);
+            expect(texture._bufferView).toBe(base);
+
+            const mip1 = new Uint8Array(2 * 2 * 4 * 2).map((_, i) => i);
+            engine.updateRawTexture2DArray(texture, mip1, Constants.TEXTUREFORMAT_RGBA, true, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+
+            const layerCalls = nativeEngine.updateTextureData.mock.calls;
+            expect(layerCalls.map((call: unknown[]) => call.slice(2))).toEqual([
+                [0, 0, 2, 2, 0, 1, true, false],
+                [0, 0, 2, 2, 1, 1, true, false],
+            ]);
+            expect(Array.from(layerCalls[1][1] as Uint8Array)).toEqual(Array.from(mip1.subarray(16)));
+            expect(Array.from(texture._bufferViewArray![1] as Uint8Array)).toEqual(Array.from(mip1));
+            expect(texture._bufferView).toBe(base);
+
+            // Rebuilds replay the cached mips with the base descriptor, unaffected by later edits to the caller's buffer.
+            mip1.fill(0);
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            nativeEngine.updateTextureData.mockClear();
+            texture._rebuild();
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![1]).toBe(base);
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![7]).toBe(true);
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => call[8])).toEqual([true, true]);
+            expect(Array.from(nativeEngine.updateTextureData.mock.calls[1][1] as Uint8Array)).toEqual(Array.from({ length: 16 }, (_, i) => i + 16));
+
+            // A regenerating base upload replaces the cached mips, so rebuilds must not replay them.
+            const newBase = new Uint8Array(base.length);
+            engine.updateRawTexture2DArray(texture, newBase, Constants.TEXTUREFORMAT_RGBA, false);
+            expect(texture._bufferViewArray).toBeNull();
+            expect(texture._bufferView).toBe(newBase);
+        });
+
+        it("keeps creation state of raw 2D arrays for mip updates and rebuilds", () => {
+            const { engine } = createEngine();
+            const data = new Uint8Array(4 * 4 * 4 * 2);
+            const texture = engine.createRawTexture2DArray(data, 4, 4, 2, Constants.TEXTUREFORMAT_RGBA, true, true, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+
+            expect(texture.invertY).toBe(true);
+            expect(texture._bufferView).toBe(data);
+        });
+
+        it("regenerates layer mips for image uploads even while generateMipMaps is toggled off", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(null, 4, 4, 3, Constants.TEXTUREFORMAT_RGBA, true, false, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+            const pixels = new Uint8Array(4 * 4 * 4);
+
+            texture.generateMipMaps = false;
+            engine.updateTextureArrayLayerFromImageSource(texture, { data: pixels, width: 4, height: 4 } as any, 2, true);
+
+            expect(nativeEngine.updateTextureData.mock.lastCall!.slice(1)).toEqual([pixels, 0, 0, 4, 4, 2, 0, true, true]);
+            expect(() => engine.updateTextureArrayLayerFromImageSource(texture, { data: pixels, width: 2, height: 2 } as any, 0)).toThrow(/does not match/);
+            expect(() => engine.updateTextureArrayLayerFromImageSource(texture, { width: 4, height: 4 } as any, 0)).toThrow(/createImageBitmap/);
+        });
+
+        it("validates raw 2D array mip updates before keeping rebuild state", () => {
+            const { engine, nativeEngine } = createEngine();
+            const data = new Uint8Array(4 * 4 * 4 * 2);
+            const texture = engine.createRawTexture2DArray(data, 4, 4, 2, Constants.TEXTUREFORMAT_RGBA, true, false, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+            const mip1 = new Uint8Array(2 * 2 * 4 * 2);
+            const update = (bytes: ArrayBufferView, mipLevel: number, invertY = false, type: number = Constants.TEXTURETYPE_UNSIGNED_BYTE) =>
+                engine.updateRawTexture2DArray(texture, bytes, Constants.TEXTUREFORMAT_RGBA, invertY, null, type, mipLevel);
+
+            expect(() => update(mip1, -1)).toThrow(/invalid mip level/);
+            expect(() => update(mip1, 1.5)).toThrow(/invalid mip level/);
+            expect(() => update(mip1, 3)).toThrow(/out of range/);
+            expect(() => update(mip1.subarray(1), 1)).toThrow(/do not hold/);
+            expect(() => update(mip1, 1, true)).toThrow(/same invertY/);
+            expect(() => update(new Float32Array(mip1.length), 1, false, Constants.TEXTURETYPE_FLOAT)).toThrow(/format or type/);
+
+            // A runtime without updateTextureData rejects the update without recording it for rebuilds.
+            const updateTextureData = nativeEngine.updateTextureData;
+            nativeEngine.updateTextureData = undefined;
+            expect(() => update(mip1, 1)).toThrow(/updateTextureData/);
+            nativeEngine.updateTextureData = updateTextureData;
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
+            expect(texture._bufferViewArray).toBeNull();
+            expect(texture.invertY).toBe(false);
+
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            texture._rebuild();
+            expect(nativeEngine.loadRawTexture2DArray).toHaveBeenCalledTimes(1);
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![1]).toBe(data);
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
+
+            const noMips = engine.createRawTexture2DArray(data, 4, 4, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            expect(() => engine.updateRawTexture2DArray(noMips, mip1, Constants.TEXTUREFORMAT_RGBA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1)).toThrow(/out of range/);
+        });
+
+        it("restores image-populated raw 2D array layers after a device reset", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(null, 2, 2, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            const pixels = new Uint8Array(2 * 2 * 4).map((_, i) => i + 1);
+            const bitmap: any = { data: pixels, width: 2, height: 2 };
+
+            engine.updateTextureArrayLayerFromImageSource(texture, bitmap, 1, true);
+            // Closing the bitmap releases its pixels.
+            pixels.fill(0);
+            bitmap.data = undefined;
+
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            texture._rebuild();
+            const rebuiltBase = nativeEngine.loadRawTexture2DArray.mock.lastCall![1] as Uint8Array;
+            // Layer 0 was never written; layer 1 is stored bottom row first to match the invertY upload.
+            expect(Array.from(rebuiltBase)).toEqual([...new Array(16).fill(0), 9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8]);
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![7]).toBe(false);
+
+            // Replacing a layer of a byte-backed array keeps the other layers and leaves the caller's data alone.
+            const data = new Uint8Array(2 * 2 * 4 * 2).fill(7);
+            const byteBacked = engine.createRawTexture2DArray(data, 2, 2, 2, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+            // RGB bitmaps are widened like the native upload does.
+            engine.updateTextureArrayLayerFromImageSource(byteBacked, { data: new Uint8Array(2 * 2 * 3).fill(3), width: 2, height: 2 } as any, 0);
+            expect(Array.from(data)).toEqual(new Array(32).fill(7));
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            byteBacked._rebuild();
+            expect(Array.from(nativeEngine.loadRawTexture2DArray.mock.lastCall![1] as Uint8Array)).toEqual([...new Array(4).fill([3, 3, 3, 255]).flat(), ...new Array(16).fill(7)]);
+        });
+
+        it("keeps regenerated layer mips when replaying cached raw 2D array mips", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(
+                new Uint8Array(4 * 4 * 4 * 2),
+                4,
+                4,
+                2,
+                Constants.TEXTUREFORMAT_RGBA,
+                true,
+                false,
+                Constants.TEXTURE_TRILINEAR_SAMPLINGMODE
+            );
+            const mip1 = new Uint8Array(2 * 2 * 4 * 2);
+            engine.updateRawTexture2DArray(texture, mip1, Constants.TEXTUREFORMAT_RGBA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+            // The layer upload regenerates layer 1's mips after the explicit mip 1 upload.
+            engine.updateTextureArrayLayerFromImageSource(texture, { data: new Uint8Array(4 * 4 * 4), width: 4, height: 4 } as any, 1);
+
+            nativeEngine.updateTextureData.mockClear();
+            texture._rebuild();
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => [call[6], call[7]])).toEqual([[0, 1]]);
+
+            // A newer explicit mip upload covers every layer again.
+            engine.updateRawTexture2DArray(texture, mip1, Constants.TEXTUREFORMAT_RGBA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+            nativeEngine.updateTextureData.mockClear();
+            texture._rebuild();
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => [call[6], call[7]])).toEqual([
+                [0, 1],
+                [1, 1],
+            ]);
+        });
+
+        it("rejects undersized raw 2D array mips and keeps the previous mip for rebuilds", () => {
+            const { engine, nativeEngine } = createEngine();
+            const texture = engine.createRawTexture2DArray(
+                new Uint8Array(4 * 4 * 4 * 2),
+                4,
+                4,
+                2,
+                Constants.TEXTUREFORMAT_RGBA,
+                true,
+                false,
+                Constants.TEXTURE_TRILINEAR_SAMPLINGMODE
+            );
+            const update = (bytes: ArrayBufferView) =>
+                engine.updateRawTexture2DArray(texture, bytes, Constants.TEXTUREFORMAT_RGBA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+            update(new Uint8Array(2 * 2 * 4 * 2).fill(5));
+            const snapshot = texture._bufferViewArray![1];
+
+            // Same-size updates reuse the engine-owned snapshot with the latest bytes.
+            const mip1 = new Uint8Array(2 * 2 * 4 * 2).map((_, i) => i);
+            update(mip1);
+            expect(texture._bufferViewArray![1]).toBe(snapshot);
+
+            // Two bytes split evenly across two layers, but neither holds a 2x2 RGBA8 mip.
+            nativeEngine.updateTextureData.mockClear();
+            expect(() => update(new Uint8Array(2))).toThrow(/do not hold/);
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
+
+            // Rebuilding right after the rejection replays the last successful mip for both layers.
+            texture._rebuild();
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => Array.from(call[1] as Uint8Array))).toEqual([
+                Array.from(mip1.subarray(0, 16)),
+                Array.from(mip1.subarray(16)),
+            ]);
+
+            // A null base update reinitializes the array, so nothing earlier is replayed.
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            engine.updateRawTexture2DArray(texture, null, Constants.TEXTUREFORMAT_RGBA, false);
+            expect(nativeEngine.loadRawTexture2DArray.mock.lastCall![1]).toBeNull();
+            expect(texture._bufferView).toBeNull();
+            expect(texture._bufferViewArray).toBeNull();
+        });
+
+        it("restores layers and authored mips of non-RGBA8 raw 2D arrays after a device reset", () => {
+            const { engine, nativeEngine } = createEngine();
+            const base = new Uint8Array(2 * 2 * 4 * 2).fill(7);
+            const texture = engine.createRawTexture2DArray(base, 2, 2, 2, Constants.TEXTUREFORMAT_BGRA, true, false, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
+            const mip1 = new Uint8Array(4 * 2).map((_, i) => i + 1);
+            engine.updateRawTexture2DArray(texture, mip1, Constants.TEXTUREFORMAT_BGRA, false, null, Constants.TEXTURETYPE_UNSIGNED_BYTE, 1);
+            engine.updateTextureArrayLayerFromImageSource(texture, { data: new Uint8Array(2 * 2 * 4).fill(9), width: 2, height: 2 } as any, 1);
+
+            nativeEngine.loadRawTexture2DArray.mockClear();
+            nativeEngine.updateTextureData.mockClear();
+            texture._rebuild();
+            expect(Array.from(nativeEngine.loadRawTexture2DArray.mock.lastCall![1] as Uint8Array)).toEqual([...new Array(16).fill(7), ...new Array(16).fill(9)]);
+            // Layer 1's regenerated mip is kept; layer 0 gets its authored mip back.
+            expect(nativeEngine.updateTextureData.mock.calls.map((call: unknown[]) => [Array.from(call[1] as Uint8Array), call[6], call[7]])).toEqual([[[1, 2, 3, 4], 0, 1]]);
+
+            // RGB float arrays are stored as RGBA32F, so retained RGB layers are widened with an alpha of 1.
+            const rgbFloat = engine.createRawTexture2DArray(
+                null,
+                1,
+                1,
+                2,
+                Constants.TEXTUREFORMAT_RGB,
+                false,
+                false,
+                Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+                null,
+                Constants.TEXTURETYPE_FLOAT
+            );
+            engine.updateTextureArrayLayerFromImageSource(rgbFloat, { data: new Float32Array([0.25, 0.5, 0.75]), width: 1, height: 1 } as any, 1);
+            rgbFloat._rebuild();
+            const rebuilt = nativeEngine.loadRawTexture2DArray.mock.lastCall![1] as Uint8Array;
+            expect(Array.from(new Float32Array(rebuilt.buffer, rebuilt.byteOffset, rebuilt.byteLength / 4))).toEqual([0, 0, 0, 0, 0.25, 0.5, 0.75, 1]);
+
+            // Layers a rebuild could not reproduce are rejected before anything is written.
+            nativeEngine.updateTextureData.mockClear();
+            expect(() => engine.updateTextureArrayLayerFromImageSource(texture, { data: new Uint8Array(2 * 2 * 3), width: 2, height: 2 } as any, 0)).toThrow(/cannot be stored/);
+            expect(nativeEngine.updateTextureData).not.toHaveBeenCalled();
+        });
+
         it("rebuilds raw volume and cube textures from their latest data", () => {
             const { engine, nativeEngine } = createEngine();
             const data = new Uint8Array(4 * 4 * 4 * 4);
@@ -2882,6 +3377,31 @@ describe("ThinNativeEngine", () => {
                 [2, 2, 0, 1],
                 [1, 1, 0, 2],
             ]);
+            expect(texture.isReady).toBe(true);
+        });
+
+        it.each(["texture.ktx2?v=2", "texture.ktx2?v=1.2", "getTexture.php?file=texture.ktx2"])("loads %s with the KTX loader", async (url) => {
+            const { engine, nativeEngine } = createEngine();
+            const ktx2Data = mockKtx2MipChain();
+
+            const texture = engine.createTexture(url, false, false, null, undefined, null, null, ktx2Data);
+            await flushAsync();
+
+            expect(AbstractEngine.GetCompatibleTextureLoader).toHaveBeenCalledWith(".ktx2", undefined);
+            expect(nativeEngine.loadRawTexture).toHaveBeenCalledOnce();
+            expect(texture.isReady).toBe(true);
+        });
+
+        it("keeps the KTX loader picked by the mime type when the path ends in another loader extension", async () => {
+            const { engine, nativeEngine } = createEngine();
+            const ktx2Data = mockKtx2MipChain();
+
+            const texture = engine.createTexture("lighting.ies?format=ktx2&v=1.2", false, false, null, undefined, null, null, ktx2Data, null, null, null, "image/ktx2");
+            await flushAsync();
+
+            // the .ies loader is not used for KTX2 bytes
+            expect(AbstractEngine.GetCompatibleTextureLoader).toHaveBeenCalledWith(".2", "image/ktx2");
+            expect(nativeEngine.loadRawTexture).toHaveBeenCalledOnce();
             expect(texture.isReady).toBe(true);
         });
 

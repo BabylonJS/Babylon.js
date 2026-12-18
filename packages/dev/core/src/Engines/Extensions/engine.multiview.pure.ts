@@ -32,6 +32,11 @@ export function RegisterEngineMultiview(): void {
         ubo.addUniform("projection", 16);
         ubo.addUniform("vEyePosition", 4);
         ubo.addUniform("inverseProjection", 16);
+        // the temporal data of the view, declared by the WGSL scene UBO (see Scene.finalizeSceneUbo): the layouts must match
+        if (engine.isWebGPU) {
+            ubo.addUniform("previousViewProjection", 16);
+            ubo.addUniform("taaJitter", 2);
+        }
         return ubo;
     }
 
@@ -88,6 +93,25 @@ export function RegisterEngineMultiview(): void {
         this.bindFramebuffer(multiviewTexture, undefined, undefined, undefined, true);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, multiviewTexture._framebuffer);
         if (multiviewTexture._colorTextureArray && multiviewTexture._depthStencilTextureArray) {
+            // The arrays are attached again only when they change: attaching discards what the implicit multisample buffers of
+            // OCULUS_multiview hold, and the depth is not loaded back from the texture. The camera binds the target again after
+            // rendering its render targets (shadow maps, a refraction background), after the depth was cleared for the frame.
+            const attached = multiviewTexture._attachedMultiviewTextures;
+            if (
+                attached &&
+                attached.framebuffer === multiviewTexture._framebuffer &&
+                attached.color === multiviewTexture._colorTextureArray &&
+                attached.depthStencil === multiviewTexture._depthStencilTextureArray &&
+                attached.samples === multiviewTexture.samples
+            ) {
+                return;
+            }
+            multiviewTexture._attachedMultiviewTextures = {
+                framebuffer: multiviewTexture._framebuffer,
+                color: multiviewTexture._colorTextureArray,
+                depthStencil: multiviewTexture._depthStencilTextureArray,
+                samples: multiviewTexture.samples,
+            };
             if (this.getCaps().oculusMultiview) {
                 ext.framebufferTextureMultisampleMultiviewOVR(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, multiviewTexture._colorTextureArray, 0, multiviewTexture.samples, 0, 2);
                 ext.framebufferTextureMultisampleMultiviewOVR(
@@ -147,6 +171,9 @@ export function RegisterEngineMultiview(): void {
     Scene.prototype._createMultiviewUbo = function () {
         this._multiviewSceneUbo = CreateMultiviewUbo(this.getEngine(), "scene_multiview");
         this._multiviewSceneUboIsActive = true;
+        // the new UBO holds no matrices yet
+        this._viewUpdateFlagR = -1;
+        this._projectionUpdateFlagR = -1;
     };
 
     Scene.prototype.createSceneUniformBuffer = function (name?: string, trackUBOsInFrameOrOptions?: boolean | ICreateSceneUboOptions): UniformBuffer {
@@ -201,9 +228,13 @@ export function RegisterEngineMultiview(): void {
         if (!this._multiviewSceneUbo) {
             this._createMultiviewUbo();
         }
+        const output = camera.outputRenderTarget;
         camera.outputRenderTarget = camera._multiviewTexture;
-        this._renderForCamera(camera);
-        camera.outputRenderTarget = null;
+        try {
+            this._renderForCamera(camera);
+        } finally {
+            camera.outputRenderTarget = output;
+        }
 
         // Consume the multiview texture through a shader for each eye
         for (let index = 0; index < camera._rigCameras.length; index++) {
@@ -212,7 +243,7 @@ export function RegisterEngineMultiview(): void {
             engine.setViewport(this._activeCamera.viewport);
             if (this.postProcessManager) {
                 this.postProcessManager._prepareFrame();
-                this.postProcessManager._finalizeFrame(this._activeCamera.isIntermediate);
+                this.postProcessManager._finalizeFrame(this._activeCamera.isIntermediate, this._activeCamera.outputRenderTarget?.renderTarget ?? undefined);
             }
         }
     };

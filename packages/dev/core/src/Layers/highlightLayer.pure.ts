@@ -67,6 +67,7 @@ class GlowBlurPostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinGlowBlurPostProcess(name, engine, direction, kernel, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this.onApplyObservable.add(() => {
             this._effectWrapper.textureWidth = this.width;
@@ -299,9 +300,7 @@ export class HighlightLayer extends EffectLayer {
                 height: blurTextureHeight,
             },
             this._scene,
-            false,
-            true,
-            textureType
+            { type: textureType, generateDepthBuffer: false }
         );
         this._blurTexture.wrapU = Texture.CLAMP_ADDRESSMODE;
         this._blurTexture.wrapV = Texture.CLAMP_ADDRESSMODE;

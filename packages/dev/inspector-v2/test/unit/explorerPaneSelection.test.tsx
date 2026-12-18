@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+// @vitest-environment happy-dom
 
 import { FluentProvider, webLightTheme } from "@fluentui/react-components";
 import { act, type ComponentType, type ReactElement } from "react";

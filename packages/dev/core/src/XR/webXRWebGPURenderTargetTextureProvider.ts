@@ -63,11 +63,11 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
     }
 
     private _wrapColorTexture(texture: GPUTexture): InternalTexture {
-        return this._webgpuEngine.wrapWebGPUTexture(texture);
+        return this._webgpuEngine.wrapWebGPUTexture(texture, false);
     }
 
     private _wrapDepthTexture(texture: GPUTexture, depthStencilFormat: GPUTextureFormat): InternalTexture {
-        const internalTexture = this._webgpuEngine.wrapWebGPUTexture(texture);
+        const internalTexture = this._webgpuEngine.wrapWebGPUTexture(texture, false);
         // The engine derives the color attachment format automatically from the wrapped hardware texture,
         // but the depth attachment format is read from the Babylon InternalTexture.format, which
         // wrapWebGPUTexture does not set. Assign it here from the format the layer was created with.
@@ -150,13 +150,12 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      * passes require the application to request that clear explicitly. Skipping it leaves pixels from prior
      * frames in passthrough regions, producing trails behind moving objects.
      *
-     * Depth and stencil are still cleared on every notification, matching the previous behavior and the
-     * expectations of overlay scenes that draw on top of the main scene.
+     * The scene rendering each pass decides whether to clear or load depth and stencil.
      * @param renderTargetTexture the per-eye render target to clear each frame
      */
     private _attachPerEyeClearObserver(renderTargetTexture: RenderTargetTexture): void {
         let lastColorClearedFrameId = -1;
-        renderTargetTexture.onClearObservable.add((engine) => {
+        renderTargetTexture.onClearObservable.add((engine, state) => {
             // Honor skipInitialClear so this observer preserves the default clear semantics it replaces.
             if (renderTargetTexture.skipInitialClear) {
                 return;
@@ -171,7 +170,11 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
             }
             const clearColor = engine.frameId !== lastColorClearedFrameId;
             const color = isImmersiveAR && scene && !scene.autoClear ? this._transparentClearColor : (renderTargetTexture.clearColor ?? scene?.clearColor ?? null);
-            engine.clear(color, clearColor, true, true);
+            const renderingScene = state.target ?? scene;
+            const clearDepthStencil = renderingScene?.autoClearDepthAndStencil ?? true;
+            if (clearColor || clearDepthStencil) {
+                engine.clear(color, clearColor, clearDepthStencil, clearDepthStencil);
+            }
             if (clearColor) {
                 lastColorClearedFrameId = engine.frameId;
             }

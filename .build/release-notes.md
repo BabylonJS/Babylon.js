@@ -1,65 +1,61 @@
 
+### Addons
+
+- chore(deps): update age-eligible dependencies - by [RaananW](https://github.com/RaananW) ([#19387](https://github.com/BabylonJS/Babylon.js/pull/19387))
+
 ### Core
 
-- Deliver callbacks to every caller of a cached compute effect - by [mmporong](https://github.com/mmporong) ([#19183](https://github.com/BabylonJS/Babylon.js/pull/19183))
-- Native: pass view-space matrices to splat sorting - [_Bug Fix_] by [bkaradzic-microsoft](https://github.com/bkaradzic-microsoft) ([#19182](https://github.com/BabylonJS/Babylon.js/pull/19182))
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
-- Wrap the hue in Color3.HSVtoRGBToRef - [_Bug Fix_] by [SwastikTripathi](https://github.com/SwastikTripathi) ([#19170](https://github.com/BabylonJS/Babylon.js/pull/19170))
-- Native: share auto-generated depth buffers in NativeRenderTargetWrapper.shareDepth - [_Bug Fix_] by [bkaradzic-microsoft](https://github.com/bkaradzic-microsoft) ([#19135](https://github.com/BabylonJS/Babylon.js/pull/19135))
-- WebGPU: asynchronous pipeline creation for mesh draws (opt-in) - by [enriqxxx](https://github.com/enriqxxx) ([#19090](https://github.com/BabylonJS/Babylon.js/pull/19090))
-- KTX2: load the MSC transcoder on a main thread without a DOM - [_Bug Fix_] by [bkaradzic-microsoft](https://github.com/bkaradzic-microsoft) ([#19151](https://github.com/BabylonJS/Babylon.js/pull/19151))
-- Native: support mesh blending when the runtime supports integer color attachments - [_New Feature_] by [bkaradzic-microsoft](https://github.com/bkaradzic-microsoft) ([#19150](https://github.com/BabylonJS/Babylon.js/pull/19150))
-- Native: start with culling disabled like WebGL - [_Bug Fix_] by [bkaradzic-microsoft](https://github.com/bkaradzic-microsoft) ([#19175](https://github.com/BabylonJS/Babylon.js/pull/19175))
-- Fix WebGPU ReflectionBlock fragment irradiance compilation - [_Bug Fix_] by [Popov72](https://github.com/Popov72) ([#19172](https://github.com/BabylonJS/Babylon.js/pull/19172))
-- Fix WebGPU node material cascaded shadow view matrix - [_Bug Fix_] by [Popov72](https://github.com/Popov72) ([#19171](https://github.com/BabylonJS/Babylon.js/pull/19171))
-- Fix WebGPU shadow depth wrapper normal bias - [_Bug Fix_] by [Popov72](https://github.com/Popov72) ([#19173](https://github.com/BabylonJS/Babylon.js/pull/19173))
-- Keep DynamicTexture invertY and premulAlpha when rebuilding after a context loss - by [vladosskins178](https://github.com/vladosskins178) ([#19167](https://github.com/BabylonJS/Babylon.js/pull/19167))
-
-### GUI
-
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
+- Register BaseTexture.sphericalPolynomial for Native and DDS cube textures - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19366](https://github.com/BabylonJS/Babylon.js/pull/19366))
+- Encode linear PBR reflectance textures as sRGB in the glTF exporter - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19266](https://github.com/BabylonJS/Babylon.js/pull/19266))
+- Gaussian Splatting: wait for a render target camera's first sort after the first render - by [marns](https://github.com/marns) ([#19337](https://github.com/BabylonJS/Babylon.js/pull/19337))
+- XR layers: destroy a removed layer once the render state without it is in effect - by [matthargett](https://github.com/matthargett) ([#19244](https://github.com/BabylonJS/Babylon.js/pull/19244))
+- Meshes/Scene: keep Mesh & InstancedMesh hidden classes stable across optional features and cloning - by [matthargett](https://github.com/matthargett) ([#19343](https://github.com/BabylonJS/Babylon.js/pull/19343))
+- WebGPU: report WGSL compilation errors of render effects through onError - by [Popov72](https://github.com/Popov72) ([#19345](https://github.com/BabylonJS/Babylon.js/pull/19345))
+- Add opt-in lazy pointer-up picking after drags - [_New Feature_] by [Popov72](https://github.com/Popov72) ([#19309](https://github.com/BabylonJS/Babylon.js/pull/19309))
+- Add opt-in lazy pointer-up picking after drags - by [Popov72](https://github.com/Popov72) ([#19356](https://github.com/BabylonJS/Babylon.js/pull/19356))
+- Fix SphericalPolynomial.scaleInPlace and addAmbient not reaching the shader (stale cached harmonics) - by [Bboissen](https://github.com/Bboissen) ([#19048](https://github.com/BabylonJS/Babylon.js/pull/19048))
+- Add opt-in lazy pointer-up picking after drags - [_New Feature_] by [Popov72](https://github.com/Popov72) ([#19309](https://github.com/BabylonJS/Babylon.js/pull/19309))
+- Build the material UBO layout before binding it for a non-standalone ShadowDepthWrapper - by [samuelimbert](https://github.com/samuelimbert) ([#19280](https://github.com/BabylonJS/Babylon.js/pull/19280))
+- Fix Path2 curves repeating their start point - by [SwastikTripathi](https://github.com/SwastikTripathi) ([#19352](https://github.com/BabylonJS/Babylon.js/pull/19352))
+- Honor reported WebXR session feature grants on native runtimes - by [matthargett](https://github.com/matthargett) ([#19274](https://github.com/BabylonJS/Babylon.js/pull/19274))
+- Export OpenPBR specular weight maps in KHR_materials_specular - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19265](https://github.com/BabylonJS/Babylon.js/pull/19265))
+- Effect: report a shader file that fails to load through the effect's error path - by [vladosskins178](https://github.com/vladosskins178) ([#19329](https://github.com/BabylonJS/Babylon.js/pull/19329))
+- Find the texture loader when the URL's query string has a dot - by [farisbasha](https://github.com/farisbasha) ([#19340](https://github.com/BabylonJS/Babylon.js/pull/19340))
+- Havok: notify collision ended observers only when a collision ends and drop them with their body - by [Arthur031221](https://github.com/Arthur031221) ([#19331](https://github.com/BabylonJS/Babylon.js/pull/19331))
 
 ### Inspector
 
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
-- Add texture editing to Inspector Lite - by [ryantrem](https://github.com/ryantrem) ([#19176](https://github.com/BabylonJS/Babylon.js/pull/19176))
+- chore(deps): update age-eligible dependencies - by [RaananW](https://github.com/RaananW) ([#19387](https://github.com/BabylonJS/Babylon.js/pull/19387))
+- Playground & Inspector v2: fix full/frame blank-screen crash and add responsive mobile layout - by [matthargett](https://github.com/matthargett) ([#19334](https://github.com/BabylonJS/Babylon.js/pull/19334))
 
 ### Loaders
 
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
+- Encode linear PBR reflectance textures as sRGB in the glTF exporter - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19266](https://github.com/BabylonJS/Babylon.js/pull/19266))
+- Export OpenPBR specular weight maps in KHR_materials_specular - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19265](https://github.com/BabylonJS/Babylon.js/pull/19265))
 
-### Node Editor
+### Materials
 
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
-
-### Node Geometry Editor
-
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
-
-### Node Particle Editor
-
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
-
-### Node Render Graph Editor
-
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
+- Build the material UBO layout before binding it for a non-standalone ShadowDepthWrapper - by [samuelimbert](https://github.com/samuelimbert) ([#19280](https://github.com/BabylonJS/Babylon.js/pull/19280))
 
 ### Playground
 
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
+- chore(deps): update age-eligible dependencies - by [RaananW](https://github.com/RaananW) ([#19387](https://github.com/BabylonJS/Babylon.js/pull/19387))
+- Package the Playground runner on a dedicated origin - by [RaananW](https://github.com/RaananW) ([#19365](https://github.com/BabylonJS/Babylon.js/pull/19365))
+- Playground next: add document sharing and Babylon IntelliSense - by [RaananW](https://github.com/RaananW) ([#19325](https://github.com/BabylonJS/Babylon.js/pull/19325))
+- Playground V3 readers - by [RaananW](https://github.com/RaananW) ([#19364](https://github.com/BabylonJS/Babylon.js/pull/19364))
+- Playground: honor ?norun and Auto-run opt-out in Editor V2 - [_Bug Fix_] by [alexchuber](https://github.com/alexchuber) ([#19351](https://github.com/BabylonJS/Babylon.js/pull/19351))
+- Playground & Inspector v2: fix full/frame blank-screen crash and add responsive mobile layout - by [matthargett](https://github.com/matthargett) ([#19334](https://github.com/BabylonJS/Babylon.js/pull/19334))
 
 ### Sandbox
 
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
+- Playground & Inspector v2: fix full/frame blank-screen crash and add responsive mobile layout - by [matthargett](https://github.com/matthargett) ([#19334](https://github.com/BabylonJS/Babylon.js/pull/19334))
 
 ### Serializers
 
-- Fix(USDZ): prevent duplicate opacity declarations on alpha-blended materials - by [ShakilUrRehman21](https://github.com/ShakilUrRehman21) ([#19166](https://github.com/BabylonJS/Babylon.js/pull/19166))
-
-### Smart Filters
-
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
+- Encode linear PBR reflectance textures as sRGB in the glTF exporter - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19266](https://github.com/BabylonJS/Babylon.js/pull/19266))
+- Fix(STL): use mesh.name for endsolid when exporting individual meshes - by [ShakilUrRehman21](https://github.com/ShakilUrRehman21) ([#19336](https://github.com/BabylonJS/Babylon.js/pull/19336))
+- Export OpenPBR specular weight maps in KHR_materials_specular - by [waywardmonkeys](https://github.com/waywardmonkeys) ([#19265](https://github.com/BabylonJS/Babylon.js/pull/19265))
 
 ### Viewer
 
-- Fix CodeQL code-scanning alerts across the repository - [_Bug Fix_] by [RaananW](https://github.com/RaananW) ([#19180](https://github.com/BabylonJS/Babylon.js/pull/19180))
+- chore(deps): update age-eligible dependencies - by [RaananW](https://github.com/RaananW) ([#19387](https://github.com/BabylonJS/Babylon.js/pull/19387))

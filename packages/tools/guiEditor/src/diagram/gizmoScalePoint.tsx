@@ -1,5 +1,5 @@
 import { type Vector2 } from "core/Maths/math";
-import * as React from "react";
+import type * as React from "react";
 
 // which side of the bounding box are we on?
 export enum ScalePointPosition {

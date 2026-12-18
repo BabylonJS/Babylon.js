@@ -1,4 +1,3 @@
-/* eslint-disable import/no-internal-modules */
 export * from "./v1/index.js";
 export * from "./serializedSmartFilter.js";
 export * from "./smartFilterDeserializer.js";
