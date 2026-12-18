@@ -3564,6 +3564,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 } else {
                     defines.ALPHA_FROM_BASE_COLOR_TEXTURE = false;
                 }
+            } else {
+                // bindForSubMesh binds no texture while textures are disabled, so nothing may sample the environment, the
+                // background or the BRDF lookup table. The environment lighting also needs the table whenever it runs.
+                PrepareDefinesForIBL(scene, null, defines);
+                defines.ENVIRONMENTBRDF = false;
+                defines.ENVIRONMENTBRDF_RGBD = false;
+                defines.REFRACTED_BACKGROUND = false;
+                defines.REFRACTED_ENVIRONMENT = false;
             }
 
             if (this._lightFalloff === Material.LIGHTFALLOFF_STANDARD) {

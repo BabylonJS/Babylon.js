@@ -1,0 +1,357 @@
+import { expect, type Page, test } from "@playwright/test";
+import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
+
+// OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
+const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+
+// How long each case may take to compile its shaders before the test fails.
+const ReadyTimeoutMs = 10000;
+
+// Babylon's convertRoughnessToAverageSlope adds this to the squared roughness.
+const MinimumVariance = 0.0005;
+
+/**
+ * The single-scattering directional albedo Ess of the GGX lobe that Babylon evaluates (GGX distribution, height-correlated
+ * Smith visibility, white Fresnel), seen along the normal, by numerical integration.
+ * @param alpha the GGX alpha, the squared roughness
+ * @returns the fraction of the light that the lobe reflects
+ */
+function directionalAlbedoAtNormalIncidence(alpha: number): number {
+    const a2 = alpha * alpha;
+    const steps = 20000;
+    const step = Math.PI / 2 / steps;
+    let sum = 0;
+    for (let i = 0; i < steps; i++) {
+        const theta = (i + 0.5) * step;
+        const NdotL = Math.cos(theta);
+        // With V along the normal, the half vector bisects the angle between N and L.
+        const NdotH = Math.cos(theta / 2);
+        const distribution = a2 / (Math.PI * (NdotH * NdotH * (a2 - 1) + 1) ** 2);
+        const visibility = 0.5 / (NdotL + Math.sqrt(NdotL * NdotL * (1 - a2) + a2));
+        sum += distribution * visibility * NdotL * Math.sin(theta) * step;
+    }
+    return 2 * Math.PI * sum;
+}
+
+/**
+ * Opens an empty page with the given engine, serving a local blue noise texture, and collects the console and page errors.
+ * @param page the Playwright page
+ * @param engineName the engine to create ("webgl2" or "webgpu")
+ * @returns the errors reported so far and from now on
+ */
+async function setUpPageAsync(page: Page, engineName: "webgl2" | "webgpu"): Promise<string[]> {
+    await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
+    // Shader compilation failures and WebGPU validation errors are reported on the console.
+    const errors: string[] = [];
+    page.on("console", (message) => {
+        if (message.type() === "error") {
+            errors.push(message.text());
+        }
+    });
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
+    await page.waitForSelector("#babylon-canvas");
+    // Check the version first: a published build older than OpenPBRMaterial would never pass the wait below.
+    await page.waitForFunction(() => !!window.BABYLON?.Engine);
+    await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+    await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
+    await page.evaluate(evaluateInitEngine, { engineName });
+    return errors;
+}
+
+interface ICase {
+    name: string;
+    lobe: "metal" | "dielectric" | "coat" | "thin film";
+    roughness: number;
+    // The Fresnel of the lobe at normal incidence, or null to take it from the uncompensated render.
+    fresnel: number | null;
+    // Whether a uniform environment also lights the plane.
+    environment?: boolean;
+}
+
+const Cases: ICase[] = [
+    { name: "rough white metal", lobe: "metal", roughness: 0.7, fresnel: 1 },
+    { name: "rough gray metal", lobe: "metal", roughness: 0.7, fresnel: 0.5 },
+    // A specular IOR of 3 has F0 = 0.25, large enough for the compensation of the dielectric lobe to show.
+    { name: "rough dielectric", lobe: "dielectric", roughness: 0.7, fresnel: 0.25 },
+    { name: "rough coat", lobe: "coat", roughness: 0.7, fresnel: 0.25 },
+    // A substrate IOR of 1 reflects nothing, so only the thin film's Fresnel can drive the compensation.
+    { name: "rough thin film on a substrate of IOR 1", lobe: "thin film", roughness: 0.7, fresnel: null },
+    // The environment lighting must also stop reading the lookup table when textures are disabled.
+    { name: "rough white metal with an environment", lobe: "metal", roughness: 0.7, fresnel: 1, environment: true },
+    // Positive control: a smooth lobe loses almost no energy, so the compensation leaves it alone.
+    { name: "smooth white metal", lobe: "metal", roughness: 0.15, fresnel: 1 },
+];
+
+/**
+ * Renders OpenPBR planes lit head-on by a directional light, and checks that each GGX lobe (metal, dielectric specular and
+ * coat) gets the multiple-scattering energy compensation that MaterialX applies: the single-scattering lobe scaled by
+ * 1 + F (1 - Ess) / Ess. With the view, the light and the normal aligned, the single-scattering lobe is
+ * F / (4 pi alpha^2) times the light's illuminance. Each case is rendered again with the scene's textures disabled, which
+ * unbinds the BRDF lookup table: the material must then drop the compensation, and render the single-scattering lobe.
+ * @param engineName the engine to run the test with ("webgl2" or "webgpu")
+ */
+export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "webgpu") {
+    test(`OpenPBR compensates the energy that rough GGX lobes lose to multiple scattering (${engineName})`, async ({ page }) => {
+        const errors = await setUpPageAsync(page, engineName);
+
+        try {
+            const results = await page.evaluate(
+                async ({ cases, readyTimeoutMs }) => {
+                    const BABYLON = window.BABYLON;
+                    // The narrow lobe of the control far exceeds 1, so the result is read from a float target.
+                    if (!window.engine!.getCaps().textureFloatRender) {
+                        return { unsupported: "Requires float render targets" };
+                    }
+                    const scene = new BABYLON.Scene(window.engine!);
+                    // Not black, so a plane that isn't drawn can't pass for a dark lobe.
+                    scene.clearColor = new BABYLON.Color4(0.3, 0.2, 0.1, 1);
+                    // Write linear values: image processing is left to a post process that this render target doesn't run.
+                    scene.imageProcessingConfiguration.applyByPostProcess = true;
+                    // The narrow lobe of the control is far above the default [0, 30] output clamp.
+                    scene.imageProcessingConfiguration.skipFinalColorClamp = true;
+                    // A distant orthographic camera, so the view direction at the center pixel is the normal to within 1e-3 rad,
+                    // well inside the narrowest lobe.
+                    const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -100), scene);
+                    camera.setTarget(BABYLON.Vector3.Zero());
+                    camera.mode = BABYLON.Camera.ORTHOGRAPHIC_CAMERA;
+                    camera.orthoLeft = -1;
+                    camera.orthoRight = 1;
+                    camera.orthoTop = 1;
+                    camera.orthoBottom = -1;
+                    camera.minZ = 1;
+                    camera.maxZ = 200;
+                    // The light travels along the view direction, so the plane reflects it straight back to the camera.
+                    new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
+                    // The plane faces -Z, toward the camera.
+                    const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 4 }, scene);
+
+                    const size = 16;
+                    const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
+                    target.activeCamera = camera;
+                    target.renderList = [plane];
+
+                    const environmentSize = 4;
+                    const face = new Float32Array(environmentSize * environmentSize * 4).fill(1);
+                    const uniformEnvironment = new BABYLON.RawCubeTexture(
+                        scene,
+                        [face, face, face, face, face, face],
+                        environmentSize,
+                        BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                        BABYLON.Constants.TEXTURETYPE_FLOAT,
+                        false,
+                        false,
+                        BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE
+                    );
+
+                    const renderCenter = async (name: string, material: InstanceType<typeof BABYLON.OpenPBRMaterial>) => {
+                        const deadline = performance.now() + readyTimeoutMs;
+                        while (!target.isReadyForRendering() || !scene.isReady()) {
+                            if (performance.now() > deadline) {
+                                throw new Error(`The "${name}" case did not become ready within ${readyTimeoutMs} ms`);
+                            }
+                            await new Promise((resolve) => setTimeout(resolve, 16));
+                        }
+                        target.render();
+                        const pixel = new Float32Array(4);
+                        // A failed read leaves the buffer zeroed.
+                        if (!(await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1))) {
+                            throw new Error(`The "${name}" case could not read its pixel`);
+                        }
+                        return { value: Array.from(pixel.slice(0, 3)), defines: material.getEffect()?.defines ?? "" };
+                    };
+
+                    const results: { name: string; value: number[]; defines: string; uncompensated: number[]; uncompensatedDefines: string }[] = [];
+                    for (const { name, lobe, roughness, fresnel, environment } of cases) {
+                        scene.environmentTexture = environment ? uniformEnvironment : null;
+                        const material = new BABYLON.OpenPBRMaterial(name, scene);
+                        // Render with the shader the current inputs require, not the previous one while it compiles.
+                        material.allowShaderHotSwapping = false;
+                        if (lobe === "metal") {
+                            material.baseMetalness = 1;
+                            // A white edge tint makes the F82 Fresnel a plain Schlick curve starting at the base color.
+                            const reflectance = fresnel ?? 1;
+                            material.baseColor = new BABYLON.Color3(reflectance, reflectance, reflectance);
+                            material.specularColor = new BABYLON.Color3(1, 1, 1);
+                            material.specularRoughness = roughness;
+                        } else if (lobe === "dielectric") {
+                            // A black base leaves only the specular lobe.
+                            material.baseColor = new BABYLON.Color3(0, 0, 0);
+                            material.specularIor = 3;
+                            material.specularRoughness = roughness;
+                        } else if (lobe === "thin film") {
+                            material.baseColor = new BABYLON.Color3(0, 0, 0);
+                            material.specularIor = 1;
+                            material.specularRoughness = roughness;
+                            material.thinFilmWeight = 1;
+                            material.thinFilmIor = 1.5;
+                            // Near a quarter wave for green, where the film reflects the most.
+                            material.thinFilmThickness = 0.09;
+                        } else {
+                            // A black base without specular leaves only the coat lobe.
+                            material.baseColor = new BABYLON.Color3(0, 0, 0);
+                            material.specularWeight = 0;
+                            material.coatWeight = 1;
+                            material.coatIor = 3;
+                            material.coatRoughness = roughness;
+                        }
+                        plane.material = material;
+
+                        const compensated = await renderCenter(name, material);
+                        // The same material, once its scene stops binding textures.
+                        scene.texturesEnabled = false;
+                        const uncompensated = await renderCenter(name, material);
+                        scene.texturesEnabled = true;
+                        results.push({
+                            name,
+                            ...compensated,
+                            uncompensated: uncompensated.value,
+                            uncompensatedDefines: uncompensated.defines,
+                        });
+                        material.dispose();
+                    }
+                    scene.dispose();
+                    return { results };
+                },
+                { cases: Cases, readyTimeoutMs: ReadyTimeoutMs }
+            );
+            if ("unsupported" in results) {
+                test.skip(true, results.unsupported);
+                return;
+            }
+
+            expect(errors).toEqual([]);
+            const hasDefine = (defines: string, define: string) => defines.split("\n").includes(`#define ${define}`);
+            for (const [index, { name, value, defines, uncompensated, uncompensatedDefines }] of results.results.entries()) {
+                const { roughness, fresnel, environment } = Cases[index];
+                // The compensation needs the BRDF lookup table, which OpenPBR binds even without an environment.
+                expect(hasDefine(defines, "MS_BRDF_ENERGY_CONSERVATION"), name).toBe(true);
+                expect(hasDefine(defines, "ENVIRONMENTBRDF"), name).toBe(true);
+                expect(hasDefine(defines, "REFLECTION"), name).toBe(!!environment);
+                // Without textures nothing binds the table or the environment, so the shader must not read them.
+                expect(hasDefine(uncompensatedDefines, "ENVIRONMENTBRDF"), name).toBe(false);
+                expect(hasDefine(uncompensatedDefines, "REFLECTION"), name).toBe(false);
+
+                const alpha = roughness * roughness + MinimumVariance;
+                const albedo = directionalAlbedoAtNormalIncidence(roughness * roughness);
+                for (let channel = 0; channel < 3; channel++) {
+                    // The Fresnel of a thin film is read back from the single-scattering lobe, F / (4 pi alpha^2).
+                    const channelFresnel = fresnel ?? uncompensated[channel] * 4 * Math.PI * alpha * alpha;
+                    const singleScattering = channelFresnel / (4 * Math.PI * alpha * alpha);
+                    const expected = singleScattering * (1 + (channelFresnel * (1 - albedo)) / albedo);
+                    const message = `${name}, channel ${channel}: read ${JSON.stringify(value)}, without textures ${JSON.stringify(uncompensated)}, F ${channelFresnel.toFixed(4)}, Ess ${albedo.toFixed(4)}, expected ${expected.toFixed(4)}`;
+                    // Without textures, the single-scattering lobe alone, with no environment light.
+                    expect(Math.abs(uncompensated[channel] - singleScattering), message).toBeLessThanOrEqual(0.02 * singleScattering);
+                    if (environment) {
+                        // The environment adds light that this test doesn't predict.
+                        expect(value[channel], message).toBeGreaterThan(expected);
+                    } else {
+                        // 2% covers the 8-bit lookup table. The rough cases sit 10% to 43% above the single-scattering lobe.
+                        expect(Math.abs(value[channel] - expected), message).toBeLessThanOrEqual(0.02 * expected);
+                    }
+                }
+                if (fresnel === null) {
+                    // The film must reflect enough for the compensation to exceed the tolerance, or the case proves nothing.
+                    expect(Math.max(...uncompensated) * 4 * Math.PI * alpha * alpha, name).toBeGreaterThan(0.1);
+                }
+            }
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
+
+    test(`OpenPBR attenuates the base under a thin film whether or not the lobe is compensated (${engineName})`, async ({ page }) => {
+        const errors = await setUpPageAsync(page, engineName);
+        try {
+            const results = await page.evaluate(async (readyTimeoutMs) => {
+                const BABYLON = window.BABYLON;
+                if (!window.engine!.getCaps().textureFloatRender) {
+                    return { unsupported: "Requires float render targets" };
+                }
+                const scene = new BABYLON.Scene(window.engine!);
+                // Not black, so a plane that isn't drawn can't pass for a dark base.
+                scene.clearColor = new BABYLON.Color4(0.3, 0.2, 0.1, 1);
+                scene.imageProcessingConfiguration.applyByPostProcess = true;
+                const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -100), scene);
+                camera.setTarget(BABYLON.Vector3.Zero());
+                camera.mode = BABYLON.Camera.ORTHOGRAPHIC_CAMERA;
+                camera.orthoLeft = -1;
+                camera.orthoRight = 1;
+                camera.orthoTop = 1;
+                camera.orthoBottom = -1;
+                camera.minZ = 1;
+                camera.maxZ = 200;
+                // The light is 60 degrees off the normal and the view, so the center pixel sees the diffuse base, attenuated
+                // by the Fresnel above it, and almost none of the specular lobe.
+                new BABYLON.DirectionalLight("light", new BABYLON.Vector3(-Math.sin(Math.PI / 3), 0, Math.cos(Math.PI / 3)), scene);
+                const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 4 }, scene);
+                const size = 16;
+                const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
+                target.activeCamera = camera;
+                target.renderList = [plane];
+
+                const renderCenter = async (name: string) => {
+                    const deadline = performance.now() + readyTimeoutMs;
+                    while (!target.isReadyForRendering() || !scene.isReady()) {
+                        if (performance.now() > deadline) {
+                            throw new Error(`The "${name}" case did not become ready within ${readyTimeoutMs} ms`);
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 16));
+                    }
+                    target.render();
+                    const pixel = new Float32Array(4);
+                    if (!(await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1))) {
+                        throw new Error(`The "${name}" case could not read its pixel`);
+                    }
+                    return Array.from(pixel.slice(0, 3));
+                };
+
+                const results: Record<string, { compensated: number[]; uncompensated: number[]; defines: string }> = {};
+                for (const thinFilmWeight of [1, 0]) {
+                    const name = thinFilmWeight ? "thin film" : "no thin film";
+                    const material = new BABYLON.OpenPBRMaterial(name, scene);
+                    material.allowShaderHotSwapping = false;
+                    material.baseColor = new BABYLON.Color3(0.8, 0.8, 0.8);
+                    // A substrate of IOR 1 reflects nothing, so without a film the base is not attenuated at all.
+                    material.specularIor = 1;
+                    material.specularRoughness = 0.3;
+                    material.thinFilmWeight = thinFilmWeight;
+                    material.thinFilmIor = 1.5;
+                    material.thinFilmThickness = 0.09;
+                    plane.material = material;
+                    const compensated = await renderCenter(name);
+                    const defines = material.getEffect()?.defines ?? "";
+                    // Without textures, the lookup table is unbound and the lobe is not compensated.
+                    scene.texturesEnabled = false;
+                    const uncompensated = await renderCenter(name);
+                    scene.texturesEnabled = true;
+                    results[name] = { compensated, uncompensated, defines };
+                    material.dispose();
+                }
+                scene.dispose();
+                return { results };
+            }, ReadyTimeoutMs);
+            if ("unsupported" in results) {
+                test.skip(true, results.unsupported);
+                return;
+            }
+
+            expect(errors).toEqual([]);
+            const film = results.results["thin film"];
+            const noFilm = results.results["no thin film"];
+            const message = `with a film ${JSON.stringify([film.compensated, film.uncompensated])}, without ${JSON.stringify([noFilm.compensated, noFilm.uncompensated])}`;
+            expect(film.defines.split("\n"), message).toEqual(expect.arrayContaining(["#define THIN_FILM", "#define ENVIRONMENTBRDF"]));
+            for (let channel = 0; channel < 3; channel++) {
+                // The base is drawn and lit: well above the clear color and the readback noise.
+                expect(noFilm.uncompensated[channel], message).toBeGreaterThan(0.05);
+                // The film reflects about 15% of the light, which the base must lose even without the compensation.
+                expect(film.uncompensated[channel], message).toBeLessThan(0.95 * noFilm.uncompensated[channel]);
+                // A lobe of roughness 0.3 is barely compensated, so the attenuated base must look the same either way.
+                expect(Math.abs(film.compensated[channel] - film.uncompensated[channel]), message).toBeLessThanOrEqual(0.005 * film.uncompensated[channel]);
+            }
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
+}
