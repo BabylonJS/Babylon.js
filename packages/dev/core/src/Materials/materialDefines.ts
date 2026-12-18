@@ -30,6 +30,7 @@ const OtherTexts: string[] = [];
  * Manages the defines for the Material
  */
 export class MaterialDefines {
+    /** Defines if the vertex output should be invariant */
     public VERTEXOUTPUT_INVARIANT = false;
 
     /** @internal */
