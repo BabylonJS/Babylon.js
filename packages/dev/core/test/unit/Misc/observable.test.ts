@@ -145,4 +145,66 @@ describe("Observable", () => {
 
         expect(scope.calls).toEqual([1, 2]);
     });
+
+    describe("hasObservers", () => {
+        it("is false after the only observer is removed with Observer.remove()", () => {
+            const observable = new Observable<number>();
+            const observer = observable.add(() => {});
+
+            observer.remove();
+
+            expect(observable.observers.length).toBe(0);
+            expect(observable.hasObservers()).toBe(false);
+        });
+
+        it("is false after the only observer is removed with Observable.remove()", () => {
+            const observable = new Observable<number>();
+            const observer = observable.add(() => {});
+
+            observable.remove(observer);
+
+            expect(observable.hasObservers()).toBe(false);
+        });
+
+        it("ignores observers removed immediately next to observers removed with defer", () => {
+            const observable = new Observable<number>();
+            const kept = observable.add(() => {});
+            const removedNow = observable.add(() => {});
+            const removedLater = observable.add(() => {});
+
+            removedLater.remove(true);
+            removedNow.remove();
+
+            expect(observable.hasObservers()).toBe(true);
+
+            kept.remove();
+
+            // Only the deferred observer is left, and it is already marked as removed
+            expect(observable.hasObservers()).toBe(false);
+        });
+
+        it("counts a deferred observer once when it is also removed immediately", () => {
+            const observable = new Observable<number>();
+            const callback = () => {};
+            const observer = observable.add(callback);
+            observable.add(() => {});
+
+            observable.removeCallback(callback);
+            observer.remove();
+
+            expect(observable.observers.length).toBe(1);
+            expect(observable.hasObservers()).toBe(true);
+        });
+
+        it("tracks observers added after an immediate removal", () => {
+            const observable = new Observable<number>();
+
+            observable.add(() => {}).remove();
+            const observer = observable.add(() => {});
+            expect(observable.hasObservers()).toBe(true);
+
+            observer.remove();
+            expect(observable.hasObservers()).toBe(false);
+        });
+    });
 });

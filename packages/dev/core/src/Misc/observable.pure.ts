@@ -414,7 +414,8 @@ export class Observable<T> implements IReadonlyObservable<T> {
         const index = this._observers.indexOf(observer);
 
         if (index !== -1) {
-            if (updateCounter) {
+            // Only observers marked by _deferUnregister are counted: removing a live observer immediately must not touch the counter
+            if (updateCounter && observer._willBeUnregistered) {
                 this._numObserversMarkedAsDeleted--;
             }
             this._observers.splice(index, 1);
