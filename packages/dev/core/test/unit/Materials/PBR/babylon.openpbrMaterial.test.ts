@@ -1226,6 +1226,56 @@ describe("OpenPBRMaterial", () => {
                 }
             });
 
+            it("aren't probed for readiness while the effect drawing doesn't sample them", async () => {
+                const material = createMaterialWithEmissionCoat();
+                material.emissionColor = Color3.Black();
+                const mesh = CreateBox("box", {}, scene);
+                mesh.material = material;
+                const subMesh = mesh.subMeshes[0];
+                // A material checks again only in a new frame.
+                const isReady = () => {
+                    scene.incrementRenderId();
+                    return material.isReadyForSubMesh(mesh, subMesh);
+                };
+                engine.getCaps().maxTexturesImageUnits = 64;
+                const textures = createTextures();
+                // Readiness, which starts a delayed load
+                const readiness = textures.map((texture) => vi.spyOn(texture, "isReady").mockReturnValue(true));
+                const delayLoads = textures.map((texture) => vi.spyOn(texture, "delayLoad"));
+                const probed = () => [...readiness, ...delayLoads].some((spy) => spy.mock.calls.length > 0);
+                try {
+                    setTextures(material, textures);
+
+                    // Without an emission, the textures aren't sampled, and aren't probed.
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(probed()).toBe(false);
+
+                    // Nor while textures are disabled, with the emission back.
+                    scene.texturesEnabled = false;
+                    material.emissionColor.set(0.8, 0.8, 0.8);
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(probed()).toBe(false);
+
+                    // Nor while shader hot swapping keeps the previous effect, which doesn't sample them, drawing.
+                    const held = holdOtherEffects(subMesh);
+                    scene.texturesEnabled = true;
+                    expect(isReady()).toBe(true);
+                    expect((subMesh.materialDefines as OpenPBRMaterialDefines).EMISSION_COAT_WEIGHT).toBe(true);
+                    expect(probed()).toBe(false);
+                    held.mockRestore();
+
+                    // The control: once the effect drawing samples them, they are.
+                    await vi.waitFor(() => {
+                        expect(isReady()).toBe(true);
+                        expect(subMesh.effect?.defines).toContain("#define EMISSION_COAT_WEIGHT");
+                    });
+                    expect(readiness.every((spy) => spy.mock.calls.length > 0)).toBe(true);
+                } finally {
+                    // Also the hold on the effects, if an expectation failed while it was on.
+                    vi.restoreAllMocks();
+                }
+            });
+
             it("are waited for only while they are sampled", async () => {
                 // The material's own textures, such as its BRDF lookup, load from data in a browser.
                 const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);

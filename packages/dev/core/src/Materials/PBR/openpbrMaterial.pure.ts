@@ -3053,7 +3053,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         // Wait for the emission coat textures the effect drawing samples, as bindForSubMesh binds them: the effect just taken, or
         // the previous one while shader hot swapping keeps it drawing.
         for (const sampler of this._emissionCoatSamplers) {
-            if (sampler.value && !sampler.value.isReadyOrNotBlocking() && EffectHasDefine(subMesh.effect, sampler.textureDefine)) {
+            if (EffectHasDefine(subMesh.effect, sampler.textureDefine) && sampler.value && !sampler.value.isReadyOrNotBlocking()) {
                 return false;
             }
         }
