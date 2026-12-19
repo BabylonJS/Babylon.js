@@ -9,7 +9,7 @@ import { type Node } from "../node";
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type IGetSetVerticesData, VertexData } from "../Meshes/mesh.vertexData";
 import { TransformNode } from "../Meshes/transformNode.pure";
-import { type SubMesh } from "../Meshes/subMesh.pure";
+import { SubMesh } from "../Meshes/subMesh.pure";
 import { PickingInfo } from "../Collisions/pickingInfo";
 import { type IntersectionInfo } from "../Collisions/intersectionInfo";
 import { type ICullable, BoundingInfo } from "../Culling/boundingInfo";
@@ -874,7 +874,16 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @returns material used for the render pass. If no specific material is used for this render pass, undefined is returned (meaning mesh.material is used for this pass)
      */
     public getMaterialForRenderPass(renderPassId: number): Material | undefined {
-        return this._internalAbstractMeshDataInfo._materialForRenderPass?.[renderPassId];
+        const materialForRenderPass = this._internalAbstractMeshDataInfo._materialForRenderPass;
+        if (!materialForRenderPass) {
+            return undefined;
+        }
+        const material = materialForRenderPass[renderPassId];
+        if (material !== undefined) {
+            return material;
+        }
+        const basePassId = this.getScene().prePassRenderer?._getBaseRenderPassId?.(renderPassId);
+        return basePassId !== undefined && basePassId !== renderPassId ? materialForRenderPass[basePassId] : undefined;
     }
 
     /**
@@ -884,6 +893,10 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public setMaterialForRenderPass(renderPassId: number, material?: Material): void {
         this.resetDrawCache(renderPassId);
+        const companionPassId = this.getScene().prePassRenderer?._getSuspendedRenderPassId?.(renderPassId);
+        if (companionPassId !== undefined && this._internalAbstractMeshDataInfo._materialForRenderPass?.[companionPassId] === undefined) {
+            this.resetDrawCache(companionPassId);
+        }
         if (!this._internalAbstractMeshDataInfo._materialForRenderPass) {
             this._internalAbstractMeshDataInfo._materialForRenderPass = [];
         }
@@ -920,13 +933,39 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         const materialForRenderPass = this._internalAbstractMeshDataInfo._materialForRenderPass;
         if (materialForRenderPass) {
-            // The array is indexed by render pass id and keeps its length when an override is removed: only the passes with a draw
-            // wrapper matter
-            const passCount = Math.min(drawWrappers.length, materialForRenderPass.length);
-            for (let passId = 0; passId < passCount; passId++) {
-                const passMaterial = materialForRenderPass[passId];
-                if (passMaterial && drawWrappers[passId] && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
-                    return true;
+            const prePassRenderer = this.getScene().prePassRenderer;
+            // Both arrays are indexed by render pass id and can retain sparse trailing lengths after removals:
+            // iterate the shorter table so dirtying stays O(min(drawWrappers.length, materialForRenderPass.length))
+            // while preserving exact-pass precedence over inherited suspended-prepass companion passes.
+            if (materialForRenderPass.length < drawWrappers.length) {
+                for (let passId = 0; passId < materialForRenderPass.length; passId++) {
+                    const passMaterial = materialForRenderPass[passId];
+                    if (!passMaterial || (passMaterial !== material && (passMaterial as MultiMaterial).getSubMaterial === undefined)) {
+                        continue;
+                    }
+                    if (drawWrappers[passId]) {
+                        return true;
+                    }
+                    const companionPassId = prePassRenderer?._getSuspendedRenderPassId?.(passId);
+                    if (companionPassId !== undefined && drawWrappers[companionPassId] && materialForRenderPass[companionPassId] === undefined) {
+                        return true;
+                    }
+                }
+            } else {
+                for (let passId = 0; passId < drawWrappers.length; passId++) {
+                    if (!drawWrappers[passId]) {
+                        continue;
+                    }
+                    let passMaterial = materialForRenderPass[passId];
+                    if (passMaterial === undefined) {
+                        const basePassId = prePassRenderer?._getBaseRenderPassId?.(passId);
+                        if (basePassId !== undefined) {
+                            passMaterial = materialForRenderPass[basePassId];
+                        }
+                    }
+                    if (passMaterial && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1162,6 +1201,8 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     public _masterMesh: Nullable<AbstractMesh> = null;
     protected _boundingInfo: Nullable<BoundingInfo> = null;
     protected _boundingInfoIsDirty = true;
+    /** @internal */
+    public _hasCustomBoundingInfo = false;
     /** @internal */
     public _renderId = 0;
 
@@ -1714,6 +1755,24 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     }
 
     /**
+     * Gets this mesh's own bounding info without delegating to `_masterMesh`.
+     * Returns null when this mesh has no own bounding info.
+     * @internal
+     */
+    public _getOwnBoundingInfo(): Nullable<BoundingInfo> {
+        if (this._boundingInfoIsDirty) {
+            if (this._updateBoundingInfo !== AbstractMesh.prototype._updateBoundingInfo) {
+                this._boundingInfoIsDirty = false;
+                this._updateBoundingInfo();
+            } else if (this._boundingInfo) {
+                this._boundingInfoIsDirty = false;
+                this._boundingInfo.update(this.worldMatrixFromCache);
+            }
+        }
+        return this._boundingInfo;
+    }
+
+    /**
      * Returns the bounding info unnafected by instance data.
      * @returns the bounding info of the mesh unaffected by instance data.
      */
@@ -1728,6 +1787,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public setBoundingInfo(boundingInfo: BoundingInfo): AbstractMesh {
         this._boundingInfo = boundingInfo;
+        this._hasCustomBoundingInfo = true;
         return this;
     }
 
@@ -1747,6 +1807,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public buildBoundingInfo(minimum: DeepImmutable<Vector3>, maximum: DeepImmutable<Vector3>, worldMatrix?: DeepImmutable<Matrix>) {
         this._boundingInfo = new BoundingInfo(minimum, maximum, worldMatrix);
+        this._hasCustomBoundingInfo = true;
         return this._boundingInfo;
     }
 
@@ -1928,7 +1989,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     /**
      * @internal
      */
-    public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>): void {
+    public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>, isRawGeometry = false): void {
         if (data) {
             const extend = extractMinAndMax(data, 0, this.getTotalVertices(), bias);
             if (this._boundingInfo) {
@@ -1936,11 +1997,19 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             } else {
                 this._boundingInfo = new BoundingInfo(extend.minimum, extend.maximum);
             }
+            this._hasCustomBoundingInfo = false;
         }
 
         if (this.subMeshes) {
             for (let index = 0; index < this.subMeshes.length; index++) {
-                this.subMeshes[index].refreshBoundingInfo(data);
+                const subMesh = this.subMeshes[index];
+                if (subMesh.refreshBoundingInfo === SubMesh.prototype.refreshBoundingInfo) {
+                    subMesh._refreshBoundingInfo(data, isRawGeometry);
+                } else {
+                    subMesh._geometryBoundingSnapshot = null;
+                    subMesh.refreshBoundingInfo(data);
+                    subMesh._geometryBoundingSnapshot = null;
+                }
             }
         }
 

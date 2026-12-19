@@ -1,4 +1,4 @@
-precision mediump sampler2DArray;
+precision highp sampler2DArray;
 
 varying vec2 vUV;
 uniform sampler2DArray multiviewSampler;

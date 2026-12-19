@@ -16,15 +16,44 @@ import { type Nullable } from "../../../../types";
 import { type Scene } from "../../../../scene.pure";
 import { editableInPropertyPage, PropertyTypeForEdition } from "../../../../Decorators/nodeDecorator";
 import { Logger } from "../../../../Misc/logger";
-import { BindLight, BindLights, EffectHasDefine, PrepareDefinesForLight, PrepareDefinesForLights, PrepareUniformsAndSamplersForLight } from "../../../materialHelper.functions";
+import {
+    AddMissingUniformsAndSamplersOfLightKind,
+    BindLight,
+    BindLights,
+    EffectHasDefine,
+    PrepareDefinesForLight,
+    PrepareDefinesForLights,
+    PrepareUniformsAndSamplersForLight,
+} from "../../../materialHelper.functions";
 import { ShaderLanguage } from "../../../../Materials/shaderLanguage";
 import { RegisterClass } from "../../../../Misc/typeStore";
+
+// For each effect, whether it was compiled for clustered lights, whose fragments read the view depth
+const EffectsWithClusteredLights = /*#__PURE__*/ new WeakMap<Effect, boolean>();
+
+function EffectHasClusteredLights(effect: Effect): boolean {
+    let hasClusteredLights = EffectsWithClusteredLights.get(effect);
+    if (hasClusteredLights === undefined) {
+        // As the preprocessor condition defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0
+        hasClusteredLights = /#define CLUSTLIGHT_BATCH [1-9]/.test(effect.defines);
+        EffectsWithClusteredLights.set(effect, hasClusteredLights);
+    }
+    return hasClusteredLights;
+}
 
 /**
  * Block used to add light in the fragment shader
  */
 export class LightBlock extends NodeMaterialBlock {
+    /** Only clustered lights read the view depth of the fragments, which StandardMaterial and PBRMaterial guard the same way */
+    private static readonly _ClusteredLightsCondition = "defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0";
+
     private _lightId: number = 0;
+
+    /** The uniform of the scene's view matrix that the block reads when its view input isn't connected, or "" (see _emitViewMatrix) */
+    private _fallbackViewName = "";
+    /** The define of the block's light slots with cascaded shadow maps, which read that uniform (see prepareDefines) */
+    private _fallbackViewDefine = "";
 
     /**
      * Gets or sets the light associated with this block
@@ -173,6 +202,9 @@ export class LightBlock extends NodeMaterialBlock {
         this._initShaderSourceAsync(state.shaderLanguage);
 
         state._excludeVariableName("vViewDepth");
+
+        this._fallbackViewName = "";
+        this._fallbackViewDefine = "";
     }
 
     private async _initShaderSourceAsync(shaderLanguage: ShaderLanguage) {
@@ -254,6 +286,19 @@ export class LightBlock extends NodeMaterialBlock {
                 defines.rebuild();
             }
         }
+
+        if (this._fallbackViewDefine) {
+            // The slots whose shadowsVertex the block emits: the cascaded shadow maps of their lights read the fallback view matrix
+            let cascadedShadowMaps = false;
+            if (this.light && !this.generateOnlyFragmentCode) {
+                cascadedShadowMaps = !!defines["SHADOWCSM" + this._lightId];
+            } else {
+                for (let lightIndex = 0; lightIndex < nodeMaterial.maxSimultaneousLights; lightIndex++) {
+                    cascadedShadowMaps ||= !!defines["SHADOWCSM" + lightIndex];
+                }
+            }
+            defines.setValue(this._fallbackViewDefine, cascadedShadowMaps, true);
+        }
     }
 
     /**
@@ -317,9 +362,10 @@ export class LightBlock extends NodeMaterialBlock {
      * @param uniformBuffers - the uniform buffers
      */
     public override updateUniformsAndSamples(state: NodeMaterialBuildState, nodeMaterial: NodeMaterial, defines: NodeMaterialDefines, uniformBuffers: string[]) {
-        state.samplers.push("areaLightsLTC1Sampler");
-        state.samplers.push("areaLightsLTC2Sampler");
-        for (let lightIndex = 0; lightIndex < nodeMaterial.maxSimultaneousLights; lightIndex++) {
+        // The slot of the block's light, or those of all the lights of the mesh
+        const firstLightIndex = this.light ? this._lightId : 0;
+        const lightIndexEnd = this.light ? this._lightId + 1 : nodeMaterial.maxSimultaneousLights;
+        for (let lightIndex = firstLightIndex; lightIndex < lightIndexEnd; lightIndex++) {
             if (!defines["LIGHT" + lightIndex]) {
                 break;
             }
@@ -337,6 +383,18 @@ export class LightBlock extends NodeMaterialBlock {
                 state.shaderLanguage === ShaderLanguage.WGSL,
                 !!defines["SHADOWCSMUBO" + lightIndex]
             );
+            if (onlyUpdateBuffersList) {
+                AddMissingUniformsAndSamplersOfLightKind(
+                    lightIndex,
+                    state.uniforms,
+                    state.samplers,
+                    defines["PROJECTEDLIGHTTEXTURE" + lightIndex],
+                    defines["IESLIGHTTEXTURE" + lightIndex],
+                    defines["CLUSTLIGHT" + lightIndex],
+                    defines["RECTAREALIGHTEMISSIONTEXTURE" + lightIndex],
+                    state.shaderLanguage === ShaderLanguage.WGSL
+                );
+            }
         }
     }
 
@@ -366,12 +424,71 @@ export class LightBlock extends NodeMaterialBlock {
         } else {
             BindLight(this.light, this._lightId, scene, effect, true);
         }
+
+        // Only the effects that declare the fallback view matrix (see _emitViewMatrix), which can be one drawn while its replacement compiles
+        if (this._fallbackViewName && (EffectHasDefine(effect, this._fallbackViewDefine) || EffectHasClusteredLights(effect))) {
+            effect.setMatrix(this._fallbackViewName, scene.getViewMatrix());
+        }
+    }
+
+    /**
+     * Emits the view matrix that the view depth of clustered lights and cascaded shadow maps read: the view input, or else the scene's,
+     * from a uniform that only effects with one of those readers declare and bind, so that a graph without the input (such as one
+     * parsed into a built material, which doesn't configure its blocks again) works without spending a uniform on the other effects
+     * @param state defines the build state of the stage that reads the matrix
+     * @returns the expression of the matrix
+     */
+    private _emitViewMatrix(state: NodeMaterialBuildState): string {
+        if (this.view.isConnected) {
+            return this.view.associatedVariableName;
+        }
+        if (!this._fallbackViewName) {
+            this._fallbackViewName = state._getFreeVariableName("u_view");
+            this._fallbackViewDefine = state._getFreeDefineName("LIGHTBLOCKCSM");
+        }
+        state._emitUniformFromString(this._fallbackViewName, NodeMaterialBlockConnectionPointTypes.Matrix, this._getFallbackViewCondition());
+        return (state.shaderLanguage === ShaderLanguage.WGSL ? "uniforms." : "") + this._fallbackViewName;
+    }
+
+    /**
+     * Gets the preprocessor condition of the shaders that read the fallback view matrix
+     * @returns the condition
+     */
+    private _getFallbackViewCondition(): string {
+        return `defined(${this._fallbackViewDefine}) || (${LightBlock._ClusteredLightsCondition})`;
+    }
+
+    /**
+     * Gets the view depth that clustered lights read, positive in front of the camera in both handednesses
+     * @param state defines the build state
+     * @param viewMatrix defines the expression of the view matrix
+     * @param worldPosition defines the expression of the world position
+     * @returns the expression of the view depth
+     */
+    private _getViewDepth(state: NodeMaterialBuildState, viewMatrix: string, worldPosition: string): string {
+        const scene = state.sharedData.nodeMaterial.getScene();
+        return `${scene.useRightHandedSystem ? "-" : ""}(${viewMatrix} * ${worldPosition}).z`;
+    }
+
+    /**
+     * Gets the replacements that make an include written for any light slot the code of the slot of the block's light, as the shader
+     * processor does for the includes it repeats over the light slots
+     * @param state defines the build state
+     * @returns the replacements
+     */
+    private _getLightSlotReplaceStrings(state: NodeMaterialBuildState): { search: RegExp; replace: string }[] {
+        const replaceStrings: { search: RegExp; replace: string }[] = [];
+        if (!state.supportUniformBuffers) {
+            // Without uniform buffers, the members of the light's uniform block (light{X}.vLightData) are declared as uniforms (vLightData{X})
+            replaceStrings.push({ search: /light\{X\}\.(\w*)/g, replace: "$1{X}" });
+        }
+        replaceStrings.push({ search: /{X}/g, replace: this._lightId.toString() });
+        return replaceStrings;
     }
 
     private _injectVertexCode(state: NodeMaterialBuildState) {
         const worldPos = this.worldPosition;
         const comments = `//${this.name}`;
-        const scene = state.sharedData.nodeMaterial.getScene();
 
         // Declaration
         if (!this.light) {
@@ -380,8 +497,6 @@ export class LightBlock extends NodeMaterialBlock {
                 repeatKey: "maxSimultaneousLights",
             });
             this._lightId = 0;
-
-            state.sharedData.dynamicUniformBlocks.push(this);
         } else {
             this._lightId = (state.counters["lightCounter"] !== undefined ? state.counters["lightCounter"] : -1) + 1;
             state.counters["lightCounter"] = this._lightId;
@@ -390,11 +505,13 @@ export class LightBlock extends NodeMaterialBlock {
                 state.supportUniformBuffers ? "lightVxUboDeclaration" : "lightVxFragmentDeclaration",
                 comments,
                 {
-                    replaceStrings: [{ search: /{X}/g, replace: this._lightId.toString() }],
+                    replaceStrings: this._getLightSlotReplaceStrings(state),
                 },
                 this._lightId.toString()
             );
         }
+        // The resources of its light slots (see updateUniformsAndSamples)
+        state.sharedData.dynamicUniformBlocks.push(this);
 
         // Inject code in vertex
         const worldPosVaryingName = "v_" + worldPos.associatedVariableName;
@@ -403,27 +520,41 @@ export class LightBlock extends NodeMaterialBlock {
             state.compilationString += (state.shaderLanguage === ShaderLanguage.WGSL ? "vertexOutputs." : "") + `${worldPosVaryingName} = ${worldPos.associatedVariableName};\n`;
         }
 
+        const viewMatrix = this._emitViewMatrix(state);
+
         if (this.light) {
             state.compilationString += state._emitCodeFromInclude("shadowsVertex", comments, {
                 replaceStrings: [
-                    { search: /{X}/g, replace: this._lightId.toString() },
+                    ...this._getLightSlotReplaceStrings(state),
                     { search: /worldPos/g, replace: worldPos.associatedVariableName },
-                    { search: state.shaderLanguage === ShaderLanguage.WGSL ? /uniforms\.view/g : /\bview\b/g, replace: this.view.associatedVariableName },
+                    { search: state.shaderLanguage === ShaderLanguage.WGSL ? /uniforms\.view/g : /\bview\b/g, replace: viewMatrix },
                 ],
             });
         } else {
             state.compilationString += `${state._declareLocalVar("worldPos", NodeMaterialBlockConnectionPointTypes.Vector4)} = ${worldPos.associatedVariableName};\n`;
-            if (this.view.isConnected) {
-                state.compilationString += `${state._declareLocalVar("view", NodeMaterialBlockConnectionPointTypes.Matrix)} = ${this.view.associatedVariableName};\n`;
-                state._emitVaryingFromString("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float);
-                state.compilationString +=
-                    (state.shaderLanguage === ShaderLanguage.WGSL ? "vertexOutputs." : "") +
-                    `vViewDepth = ${scene.useRightHandedSystem ? "-" : ""}(${this.view.associatedVariableName} * ${worldPos.associatedVariableName}).z;\n`;
+            // The view that shadowsVertex reads, from a fallback matrix only where it is declared
+            const viewCondition = this.view.isConnected ? "" : this._getFallbackViewCondition();
+            if (viewCondition) {
+                state.compilationString += `#if ${viewCondition}\n`;
+            }
+            state.compilationString += `${state._declareLocalVar("view", NodeMaterialBlockConnectionPointTypes.Matrix)} = ${viewMatrix};\n`;
+            if (viewCondition) {
+                state.compilationString += `#endif\n`;
             }
             state.compilationString += state._emitCodeFromInclude("shadowsVertex", comments, {
                 repeatKey: "maxSimultaneousLights",
                 substitutionVars: state.shaderLanguage === ShaderLanguage.WGSL ? "uniforms.view,view" : undefined,
             });
+        }
+
+        // For the light slots of every block that reads it (the first block to declare it writes it). Without clustered lights, the varying
+        // would only take up an inter-stage location.
+        if (state._emitVaryingFromString("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float, LightBlock._ClusteredLightsCondition)) {
+            state.compilationString += `#if ${LightBlock._ClusteredLightsCondition}\n`;
+            state.compilationString +=
+                (state.shaderLanguage === ShaderLanguage.WGSL ? "vertexOutputs." : "") +
+                `vViewDepth = ${this._getViewDepth(state, viewMatrix, worldPos.associatedVariableName)};\n`;
+            state.compilationString += `#endif\n`;
         }
     }
 
@@ -441,7 +572,7 @@ export class LightBlock extends NodeMaterialBlock {
                 state.supportUniformBuffers ? "lightUboDeclaration" : "lightFragmentDeclaration",
                 comments,
                 {
-                    replaceStrings: [{ search: /{X}/g, replace: this._lightId.toString() }],
+                    replaceStrings: this._getLightSlotReplaceStrings(state),
                 },
                 this._lightId.toString()
             );
@@ -477,6 +608,8 @@ export class LightBlock extends NodeMaterialBlock {
         const worldPos = this.worldPosition;
 
         let worldPosVariableName = worldPos.associatedVariableName;
+        // The view matrix of the fragment-only code (the vertex code emits its own)
+        const viewMatrix = this.generateOnlyFragmentCode ? this._emitViewMatrix(state) : "";
         if (this.generateOnlyFragmentCode) {
             worldPosVariableName = state._getFreeVariableName("globalWorldPos");
             state._emitFunction("light_globalworldpos", `${state._declareLocalVar(worldPosVariableName, NodeMaterialBlockConnectionPointTypes.Vector3, false, true)};\n`, comments);
@@ -484,7 +617,7 @@ export class LightBlock extends NodeMaterialBlock {
 
             state.compilationString += state._emitCodeFromInclude("shadowsVertex", comments, {
                 repeatKey: "maxSimultaneousLights",
-                substitutionVars: `worldPos,${worldPos.associatedVariableName}`,
+                substitutionVars: `${isWGSL ? "uniforms.view" : "view"},${viewMatrix},worldPos,${worldPos.associatedVariableName}`,
             });
         } else {
             worldPosVariableName = accessor + "v_" + worldPosVariableName + ".xyz";
@@ -501,6 +634,12 @@ export class LightBlock extends NodeMaterialBlock {
         state._emitFunctionFromInclude("lightsFragmentFunctions", comments, {
             replaceStrings: [replaceString],
         });
+        // The LTC textures of area lights, which lightsFragmentFunctions declares and AreaLight.transferTexturesToEffect binds
+        for (const sampler of ["areaLightsLTC1Sampler", "areaLightsLTC2Sampler"]) {
+            if (state.samplers.indexOf(sampler) === -1) {
+                state.samplers.push(sampler);
+            }
+        }
 
         state._emitFunctionFromInclude("shadowsFragmentFunctions", comments, {
             replaceStrings: [replaceString],
@@ -513,8 +652,10 @@ export class LightBlock extends NodeMaterialBlock {
             if (state._registerTempVariable("viewDirectionW")) {
                 state.compilationString += `${state._declareLocalVar("viewDirectionW", NodeMaterialBlockConnectionPointTypes.Vector3)} = normalize(${this.cameraPosition.associatedVariableName} - ${worldPosVariableName});\n`;
             }
-            if (this.generateOnlyFragmentCode && this.view.isConnected) {
-                state.compilationString += `${state._declareLocalVar("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float)} = (${this.view.associatedVariableName} * ${worldPos.associatedVariableName}).z;\n`;
+            if (this.generateOnlyFragmentCode) {
+                state.compilationString += `#if ${LightBlock._ClusteredLightsCondition}\n`;
+                state.compilationString += `${state._declareLocalVar("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float)} = ${this._getViewDepth(state, viewMatrix, worldPos.associatedVariableName)};\n`;
+                state.compilationString += `#endif\n`;
             }
 
             state.compilationString += isWGSL ? `var info: lightingInfo;\n` : `lightingInfo info;\n`;
@@ -537,10 +678,13 @@ export class LightBlock extends NodeMaterialBlock {
                     { search: /fragmentInputs\.vPositionW/g, replace: worldPosVariableName + ".xyz" },
                     { search: /uniforms\.vReflectivityColor/g, replace: "vReflectivityColor" },
                 ];
+                if (this.generateOnlyFragmentCode) {
+                    replaceString.push({ search: /fragmentInputs\.vViewDepth/g, replace: "vViewDepth" });
+                }
             }
 
             state.compilationString += state._emitCodeFromInclude("lightFragment", comments, {
-                replaceStrings: [{ search: /{X}/g, replace: this._lightId.toString() }, ...replaceString],
+                replaceStrings: [...this._getLightSlotReplaceStrings(state), ...replaceString],
             });
         } else {
             let substitutionVars = `vPositionW,${worldPosVariableName}.xyz`;

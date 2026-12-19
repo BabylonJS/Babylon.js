@@ -47,7 +47,12 @@
 
 #ifdef REFRACTED_BACKGROUND
     var backgroundRefractionSamplerSampler: sampler;
-    var backgroundRefractionSampler: texture_2d<f32>;
+    #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+        // the view of each eye in a layer, rendered with the eye's view-projection
+        var backgroundRefractionSampler: texture_2d_array<f32>;
+    #else
+        var backgroundRefractionSampler: texture_2d<f32>;
+    #endif
 #endif
 
 #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING

@@ -42,6 +42,8 @@ export class InstancedMesh extends AbstractMesh {
     public _distanceToCamera: number = 0;
     /** @internal */
     public _previousWorldMatrix: Nullable<Matrix> = null;
+    /** @internal the previous world matrices kept by the eyes of a rig after the first (see GetEyeIndex) */
+    public _previousWorldMatricesOfEyes: Nullable<Matrix[]> = null;
 
     /**
      * Creates a new InstancedMesh object from the mesh source.
@@ -80,6 +82,7 @@ export class InstancedMesh extends AbstractMesh {
             // without skeleton or morphTargetManager, use bounding info of source mesh directly
             const boundingInfo = source.getBoundingInfo();
             this.buildBoundingInfo(boundingInfo.minimum, boundingInfo.maximum);
+            this._hasCustomBoundingInfo = source._hasCustomBoundingInfo;
         } else {
             this.refreshBoundingInfo(true, true);
         }
@@ -406,7 +409,13 @@ export class InstancedMesh extends AbstractMesh {
         }
 
         const bias = this._sourceMesh.geometry ? this._sourceMesh.geometry.boundingBias : null;
-        this._refreshBoundingInfo(this._sourceMesh._getData(options, null, VertexBuffer.PositionKind), bias);
+        const isRawGeometry = !(
+            options.cache ||
+            (options.applyMorph && this._sourceMesh.morphTargetManager) ||
+            (options.applySkeleton && this._sourceMesh.skeleton) ||
+            (options.applyBakedVertexAnimation && this._sourceMesh.bakedVertexAnimationManager?.isEnabled)
+        );
+        this._refreshBoundingInfo(this._sourceMesh._getData(options, null, VertexBuffer.PositionKind), bias, isRawGeometry);
         return this;
     }
 

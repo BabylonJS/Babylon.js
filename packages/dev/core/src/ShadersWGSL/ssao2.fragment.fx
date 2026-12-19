@@ -42,8 +42,7 @@ var textureSampler: texture_2d<f32>;
 #ifdef ORTHOGRAPHIC_CAMERA
 	uniform viewport: vec4f;
 #else
-	uniform xViewport: f32;
-	uniform yViewport: f32;
+	uniform inverseProjection: mat4x4f;
 #endif
 	uniform depthProjection: mat3x3f;
 	uniform maxZ: f32;
@@ -77,7 +76,10 @@ var textureSampler: texture_2d<f32>;
 	#ifdef ORTHOGRAPHIC_CAMERA
 		var vViewRay: vec3f =  vec3f(mix(uniforms.viewport.x, uniforms.viewport.y, input.vUV.x), mix(uniforms.viewport.z, uniforms.viewport.w, input.vUV.y), depthSign);
 	#else
-		var vViewRay: vec3f =  vec3f((input.vUV.x * 2.0 - 1.0)*uniforms.xViewport, (input.vUV.y * 2.0 - 1.0)*uniforms.yViewport, depthSign);
+		// the view ray of the pixel, scaled to the unit view depth: any depth between the near and far planes unprojects to a point of the ray,
+		// with both depth ranges ([-1, 1] and [0, 1]) and with reversed depth (and its w is positive). The projection may be off-axis (eyes of XR headsets)
+		var viewRayPoint: vec4f = uniforms.inverseProjection * vec4f(input.vUV * 2.0 - 1.0, 0.5, 1.0);
+		var vViewRay: vec3f =  vec3f(viewRayPoint.xy / abs(viewRayPoint.z), depthSign);
 	#endif
 		var vDepthFactor: vec3f = uniforms.depthProjection *  vec3f(1.0, 1.0, depth);
 		var origin: vec3f = vViewRay * vDepthFactor;
