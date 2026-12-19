@@ -153,7 +153,8 @@ describe("OpenPBRMaterial subsurface scattering with stereo rigs", () => {
         const gBufferTexture = (geometryBuffer: GeometryBufferRenderer, type: number) => geometryBuffer.getGBuffer().textures[geometryBuffer.getTextureIndex(type)];
         // the legacy geometry buffer keeps rendering the irradiance bound to the material
         scene.customRenderTargets.push(legacy.getGBuffer());
-        material.sssIrradianceTexture = gBufferTexture(legacy, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
+        const legacyIrradiance = gBufferTexture(legacy, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
+        material.sssIrradianceTexture = legacyIrradiance;
         material.sssDepthTexture = gBufferTexture(legacy, GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE);
         await render();
         const legacyEffect = sphere.subMeshes[0].effect;
@@ -187,6 +188,27 @@ describe("OpenPBRMaterial subsurface scattering with stereo rigs", () => {
         current.enablePosition = true;
         await render();
         expect(material.sssIrradianceTexture).not.toBe(replaced);
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // a disposed renderer renders its irradiance no more
+        expect(GeometryBufferRenderer._IsIrradianceWithoutDirectLight(scene, legacyIrradiance)).toBe(true);
+        legacy.dispose();
+        expect(GeometryBufferRenderer._IsIrradianceWithoutDirectLight(scene, legacyIrradiance)).toBe(false);
+    });
+
+    it("adds the direct light to the irradiance of a geometry buffer whose textures were created again", async () => {
+        const { geometryBuffer, material, sphere } = createScene();
+        scene.activeCamera = new FreeCamera("camera", Vector3.Zero(), scene);
+        await render();
+        const irradiance = material.sssIrradianceTexture;
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // the same layout, in textures created again
+        const gBuffer = geometryBuffer.getGBuffer();
+        gBuffer.updateCount(gBuffer.count);
+        expect(material.sssIrradianceTexture).not.toBe(irradiance);
+        await render();
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
         expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
     });
 

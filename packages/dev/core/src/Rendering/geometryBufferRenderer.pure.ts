@@ -201,12 +201,40 @@ export class GeometryBufferRenderer {
      */
     public static readonly MESH_BLEND_TAG_TEXTURE_TYPE = 9;
 
+    // the geometry buffer renderers of each scene while they hold their render targets, whether or not one is the scene's
+    private static readonly _RenderersOfScenes = /*#__PURE__*/ new WeakMap<Scene, Set<GeometryBufferRenderer>>();
+
     /**
-     * The irradiance textures that geometry buffer renderers have created. They hold the environment lighting only, so a material
-     * sampling one adds the direct lighting itself. Kept for each texture, whichever renderer is now the scene's, or was disposed.
      * @internal
+     * Gets the geometry buffer renderers of a scene while they hold their render targets, whether or not one is the scene's
+     * @param scene defines the scene
+     * @returns the set of the renderers
      */
-    public static readonly _IrradianceTexturesWithoutDirectLight = /*#__PURE__*/ new WeakSet<ThinTexture>();
+    public static _GetRenderers(scene: Scene): Set<GeometryBufferRenderer> {
+        let renderers = GeometryBufferRenderer._RenderersOfScenes.get(scene);
+        if (!renderers) {
+            renderers = new Set();
+            GeometryBufferRenderer._RenderersOfScenes.set(scene, renderers);
+        }
+        return renderers;
+    }
+
+    /**
+     * @internal
+     * Whether a texture is the irradiance texture a geometry buffer renderer of the scene renders now. It holds the environment lighting
+     * only, unlike the irradiance of the prepass or the frame graph, so a material sampling it adds the direct lighting itself.
+     * @param scene defines the scene
+     * @param texture defines the texture
+     * @returns true if a geometry buffer renderer of the scene renders its irradiance in the texture
+     */
+    public static _IsIrradianceWithoutDirectLight(scene: Scene, texture: ThinTexture): boolean {
+        for (const renderer of GeometryBufferRenderer._RenderersOfScenes.get(scene) ?? []) {
+            if (renderer.enableIrradiance && renderer.getGBuffer().textures[renderer.getTextureIndex(GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE)] === texture) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /**
      * Dictionary used to store the previous transformation matrices of each rendered mesh
@@ -1423,6 +1451,7 @@ export class GeometryBufferRenderer {
      * Disposes the renderer and frees up associated resources.
      */
     public dispose(): void {
+        GeometryBufferRenderer._GetRenderers(this._scene).delete(this);
         this._scene._setPreviousWorldMatricesRequired(this, false);
         if (this._resizeObserver) {
             const engine = this._scene.getEngine();
@@ -1572,9 +1601,7 @@ export class GeometryBufferRenderer {
         if (!this.isSupported) {
             return;
         }
-        if (this._enableIrradiance) {
-            GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight.add(this._multiRenderTarget.textures[this._irradianceIndex]);
-        }
+        GeometryBufferRenderer._GetRenderers(this._scene).add(this);
         this._scene._setPreviousWorldMatricesRequired(this, !this._linkedWithPrePass && (this._enableVelocity || this._enableVelocityLinear));
         this._multiRenderTarget.wrapU = Texture.CLAMP_ADDRESSMODE;
         this._multiRenderTarget.wrapV = Texture.CLAMP_ADDRESSMODE;

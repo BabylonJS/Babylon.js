@@ -46,10 +46,16 @@ import "core/Shaders/shadowMap.vertex";
 import "core/Shaders/depthBoxBlur.fragment";
 import "core/Shaders/ShadersInclude/shadowMapFragmentSoftTransparentShadow";
 
-// Stands in for the irradiance texture of a GeometryBufferRenderer, which holds no direct light.
-const gBufferIrradiance = (texture = new ThinTexture(null)) => {
-    GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight.add(texture);
-    return texture;
+// Makes a stand-in for a GeometryBufferRenderer the scene's renderer, and the only renderer of the scene holding its render targets.
+// The irradiance a GeometryBufferRenderer renders has no direct light; with irradianceHasDirectLight, it stands in for a renderer
+// whose irradiance has it, as the prepass and the frame graph render it.
+const useGeometryBufferRenderer = (scene: Scene, renderer: object | null, irradianceHasDirectLight = false) => {
+    Object.defineProperty(scene, "geometryBufferRenderer", { configurable: true, value: renderer });
+    const renderers = GeometryBufferRenderer._GetRenderers(scene);
+    renderers.clear();
+    if (renderer && !irradianceHasDirectLight) {
+        renderers.add(renderer as GeometryBufferRenderer);
+    }
 };
 
 describe("OpenPBRMaterial", () => {
@@ -661,21 +667,18 @@ describe("OpenPBRMaterial", () => {
                 return defines;
             };
             const useGBuffer = (textures: ThinTexture[]) => {
-                Object.defineProperty(scene, "geometryBufferRenderer", {
-                    configurable: true,
-                    value: {
-                        enableIrradiance: true,
-                        enableScreenspaceDepth: true,
-                        getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
-                        getGBuffer: () => ({ textures }),
-                    },
+                useGeometryBufferRenderer(scene, {
+                    enableIrradiance: true,
+                    enableScreenspaceDepth: true,
+                    getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
+                    getGBuffer: () => ({ textures }),
                 });
             };
-            useGBuffer([gBufferIrradiance(), new ThinTexture(null)]);
+            useGBuffer([new ThinTexture(null), new ThinTexture(null)]);
             expect(prepare(material).USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(true);
 
             const clone = material.clone("clone");
-            const irradiance = gBufferIrradiance();
+            const irradiance = new ThinTexture(null);
             const depth = new ThinTexture(null);
             useGBuffer([irradiance, depth]);
             expect(prepare(clone).USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(true);
@@ -697,15 +700,12 @@ describe("OpenPBRMaterial", () => {
                 material["_prepareDefines"](mesh, mesh, defines);
                 return defines;
             };
-            const irradiance = gBufferIrradiance();
-            Object.defineProperty(scene, "geometryBufferRenderer", {
-                configurable: true,
-                value: {
-                    enableIrradiance: true,
-                    enableScreenspaceDepth: true,
-                    getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
-                    getGBuffer: () => ({ textures: [irradiance, new ThinTexture(null)] }),
-                },
+            const irradiance = new ThinTexture(null);
+            useGeometryBufferRenderer(scene, {
+                enableIrradiance: true,
+                enableScreenspaceDepth: true,
+                getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
+                getGBuffer: () => ({ textures: [irradiance, new ThinTexture(null)] }),
             });
             material.sssDepthTexture = new ThinTexture(null);
 
@@ -736,22 +736,22 @@ describe("OpenPBRMaterial", () => {
                 return texture;
             };
             const depth = readyTexture();
-            const irradiance = gBufferIrradiance(readyTexture());
+            const irradiance = readyTexture();
             // Stands in for GeometryBufferRenderer: screen-space depth comes before irradiance, and a disabled output keeps
             // its last index, which the next enabled output may now use.
             const setGBuffer = (outputs: { depth: boolean; irradiance: boolean } | null) => {
                 const textures = outputs ? [...(outputs.depth ? [depth] : []), ...(outputs.irradiance ? [irradiance] : [])] : [];
                 const depthIndex = 0;
                 const irradianceIndex = outputs?.depth ? 1 : 0;
-                Object.defineProperty(scene, "geometryBufferRenderer", {
-                    configurable: true,
-                    value: outputs && {
+                useGeometryBufferRenderer(
+                    scene,
+                    outputs && {
                         enableIrradiance: outputs.irradiance,
                         enableScreenspaceDepth: outputs.depth,
                         getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? irradianceIndex : depthIndex),
                         getGBuffer: () => ({ textures }),
-                    },
-                });
+                    }
+                );
             };
             const nextFrame = async () => {
                 scene.incrementRenderId();
@@ -803,17 +803,18 @@ describe("OpenPBRMaterial", () => {
                 vi.spyOn(texture, "isReady").mockReturnValue(true);
                 return texture;
             };
-            const useRenderer = (irradiance: ThinTexture) => {
-                const textures = [irradiance, readyTexture()];
-                Object.defineProperty(scene, "geometryBufferRenderer", {
-                    configurable: true,
-                    value: {
+            const useRenderer = (irradianceHasDirectLight: boolean) => {
+                const textures = [readyTexture(), readyTexture()];
+                useGeometryBufferRenderer(
+                    scene,
+                    {
                         enableIrradiance: true,
                         enableScreenspaceDepth: true,
                         getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
                         getGBuffer: () => ({ textures }),
                     },
-                });
+                    irradianceHasDirectLight
+                );
             };
             const nextFrame = async () => {
                 scene.incrementRenderId();
@@ -827,19 +828,19 @@ describe("OpenPBRMaterial", () => {
             const addsDirectLight = (effect: Effect) => effect.defines.split("\n").includes("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
 
             // No setter sees the resolved irradiance change: only the defines prepared each frame do.
-            useRenderer(gBufferIrradiance(readyTexture()));
+            useRenderer(false);
             const withoutDirectLight = await nextFrame();
             expect(addsDirectLight(withoutDirectLight)).toBe(true);
             expect(await nextFrame()).toBe(withoutDirectLight);
 
             // a renderer whose irradiance includes the direct light
-            useRenderer(readyTexture());
+            useRenderer(true);
             const withDirectLight = await nextFrame();
             expect(withDirectLight).not.toBe(withoutDirectLight);
             expect(addsDirectLight(withDirectLight)).toBe(false);
             expect(await nextFrame()).toBe(withDirectLight);
 
-            useRenderer(gBufferIrradiance(readyTexture()));
+            useRenderer(false);
             const withoutDirectLightAgain = await nextFrame();
             expect(withoutDirectLightAgain).not.toBe(withDirectLight);
             expect(addsDirectLight(withoutDirectLightAgain)).toBe(true);
