@@ -875,5 +875,75 @@ describe("InputManager simulated presses", () => {
             scene._inputManager._simulatePointerMove(picks.none, { pointerId: 1200, pointerType: "xr" }, xrOwner, session);
             expect(simulatedHovers.size).toBe(0);
         });
+
+        it("retires per-pointer mesh hover during _simulatePointerOut even when OnPointerOutTrigger throws, while preserving any reentrant replacement", () => {
+            const failure = new Error("pointer-out action failed");
+            meshes.A.actionManager!.registerAction(
+                new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                    throw failure;
+                })
+            );
+            const simulatedOutObserver = vi.fn();
+            scene._inputManager._onSimulatedPointerOutObservable.add(simulatedOutObserver);
+
+            scene.simulatePointerMove(picks.A, { pointerId: 7, pointerType: "xr" });
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(7)).toBe(meshes.A);
+
+            expect(() => scene._inputManager._simulatePointerOut(7)).toThrow(failure);
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(7)).toBeNull();
+            expect(simulatedOutObserver).toHaveBeenCalledWith(7, expect.anything());
+
+            // If the out action installs a replacement mesh before throwing, that replacement is preserved
+            const replacementError = new Error("out failed after replacement");
+            meshes.B.actionManager!.registerAction(
+                new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                    scene.setPointerOverMesh(meshes.A, 8);
+                    throw replacementError;
+                })
+            );
+            scene.simulatePointerMove(picks.B, { pointerId: 8, pointerType: "xr" });
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(8)).toBe(meshes.B);
+
+            expect(() => scene._inputManager._simulatePointerOut(8)).toThrow(replacementError);
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(8)).toBe(meshes.A);
+        });
+
+        it("preserves the original pointer-out action error when onMeshUnderPointerUpdatedObservable also throws during retirement", () => {
+            const actionError = new Error("original out action error");
+            const observerError = new Error("mesh-under-pointer observer error");
+            meshes.A.actionManager!.registerAction(
+                new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                    throw actionError;
+                })
+            );
+            const observer = scene.onMeshUnderPointerUpdatedObservable.add((evt) => {
+                if (evt.pointerId === 11 && evt.mesh === null) {
+                    throw observerError;
+                }
+            });
+
+            scene.simulatePointerMove(picks.A, { pointerId: 11, pointerType: "xr" });
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(11)).toBe(meshes.A);
+
+            expect(() => scene._inputManager._simulatePointerOut(11)).toThrow(actionError);
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(11)).toBeNull();
+            scene.onMeshUnderPointerUpdatedObservable.remove(observer);
+        });
+
+        it("preserves ordinary A-to-B move callback ordering so A's out action still reads A as hovered", () => {
+            let hoveredDuringAOut: unknown = "not-called";
+            meshes.A.actionManager!.registerAction(
+                new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                    hoveredDuringAOut = scene._inputManager.getMeshUnderPointerByPointerId(12);
+                })
+            );
+
+            scene.simulatePointerMove(picks.A, { pointerId: 12, pointerType: "mouse" });
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(12)).toBe(meshes.A);
+
+            scene.simulatePointerMove(picks.B, { pointerId: 12, pointerType: "mouse" });
+            expect(hoveredDuringAOut).toBe(meshes.A);
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(12)).toBe(meshes.B);
+        });
     });
 });
