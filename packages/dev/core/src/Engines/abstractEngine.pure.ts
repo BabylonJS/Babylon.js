@@ -405,6 +405,36 @@ export abstract class AbstractEngine {
     public abstract areAllEffectsReady(): boolean;
 
     /**
+     * Same as areAllEffectsReady, leaving some effects out. Engines that do not track readiness effect by effect keep them in.
+     * @internal
+     */
+    public _areAllEffectsReadyExcept(_ignoredEffects: ReadonlySet<Effect>): boolean {
+        return this.areAllEffectsReady();
+    }
+
+    /**
+     * Runs the action and adds the effects that it creates to the set. Engines that cannot leave effects out of their readiness only run the action.
+     * @internal
+     */
+    public _collectCreatedEffects(action: () => void, _created: Set<Effect>): void {
+        action();
+    }
+
+    /**
+     * Empties a set filled by _collectCreatedEffects and lets go of it
+     * @internal
+     */
+    public _releaseCreatedEffects(created: Set<Effect>): void {
+        created.clear();
+    }
+
+    /**
+     * Number of render targets currently checking or drawing their own content. An effect requested from there is not a request of the ordinary scene.
+     * @internal
+     */
+    public _renderTargetWorkDepth = 0;
+
+    /**
      * @internal
      */
     public abstract _executeWhenRenderingStateIsCompiled(pipelineContext: IPipelineContext, action: () => void): void;

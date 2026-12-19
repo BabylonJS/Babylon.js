@@ -532,6 +532,55 @@ export class ThinEngine extends AbstractEngine {
         return null;
     }
 
+    private _createdEffectCollectors: Set<Effect>[] = [];
+    private _effectCollections = new Set<Set<Effect>>();
+
+    /**
+     * @internal
+     */
+    public override _areAllEffectsReadyExcept(ignoredEffects: ReadonlySet<Effect>): boolean {
+        // An engine that replaces areAllEffectsReady has readiness rules this class does not know, so its answer is kept as it is
+        if (this.areAllEffectsReady !== ThinEngine.prototype.areAllEffectsReady) {
+            return this.areAllEffectsReady();
+        }
+
+        for (const key in this._compiledEffects) {
+            const effect = this._compiledEffects[key];
+
+            if (!ignoredEffects.has(effect) && !effect.isReady()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @internal
+     */
+    public override _collectCreatedEffects(action: () => void, created: Set<Effect>): void {
+        // Nothing to record for an engine whose readiness does not leave effects out
+        if (this.areAllEffectsReady !== ThinEngine.prototype.areAllEffectsReady && this._areAllEffectsReadyExcept === ThinEngine.prototype._areAllEffectsReadyExcept) {
+            action();
+            return;
+        }
+
+        this._createdEffectCollectors.push(created);
+        try {
+            action();
+        } finally {
+            this._createdEffectCollectors.pop();
+        }
+    }
+
+    /**
+     * @internal
+     */
+    public override _releaseCreatedEffects(created: Set<Effect>): void {
+        super._releaseCreatedEffects(created);
+        this._effectCollections.delete(created);
+    }
+
     /**
      * Gets a boolean indicating if all created effects are ready
      * @returns true if all effects are ready
@@ -2210,6 +2259,15 @@ export class ThinEngine extends AbstractEngine {
                 onCompiled(compiledEffect);
             }
             compiledEffect._refCount++;
+            if (!this._renderTargetWorkDepth) {
+                // A request from the ordinary scene makes the effect count for every check again, whoever created it first
+                for (const collection of this._effectCollections) {
+                    collection.delete(compiledEffect);
+                    if (!collection.size) {
+                        this._effectCollections.delete(collection);
+                    }
+                }
+            }
             return compiledEffect;
         }
         if (this._gl) {
@@ -2234,6 +2292,13 @@ export class ThinEngine extends AbstractEngine {
         // published first and stays the cached one, so that the next request for the key gets it
         if (!this._compiledEffects[name]) {
             this._compiledEffects[name] = effect;
+        }
+
+        if (this._renderTargetWorkDepth) {
+            for (const created of this._createdEffectCollectors) {
+                created.add(effect);
+                this._effectCollections.add(created);
+            }
         }
 
         return effect;
