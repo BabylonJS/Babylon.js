@@ -5,6 +5,7 @@
 precision highp float;
 
 #include<__decl__openpbrVertex>
+#include<multiviewEyeDeclaration>
 
 #define CUSTOM_VERTEX_BEGIN
 
@@ -116,6 +117,10 @@ varying vec3 vDirectionW;
 void main(void) {
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN
+
+#ifdef MULTIVIEW
+    vEyeLayer = float(gl_ViewID_OVR);
+#endif
 
     vec3 positionUpdated = position;
 #ifdef NORMAL

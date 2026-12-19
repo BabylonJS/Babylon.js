@@ -210,6 +210,16 @@ export const LoadImageConfiguration: {
 };
 
 /**
+ * Applies the shared image URL cleaning and preprocessing steps used before loading image bytes.
+ * @param url Raw image URL
+ * @returns Cleaned and preprocessed image URL
+ * @internal
+ */
+export function PrepareImageUrl(url: string): string {
+    return FileToolsOptions.PreprocessUrl(FileToolsOptions.CleanUrl(url));
+}
+
+/**
  * Loads an image as an HTMLImageElement.
  * @param input url string, ArrayBuffer, or Blob to load
  * @param onLoad callback called when the image successfully loads
@@ -281,8 +291,7 @@ export const LoadImage = (
         url = URL.createObjectURL(input);
         usingObjectURL = true;
     } else {
-        url = FileToolsOptions.CleanUrl(input);
-        url = FileToolsOptions.PreprocessUrl(url);
+        url = PrepareImageUrl(input);
     }
 
     const onErrorHandler = (exception: any) => {
@@ -1103,5 +1112,6 @@ export function RegisterFileTools(): void {
     // fileTools directly (which would defeat tree-shaking).
     EngineFunctionContext.loadFile = LoadFile;
     EngineFunctionContext.loadImage = LoadImage;
+    EngineFunctionContext.prepareImageUrl = PrepareImageUrl;
     _FunctionContainer.loadFile = LoadFile;
 }

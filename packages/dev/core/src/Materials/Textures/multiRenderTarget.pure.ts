@@ -7,6 +7,7 @@ import { RenderTargetTexture } from "../../Materials/Textures/renderTargetTextur
 import { Constants } from "../../Engines/constants";
 
 import { type InternalTexture } from "./internalTexture";
+import { type RenderTargetWrapper } from "../../Engines/renderTargetWrapper";
 import { RegisterEnginesExtensionsEngineMultiRender } from "../../Engines/Extensions/engine.multiRender.pure";
 
 /**
@@ -378,6 +379,7 @@ export class MultiRenderTarget extends RenderTargetTexture {
     private _createInternalTextures(): void {
         this._renderTarget = this._getEngine()!.createMultipleRenderTarget(this._size, this._multiRenderTargetOptions, !this._drawOnlyOnFirstAttachmentByDefault);
         this._texture = this._renderTarget.texture;
+        this._cleared = false;
     }
 
     private _releaseTextures(): void {
@@ -556,6 +558,20 @@ export class MultiRenderTarget extends RenderTargetTexture {
         this._multiRenderTargetOptions.labels = textureNames;
 
         this._rebuild(false, true, textureNames);
+    }
+
+    protected override _createEyeTarget(): RenderTargetWrapper {
+        const target = this._getEngine()!.createMultipleRenderTarget(this._size, this._multiRenderTargetOptions, !this._drawOnlyOnFirstAttachmentByDefault);
+        target.label = `${this.name} (eye)`;
+        return target;
+    }
+
+    protected override _setEyeTarget(target: RenderTargetWrapper): void {
+        super._setEyeTarget(target);
+        const internalTextures = target.textures!;
+        for (let i = 0; i < this._textures.length; i++) {
+            this._textures[i]._texture = internalTextures[i] ?? null;
+        }
     }
 
     protected override _unbindFrameBuffer(engine: Engine, faceIndex: number): void {

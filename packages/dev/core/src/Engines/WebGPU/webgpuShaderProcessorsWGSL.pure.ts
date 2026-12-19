@@ -983,6 +983,12 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
     public noPrecision = true;
     public pureMode = false;
     /**
+     * Whether the device has the "view-instancing" feature (a render pass drawing several views at once, one per layer of its attachments).
+     * A vertex shader reading the view it renders (vertexInputs.viewIndex) then enables the WGSL extension that declares the view_index
+     * built-in. An implementation providing the built-in without the extension (and the feature) gets the built-in alone.
+     */
+    public viewInstancing = false;
+    /**
      * When true, forwards `scene.vEyePosition` (and `uniforms.vEyePosition`) from the vertex shader
      * to the fragment shader via `@interpolate(flat)` varyings to work around Vulkan drivers (e.g.
      * Qualcomm Adreno 5xx) that can return corrupted/stale eye-position UBO values in fragment stages.
@@ -1319,6 +1325,11 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         vertexCode = vertexCode.replace(/#define /g, "//#define ");
         vertexCode = this._processStridedUniformArrays(vertexCode);
 
+        // The view a vertex shader renders when a pass draws several views at once (multiview): declared only for a shader reading it,
+        // since it is valid in a view-instanced pass only (and not if the shader declared a custom vertex attribute named `viewIndex`)
+        const usesViewIndex =
+            !("viewIndex" in this._webgpuProcessingContext.availableAttributes) && HasStandaloneMemberReadOutsideComments(vertexCode, "vertexInputs", "viewIndex");
+
         // fragment code preprocessing needed before eye-position forwarding
         fragmentCode = fragmentCode.replace(/#define /g, "//#define ");
         fragmentCode = this._processStridedUniformArrays(fragmentCode);
@@ -1337,12 +1348,18 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         }
 
         let vertexInputs = "struct VertexInputs {\n  @builtin(vertex_index) vertexIndex : u32,\n  @builtin(instance_index) instanceIndex : u32,\n";
+        if (usesViewIndex) {
+            vertexInputs += "  @builtin(view_index) viewIndex : u32,\n";
+        }
         if (this._attributesInputWGSL.length > 0) {
             vertexInputs += this._attributesInputWGSL.join("\n");
         }
         vertexInputs += "\n};\nvar<private> vertexInputs" + (this._hasNonFloatAttribute ? "_" : "") + " : VertexInputs;\n";
         if (this._hasNonFloatAttribute) {
             vertexInputs += "struct VertexInputs_ {\n  vertexIndex : u32, instanceIndex : u32,\n";
+            if (usesViewIndex) {
+                vertexInputs += "  viewIndex : u32,\n";
+            }
             vertexInputs += this._attributesWGSL.join("\n");
             vertexInputs += "\n};\nvar<private> vertexInputs : VertexInputs_;\n";
         }
@@ -1359,6 +1376,9 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         let vertexMainStartingCode = `\n  vertexInputs${this._hasNonFloatAttribute ? "_" : ""} = input;\n`;
         if (this._hasNonFloatAttribute) {
             vertexMainStartingCode += "vertexInputs.vertexIndex = vertexInputs_.vertexIndex;\nvertexInputs.instanceIndex = vertexInputs_.instanceIndex;\n";
+            if (usesViewIndex) {
+                vertexMainStartingCode += "vertexInputs.viewIndex = vertexInputs_.viewIndex;\n";
+            }
             vertexMainStartingCode += this._attributesConversionCodeWGSL.join("\n");
             vertexMainStartingCode += "\n";
         }
@@ -1371,6 +1391,8 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         let needDiagnosticOff = vertexCode.indexOf(Constants.DISABLEUA) !== -1;
 
         vertexCode =
+            // the extension of the view_index built-in (WebGPU view instancing), which a directive must enable before any other declaration
+            (usesViewIndex && this.viewInstancing ? "enable view_instancing;\n" : "") +
             (needDiagnosticOff ? "diagnostic(off, derivative_uniformity);\n" : "") +
             "diagnostic(off, chromium.unreachable_code);\n" +
             InjectStartingAndEndingCode(vertexCode, "fn main", vertexMainStartingCode, vertexMainEndingCode);
