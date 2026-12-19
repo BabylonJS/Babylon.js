@@ -1,6 +1,10 @@
 struct clearcoatOutParams
 {
     specularEnvironmentR0: vec3f,
+#if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+    dielectricEnvironmentR0: vec3f,
+    conductorEnvironmentR0: vec3f,
+#endif
     conservationFactor: f32,
     clearCoatNormalW: vec3f,
     clearCoatAARoughnessFactors: vec2f,
@@ -47,6 +51,14 @@ struct clearcoatOutParams
         , clearCoatMapRoughnessData: vec4f
     #endif
         , specularEnvironmentR0: vec3f
+    #ifdef METALLICWORKFLOW
+        , specularWeight: f32
+        , metallic: f32
+    #endif
+    #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+        , dielectricEnvironmentR0: vec3f
+        , conductorEnvironmentR0: vec3f
+    #endif
     #ifdef CLEARCOAT_TEXTURE
         , clearCoatMapData: vec2f
     #endif
@@ -162,6 +174,22 @@ struct clearcoatOutParams
             var specularEnvironmentR0Updated: vec3f = specularEnvironmentR0;
         #endif
         outParams.specularEnvironmentR0 = mix(specularEnvironmentR0, specularEnvironmentR0Updated, clearCoatIntensity);
+        #ifdef METALLICWORKFLOW
+            // In the metallic workflow the F0s are unweighted: the specular weight scales the remapped interface's reflection.
+            // A zero weight keeps the base lobe off whatever the remapping gives.
+            outParams.specularEnvironmentR0 *= mix(specularWeight, 1.0, metallic);
+        #endif
+        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+            #ifdef CLEARCOAT_REMAP_F0
+                var dielectricEnvironmentR0Updated: vec3f = getR0RemappedForClearCoat(dielectricEnvironmentR0);
+                var conductorEnvironmentR0Updated: vec3f = getR0RemappedForClearCoat(conductorEnvironmentR0);
+            #else
+                var dielectricEnvironmentR0Updated: vec3f = dielectricEnvironmentR0;
+                var conductorEnvironmentR0Updated: vec3f = conductorEnvironmentR0;
+            #endif
+            outParams.dielectricEnvironmentR0 = specularWeight * mix(dielectricEnvironmentR0, dielectricEnvironmentR0Updated, clearCoatIntensity);
+            outParams.conductorEnvironmentR0 = mix(conductorEnvironmentR0, conductorEnvironmentR0Updated, clearCoatIntensity);
+        #endif
 
         // Needs to use the geometric normal before bump for this.
         var clearCoatNormalW: vec3f = geometricNormalW;
