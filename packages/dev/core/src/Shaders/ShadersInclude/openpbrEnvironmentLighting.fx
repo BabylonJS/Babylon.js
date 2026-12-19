@@ -254,7 +254,7 @@
         // Normal-incidence evaluation provides the energy-correct F0 magnitude for the split-sum.
         // Using an angle-dependent value as F0 inflates the split-sum integral because Schlick F90=1
         // makes the Fresnel climb toward 1 at grazing angles.
-        vec3 thinFilmDielectricF0 = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, vec3(baseDielectricReflectance.F0));
+        vec3 thinFilmDielectricF0 = thinFilmRawDielectricF0;
         thinFilmDielectricF0 = mix(thinFilmDielectricF0, vec3(dot(thinFilmDielectricF0, vec3(0.3333))), thin_film_desaturation_scale);
         // Angle-dependent evaluation preserves the NdotV-varying colour shift characteristic of thin films.
         vec3 thinFilmDielectricDir = evalIridescence(thin_film_outside_ior, thin_film_ior, thin_film_cos_theta, thin_film_thickness, vec3(baseDielectricReflectance.F0));
@@ -281,7 +281,7 @@
     #ifdef THIN_FILM
         // Conductor thin film — keep using coloredF0 (no scalar IOR available for metals).
         // Normal-incidence F0 for energy-correct split-sum magnitude.
-        vec3 thinFilmConductorF0 = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, baseConductorReflectance.coloredF0);
+        vec3 thinFilmConductorF0 = thinFilmRawConductorF0;
         thinFilmConductorF0 = mix(thinFilmConductorF0, vec3(dot(thinFilmConductorF0, vec3(0.3333))), thin_film_desaturation_scale);
         // Angle-dependent evaluation for NdotV-varying colour.
         vec3 thinFilmConductorDir = evalIridescence(thin_film_outside_ior, thin_film_ior, thin_film_cos_theta, thin_film_thickness, baseConductorReflectance.coloredF0);

@@ -97,7 +97,9 @@ vec3 computeProjectionTextureDiffuseLighting(sampler2D projectionLightSampler, m
     }
 #endif
 
-#ifdef SPECULARTERM
+// OpenPBR's punctual lights always have their specular lobes, lit by the light's diffuse color: unlike PBRMaterial's,
+// they don't depend on the light's specular color, which only enables SPECULARTERM.
+#if defined(SPECULARTERM) || defined(OPENPBR_FRAGMENT_SHADER)
     vec3 computeSpecularLighting(preLightingInfo info, vec3 N, vec3 reflectance0, vec3 fresnel, float geometricRoughnessFactor, vec3 lightColor) {
         float NdotH = saturateEps(dot(N, info.H));
         float roughness = max(info.roughness, geometricRoughnessFactor);
@@ -118,7 +120,9 @@ vec3 computeProjectionTextureDiffuseLighting(sampler2D projectionLightSampler, m
         vec3 specTerm = fresnel * distribution * smithVisibility;
         return specTerm * info.attenuation * info.NdotL * lightColor;
     }
+#endif
 
+#ifdef SPECULARTERM
     #if defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
         vec3 computeAreaSpecularLighting(preLightingInfo info, vec3 specularColor, vec3 reflectance0, vec3 reflectance90) {
             vec3 fresnel = specularColor * info.areaLightFresnel.x * reflectance0 + ( vec3( 1.0 ) - specularColor ) * info.areaLightFresnel.y * reflectance90;

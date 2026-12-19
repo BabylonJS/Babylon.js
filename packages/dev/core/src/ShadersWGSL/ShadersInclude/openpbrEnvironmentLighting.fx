@@ -262,7 +262,7 @@
         // guard inside evalIridescence suppresses spurious colour when film IOR matches
         // the substrate IOR (e.g. specular_ior == thin_film_ior at weight=1).
         // Normal-incidence F0 for energy-correct split-sum magnitude.
-        var thinFilmDielectricF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, vec3f(baseDielectricReflectance.F0));
+        var thinFilmDielectricF0: vec3f = thinFilmRawDielectricF0;
         thinFilmDielectricF0 = mix(thinFilmDielectricF0, vec3(dot(thinFilmDielectricF0, vec3f(0.3333f))), thin_film_desaturation_scale);
         // Angle-dependent evaluation for NdotV-varying colour.
         var thinFilmDielectricDir: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, thin_film_cos_theta, thin_film_thickness, vec3f(baseDielectricReflectance.F0));
@@ -285,7 +285,7 @@
     #ifdef THIN_FILM
         // Conductor thin film — keep using coloredF0 (no scalar IOR available for metals).
         // Normal-incidence F0 for energy-correct split-sum magnitude.
-        var thinFilmConductorF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, baseConductorReflectance.coloredF0);
+        var thinFilmConductorF0: vec3f = thinFilmRawConductorF0;
         thinFilmConductorF0 = mix(thinFilmConductorF0, vec3(dot(thinFilmConductorF0, vec3f(0.3333f))), thin_film_desaturation_scale);
         // Angle-dependent evaluation for NdotV-varying colour.
         var thinFilmConductorDir: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, thin_film_cos_theta, thin_film_thickness, baseConductorReflectance.coloredF0);
