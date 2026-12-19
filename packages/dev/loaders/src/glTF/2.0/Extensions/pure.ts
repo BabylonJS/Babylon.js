@@ -43,6 +43,7 @@ export * from "./MSFT_minecraftMesh.pure";
 export * from "./MSFT_sRGBFactors.pure";
 export * from "./KHR_interactivity.pure";
 export * from "./KHR_node_visibility.pure";
+export * from "./KHR_character.pure";
 export * from "./KHR_node_selectability.pure";
 export * from "./KHR_node_hoverability.pure";
 export * from "./ExtrasAsMetadata.pure";
