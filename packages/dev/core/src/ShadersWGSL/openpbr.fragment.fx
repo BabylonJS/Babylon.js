@@ -54,6 +54,26 @@
 #include<openpbrIblFunctions>
 #include<openpbrVolumeFunctions>
 
+// The share of a volume's light that the translucent compositions pass straight through, for its anisotropy g and the scatter
+// density d. Thin walls pass (1 + g) / 2 in every lighting path. Otherwise the compositions blend, by g, a backward-scattering
+// branch that keeps backwardStraightThrough of the light straight through, an isotropic one that keeps 1 - d, and a forward one
+// that keeps all of it.
+fn openpbrStraightThroughWeight(anisotropy: f32, scatterDensity: vec3f, backwardStraightThrough: vec3f) -> vec3f {
+    #ifdef GEOMETRY_THIN_WALLED
+        return vec3f(0.5f + 0.5f * anisotropy);
+    #else
+        return mix(mix(backwardStraightThrough, 1.0f - scatterDensity, min(1.0f + anisotropy, 1.0f)), vec3f(1.0f), max(anisotropy, 0.0f));
+    #endif
+}
+
+// The transmission slab's share of the straight-through light of a translucent term that blends it with the subsurface slab,
+// in proportion to what each slab passes for its own anisotropy, weighted by its share of the dielectric.
+fn openpbrTransmissionStraightThroughShare(transmissionFraction: f32, transmissionAnisotropy: f32, subsurfaceFraction: f32, subsurfaceAnisotropy: f32, scatterDensity: vec3f, backwardStraightThrough: vec3f) -> vec3f {
+    let transmission: vec3f = transmissionFraction * openpbrStraightThroughWeight(transmissionAnisotropy, scatterDensity, backwardStraightThrough);
+    let subsurface: vec3f = subsurfaceFraction * openpbrStraightThroughWeight(subsurfaceAnisotropy, scatterDensity, backwardStraightThrough);
+    return transmission / max(transmission + subsurface, vec3f(1e-6f));
+}
+
 // Do a mix between layers with additional multipliers for each layer.
 fn layer(slab_bottom: vec3f, slab_top: vec3f, lerp_factor: f32, bottom_multiplier: vec3f, top_multiplier: vec3f) -> vec3f {
 
@@ -126,6 +146,8 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     #endif
 
     // _____________________________ Compute Geometry info for base layer _________________________
+    // Coat darkening depends on the roughness of the base itself, before the coat is accounted for.
+    let coat_darkening_base_roughness: f32 = specular_roughness;
     // Adjust the base roughness to account for the coat layer. Equation 61 in OpenPBR spec.
     specular_roughness = mix(specular_roughness, pow(min(1.0f, pow(specular_roughness, 4.0f) + 2.0f * pow(coat_roughness, 4.0f)), 0.25f), coat_weight);
 
@@ -183,6 +205,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // Surface constant tint for transmission
     var transmission_tint: vec3f = vec3f(1.0f);
     var surface_translucency_weight: f32 = 0.0f;
+    // Coat darkening (below) sets the transmission slab apart from the subsurface slab it shares the translucent light
+    // with: its share of the base's dielectric weight, the albedo of the light its volume sends back, and its share of the
+    // translucent light that passes straight through the base, under the direct lights, the environment, and the refracted
+    // background alone.
+    var coat_darkening_transmission_fraction: f32 = 0.0f;
+    var coat_darkening_transmission_albedo: vec3f = vec3f(0.0f);
+    var coat_darkening_transmission_share: vec3f = vec3f(0.0f);
+    var coat_darkening_transmission_share_ibl: vec3f = vec3f(0.0f);
+    var coat_darkening_transmission_share_background: vec3f = vec3f(0.0f);
     #if defined(REFRACTED_BACKGROUND) || defined(REFRACTED_ENVIRONMENT) || defined(REFRACTED_LIGHTS)
         #if defined(GEOMETRY_THIN_WALLED)
             let refractedViewVector: vec3f = -viewDirectionW;
@@ -208,6 +239,9 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         #if (defined(TRANSMISSION_SLAB) || defined(SUBSURFACE_SLAB))
         
             var volumeParams: OpenPBRHomogeneousVolume;
+            // Each slab's own anisotropy, which coat darkening needs once the slabs are blended.
+            var transmission_slab_anisotropy: f32 = 0.0f;
+            var subsurface_slab_anisotropy: f32 = 0.0f;
             {
                 #if defined(TRANSMISSION_SLAB)
                     let transmissionVolumeParams: OpenPBRHomogeneousVolume = computeOpenPBRTransmissionVolume(
@@ -216,6 +250,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                         transmission_scatter.rgb,
                         transmission_scatter_anisotropy
                     );
+                    transmission_slab_anisotropy = transmissionVolumeParams.anisotropy;
                 #endif
                 #if defined(SUBSURFACE_SLAB)
                     let subsurfaceVolumeParams: OpenPBRHomogeneousVolume = computeOpenPBRSubsurfaceVolume(
@@ -224,6 +259,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                         subsurface_radius_scale.rgb,
                         subsurface_scatter_anisotropy
                     );
+                    subsurface_slab_anisotropy = subsurfaceVolumeParams.anisotropy;
                 #endif
                 // Handle constant transmission with subsurface
                 // Also, handle thin-walled geometry
@@ -331,8 +367,79 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
             transmission_roughness = mix(1.0f, transmission_roughness, transmission_weight / unweighted_translucency);
         #endif
 
+        #ifdef TRANSMISSION_SLAB
+            coat_darkening_transmission_fraction = min(transmission_weight, surface_translucency_weight);
+            #if defined(SCATTERING) && defined(SUBSURFACE_SLAB)
+                // The lighting blends both slabs into one translucent term with the blended anisotropy, so each path's
+                // straight-through light is split between them by what that path's composition passes for each slab's own
+                // anisotropy. In the backward-scattering branch, the direct lights keep all the light straight through, the
+                // environment keeps what is not scattered, and the refracted background alone keeps none.
+                let coat_darkening_subsurface_fraction: f32 = surface_translucency_weight - coat_darkening_transmission_fraction;
+                coat_darkening_transmission_share = openpbrTransmissionStraightThroughShare(coat_darkening_transmission_fraction, transmission_slab_anisotropy, coat_darkening_subsurface_fraction, subsurface_slab_anisotropy, iso_scatter_density, vec3f(1.0f));
+                coat_darkening_transmission_share_ibl = openpbrTransmissionStraightThroughShare(coat_darkening_transmission_fraction, transmission_slab_anisotropy, coat_darkening_subsurface_fraction, subsurface_slab_anisotropy, iso_scatter_density, 1.0f - iso_scatter_density);
+                coat_darkening_transmission_share_background = openpbrTransmissionStraightThroughShare(coat_darkening_transmission_fraction, transmission_slab_anisotropy, coat_darkening_subsurface_fraction, subsurface_slab_anisotropy, iso_scatter_density, vec3f(0.0f));
+            #else
+                // With one slab, or without scattering, where every slab passes all of its light, the split is by weight.
+                coat_darkening_transmission_share = vec3f(coat_darkening_transmission_fraction / max(surface_translucency_weight, 1e-6f));
+                coat_darkening_transmission_share_ibl = coat_darkening_transmission_share;
+                coat_darkening_transmission_share_background = coat_darkening_transmission_share;
+            #endif
+            // The albedo of the light the transmission slab's volume sends back, as the lighting composes it for its anisotropy.
+            #ifdef SCATTERING
+                #ifdef GEOMETRY_THIN_WALLED
+                    // A thin wall sends (1 - g) / 2 of the light back with the multi-scatter color.
+                    coat_darkening_transmission_albedo = (0.5f - 0.5f * transmission_slab_anisotropy) * volumeParams.multi_scatter_color;
+                #else
+                    // The volume scatters iso_scatter_density of the light. It sends the isotropic part back with the
+                    // multi-scatter color and the backward part with the backscatter color.
+                    coat_darkening_transmission_albedo = iso_scatter_density * (1.0f - max(transmission_slab_anisotropy, 0.0f)) * mix(backscatter_color, volumeParams.multi_scatter_color, min(1.0f + transmission_slab_anisotropy, 1.0f)) * transmission_tint;
+                #endif
+            #endif
+        #endif
+
         let transmission_roughness_alpha: f32 = transmission_roughness * transmission_roughness;
     #endif
+    // _____________________________ Coat Darkening _______________________________
+    // The coat reflects part of the light leaving the base back down into it, which darkens the base. Following the
+    // OpenPBR spec (coat darkening section), the whole base is scaled by mix(1, Delta, coat_weight * coat_darkening)
+    // with Delta = (1 - K) / (1 - E_b * K), where E_b is the albedo of the base at normal incidence and K the fraction of
+    // the light leaving the base that the coat returns to it. Both lighting paths apply it to the light the base reflects or
+    // scatters back. Unlike the spec, which scales the whole base, they leave the light that passes straight through the
+    // transmission slab alone: it leaves the base as a beam, so the coat reflects back only its Fresnel share (already
+    // counted by the coat's own transmission), not the diffuse internal reflection K describes.
+    var coat_base_darkening: vec3f = vec3f(1.0f);
+    let coat_darkening_weight: f32 = coat_weight * coat_darkening;
+    if (coat_darkening_weight > 0.0f) {
+        // For a rough base, K_r = 1 - (1 - E_F) / eta^2, where E_F is the hemispherical albedo of the coat's Fresnel
+        // factor, from the d'Eon (2021) fit given by the spec for eta in [1, 3]. Below 1, K_r reduces to E_F(1 / eta).
+        let coatEta: f32 = select(1.0f / max(coat_ior, 0.01f), coat_ior, coat_ior >= 1.0f);
+        let fitEta: f32 = min(coatEta, 3.0f);
+        let coatFresnelAlbedo: f32 = log((10893.0f * fitEta - 1438.2f) / (-774.4f * fitEta * fitEta + 10212.0f * fitEta + 1.0f));
+        let roughBaseK: f32 = select(coatFresnelAlbedo, 1.0f - (1.0f - coatFresnelAlbedo) / (coatEta * coatEta), coat_ior >= 1.0f);
+        // For a smooth base, K_s is the coat's Fresnel factor in the view direction, from the coat's own F0 and F90 (not
+        // weighted by coat_weight). dielectricReflectance takes F90 to 0 as the coat's IOR approaches air's, so an
+        // index-matched coat returns no light.
+        let coatInterfaceReflectance: ReflectanceParams = dielectricReflectance(coat_ior, 1.0f, vec3f(1.0f), 1.0f);
+        let smoothBaseK: f32 = fresnelSchlickGGX(clamp(coatGeoInfo.NdotV, 0.0f, 1.0f), coatInterfaceReflectance.F0, coatInterfaceReflectance.F90);
+        // Blend the two by the base roughness. The dielectric base counts as rough except where its specular lobe reflects.
+        let baseDielectricRoughness: f32 = mix(1.0f, coat_darkening_base_roughness, clamp(baseDielectricReflectance.F0, 0.0f, 1.0f));
+        let baseRoughness: f32 = mix(baseDielectricRoughness, coat_darkening_base_roughness, base_metalness);
+        // Keep K below 1 so that a white base at grazing incidence gets Delta = 1 rather than 0 / 0.
+        let K: f32 = min(mix(smoothBaseK, roughBaseK, baseRoughness), 0.9999f);
+        // E_b blends the normal-incidence albedos of the base slabs with the weights the lighting composes them with. The
+        // dielectric reflects specularly over the diffuse slab (base_color), the subsurface slab (subsurface_color) and
+        // the transmission slab, whose albedo is the light its volume scatters back: the light that passes through leaves
+        // the base on the other side. The metal's albedo is its F0.
+        var baseDiffuseAlbedo: vec3f = (1.0f - surface_translucency_weight) * base_color + coat_darkening_transmission_fraction * coat_darkening_transmission_albedo;
+        #ifdef SUBSURFACE_SLAB
+            // The subsurface uniforms are only uploaded while SUBSURFACE_SLAB is defined.
+            baseDiffuseAlbedo += (surface_translucency_weight - coat_darkening_transmission_fraction) * subsurface_color;
+        #endif
+        let baseDielectricAlbedo: vec3f = baseDielectricReflectance.coloredF0 + (1.0f - baseDielectricReflectance.F0) * baseDiffuseAlbedo;
+        let baseAlbedo: vec3f = clamp(mix(baseDielectricAlbedo, baseConductorReflectance.coloredF0, base_metalness), vec3f(0.0f), vec3f(1.0f));
+        coat_base_darkening = mix(vec3f(1.0f), (1.0f - K) / (1.0f - baseAlbedo * K), coat_darkening_weight);
+    }
+
     // __________________ Transmitted Light From Background Refraction ___________________________
     #include<openpbrBackgroundTransmission>
 

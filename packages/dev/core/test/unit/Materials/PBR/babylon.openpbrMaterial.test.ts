@@ -11,6 +11,8 @@ import { openpbrDirectLighting as openpbrDirectLightingGLSL } from "core/Shaders
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
 import { pbrDirectLightingFunctions as pbrDirectLightingFunctionsGLSL } from "core/Shaders/ShadersInclude/pbrDirectLightingFunctions";
 import { pbrDirectLightingFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrDirectLightingFunctions";
+import { openpbrEnvironmentLighting as openpbrEnvironmentLightingGLSL } from "core/Shaders/ShadersInclude/openpbrEnvironmentLighting";
+import { openpbrEnvironmentLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrEnvironmentLighting";
 import { openpbrIblFunctions as openpbrIblFunctionsGLSL } from "core/Shaders/ShadersInclude/openpbrIblFunctions";
 import { openpbrIblFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrIblFunctions";
 import { openpbrDirectLightingInit as openpbrDirectLightingInitGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLightingInit";
@@ -204,7 +206,9 @@ describe("OpenPBRMaterial", () => {
             expect(shader).toContain("slab_coat=computeOpenPBRAreaSpecularLighting(");
             expect(shader).toContain("baseDielectricReflectance.coloredF0");
             expect(shader).toContain("baseConductorReflectance.coloredF0");
-            expect(shader).toMatch(/material_dielectric_gloss(?:: vec3f)?\s*=\s*material_dielectric_base\s*\*\s*\(1\.0f?\s*-\s*specularFresnel\)\s*\+\s*slab_glossy\s*;/);
+            expect(shader).toMatch(
+                /material_dielectric_gloss(?:: vec3f)?\s*=\s*material_dielectric_base\s*\*\s*\(1\.0f?\s*-\s*specularFresnel\)\s*\+\s*slab_glossy\s*\*\s*coat_base_darkening\s*;/
+            );
         });
 
         it.each([
@@ -256,6 +260,170 @@ describe("OpenPBRMaterial", () => {
             expect(openpbrDirectLightingWGSL.shader).toContain(
                 "slab_metal=computeSpecularLighting(preInfo{X},normalW,vec3f(1.0f),coloredFresnel,specular_roughness,shadowedLightColor)"
             );
+        });
+    });
+
+    describe("Coat darkening", () => {
+        it.each([
+            ["GLSL", openpbrPixelShaderGLSL.shader, openpbrDirectLightingGLSL.shader, openpbrEnvironmentLightingGLSL.shader],
+            ["WGSL", openpbrPixelShaderWGSL.shader, openpbrDirectLightingWGSL.shader, openpbrEnvironmentLightingWGSL.shader],
+        ])("computes the spec's darkening once and applies it in both lighting paths in %s", (_language, fragment, direct, environment) => {
+            // Delta = (1 - K) / (1 - E_b * K), weighted by coat_weight * coat_darkening, before either lighting path runs.
+            const darkening = fragment.search(/coat_base_darkening=mix\(vec3f?\(1\.0f?\),\(1\.0f?-K\)\/\(1\.0f?-baseAlbedo\*K\),coat_darkening_weight\)/);
+            expect(darkening).toBeGreaterThan(-1);
+            expect(fragment).toMatch(/coat_darkening_weight(?:: f32)?=coat_weight\*coat_darkening;/);
+            expect(fragment.indexOf("#include<openpbrEnvironmentLighting>")).toBeGreaterThan(darkening);
+            expect(fragment.indexOf("#include<openpbrDirectLighting>[0..maxSimultaneousLights]")).toBeGreaterThan(darkening);
+            // E_b weights the slabs as the lighting composes them, which is only known once the translucency weight is.
+            const blockStart = fragment.indexOf("coat_darkening_weight>0.0");
+            const block = fragment.slice(blockStart, darkening);
+            expect(blockStart).toBeGreaterThan(fragment.lastIndexOf("surface_translucency_weight="));
+            // The transmission slab adds the albedo of the light its volume scatters back, by its share of the dielectric.
+            expect(block).toMatch(
+                /baseDiffuseAlbedo(?:: vec3f)?=\(1\.0f?-surface_translucency_weight\)\*base_color\+coat_darkening_transmission_fraction\*coat_darkening_transmission_albedo;/
+            );
+            // The subsurface uniforms are not uploaded without SUBSURFACE_SLAB, so they are only read under it.
+            expect(block).toMatch(/#ifdef SUBSURFACE_SLAB\n[^#]*subsurface_color;\n#endif/);
+            expect(block.replace(/#ifdef SUBSURFACE_SLAB\n[^#]*\n#endif/, "")).not.toContain("subsurface_");
+            // K_s uses the coat's own F0 and F90, so an index-matched coat returns no light.
+            expect(block).toMatch(/coatInterfaceReflectance(?:: ReflectanceParams)?=dielectricReflectance\(coat_ior,1\.0f?,vec3f?\(1\.0f?\),1\.0f?\)/);
+            expect(block).toContain("coatInterfaceReflectance.F0,coatInterfaceReflectance.F90)");
+            for (const lighting of [direct, environment]) {
+                // The coat's absorption keeps only its tint; the darkening goes on the parts of the base that reflect.
+                expect(lighting).toContain("coatAbsorption=colored_transmission;");
+                // The translucent slab keeps the light that passed straight through its transmission share and darkens the rest.
+                expect(lighting).toMatch(
+                    /slab_diffuse(?:_ibl)?\*base_color\.rgb\*coat_base_darkening,mix\(slab_translucent_forward(?:_ibl)?\*coat_darkening_transmission_share(?:_ibl)?,slab_translucent(?:_base_ibl)?,coat_base_darkening\),surface_translucency_weight\)/
+                );
+                expect(lighting).toMatch(/slab_metal(?:_ibl)?\*coat_base_darkening,base_metalness\)/);
+                expect(lighting).not.toContain("darkened_transmission");
+            }
+            expect(direct).toContain("slab_glossy*specularColoredFresnel*coat_base_darkening;");
+            expect(environment).toContain("slab_glossy_ibl*dielectricIblColoredFresnel*coat_base_darkening;");
+            // Every assignment of the translucent slab has a matching forward part, outside the branch without the environment.
+            expect(direct.match(/[;{}\n]slab_translucent=/g)?.length).toBe(4);
+            expect(direct.match(/[;{}\n]slab_translucent_forward=/g)?.length).toBe(3);
+            expect(direct).toContain("slab_translucent_forward=slab_translucent;");
+            // Without the environment, the translucent slab is all light that came straight through, so only its subsurface
+            // share is darkened.
+            expect(environment).toContain(
+                "mix(slab_translucent_base_ibl.rgb*coat_darkening_transmission_share_background,slab_translucent_base_ibl.rgb,coat_base_darkening),surface_translucency_weight)"
+            );
+            expect(environment.match(/[;{}\n]slab_translucent_forward_ibl\+?=/g)?.length).toBe(3);
+        });
+
+        it.each([
+            ["GLSL", openpbrPixelShaderGLSL.shader],
+            ["WGSL", openpbrPixelShaderWGSL.shader],
+        ])("separates the transmission slab from the subsurface slab it is blended with in %s", (_language, fragment) => {
+            // Both quantities come from the slabs' own anisotropies, once the volume is set up and before the darkening uses them.
+            const darkening = fragment.indexOf("coat_darkening_weight>0.0");
+            expect(fragment).toContain("transmission_slab_anisotropy=transmissionVolumeParams.anisotropy;");
+            expect(fragment).toContain("subsurface_slab_anisotropy=subsurfaceVolumeParams.anisotropy;");
+            const albedoAssignments = [...fragment.matchAll(/[;{}\n]coat_darkening_transmission_albedo=/g)].map((match) => match.index);
+            const shareAssignments = [...fragment.matchAll(/[;{}\n]coat_darkening_transmission_share(?:_ibl|_background)?=/g)].map((match) => match.index);
+            expect(albedoAssignments.length).toBe(2);
+            expect(shareAssignments.length).toBe(6);
+            for (const index of [...albedoAssignments, ...shareAssignments]) {
+                expect(index).toBeGreaterThan(fragment.indexOf("multi_scatter_color=mix(volumeParams.ss_albedo"));
+                expect(index).toBeLessThan(darkening);
+            }
+            // The albedo is the light the volume scatters back, without the light that passes straight through.
+            expect(fragment).toMatch(/coat_darkening_transmission_albedo=\(0\.5f?-0\.5f?\*transmission_slab_anisotropy\)\*volumeParams\.multi_scatter_color;/);
+            expect(fragment).toMatch(
+                /coat_darkening_transmission_albedo=iso_scatter_density\*\(1\.0f?-max\(transmission_slab_anisotropy,0\.0f?\)\)\*mix\(backscatter_color,volumeParams\.multi_scatter_color,min\(1\.0f?\+transmission_slab_anisotropy,1\.0f?\)\)\*transmission_tint;/
+            );
+            // With one slab, or without scattering, the straight-through light is split by weight, which gives a single
+            // transmission slab all of it, as before.
+            expect(fragment).toMatch(
+                /#else\ncoat_darkening_transmission_share=vec3f?\(coat_darkening_transmission_fraction\/max\(surface_translucency_weight,1e-6f?\)\);coat_darkening_transmission_share_ibl=coat_darkening_transmission_share;coat_darkening_transmission_share_background=coat_darkening_transmission_share;\n#endif/
+            );
+            expect(fragment).toContain("return transmission/max(transmission+subsurface,vec3");
+        });
+
+        it.each([
+            ["GLSL", openpbrPixelShaderGLSL.shader, openpbrDirectLightingGLSL.shader, openpbrEnvironmentLightingGLSL.shader],
+            ["WGSL", openpbrPixelShaderWGSL.shader, openpbrDirectLightingWGSL.shader, openpbrEnvironmentLightingWGSL.shader],
+        ])("splits each lighting path's straight-through light by that path's own composition in %s", (_language, fragment, direct, environment) => {
+            // Evaluates a shader expression on scalars, with every vector holding the same value in each channel.
+            const evaluate = (expression: string, variables: Record<string, number>): number => {
+                const js = expression
+                    .replace(/(\d+\.\d*)f\b/g, "$1")
+                    .replace(/\.rgb\b/g, "")
+                    .replace(/volumeParams\.anisotropy/g, "anisotropy")
+                    .replace(/\bvec3f?\(/g, "(");
+                const names = Object.keys(variables);
+                const mix = (x: number, y: number, a: number) => x * (1 - a) + y * a;
+                return new Function("mix", "min", "max", ...names, `return ${js};`)(mix, Math.min, Math.max, ...names.map((name) => variables[name]));
+            };
+            const statement = (source: string, pattern: RegExp): string => {
+                const match = source.match(pattern);
+                expect(match, String(pattern)).not.toBeNull();
+                return match![1];
+            };
+            const background = environment.slice(environment.indexOf("#elif defined(REFRACTED_BACKGROUND)"));
+            expect(background.length).toBeLessThan(environment.length);
+
+            // Each path multiplies its straight-through light by its own share.
+            expect(direct).toContain("mix(slab_translucent_forward*coat_darkening_transmission_share,");
+            expect(environment).toContain("mix(slab_translucent_forward_ibl*coat_darkening_transmission_share_ibl,");
+            expect(background).toContain("mix(slab_translucent_base_ibl.rgb*coat_darkening_transmission_share_background,");
+
+            // The straight-through weight the fragment shader gives each path, from the slab's anisotropy and the scatter density.
+            const thinWeight = statement(fragment, /#ifdef GEOMETRY_THIN_WALLED\nreturn (vec3f?\(0\.5[^;]*);/);
+            const thickWeight = statement(fragment, /return (mix\(mix\(backwardStraightThrough[^;]*);/);
+            const backwardArgument = (share: string) =>
+                statement(fragment, new RegExp(`[;{}\\n]${share}=openpbrTransmissionStraightThroughShare\\([^;]*,iso_scatter_density,([^;]*)\\);`));
+            const paths = [
+                {
+                    name: "direct",
+                    backward: backwardArgument("coat_darkening_transmission_share"),
+                    thin: statement(direct, /[;{}\n]slab_translucent_forward=(forward_scattered_light\*\(0\.5[^;]*);/),
+                    thick: (variables: Record<string, number>) =>
+                        evaluate(statement(direct, /[;{}\n]slab_translucent_forward=(mix\(mix\(forward_scattered_light[^;]*);/), variables),
+                },
+                {
+                    name: "environment",
+                    backward: backwardArgument("coat_darkening_transmission_share_ibl"),
+                    thin: statement(environment, /[;{}\n]slab_translucent_forward_ibl=(forward_scattered_light\*\(0\.5[^;]*);/),
+                    thick: (variables: Record<string, number>) => evaluate(statement(environment, /[;{}\n]slab_translucent_forward_ibl=(mix[^;]*);/), variables),
+                },
+                {
+                    name: "background",
+                    backward: backwardArgument("coat_darkening_transmission_share_background"),
+                    thin: statement(background, /[;{}\n]slab_translucent_base_ibl=(mix\(black,forward_scattered_light,0\.5[^;]*);/),
+                    // Without the environment, all of the translucent term is straight-through light.
+                    thick: (variables: Record<string, number>) => {
+                        const iso = evaluate(statement(background, /iso_scattered_light(?:: vec3f)?=(\(1\.0f?-iso_scatter_density\)[^;]*);/), variables);
+                        const blended = evaluate(statement(background, /[;{}\n]slab_translucent_base_ibl=(mix\(black,iso_scattered_light[^;]*);/), {
+                            ...variables,
+                            iso_scattered_light: iso,
+                        });
+                        return evaluate(statement(background, /[;{}\n]slab_translucent_base_ibl=(mix\(slab_translucent_base_ibl,[^;]*);/), {
+                            ...variables,
+                            slab_translucent_base_ibl: blended,
+                        });
+                    },
+                },
+            ];
+            for (const path of paths) {
+                for (let anisotropy = -1; anisotropy <= 1.0001; anisotropy += 0.25) {
+                    const light = { forward_scattered_light: 1, transmission_tint: 1, black: 0, anisotropy };
+                    const thinExpected = evaluate(path.thin, light);
+                    expect(evaluate(thinWeight, { anisotropy }), `${path.name}, thin wall, g = ${anisotropy}`).toBeCloseTo(thinExpected, 9);
+                    for (const density of [0, 0.3, 0.7, 1]) {
+                        const composed = path.thick({
+                            ...light,
+                            iso_scatter_density: density,
+                            back_to_iso_scattering_blend: Math.min(1 + anisotropy, 1),
+                            iso_to_forward_scattering_blend: Math.max(anisotropy, 0),
+                        });
+                        const backwardStraightThrough = evaluate(path.backward, { iso_scatter_density: density });
+                        const weight = evaluate(thickWeight, { anisotropy, scatterDensity: density, backwardStraightThrough });
+                        expect(weight, `${path.name}, g = ${anisotropy}, d = ${density}`).toBeCloseTo(composed, 9);
+                    }
+                }
+            }
         });
     });
 
