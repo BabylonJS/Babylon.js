@@ -236,4 +236,4 @@ if (require.main === module) {
     );
 }
 
-module.exports = { compareFileSizesAsync, fetchJson, getMasterBaselineUrl };
+module.exports = { absoluteGrowthCaps, compareFileSizesAsync, fetchJson, getMasterBaselineUrl };
