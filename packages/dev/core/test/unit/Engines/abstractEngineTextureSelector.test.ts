@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
-import { Engine, NullEngine } from "core/Engines";
+import { Engine, NullEngine, ThinEngine, WebGPUEngine } from "core/Engines";
 import { AbstractEngine } from "core/Engines/abstractEngine";
+import { CubeTexture } from "core/Materials";
+import { Scene } from "core/scene";
 import { CreateMockWebGL2Canvas } from "./mockWebGL2Canvas";
 // Side-effect import: registers the texture-selector augmentation on AbstractEngine.prototype.
 import "core/Engines/AbstractEngine/abstractEngine.textureSelector";
@@ -126,6 +128,53 @@ describe("AbstractEngine texture selector", () => {
             } finally {
                 engine.dispose();
             }
+        });
+    });
+
+    describe.each([
+        { name: "WebGL", createCubeTexture: ThinEngine.prototype.createCubeTexture },
+        { name: "WebGPU", createCubeTexture: WebGPUEngine.prototype.createCubeTexture },
+    ])("$name cube texture", ({ createCubeTexture }) => {
+        const faces = ["px", "py", "pz", "nx", "ny", "nz"].map((face) => `textures/skybox_${face}.jpg`);
+        let engine: NullEngine;
+        let scene: Scene;
+
+        beforeEach(() => {
+            engine = new NullEngine();
+            scene = new Scene(engine);
+            vi.spyOn(engine, "createCubeTexture").mockImplementation((...args) => createCubeTexture.call(engine, ...args));
+            engine.getCaps().s3tc = true as any;
+            engine.setTextureFormatToUse(["-dxt.ktx"]);
+        });
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        });
+
+        it.each(["textures/skybox?v=2", "textures/skybox?v=1.2", "textures/skybox"])("loads the six face images of %s", async (rootUrl) => {
+            const loadImage = vi.spyOn(engine, "_partialLoadImg").mockImplementation(vi.fn());
+            const loadFile = vi.spyOn(engine, "_loadFile").mockImplementation(vi.fn());
+            const onError = vi.fn();
+
+            new CubeTexture(rootUrl, scene, { files: faces, onError });
+
+            await vi.waitFor(() => expect(loadImage.mock.calls.length + onError.mock.calls.length).toBeGreaterThan(0));
+            expect(onError).not.toHaveBeenCalled();
+            expect(loadImage.mock.calls.map((call) => call[0])).toEqual(faces);
+            expect(loadFile).not.toHaveBeenCalled();
+        });
+
+        it("still loads the compressed cube when no face files are given", async () => {
+            const loadImage = vi.spyOn(engine, "_partialLoadImg").mockImplementation(vi.fn());
+            const loadFile = vi.spyOn(engine, "_loadFile").mockImplementation(vi.fn());
+
+            engine.createCubeTexture("textures/skybox?v=2", scene, null, false, null, null, undefined, null);
+
+            await vi.waitFor(() => expect(loadFile).toHaveBeenCalledOnce());
+            expect(loadFile.mock.calls[0][0]).toBe("textures/skybox-dxt.ktx?v=2");
+            expect(loadImage).not.toHaveBeenCalled();
         });
     });
 });
