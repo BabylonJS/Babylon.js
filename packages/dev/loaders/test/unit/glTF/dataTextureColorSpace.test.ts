@@ -1,14 +1,13 @@
 import { describe, it, beforeEach, afterEach, expect, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Scene } from "core/scene";
-import { LoadAssetContainerAsync, SceneLoader } from "core/Loading/sceneLoader";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { type Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { type Nullable } from "core/types";
-import { type GLTFFileLoader } from "loaders/glTF/glTFFileLoader";
+import { GLTFFileLoader, type IGLTFLoaderData } from "loaders/glTF/glTFFileLoader.pure";
 import "loaders/glTF";
 
 // The loader bakes some textures into others once they load, such as the scatter strength, on the GPU, which NullEngine
@@ -163,17 +162,11 @@ describe("glTF data textures", () => {
      */
     async function loadAsync(useOpenPBR: boolean): Promise<{ materials: Material[]; textures: Map<string, BaseTexture> }> {
         const loaded: BaseTexture[] = [];
-        const complete = new Promise<void>((resolve, reject) => {
-            SceneLoader.OnPluginActivatedObservable.addOnce((plugin) => {
-                (plugin as GLTFFileLoader).onCompleteObservable.addOnce(() => resolve());
-                (plugin as GLTFFileLoader).onErrorObservable.addOnce((error) => reject(error));
-            });
-        });
-        const container = await LoadAssetContainerAsync(`data:${buildGltf()}`, scene, {
-            pluginOptions: { gltf: { useSRGBBuffers: true, useOpenPBR, onTextureLoaded: (texture: BaseTexture) => loaded.push(texture) } },
-        });
-        // The loader finishes the materials, and bakes the scatter strength, after the container is returned.
-        await complete;
+        const loader = new GLTFFileLoader({ useSRGBBuffers: true, useOpenPBR, onTextureLoaded: (texture) => loaded.push(texture) });
+        const data = (await loader.directLoad(scene, buildGltf())) as IGLTFLoaderData;
+        // The loader finishes the materials, and bakes the scatter strength, after the container is returned, so wait for both.
+        // A failed load rejects both: Promise.all observes both from the start, and reports the first rejection.
+        const [container] = await Promise.all([loader.loadAssetContainerAsync(scene, data, ""), loader.whenCompleteAsync()]);
         return { materials: container.materials, textures: new Map(loaded.map((texture) => [texture.name, texture])) };
     }
 
