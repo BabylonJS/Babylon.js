@@ -7,7 +7,15 @@ import { type QueryType } from "./webgpuConstants";
 
 const Uint32Range = 0x1_0000_0000;
 
-function ReadQueryValue(values: DataView, offset: number): number {
+/**
+ * Reads one 64-bit query result as a number, which may round values above Number.MAX_SAFE_INTEGER.
+ * @param values query results
+ * @param index index of the result in values
+ * @returns the result
+ * @internal
+ */
+export function ReadQueryValue(values: DataView, index: number): number {
+    const offset = index * 8;
     return values.getUint32(offset + 4, true) * Uint32Range + values.getUint32(offset, true);
 }
 
@@ -93,6 +101,25 @@ export class WebGPUQuerySet {
      * @returns copied results, or null if no buffer or sample is available
      */
     public async readValues(firstQuery = 0, queryCount = 1, encoder?: GPUCommandEncoder): Promise<Float64Array | null> {
+        const raw = await this.readRawValues(firstQuery, queryCount, encoder);
+        if (raw === null) {
+            return null;
+        }
+        const values = new Float64Array(raw.byteLength / 8);
+        for (let i = 0; i < values.length; i++) {
+            values[i] = ReadQueryValue(raw, i);
+        }
+        return values;
+    }
+
+    /**
+     * Reads the query results without decoding them; decode one with ReadQueryValue.
+     * @param firstQuery index of the first query to resolve
+     * @param queryCount number of queries to resolve
+     * @param encoder command encoder to resolve into, if one is already recording
+     * @returns a view over a copy of the 64-bit results, or null if no buffer or sample is available
+     */
+    public async readRawValues(firstQuery = 0, queryCount = 1, encoder?: GPUCommandEncoder): Promise<DataView | null> {
         const buffer = this._getBuffer(firstQuery, queryCount, encoder);
         if (buffer === null) {
             return null;
@@ -105,11 +132,7 @@ export class WebGPUQuerySet {
                 await this._engine._whenSubmittedAsync();
             }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
-            const raw = new DataView(buffer.getMappedRange());
-            const values = new Float64Array(raw.byteLength / 8);
-            for (let i = 0; i < values.length; i++) {
-                values[i] = ReadQueryValue(raw, i * 8);
-            }
+            const values = new DataView(buffer.getMappedRange().slice(0));
 
             buffer.unmap();
 

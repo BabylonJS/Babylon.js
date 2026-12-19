@@ -2,7 +2,7 @@ import { type Nullable } from "../../types";
 import { type WebGPUEngine } from "../webgpuEngine";
 import { type WebGPUBufferManager } from "./webgpuBufferManager";
 import * as WebGPUConstants from "./webgpuConstants";
-import { WebGPUQuerySet } from "./webgpuQuerySet";
+import { ReadQueryValue, WebGPUQuerySet } from "./webgpuQuerySet";
 
 /** @internal */
 export class WebGPUOcclusionQuery {
@@ -14,7 +14,7 @@ export class WebGPUOcclusionQuery {
     private _countIncrement: number;
     private _querySet: WebGPUQuerySet;
     private _availableIndices: number[] = [];
-    private _lastBuffer: Nullable<Float64Array>;
+    private _lastBuffer: Nullable<DataView>;
     private _frameLastBuffer: number;
     private _frameQuerySetIsDirty = -1;
     private _queryFrameId: number[] = [];
@@ -71,11 +71,11 @@ export class WebGPUOcclusionQuery {
     public isQueryResultAvailable(index: number): boolean {
         this._retrieveQueryBuffer();
 
-        return !!this._lastBuffer && index < this._lastBuffer.length;
+        return !!this._lastBuffer && index < this._lastBuffer.byteLength / 8;
     }
 
     public getQueryResult(index: number): number {
-        return this._lastBuffer?.[index] ?? -1;
+        return this._lastBuffer && index < this._lastBuffer.byteLength / 8 ? ReadQueryValue(this._lastBuffer, index) : -1;
     }
 
     private _retrieveQueryBuffer(): void {
@@ -86,8 +86,8 @@ export class WebGPUOcclusionQuery {
         if (this._frameLastBuffer !== this._engine.frameId) {
             this._frameLastBuffer = this._engine.frameId;
             // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-            this._querySet.readValues(0, this._currentTotalIndices).then((arrayBuffer) => {
-                this._lastBuffer = arrayBuffer;
+            this._querySet.readRawValues(0, this._currentTotalIndices).then((values) => {
+                this._lastBuffer = values;
             });
         }
     }
