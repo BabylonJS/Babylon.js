@@ -5,6 +5,12 @@ import { type WebGPUBufferManager } from "./webgpuBufferManager";
 import * as WebGPUConstants from "./webgpuConstants";
 import { type QueryType } from "./webgpuConstants";
 
+const Uint32Range = 0x1_0000_0000;
+
+function ReadQueryValue(values: DataView, offset: number): number {
+    return values.getUint32(offset + 4, true) * Uint32Range + values.getUint32(offset, true);
+}
+
 /** @internal */
 export class WebGPUQuerySet {
     private _engine: WebGPUEngine;
@@ -79,7 +85,14 @@ export class WebGPUQuerySet {
         return buffer;
     }
 
-    public async readValues(firstQuery = 0, queryCount = 1, encoder?: GPUCommandEncoder): Promise<BigUint64Array | null> {
+    /**
+     * Reads the query results as numbers, which may round values above Number.MAX_SAFE_INTEGER.
+     * @param firstQuery index of the first query to resolve
+     * @param queryCount number of queries to resolve
+     * @param encoder command encoder to resolve into, if one is already recording
+     * @returns copied results, or null if no buffer or sample is available
+     */
+    public async readValues(firstQuery = 0, queryCount = 1, encoder?: GPUCommandEncoder): Promise<Float64Array | null> {
         const buffer = this._getBuffer(firstQuery, queryCount, encoder);
         if (buffer === null) {
             return null;
@@ -92,13 +105,17 @@ export class WebGPUQuerySet {
                 await this._engine._whenSubmittedAsync();
             }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
-            const arrayBuf = new BigUint64Array(buffer.getMappedRange()).slice();
+            const raw = new DataView(buffer.getMappedRange());
+            const values = new Float64Array(raw.byteLength / 8);
+            for (let i = 0; i < values.length; i++) {
+                values[i] = ReadQueryValue(raw, i * 8);
+            }
 
             buffer.unmap();
 
             this._recycleBuffer(buffer);
 
-            return arrayBuf;
+            return values;
         } catch (err) {
             if (this._readbackWasAborted(err, engineId)) {
                 // Engine disposed or context loss/restoration
@@ -121,8 +138,7 @@ export class WebGPUQuerySet {
                 await this._engine._whenSubmittedAsync();
             }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
-            const arrayBuf = new BigUint64Array(buffer.getMappedRange());
-            const value = Number(arrayBuf[0]);
+            const value = ReadQueryValue(new DataView(buffer.getMappedRange()), 0);
 
             buffer.unmap();
 
@@ -138,7 +154,7 @@ export class WebGPUQuerySet {
         }
     }
 
-    public async readTwoValuesAndSubtract(firstQuery = 0, encoder?: GPUCommandEncoder, onRawValues?: (first: bigint, second: bigint) => void): Promise<number | null> {
+    public async readTwoValuesAndSubtract(firstQuery = 0, encoder?: GPUCommandEncoder, onZeroValues?: () => void): Promise<number | null> {
         const buffer = this._getBuffer(firstQuery, 2, encoder);
         if (buffer === null) {
             return null;
@@ -151,16 +167,19 @@ export class WebGPUQuerySet {
                 await this._engine._whenSubmittedAsync();
             }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
-            const arrayBuf = new BigUint64Array(buffer.getMappedRange());
-            const first = arrayBuf[0];
-            const second = arrayBuf[1];
-            const value = Number(second - first);
+            const raw = new DataView(buffer.getMappedRange());
+            const firstLow = raw.getUint32(0, true);
+            const firstHigh = raw.getUint32(4, true);
+            // Subtract the words before combining them so nearby timestamps above MAX_SAFE_INTEGER retain their difference.
+            const value = (raw.getUint32(12, true) - firstHigh) * Uint32Range + (raw.getUint32(8, true) - firstLow);
 
             buffer.unmap();
 
             this._recycleBuffer(buffer);
 
-            onRawValues?.(first, second);
+            if (value === 0 && firstLow === 0 && firstHigh === 0) {
+                onZeroValues?.();
+            }
 
             return value;
         } catch (err) {
