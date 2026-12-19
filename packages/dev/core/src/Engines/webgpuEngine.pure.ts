@@ -1148,7 +1148,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     this._cacheBindGroups = new WebGPUCacheBindGroups(this._device, this._cacheSampler, this);
                     this._cacheTextureViews = new WebGPUCacheTextureView();
                     this._timestampQuery = new WebGPUTimestampQuery(this, this._device, this._bufferManager, this._gpuTimingScope !== "frame");
-                    this._occlusionQuery = (this._device as any).createQuerySet ? new WebGPUOcclusionQuery(this, this._device, this._bufferManager) : (undefined as any);
+                    this._occlusionQuery = this._caps.supportOcclusionQuery ? new WebGPUOcclusionQuery(this, this._device, this._bufferManager) : (undefined as any);
                     this._bundleList = new WebGPUBundleList(this._device);
                     this._snapshotRendering = new WebGPUSnapshotRendering(this, this._snapshotRenderingMode, this._bundleList);
 
@@ -1244,6 +1244,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     private _initializeLimits(): void {
         // Init caps
         const textureFormatsTier1 = this._deviceEnabledExtensions.indexOf(WebGPUConstants.FeatureName.TextureFormatsTier1) >= 0;
+        const canCreateQuerySet = typeof this._device.createQuerySet === "function";
 
         this._caps = {
             maxTexturesImageUnits: this._deviceLimits.maxSampledTexturesPerShaderStage,
@@ -1286,9 +1287,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             depthTextureExtension: true,
             vertexArrayObject: false,
             instancedArrays: true,
-            timerQuery:
-                typeof BigUint64Array !== "undefined" && this._deviceEnabledExtensions.indexOf(WebGPUConstants.FeatureName.TimestampQuery) !== -1 ? (true as any) : undefined,
-            supportOcclusionQuery: typeof BigUint64Array !== "undefined",
+            timerQuery: canCreateQuerySet && this._deviceEnabledExtensions.includes(WebGPUConstants.FeatureName.TimestampQuery) ? (true as any) : undefined,
+            supportOcclusionQuery: canCreateQuerySet,
             canUseTimestampForTimerQuery: true,
             multiview: false,
             oculusMultiview: false,

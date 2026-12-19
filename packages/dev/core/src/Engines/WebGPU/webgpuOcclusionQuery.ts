@@ -14,7 +14,7 @@ export class WebGPUOcclusionQuery {
     private _countIncrement: number;
     private _querySet: WebGPUQuerySet;
     private _availableIndices: number[] = [];
-    private _lastBuffer: Nullable<BigUint64Array>;
+    private _lastBuffer: Nullable<Float64Array>;
     private _frameLastBuffer: number;
     private _frameQuerySetIsDirty = -1;
     private _queryFrameId: number[] = [];
@@ -75,7 +75,7 @@ export class WebGPUOcclusionQuery {
     }
 
     public getQueryResult(index: number): number {
-        return Number(this._lastBuffer?.[index] ?? -1);
+        return this._lastBuffer?.[index] ?? -1;
     }
 
     private _retrieveQueryBuffer(): void {
