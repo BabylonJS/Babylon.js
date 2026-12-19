@@ -111,6 +111,6 @@ test("generic entry contract failures are reported through the preview", async (
     await OpenExampleAsync(page, "BADMODULE");
 
     await page.getByRole("button", { name: "Run", exact: true }).click();
-    await expect(page.getByText("Run failed", { exact: true })).toBeVisible();
+    await expect(page.getByTestId("playground-next-scene-pane").getByText("Run failed", { exact: true })).toBeVisible();
     await expect(page.locator(HostFrame)).toHaveCount(0);
 });

@@ -1,8 +1,8 @@
 import { Observable } from "core/Misc/observable";
 import { type IToastService } from "shared-ui-components/modularTool/services/toastService";
 
-import { type DeepReadonly, type IPlaygroundDocument, type IResolutionSnapshot } from "../contracts/document";
-import { type IExecutionSnapshot, type RunState } from "../contracts/runner";
+import { type DeepReadonly, type IPlaygroundDocument, type IResolutionSnapshot, type RuntimeProfile } from "../contracts/document";
+import { type IExecutionSnapshot, type IRunError, type RunState } from "../contracts/runner";
 import { type IDocumentService, type IResolverService, type IRunService, type ResolveSaveSnapshot } from "../contracts/services";
 
 export type WorkspaceActions = ReturnType<typeof MakeWorkspaceActions>;
@@ -35,6 +35,8 @@ export function MakeWorkspaceActions(
     const ownerWindow = ownerDocument.defaultView;
     let activeRun: AbortController | undefined;
     let runStateOverride: Extract<RunState, "preparing" | "failed"> | undefined;
+    let preparationErrors: readonly IRunError[] = [];
+    let inspectorSupported = false;
     let frameworkVersion: string | undefined;
     let lastResolution: { document: DeepReadonly<IPlaygroundDocument>; resolution: IResolutionSnapshot | undefined } | undefined;
     let saveNavigation: { changed: boolean } | undefined;
@@ -151,6 +153,12 @@ export function MakeWorkspaceActions(
         get frameworkVersion() {
             return frameworkVersion;
         },
+        get preparationErrors() {
+            return preparationErrors;
+        },
+        get inspectorSupported() {
+            return inspectorSupported;
+        },
         get isSaving() {
             return isSaving;
         },
@@ -187,6 +195,8 @@ export function MakeWorkspaceActions(
                     return;
                 }
                 runStateOverride = "preparing";
+                preparationErrors = [];
+                inspectorSupported = false;
                 frameworkVersion = undefined;
                 onChanged.notifyObservers();
                 const document = documentService.document;
@@ -196,12 +206,24 @@ export function MakeWorkspaceActions(
                 }
                 lastResolution = { document, resolution: saveResolution(snapshot) };
                 frameworkVersion = snapshot.framework.version ?? snapshot.resolution.dependencies["@babylonjs/core"]?.version;
+                inspectorSupported = snapshot.runtime === "babylon-esm";
                 runStateOverride = undefined;
                 const running = runService.runAsync(snapshot);
                 onChanged.notifyObservers();
                 await running;
             } catch (error) {
                 if (!request.signal.aborted) {
+                    const detail = error as Partial<IRunError> | null | undefined;
+                    preparationErrors = [
+                        {
+                            phase: detail?.phase === "resolve" ? "resolve" : "compile",
+                            message: typeof detail?.message === "string" ? detail.message : String(error),
+                            file: typeof detail?.file === "string" ? detail.file : undefined,
+                            line: typeof detail?.line === "number" ? detail.line : undefined,
+                            column: typeof detail?.column === "number" ? detail.column : undefined,
+                            stack: typeof detail?.stack === "string" ? detail.stack : undefined,
+                        },
+                    ];
                     runStateOverride = "failed";
                     reportError("Could not run the snippet", error);
                 }
@@ -224,6 +246,7 @@ export function MakeWorkspaceActions(
             }
             activeRun = undefined;
             runStateOverride = undefined;
+            inspectorSupported = false;
             try {
                 return await stopPreviewAsync();
             } finally {
@@ -249,6 +272,8 @@ export function MakeWorkspaceActions(
                 }
                 if (generation !== documentService.documentGeneration) {
                     runStateOverride = undefined;
+                    preparationErrors = [];
+                    inspectorSupported = false;
                     frameworkVersion = undefined;
                     historyRestoreFailed = false;
                     updateHash();
@@ -280,7 +305,7 @@ export function MakeWorkspaceActions(
                 reportError("Could not copy the snippet link", error);
             }
         },
-        newDocumentAsync: async (discardUnsavedChanges = false) => {
+        newDocumentAsync: async (discardUnsavedChanges = false, runtime: RuntimeProfile = documentService.document.runtime) => {
             if (!actions.canChangeDocument) {
                 return;
             }
@@ -288,13 +313,15 @@ export function MakeWorkspaceActions(
                 if (actions.canStop && !(await stopBeforeReplacingAsync("New"))) {
                     return;
                 }
-                documentService.newDocument(documentService.document.runtime, { discardUnsavedChanges });
+                documentService.newDocument(runtime, { discardUnsavedChanges });
                 historyRestoreFailed = false;
                 if (documentService.origin.kind === "local") {
                     toastService.showToast("Resumed your local workspace draft.", { intent: "success" });
                 }
                 updateHash();
                 runStateOverride = undefined;
+                preparationErrors = [];
+                inspectorSupported = false;
                 frameworkVersion = undefined;
                 onChanged.notifyObservers();
             } catch (error) {

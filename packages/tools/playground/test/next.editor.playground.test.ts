@@ -126,7 +126,7 @@ test.describe("Playground next editor", () => {
         const input = editor.getByRole("textbox");
         await expect(editor.locator(".view-lines")).toContainText("new ArcRotateCamera");
         const resetDocumentAsync = async () => {
-            await page.getByRole("button", { name: "New" }).click();
+            await page.getByRole("button", { name: "New", exact: true }).click();
             await page.getByRole("button", { name: "Discard and start new" }).click();
             await expect(editor.locator(".view-lines")).toContainText("new ArcRotateCamera");
         };
