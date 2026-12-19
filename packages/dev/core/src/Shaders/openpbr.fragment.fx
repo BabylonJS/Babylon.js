@@ -52,6 +52,7 @@ precision highp float;
 #include<pbrBRDFFunctions>
 #include<hdrFilteringFunctions>
 #include<pbrDirectLightingFunctions>
+#include<openpbrDirectLightingFunctions>
 #include<pbrIBLFunctions>
 #include<openpbrNormalMapFragmentMainFunctions>
 #include<openpbrNormalMapFragmentFunctions>

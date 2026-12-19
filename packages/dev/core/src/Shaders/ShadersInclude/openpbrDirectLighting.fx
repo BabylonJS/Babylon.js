@@ -56,8 +56,23 @@
                 baseDielectricReflectance.coloredF90
             );
             specularFresnel = computeOpenPBRAreaFresnel(preInfo{X}, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF)
+                // GGX only models single scattering, so its lobes lose energy as roughness grows. Like MaterialX
+                // (mx_ggx_energy_compensation, Turquin 2019), scale each lobe by 1 + F (1 - Ess) / Ess, with Ess from the
+                // BRDF LUT, and attenuate the layer below by the same factor. Under an area light, the LTC integrates the
+                // Fresnel over the light, so the lobe's normal-incidence reflectance stands in for F.
+                float specularEnergyConservationFactor = getEnergyConservationFactor(vec3(baseDielectricReflectance.F0), baseGeoInfo.environmentBrdf).x;
+                slab_glossy *= specularEnergyConservationFactor;
+                specularFresnel = min(specularFresnel * specularEnergyConservationFactor, 1.0);
+            #endif
         #endif
     #else
+        // The light's radius broadens the base lobes (openpbrDirectLightingInit), so compensate the lobe drawn rather than the
+        // material's. The anisotropic lobes square their alpha a second time, so the lookup table's Ess doesn't describe them:
+        // they stay uncompensated until their roughness is fixed.
+        #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF) && !defined(ANISOTROPIC_BASE)
+            vec3 baseLightEnvironmentBrdf = getBroadenedBRDFLookup(baseGeoInfo.environmentBrdf, baseGeoInfo.NdotV, specular_roughness, preInfo{X}.roughness);
+        #endif
         {
             #ifdef ANISOTROPIC_BASE
                 slab_glossy = computeAnisotropicSpecularLighting(preInfo{X}, viewDirectionW, normalW, 
@@ -83,6 +98,22 @@
                 thinFilmDielectricFresnel = mix(thinFilmDielectricFresnel, vec3(dot(thinFilmDielectricFresnel, vec3(0.3333))), thin_film_desaturation_scale);
                 specularColoredFresnel = mix(specularColoredFresnel, thinFilmDielectricFresnel * specular_color, thin_film_weight * thin_film_ior_scale);
             #endif
+            // The lobe's uncolored Fresnel. With a thin film, the film's reflectance, mixed in by the film's weight like the
+            // colored Fresnel above.
+            #ifdef THIN_FILM
+                vec3 specularLobeFresnel = mix(vec3(specularFresnel), min(thinFilmDielectricFresnel, vec3(1.0)), thin_film_weight * thin_film_ior_scale);
+            #else
+                vec3 specularLobeFresnel = vec3(specularFresnel);
+            #endif
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF) && !defined(ANISOTROPIC_BASE)
+                // Multiple-scattering compensation (see the area light case), with the Fresnel for this light as F, like MaterialX.
+                vec3 specularEnergyConservationFactor = getEnergyConservationFactor(specularLobeFresnel, baseLightEnvironmentBrdf);
+                specularColoredFresnel *= specularEnergyConservationFactor;
+                specularLobeFresnel = min(specularLobeFresnel * specularEnergyConservationFactor, vec3(1.0));
+            #endif
+            // The base below loses what the lobe reflects. As in the thin film IBL path, use the largest channel, so that no
+            // channel gains energy. Without a thin film or compensation, this leaves specularFresnel as it is.
+            specularFresnel = max(specularLobeFresnel.r, max(specularLobeFresnel.g, specularLobeFresnel.b));
         }
     #endif
 
@@ -253,6 +284,9 @@
                     baseConductorReflectance.coloredF90
                 );
             #endif
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF)
+                slab_metal *= getEnergyConservationFactor(baseConductorReflectance.coloredF0, baseGeoInfo.environmentBrdf);
+            #endif
         #endif
     #else
         {
@@ -283,6 +317,10 @@
             #else
                 slab_metal = computeSpecularLighting(preInfo{X}, normalW, vec3(1.0), coloredFresnel, specular_roughness, shadowedLightColor);
             #endif
+            // Not the anisotropic lobe (see the specular lobe).
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF) && !defined(ANISOTROPIC_BASE)
+                slab_metal *= getEnergyConservationFactor(coloredFresnel, baseLightEnvironmentBrdf);
+            #endif
         }
     #endif
 
@@ -296,6 +334,11 @@
                 vec3(coatReflectance.F90)
             );
             coatFresnel = computeOpenPBRAreaFresnel(preInfoCoat{X}, coatReflectance.F0, coatReflectance.F90);
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF)
+                float coatEnergyConservationFactor = getEnergyConservationFactor(vec3(coatReflectance.F0), coatGeoInfo.environmentBrdf).x;
+                slab_coat *= coatEnergyConservationFactor;
+                coatFresnel = min(coatFresnel * coatEnergyConservationFactor, 1.0);
+            #endif
         #endif
     #else
         {
@@ -307,8 +350,15 @@
                 slab_coat = computeSpecularLighting(preInfoCoat{X}, coatNormalW, vec3(coatReflectance.F0), vec3(1.0), coat_roughness, shadowedLightColor);
             #endif
 
-            float NdotH = max(dot(coatNormalW, preInfoCoat{X}.H), 0.0);
-            coatFresnel = fresnelSchlickGGX(NdotH, coatReflectance.F0, coatReflectance.F90);
+            // The Fresnel of the microfacets that reflect the light, at V.H like the base lobes.
+            coatFresnel = fresnelSchlickGGX(preInfoCoat{X}.VdotH, coatReflectance.F0, coatReflectance.F90);
+            // Not the anisotropic lobe (see the specular lobe).
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF) && !defined(ANISOTROPIC_COAT)
+                // The lobe drawn, broadened by the light's radius like the base lobes.
+                vec3 coatLightEnvironmentBrdf = getBroadenedBRDFLookup(coatGeoInfo.environmentBrdf, coatGeoInfo.NdotV, coat_roughness, preInfoCoat{X}.roughness);
+                // layer() weights the coat lobe and attenuates the base by the same Fresnel.
+                coatFresnel = min(coatFresnel * getEnergyConservationFactor(vec3(coatFresnel), coatLightEnvironmentBrdf).x, 1.0);
+            #endif
         }
     #endif
 
