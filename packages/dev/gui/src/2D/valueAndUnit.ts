@@ -165,8 +165,9 @@ export class ValueAndUnit {
                 return (decimals === undefined ? this._value : this._value.toFixed(decimals)) + (this._unit === ValueAndUnit.UNITMODE_EM ? "em" : "rem");
             case ValueAndUnit.UNITMODE_PERCENTAGE: {
                 const pct = this.getValue(host) * 100;
-                if (decimals !== undefined) {
-                    // Use the raw product so toFixed rounds the full float, matching master behavior.
+                if (decimals) {
+                    // Like master, 0 and undefined take the default path below. Use the raw product so
+                    // toFixed rounds the full float, matching master behavior.
                     return pct.toFixed(decimals) + "%";
                 }
                 // "7%" is stored as 0.07, and 0.07 * 100 is 7.000000000000001. 15 significant digits

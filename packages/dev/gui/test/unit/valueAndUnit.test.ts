@@ -18,6 +18,14 @@ describe("ValueAndUnit percentage", () => {
         expect(value.toString(null as any, 2)).toBe("7.00%");
     });
 
+    it("treats decimals = 0 like no decimals, as before", () => {
+        const value = new ValueAndUnit(0);
+        value.fromString("33.5%");
+        expect(value.toString(null as any, 0)).toBe("33.5%");
+        value.fromString("7%");
+        expect(value.toString(null as any, 0)).toBe("7%");
+    });
+
     it("rounds the decimal form from the raw product, not the cleaned-up candidate", () => {
         // 0.0085 * 100 = 0.8500000000000001; toFixed(1) on that gives "0.9", matching master.
         // The toPrecision(15) candidate is exactly 0.85; (0.85).toFixed(1) gives "0.8" (float < 0.85).
