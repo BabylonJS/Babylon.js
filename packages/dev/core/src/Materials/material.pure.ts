@@ -1988,6 +1988,10 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         // the references of this compilation until it is done, given to the material then: the material keeps its last effects only
         let compilationDrawWrapper: Nullable<DrawWrapper> = null;
 
+        // One temporary submesh for the whole operation: its draw wrapper requests the effect once, so the callbacks of the material
+        // are not requested again by every poll (see IEffectCreationOptions.requester)
+        let tempSubMesh: SubMesh | undefined;
+
         const checkReady = () => {
             if (!this._scene || !this._scene.getEngine()) {
                 return;
@@ -2003,9 +2007,14 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                 let allDone = true,
                     lastError = null;
                 if (mesh.subMeshes) {
-                    const tempSubMesh = new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
-                    if (tempSubMesh.materialDefines) {
-                        tempSubMesh.materialDefines._renderId = -1;
+                    tempSubMesh ??= new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
+                    // Each poll looks the effect up again, like with a new submesh but with the same draw wrappers (the requesters): the
+                    // previous poll gave their effects away, and a material that skips the lookup while its defines did not change (like
+                    // ShaderMaterial) would never get it back. The defines are built again, so property changes between polls are picked up.
+                    for (const drawWrapper of tempSubMesh._drawWrappers) {
+                        if (drawWrapper) {
+                            drawWrapper.defines = null;
+                        }
                     }
                     const isReady = this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances);
                     const effect = tempSubMesh.effect;
@@ -2368,6 +2377,10 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         }
 
         this._uniformBuffer.dispose();
+
+        // The material no longer waits for an effect it got from the engine cache while it was compiling (the draw wrappers of the
+        // submeshes, and a draw wrapper a renderer lends the material, cancel their request when they are disposed, see DrawWrapper.dispose)
+        this._ownDrawWrapper._pendingEffect = null;
 
         // The material releases the effects its draw wrapper took (like ShaderMaterial.isReady without a sub mesh, or forceCompilation),
         // and its current effect when it keeps its effect itself (the sub meshes release theirs)
