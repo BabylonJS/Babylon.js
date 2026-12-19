@@ -80,6 +80,7 @@ export class KHR_materials_coat implements IGLTFLoaderExtension {
 
         // Load textures
         if (properties.coatTexture) {
+            (properties.coatTexture as ITextureInfo).nonColorData = true;
             promises.push(
                 this._loader.loadTextureInfoAsync(`${context}/coatTexture`, properties.coatTexture, (texture) => {
                     texture.name = `${babylonMaterial.name} (Coat)`;
