@@ -8,6 +8,7 @@ import { Constants } from "../../Engines/constants";
 
 import { type InternalTexture } from "./internalTexture";
 import { type RenderTargetWrapper } from "../../Engines/renderTargetWrapper";
+import { type Nullable } from "../../types";
 import { RegisterEnginesExtensionsEngineMultiRender } from "../../Engines/Extensions/engine.multiRender.pure";
 
 /**
@@ -126,6 +127,12 @@ export class MultiRenderTarget extends RenderTargetTexture {
     private _count: number;
     private _drawOnlyOnFirstAttachmentByDefault: boolean;
     private _textureNames?: string[];
+
+    /**
+     * @internal
+     * Called with the textures once they are created (at construction and by updateCount), and with null once they are released
+     */
+    public _onTexturesChanged: Nullable<(textures: Nullable<Texture[]>) => void> = null;
 
     /**
      * Get if draw buffers (render textures) are currently supported by the used hardware and browser.
@@ -388,6 +395,7 @@ export class MultiRenderTarget extends RenderTargetTexture {
                 this._textures[i]._texture = null; // internal textures are released by a call to releaseInternalTextures()
                 this._textures[i].dispose();
             }
+            this._onTexturesChanged?.(null);
         }
     }
 
@@ -406,6 +414,7 @@ export class MultiRenderTarget extends RenderTargetTexture {
             }
             this._textures.push(texture);
         }
+        this._onTexturesChanged?.(this._textures);
     }
 
     /**

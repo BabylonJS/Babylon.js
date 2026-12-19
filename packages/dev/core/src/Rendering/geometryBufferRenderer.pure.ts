@@ -201,46 +201,18 @@ export class GeometryBufferRenderer {
      */
     public static readonly MESH_BLEND_TAG_TEXTURE_TYPE = 9;
 
-    // the geometry buffer renderers of each scene while they hold their render targets, whether or not one is the scene's
-    private static readonly _RenderersOfScenes = /*#__PURE__*/ new WeakMap<Scene, Set<GeometryBufferRenderer>>();
+    // the irradiance texture of each geometry buffer renderer that renders its irradiance itself (see _indexIrradianceTexture)
+    private static readonly _IrradianceTexturesWithoutDirectLight = /*#__PURE__*/ new WeakSet<ThinTexture>();
 
     /**
      * @internal
-     * Gets the geometry buffer renderers of a scene while they hold their render targets, whether or not one is the scene's
-     * @param scene defines the scene
-     * @returns the set of the renderers
-     */
-    public static _GetRenderers(scene: Scene): Set<GeometryBufferRenderer> {
-        let renderers = GeometryBufferRenderer._RenderersOfScenes.get(scene);
-        if (!renderers) {
-            renderers = new Set();
-            GeometryBufferRenderer._RenderersOfScenes.set(scene, renderers);
-        }
-        return renderers;
-    }
-
-    /**
-     * @internal
-     * Whether a texture is the irradiance texture a geometry buffer renderer of the engine renders now. It holds the environment lighting
-     * only, unlike the irradiance of the prepass or the frame graph, so a material sampling it adds the direct lighting itself.
-     * @param engine defines the engine
+     * Whether a texture is the irradiance texture a geometry buffer renderer renders now. It holds the environment lighting only, unlike
+     * the irradiance of the prepass or the frame graph, so a material sampling it adds the direct lighting itself.
      * @param texture defines the texture
-     * @returns true if a geometry buffer renderer of a scene of the engine renders its irradiance in the texture
+     * @returns true if a geometry buffer renderer renders its irradiance in the texture
      */
-    public static _IsIrradianceWithoutDirectLight(engine: AbstractEngine, texture: ThinTexture): boolean {
-        // A material can sample the textures of another scene of its engine. A disposed scene has left the engine, and its renderers with it.
-        return GeometryBufferRenderer._RendersIrradianceIn(engine.scenes, texture) || GeometryBufferRenderer._RendersIrradianceIn(engine._virtualScenes, texture);
-    }
-
-    private static _RendersIrradianceIn(scenes: Scene[], texture: ThinTexture): boolean {
-        for (const scene of scenes) {
-            for (const renderer of GeometryBufferRenderer._RenderersOfScenes.get(scene) ?? []) {
-                if (renderer.enableIrradiance && renderer.getGBuffer().textures[renderer.getTextureIndex(GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE)] === texture) {
-                    return true;
-                }
-            }
-        }
-        return false;
+    public static _IsIrradianceWithoutDirectLight(texture: ThinTexture): boolean {
+        return GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight.has(texture);
     }
 
     /**
@@ -346,6 +318,8 @@ export class GeometryBufferRenderer {
     private _colorAttachmentCount: number = 0;
 
     private _linkedWithPrePass: boolean = false;
+    // the irradiance texture of the renderer while it renders it (see _indexIrradianceTexture)
+    private _indexedIrradianceTexture: Nullable<ThinTexture> = null;
     private _prePassRenderer: PrePassRenderer;
     private _attachmentsFromPrePass: number[];
     private _useUbo: boolean;
@@ -365,6 +339,8 @@ export class GeometryBufferRenderer {
         this._linkedWithPrePass = true;
         this._prePassRenderer = prePassRenderer;
         this._scene._setPreviousWorldMatricesRequired(this, false);
+        // the prepass renders the outputs, with the direct light in its irradiance
+        this._indexIrradianceTexture(null);
 
         if (this._multiRenderTarget) {
             // its textures are the prepass's
@@ -1458,7 +1434,6 @@ export class GeometryBufferRenderer {
      * Disposes the renderer and frees up associated resources.
      */
     public dispose(): void {
-        GeometryBufferRenderer._GetRenderers(this._scene).delete(this);
         this._scene._setPreviousWorldMatricesRequired(this, false);
         if (this._resizeObserver) {
             const engine = this._scene.getEngine();
@@ -1468,7 +1443,26 @@ export class GeometryBufferRenderer {
         if (this._multiRenderTarget?.renderTarget && this.scene.getEngine()._currentRenderTarget === this._multiRenderTarget.renderTarget) {
             this.scene.getEngine().unBindFramebuffer(this._multiRenderTarget?.renderTarget);
         }
-        this.getGBuffer().dispose();
+        const gBuffer = this.getGBuffer();
+        // (its textures, released, leave the index)
+        gBuffer.dispose();
+        gBuffer._onTexturesChanged = null;
+    }
+
+    /**
+     * Records the irradiance texture of the geometry buffer in the index the materials look up, while the renderer renders it itself.
+     * @param textures defines the textures of the geometry buffer, or null once they are released
+     */
+    private _indexIrradianceTexture(textures: Nullable<ThinTexture[]>): void {
+        const index = GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight;
+        if (this._indexedIrradianceTexture) {
+            index.delete(this._indexedIrradianceTexture);
+        }
+        const texture = (this._enableIrradiance && !this._linkedWithPrePass && textures?.[this._irradianceIndex]) || null;
+        if (texture) {
+            index.add(texture);
+        }
+        this._indexedIrradianceTexture = texture;
     }
 
     private _assignRenderTargetIndices(): [number, string[], Array<IGeometryBufferTextureTypeAndFormat | undefined>] {
@@ -1608,7 +1602,15 @@ export class GeometryBufferRenderer {
         if (!this.isSupported) {
             return;
         }
-        GeometryBufferRenderer._GetRenderers(this._scene).add(this);
+        // MultiRenderTarget.updateCount creates the textures again, and disposing the geometry buffer releases them
+        const gBuffer = this._multiRenderTarget;
+        gBuffer._onTexturesChanged = (textures) => {
+            // (a geometry buffer the renderer no longer uses, after it unlinks from the prepass, changes nothing)
+            if (gBuffer === this._multiRenderTarget) {
+                this._indexIrradianceTexture(textures);
+            }
+        };
+        this._indexIrradianceTexture(gBuffer.textures);
         this._scene._setPreviousWorldMatricesRequired(this, !this._linkedWithPrePass && (this._enableVelocity || this._enableVelocityLinear));
         this._multiRenderTarget.wrapU = Texture.CLAMP_ADDRESSMODE;
         this._multiRenderTarget.wrapV = Texture.CLAMP_ADDRESSMODE;

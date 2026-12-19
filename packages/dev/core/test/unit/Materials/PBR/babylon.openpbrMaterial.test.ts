@@ -46,15 +46,25 @@ import "core/Shaders/shadowMap.vertex";
 import "core/Shaders/depthBoxBlur.fragment";
 import "core/Shaders/ShadersInclude/shadowMapFragmentSoftTransparentShadow";
 
-// Makes a stand-in for a GeometryBufferRenderer the scene's renderer, and the only renderer of the scene holding its render targets.
-// The irradiance a GeometryBufferRenderer renders has no direct light; with irradianceHasDirectLight, it stands in for a renderer
-// whose irradiance has it, as the prepass and the frame graph render it.
+// the irradiance of the stand-in renderer in the index of the irradiance GeometryBufferRenderer renders
+let standInIrradiance: ThinTexture | undefined;
+
+// Makes a stand-in for a GeometryBufferRenderer the scene's renderer, and its irradiance the only one a renderer renders. The irradiance
+// a GeometryBufferRenderer renders has no direct light; with irradianceHasDirectLight, it stands in for a renderer whose irradiance has
+// it, as the prepass and the frame graph render it.
 const useGeometryBufferRenderer = (scene: Scene, renderer: object | null, irradianceHasDirectLight = false) => {
     Object.defineProperty(scene, "geometryBufferRenderer", { configurable: true, value: renderer });
-    const renderers = GeometryBufferRenderer._GetRenderers(scene);
-    renderers.clear();
-    if (renderer && !irradianceHasDirectLight) {
-        renderers.add(renderer as GeometryBufferRenderer);
+    const index = GeometryBufferRenderer["_IrradianceTexturesWithoutDirectLight"];
+    if (standInIrradiance) {
+        index.delete(standInIrradiance);
+    }
+    const standIn = renderer as GeometryBufferRenderer | null;
+    standInIrradiance =
+        standIn && standIn.enableIrradiance && !irradianceHasDirectLight
+            ? standIn.getGBuffer().textures[standIn.getTextureIndex(GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE)]
+            : undefined;
+    if (standInIrradiance) {
+        index.add(standInIrradiance);
     }
 };
 
