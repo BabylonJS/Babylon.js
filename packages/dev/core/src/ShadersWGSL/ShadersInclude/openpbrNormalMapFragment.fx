@@ -59,14 +59,16 @@ var uvOffset: vec2f =  vec2f(0.0, 0.0);
 #endif
 
 #ifdef EMISSION_COAT_NORMAL
+	// vEmissionCoatNormalUV is the shared varying of the texture's UV set, so the texture matrix applies here.
+	let emissionCoatNormalUV: vec2f = (uniforms.emissionCoatNormalMatrix * vec4f(fragmentInputs.vEmissionCoatNormalUV, 1.0, 0.0)).xy;
 	// The emission coat normal has a frame of its own, so that sampling it or not leaves TBN, which the anisotropy and the
 	// fuzz also use, as it is. Without vertex tangents, the frame comes from the texture's own UVs.
 	#if defined(TANGENT) && defined(NORMAL)
 		var emissionCoatTBN: mat3x3f = mat3x3<f32>(input.vTBN0, input.vTBN1, input.vTBN2);
 	#else
-		var emissionCoatTBN: mat3x3f = cotangent_frame(normalW, input.vPositionW, select(-fragmentInputs.vEmissionCoatNormalUV, fragmentInputs.vEmissionCoatNormalUV, fragmentInputs.frontFacing), uniforms.vTangentSpaceParams);
+		var emissionCoatTBN: mat3x3f = cotangent_frame(normalW, input.vPositionW, select(-emissionCoatNormalUV, emissionCoatNormalUV, fragmentInputs.frontFacing), uniforms.vTangentSpaceParams);
 	#endif
-	emissionCoatNormalW = perturbNormal(emissionCoatTBN, TEXRD(emissionCoatNormalSampler, emissionCoatNormalSamplerSampler, fragmentInputs.vEmissionCoatNormalUV + uvOffset).xyz, uniforms.vEmissionCoatNormalInfos.y);
+	emissionCoatNormalW = perturbNormal(emissionCoatTBN, TEXRD(emissionCoatNormalSampler, emissionCoatNormalSamplerSampler, emissionCoatNormalUV + uvOffset).xyz, uniforms.vEmissionCoatNormalInfos.y);
 #endif
 
 #ifdef GEOMETRY_NORMAL

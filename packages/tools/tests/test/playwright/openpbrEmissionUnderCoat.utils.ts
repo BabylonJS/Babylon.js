@@ -50,6 +50,8 @@ interface IGltfMaterial {
     clearcoat?: number;
     /** The red values of a row of clearcoatTexture texels from left to right, if any, which multiply the clearcoat factor. */
     clearcoatTexels?: number[];
+    /** Whether clearcoatTexture has a KHR_texture_transform that mirrors it in u, so its left texel covers the right half. */
+    clearcoatTextureMirrored?: boolean;
     /** A tangent-space normal for clearcoatNormalTexture, as an 8-bit RGB texel, if any. */
     clearcoatNormalTexel?: [number, number, number];
     /** The texture coordinates clearcoatNormalTexture reads: 0, or 1 for a set whose u runs along the quad's y. Defaults to 0. */
@@ -196,10 +198,15 @@ function createGltf(name: string, emission: [number, number, number], material: 
     if (material.clearcoat !== undefined) {
         const clearcoat: Record<string, unknown> = { clearcoatFactor: material.clearcoat };
         if (material.clearcoatTexels) {
-            clearcoat.clearcoatTexture = addTexture(
+            const clearcoatTexture: Record<string, unknown> = addTexture(
                 material.clearcoatTexels.length,
                 material.clearcoatTexels.map((red) => [red, 0, 0])
             );
+            if (material.clearcoatTextureMirrored) {
+                // u' = 1 - u
+                clearcoatTexture.extensions = { KHR_texture_transform: { offset: [1, 0], scale: [-1, 1] } };
+            }
+            clearcoat.clearcoatTexture = clearcoatTexture;
         }
         if (material.clearcoatNormalTexel) {
             clearcoat.clearcoatNormalTexture = addTexture(1, [material.clearcoatNormalTexel], material.clearcoatNormalTexCoord);
@@ -213,7 +220,7 @@ function createGltf(name: string, emission: [number, number, number], material: 
     const textured = images.length > 0;
     return JSON.stringify({
         asset: { version: "2.0" },
-        extensionsUsed: Object.keys(extensions),
+        extensionsUsed: [...Object.keys(extensions), ...(material.clearcoatTextureMirrored ? ["KHR_texture_transform"] : [])],
         scene: 0,
         scenes: [{ nodes: [0] }],
         nodes: [{ mesh: 0 }],
@@ -519,6 +526,134 @@ async function checkEmissionCasesAsync(page: Page, cases: IEmissionCase[]): Prom
 }
 
 /**
+ * What renderShadowReceiverAsync read back.
+ */
+interface IShadowReceiverResult {
+    /** The pixel of a floor point in the box's shadow and of a lit one, as read back, RGBA or BGRA. */
+    shadowed: number[];
+    lit: number[];
+    /** The defines of the floor's shader. */
+    defines: string[];
+    /** The errors the WebGPU device reported, if any. */
+    gpuErrors: string[];
+}
+
+/**
+ * Renders an OpenPBR floor that receives the cascaded shadow of a box, from a directional light with four cascades. The floor
+ * has vertex tangents, a normal texture and one set of texture coordinates, and an emission coat whose weight and color
+ * textures have texture transforms of their own. A WGSL receiver with four cascades, a tangent frame and one shared UV set
+ * already takes 15 inter-stage variables, and WebGPU's default limit is 16, so the emission coat textures must add none.
+ * @param page a page prepared by prepareEmissionPageAsync
+ * @returns the pixels read and the floor's defines
+ */
+async function renderShadowReceiverAsync(page: Page): Promise<IShadowReceiverResult> {
+    return await page.evaluate(
+        async ({ clearColor }) => {
+            const BABYLON = window.BABYLON;
+            const engine = window.engine!;
+            const gpuErrors: string[] = [];
+            const device = (engine as unknown as { _device?: GPUDevice })._device;
+            device?.addEventListener("uncapturederror", (event) => gpuErrors.push((event as GPUUncapturedErrorEvent).error.message));
+
+            const scene = new BABYLON.Scene(engine);
+            scene.clearColor = new BABYLON.Color4(clearColor[0], clearColor[1], clearColor[2], 1);
+            const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 12, -0.001), scene);
+            camera.setTarget(BABYLON.Vector3.Zero());
+            const floor = BABYLON.MeshBuilder.CreateGround("floor", { width: 10, height: 10 }, scene);
+            floor.receiveShadows = true;
+            // The ground's u runs along x, so that is its tangent.
+            const vertexCount = floor.getTotalVertices();
+            floor.setVerticesData(
+                BABYLON.VertexBuffer.TangentKind,
+                new Float32Array(vertexCount * 4).map((_, index) => (index % 4 === 0 || index % 4 === 3 ? 1 : 0)),
+                false,
+                4
+            );
+            const box = BABYLON.MeshBuilder.CreateBox("box", { size: 2 }, scene);
+            box.position.y = 2;
+            // The light shines from x = -6 toward +x and down, so the box over the origin shadows the floor around (2, 0, 0),
+            // and (2, 0, 3) is lit.
+            const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(1, -1, 0), scene);
+            light.position = new BABYLON.Vector3(-6, 6, 0);
+            light.shadowMinZ = 1;
+            light.shadowMaxZ = 20;
+            const generator = new BABYLON.CascadedShadowGenerator(512, light);
+            generator.numCascades = 4;
+            generator.shadowMaxZ = 20;
+            generator.addShadowCaster(box);
+
+            const createTexelTexture = (rgb: number[]) => {
+                const texture = BABYLON.RawTexture.CreateRGBATexture(
+                    new Uint8Array([rgb[0], rgb[1], rgb[2], 255]),
+                    1,
+                    1,
+                    scene,
+                    false,
+                    false,
+                    BABYLON.Texture.NEAREST_SAMPLINGMODE
+                );
+                texture.gammaSpace = false;
+                return texture;
+            };
+            const material = new BABYLON.OpenPBRMaterial("floor", scene);
+            material.baseColor = new BABYLON.Color3(1, 1, 1);
+            material.specularWeight = 0;
+            material.geometryNormalTexture = createTexelTexture([128, 128, 255]);
+            material.emissionColor = new BABYLON.Color3(0.2, 0.2, 0.2);
+            material.emissionLuminance = 1;
+            const weightTexture = createTexelTexture([255, 0, 0]);
+            weightTexture.uScale = 2;
+            const colorTexture = createTexelTexture([255, 255, 255]);
+            colorTexture.uOffset = 0.25;
+            material._setEmissionCoat(1, new BABYLON.Color3(1, 1, 1), 1.5, weightTexture, colorTexture, null);
+            floor.material = material;
+            await scene.whenReadyAsync();
+
+            // Render through the engine's render loop and read during a frame: a WebGPU canvas texture cannot be read once the
+            // frame is presented.
+            const width = engine.getRenderWidth();
+            const height = engine.getRenderHeight();
+            const points = [new BABYLON.Vector3(2, 0, 0), new BABYLON.Vector3(2, 0, 3)];
+            let framesLeft = 5;
+            let reads: Promise<ArrayBufferView>[] | null = null;
+            await new Promise<void>((resolve, reject) => {
+                engine.runRenderLoop(() => {
+                    try {
+                        if (--framesLeft === 0) {
+                            scene.onAfterRenderObservable.addOnce(() => {
+                                const viewport = camera.viewport.toGlobal(width, height);
+                                reads = points.map((point) => {
+                                    const projected = BABYLON.Vector3.Project(point, BABYLON.Matrix.Identity(), scene.getTransformMatrix(), viewport);
+                                    // The points lie on the middle row of the image, so the result does not depend on whether
+                                    // readback rows run up or down.
+                                    return engine.readPixels(Math.round(projected.x), height - 1 - Math.round(projected.y), 1, 1);
+                                });
+                            });
+                        }
+                        scene.render();
+                        if (framesLeft === 0) {
+                            engine.stopRenderLoop();
+                            resolve();
+                        }
+                    } catch (error) {
+                        engine.stopRenderLoop();
+                        reject(error);
+                    }
+                });
+            });
+            const [shadowed, lit] = (await Promise.all(reads!)).map((data) => Array.from(new Uint8Array(data.buffer, data.byteOffset, 3)));
+            const defines = (floor.subMeshes[0].effect?.defines ?? "")
+                .split("\n")
+                .map((line) => line.trim())
+                .filter((line) => line.startsWith("#define "));
+            scene.dispose();
+            return { shadowed, lit, defines, gpuErrors };
+        },
+        { clearColor: ClearColor }
+    );
+}
+
+/**
  * Registers the OpenPBR emission under coat tests.
  * @param engineName the engine to run the tests with ("webgl2" or "webgpu")
  */
@@ -749,6 +884,21 @@ export function evaluateOpenPBREmissionUnderCoatTests(engineName: "webgl2" | "we
                 samples: ["EMISSION_COAT_NORMAL"],
                 control: { baseColor: black, clearcoat: 1, clearcoatNormalTexel: halfTilted, clearcoatNormalTexCoord: 1 },
             },
+            // A KHR_texture_transform applies to the clearcoat texture: mirrored, its white texel covers the left half.
+            {
+                name: "mirrored clearcoat texture, left, 75 degrees",
+                material: { baseColor: black, clearcoat: 1, clearcoatTexels, clearcoatTextureMirrored: true },
+                viewAngleDegrees: 75,
+                expected: { coatWeight: 1, pixelX: left },
+                samples: ["EMISSION_COAT_WEIGHT"],
+            },
+            {
+                name: "mirrored clearcoat texture, right, 75 degrees",
+                material: { baseColor: black, clearcoat: 1, clearcoatTexels, clearcoatTextureMirrored: true },
+                viewAngleDegrees: 75,
+                expected: { coatWeight: 0, pixelX: right },
+                samples: ["EMISSION_COAT_WEIGHT"],
+            },
             // A KHR_materials_coat color texture tints the emission: magenta takes out its green.
             {
                 name: "coat color texture",
@@ -782,5 +932,23 @@ export function evaluateOpenPBREmissionUnderCoatTests(engineName: "webgl2" | "we
                 expect(emissionCoatDefines.sort(), cases[index].name).toEqual(["#define EMISSION_COAT", ...setup.samples.map((define) => `#define ${define}`)].sort());
             }
         }
+    });
+
+    test(`OpenPBR emission coat textures with texture transforms keep a cascaded shadow receiver drawing with its shadows (${engineName})`, async ({ page }) => {
+        await prepareEmissionPageAsync(page, engineName);
+        const { shadowed, lit, defines, gpuErrors } = await renderShadowReceiverAsync(page);
+        const message = `renders ${JSON.stringify({ shadowed, lit })}`;
+        expect(gpuErrors).toEqual([]);
+        // The floor drew with its cascaded shadow, its tangent frame and both emission coat textures.
+        for (const define of ["SHADOW0", "SHADOWCSM0", "SHADOWCSMNUM_CASCADES0 4", "TANGENT", "GEOMETRY_NORMAL", "EMISSION_COAT_WEIGHT", "EMISSION_COAT_COLOR"]) {
+            expect(defines, define).toContain(`#define ${define}`);
+        }
+        // Both points are the gray floor, not the magenta clear color: the emission lights the shadowed one.
+        for (const pixel of [shadowed, lit]) {
+            expect(Math.max(...pixel) - Math.min(...pixel), message).toBeLessThan(10);
+            expect(pixel[1], message).toBeGreaterThan(20);
+        }
+        // The shadow darkens the floor.
+        expect(lit[1] - shadowed[1], message).toBeGreaterThan(40);
     });
 }

@@ -373,11 +373,14 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         // vEmissionCoat, its IOR in vEmissionCoatIor, and its textures apply as the coat's own do.
         var emission_coat_color: vec3f = uniforms.vEmissionCoat.rgb;
         var emission_coat_weight: f32 = uniforms.vEmissionCoat.a;
+        // Its textures read the shared varying of their UV set, so their texture matrix applies here.
         #ifdef EMISSION_COAT_WEIGHT
-            emission_coat_weight *= TEXRD(emissionCoatWeightSampler, emissionCoatWeightSamplerSampler, fragmentInputs.vEmissionCoatWeightUV + uvOffset).r;
+            let emissionCoatWeightUV: vec2f = (uniforms.emissionCoatWeightMatrix * vec4f(fragmentInputs.vEmissionCoatWeightUV, 1.0, 0.0)).xy;
+            emission_coat_weight *= TEXRD(emissionCoatWeightSampler, emissionCoatWeightSamplerSampler, emissionCoatWeightUV + uvOffset).r;
         #endif
         #ifdef EMISSION_COAT_COLOR
-            let emissionCoatColorFromTexture: vec3f = TEXRD(emissionCoatColorSampler, emissionCoatColorSamplerSampler, fragmentInputs.vEmissionCoatColorUV + uvOffset).rgb;
+            let emissionCoatColorUV: vec2f = (uniforms.emissionCoatColorMatrix * vec4f(fragmentInputs.vEmissionCoatColorUV, 1.0, 0.0)).xy;
+            let emissionCoatColorFromTexture: vec3f = TEXRD(emissionCoatColorSampler, emissionCoatColorSamplerSampler, emissionCoatColorUV + uvOffset).rgb;
             #ifdef EMISSION_COAT_COLOR_GAMMA
                 emission_coat_color *= toLinearSpaceVec3(emissionCoatColorFromTexture);
             #else

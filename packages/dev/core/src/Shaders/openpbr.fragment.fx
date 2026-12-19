@@ -398,11 +398,14 @@ void main(void) {
         // vEmissionCoat, its IOR in vEmissionCoatIor, and its textures apply as the coat's own do.
         vec3 emission_coat_color = vEmissionCoat.rgb;
         float emission_coat_weight = vEmissionCoat.a;
+        // Its textures read the shared varying of their UV set, so their texture matrix applies here.
         #ifdef EMISSION_COAT_WEIGHT
-            emission_coat_weight *= TEXRD(emissionCoatWeightSampler, vEmissionCoatWeightUV + uvOffset).r;
+            vec2 emissionCoatWeightUV = (emissionCoatWeightMatrix * vec4(vEmissionCoatWeightUV, 1.0, 0.0)).xy;
+            emission_coat_weight *= TEXRD(emissionCoatWeightSampler, emissionCoatWeightUV + uvOffset).r;
         #endif
         #ifdef EMISSION_COAT_COLOR
-            vec3 emissionCoatColorFromTexture = TEXRD(emissionCoatColorSampler, vEmissionCoatColorUV + uvOffset).rgb;
+            vec2 emissionCoatColorUV = (emissionCoatColorMatrix * vec4(vEmissionCoatColorUV, 1.0, 0.0)).xy;
+            vec3 emissionCoatColorFromTexture = TEXRD(emissionCoatColorSampler, emissionCoatColorUV + uvOffset).rgb;
             #ifdef EMISSION_COAT_COLOR_GAMMA
                 emission_coat_color *= toLinearSpace(emissionCoatColorFromTexture);
             #else

@@ -65,9 +65,6 @@ attribute vec4 color;
 #include<samplerVertexDeclaration>(_DEFINENAME_,GEOMETRY_OPACITY,_VARYINGNAME_,GeometryOpacity)
 #include<samplerVertexDeclaration>(_DEFINENAME_,GEOMETRY_THICKNESS,_VARYINGNAME_,GeometryThickness)
 #include<samplerVertexDeclaration>(_DEFINENAME_,EMISSION_COLOR,_VARYINGNAME_,EmissionColor)
-#include<samplerVertexDeclaration>(_DEFINENAME_,EMISSION_COAT_WEIGHT,_VARYINGNAME_,EmissionCoatWeight)
-#include<samplerVertexDeclaration>(_DEFINENAME_,EMISSION_COAT_COLOR,_VARYINGNAME_,EmissionCoatColor)
-#include<samplerVertexDeclaration>(_DEFINENAME_,EMISSION_COAT_NORMAL,_VARYINGNAME_,EmissionCoatNormal)
 #include<samplerVertexDeclaration>(_DEFINENAME_,THIN_FILM_WEIGHT,_VARYINGNAME_,ThinFilmWeight)
 #include<samplerVertexDeclaration>(_DEFINENAME_,THIN_FILM_THICKNESS,_VARYINGNAME_,ThinFilmThickness)
 
@@ -282,9 +279,6 @@ void main(void) {
 #include <samplerVertexImplementation>(_DEFINENAME_,GEOMETRY_THICKNESS,_VARYINGNAME_,GeometryThickness,_MATRIXNAME_,geometryThickness,_INFONAME_,GeometryThicknessInfos.x)
 #include <samplerVertexImplementation>(_DEFINENAME_,GEOMETRY_TANGENT,_VARYINGNAME_,GeometryTangent,_MATRIXNAME_,geometryTangent,_INFONAME_,GeometryTangentInfos.x)
 #include <samplerVertexImplementation>(_DEFINENAME_,EMISSION_COLOR,_VARYINGNAME_,EmissionColor,_MATRIXNAME_,emissionColor,_INFONAME_,EmissionColorInfos.x)
-#include <samplerVertexImplementation>(_DEFINENAME_,EMISSION_COAT_WEIGHT,_VARYINGNAME_,EmissionCoatWeight,_MATRIXNAME_,emissionCoatWeight,_INFONAME_,EmissionCoatWeightInfos.x)
-#include <samplerVertexImplementation>(_DEFINENAME_,EMISSION_COAT_COLOR,_VARYINGNAME_,EmissionCoatColor,_MATRIXNAME_,emissionCoatColor,_INFONAME_,EmissionCoatColorInfos.x)
-#include <samplerVertexImplementation>(_DEFINENAME_,EMISSION_COAT_NORMAL,_VARYINGNAME_,EmissionCoatNormal,_MATRIXNAME_,emissionCoatNormal,_INFONAME_,EmissionCoatNormalInfos.x)
 #include <samplerVertexImplementation>(_DEFINENAME_,THIN_FILM_WEIGHT,_VARYINGNAME_,ThinFilmWeight,_MATRIXNAME_,thinFilmWeight,_INFONAME_,ThinFilmWeightInfos.x)
 #include <samplerVertexImplementation>(_DEFINENAME_,THIN_FILM_THICKNESS,_VARYINGNAME_,ThinFilmThickness,_MATRIXNAME_,thinFilmThickness,_INFONAME_,ThinFilmThicknessInfos.x)
 

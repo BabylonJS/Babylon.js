@@ -111,16 +111,20 @@ uniform vec2 vGeometryThicknessInfos;
 uniform vec2 vEmissionColorInfos;
 #endif
 
+// The emission coat textures apply their texture matrix in the fragment shader.
 #ifdef EMISSION_COAT_WEIGHT
 uniform vec2 vEmissionCoatWeightInfos;
+uniform mat4 emissionCoatWeightMatrix;
 #endif
 
 #ifdef EMISSION_COAT_COLOR
 uniform vec2 vEmissionCoatColorInfos;
+uniform mat4 emissionCoatColorMatrix;
 #endif
 
 #ifdef EMISSION_COAT_NORMAL
 uniform vec2 vEmissionCoatNormalInfos;
+uniform mat4 emissionCoatNormalMatrix;
 #endif
 
 #ifdef TRANSMISSION_WEIGHT

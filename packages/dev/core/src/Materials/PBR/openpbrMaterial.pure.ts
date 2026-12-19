@@ -56,8 +56,7 @@ import {
     AreLightsReady,
     _GetEffectLightSlots,
     _AreLightsReadyForEffect,
-    _GetSharedSamplerCount,
-    _GetFragmentSamplerUnitsLimit,
+    _GetFragmentSamplerUnitsUsed,
 } from "../materialHelper.functions";
 import { Constants } from "../../Engines/constants";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
@@ -1265,8 +1264,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _emissionCoatWeightTexture: Sampler = new Sampler("emission_coat_weight", "emissionCoatWeight", "EMISSION_COAT_WEIGHT");
     private _emissionCoatColorTexture: Sampler = new Sampler("emission_coat_color", "emissionCoatColor", "EMISSION_COAT_COLOR");
     private _emissionCoatNormalTexture: Sampler = new Sampler("emission_coat_normal", "emissionCoatNormal", "EMISSION_COAT_NORMAL");
-    // They are only sampled for an emission and within the texture units (_prepareEmissionCoatTextureDefines), so the loops over
-    // the samplers leave them out. In the order they give way, last first.
+    // They are only sampled for an emission and in the texture units the lights leave (_prepareEmissionCoatTextureDefines), so
+    // the loops over the samplers leave them out, and they are bound only for an effect that samples them. In the order they
+    // take the units left.
     private readonly _emissionCoatSamplers = [this._emissionCoatWeightTexture, this._emissionCoatColorTexture, this._emissionCoatNormalTexture];
 
     /**
@@ -2840,6 +2840,29 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
+     * Tells whether bindForSubMesh binds every emission coat texture an effect samples, so that shader hot swapping can keep
+     * it drawing while its replacement compiles. A texture cleared from its slot, which may since have been disposed, is no
+     * longer bound, and neither is any texture while textures are disabled.
+     * @param scene the scene of the mesh
+     * @param effect the previous effect
+     * @returns true if the emission coat textures the effect samples are bound
+     */
+    private _bindsEmissionCoatTexturesOf(scene: Scene, effect: Effect): boolean {
+        return this._emissionCoatSamplers.every((sampler) => (scene.texturesEnabled && !!sampler.value) || !EffectHasDefine(effect, sampler.textureDefine));
+    }
+
+    /**
+     * Tells whether bindForSubMesh binds the texture of a sampler, and its uniforms, for an effect: the emission coat textures
+     * only for an effect that samples them, the others whenever they are set.
+     * @param sampler the sampler
+     * @param effect the effect drawing
+     * @returns true if the texture of the sampler is bound
+     */
+    private _bindsSamplerFor(sampler: Sampler, effect: Effect): boolean {
+        return !this._emissionCoatSamplers.includes(sampler) || EffectHasDefine(effect, sampler.textureDefine);
+    }
+
+    /**
      * Specifies that the submesh is ready to be used.
      * @param mesh - BJS mesh.
      * @param subMesh - A submesh of the BJS mesh.  Used to check if it is ready.
@@ -2881,7 +2904,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const engine = scene.getEngine();
 
         // Whether the emission coat textures are sampled follows the emission, and an emission color changed in place marks
-        // nothing dirty. Their texture units go to the lights when they aren't, so check this before the lights' readiness below.
+        // nothing dirty.
         if (defines._emissionCoatTexturesSampled !== this._samplesEmissionCoatTextures(scene)) {
             defines.markAsTexturesDirty();
         }
@@ -2995,8 +3018,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
 
-            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
-            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
+            // Use previous effect while new one is compiling, unless its light slots or emission coat textures would no longer all be bound
+            if (
+                this.allowShaderHotSwapping &&
+                previousEffect &&
+                !effect.isReady() &&
+                this._bindsLightSlotsOf(scene, mesh, previousEffect) &&
+                this._bindsEmissionCoatTexturesOf(scene, previousEffect)
+            ) {
                 // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
                 drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
@@ -3021,11 +3050,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             return false;
         }
 
-        // Wait for the emission coat textures the drawing shader samples, which only the defines prepared above tell, or while
-        // shader hot swapping keeps the previous effect drawing, that effect's defines.
+        // Wait for the emission coat textures the effect drawing samples, as bindForSubMesh binds them: the effect just taken, or
+        // the previous one while shader hot swapping keeps it drawing.
         for (const sampler of this._emissionCoatSamplers) {
-            const sampled = keptPreviousEffect ? EffectHasDefine(previousEffect, sampler.textureDefine) : defines[sampler.textureDefine];
-            if (sampled && sampler.value && !sampler.value.isReadyOrNotBlocking()) {
+            if (sampler.value && !sampler.value.isReadyOrNotBlocking() && EffectHasDefine(subMesh.effect, sampler.textureDefine)) {
                 return false;
             }
         }
@@ -3178,13 +3206,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     // Loop through samplers and bind info and matrix for each texture.
                     for (const key in this._samplersList) {
                         const sampler = this._samplersList[key];
-                        if (sampler.value) {
+                        if (sampler.value && this._bindsSamplerFor(sampler, effect)) {
                             ubo.updateFloat2(sampler.samplerInfoName, sampler.value.coordinatesIndex, sampler.value.level);
                             BindTextureMatrix(sampler.value, ubo, sampler.samplerPrefix);
                         }
                     }
 
-                    if (this.geometryNormalTexture || this.geometryCoatNormalTexture || this._emissionCoatNormalTexture.value) {
+                    if (this.geometryNormalTexture || this.geometryCoatNormalTexture || EffectHasDefine(effect, this._emissionCoatNormalTexture.textureDefine)) {
                         if (scene._mirroredCameraPosition) {
                             ubo.updateFloat2("vTangentSpaceParams", this._invertNormalMapX ? 1.0 : -1.0, this._invertNormalMapY ? 1.0 : -1.0);
                         } else {
@@ -3241,7 +3269,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 // Loop through samplers and set textures
                 for (const key in this._samplersList) {
                     const sampler = this._samplersList[key];
-                    if (sampler.value) {
+                    if (sampler.value && this._bindsSamplerFor(sampler, effect)) {
                         ubo.setTexture(sampler.samplerName, sampler.value);
                     }
                 }
@@ -3364,7 +3392,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public override _getMaterialSamplerCountForLightBudget(defines: OpenPBRMaterialDefines): number {
         let count = defines._lightBudgetExtraSamplers;
         for (const key in this._samplersList) {
-            if (defines[this._samplersList[key].textureDefine]) {
+            const sampler = this._samplersList[key];
+            // The emission coat textures take only the units the lights leave (_prepareEmissionCoatTextureDefines).
+            if (defines[sampler.textureDefine] && !this._emissionCoatSamplers.includes(sampler)) {
                 count++;
             }
         }
@@ -3786,13 +3816,16 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
-     * Sets the defines of the emission coat textures, and the UV defines of those sampled. They must not keep a material that
-     * fits the fragment texture units without them from compiling: they are sampled while the units remain for them, the
-     * normal texture given up first and the weight texture last, and their factors apply alone otherwise. Like the light budget
-     * that follows, this runs when the lights, textures or image processing are dirty; isReadyForSubMesh marks the textures
-     * dirty when _samplesEmissionCoatTextures changes.
+     * Sets the defines of the emission coat textures, and the UV defines of those sampled. They take only the fragment texture
+     * units that the material, its lights and their shadows leave, since PrepareDefinesForLights fitted those without them, so
+     * that they never change the lighting. The weight texture takes a unit first, then the color texture, then the normal
+     * texture, and the factors apply alone for those left out. On WebGPU, where WGSL declares a sampler with each texture,
+     * they also stay within the samplers the device allows per shader stage. They read the shared varying of their UV set and
+     * apply their texture matrix in the fragment shader, so they add no varying of their own. Like the light budget, this
+     * runs when the lights, textures or image processing are dirty; isReadyForSubMesh marks the textures dirty when
+     * _samplesEmissionCoatTextures changes.
      * @param scene the scene of the material
-     * @param defines the defines to update
+     * @param defines the defines to update, with their lights prepared
      * @returns true if the textures sampled changed outside a pass over the textures, which must then prepare their UV defines
      */
     private _prepareEmissionCoatTextureDefines(scene: Scene, defines: OpenPBRMaterialDefines): boolean {
@@ -3801,30 +3834,33 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
         const sampled = this._samplesEmissionCoatTextures(scene);
         defines._emissionCoatTexturesSampled = sampled;
-        const samplers = this._emissionCoatSamplers;
-        const previous = samplers.map((sampler) => !!defines[sampler.textureDefine]);
-        for (const sampler of samplers) {
-            defines[sampler.textureDefine] = sampled && !!sampler.value;
-        }
+        let unitsLeft = 0;
         if (sampled) {
-            let excess = _GetSharedSamplerCount(scene, this, defines) - _GetFragmentSamplerUnitsLimit(scene.getEngine());
-            for (let index = samplers.length - 1; index >= 0 && excess > 0; index--) {
-                if (defines[samplers[index].textureDefine]) {
-                    defines[samplers[index].textureDefine] = false;
-                    excess--;
+            const engine = scene.getEngine();
+            const maxTextures = engine.getCaps().maxTexturesImageUnits;
+            const maxSamplers = (engine as { currentLimits?: { maxSamplersPerShaderStage?: number } }).currentLimits?.maxSamplersPerShaderStage;
+            const units = Math.min(typeof maxTextures === "number" ? maxTextures : Number.POSITIVE_INFINITY, maxSamplers ?? Number.POSITIVE_INFINITY);
+            unitsLeft = units - _GetFragmentSamplerUnitsUsed(scene, this, defines);
+        }
+        let changed = false;
+        for (const sampler of this._emissionCoatSamplers) {
+            const texture = sampler.value;
+            const sample = !!texture && unitsLeft > 0;
+            if (!!defines[sampler.textureDefine] !== sample) {
+                changed = true;
+            }
+            defines[sampler.textureDefine] = sample;
+            if (sample) {
+                unitsLeft--;
+                if (defines._areTexturesDirty) {
+                    defines._needUVs = true;
+                    defines[sampler.textureDefine + "DIRECTUV"] = texture.coordinatesIndex + 1;
+                    defines["MAINUV" + (texture.coordinatesIndex + 1)] = true;
+                    defines[sampler.textureDefine + "_GAMMA"] = texture.gammaSpace;
                 }
             }
         }
-        if (!defines._areTexturesDirty) {
-            return samplers.some((sampler, index) => !!defines[sampler.textureDefine] !== previous[index]);
-        }
-        for (const sampler of samplers) {
-            if (defines[sampler.textureDefine]) {
-                PrepareDefinesForMergedUV(sampler.value!, defines, sampler.textureDefine);
-                defines[sampler.textureDefine + "_GAMMA"] = sampler.value!.gammaSpace;
-            }
-        }
-        return false;
+        return changed && !defines._areTexturesDirty;
     }
 
     private _prepareDefines(
@@ -4105,14 +4141,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
 
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
+
         if (this._prepareEmissionCoatTextureDefines(scene, defines)) {
             // The emission coat textures changed outside a pass over the textures, which sets the UV defines: prepare with one.
             defines.markAsTexturesDirty();
             this._prepareDefines(mesh, renderingMesh, defines, useInstances, useClipPlane);
             return;
         }
-
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Attribs
         // Vertex alpha is gated by TRANSPARENCY_MODE_BLENDS in the shader, which follows transparencyMode changes.
