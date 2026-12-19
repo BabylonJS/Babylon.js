@@ -1185,16 +1185,17 @@ export class ColorPicker extends Control {
              */
             function updateValues(value: Color3, inputField: string) {
                 activeField = inputField;
+                // Round like toHexString does, so the 0-255 fields always match the hex field
                 const pickedColor: string = value.toHexString();
                 newSwatch.background = pickedColor;
                 if (rValInt.name != activeField) {
-                    rValInt.text = Math.floor(value.r * 255).toString();
+                    rValInt.text = Math.round(value.r * 255).toString();
                 }
                 if (gValInt.name != activeField) {
-                    gValInt.text = Math.floor(value.g * 255).toString();
+                    gValInt.text = Math.round(value.g * 255).toString();
                 }
                 if (bValInt.name != activeField) {
-                    bValInt.text = Math.floor(value.b * 255).toString();
+                    bValInt.text = Math.round(value.b * 255).toString();
                 }
                 if (rValDec.name != activeField) {
                     rValDec.text = value.r.toString();
