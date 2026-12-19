@@ -27,6 +27,21 @@ uniform vec2 vEmissionColorInfos;
 uniform mat4 emissionColorMatrix;
 #endif
 
+#ifdef EMISSION_COAT_WEIGHT
+uniform vec2 vEmissionCoatWeightInfos;
+uniform mat4 emissionCoatWeightMatrix;
+#endif
+
+#ifdef EMISSION_COAT_COLOR
+uniform vec2 vEmissionCoatColorInfos;
+uniform mat4 emissionCoatColorMatrix;
+#endif
+
+#ifdef EMISSION_COAT_NORMAL
+uniform vec2 vEmissionCoatNormalInfos;
+uniform mat4 emissionCoatNormalMatrix;
+#endif
+
 #ifdef LIGHTMAP
 uniform vec2 vLightmapInfos;
 uniform mat4 lightmapMatrix;

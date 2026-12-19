@@ -57,6 +57,17 @@
 	coatNormalW = perturbNormal(TBN, TEXRD(geometryCoatNormalSampler, vGeometryCoatNormalUV + uvOffset).xyz, vGeometryCoatNormalInfos.y);
 #endif
 
+#ifdef EMISSION_COAT_NORMAL
+	// The emission coat normal has a frame of its own, so that sampling it or not leaves TBN, which the anisotropy and the
+	// fuzz also use, as it is. Without vertex tangents, the frame comes from the texture's own UVs.
+	#if defined(TANGENT) && defined(NORMAL)
+		mat3 emissionCoatTBN = vTBN;
+	#else
+		mat3 emissionCoatTBN = cotangent_frame(normalW, vPositionW, gl_FrontFacing ? vEmissionCoatNormalUV : -vEmissionCoatNormalUV, vTangentSpaceParams);
+	#endif
+	emissionCoatNormalW = perturbNormal(emissionCoatTBN, TEXRD(emissionCoatNormalSampler, vEmissionCoatNormalUV + uvOffset).xyz, vEmissionCoatNormalInfos.y);
+#endif
+
 #ifdef GEOMETRY_NORMAL
 	#ifdef OBJECTSPACE_NORMALMAP
 

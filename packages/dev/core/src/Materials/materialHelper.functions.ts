@@ -559,10 +559,32 @@ function GetNonLightVertexUniformBufferCount(engine: AbstractEngine): number {
     return engine.isWebGPU ? 4 : 3;
 }
 
+/**
+ * @internal
+ * Returns the fragment texture units an effect can use: the textures a fragment shader can sample, and on WebGPU, where WGSL
+ * declares a sampler with each texture, no more than the samplers the device allows per shader stage, which can be fewer.
+ * @param engine the engine of the effect
+ * @returns the number of fragment texture units, or infinity if the engine doesn't report them
+ */
+export function _GetFragmentSamplerUnitsLimit(engine: AbstractEngine): number {
+    const maxTexturesImageUnits = engine.getCaps().maxTexturesImageUnits;
+    const maxSamplers = (engine as { currentLimits?: { maxSamplersPerShaderStage?: number } }).currentLimits?.maxSamplersPerShaderStage;
+    return Math.min(typeof maxTexturesImageUnits === "number" ? maxTexturesImageUnits : Number.POSITIVE_INFINITY, maxSamplers ?? Number.POSITIVE_INFINITY);
+}
+
 /** Light budget warnings already emitted, per engine. */
 const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<string>>();
 
-function GetSharedSamplerCount(scene: Scene, material: Material | undefined, defines: any): number {
+/**
+ * @internal
+ * Counts the fragment texture units an effect uses before its lights: the samplers of the material and of its plugins, and
+ * those of the environment and the renderer. PrepareDefinesForLights budgets the light samplers in the units left.
+ * @param scene the scene the effect renders
+ * @param material the material of the effect
+ * @param defines the defines of the effect
+ * @returns the number of fragment texture units
+ */
+export function _GetSharedSamplerCount(scene: Scene, material: Material | undefined, defines: any): number {
     const materialSamplerCount = material?._getMaterialSamplerCountForLightBudget?.(defines);
     const activeTextures = materialSamplerCount === undefined ? material?.getActiveTextures() : undefined;
     let samplerCount =
@@ -1005,15 +1027,14 @@ export function PrepareDefinesForLights(
     const requestedSimultaneousLights = maxSimultaneousLights;
     maxSimultaneousLights = GetSupportedSimultaneousLights(scene, maxSimultaneousLights);
     const engine = scene.getEngine();
-    const maxTexturesImageUnits = engine.getCaps().maxTexturesImageUnits;
-    const fragmentSamplerUnitsLimit = typeof maxTexturesImageUnits === "number" ? maxTexturesImageUnits : Number.POSITIVE_INFINITY;
+    const fragmentSamplerUnitsLimit = _GetFragmentSamplerUnitsLimit(engine);
     defines["AREALIGHTUSED"] = false;
     if (defines["CLUSTLIGHT_BATCH"] !== undefined) {
         defines["CLUSTLIGHT_BATCH"] = 0;
         defines["CLUSTLIGHT_SLICES"] = 0;
     }
     const hasCandidateLights = scene.lightsEnabled && !disableLighting && maxSimultaneousLights > 0 && mesh.lightSources.length > 0;
-    const fragmentSamplerUnitsAvailable = hasCandidateLights ? fragmentSamplerUnitsLimit - GetSharedSamplerCount(scene, material ?? mesh.material ?? undefined, defines) : 0;
+    const fragmentSamplerUnitsAvailable = hasCandidateLights ? fragmentSamplerUnitsLimit - _GetSharedSamplerCount(scene, material ?? mesh.material ?? undefined, defines) : 0;
 
     let lightIndex = 0;
     let lightSamplerUnitsUsed = 0;

@@ -91,7 +91,7 @@ uniform vec2 vGeometryNormalInfos;
 uniform vec2 vGeometryTangentInfos;
 #endif
 
-#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL)
+#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL) || defined(EMISSION_COAT_NORMAL)
     uniform vec2 vTangentSpaceParams;
 #endif
 
@@ -109,6 +109,18 @@ uniform vec2 vGeometryThicknessInfos;
 
 #ifdef EMISSION_COLOR
 uniform vec2 vEmissionColorInfos;
+#endif
+
+#ifdef EMISSION_COAT_WEIGHT
+uniform vec2 vEmissionCoatWeightInfos;
+#endif
+
+#ifdef EMISSION_COAT_COLOR
+uniform vec2 vEmissionCoatColorInfos;
+#endif
+
+#ifdef EMISSION_COAT_NORMAL
+uniform vec2 vEmissionCoatNormalInfos;
 #endif
 
 #ifdef TRANSMISSION_WEIGHT
