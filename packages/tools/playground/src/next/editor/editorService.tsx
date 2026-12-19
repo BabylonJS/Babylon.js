@@ -13,7 +13,15 @@ import "monaco-editor/editor/editor.main";
 import * as monaco from "monaco-editor/editor/editor.api";
 
 import { ExtFromPath, MonacoLanguageFor } from "../../tools/monaco/utils/path";
-import { type IDocumentService, type IEditorDiagnostic, type IEditorService, DocumentServiceIdentity, EditorServiceIdentity } from "../contracts/services";
+import {
+    type IDocumentService,
+    type IEditorDiagnostic,
+    type IEditorService,
+    type IResolverService,
+    DocumentServiceIdentity,
+    EditorServiceIdentity,
+    ResolverServiceIdentity,
+} from "../contracts/services";
 import { BabylonTypeEnvironment } from "./babylonTypeEnvironment";
 import { RegisterGlsl } from "./glsl";
 
@@ -246,7 +254,10 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
     private _isDarkMode = false;
     private _typingStatus: string | undefined;
 
-    public constructor(public readonly documentService: IDocumentService) {
+    public constructor(
+        public readonly documentService: IDocumentService,
+        private readonly _resolver?: IResolverService
+    ) {
         this._documentGeneration = documentService.documentGeneration;
         this._activeFile = this._getInitialFile();
         this._synchronizeModels();
@@ -375,7 +386,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
 
     private _synchronizeModels(): void {
         const { document, documentGeneration } = this.documentService;
-        this._typeEnvironment.update(document.runtime, document.framework, document.imports, documentGeneration);
+        this._typeEnvironment.update(document, documentGeneration, this._resolver);
         const replaced = documentGeneration !== this._documentGeneration;
         if (replaced) {
             this._editor?.setModel(null);
@@ -450,9 +461,9 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
     }
 }
 
-export const EditorServiceDefinition: ServiceDefinition<[IEditorService], [IDocumentService]> = {
+export const EditorServiceDefinition: ServiceDefinition<[IEditorService], [IDocumentService, IResolverService]> = {
     friendlyName: "Playground Editor Service",
     produces: [EditorServiceIdentity],
-    consumes: [DocumentServiceIdentity],
-    factory: (documentService) => new PlaygroundEditorService(documentService),
+    consumes: [DocumentServiceIdentity, ResolverServiceIdentity],
+    factory: (documentService, resolver) => new PlaygroundEditorService(documentService, resolver),
 };

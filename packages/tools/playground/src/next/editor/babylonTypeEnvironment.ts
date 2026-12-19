@@ -3,8 +3,10 @@ import type * as monaco from "monaco-editor/esm/vs/editor/editor.api";
 
 import { Logger } from "core/Misc/logger";
 
-import { type IFrameworkPin, type RuntimeProfile } from "../contracts/document";
+import { type DeepReadonly, type IFrameworkPin, type IPlaygroundDocument, type RuntimeProfile } from "../contracts/document";
+import { type IResolverService } from "../contracts/services";
 import { type IBabylonTypingSet, GetBabylonTypingSet, GetBabylonTypingSetKey } from "./babylonTypingSet";
+import { EsmPackageTypings } from "./esmPackageTypings";
 
 const CompilerOptions = {
     allowJs: true,
@@ -29,6 +31,13 @@ const DiagnosticsOptions = {
 
 /** Owns Monaco's JavaScript and TypeScript declarations for the active Playground document. */
 export class BabylonTypeEnvironment {
+    private readonly _esmTypings = new EsmPackageTypings();
+    private _esmDocumentGeneration: number | undefined;
+    private _esmDocument: DeepReadonly<IPlaygroundDocument> | undefined;
+    private _esmController: AbortController | undefined;
+    private _esmTimer: ReturnType<typeof setTimeout> | undefined;
+    private _esmKey: string | undefined;
+    private _esmPending: { key: string; controller: AbortController } | undefined;
     private _abortController: AbortController | undefined;
     private _disposables: monaco.IDisposable[] = [];
     private _generation = 0;
@@ -50,9 +59,8 @@ export class BabylonTypeEnvironment {
      * Configures the Monaco language workers for Playground snippets.
      * @param _setStatus - Reports a subtle typing availability status.
      */
-    public constructor(private readonly _setStatus: (status: string | undefined) => void = () => {}) {
-        typescript.typescriptDefaults.setCompilerOptions(CompilerOptions);
-        typescript.javascriptDefaults.setCompilerOptions(CompilerOptions);
+    public constructor(private readonly _setStatus: (status: string | undefined) => void) {
+        this._setCompilerOptions(CompilerOptions);
         typescript.typescriptDefaults.setDiagnosticsOptions(DiagnosticsOptions);
         typescript.javascriptDefaults.setDiagnosticsOptions(DiagnosticsOptions);
         typescript.typescriptDefaults.setEagerModelSync(true);
@@ -60,13 +68,35 @@ export class BabylonTypeEnvironment {
     }
 
     /**
-     * Replaces the active libraries when a document's runtime or framework changes.
-     * @param runtime - The active runtime profile.
-     * @param framework - The framework pin used by the document.
-     * @param imports - Explicit document import mappings.
+     * Replaces the active libraries when the document's typing set changes.
+     * @param document - The document whose runtime and dependency pins are active.
      * @param documentGeneration - Changes only when a document is reopened or replaced.
+     * @param resolver - Provides the same execution pins used by Run and Save.
      */
-    public update(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>, imports: Readonly<Record<string, string>>, documentGeneration: number): void {
+    public update(document: DeepReadonly<IPlaygroundDocument>, documentGeneration: number, resolver?: IResolverService): void {
+        if (document.runtime !== "esm-module") {
+            this._clearEsm();
+        }
+        this._updateBabylon(document.runtime, document.framework, document.imports, documentGeneration);
+        if (document.runtime !== "esm-module") {
+            return;
+        }
+        if (documentGeneration !== this._esmDocumentGeneration) {
+            this._clearEsm();
+            this._esmDocumentGeneration = documentGeneration;
+        }
+        if (this._esmDocument === document || !resolver?.readDeclarationReferencesAsync) {
+            return;
+        }
+        this._esmDocument = document;
+        this._stopEsmRequest();
+        const controller = new AbortController();
+        this._esmController = controller;
+        const readReferencesAsync = resolver.readDeclarationReferencesAsync.bind(resolver);
+        this._esmTimer = setTimeout(() => void this._loadEsmAsync(resolver, document, controller.signal, readReferencesAsync), 200);
+    }
+
+    private _updateBabylon(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>, imports: Readonly<Record<string, string>>, documentGeneration: number): void {
         const configuredCdnPort: unknown = Reflect.get(globalThis, "__CDN_PORT__");
         const localCdnPort = typeof configuredCdnPort === "number" ? configuredCdnPort : 1337;
         const localHostname = globalThis.location?.hostname || "localhost";
@@ -110,6 +140,7 @@ export class BabylonTypeEnvironment {
 
     /** Cancels pending fetches and removes the registered declarations. */
     public dispose(): void {
+        this._clearEsm();
         this._selectionInputs = undefined;
         this._selectionKey = undefined;
         this._loadedKey = undefined;
@@ -120,6 +151,85 @@ export class BabylonTypeEnvironment {
         this._abortController = undefined;
         this._disposeLibraries();
         this._setStatus(undefined);
+    }
+
+    private async _loadEsmAsync(
+        resolver: IResolverService,
+        document: DeepReadonly<IPlaygroundDocument>,
+        signal: AbortSignal,
+        readReferencesAsync: NonNullable<IResolverService["readDeclarationReferencesAsync"]>
+    ): Promise<void> {
+        // Incomplete edits or unresolved imports belong to the editor/Run diagnostics, not a typing toast.
+        let snapshot: Awaited<ReturnType<IResolverService["createSnapshotAsync"]>>;
+        try {
+            snapshot = await resolver.createSnapshotAsync(document, signal);
+        } catch {
+            return;
+        }
+        if (signal.aborted) {
+            return;
+        }
+
+        const pins = EsmPackageTypings.Select(snapshot.resolution);
+        const key = JSON.stringify(pins);
+        if (this._esmPending?.key === key) {
+            return;
+        }
+        this._esmPending?.controller.abort();
+        this._esmPending = undefined;
+        if (key === this._esmKey) {
+            return;
+        }
+        const pending = { key, controller: new AbortController() };
+        this._esmPending = pending;
+        const typingSignal = pending.controller.signal;
+        try {
+            const { paths, libraries, retry } = await this._esmTypings.loadAsync(pins, readReferencesAsync, typingSignal);
+            if (typingSignal.aborted) {
+                return;
+            }
+            this._disposeLibraries();
+            this._setCompilerOptions({ ...CompilerOptions, paths });
+            this._addLibraries(libraries);
+            this._esmKey = retry ? undefined : key;
+        } catch (error) {
+            if (!typingSignal.aborted) {
+                Logger.Warn(`Playground IntelliSense declarations could not be loaded: ${error instanceof Error ? error.message : String(error)}`);
+            }
+        } finally {
+            if (this._esmPending === pending) {
+                this._esmPending = undefined;
+            }
+        }
+    }
+
+    private _stopEsmRequest(): void {
+        clearTimeout(this._esmTimer);
+        this._esmController?.abort();
+    }
+
+    private _clearEsm(): void {
+        this._stopEsmRequest();
+        this._esmPending?.controller.abort();
+        this._esmPending = undefined;
+        if (this._esmDocumentGeneration !== undefined) {
+            this._disposeLibraries();
+            this._setCompilerOptions(CompilerOptions);
+            this._esmKey = undefined;
+        }
+        this._esmDocumentGeneration = undefined;
+        this._esmDocument = undefined;
+    }
+
+    private _setCompilerOptions(options: typescript.CompilerOptions): void {
+        typescript.typescriptDefaults.setCompilerOptions(options);
+        typescript.javascriptDefaults.setCompilerOptions(options);
+    }
+
+    private _addLibraries(libraries: readonly { content: string; uri: string }[]): void {
+        for (const { content, uri } of libraries) {
+            this._disposables.push(typescript.typescriptDefaults.addExtraLib(content, uri), typescript.javascriptDefaults.addExtraLib(content, uri));
+        }
     }
 
     private async _loadAsync(typingSet: Readonly<IBabylonTypingSet>, generation: number, requestKey: string, signal: AbortSignal): Promise<void> {
@@ -170,9 +280,7 @@ export class BabylonTypeEnvironment {
                 content: typingSet.runtimeDeclarations,
                 uri: "file:///playground-next/babylon/runtime.d.ts",
             });
-            for (const { content, uri } of libraries) {
-                this._disposables.push(typescript.typescriptDefaults.addExtraLib(content, uri), typescript.javascriptDefaults.addExtraLib(content, uri));
-            }
+            this._addLibraries(libraries);
             this._loadedKey = typingSet.key;
             this._failedRequestKey = undefined;
             this._setStatus(undefined);

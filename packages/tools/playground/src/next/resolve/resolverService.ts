@@ -10,7 +10,7 @@ import { CreateWorkerCompiler, type IModuleCompiler } from "./workerCompiler";
 const HistoricalAssetBaseUrl = "https://playground.babylonjs.com/";
 
 const ResolvePackageVersionAsync: PackageVersionResolver = async (packageName, signal) => {
-    const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`, { signal });
+    const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`, { credentials: "omit", signal });
     if (!response.ok) {
         throw new Error(`Unable to resolve '${packageName}' (${response.status} ${response.statusText}).`);
     }
@@ -34,6 +34,9 @@ function RunError(phase: "compile" | "resolve", error: unknown): IRunError {
 }
 
 export class ResolverService implements IResolverService, IDisposable {
+    // The import map object survives source edits but is replaced when another document is opened.
+    private readonly _packageVersions = new WeakMap<IPlaygroundDocument["imports"], Map<string, Promise<string>>>();
+
     public constructor(
         private readonly _compiler: IModuleCompiler = CreateWorkerCompiler(),
         private readonly _resolvePackageVersion: PackageVersionResolver = ResolvePackageVersionAsync,
@@ -71,7 +74,8 @@ export class ResolverService implements IResolverService, IDisposable {
         }
 
         try {
-            const resolved = await ResolveDependenciesAsync(document, compiled.modules, this._resolvePackageVersion, this._options, signal);
+            const resolvePackageVersion = document.runtime === "esm-module" ? this._getDocumentVersionResolver(document.imports) : this._resolvePackageVersion;
+            const resolved = await ResolveDependenciesAsync(document, compiled.modules, resolvePackageVersion, this._options, signal);
             signal?.throwIfAborted();
             return {
                 runtime: document.runtime,
@@ -91,6 +95,55 @@ export class ResolverService implements IResolverService, IDisposable {
 
     public dispose(): void {
         this._compiler.dispose();
+    }
+
+    /**
+     * Reads declaration references in the compiler worker.
+     * @param source The declaration file contents.
+     * @param signal Cancels the pending worker request.
+     * @returns The local declaration references found in the file.
+     */
+    public async readDeclarationReferencesAsync(source: string, signal?: AbortSignal): Promise<readonly string[]> {
+        if (!this._compiler.readDeclarationReferencesAsync) {
+            throw new Error("The Playground compiler does not support declaration references.");
+        }
+        return await this._compiler.readDeclarationReferencesAsync(source, signal);
+    }
+
+    private _getDocumentVersionResolver(imports: Readonly<IPlaygroundDocument["imports"]>): PackageVersionResolver {
+        const versions = this._packageVersions.get(imports) ?? new Map<string, Promise<string>>();
+        this._packageVersions.set(imports, versions);
+        return async (name, signal) => {
+            signal?.throwIfAborted();
+            let version = versions.get(name);
+            if (!version) {
+                const lookupAsync = async () => {
+                    try {
+                        return await this._resolvePackageVersion(name, AbortSignal.timeout(10_000));
+                    } catch (error) {
+                        versions.delete(name);
+                        throw error;
+                    }
+                };
+                version = lookupAsync();
+                versions.set(name, version);
+            }
+            if (!signal) {
+                return await version;
+            }
+            let abort: (() => void) | undefined;
+            const aborted = new Promise<never>((_, reject) => {
+                abort = () => reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+                signal.addEventListener("abort", abort, { once: true });
+            });
+            try {
+                return await Promise.race([version, aborted]);
+            } finally {
+                if (abort) {
+                    signal.removeEventListener("abort", abort);
+                }
+            }
+        };
     }
 }
 
