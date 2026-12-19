@@ -254,7 +254,7 @@ export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMateria
      */
     public setValue(name: string, value: any, markAsUnprocessedIfDirty = false) {
         if (this[name] === undefined) {
-            this._keys.push(name);
+            this._addKey(name);
         }
 
         if (markAsUnprocessedIfDirty && this[name] !== value) {
