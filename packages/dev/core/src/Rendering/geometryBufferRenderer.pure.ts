@@ -221,16 +221,23 @@ export class GeometryBufferRenderer {
 
     /**
      * @internal
-     * Whether a texture is the irradiance texture a geometry buffer renderer of the scene renders now. It holds the environment lighting
+     * Whether a texture is the irradiance texture a geometry buffer renderer of the engine renders now. It holds the environment lighting
      * only, unlike the irradiance of the prepass or the frame graph, so a material sampling it adds the direct lighting itself.
-     * @param scene defines the scene
+     * @param engine defines the engine
      * @param texture defines the texture
-     * @returns true if a geometry buffer renderer of the scene renders its irradiance in the texture
+     * @returns true if a geometry buffer renderer of a scene of the engine renders its irradiance in the texture
      */
-    public static _IsIrradianceWithoutDirectLight(scene: Scene, texture: ThinTexture): boolean {
-        for (const renderer of GeometryBufferRenderer._RenderersOfScenes.get(scene) ?? []) {
-            if (renderer.enableIrradiance && renderer.getGBuffer().textures[renderer.getTextureIndex(GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE)] === texture) {
-                return true;
+    public static _IsIrradianceWithoutDirectLight(engine: AbstractEngine, texture: ThinTexture): boolean {
+        // A material can sample the textures of another scene of its engine. A disposed scene has left the engine, and its renderers with it.
+        return GeometryBufferRenderer._RendersIrradianceIn(engine.scenes, texture) || GeometryBufferRenderer._RendersIrradianceIn(engine._virtualScenes, texture);
+    }
+
+    private static _RendersIrradianceIn(scenes: Scene[], texture: ThinTexture): boolean {
+        for (const scene of scenes) {
+            for (const renderer of GeometryBufferRenderer._RenderersOfScenes.get(scene) ?? []) {
+                if (renderer.enableIrradiance && renderer.getGBuffer().textures[renderer.getTextureIndex(GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE)] === texture) {
+                    return true;
+                }
             }
         }
         return false;

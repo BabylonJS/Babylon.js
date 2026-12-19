@@ -3861,7 +3861,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const irradiance = defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING ? this.sssIrradianceTexture : null;
         // The irradiance a geometry buffer renderer renders has no direct light, so the shader adds it analytically. This depends on
         // which renderer renders the bound irradiance, not on which one is the scene's: another can render it as a custom render target.
-        const scatteringGBuffer = !!irradiance && GeometryBufferRenderer._IsIrradianceWithoutDirectLight(scene, irradiance);
+        const scatteringGBuffer = !!irradiance && GeometryBufferRenderer._IsIrradianceWithoutDirectLight(engine, irradiance);
         // the geometry buffer when both inputs are its textures, whether resolved from it or assigned
         const geometryBuffer = irradiance ? this._getScatteringGeometryBuffer(irradiance, this.sssDepthTexture!) : null;
         // with multiview, both eyes convolve their own view when the geometry buffer holds the view of each eye
