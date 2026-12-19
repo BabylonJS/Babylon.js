@@ -46,6 +46,9 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=8192
 
+      - name: Type-check Playwright tests (packages/tools/tests/test/playwright)
+        run: npm run typecheck -w @tools/tests
+
   typedoc:
     name: TypeDoc check
     if: github.event_name == 'pull_request'
