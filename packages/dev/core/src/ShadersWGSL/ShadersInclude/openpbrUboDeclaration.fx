@@ -72,6 +72,8 @@ uniform vGeometryThinWalled: f32;
 uniform vGeometryCoatTangent: vec2f;
 uniform vGeometryThickness: f32;
 uniform vEmissionColor: vec3f;
+uniform vEmissionCoat: vec4f;
+uniform vEmissionCoatIor: f32;
 uniform vThinFilmWeight: f32;
 uniform vThinFilmThickness: vec2f;
 uniform vThinFilmIor: f32;

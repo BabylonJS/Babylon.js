@@ -28,6 +28,8 @@ uniform float vFuzzRoughness;
 uniform vec2 vGeometryCoatTangent;
 uniform float vGeometryThickness;
 uniform vec3 vEmissionColor;
+uniform vec4 vEmissionCoat;
+uniform float vEmissionCoatIor;
 uniform float vThinFilmWeight;
 uniform vec2 vThinFilmThickness;
 uniform float vThinFilmIor;
