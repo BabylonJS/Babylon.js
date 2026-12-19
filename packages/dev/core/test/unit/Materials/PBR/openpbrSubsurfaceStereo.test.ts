@@ -8,7 +8,8 @@ import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
-import { type GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import { ThinTexture } from "core/Materials/Textures/thinTexture";
+import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import { Vector3 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
 import { CreateSphere } from "core/Meshes/Builders/sphereBuilder";
@@ -144,6 +145,49 @@ describe("OpenPBRMaterial subsurface scattering with stereo rigs", () => {
         expect(defines(sphere)).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS");
         // the fragments and the geometry buffer cover the render target: the coordinates of a fragment are its texel in the geometry buffer
         expect(bindings).toEqual([{ camera: "camera", fragmentViewport: [0, 0, 128, 64], textureViewport: [0, 0, 1, 1] }]);
+    });
+
+    it("adds the direct light to the irradiance of a geometry buffer renderer that is no longer the scene's", async () => {
+        const { geometryBuffer: legacy, material, sphere } = createScene();
+        scene.activeCamera = new FreeCamera("camera", Vector3.Zero(), scene);
+        const gBufferTexture = (geometryBuffer: GeometryBufferRenderer, type: number) => geometryBuffer.getGBuffer().textures[geometryBuffer.getTextureIndex(type)];
+        // the legacy geometry buffer keeps rendering the irradiance bound to the material
+        scene.customRenderTargets.push(legacy.getGBuffer());
+        material.sssIrradianceTexture = gBufferTexture(legacy, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
+        material.sssDepthTexture = gBufferTexture(legacy, GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE);
+        await render();
+        const legacyEffect = sphere.subMeshes[0].effect;
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        const current = new GeometryBufferRenderer(scene);
+        current.enableIrradiance = true;
+        current.enableScreenspaceDepth = true;
+        scene.geometryBufferRenderer = current;
+        expect(scene.geometryBufferRenderer).toBe(current);
+        await render();
+        // the irradiance bound still holds the environment lighting only
+        expect(sphere.subMeshes[0].effect).toBe(legacyEffect);
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // an irradiance that includes the direct light, as the prepass and the frame graph render it
+        const irradiance = new InternalTexture(engine, InternalTextureSource.RenderTarget);
+        irradiance.isReady = true;
+        material.sssIrradianceTexture = new ThinTexture(irradiance);
+        await render();
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
+        expect(defines(sphere)).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // the irradiance of the scene's renderer, resolved, then created again with another layout
+        material.sssIrradianceTexture = null;
+        material.sssDepthTexture = null;
+        await render();
+        expect(material.sssIrradianceTexture).toBe(gBufferTexture(current, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE));
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+        const replaced = material.sssIrradianceTexture;
+        current.enablePosition = true;
+        await render();
+        expect(material.sssIrradianceTexture).not.toBe(replaced);
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
     });
 
     it("convolves the view of each eye of a side by side rig in the geometry buffer of the eye", async () => {

@@ -46,6 +46,12 @@ import "core/Shaders/shadowMap.vertex";
 import "core/Shaders/depthBoxBlur.fragment";
 import "core/Shaders/ShadersInclude/shadowMapFragmentSoftTransparentShadow";
 
+// Stands in for the irradiance texture of a GeometryBufferRenderer, which holds no direct light.
+const gBufferIrradiance = (texture = new ThinTexture(null)) => {
+    GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight.add(texture);
+    return texture;
+};
+
 describe("OpenPBRMaterial", () => {
     let engine: Engine;
     let scene: Scene;
@@ -665,11 +671,11 @@ describe("OpenPBRMaterial", () => {
                     },
                 });
             };
-            useGBuffer([new ThinTexture(null), new ThinTexture(null)]);
+            useGBuffer([gBufferIrradiance(), new ThinTexture(null)]);
             expect(prepare(material).USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(true);
 
             const clone = material.clone("clone");
-            const irradiance = new ThinTexture(null);
+            const irradiance = gBufferIrradiance();
             const depth = new ThinTexture(null);
             useGBuffer([irradiance, depth]);
             expect(prepare(clone).USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(true);
@@ -691,7 +697,7 @@ describe("OpenPBRMaterial", () => {
                 material["_prepareDefines"](mesh, mesh, defines);
                 return defines;
             };
-            const irradiance = new ThinTexture(null);
+            const irradiance = gBufferIrradiance();
             Object.defineProperty(scene, "geometryBufferRenderer", {
                 configurable: true,
                 value: {
@@ -730,7 +736,7 @@ describe("OpenPBRMaterial", () => {
                 return texture;
             };
             const depth = readyTexture();
-            const irradiance = readyTexture();
+            const irradiance = gBufferIrradiance(readyTexture());
             // Stands in for GeometryBufferRenderer: screen-space depth comes before irradiance, and a disabled output keeps
             // its last index, which the next enabled output may now use.
             const setGBuffer = (outputs: { depth: boolean; irradiance: boolean } | null) => {
@@ -783,7 +789,7 @@ describe("OpenPBRMaterial", () => {
             expect(afterGBuffer.defines).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
         });
 
-        it("rebuilds a compiled effect when replacing the geometry buffer renderer changes the source of the bound irradiance", async () => {
+        it("rebuilds a compiled effect when the resolved irradiance gains or loses the direct light", async () => {
             new FreeCamera("camera", new Vector3(0, 0, -5), scene);
             const material = new OpenPBRMaterial("mat", scene);
             material.subsurfaceWeight = 0.5;
@@ -797,11 +803,8 @@ describe("OpenPBRMaterial", () => {
                 vi.spyOn(texture, "isReady").mockReturnValue(true);
                 return texture;
             };
-            const irradiance = readyTexture();
-            material.sssIrradianceTexture = irradiance;
-            material.sssDepthTexture = readyTexture();
-            const useRenderer = (irradianceTexture: ThinTexture) => {
-                const textures = [irradianceTexture, readyTexture()];
+            const useRenderer = (irradiance: ThinTexture) => {
+                const textures = [irradiance, readyTexture()];
                 Object.defineProperty(scene, "geometryBufferRenderer", {
                     configurable: true,
                     value: {
@@ -817,28 +820,29 @@ describe("OpenPBRMaterial", () => {
                 await material.forceCompilationAsync(mesh);
                 expect(material.isReadyForSubMesh(mesh, subMesh)).toBe(true);
                 const effect = subMesh.effect!;
-                // both inputs stay bound throughout, so the effect always samples them
+                // both inputs resolve throughout, so the effect always samples them
                 expect(effect.defines.split("\n")).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
                 return effect;
             };
-            const usesGBufferIrradiance = (effect: Effect) => effect.defines.split("\n").includes("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+            const addsDirectLight = (effect: Effect) => effect.defines.split("\n").includes("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
 
+            // No setter sees the resolved irradiance change: only the defines prepared each frame do.
+            useRenderer(gBufferIrradiance(readyTexture()));
+            const withoutDirectLight = await nextFrame();
+            expect(addsDirectLight(withoutDirectLight)).toBe(true);
+            expect(await nextFrame()).toBe(withoutDirectLight);
+
+            // a renderer whose irradiance includes the direct light
             useRenderer(readyTexture());
-            const assigned = await nextFrame();
-            expect(usesGBufferIrradiance(assigned)).toBe(false);
-            expect(await nextFrame()).toBe(assigned);
+            const withDirectLight = await nextFrame();
+            expect(withDirectLight).not.toBe(withoutDirectLight);
+            expect(addsDirectLight(withDirectLight)).toBe(false);
+            expect(await nextFrame()).toBe(withDirectLight);
 
-            // The new renderer's G-buffer holds the irradiance texture already bound to the material.
-            useRenderer(irradiance);
-            const fromGBuffer = await nextFrame();
-            expect(fromGBuffer).not.toBe(assigned);
-            expect(usesGBufferIrradiance(fromGBuffer)).toBe(true);
-            expect(await nextFrame()).toBe(fromGBuffer);
-
-            useRenderer(readyTexture());
-            const assignedAgain = await nextFrame();
-            expect(assignedAgain).not.toBe(fromGBuffer);
-            expect(usesGBufferIrradiance(assignedAgain)).toBe(false);
+            useRenderer(gBufferIrradiance(readyTexture()));
+            const withoutDirectLightAgain = await nextFrame();
+            expect(withoutDirectLightAgain).not.toBe(withDirectLight);
+            expect(addsDirectLight(withoutDirectLightAgain)).toBe(true);
         });
 
         it("preserves authored quality settings and environment BRDF overrides", () => {

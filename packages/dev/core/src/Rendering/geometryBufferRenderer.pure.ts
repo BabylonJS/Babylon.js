@@ -8,6 +8,7 @@ import { type SmartArray } from "../Misc/smartArray";
 import { Texture } from "../Materials/Textures/texture.pure";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
+import { type ThinTexture } from "../Materials/Textures/thinTexture";
 import { MultiRenderTarget } from "../Materials/Textures/multiRenderTarget.pure";
 import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type Scene } from "../scene.pure";
@@ -199,6 +200,13 @@ export class GeometryBufferRenderer {
      * Constant used to retrieve the packed mesh-blending tag texture index in the G-Buffer textures array.
      */
     public static readonly MESH_BLEND_TAG_TEXTURE_TYPE = 9;
+
+    /**
+     * The irradiance textures that geometry buffer renderers have created. They hold the environment lighting only, so a material
+     * sampling one adds the direct lighting itself. Kept for each texture, whichever renderer is now the scene's, or was disposed.
+     * @internal
+     */
+    public static readonly _IrradianceTexturesWithoutDirectLight = /*#__PURE__*/ new WeakSet<ThinTexture>();
 
     /**
      * Dictionary used to store the previous transformation matrices of each rendered mesh
@@ -1563,6 +1571,9 @@ export class GeometryBufferRenderer {
         );
         if (!this.isSupported) {
             return;
+        }
+        if (this._enableIrradiance) {
+            GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight.add(this._multiRenderTarget.textures[this._irradianceIndex]);
         }
         this._scene._setPreviousWorldMatricesRequired(this, !this._linkedWithPrePass && (this._enableVelocity || this._enableVelocityLinear));
         this._multiRenderTarget.wrapU = Texture.CLAMP_ADDRESSMODE;
