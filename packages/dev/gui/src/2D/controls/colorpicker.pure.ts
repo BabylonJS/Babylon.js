@@ -1361,17 +1361,19 @@ export class ColorPicker extends Control {
                     editSwatchMode = mode;
                 }
                 let thisButton: Button;
+                // The swatch drawer only exists when the dialog was opened with savedColors
+                const swatches = swatchDrawer ? swatchDrawer.children : [];
                 if (editSwatchMode) {
-                    for (let i = 0; i < swatchDrawer.children.length; i++) {
-                        thisButton = swatchDrawer.children[i] as Button;
+                    for (let i = 0; i < swatches.length; i++) {
+                        thisButton = swatches[i] as Button;
                         thisButton.textBlock!.text = "b";
                     }
                     if (butEdit !== undefined) {
                         butEdit.textBlock!.text = "Done";
                     }
                 } else {
-                    for (let i = 0; i < swatchDrawer.children.length; i++) {
-                        thisButton = swatchDrawer.children[i] as Button;
+                    for (let i = 0; i < swatches.length; i++) {
+                        thisButton = swatches[i] as Button;
                         thisButton.textBlock!.text = "";
                     }
                     if (butEdit !== undefined) {
