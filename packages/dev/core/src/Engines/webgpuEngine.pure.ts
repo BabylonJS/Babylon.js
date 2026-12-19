@@ -12,6 +12,8 @@ import { Constants } from "./constants";
 // eslint-disable-next-line @typescript-eslint/naming-convention
 import * as WebGPUConstants from "./WebGPU/webgpuConstants";
 import { VertexBuffer } from "../Buffers/buffer.pure";
+import { GetBlobBufferSource } from "../Buffers/bufferUtils";
+import { type IOfflineProvider } from "../Offline/IOfflineProvider";
 import { type IWebGPURenderPipelineStageDescriptor, WebGPUPipelineContext } from "./WebGPU/webgpuPipelineContext";
 import { type IPipelineContext } from "./IPipelineContext";
 import { type DataBuffer } from "../Buffers/dataBuffer";
@@ -115,6 +117,7 @@ const ViewDescriptorSwapChain: GPUTextureViewDescriptor = {
 };
 const TempColor4 = /*#__PURE__*/ new Color4();
 const TempColor4SignedInteger = /*#__PURE__*/ new Color4();
+const TempTextureViewDescriptor: GPUTextureViewDescriptor = {};
 
 /** @internal */
 interface IWebGPURenderPassWrapper {
@@ -123,6 +126,8 @@ interface IWebGPURenderPassWrapper {
     colorAttachmentViewDescriptor: Nullable<GPUTextureViewDescriptor>;
     colorAttachmentDepthSlice: number | undefined;
     depthAttachmentViewDescriptor: Nullable<GPUTextureViewDescriptor>;
+    boundFaceIndex?: number;
+    boundLayer?: number;
     colorAttachmentGPUTextures: (WebGPUHardwareTexture | null)[];
     depthTextureFormat: GPUTextureFormat | undefined;
 }
@@ -505,6 +510,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         colorAttachmentViewDescriptor: null,
         colorAttachmentDepthSlice: undefined,
         depthAttachmentViewDescriptor: null,
+        boundFaceIndex: 0,
+        boundLayer: 0,
         colorAttachmentGPUTextures: [],
         depthTextureFormat: undefined,
     };
@@ -513,9 +520,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         colorAttachmentViewDescriptor: null,
         colorAttachmentDepthSlice: undefined,
         depthAttachmentViewDescriptor: null,
+        boundFaceIndex: 0,
+        boundLayer: 0,
         colorAttachmentGPUTextures: [],
         depthTextureFormat: undefined,
     };
+    private _colorResolveSubresourceScratch: Array<{ faceIndex: number; lodLevel: number; layer: number }> = [];
+    private _colorResolveSubresourceScratchCount = 0;
+    private _activeMRTMSAAAttachments: Array<{ gpuWrapper: Nullable<WebGPUHardwareTexture>; gpuTexture: Nullable<GPUTexture>; msaaIndex: number }> = [];
+    private _activeMRTMSAAAttachmentCount = 0;
+    private _activeMRTMSAAEnabledMask = 0;
+    private _activeMRTMSAAWrittenMask = 0;
 
     // DrawCall Life Cycle
     // Effect is on the parent class
@@ -574,14 +589,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Gets or sets the snapshot rendering mode
      */
     public override get snapshotRenderingMode(): number {
-        return this._snapshotRendering.mode;
+        return this._snapshotRendering ? this._snapshotRendering.mode : this._snapshotRenderingMode;
     }
 
     public override set snapshotRenderingMode(mode: number) {
         if (this._lazyClearPending) {
             this._flushLazyClear();
         }
-        this._snapshotRendering.mode = mode;
+        this._snapshotRenderingMode = mode;
+        if (this._snapshotRendering) {
+            this._snapshotRendering.mode = mode;
+        }
     }
 
     /**
@@ -650,7 +668,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Note that the WebGL engine does not support snapshot rendering so setting the value won't have any effect for this engine
      */
     public override get snapshotRendering(): boolean {
-        return this._snapshotRendering.enabled;
+        return this._snapshotRendering ? this._snapshotRendering.enabled : false;
     }
 
     public override set snapshotRendering(activate) {
@@ -658,7 +676,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             // snapshot rendering records the render passes as they are started
             this._flushLazyClear();
         }
-        this._snapshotRendering.enabled = activate;
+        if (this._snapshotRendering) {
+            this._snapshotRendering.enabled = activate;
+        }
     }
 
     /**
@@ -966,6 +986,191 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     //                              Initialization
     //------------------------------------------------------------------------------
     private _workingGlslangAndTintPromise: Nullable<Promise<void>> = null;
+    private _loadedGlslangOptions: GlslangOptions | undefined = undefined;
+    private _loadedTwgslOptions: TwgslOptions | undefined = undefined;
+    private _initGeneration = 0;
+    private _publicInitWaiterGeneration = 0;
+    private _contextLostRecovery: Nullable<{
+        promise: Promise<void>;
+        resolve: () => void;
+        reject: (reason?: unknown) => void;
+        settled: boolean;
+        activeAttempt: Nullable<{
+            lost: boolean;
+            lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
+            notifyLost: () => void;
+            initGen: number;
+            baseInitPromise: Nullable<Promise<void>>;
+            syncEntryActive: boolean;
+            recoveryGlslangArg: GlslangOptions;
+            recoveryTwgslArg: TwgslOptions;
+            initialGlslangSnapshot: GlslangOptions | undefined;
+            initialTwgslSnapshot: TwgslOptions | undefined;
+        }>;
+        attemptGlslangOptions: GlslangOptions | undefined;
+        attemptTwgslOptions: TwgslOptions | undefined;
+        callerGlslangOptionsOverride: { applied: boolean; value: GlslangOptions | undefined };
+        callerTwgslOptionsOverride: { applied: boolean; value: TwgslOptions | undefined };
+        waiterGeneration: number;
+    }> = null;
+    private _hasUnpremultipliedImageBitmapBug = false;
+    private _webglUnpacker: Nullable<{
+        canvas: HTMLCanvasElement;
+        gl: WebGL2RenderingContext | WebGLRenderingContext;
+        tex: WebGLTexture;
+        fb: WebGLFramebuffer;
+        maxTextureSize: number;
+    }> = null;
+
+    private static readonly _RecoveryAttemptLost = /*#__PURE__*/ Symbol("WebGPURecoveryAttemptLost");
+    private static readonly _InitSuperseded = /*#__PURE__*/ Symbol("WebGPUInitSuperseded");
+    private static readonly _RecoveryAttemptSymbol = /*#__PURE__*/ Symbol("WebGPURecoveryAttempt");
+    private static readonly _RecoveryOptionTokens = /*#__PURE__*/ new WeakMap<object, object>();
+
+    private _activeInitAttempts = new Set<{ lost: boolean; notifyLost: () => void }>();
+
+    private _recoveryAttempt: Nullable<{
+        lost: boolean;
+        lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
+        notifyLost: () => void;
+        initGen: number;
+    }> = null;
+    private _lostDevices = new WeakSet<GPUDevice>();
+
+    private _createContextLostRecovery() {
+        let resolve!: () => void;
+        let reject!: (reason?: unknown) => void;
+        const promise = new Promise<void>((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        // Prevent unhandled rejections if a later context-loss restoration fails after initAsync() has already settled.
+        // eslint-disable-next-line github/no-then
+        promise.catch(() => {});
+        return {
+            promise,
+            resolve,
+            reject,
+            settled: false,
+            activeAttempt: null as Nullable<{
+                lost: boolean;
+                lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
+                notifyLost: () => void;
+                initGen: number;
+                baseInitPromise: Nullable<Promise<void>>;
+                syncEntryActive: boolean;
+                recoveryGlslangArg: GlslangOptions;
+                recoveryTwgslArg: TwgslOptions;
+                initialGlslangSnapshot: GlslangOptions | undefined;
+                initialTwgslSnapshot: TwgslOptions | undefined;
+            }>,
+            attemptGlslangOptions: undefined as GlslangOptions | undefined,
+            attemptTwgslOptions: undefined as TwgslOptions | undefined,
+            callerGlslangOptionsOverride: { applied: false, value: undefined as GlslangOptions | undefined },
+            callerTwgslOptionsOverride: { applied: false, value: undefined as TwgslOptions | undefined },
+            waiterGeneration: 0,
+        };
+    }
+
+    private _settleContextLostRecovery(recovery: WebGPUEngine["_contextLostRecovery"], error?: unknown): void {
+        if (!recovery) {
+            return;
+        }
+        if (this._contextLostRecovery === recovery) {
+            this._contextLostRecovery = null;
+        }
+        if (recovery.settled) {
+            return;
+        }
+        recovery.settled = true;
+        if (error !== undefined) {
+            recovery.reject(error);
+        } else {
+            recovery.resolve();
+        }
+    }
+
+    private _areGlslangOptionsCompatible(requested: GlslangOptions, active: GlslangOptions | undefined): boolean {
+        const resolvedRequested = { ...WebGPUEngine._GlslangDefaultOptions, ...requested };
+        const resolvedActive = { ...WebGPUEngine._GlslangDefaultOptions, ...(active ?? {}) };
+        if (resolvedRequested.glslang || resolvedActive.glslang) {
+            return resolvedRequested.glslang === resolvedActive.glslang;
+        }
+        return resolvedRequested.jsPath === resolvedActive.jsPath && resolvedRequested.wasmPath === resolvedActive.wasmPath;
+    }
+
+    private _areTwgslOptionsCompatible(requested: TwgslOptions, active: TwgslOptions | undefined): boolean {
+        const resolvedRequested = { ...WebGPUTintWASM._TwgslDefaultOptions, ...requested };
+        const resolvedActive = { ...WebGPUTintWASM._TwgslDefaultOptions, ...(active ?? {}) };
+        if (resolvedRequested.twgsl || resolvedActive.twgsl) {
+            return resolvedRequested.twgsl === resolvedActive.twgsl;
+        }
+        return resolvedRequested.jsPath === resolvedActive.jsPath && resolvedRequested.wasmPath === resolvedActive.wasmPath;
+    }
+
+    private _stripRecoveryOptionTag<T extends object>(options: T): T {
+        const copy: T = { ...options };
+        delete (copy as Record<symbol, unknown>)[WebGPUEngine._RecoveryAttemptSymbol];
+        return copy;
+    }
+
+    private _areOptionsShallowEqual<T extends object>(current: T, snapshot: T | undefined): boolean {
+        const keys = Object.keys(current);
+        if (snapshot === undefined) {
+            return keys.length === 0;
+        }
+        const snapshotKeys = Object.keys(snapshot);
+        if (keys.length !== snapshotKeys.length) {
+            return false;
+        }
+        const currentRecord = current as Record<string, unknown>;
+        const snapshotRecord = snapshot as Record<string, unknown>;
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            if (!Object.prototype.hasOwnProperty.call(snapshotRecord, key) || currentRecord[key] !== snapshotRecord[key]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private _resolveRecoveryOverrideOption<T extends object>(
+        passed: T | undefined,
+        activeAttempt: object,
+        recoveryArg: T,
+        initialSnapshot: T | undefined,
+        attemptDefault: T | undefined,
+        callerOverride: { applied: boolean; value: T | undefined }
+    ): T | undefined {
+        if (passed === undefined || passed === null) {
+            return callerOverride.applied ? callerOverride.value : undefined;
+        }
+        const cleaned = this._stripRecoveryOptionTag(passed);
+        const isTaggedOrForwarded = passed === recoveryArg || (passed as Record<symbol, unknown>)[WebGPUEngine._RecoveryAttemptSymbol] === activeAttempt;
+        if (isTaggedOrForwarded && this._areOptionsShallowEqual(cleaned, initialSnapshot)) {
+            return callerOverride.applied ? callerOverride.value : attemptDefault;
+        }
+        return cleaned;
+    }
+
+    protected override _flagContextRestored(): void {
+        const recovery = this._contextLostRecovery;
+        let restoreError: unknown;
+        let failed = false;
+        try {
+            super._flagContextRestored();
+        } catch (err) {
+            restoreError = err;
+            failed = true;
+            throw err;
+        } finally {
+            this._settleContextLostRecovery(recovery, failed ? restoreError : undefined);
+        }
+    }
+
+    protected override _onContextRestoreFailed(error: unknown): void {
+        this._settleContextLostRecovery(this._contextLostRecovery, error);
+    }
 
     /**
      * Load the glslang and tintWASM libraries and prepare them for use.
@@ -974,13 +1179,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
     public prepareGlslangAndTintAsync(): Promise<void> {
         if (!this._workingGlslangAndTintPromise) {
+            const glslangOptions = this._glslangOptions ?? this._options?.glslangOptions;
+            const twgslOptions = this._twgslOptions ?? this._options?.twgslOptions;
+            this._loadedGlslangOptions = glslangOptions ? { ...glslangOptions } : undefined;
+            this._loadedTwgslOptions = twgslOptions ? { ...twgslOptions } : undefined;
             this._workingGlslangAndTintPromise = new Promise<void>((resolve) => {
                 // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                this._initGlslangAsync(this._glslangOptions ?? this._options?.glslangOptions).then((glslang: any) => {
+                this._initGlslangAsync(glslangOptions).then((glslang: any) => {
                     this._glslang = glslang;
                     this._tintWASM = new WebGPUTintWASM();
                     // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                    this._tintWASM.initTwgsl(this._twgslOptions ?? this._options?.twgslOptions).then(() => {
+                    this._tintWASM.initTwgsl(twgslOptions).then(() => {
                         this._glslangAndTintAreFullyLoaded = true;
                         resolve();
                     });
@@ -991,8 +1200,63 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         return this._workingGlslangAndTintPromise;
     }
 
+    private _validateOrApplyRecoveryCompilerOptions(
+        recovery: NonNullable<WebGPUEngine["_contextLostRecovery"]>,
+        glslangOptions?: GlslangOptions,
+        twgslOptions?: TwgslOptions,
+        preserveCallerOverrideForAttemptDefaults = false
+    ): void {
+        // Validate BOTH options against this engine's loaded compiler AND the process-wide shared
+        // WebGPUTintWASM._Twgsl module BEFORE mutating either option, so a rejected join never leaves a
+        // partial compiler-option override installed.
+        if (glslangOptions !== undefined && this._workingGlslangAndTintPromise && !this._areGlslangOptionsCompatible(glslangOptions, this._loadedGlslangOptions)) {
+            throw new Error("Cannot change WebGPU shader compiler options while context-lost recovery is in progress after the shader compiler has already been initialized.");
+        }
+        if (twgslOptions !== undefined) {
+            if (this._workingGlslangAndTintPromise) {
+                if (!this._areTwgslOptionsCompatible(twgslOptions, this._loadedTwgslOptions)) {
+                    throw new Error(
+                        "Cannot change WebGPU shader compiler options while context-lost recovery is in progress after the shader compiler has already been initialized."
+                    );
+                }
+            } else if (WebGPUTintWASM._IsTwgslLoaded() && !WebGPUTintWASM._AreTwgslOptionsCompatibleWithLoaded(twgslOptions)) {
+                throw new Error("Cannot change WebGPU shader compiler options while context-lost recovery is in progress after the shader compiler has already been initialized.");
+            }
+        }
+
+        if (
+            glslangOptions !== undefined &&
+            !this._workingGlslangAndTintPromise &&
+            (!preserveCallerOverrideForAttemptDefaults || !recovery.callerGlslangOptionsOverride.applied || glslangOptions !== recovery.attemptGlslangOptions)
+        ) {
+            this._glslangOptions = glslangOptions;
+            recovery.callerGlslangOptionsOverride = { applied: true, value: glslangOptions };
+        }
+        if (
+            twgslOptions !== undefined &&
+            !this._workingGlslangAndTintPromise &&
+            (!preserveCallerOverrideForAttemptDefaults || !recovery.callerTwgslOptionsOverride.applied || twgslOptions !== recovery.attemptTwgslOptions)
+        ) {
+            this._twgslOptions = twgslOptions;
+            recovery.callerTwgslOptionsOverride = { applied: true, value: twgslOptions };
+        }
+    }
+
     /**
      * Initializes the WebGPU context and dependencies, including the effect used for scissored clears.
+     *
+     * Note for subclasses overriding `initAsync`: if an override awaits asynchronous work before calling
+     * `super.initAsync(...)` and drops both incoming option parameters, context-lost recovery will hang on
+     * device loss because the untagged `super.initAsync()` call cannot be distinguished from a concurrent
+     * public call and waits on the active recovery promise that is waiting on the override. Forward the
+     * incoming option parameters (or shallow-spread a defined incoming options object while preserving the
+     * other parameter) so both compiler options and recovery ownership are preserved across the `await`:
+     * ```ts
+     * public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+     *     await this._loadCustomSetupAsync();
+     *     await super.initAsync(glslangOptions, twgslOptions);
+     * }
+     * ```
      * @param glslangOptions Defines the GLSLang compiler options if necessary
      * @param twgslOptions Defines the Twgsl compiler options if necessary
      * @returns a promise notifying the readiness of the engine.
@@ -1002,200 +1266,625 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         return this._initAsync(glslangOptions, twgslOptions);
     }
 
-    // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
-    private _initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions, preselectedAdapter?: GPUAdapter): Promise<void> {
+    private async _initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions, preselectedAdapter?: GPUAdapter): Promise<void> {
+        const activeRecovery = this._contextLostRecovery;
+        if (activeRecovery) {
+            const activeAttempt = activeRecovery.activeAttempt;
+            const hasRecoveryOptionToken =
+                !!activeAttempt &&
+                ((glslangOptions !== undefined &&
+                    glslangOptions !== null &&
+                    typeof glslangOptions === "object" &&
+                    (WebGPUEngine._RecoveryOptionTokens.get(glslangOptions) === activeAttempt ||
+                        (glslangOptions as Record<symbol, unknown>)[WebGPUEngine._RecoveryAttemptSymbol] === activeAttempt)) ||
+                    (twgslOptions !== undefined &&
+                        twgslOptions !== null &&
+                        typeof twgslOptions === "object" &&
+                        (WebGPUEngine._RecoveryOptionTokens.get(twgslOptions) === activeAttempt ||
+                            (twgslOptions as Record<symbol, unknown>)[WebGPUEngine._RecoveryAttemptSymbol] === activeAttempt)));
+            const isExplicitRecoveryEntry = !!activeAttempt && (activeAttempt.syncEntryActive || hasRecoveryOptionToken);
+            if (isExplicitRecoveryEntry) {
+                if (!activeAttempt.baseInitPromise) {
+                    const effectiveGlslangOptions = this._resolveRecoveryOverrideOption(
+                        glslangOptions,
+                        activeAttempt,
+                        activeAttempt.recoveryGlslangArg,
+                        activeAttempt.initialGlslangSnapshot,
+                        activeRecovery.attemptGlslangOptions,
+                        activeRecovery.callerGlslangOptionsOverride
+                    );
+                    const effectiveTwgslOptions = this._resolveRecoveryOverrideOption(
+                        twgslOptions,
+                        activeAttempt,
+                        activeAttempt.recoveryTwgslArg,
+                        activeAttempt.initialTwgslSnapshot,
+                        activeRecovery.attemptTwgslOptions,
+                        activeRecovery.callerTwgslOptionsOverride
+                    );
+                    const baseInitPromise = this._initOnceAsync(effectiveGlslangOptions, effectiveTwgslOptions, activeAttempt, false);
+                    // eslint-disable-next-line github/no-then
+                    baseInitPromise.catch(() => {});
+                    activeAttempt.baseInitPromise = baseInitPromise;
+                }
+                await activeAttempt.baseInitPromise;
+                return;
+            }
+            await this._joinContextLostRecoveryAsync(glslangOptions, twgslOptions);
+            return;
+        }
+        const publicWaiterGen = ++this._publicInitWaiterGeneration;
+        await this._initWithStartupRetryAsync(glslangOptions, twgslOptions, publicWaiterGen, preselectedAdapter);
+    }
+
+    private async _joinContextLostRecoveryAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+        const initialRecovery = this._contextLostRecovery;
+        if (!initialRecovery) {
+            const publicWaiterGen = ++this._publicInitWaiterGeneration;
+            await this._initWithStartupRetryAsync(glslangOptions, twgslOptions, publicWaiterGen);
+            return;
+        }
+        this._validateOrApplyRecoveryCompilerOptions(initialRecovery, glslangOptions, twgslOptions, false);
+
+        if (initialRecovery.waiterGeneration === 0) {
+            initialRecovery.waiterGeneration = ++this._publicInitWaiterGeneration;
+        }
+        const publicWaiterGen = initialRecovery.waiterGeneration;
+        // Join an active context-lost recovery instead of superseding or replacing the recovered device:
+        // recovery runs full virtual initAsync() (including subclass post-super work), rebuilds all scene
+        // resources onto that device, and notifies restoration. Replacing that device afterward via the
+        // startup path would leave rebuilt scene resources bound to the discarded device.
+        let recoveryError: unknown;
+        let recoverySucceeded = false;
+        while (this._contextLostRecovery) {
+            const activeRecovery = this._contextLostRecovery;
+            recoveryError = undefined;
+            recoverySucceeded = false;
+            try {
+                // eslint-disable-next-line no-await-in-loop
+                await activeRecovery.promise;
+                recoverySucceeded = true;
+            } catch (err) {
+                recoveryError = err;
+            }
+            if (this._isDisposed) {
+                return;
+            }
+            if (this._publicInitWaiterGeneration !== publicWaiterGen) {
+                throw new Error("WebGPU initialization was superseded by a newer initAsync() call.");
+            }
+        }
+        if (recoverySucceeded && !this._contextWasLost && this._device && !this._lostDevices.has(this._device)) {
+            const effectiveGlslang = this._workingGlslangAndTintPromise ? this._loadedGlslangOptions : (this._glslangOptions ?? this._options?.glslangOptions);
+            const effectiveTwgsl = this._workingGlslangAndTintPromise ? this._loadedTwgslOptions : (this._twgslOptions ?? this._options?.twgslOptions);
+            const twgslIncompatible =
+                twgslOptions !== undefined &&
+                (!this._areTwgslOptionsCompatible(twgslOptions, effectiveTwgsl) ||
+                    (WebGPUTintWASM._IsTwgslLoaded() && !WebGPUTintWASM._AreTwgslOptionsCompatibleWithLoaded(twgslOptions)));
+            if ((glslangOptions !== undefined && !this._areGlslangOptionsCompatible(glslangOptions, effectiveGlslang)) || twgslIncompatible) {
+                throw new Error("Cannot apply requested WebGPU shader compiler options during context-lost recovery.");
+            }
+            return;
+        }
+        if (recoveryError !== undefined) {
+            throw recoveryError;
+        }
+        throw new Error("WebGPU device was lost during initialization.");
+    }
+
+    private async _initWithStartupRetryAsync(
+        glslangOptions: GlslangOptions | undefined,
+        twgslOptions: TwgslOptions | undefined,
+        publicWaiterGen: number,
+        preselectedAdapter?: GPUAdapter
+    ): Promise<void> {
+        const maxAttempts = 5;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            let notifyLost!: () => void;
+            const lostPromise = new Promise<typeof WebGPUEngine._RecoveryAttemptLost>((resolve) => {
+                notifyLost = () => resolve(WebGPUEngine._RecoveryAttemptLost);
+            });
+            const startupAttempt = { lost: false, lostPromise, notifyLost, initGen: 0 };
+            this._activeInitAttempts.add(startupAttempt);
+
+            let lost = false;
+            let superseded = false;
+            try {
+                // eslint-disable-next-line no-await-in-loop
+                await this._initOnceAsync(glslangOptions, twgslOptions, startupAttempt, true, attempt === 0 ? preselectedAdapter : undefined);
+                if (this._isDisposed) {
+                    return;
+                }
+                lost = startupAttempt.lost;
+            } catch (err) {
+                if (this._isDisposed) {
+                    return;
+                }
+                if (err === WebGPUEngine._InitSuperseded) {
+                    superseded = true;
+                } else if (err === WebGPUEngine._RecoveryAttemptLost || startupAttempt.lost) {
+                    lost = true;
+                } else {
+                    throw err;
+                }
+            } finally {
+                this._activeInitAttempts.delete(startupAttempt);
+            }
+            if (superseded || this._publicInitWaiterGeneration !== publicWaiterGen || (startupAttempt.initGen !== 0 && this._initGeneration !== startupAttempt.initGen)) {
+                throw new Error("WebGPU initialization was superseded by a newer initAsync() call.");
+            }
+            if (lost) {
+                if (this._doNotHandleContextLost) {
+                    throw new Error("WebGPU device was lost during initialization.");
+                }
+                continue;
+            }
+            return;
+        }
+        throw new Error("WebGPU device was lost repeatedly during initialization.");
+    }
+
+    private async _initWithRecoveryRetryAsync(recovery: NonNullable<WebGPUEngine["_contextLostRecovery"]>): Promise<void> {
+        const maxAttempts = 5;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            let notifyLost!: () => void;
+            const lostPromise = new Promise<typeof WebGPUEngine._RecoveryAttemptLost>((resolve) => {
+                notifyLost = () => resolve(WebGPUEngine._RecoveryAttemptLost);
+            });
+            const attemptGlslangOptions = this._glslangOptions ?? this._options?.glslangOptions;
+            const attemptTwgslOptions = this._twgslOptions ?? this._options?.twgslOptions;
+            const initialGlslangSnapshot = attemptGlslangOptions ? { ...attemptGlslangOptions } : undefined;
+            const initialTwgslSnapshot = attemptTwgslOptions ? { ...attemptTwgslOptions } : undefined;
+            const recoveryGlslangArg: GlslangOptions = attemptGlslangOptions ? { ...attemptGlslangOptions } : {};
+            const recoveryTwgslArg: TwgslOptions = attemptTwgslOptions ? { ...attemptTwgslOptions } : {};
+            const currentInitAsync = this.initAsync;
+            const recoveryAttempt = {
+                lost: false,
+                lostPromise,
+                notifyLost,
+                initGen: 0,
+                baseInitPromise: null as Nullable<Promise<void>>,
+                syncEntryActive: false,
+                recoveryGlslangArg,
+                recoveryTwgslArg,
+                initialGlslangSnapshot,
+                initialTwgslSnapshot,
+            };
+            WebGPUEngine._RecoveryOptionTokens.set(recoveryGlslangArg, recoveryAttempt);
+            WebGPUEngine._RecoveryOptionTokens.set(recoveryTwgslArg, recoveryAttempt);
+            (recoveryGlslangArg as Record<symbol, unknown>)[WebGPUEngine._RecoveryAttemptSymbol] = recoveryAttempt;
+            (recoveryTwgslArg as Record<symbol, unknown>)[WebGPUEngine._RecoveryAttemptSymbol] = recoveryAttempt;
+            this._recoveryAttempt = recoveryAttempt;
+            this._activeInitAttempts.add(recoveryAttempt);
+
+            recovery.attemptGlslangOptions = attemptGlslangOptions;
+            recovery.attemptTwgslOptions = attemptTwgslOptions;
+
+            try {
+                // Invoke the subclass/instance `initAsync` override directly on the real `this` receiver (no Proxy
+                // and no patching of `this.initAsync`), preserving ECMAScript private fields, WeakMap identity,
+                // arrow-field overrides, non-extensible instances, and virtual dispatch for concurrent public calls.
+                // Carrying recovery ownership on tagged option copies (WeakMap + enumerable Symbol, stripped before
+                // storing and diffed against the initial snapshot) keeps recovery exclusive across pre-super awaits
+                // while preserving in-place edits, spread clones, and omitted-option fallbacks.
+                if (currentInitAsync === WebGPUEngine.prototype.initAsync) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this._initOnceAsync(attemptGlslangOptions, attemptTwgslOptions, recoveryAttempt, false);
+                } else {
+                    recovery.activeAttempt = recoveryAttempt;
+                    try {
+                        recoveryAttempt.syncEntryActive = true;
+                        let overridePromise: Promise<void>;
+                        try {
+                            overridePromise = currentInitAsync.call(this, recoveryGlslangArg, recoveryTwgslArg);
+                        } finally {
+                            recoveryAttempt.syncEntryActive = false;
+                        }
+                        // eslint-disable-next-line no-await-in-loop
+                        await overridePromise;
+                    } finally {
+                        if (recovery.activeAttempt === recoveryAttempt) {
+                            recovery.activeAttempt = null;
+                        }
+                    }
+                }
+                if (this._isDisposed) {
+                    return;
+                }
+                if (
+                    recoveryAttempt.lost ||
+                    (recoveryAttempt.initGen !== 0 && this._initGeneration !== recoveryAttempt.initGen) ||
+                    (this._device && this._lostDevices.has(this._device))
+                ) {
+                    continue;
+                }
+                return;
+            } catch (err) {
+                if (this._isDisposed) {
+                    return;
+                }
+                if (err === WebGPUEngine._RecoveryAttemptLost || err === WebGPUEngine._InitSuperseded || recoveryAttempt.lost) {
+                    continue;
+                }
+                throw err;
+            } finally {
+                this._activeInitAttempts.delete(recoveryAttempt);
+                if (this._recoveryAttempt === recoveryAttempt) {
+                    this._recoveryAttempt = null;
+                }
+            }
+        }
+        throw new Error("WebGPU device was lost repeatedly during initialization.");
+    }
+
+    private async _initOnceAsync(
+        glslangOptions: GlslangOptions | undefined,
+        twgslOptions: TwgslOptions | undefined,
+        attemptForThisInit: { lost: boolean; lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>; notifyLost: () => void; initGen: number },
+        isStartupRetry: boolean,
+        preselectedAdapter?: GPUAdapter
+    ): Promise<void> {
         (this.uniqueId as number) = WebGPUEngine._InstanceId++;
         this._glslangOptions = glslangOptions;
         this._twgslOptions = twgslOptions;
-        return (
+        const initGen = ++this._initGeneration;
+        attemptForThisInit.initGen = initGen;
+        let inBaseInit = true;
+        let acquiredDevice: Nullable<GPUDevice> = null;
+        let isAcquiredDeviceLost = false;
+        const isCurrentInitActive = () =>
+            !this._isDisposed && !isAcquiredDeviceLost && !attemptForThisInit.lost && this._initGeneration === initGen && this._device === acquiredDevice;
+        const awaitCancellableAsync = async <T>(promise: Promise<T>): Promise<T> => {
+            // Absorb late rejections from an abandoned base-owned wait if device loss or disposal wins the race.
+            // eslint-disable-next-line github/no-then
+            promise.catch(() => {});
+            const winner = await Promise.race([promise, attemptForThisInit.lostPromise]);
+            if (this._isDisposed) {
+                throw WebGPUEngine._RecoveryAttemptLost;
+            }
+            if (this._initGeneration !== initGen) {
+                throw WebGPUEngine._InitSuperseded;
+            }
+            if (winner === WebGPUEngine._RecoveryAttemptLost) {
+                throw WebGPUEngine._RecoveryAttemptLost;
+            }
+            return winner;
+        };
+        const finishInactiveAsync = async (): Promise<void> => {
+            if (this._isDisposed) {
+                return;
+            }
+            if (this._initGeneration !== initGen) {
+                // Superseded by a newer initAsync(): settle the obsolete call without retrying or running subclass post-super work.
+                throw WebGPUEngine._InitSuperseded;
+            }
+            if (isAcquiredDeviceLost || attemptForThisInit.lost) {
+                // Reject with the internal sentinel so subclass `initAsync` overrides do not run
+                // device-bound post-init logic on a lost device and the owning retry loop retries.
+                throw WebGPUEngine._RecoveryAttemptLost;
+            }
+        };
+        try {
             // The pure import path does not register the clear shaders until they are explicitly loaded.
             // A preselected adapter (EngineFactory's featureLevel probe) is reused as-is for this
             // initial setup; without one (including device-loss recovery, which calls initAsync)
             // a fresh adapter is requested.
-            Promise.all([preselectedAdapter ? Promise.resolve(preselectedAdapter) : navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
-                // eslint-disable-next-line github/no-then
-                .then(async ([adapter]) => {
-                    if (!adapter) {
-                        // eslint-disable-next-line no-throw-literal
-                        throw "Could not retrieve a WebGPU adapter (adapter is null or undefined).";
-                    } else {
-                        this._adapter = adapter!;
-                        this._adapterSupportedExtensions = [];
-                        this._adapter.features?.forEach((feature) => {
-                            this._adapterSupportedExtensions.push(feature as GPUFeatureName);
-                        });
-                        this._adapterSupportedLimits = this._adapter.limits;
-                        this._adapterInfo = this._adapter.info;
-                        (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition =
-                            this._useVertexEyePositionOption ?? ShouldUseVertexEyePosition(this._adapterInfo);
+            const [adapter] = await awaitCancellableAsync(
+                Promise.all([preselectedAdapter ? Promise.resolve(preselectedAdapter) : navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
+            );
+            if (this._isDisposed) {
+                return;
+            }
+            if (this._initGeneration !== initGen) {
+                throw WebGPUEngine._InitSuperseded;
+            }
+            if (!adapter) {
+                // eslint-disable-next-line no-throw-literal
+                throw "Could not retrieve a WebGPU adapter (adapter is null or undefined).";
+            }
 
-                        const deviceDescriptor = this._options.deviceDescriptor ?? {};
-                        const requiredFeatures = deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
+            this._adapter = adapter;
+            this._adapterSupportedExtensions = [];
+            this._adapter.features?.forEach((feature) => {
+                this._adapterSupportedExtensions.push(feature as GPUFeatureName);
+            });
+            this._adapterSupportedLimits = this._adapter.limits;
+            this._adapterInfo = this._adapter.info;
+            (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).useVertexEyePosition = this._useVertexEyePositionOption ?? ShouldUseVertexEyePosition(this._adapterInfo);
 
-                        if (requiredFeatures) {
-                            const requestedExtensions = requiredFeatures;
-                            const validExtensions: GPUFeatureName[] = [];
+            const deviceDescriptor = this._options.deviceDescriptor ?? {};
+            const requiredFeatures = deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
 
-                            for (const extension of requestedExtensions) {
-                                if (this._adapterSupportedExtensions.indexOf(extension) !== -1) {
-                                    validExtensions.push(extension);
-                                }
-                            }
+            if (requiredFeatures) {
+                const requestedExtensions = requiredFeatures;
+                const validExtensions: GPUFeatureName[] = [];
 
-                            deviceDescriptor.requiredFeatures = validExtensions;
-                        }
-
-                        if (this._options.setMaximumLimits && !deviceDescriptor.requiredLimits) {
-                            deviceDescriptor.requiredLimits = {};
-                            for (const name in this._adapterSupportedLimits) {
-                                if (name === "minSubgroupSize" || name === "maxSubgroupSize") {
-                                    // Chrome exposes these limits in "webgpu developer" mode, but these can't be set on the device.
-                                    continue;
-                                }
-                                deviceDescriptor.requiredLimits[name] = this._adapterSupportedLimits[name];
-                            }
-                        }
-
-                        deviceDescriptor.label = `BabylonWebGPUDevice${this.uniqueId}`;
-
-                        return await this._adapter.requestDevice(deviceDescriptor);
+                for (const extension of requestedExtensions) {
+                    if (this._adapterSupportedExtensions.indexOf(extension) !== -1) {
+                        validExtensions.push(extension);
                     }
-                })
-                // eslint-disable-next-line github/no-then
-                .then((device: GPUDevice) => {
-                    this._device = device;
-                    this._deviceEnabledExtensions = [];
-                    this._device.features?.forEach((feature) => {
-                        this._deviceEnabledExtensions.push(feature as GPUFeatureName);
-                    });
-                    this._deviceLimits = device.limits;
-                    if (this._deviceLimits?.maxInterStageShaderVariables !== undefined) {
-                        (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).maxInterStageShaderVariables = this._deviceLimits.maxInterStageShaderVariables;
+                }
+
+                deviceDescriptor.requiredFeatures = validExtensions;
+            }
+
+            if (this._options.setMaximumLimits && !deviceDescriptor.requiredLimits) {
+                deviceDescriptor.requiredLimits = {};
+                for (const name in this._adapterSupportedLimits) {
+                    if (name === "minSubgroupSize" || name === "maxSubgroupSize") {
+                        // Chrome exposes these limits in "webgpu developer" mode, but these can't be set on the device.
+                        continue;
                     }
+                    deviceDescriptor.requiredLimits[name] = this._adapterSupportedLimits[name];
+                }
+            }
 
-                    let numUncapturedErrors = -1;
-                    this._device.addEventListener("uncapturederror", (event) => {
-                        if (++numUncapturedErrors < this.numMaxUncapturedErrors) {
-                            Logger.Warn(
-                                `[Frame ${this._frameId}] WebGPU uncaptured error (${numUncapturedErrors + 1}): ${(<GPUUncapturedErrorEvent>event).error} - ${(<any>event).error.message}`
-                            );
-                        } else if (numUncapturedErrors++ === this.numMaxUncapturedErrors) {
-                            Logger.Warn(
-                                `[Frame ${this._frameId}] WebGPU uncaptured error: too many warnings (${this.numMaxUncapturedErrors}), no more warnings will be reported to the console for this engine.`
-                            );
+            deviceDescriptor.label = `BabylonWebGPUDevice${this.uniqueId}`;
+
+            const devicePromise = this._adapter.requestDevice(deviceDescriptor);
+            let device: GPUDevice;
+            try {
+                device = await awaitCancellableAsync(devicePromise);
+            } catch (err) {
+                // Destroy any replacement device that arrives after disposal or superseding loss canceled the wait.
+                // eslint-disable-next-line github/no-then
+                devicePromise.then(
+                    (lateDevice) => {
+                        if (lateDevice && this._device !== lateDevice) {
+                            lateDevice.destroy?.();
                         }
-                    });
+                    },
+                    () => {}
+                );
+                throw err;
+            }
+            if (this._isDisposed) {
+                device.destroy?.();
+                return;
+            }
+            if (this._initGeneration !== initGen) {
+                device.destroy?.();
+                throw WebGPUEngine._InitSuperseded;
+            }
 
-                    if (!this._doNotHandleContextLost) {
-                        // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                        this._device.lost?.then((info) => {
+            acquiredDevice = device;
+            this._device = device;
+            this._deviceEnabledExtensions = [];
+            device.features?.forEach((feature) => {
+                this._deviceEnabledExtensions.push(feature as GPUFeatureName);
+            });
+            // a feature the WebGPU types do not declare yet (view instancing proposal)
+            (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).viewInstancing = (this._deviceEnabledExtensions as string[]).includes(
+                WebGPUConstants.FeatureName.ViewInstancing
+            );
+            this._deviceLimits = device.limits;
+            if (this._deviceLimits?.maxInterStageShaderVariables !== undefined) {
+                (this._shaderProcessorWGSL as WebGPUShaderProcessorWGSL).maxInterStageShaderVariables = this._deviceLimits.maxInterStageShaderVariables;
+            }
+
+            let numUncapturedErrors = -1;
+            device.addEventListener("uncapturederror", (event) => {
+                if (++numUncapturedErrors < this.numMaxUncapturedErrors) {
+                    Logger.Warn(
+                        `[Frame ${this._frameId}] WebGPU uncaptured error (${numUncapturedErrors + 1}): ${(<GPUUncapturedErrorEvent>event).error} - ${(<any>event).error.message}`
+                    );
+                } else if (numUncapturedErrors++ === this.numMaxUncapturedErrors) {
+                    Logger.Warn(
+                        `[Frame ${this._frameId}] WebGPU uncaptured error: too many warnings (${this.numMaxUncapturedErrors}), no more warnings will be reported to the console for this engine.`
+                    );
+                }
+            });
+
+            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+            device.lost?.then((info) => {
+                isAcquiredDeviceLost = true;
+                this._lostDevices.add(acquiredDevice!);
+                if (this._isDisposed) {
+                    this._settleContextLostRecovery(this._contextLostRecovery);
+                    return;
+                }
+                // Ignore late loss events from devices already superseded by a newer initialization generation,
+                // even if the newer initAsync() is still awaiting requestAdapter()/requestDevice() before assigning `_device`.
+                if (this._initGeneration !== initGen) {
+                    if (inBaseInit) {
+                        attemptForThisInit.notifyLost();
+                    }
+                    return;
+                }
+                if (this._device !== acquiredDevice) {
+                    return;
+                }
+                if (this._doNotHandleContextLost) {
+                    if (isStartupRetry && inBaseInit && !attemptForThisInit.lost) {
+                        attemptForThisInit.lost = true;
+                        attemptForThisInit.notifyLost();
+                    }
+                    return;
+                }
+                // Device lost during startup base setup: retry directly inside `initAsync()` without rebuilding
+                // resources or announcing restoration before subclass `initAsync()` has finished.
+                if (isStartupRetry && inBaseInit) {
+                    Logger.Warn("WebGPU context lost during initialization. " + info);
+                    if (!attemptForThisInit.lost) {
+                        attemptForThisInit.lost = true;
+                        attemptForThisInit.notifyLost();
+                    }
+                    return;
+                }
+                this._contextWasLost = true;
+                // the validations of the modules created on the lost device do not apply
+                this._deviceLossCount++;
+                // the commands of the lost device will not be submitted: their readbacks go on, and fail as lost
+                this._notifySubmitted();
+                Logger.Warn("WebGPU context lost. " + info);
+                // If a recovery operation is already active (e.g. a replacement device was lost during init),
+                // wake the active attempt so the single recovery owner can immediately request the next device.
+                if (this._contextLostRecovery) {
+                    if (!attemptForThisInit.lost) {
+                        attemptForThisInit.lost = true;
+                        attemptForThisInit.notifyLost();
+                    }
+                    return;
+                }
+                const recovery = this._createContextLostRecovery();
+                this._contextLostRecovery = recovery;
+                try {
+                    this.onContextLostObservable.notifyObservers(this);
+                    if (this._isDisposed) {
+                        this._settleContextLostRecovery(recovery);
+                        return;
+                    }
+                    // eslint-disable-next-line @typescript-eslint/no-misused-promises
+                    this._restoreEngineAfterContextLost(async () => {
+                        if (this._isDisposed) {
+                            this._settleContextLostRecovery(recovery);
+                            return;
+                        }
+                        try {
+                            const snapshotRenderingMode = this.snapshotRenderingMode;
+                            const snapshotRendering = this.snapshotRendering;
+                            const disableCacheSamplers = this.disableCacheSamplers;
+                            const disableCacheRenderPipelines = this.disableCacheRenderPipelines;
+                            const disableCacheBindGroups = this.disableCacheBindGroups;
+                            const enableGPUTimingMeasurements = this._timestampQuery ? this.enableGPUTimingMeasurements : false;
+
+                            await this._initWithRecoveryRetryAsync(recovery);
+
                             if (this._isDisposed) {
+                                this._settleContextLostRecovery(recovery);
                                 return;
                             }
-                            this._contextWasLost = true;
-                            // the validations of the modules created on the lost device do not apply
-                            this._deviceLossCount++;
-                            // the commands of the lost device will not be submitted: their readbacks go on, and fail as lost
-                            this._notifySubmitted();
-                            Logger.Warn("WebGPU context lost. " + info);
-                            this.onContextLostObservable.notifyObservers(this);
-                            // eslint-disable-next-line @typescript-eslint/no-misused-promises
-                            this._restoreEngineAfterContextLost(async () => {
-                                const snapshotRenderingMode = this.snapshotRenderingMode;
-                                const snapshotRendering = this.snapshotRendering;
-                                const disableCacheSamplers = this.disableCacheSamplers;
-                                const disableCacheRenderPipelines = this.disableCacheRenderPipelines;
-                                const disableCacheBindGroups = this.disableCacheBindGroups;
-                                const enableGPUTimingMeasurements = this.enableGPUTimingMeasurements;
-
-                                await this.initAsync(this._glslangOptions ?? this._options?.glslangOptions, this._twgslOptions ?? this._options?.twgslOptions);
-
-                                this.snapshotRenderingMode = snapshotRenderingMode;
-                                this.snapshotRendering = snapshotRendering;
-                                this.disableCacheSamplers = disableCacheSamplers;
-                                this.disableCacheRenderPipelines = disableCacheRenderPipelines;
-                                this.disableCacheBindGroups = disableCacheBindGroups;
+                            this.snapshotRenderingMode = snapshotRenderingMode;
+                            this.snapshotRendering = snapshotRendering;
+                            this.disableCacheSamplers = disableCacheSamplers;
+                            this.disableCacheRenderPipelines = disableCacheRenderPipelines;
+                            this.disableCacheBindGroups = disableCacheBindGroups;
+                            if (this._timestampQuery) {
                                 this.enableGPUTimingMeasurements = enableGPUTimingMeasurements;
-                                this._currentRenderPass = null;
-                            });
-                        });
-                    }
-                })
-                // eslint-disable-next-line github/no-then
-                .then(async () => {
-                    this._initializeLimits();
-
-                    this._bufferManager = new WebGPUBufferManager(this, this._device);
-                    this._textureHelper = new WebGPUTextureManager(this, this._device, this._bufferManager, this._deviceEnabledExtensions);
-                    this._cacheSampler = new WebGPUCacheSampler(this._device);
-                    this._cacheBindGroups = new WebGPUCacheBindGroups(this._device, this._cacheSampler, this);
-                    this._cacheTextureViews = new WebGPUCacheTextureView();
-                    this._timestampQuery = new WebGPUTimestampQuery(this, this._device, this._bufferManager, this._gpuTimingScope !== "frame");
-                    this._occlusionQuery = (this._device as any).createQuerySet ? new WebGPUOcclusionQuery(this, this._device, this._bufferManager) : (undefined as any);
-                    this._bundleList = new WebGPUBundleList(this._device);
-                    this._snapshotRendering = new WebGPUSnapshotRendering(this, this._snapshotRenderingMode, this._bundleList);
-
-                    this._ubInvertY = this._bufferManager.createBuffer(
-                        new Float32Array([-1, 0]),
-                        WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst,
-                        "UBInvertY"
-                    );
-                    this._ubDontInvertY = this._bufferManager.createBuffer(
-                        new Float32Array([1, 0]),
-                        WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst,
-                        "UBDontInvertY"
-                    );
-
-                    const frameCounter = this._internalFrameCounter++;
-
-                    this._uploadEncoderDescriptor.label = `[${this.frameId}|${frameCounter}] - UploadEncoder`;
-                    this._renderEncoderDescriptor.label = `[${this.frameId}|${frameCounter}] - RenderEncoder`;
-
-                    this._uploadEncoder = this._device.createCommandEncoder(this._uploadEncoderDescriptor);
-                    this._renderEncoder = this._device.createCommandEncoder(this._renderEncoderDescriptor);
-
-                    this._emptyVertexBuffer = new VertexBuffer(this, [0], "", {
-                        stride: 1,
-                        offset: 0,
-                        size: 1,
-                        label: "EmptyVertexBuffer",
+                            }
+                            this._currentRenderPass = null;
+                        } catch (err) {
+                            this._settleContextLostRecovery(recovery, err);
+                            throw err;
+                        }
                     });
+                } catch (err) {
+                    this._settleContextLostRecovery(recovery, err);
+                }
+            });
 
-                    this._dummyIndexBuffer = this._bufferManager.createBuffer(
-                        new Uint16Array([0, 0, 0, 0]),
-                        WebGPUConstants.BufferUsage.Storage | WebGPUConstants.BufferUsage.CopyDst,
-                        "DummyIndices"
-                    );
+            // Yield one microtask so an already-resolved `device.lost` promise runs before subsystem allocation,
+            // then check `isCurrentInitActive()` synchronously right before mutating engine state.
+            await Promise.resolve();
+            if (!isCurrentInitActive()) {
+                await finishInactiveAsync();
+                return;
+            }
 
-                    this._cacheRenderPipeline = new WebGPUCacheRenderPipelineTree(this._device, this._emptyVertexBuffer);
+            this._initializeLimits();
 
-                    this._depthCullingState = new WebGPUDepthCullingState(this._cacheRenderPipeline);
-                    this._stencilStateComposer = new WebGPUStencilStateComposer(this._cacheRenderPipeline);
-                    this._stencilStateComposer.stencilGlobal = this._stencilState;
+            this._bufferManager = new WebGPUBufferManager(this, acquiredDevice);
+            this._textureHelper = new WebGPUTextureManager(this, acquiredDevice, this._bufferManager, this._deviceEnabledExtensions);
+            this._cacheSampler = new WebGPUCacheSampler(acquiredDevice);
+            this._cacheBindGroups = new WebGPUCacheBindGroups(acquiredDevice, this._cacheSampler, this);
+            this._cacheTextureViews = new WebGPUCacheTextureView();
+            this._timestampQuery = new WebGPUTimestampQuery(this, acquiredDevice, this._bufferManager, this._gpuTimingScope !== "frame");
+            this._occlusionQuery = (acquiredDevice as any).createQuerySet ? new WebGPUOcclusionQuery(this, acquiredDevice, this._bufferManager) : (undefined as any);
+            this._bundleList = new WebGPUBundleList(acquiredDevice);
+            this._snapshotRendering = new WebGPUSnapshotRendering(this, this._snapshotRenderingMode, this._bundleList);
 
-                    this._depthCullingState.depthTest = true;
-                    this._depthCullingState.depthFunc = Constants.LEQUAL;
-                    this._depthCullingState.depthMask = true;
+            this._ubInvertY = this._bufferManager.createBuffer(new Float32Array([-1, 0]), WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst, "UBInvertY");
+            this._ubDontInvertY = this._bufferManager.createBuffer(
+                new Float32Array([1, 0]),
+                WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst,
+                "UBDontInvertY"
+            );
 
-                    this._textureHelper.setCommandEncoder(this._uploadEncoder);
+            const frameCounter = this._internalFrameCounter++;
 
-                    this._clearQuad = new WebGPUClearQuad(this._device, this, this._emptyVertexBuffer);
-                    await this._clearQuad.whenReadyAsync();
-                    this._defaultDrawContext = this.createDrawContext()!;
-                    this._currentDrawContext = this._defaultDrawContext;
-                    this._defaultMaterialContext = this.createMaterialContext()!;
-                    this._currentMaterialContext = this._defaultMaterialContext;
+            this._uploadEncoderDescriptor.label = `[${this.frameId}|${frameCounter}] - UploadEncoder`;
+            this._renderEncoderDescriptor.label = `[${this.frameId}|${frameCounter}] - RenderEncoder`;
 
-                    this._initializeContextAndSwapChain();
-                    this._initializeMainAttachments();
-                    this.resize();
-                })
-                // eslint-disable-next-line github/no-then
-                .catch((e: any) => {
-                    Logger.Error("A fatal error occurred during WebGPU creation/initialization.");
-                    throw e;
-                })
-        );
+            this._uploadEncoder = acquiredDevice.createCommandEncoder(this._uploadEncoderDescriptor);
+            this._renderEncoder = acquiredDevice.createCommandEncoder(this._renderEncoderDescriptor);
+
+            this._emptyVertexBuffer = new VertexBuffer(this, [0], "", {
+                stride: 1,
+                offset: 0,
+                size: 1,
+                label: "EmptyVertexBuffer",
+            });
+
+            this._dummyIndexBuffer = this._bufferManager.createBuffer(
+                new Uint16Array([0, 0, 0, 0]),
+                WebGPUConstants.BufferUsage.Storage | WebGPUConstants.BufferUsage.CopyDst,
+                "DummyIndices"
+            );
+
+            this._cacheRenderPipeline = new WebGPUCacheRenderPipelineTree(acquiredDevice, this._emptyVertexBuffer);
+
+            this._depthCullingState = new WebGPUDepthCullingState(this._cacheRenderPipeline);
+            this._stencilStateComposer = new WebGPUStencilStateComposer(this._cacheRenderPipeline);
+            this._stencilStateComposer.stencilGlobal = this._stencilState;
+
+            this._depthCullingState.depthTest = true;
+            this._depthCullingState.depthFunc = Constants.LEQUAL;
+            this._depthCullingState.depthMask = true;
+
+            this._textureHelper.setCommandEncoder(this._uploadEncoder);
+
+            // Invalidate any clear-quad effect cached for an abandoned/previous device so the replacement device compiles its own.
+            this._clearQuad?.dispose();
+            this._clearQuad = new WebGPUClearQuad(acquiredDevice, this, this._emptyVertexBuffer);
+            await awaitCancellableAsync(this._clearQuad.whenReadyAsync());
+            if (!isCurrentInitActive()) {
+                await finishInactiveAsync();
+                return;
+            }
+            this._defaultDrawContext = this.createDrawContext()!;
+            this._currentDrawContext = this._defaultDrawContext;
+            this._defaultMaterialContext = this.createMaterialContext()!;
+            this._currentMaterialContext = this._defaultMaterialContext;
+
+            this._initializeContextAndSwapChain();
+            this._initializeMainAttachments();
+            this.resize();
+
+            const hasUnpremultipliedBug = await awaitCancellableAsync(this._detectUnpremultipliedImageBitmapBugAsync(acquiredDevice, isCurrentInitActive));
+            if (!isCurrentInitActive()) {
+                await finishInactiveAsync();
+                return;
+            }
+            this._hasUnpremultipliedImageBitmapBug = hasUnpremultipliedBug;
+        } catch (e: any) {
+            if (this._isDisposed) {
+                return;
+            }
+            if (e === WebGPUEngine._InitSuperseded || this._initGeneration !== initGen) {
+                throw WebGPUEngine._InitSuperseded;
+            }
+            if (e === WebGPUEngine._RecoveryAttemptLost) {
+                throw e;
+            }
+            // Yield one microtask when a device was already acquired so an already-resolved `device.lost`
+            // handler can run before deciding whether the rejection was caused by device loss vs a genuine error.
+            if (acquiredDevice && !isAcquiredDeviceLost && !attemptForThisInit.lost) {
+                await Promise.resolve();
+            }
+            if (this._isDisposed) {
+                return;
+            }
+            if (this._initGeneration !== initGen) {
+                throw WebGPUEngine._InitSuperseded;
+            }
+            if (isAcquiredDeviceLost || attemptForThisInit.lost) {
+                await finishInactiveAsync();
+                return;
+            }
+            Logger.Error("A fatal error occurred during WebGPU creation/initialization.");
+            throw e;
+        } finally {
+            inBaseInit = false;
+        }
     }
 
     // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
@@ -1222,6 +1911,477 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         throw new Error("glslang is not available");
+    }
+
+    // 1x1 8-bit RGBA PNG containing pixel [200, 100, 50, 0] (non-zero RGB with alpha = 0).
+    private static readonly _UnpremultipliedAlphaProbePng = /*#__PURE__*/ new Uint8Array([
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 56, 145,
+        98, 196, 0, 0, 4, 181, 1, 95, 160, 141, 128, 208, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]);
+
+    /**
+     * Probes whether the browser's `createImageBitmap` + `copyExternalImageToTexture` path
+     * destroys RGB values when alpha is 0 (observed on WebKit/Safari WebGPU, breaking packed ORM textures).
+     * Bound strictly to the acquired device and initialization generation so device loss or disposal
+     * during the async wait never mutates a newer or disposed engine.
+     * @param device The GPUDevice acquired for this initialization pass
+     * @param isActive Returns true while this initialization pass is still active and undisposed
+     * @returns True when unpremultiplied alpha-zero RGB is lost and WebGL unpack fallback is needed
+     */
+    private async _detectUnpremultipliedImageBitmapBugAsync(device: GPUDevice, isActive: () => boolean): Promise<boolean> {
+        if (typeof HTMLImageElement === "undefined" || typeof createImageBitmap === "undefined" || typeof Blob === "undefined") {
+            return false;
+        }
+        let bitmap: ImageBitmap | null = null;
+        let tex: GPUTexture | null = null;
+        let buf: GPUBuffer | null = null;
+        try {
+            const blob = new Blob([WebGPUEngine._UnpremultipliedAlphaProbePng], { type: "image/png" });
+            bitmap = await this.createImageBitmap(blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+            if (!isActive()) {
+                return false;
+            }
+            tex = device.createTexture({
+                label: "BabylonWebGPU_UnpremultipliedAlphaProbe",
+                size: [1, 1, 1],
+                format: WebGPUConstants.TextureFormat.RGBA8Unorm,
+                usage: WebGPUConstants.TextureUsage.CopyDst | WebGPUConstants.TextureUsage.CopySrc | WebGPUConstants.TextureUsage.RenderAttachment,
+            });
+            device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: tex, premultipliedAlpha: false }, [1, 1]);
+            buf = device.createBuffer({
+                label: "BabylonWebGPU_UnpremultipliedAlphaProbeReadback",
+                size: 256,
+                usage: WebGPUConstants.BufferUsage.CopyDst | WebGPUConstants.BufferUsage.MapRead,
+            });
+            const encoder = device.createCommandEncoder({ label: "BabylonWebGPU_UnpremultipliedAlphaProbe" });
+            encoder.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: 256 }, [1, 1]);
+            device.queue.submit([encoder.finish()]);
+            await buf.mapAsync(WebGPUConstants.MapMode.Read);
+            if (!isActive()) {
+                return false;
+            }
+            const data = new Uint8Array(buf.getMappedRange());
+            const r = data[0];
+            buf.unmap();
+            // Expected R = 200; affected browsers premultiply by A = 0 and return 0.
+            return r < 100;
+        } catch {
+            return false;
+        } finally {
+            tex?.destroy();
+            buf?.destroy();
+            bitmap?.close?.();
+        }
+    }
+
+    private static _IsOpaqueImageMimeType(mimeType: string): boolean {
+        const lower = mimeType.toLowerCase();
+        return lower === "image/jpeg" || lower === "image/jpg" || lower === "image/bmp";
+    }
+
+    /**
+     * Checks whether an encoded image Blob may contain pixels with alpha === 0.
+     * Skips JPEG, BMP, and PNG images without an alpha channel or `tRNS` chunk so opaque
+     * textures stay on the direct `createImageBitmap` path (avoiding `blob:` image URLs and WebGL unpack).
+     * @param blob Encoded image blob
+     * @returns True if the image may contain transparent pixels
+     */
+    private static async _BlobMayHaveZeroAlphaAsync(blob: Blob): Promise<boolean> {
+        if (blob.type && WebGPUEngine._IsOpaqueImageMimeType(blob.type)) {
+            return false;
+        }
+        try {
+            const totalSize = blob.size;
+            if (totalSize < 2) {
+                return false;
+            }
+            // Read only a small fixed header slice rather than copying the entire encoded Blob.
+            const headerLen = Math.min(totalSize, 32);
+            const headerBuf = await blob.slice(0, headerLen).arrayBuffer();
+            const header = new Uint8Array(headerBuf);
+            if (header.length < 2) {
+                return false;
+            }
+            // JPEG (FF D8) and BMP (42 4D) are opaque formats.
+            if ((header[0] === 0xff && header[1] === 0xd8) || (header[0] === 0x42 && header[1] === 0x4d)) {
+                return false;
+            }
+            // PNG signature: 89 50 4E 47 0D 0A 1A 0A, IHDR at byte 12..15, colorType at byte 25.
+            if (
+                header.length >= 26 &&
+                header[0] === 0x89 &&
+                header[1] === 0x50 &&
+                header[2] === 0x4e &&
+                header[3] === 0x47 &&
+                header[4] === 0x0d &&
+                header[5] === 0x0a &&
+                header[6] === 0x1a &&
+                header[7] === 0x0a &&
+                header[12] === 0x49 &&
+                header[13] === 0x48 &&
+                header[14] === 0x44 &&
+                header[15] === 0x52
+            ) {
+                const colorType = header[25];
+                // Color types 4 (grayscale+alpha) and 6 (RGBA) carry an alpha channel.
+                if (colorType === 4 || colorType === 6) {
+                    return true;
+                }
+                // Color types 0, 2, 3 can only have transparency if a `tRNS` chunk precedes `IDAT`.
+                if (colorType === 0 || colorType === 2 || colorType === 3) {
+                    const ihdrLen = new DataView(headerBuf).getUint32(8, false);
+                    let offset = 8 + 12 + ihdrLen;
+                    if (offset <= 8 || offset > totalSize) {
+                        return true;
+                    }
+                    const maxChunks = 64;
+                    for (let chunks = 0; chunks < maxChunks && offset + 12 <= totalSize; chunks++) {
+                        // eslint-disable-next-line no-await-in-loop
+                        const chunkHeaderBuf = await blob.slice(offset, offset + 8).arrayBuffer();
+                        if (chunkHeaderBuf.byteLength < 8) {
+                            return true;
+                        }
+                        const chunkHeader = new Uint8Array(chunkHeaderBuf);
+                        const chunkLen = new DataView(chunkHeaderBuf).getUint32(0, false);
+                        const c0 = chunkHeader[4];
+                        const c1 = chunkHeader[5];
+                        const c2 = chunkHeader[6];
+                        const c3 = chunkHeader[7];
+                        // "tRNS"
+                        if (c0 === 0x74 && c1 === 0x52 && c2 === 0x4e && c3 === 0x53) {
+                            return true;
+                        }
+                        // "IDAT" or "IEND"
+                        if ((c0 === 0x49 && c1 === 0x44 && c2 === 0x41 && c3 === 0x54) || (c0 === 0x49 && c1 === 0x45 && c2 === 0x4e && c3 === 0x44)) {
+                            return false;
+                        }
+                        const nextOffset = offset + 12 + chunkLen;
+                        if (nextOffset <= offset || nextOffset > totalSize) {
+                            // Truncated or malformed chunk length: conservatively treat as possibly transparent.
+                            return true;
+                        }
+                        offset = nextOffset;
+                    }
+                    // Inconclusive scan (chunk limit reached or unexpected EOF before IDAT/IEND).
+                    return true;
+                }
+            }
+            return true;
+        } catch {
+            return true;
+        }
+    }
+
+    private static async _LoadBlobIntoHTMLImageElementAsync(blob: Blob): Promise<Nullable<{ img: HTMLImageElement; objectUrl: string }>> {
+        if (typeof HTMLImageElement === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+            return null;
+        }
+        let objectUrl = "";
+        try {
+            objectUrl = URL.createObjectURL(blob);
+            const img = await new Promise<Nullable<HTMLImageElement>>((resolve) => {
+                const element = new Image();
+                const cleanup = () => {
+                    element.onload = null;
+                    element.onerror = null;
+                };
+                element.onload = () => {
+                    cleanup();
+                    resolve(element);
+                };
+                element.onerror = () => {
+                    cleanup();
+                    resolve(null);
+                };
+                element.src = objectUrl;
+            });
+            if (!img) {
+                URL.revokeObjectURL(objectUrl);
+                return null;
+            }
+            return { img, objectUrl };
+        } catch {
+            if (objectUrl) {
+                URL.revokeObjectURL(objectUrl);
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Unpacks unpremultiplied RGBA8 pixels from an `HTMLImageElement` via a single engine-owned
+     * hidden WebGL context (`UNPACK_PREMULTIPLY_ALPHA_WEBGL = false`), which preserves RGB channels
+     * when `alpha === 0` on WebKit/Safari. Verifies GL error state after both `texImage2D` and
+     * `readPixels`, shrinks the scratch texture back to 1x1 immediately, and returns null on any
+     * failure so the caller can fall back to the original `createImageBitmap` path.
+     * @param image Loaded HTMLImageElement
+     * @returns Decoded RGBA8 pixels, or null if WebGL unpacking is unavailable or fails
+     */
+    private _unpackHTMLImageElementUnpremultiplied(image: HTMLImageElement): Nullable<IDecodedPixels> {
+        if (this._isDisposed || typeof document === "undefined") {
+            return null;
+        }
+        const width = image.naturalWidth || image.width;
+        const height = image.naturalHeight || image.height;
+        if (!width || !height) {
+            return null;
+        }
+
+        try {
+            if (this._webglUnpacker?.gl.isContextLost?.()) {
+                this._disposeWebGLUnpacker();
+            }
+        } catch {
+            this._disposeWebGLUnpacker();
+        }
+
+        let unpacker = this._webglUnpacker;
+        if (!unpacker) {
+            let canvas: Nullable<HTMLCanvasElement> = null;
+            let gl: Nullable<WebGL2RenderingContext | WebGLRenderingContext> = null;
+            let tex: Nullable<WebGLTexture> = null;
+            let fb: Nullable<WebGLFramebuffer> = null;
+            try {
+                canvas = document.createElement("canvas");
+                canvas.width = 1;
+                canvas.height = 1;
+                const ctxOpts: WebGLContextAttributes = {
+                    alpha: true,
+                    premultipliedAlpha: false,
+                    antialias: false,
+                    depth: false,
+                    stencil: false,
+                    preserveDrawingBuffer: false,
+                };
+                try {
+                    gl = canvas.getContext("webgl2", ctxOpts) as Nullable<WebGL2RenderingContext>;
+                } catch {
+                    gl = null;
+                }
+                if (!gl) {
+                    gl = canvas.getContext("webgl", ctxOpts) as Nullable<WebGLRenderingContext>;
+                }
+                if (!gl) {
+                    return null;
+                }
+                tex = gl.createTexture();
+                fb = gl.createFramebuffer();
+                if (!tex || !fb) {
+                    if (tex) {
+                        gl.deleteTexture(tex);
+                    }
+                    if (fb) {
+                        gl.deleteFramebuffer(fb);
+                    }
+                    gl.getExtension("WEBGL_lose_context")?.loseContext();
+                    return null;
+                }
+                const maxTextureSize = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+                gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.bindTexture(gl.TEXTURE_2D, null);
+                unpacker = { canvas, gl, tex, fb, maxTextureSize };
+                this._webglUnpacker = unpacker;
+            } catch {
+                try {
+                    if (gl) {
+                        if (fb) {
+                            gl.deleteFramebuffer(fb);
+                        }
+                        if (tex) {
+                            gl.deleteTexture(tex);
+                        }
+                        gl.getExtension("WEBGL_lose_context")?.loseContext();
+                    }
+                    if (canvas) {
+                        canvas.width = 0;
+                        canvas.height = 0;
+                    }
+                } catch {
+                    // Ignore cleanup errors after failed WebGL setup.
+                }
+                return null;
+            }
+        }
+
+        if (width > unpacker.maxTextureSize || height > unpacker.maxTextureSize) {
+            return null;
+        }
+
+        const { gl, tex, fb } = unpacker;
+        try {
+            // Drain any stale GL error state (bounded to guard against persistent CONTEXT_LOST_WEBGL).
+            if (typeof gl.getError === "function") {
+                let err = gl.getError();
+                for (let i = 0; i < 8 && err !== gl.NO_ERROR; i++) {
+                    err = gl.getError();
+                }
+                if (err !== gl.NO_ERROR) {
+                    return null;
+                }
+            }
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+            if (gl.UNPACK_COLORSPACE_CONVERSION_WEBGL !== undefined && gl.NONE !== undefined) {
+                gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+            }
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+            if (typeof gl.getError === "function" && gl.getError() !== gl.NO_ERROR) {
+                return null;
+            }
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+            if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+                return null;
+            }
+            const pixels = new Uint8Array(width * height * 4);
+            gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+            if (typeof gl.getError === "function" && gl.getError() !== gl.NO_ERROR) {
+                return null;
+            }
+            return { width, height, data: pixels };
+        } catch {
+            return null;
+        } finally {
+            try {
+                // Shrink the scratch texture back to 1x1 so no decoded texture VRAM is retained.
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.bindTexture(gl.TEXTURE_2D, null);
+            } catch {
+                // Ignore cleanup errors if the WebGL context was lost.
+            }
+        }
+    }
+
+    private _disposeWebGLUnpacker(): void {
+        const unpacker = this._webglUnpacker;
+        if (!unpacker) {
+            return;
+        }
+        this._webglUnpacker = null;
+        try {
+            const { gl, tex, fb, canvas } = unpacker;
+            gl.deleteFramebuffer(fb);
+            gl.deleteTexture(tex);
+            gl.getExtension("WEBGL_lose_context")?.loseContext();
+            canvas.width = 0;
+            canvas.height = 0;
+        } catch {
+            // Ignore cleanup errors during engine disposal.
+        }
+    }
+
+    /** @internal */
+    protected override _loadTextureImage(
+        input: string | ArrayBuffer | ArrayBufferView | Blob,
+        onLoad: (img: HTMLImageElement | ImageBitmap) => void,
+        onError: (message?: string, exception?: any) => void,
+        offlineProvider: Nullable<IOfflineProvider>,
+        mimeType: string = "",
+        imageBitmapOptions?: ImageBitmapOptions,
+        format?: Nullable<number>,
+        type?: Nullable<number>
+    ): void {
+        const isSupportedFormat = format === undefined || format === null || format === -1 || format === Constants.TEXTUREFORMAT_RGBA;
+        const isSupportedType =
+            type === undefined ||
+            type === null ||
+            type === -1 ||
+            type === Constants.TEXTURETYPE_UNSIGNED_BYTE ||
+            type === Constants.TEXTURETYPE_HALF_FLOAT ||
+            type === Constants.TEXTURETYPE_FLOAT;
+        if (
+            !this._hasUnpremultipliedImageBitmapBug ||
+            // A WebGPU-only host can provide an Image shim without supporting the WebGL unpack path.
+            (typeof WebGLRenderingContext === "undefined" && typeof WebGL2RenderingContext === "undefined") ||
+            typeof HTMLImageElement === "undefined" ||
+            typeof Blob === "undefined" ||
+            !isSupportedFormat ||
+            !isSupportedType ||
+            (mimeType && WebGPUEngine._IsOpaqueImageMimeType(mimeType)) ||
+            (imageBitmapOptions &&
+                (imageBitmapOptions.premultiplyAlpha === "premultiply" ||
+                    imageBitmapOptions.imageOrientation === "flipY" ||
+                    imageBitmapOptions.resizeWidth !== undefined ||
+                    imageBitmapOptions.resizeHeight !== undefined))
+        ) {
+            super._loadTextureImage(input, onLoad, onError, offlineProvider, mimeType, imageBitmapOptions, format, type);
+            return;
+        }
+
+        const bitmapOpts: ImageBitmapOptions = { premultiplyAlpha: "none", colorSpaceConversion: "none", ...imageBitmapOptions };
+        const fallbackToBitmap = (blob: Blob) => {
+            this.createImageBitmap(blob, bitmapOpts)
+                // eslint-disable-next-line github/no-then
+                .then(onLoad)
+                // eslint-disable-next-line github/no-then
+                .catch((reason) => {
+                    onError("Error while trying to load image: " + String(input), reason);
+                });
+        };
+
+        const decodeBlobAsync = async (blob: Blob) => {
+            let pixels: Nullable<IDecodedPixels> = null;
+            try {
+                if (await WebGPUEngine._BlobMayHaveZeroAlphaAsync(blob)) {
+                    const loaded = await WebGPUEngine._LoadBlobIntoHTMLImageElementAsync(blob);
+                    if (loaded) {
+                        try {
+                            if (!this._isDisposed) {
+                                pixels = this._unpackHTMLImageElementUnpremultiplied(loaded.img);
+                            }
+                        } finally {
+                            URL.revokeObjectURL(loaded.objectUrl);
+                        }
+                    }
+                }
+            } catch {
+                pixels = null;
+            }
+            if (pixels) {
+                onLoad(pixels as unknown as ImageBitmap);
+                return;
+            }
+            // Fall back to the original createImageBitmap path when the image is opaque, CSP disallows
+            // blob: URLs, WebGL context setup/unpack fails, the image exceeds MAX_TEXTURE_SIZE, or a GL error occurs.
+            fallbackToBitmap(blob);
+        };
+
+        if (input instanceof Blob) {
+            void decodeBlobAsync(input);
+            return;
+        }
+
+        if (input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
+            const source = input instanceof ArrayBuffer ? input : GetBlobBufferSource(input);
+            void decodeBlobAsync(new Blob([source], { type: mimeType }));
+            return;
+        }
+
+        const resolvedUrl = AbstractEngine._FileToolsPrepareImageUrl(input);
+        AbstractEngine._FileToolsLoadFile(
+            resolvedUrl,
+            (data) => {
+                void decodeBlobAsync(new Blob([data], { type: mimeType }));
+            },
+            undefined,
+            offlineProvider || undefined,
+            true,
+            (_request, exception) => {
+                onError(
+                    `Error while trying to load image: ${resolvedUrl.indexOf("http") === 0 || resolvedUrl.length <= 128 ? resolvedUrl : resolvedUrl.slice(0, 128) + "..."}`,
+                    exception
+                );
+            }
+        );
     }
 
     private _initializeLimits(): void {
@@ -1607,6 +2767,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
         this._uniformBuffers = uboList;
 
+        if (this._depthCullingState.depthFunc === null) {
+            this._depthCullingState.depthFunc = Constants.LEQUAL;
+        }
+
         super._restoreEngineAfterContextLost(initEngine);
     }
 
@@ -1808,6 +2972,14 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._flushRenderPassCommands();
             this._getCurrentRenderPass().setViewport(x, y, w, h, 0, 1);
         }
+    }
+
+    /**
+     * @internal
+     * The position builtin starts at the top of the framebuffer: the viewport is flipped vertically on the canvas (see _applyViewport)
+     */
+    protected override _getViewportFragmentY(y: number, height: number): number {
+        return this._currentRenderTarget ? y : this.getRenderHeight(true) - y - height;
     }
 
     /**
@@ -2161,6 +3333,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     private _lazyClearColorViewDescriptor: Nullable<GPUTextureViewDescriptor> = null;
     private _lazyClearDepthViewDescriptor: Nullable<GPUTextureViewDescriptor> = null;
     private _lazyClearColorDepthSlice: number | undefined = undefined;
+    private _lazyClearBoundFaceIndex = 0;
+    private _lazyClearBoundLayer = 0;
     // The flags of the target of the recorded clear that its render pass is started with (its load and store operations, its resolve):
     // a hook may change them before the clear is issued
     private _lazyClearDepthReadOnly = false;
@@ -2193,6 +3367,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._lazyClearColorViewDescriptor = wrapper.colorAttachmentViewDescriptor;
         this._lazyClearDepthViewDescriptor = wrapper.depthAttachmentViewDescriptor;
         this._lazyClearColorDepthSlice = wrapper.colorAttachmentDepthSlice;
+        this._lazyClearBoundFaceIndex = wrapper.boundFaceIndex ?? 0;
+        this._lazyClearBoundLayer = wrapper.boundLayer ?? 0;
         const renderTarget = this._currentRenderTarget;
         if (renderTarget) {
             this._lazyClearDepthReadOnly = renderTarget.depthReadOnly;
@@ -2329,9 +3505,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 const colorViewDescriptor = wrapper.colorAttachmentViewDescriptor;
                 const depthViewDescriptor = wrapper.depthAttachmentViewDescriptor;
                 const colorDepthSlice = wrapper.colorAttachmentDepthSlice;
+                const boundFaceIndex = wrapper.boundFaceIndex;
+                const boundLayer = wrapper.boundLayer;
                 wrapper.colorAttachmentViewDescriptor = this._lazyClearColorViewDescriptor;
                 wrapper.depthAttachmentViewDescriptor = this._lazyClearDepthViewDescriptor;
                 wrapper.colorAttachmentDepthSlice = this._lazyClearColorDepthSlice;
+                wrapper.boundFaceIndex = this._lazyClearBoundFaceIndex;
+                wrapper.boundLayer = this._lazyClearBoundLayer;
 
                 this._startLazyClearRenderTargetRenderPass(target, color, depth, stencil);
                 this._endCurrentRenderPass();
@@ -2339,6 +3519,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 wrapper.colorAttachmentViewDescriptor = colorViewDescriptor;
                 wrapper.depthAttachmentViewDescriptor = depthViewDescriptor;
                 wrapper.colorAttachmentDepthSlice = colorDepthSlice;
+                wrapper.boundFaceIndex = boundFaceIndex;
+                wrapper.boundLayer = boundLayer;
             } else {
                 this._startMainRenderPass(true, color, depth, stencil);
                 this._endCurrentRenderPass();
@@ -2401,7 +3583,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._currentRenderPass.setScissorRect(0, 0, this._renderPassWidth, this._renderPassHeight);
             this._renderPassScissorClipped = false;
         }
-        return super._endCurrentRenderPass();
+        try {
+            return super._endCurrentRenderPass();
+        } finally {
+            this._clearActiveMRTMSAAAttachments();
+        }
     }
 
     /** @internal */
@@ -2494,9 +3680,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (!this.compatibilityMode) {
             this._bundleList.addBundle(bundle!);
+            if (clearColor && this._activeMRTMSAAAttachmentCount > 0 && !this._snapshotRendering?.play) {
+                this._markActiveMRTMSAASlotsWritten(true);
+            }
             this._applyStencilRef(this._bundleList);
             this._reportDrawCall();
         } else {
+            if (clearColor && this._activeMRTMSAAAttachmentCount > 0) {
+                this._markActiveMRTMSAASlotsWritten(false);
+            }
             this._applyStencilRef(null);
         }
     }
@@ -3183,6 +4375,19 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         if (this._currentEffect._onBindObservable) {
             this._currentEffect._onBindObservable.notifyObservers(this._currentEffect);
         }
+    }
+
+    /**
+     * Creates an Effect bound to this engine without consulting or inserting into `_compiledEffects`.
+     * Used by internal engine helpers (such as `WebGPUClearQuad`) whose Effect lifecycle is owned independently
+     * of the shared effect cache.
+     * @param baseName Name of the effect
+     * @param options Effect creation options
+     * @returns the new uncached Effect
+     * @internal
+     */
+    public _createUncachedEffect(baseName: any, options: IEffectCreationOptions): Effect {
+        return new Effect(baseName, options, this);
     }
 
     /**
@@ -4314,15 +5519,432 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     //                              Render Pass
     //------------------------------------------------------------------------------
 
+    private _getViewWithBaseArrayLayer(gpuTexture: GPUTexture, baseDescriptor: GPUTextureViewDescriptor, baseArrayLayer: number): GPUTextureView {
+        if ((baseDescriptor.baseArrayLayer ?? 0) === baseArrayLayer) {
+            return this._cacheTextureViews.getView(gpuTexture, baseDescriptor);
+        }
+
+        TempTextureViewDescriptor.label = baseDescriptor.label;
+        TempTextureViewDescriptor.format = baseDescriptor.format;
+        TempTextureViewDescriptor.dimension = baseDescriptor.dimension;
+        TempTextureViewDescriptor.aspect = baseDescriptor.aspect;
+        TempTextureViewDescriptor.baseMipLevel = baseDescriptor.baseMipLevel;
+        TempTextureViewDescriptor.mipLevelCount = baseDescriptor.mipLevelCount;
+        TempTextureViewDescriptor.baseArrayLayer = baseArrayLayer;
+        TempTextureViewDescriptor.arrayLayerCount = baseDescriptor.arrayLayerCount;
+        TempTextureViewDescriptor.usage = baseDescriptor.usage;
+        TempTextureViewDescriptor.swizzle = baseDescriptor.swizzle;
+        return this._cacheTextureViews.getView(gpuTexture, TempTextureViewDescriptor);
+    }
+
+    private _getColorMSAAIndex(texture: RenderTargetWrapper, faceIndex: number, layer: number): number {
+        return texture.is3D ? layer : texture.isCube ? layer * 6 + faceIndex : layer;
+    }
+
+    private _isColorSubresourceValid(texture: RenderTargetWrapper, gpuTexture: GPUTexture, msaaIndex: number, lodLevel: number): boolean {
+        if (msaaIndex < 0 || lodLevel < 0) {
+            return false;
+        }
+        if (typeof gpuTexture.mipLevelCount === "number" && lodLevel >= gpuTexture.mipLevelCount) {
+            return false;
+        }
+        if (typeof gpuTexture.depthOrArrayLayers === "number") {
+            const layerLimit = texture.is3D ? Math.max(1, gpuTexture.depthOrArrayLayers >> lodLevel) : gpuTexture.depthOrArrayLayers;
+            if (msaaIndex >= layerLimit) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private _doesExistingMSAATextureMatch(msaaTexture: GPUTexture, expectedSampleCount: number, destinationGpuTexture: GPUTexture, checkFormat: boolean, lodLevel = 0): boolean {
+        const normalizedExpectedSampleCount = WebGPUTextureHelper.GetSample(expectedSampleCount);
+        if (normalizedExpectedSampleCount <= 1 || (typeof msaaTexture.sampleCount === "number" && msaaTexture.sampleCount !== normalizedExpectedSampleCount)) {
+            return false;
+        }
+        if (checkFormat && msaaTexture.format && destinationGpuTexture.format && msaaTexture.format !== destinationGpuTexture.format) {
+            return false;
+        }
+        if (typeof msaaTexture.width === "number" && typeof destinationGpuTexture.width === "number") {
+            const expectedWidth = Math.max(1, destinationGpuTexture.width >> lodLevel);
+            if (msaaTexture.width !== expectedWidth) {
+                return false;
+            }
+        }
+        if (typeof msaaTexture.height === "number" && typeof destinationGpuTexture.height === "number") {
+            const expectedHeight = Math.max(1, destinationGpuTexture.height >> lodLevel);
+            if (msaaTexture.height !== expectedHeight) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private _doesMSAASlotMatchRenderedDestination(gpuWrapper: Nullable<WebGPUHardwareTexture>, index: number, destinationGpuTexture: GPUTexture): boolean {
+        if (typeof gpuWrapper?._getMSAARenderedDestination !== "function") {
+            return true;
+        }
+        return gpuWrapper._getMSAARenderedDestination(index) === destinationGpuTexture;
+    }
+
+    private _clearActiveMRTMSAAAttachments(): void {
+        const list = this._activeMRTMSAAAttachments;
+        const count = this._activeMRTMSAAAttachmentCount ?? 0;
+        if (list) {
+            for (let i = 0; i < count; i++) {
+                const entry = list[i];
+                entry.gpuWrapper = null;
+                entry.gpuTexture = null;
+                entry.msaaIndex = 0;
+            }
+        }
+        this._activeMRTMSAAAttachmentCount = 0;
+        this._activeMRTMSAAEnabledMask = 0;
+        this._activeMRTMSAAWrittenMask = 0;
+    }
+
+    /** @internal */
+    public _setActiveMRTMSAAEnabledMask(attachments: number[]): void {
+        if (!this._currentRenderPass || !(this._activeMRTMSAAAttachmentCount > 0)) {
+            return;
+        }
+        const count = Math.min(attachments.length, this._activeMRTMSAAAttachmentCount);
+        let mask = 0;
+        for (let i = 0; i < count; i++) {
+            if (attachments[i] !== 0) {
+                mask |= 1 << i;
+            }
+        }
+        this._activeMRTMSAAEnabledMask = mask;
+    }
+
+    /** @internal */
+    public _stampActiveMRTMSAAWrittenMask(mask: number): void {
+        if (!mask || !this._currentRenderPass || !this._activeMRTMSAAAttachments) {
+            return;
+        }
+        const count = this._activeMRTMSAAAttachmentCount ?? 0;
+        const writtenMask = this._activeMRTMSAAWrittenMask ?? 0;
+        const newlyWritten = mask & ~writtenMask;
+        if (newlyWritten === 0) {
+            return;
+        }
+        this._activeMRTMSAAWrittenMask = writtenMask | newlyWritten;
+        for (let i = 0; i < count; i++) {
+            if ((newlyWritten & (1 << i)) === 0) {
+                continue;
+            }
+            const entry = this._activeMRTMSAAAttachments[i];
+            if (entry.gpuWrapper && entry.gpuTexture) {
+                entry.gpuWrapper._setMSAARenderedDestination?.(entry.gpuTexture, entry.msaaIndex);
+            }
+        }
+    }
+
+    private _markActiveMRTMSAASlotsWritten(recordIntoBundleList: boolean): void {
+        const enabledMask = this._activeMRTMSAAEnabledMask;
+        if (!enabledMask) {
+            return;
+        }
+        if (recordIntoBundleList && this._snapshotRendering?.record && this._bundleList) {
+            this._bundleList.mrtWrittenAttachmentMask |= enabledMask;
+        }
+        const newlyWritten = enabledMask & ~this._activeMRTMSAAWrittenMask;
+        if (newlyWritten !== 0) {
+            this._stampActiveMRTMSAAWrittenMask(newlyWritten);
+        }
+    }
+
+    private _clearStaleColorRenderHistory(rtWrapper: WebGPURenderTargetWrapper): void {
+        this._clearUnresolvedColorSubresources(rtWrapper);
+        rtWrapper._lastRenderedColorFaceIndex = 0;
+        rtWrapper._lastRenderedColorLodLevel = 0;
+        rtWrapper._lastRenderedColorLayer = 0;
+        rtWrapper._lastRenderedColorTexture = null;
+        rtWrapper._lastRenderedColorGpuTexture = null;
+        rtWrapper._lastRenderedColorMsaaTexture = null;
+    }
+
+    private _clearStaleDepthRenderHistory(rtWrapper: WebGPURenderTargetWrapper): void {
+        this._clearUnresolvedDepthLayers(rtWrapper);
+        rtWrapper._lastRenderedDepthLayer = 0;
+        rtWrapper._lastRenderedDepthTexture = null;
+        rtWrapper._lastRenderedDepthGpuTexture = null;
+        rtWrapper._lastRenderedDepthMsaaTexture = null;
+    }
+
+    private _hasValidColorRenderHistory(
+        rtWrapper: WebGPURenderTargetWrapper,
+        colorTexture: Nullable<InternalTexture>,
+        colorWrapper: WebGPUHardwareTexture,
+        colorGpuTexture: GPUTexture
+    ): boolean {
+        const hasMSAATexture = typeof colorWrapper._hasMSAATexture === "function";
+        const pendingColors = rtWrapper._unresolvedColorSubresources;
+        const pendingColorCount = rtWrapper._unresolvedColorSubresourceCount ?? 0;
+        if (pendingColors && pendingColorCount > 0) {
+            for (let i = 0; i < pendingColorCount; i++) {
+                const entry = pendingColors[i];
+                if (entry.texture !== colorTexture || entry.gpuTexture !== colorGpuTexture) {
+                    continue;
+                }
+                const msaaIndex = this._getColorMSAAIndex(rtWrapper, entry.faceIndex, entry.layer);
+                if (hasMSAATexture && entry.msaaTexture && !colorWrapper._hasMSAATexture(entry.msaaTexture, msaaIndex)) {
+                    continue;
+                }
+                if (this._doesMSAASlotMatchRenderedDestination(colorWrapper, msaaIndex, colorGpuTexture)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!rtWrapper._lastRenderedColorTexture) {
+            return true;
+        }
+        if (rtWrapper._lastRenderedColorTexture !== colorTexture || rtWrapper._lastRenderedColorGpuTexture !== colorGpuTexture) {
+            return false;
+        }
+        const lastMsaaIndex = this._getColorMSAAIndex(rtWrapper, rtWrapper._lastRenderedColorFaceIndex, rtWrapper._lastRenderedColorLayer);
+        if (hasMSAATexture && (!rtWrapper._lastRenderedColorMsaaTexture || !colorWrapper._hasMSAATexture(rtWrapper._lastRenderedColorMsaaTexture, lastMsaaIndex))) {
+            return false;
+        }
+        return this._doesMSAASlotMatchRenderedDestination(colorWrapper, lastMsaaIndex, colorGpuTexture);
+    }
+
+    private _hasValidDepthRenderHistory(
+        rtWrapper: WebGPURenderTargetWrapper,
+        depthTexture: Nullable<InternalTexture>,
+        depthWrapper: WebGPUHardwareTexture,
+        depthGpuTexture: GPUTexture
+    ): boolean {
+        const hasMSAATexture = typeof depthWrapper._hasMSAATexture === "function";
+        const pendingDepthLayers = rtWrapper._unresolvedDepthLayers;
+        const pendingDepthCount = rtWrapper._unresolvedDepthLayerCount ?? 0;
+        if (pendingDepthLayers && pendingDepthCount > 0) {
+            for (let i = 0; i < pendingDepthCount; i++) {
+                const entry = pendingDepthLayers[i];
+                if (entry.texture !== depthTexture || entry.gpuTexture !== depthGpuTexture) {
+                    continue;
+                }
+                const depthLayer = depthTexture?.isCube
+                    ? this._getDepthAttachmentBaseArrayLayer(depthTexture, entry.layer % 6, Math.floor(entry.layer / 6))
+                    : this._getDepthAttachmentBaseArrayLayer(depthTexture, 0, entry.layer);
+                if (hasMSAATexture && entry.msaaTexture && !depthWrapper._hasMSAATexture(entry.msaaTexture, depthLayer)) {
+                    continue;
+                }
+                if (this._doesMSAASlotMatchRenderedDestination(depthWrapper, depthLayer, depthGpuTexture)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!rtWrapper._lastRenderedDepthTexture) {
+            return true;
+        }
+        if (rtWrapper._lastRenderedDepthTexture !== depthTexture || rtWrapper._lastRenderedDepthGpuTexture !== depthGpuTexture) {
+            return false;
+        }
+        const lastDepthLayer = depthTexture?.isCube
+            ? this._getDepthAttachmentBaseArrayLayer(depthTexture, rtWrapper._lastRenderedDepthLayer % 6, Math.floor(rtWrapper._lastRenderedDepthLayer / 6))
+            : this._getDepthAttachmentBaseArrayLayer(depthTexture, 0, rtWrapper._lastRenderedDepthLayer);
+        if (hasMSAATexture && (!rtWrapper._lastRenderedDepthMsaaTexture || !depthWrapper._hasMSAATexture(rtWrapper._lastRenderedDepthMsaaTexture, lastDepthLayer))) {
+            return false;
+        }
+        return this._doesMSAASlotMatchRenderedDestination(depthWrapper, lastDepthLayer, depthGpuTexture);
+    }
+
+    private _getDepthAttachmentBaseArrayLayer(depthStencilTexture: Nullable<InternalTexture>, faceIndex: number, layer: number): number {
+        if (!depthStencilTexture || depthStencilTexture.is3D) {
+            return 0;
+        }
+        if (depthStencilTexture.isCube) {
+            return depthStencilTexture.is2DArray ? layer * 6 + faceIndex : faceIndex;
+        }
+        const gpuDepthTexture = (depthStencilTexture._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource;
+        if (gpuDepthTexture && typeof gpuDepthTexture.depthOrArrayLayers === "number") {
+            return gpuDepthTexture.depthOrArrayLayers > 1 ? layer : 0;
+        }
+        if (depthStencilTexture.is2DArray) {
+            return depthStencilTexture.depth === 1 ? 0 : layer;
+        }
+        return 0;
+    }
+
+    private _clearUnresolvedColorSubresources(rtWrapper: WebGPURenderTargetWrapper): void {
+        const list = rtWrapper._unresolvedColorSubresources;
+        const count = rtWrapper._unresolvedColorSubresourceCount ?? 0;
+        if (list) {
+            for (let i = 0; i < count; i++) {
+                const entry = list[i];
+                entry.texture = null;
+                entry.gpuTexture = null;
+                entry.msaaTexture = null;
+            }
+        }
+        rtWrapper._unresolvedColorSubresourceCount = 0;
+    }
+
+    private _clearUnresolvedDepthLayers(rtWrapper: WebGPURenderTargetWrapper): void {
+        const list = rtWrapper._unresolvedDepthLayers;
+        const count = rtWrapper._unresolvedDepthLayerCount ?? 0;
+        if (list) {
+            for (let i = 0; i < count; i++) {
+                const entry = list[i];
+                entry.texture = null;
+                entry.gpuTexture = null;
+                entry.msaaTexture = null;
+            }
+        }
+        rtWrapper._unresolvedDepthLayerCount = 0;
+    }
+
+    private _recordUnresolvedColorSubresource(
+        rtWrapper: WebGPURenderTargetWrapper,
+        faceIndex: number,
+        lodLevel: number,
+        layer: number,
+        texture: InternalTexture,
+        gpuTexture: GPUTexture,
+        msaaTexture: GPUTexture
+    ): void {
+        let list = rtWrapper._unresolvedColorSubresources;
+        let count = rtWrapper._unresolvedColorSubresourceCount ?? 0;
+        if (!list) {
+            list = [];
+            rtWrapper._unresolvedColorSubresources = list;
+            count = 0;
+        } else if (count > 0 && (list[0].texture !== texture || list[0].gpuTexture !== gpuTexture)) {
+            this._clearUnresolvedColorSubresources(rtWrapper);
+            count = 0;
+        }
+
+        for (let i = 0; i < count; i++) {
+            const entry = list[i];
+            if (entry.faceIndex === faceIndex && entry.lodLevel === lodLevel && entry.layer === layer) {
+                entry.msaaTexture = msaaTexture;
+                return;
+            }
+        }
+
+        const slot = list[count];
+        if (slot) {
+            slot.faceIndex = faceIndex;
+            slot.lodLevel = lodLevel;
+            slot.layer = layer;
+            slot.texture = texture;
+            slot.gpuTexture = gpuTexture;
+            slot.msaaTexture = msaaTexture;
+        } else {
+            list.push({ faceIndex, lodLevel, layer, texture, gpuTexture, msaaTexture });
+        }
+        rtWrapper._unresolvedColorSubresourceCount = count + 1;
+    }
+
+    private _removeUnresolvedColorSubresource(
+        rtWrapper: WebGPURenderTargetWrapper,
+        faceIndex: number,
+        lodLevel: number,
+        layer: number,
+        texture: InternalTexture,
+        gpuTexture: GPUTexture
+    ): void {
+        const list = rtWrapper._unresolvedColorSubresources;
+        const count = rtWrapper._unresolvedColorSubresourceCount ?? 0;
+        if (!list || count === 0) {
+            return;
+        }
+        if (list[0].texture !== texture || list[0].gpuTexture !== gpuTexture) {
+            this._clearUnresolvedColorSubresources(rtWrapper);
+            return;
+        }
+
+        for (let i = 0; i < count; i++) {
+            const entry = list[i];
+            if (entry.faceIndex === faceIndex && entry.lodLevel === lodLevel && entry.layer === layer) {
+                const last = count - 1;
+                for (let j = i; j < last; j++) {
+                    const curr = list[j];
+                    const next = list[j + 1];
+                    curr.faceIndex = next.faceIndex;
+                    curr.lodLevel = next.lodLevel;
+                    curr.layer = next.layer;
+                    curr.texture = next.texture;
+                    curr.gpuTexture = next.gpuTexture;
+                    curr.msaaTexture = next.msaaTexture;
+                }
+                const tail = list[last];
+                tail.texture = null;
+                tail.gpuTexture = null;
+                tail.msaaTexture = null;
+                rtWrapper._unresolvedColorSubresourceCount = last;
+                return;
+            }
+        }
+    }
+
+    private _recordUnresolvedDepthLayer(rtWrapper: WebGPURenderTargetWrapper, layer: number, texture: InternalTexture, gpuTexture: GPUTexture, msaaTexture: GPUTexture): void {
+        let list = rtWrapper._unresolvedDepthLayers;
+        let count = rtWrapper._unresolvedDepthLayerCount ?? 0;
+        if (!list) {
+            list = [];
+            rtWrapper._unresolvedDepthLayers = list;
+            count = 0;
+        } else if (count > 0 && (list[0].texture !== texture || list[0].gpuTexture !== gpuTexture)) {
+            this._clearUnresolvedDepthLayers(rtWrapper);
+            count = 0;
+        }
+
+        for (let i = 0; i < count; i++) {
+            const entry = list[i];
+            if (entry.layer === layer) {
+                entry.msaaTexture = msaaTexture;
+                return;
+            }
+        }
+
+        const slot = list[count];
+        if (slot) {
+            slot.layer = layer;
+            slot.texture = texture;
+            slot.gpuTexture = gpuTexture;
+            slot.msaaTexture = msaaTexture;
+        } else {
+            list.push({ layer, texture, gpuTexture, msaaTexture });
+        }
+        rtWrapper._unresolvedDepthLayerCount = count + 1;
+    }
+
+    private _hasColorAttachment(rtWrapper: WebGPURenderTargetWrapper): boolean {
+        if (rtWrapper._attachments && rtWrapper.isMulti) {
+            const textures = rtWrapper.textures;
+            if (!textures) {
+                return false;
+            }
+            const attachmentCount =
+                this._currentRenderTarget === rtWrapper && this._mrtAttachments && this._mrtAttachments.length > 0
+                    ? this._mrtAttachments.length
+                    : (rtWrapper._defaultAttachments?.length ?? rtWrapper._attachments.length);
+            for (let i = 0; i < attachmentCount; i++) {
+                if ((textures[i]?._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return !!(rtWrapper.texture?._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource;
+    }
+
     /** @internal */
     public _startRenderTargetRenderPass(
         renderTargetWrapper: RenderTargetWrapper,
         setClearStates: boolean,
         clearColor: Nullable<IColor4Like>,
         clearDepth: boolean,
-        clearStencil: boolean
+        clearStencil: boolean,
+        isColorResolvePass = false
     ) {
         this._endCurrentRenderPass();
+        this._clearActiveMRTMSAAAttachments();
 
         const rtWrapper = renderTargetWrapper as WebGPURenderTargetWrapper;
         const sampleCount = renderTargetWrapper.samples;
@@ -4337,20 +5959,43 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         let depthStencilView: GPUTextureView | undefined;
         let format: GPUTextureFormat | undefined;
+        if (!isColorResolvePass && depthStencilTexture && gpuDepthStencilWrapper) {
+            const baseDepthDesc = this._rttRenderPassWrapper.depthAttachmentViewDescriptor!;
+            const boundFaceIndex = this._rttRenderPassWrapper.boundFaceIndex;
+            const boundLayer = this._rttRenderPassWrapper.boundLayer;
+            let depthLayerIndex: number;
+            if (boundFaceIndex !== undefined || boundLayer !== undefined) {
+                depthLayerIndex = this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, boundFaceIndex ?? 0, boundLayer ?? 0);
+            } else {
+                const rawDepthLayer = baseDepthDesc?.baseArrayLayer ?? 0;
+                depthLayerIndex = depthStencilTexture.isCube
+                    ? this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, rawDepthLayer % 6, Math.floor(rawDepthLayer / 6))
+                    : this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, 0, rawDepthLayer);
+            }
 
-        if (useMSAA) {
-            const gpuMSAATexture = gpuDepthStencilWrapper?.getMSAATexture(sampleCount);
+            if (useMSAA) {
+                const gpuMSAATexture = gpuDepthStencilWrapper.getMSAATexture(sampleCount, depthLayerIndex);
 
-            depthStencilView = gpuMSAATexture ? this._cacheTextureViews.getView(gpuMSAATexture, this._rttRenderPassWrapper.depthAttachmentViewDescriptor!) : undefined;
-            format = gpuMSAATexture?.format;
-        }
+                depthStencilView = gpuMSAATexture ? this._getViewWithBaseArrayLayer(gpuMSAATexture, baseDepthDesc, 0) : undefined;
+                format = gpuMSAATexture?.format;
+                if (gpuMSAATexture && gpuDepthStencilTexture && !rtWrapper.depthReadOnly) {
+                    gpuDepthStencilWrapper._setMSAARenderedDestination?.(gpuDepthStencilTexture, depthLayerIndex);
+                    this._recordUnresolvedDepthLayer(rtWrapper, depthLayerIndex, depthStencilTexture, gpuDepthStencilTexture, gpuMSAATexture);
+                    rtWrapper._lastRenderedDepthLayer = depthLayerIndex;
+                    rtWrapper._lastRenderedDepthTexture = depthStencilTexture;
+                    rtWrapper._lastRenderedDepthGpuTexture = gpuDepthStencilTexture;
+                    rtWrapper._lastRenderedDepthMsaaTexture = gpuMSAATexture;
+                    rtWrapper._depthResolveInvalidated = false;
+                }
+            }
 
-        if (!depthStencilView && gpuDepthStencilTexture) {
-            depthStencilView = this._cacheTextureViews.getView(gpuDepthStencilTexture, this._rttRenderPassWrapper.depthAttachmentViewDescriptor!);
-        }
+            if (!depthStencilView && gpuDepthStencilTexture) {
+                depthStencilView = this._getViewWithBaseArrayLayer(gpuDepthStencilTexture, baseDepthDesc, depthLayerIndex);
+            }
 
-        if (!format && gpuDepthStencilWrapper) {
-            format = gpuDepthStencilWrapper.format;
+            if (!format) {
+                format = gpuDepthStencilWrapper.format;
+            }
         }
 
         const depthTextureHasStencil = format ? WebGPUTextureHelper.HasStencilAspect(format) : false;
@@ -4384,15 +6029,45 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             if (!this._mrtAttachments || this._mrtAttachments.length === 0) {
                 this._mrtAttachments = rtWrapper._defaultAttachments;
             }
+            const activeMRTMSAAAttachments = useMSAA && !isColorResolvePass ? (this._activeMRTMSAAAttachments ||= []) : null;
+            let activeMRTMSAAEnabledMask = 0;
+            let activeMRTMSAAWrittenMask = 0;
             for (let i = 0; i < this._mrtAttachments.length; ++i) {
                 const index = this._mrtAttachments[i]; // if index == 0 it means the texture should not be written to => at render pass creation time, it means we should not clear it
                 const mrtTexture = rtWrapper.textures![i];
                 const gpuMRTWrapper = mrtTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
                 const gpuMRTTexture = gpuMRTWrapper?.underlyingResource;
+                if (activeMRTMSAAAttachments) {
+                    let slot = activeMRTMSAAAttachments[i];
+                    if (!slot) {
+                        slot = { gpuWrapper: null, gpuTexture: null, msaaIndex: 0 };
+                        activeMRTMSAAAttachments.push(slot);
+                    } else {
+                        slot.gpuWrapper = null;
+                        slot.gpuTexture = null;
+                        slot.msaaIndex = 0;
+                    }
+                    if (index !== 0) {
+                        activeMRTMSAAEnabledMask |= 1 << i;
+                    }
+                }
                 if (gpuMRTWrapper && gpuMRTTexture) {
                     const depthSlice = mrtTexture.is3D ? (rtWrapper.layerIndices?.[i] ?? 0) : undefined;
                     const baseArrayLayer = rtWrapper.getBaseArrayLayer(i);
-                    const gpuMSAATexture = useMSAA ? gpuMRTWrapper.getMSAATexture(sampleCount, mrtTexture.is3D ? depthSlice : baseArrayLayer) : undefined;
+                    const msaaIndex = mrtTexture.is3D ? (depthSlice ?? 0) : baseArrayLayer;
+                    const gpuMSAATexture = useMSAA ? gpuMRTWrapper.getMSAATexture(sampleCount, msaaIndex) : undefined;
+                    if (gpuMSAATexture && !isColorResolvePass) {
+                        if (activeMRTMSAAAttachments) {
+                            const slot = activeMRTMSAAAttachments[i];
+                            slot.gpuWrapper = gpuMRTWrapper;
+                            slot.gpuTexture = gpuMRTTexture;
+                            slot.msaaIndex = msaaIndex;
+                        }
+                        if (index !== 0 && mustClearColor) {
+                            activeMRTMSAAWrittenMask |= 1 << i;
+                            gpuMRTWrapper._setMSAARenderedDestination?.(gpuMRTTexture, msaaIndex);
+                        }
+                    }
 
                     const viewDescriptor = {
                         ...this._rttRenderPassWrapper.colorAttachmentViewDescriptor!,
@@ -4423,6 +6098,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     });
                 }
             }
+            if (activeMRTMSAAAttachments) {
+                this._activeMRTMSAAAttachmentCount = this._mrtAttachments.length;
+                this._activeMRTMSAAEnabledMask = activeMRTMSAAEnabledMask;
+                this._activeMRTMSAAWrittenMask = activeMRTMSAAWrittenMask;
+            }
             this._cacheRenderPipeline.setMRT(rtWrapper.textures!, this._mrtAttachments.length);
             this._cacheRenderPipeline.setMRTAttachments(this._mrtAttachments);
         } else {
@@ -4431,20 +6111,48 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             if (internalTexture) {
                 const gpuWrapper = internalTexture._hardwareTexture as WebGPUHardwareTexture;
                 const gpuTexture = gpuWrapper.underlyingResource!;
+                const baseColorDesc = this._rttRenderPassWrapper.colorAttachmentViewDescriptor!;
                 const depthSlice = rtWrapper.is3D ? this._rttRenderPassWrapper.colorAttachmentDepthSlice : undefined;
-                const layerIndex = depthSlice ?? this._rttRenderPassWrapper.colorAttachmentViewDescriptor!.baseArrayLayer;
+                const layerIndex = depthSlice ?? baseColorDesc.baseArrayLayer ?? 0;
 
                 const gpuMSAATexture = useMSAA ? gpuWrapper.getMSAATexture(sampleCount, layerIndex) : undefined;
-                const colorTextureView = this._cacheTextureViews.getView(gpuTexture, this._rttRenderPassWrapper.colorAttachmentViewDescriptor!);
-                const colorMSAATextureView = gpuMSAATexture
-                    ? this._cacheTextureViews.getView(gpuMSAATexture, this._rttRenderPassWrapper.colorAttachmentViewDescriptor!)
-                    : undefined;
+                const colorTextureView = this._cacheTextureViews.getView(gpuTexture, baseColorDesc);
+                const colorMSAATextureView = gpuMSAATexture ? this._getViewWithBaseArrayLayer(gpuMSAATexture, baseColorDesc, 0) : undefined;
                 const isRtInteger = IsIntegerTextureFormat(internalTexture.format);
                 const isRtUnsignedInteger = IsUnsignedIntegerTextureType(internalTexture.type);
+                const autoResolveColor = !!(gpuMSAATexture && !rtWrapper.disableAutomaticMSAAResolve && rtWrapper.resolveMSAAColors);
+
+                if (gpuMSAATexture && !isColorResolvePass) {
+                    gpuWrapper._setMSAARenderedDestination?.(gpuTexture, layerIndex);
+                    const passLodLevel = baseColorDesc.baseMipLevel ?? 0;
+                    let passFaceIndex = 0;
+                    let passLayer: number;
+                    if (rtWrapper.is3D) {
+                        passLayer = depthSlice ?? 0;
+                    } else if (rtWrapper.isCube) {
+                        const baseLayer = baseColorDesc.baseArrayLayer ?? 0;
+                        passFaceIndex = baseLayer % 6;
+                        passLayer = Math.floor(baseLayer / 6);
+                    } else {
+                        passLayer = baseColorDesc.baseArrayLayer ?? 0;
+                    }
+                    rtWrapper._lastRenderedColorFaceIndex = passFaceIndex;
+                    rtWrapper._lastRenderedColorLodLevel = passLodLevel;
+                    rtWrapper._lastRenderedColorLayer = passLayer;
+                    rtWrapper._lastRenderedColorTexture = internalTexture;
+                    rtWrapper._lastRenderedColorGpuTexture = gpuTexture;
+                    rtWrapper._lastRenderedColorMsaaTexture = gpuMSAATexture;
+                    rtWrapper._colorResolveInvalidated = false;
+                    if (!autoResolveColor) {
+                        this._recordUnresolvedColorSubresource(rtWrapper, passFaceIndex, passLodLevel, passLayer, internalTexture, gpuTexture, gpuMSAATexture);
+                    } else if (rtWrapper._unresolvedColorSubresourceCount) {
+                        this._removeUnresolvedColorSubresource(rtWrapper, passFaceIndex, passLodLevel, passLayer, internalTexture, gpuTexture);
+                    }
+                }
 
                 colorAttachments.push({
                     view: colorMSAATextureView ? colorMSAATextureView : colorTextureView,
-                    resolveTarget: gpuMSAATexture && !rtWrapper.disableAutomaticMSAAResolve && rtWrapper.resolveMSAAColors ? colorTextureView : undefined,
+                    resolveTarget: autoResolveColor ? colorTextureView : undefined,
                     depthSlice,
                     clearValue: mustClearColor ? (isRtInteger ? (isRtUnsignedInteger ? clearColorForIntegerRt : clearColorForSignedIntegerRt) : clearColor) : undefined,
                     loadOp: mustClearColor ? WebGPUConstants.LoadOp.Clear : WebGPUConstants.LoadOp.Load,
@@ -4461,7 +6169,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             label: `[${this.frameId}|${frameCounter}] - ` + (renderTargetWrapper.label ?? "RTT") + " - RenderPass",
             colorAttachments,
             depthStencilAttachment:
-                depthStencilTexture && gpuDepthStencilTexture
+                !isColorResolvePass && depthStencilTexture && gpuDepthStencilTexture
                     ? {
                           view: depthStencilView!,
                           depthClearValue: mustClearDepth ? (this.useReverseDepthBuffer ? this._clearReverseDepthValue : this._clearDepthValue) : undefined,
@@ -4496,6 +6204,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private _startMainRenderPass(setClearStates: boolean, clearColor?: Nullable<IColor4Like>, clearDepth?: boolean, clearStencil?: boolean): void {
         this._endCurrentRenderPass();
+        this._clearActiveMRTMSAAAttachments();
 
         if (this.useReverseDepthBuffer) {
             this.setDepthFunctionToGreaterOrEqual();
@@ -4571,6 +6280,20 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         lodLevel = 0,
         layer = 0
     ): void {
+        this._bindFramebuffer(texture, faceIndex, requiredWidth, requiredHeight, forceFullscreenViewport, lodLevel, layer, true, true);
+    }
+
+    private _bindFramebuffer(
+        texture: RenderTargetWrapper,
+        faceIndex: number = 0,
+        requiredWidth?: number,
+        requiredHeight?: number,
+        forceFullscreenViewport?: boolean,
+        lodLevel = 0,
+        layer = 0,
+        startSnapshotPass = true,
+        recordBoundSubresource = true
+    ): void {
         const hardwareTexture = texture.texture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
         const subTarget = AbstractEngine._GetSubTarget(faceIndex, lodLevel, layer);
 
@@ -4584,14 +6307,42 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
         this._currentRenderTarget = texture;
         this._currentSubTarget = subTarget;
+        const depthStencilTexture = this._currentRenderTarget._depthStencilTexture;
+        const depthBaseArrayLayer = this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, faceIndex, layer);
+        if (recordBoundSubresource) {
+            const rtWrapper = texture as WebGPURenderTargetWrapper;
+            const colorGpuTexture = hardwareTexture?.underlyingResource ?? null;
+            const depthWrapper = depthStencilTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
+            const depthGpuTexture = depthWrapper?.underlyingResource ?? null;
+            rtWrapper._hasBoundSubresource = true;
+            rtWrapper._lastBoundFaceIndex = faceIndex;
+            rtWrapper._lastBoundLodLevel = lodLevel;
+            rtWrapper._lastBoundLayer = layer;
+            rtWrapper._lastBoundColorTexture = colorGpuTexture ? texture.texture : null;
+            rtWrapper._lastBoundColorGpuTexture = colorGpuTexture;
+            rtWrapper._lastBoundDepthTexture = depthGpuTexture ? depthStencilTexture : null;
+            rtWrapper._lastBoundDepthGpuTexture = depthGpuTexture;
+            if (colorGpuTexture && typeof hardwareTexture?._getMSAARenderedDestination === "function") {
+                if (!this._hasValidColorRenderHistory(rtWrapper, texture.texture, hardwareTexture, colorGpuTexture)) {
+                    this._clearStaleColorRenderHistory(rtWrapper);
+                }
+                rtWrapper._colorResolveInvalidated = false;
+            }
+            if (depthGpuTexture && typeof depthWrapper?._getMSAARenderedDestination === "function") {
+                if (!this._hasValidDepthRenderHistory(rtWrapper, depthStencilTexture, depthWrapper, depthGpuTexture)) {
+                    this._clearStaleDepthRenderHistory(rtWrapper);
+                }
+                rtWrapper._depthResolveInvalidated = false;
+            }
+        }
         if (this._lazyClearPending) {
             this._updateLazyClearArmed();
         }
 
-        const depthStencilTexture = this._currentRenderTarget._depthStencilTexture;
-
         this._rttRenderPassWrapper.colorAttachmentGPUTextures[0] = hardwareTexture;
         this._rttRenderPassWrapper.depthTextureFormat = depthStencilTexture ? WebGPUTextureHelper.GetWebGPUTextureFormat(-1, depthStencilTexture.format) : undefined;
+        this._rttRenderPassWrapper.boundFaceIndex = faceIndex;
+        this._rttRenderPassWrapper.boundLayer = layer;
 
         this._setDepthTextureFormat(this._rttRenderPassWrapper);
         this._setColorFormat(this._rttRenderPassWrapper);
@@ -4613,7 +6364,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             format: this._depthTextureFormat!,
             dimension: depthStencilTexture && depthStencilTexture.is3D ? WebGPUConstants.TextureViewDimension.E3d : WebGPUConstants.TextureViewDimension.E2d,
             mipLevelCount: 1,
-            baseArrayLayer: depthStencilTexture ? (depthStencilTexture.isCube ? layer * 6 + faceIndex : layer) : 0,
+            baseArrayLayer: depthBaseArrayLayer,
             baseMipLevel: 0,
             arrayLayerCount: 1,
             aspect: WebGPUConstants.TextureAspect.All,
@@ -4622,7 +6373,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         // We don't create the render pass just now, we do a lazy creation of the render pass, hoping the render pass will be created by a call to clear()...
         // However, if snapshot rendering is enabled, we need to create the render pass immediately, to be sure currentRenderPass is not null when _endCurrentRenderPass() is called.
         // (as in snapshot rendering mode, we may not have a call to clear() before _endCurrentRenderPass(), so lazy creation would not work)
-        if (this._snapshotRendering.play || this._snapshotRendering.record) {
+        if (startSnapshotPass && (this._snapshotRendering.play || this._snapshotRendering.record)) {
             this._startRenderTargetRenderPass(this._currentRenderTarget, false, null, false, false);
         }
 
@@ -4717,11 +6468,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             return;
         }
 
-        const resolvesColors = texture.resolveMSAAColors && resolveColors;
-        const resolvesDepth = texture.resolveMSAADepth && !!texture._depthStencilTexture;
+        const rtWrapper = texture as WebGPURenderTargetWrapper;
+        const resolvesColors = resolveColors && texture.resolveMSAAColors && this._hasColorAttachment(rtWrapper);
+        const resolvesDepth = texture.resolveMSAADepth && !!(texture._depthStencilTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource;
+
+        if (!resolvesColors && !resolvesDepth) {
+            return;
+        }
 
         const target = this._lazyClearTarget;
-        if (target && (resolvesColors || resolvesDepth)) {
+        if (target) {
             // The recorded clear is issued first if it writes what the resolve reads or writes (the colors the render passes resolve
             // themselves are resolved with the recorded clear, in the next render pass of the target). The colors are resolved by a
             // render pass over every attachment of the render target, which loads and stores each; the depth by a render pass that
@@ -4741,27 +6497,331 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
         }
 
+        const boundFaceIndex = rtWrapper._hasBoundSubresource
+            ? rtWrapper._lastBoundFaceIndex
+            : this._currentRenderTarget === texture
+              ? (this._rttRenderPassWrapper.boundFaceIndex ?? 0)
+              : undefined;
+        const boundLodLevel = rtWrapper._hasBoundSubresource
+            ? rtWrapper._lastBoundLodLevel
+            : this._currentRenderTarget === texture
+              ? (this._rttRenderPassWrapper.colorAttachmentViewDescriptor?.baseMipLevel ?? 0)
+              : undefined;
+        const boundLayer = rtWrapper._hasBoundSubresource
+            ? rtWrapper._lastBoundLayer
+            : this._currentRenderTarget === texture
+              ? (this._rttRenderPassWrapper.boundLayer ?? 0)
+              : undefined;
+
         if (resolvesColors) {
-            const disableAutomaticMSAAResolve = texture.disableAutomaticMSAAResolve;
+            const scratch = (this._colorResolveSubresourceScratch ||= []);
+            const scratchBase = this._colorResolveSubresourceScratchCount ?? 0;
+            let resolvedSubresourceCount = 0;
+            let canResolveFallback = false;
+            let fallbackFaceIndex = boundFaceIndex ?? 0;
+            let fallbackLodLevel = boundLodLevel ?? 0;
+            let fallbackLayer = boundLayer ?? 0;
 
-            texture.disableAutomaticMSAAResolve = false;
+            if (texture.isMulti) {
+                canResolveFallback = true;
+            } else {
+                const currentColorTexture = texture.texture;
+                const currentColorWrapper = currentColorTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
+                const currentColorGpuTexture = currentColorWrapper?.underlyingResource ?? null;
+                const hasMSAATexture = typeof currentColorWrapper?._hasMSAATexture === "function";
+                const pendingColors = rtWrapper._unresolvedColorSubresources;
+                const pendingColorCount = rtWrapper._unresolvedColorSubresourceCount ?? 0;
 
-            // Simply bind and unbind the framebuffer to trigger the resolve
-            this.bindFramebuffer(texture);
-            this._startRenderTargetRenderPass(this._currentRenderTarget!, false, null, false, false);
-            this.unBindFramebuffer(texture);
+                if (pendingColors && pendingColorCount > 0) {
+                    if (currentColorTexture && currentColorGpuTexture) {
+                        for (let i = 0; i < pendingColorCount; i++) {
+                            const entry = pendingColors[i];
+                            if (entry.texture !== currentColorTexture || entry.gpuTexture !== currentColorGpuTexture) {
+                                continue;
+                            }
+                            const msaaIndex = this._getColorMSAAIndex(texture, entry.faceIndex, entry.layer);
+                            if (hasMSAATexture && entry.msaaTexture && !currentColorWrapper!._hasMSAATexture(entry.msaaTexture, msaaIndex)) {
+                                continue;
+                            }
+                            if (!this._doesMSAASlotMatchRenderedDestination(currentColorWrapper, msaaIndex, currentColorGpuTexture)) {
+                                continue;
+                            }
+                            const scratchIndex = scratchBase + resolvedSubresourceCount;
+                            let slot = scratch[scratchIndex];
+                            if (!slot) {
+                                slot = { faceIndex: 0, lodLevel: 0, layer: 0 };
+                                scratch.push(slot);
+                            }
+                            slot.faceIndex = entry.faceIndex;
+                            slot.lodLevel = entry.lodLevel;
+                            slot.layer = entry.layer;
+                            resolvedSubresourceCount++;
+                        }
+                    }
+                    this._clearUnresolvedColorSubresources(rtWrapper);
+                    if (resolvedSubresourceCount === 0) {
+                        if (rtWrapper._clearPendingColorResolves) {
+                            rtWrapper._clearPendingColorResolves(true);
+                        } else {
+                            rtWrapper._colorResolveInvalidated = true;
+                        }
+                    }
+                } else if (!rtWrapper._colorResolveInvalidated && currentColorTexture && currentColorGpuTexture) {
+                    const selectedFaceIndex = boundFaceIndex ?? (rtWrapper._lastRenderedColorTexture ? rtWrapper._lastRenderedColorFaceIndex : 0);
+                    const selectedLodLevel = boundLodLevel ?? (rtWrapper._lastRenderedColorTexture ? rtWrapper._lastRenderedColorLodLevel : 0);
+                    const selectedLayer = boundLayer ?? (rtWrapper._lastRenderedColorTexture ? rtWrapper._lastRenderedColorLayer : 0);
+                    const selectedMsaaIndex = this._getColorMSAAIndex(texture, selectedFaceIndex, selectedLayer);
+                    const destinationSubresourceValid = this._isColorSubresourceValid(texture, currentColorGpuTexture, selectedMsaaIndex, selectedLodLevel);
 
-            texture.disableAutomaticMSAAResolve = disableAutomaticMSAAResolve;
+                    if (rtWrapper._lastRenderedColorTexture) {
+                        const destinationMatchesRendered =
+                            rtWrapper._lastRenderedColorTexture === currentColorTexture && rtWrapper._lastRenderedColorGpuTexture === currentColorGpuTexture;
+                        if (!destinationMatchesRendered) {
+                            if (rtWrapper._clearPendingColorResolves) {
+                                rtWrapper._clearPendingColorResolves(true);
+                            } else {
+                                rtWrapper._colorResolveInvalidated = true;
+                            }
+                        } else if (
+                            selectedFaceIndex === rtWrapper._lastRenderedColorFaceIndex &&
+                            selectedLodLevel === rtWrapper._lastRenderedColorLodLevel &&
+                            selectedLayer === rtWrapper._lastRenderedColorLayer
+                        ) {
+                            const renderedMatches =
+                                destinationSubresourceValid &&
+                                (!hasMSAATexture ||
+                                    (!!rtWrapper._lastRenderedColorMsaaTexture &&
+                                        currentColorWrapper!._hasMSAATexture(rtWrapper._lastRenderedColorMsaaTexture, selectedMsaaIndex))) &&
+                                this._doesMSAASlotMatchRenderedDestination(currentColorWrapper, selectedMsaaIndex, currentColorGpuTexture);
+                            if (renderedMatches) {
+                                canResolveFallback = true;
+                                fallbackFaceIndex = selectedFaceIndex;
+                                fallbackLodLevel = selectedLodLevel;
+                                fallbackLayer = selectedLayer;
+                            } else if (rtWrapper._clearPendingColorResolves) {
+                                rtWrapper._clearPendingColorResolves(true);
+                            } else {
+                                rtWrapper._colorResolveInvalidated = true;
+                            }
+                        } else if (
+                            destinationSubresourceValid &&
+                            (!rtWrapper._lastBoundColorTexture ||
+                                (rtWrapper._lastBoundColorTexture === currentColorTexture && rtWrapper._lastBoundColorGpuTexture === currentColorGpuTexture))
+                        ) {
+                            const existingMsaa =
+                                typeof currentColorWrapper?._getExistingMSAATexture === "function" ? currentColorWrapper._getExistingMSAATexture(selectedMsaaIndex) : undefined;
+                            if (
+                                this._doesMSAASlotMatchRenderedDestination(currentColorWrapper, selectedMsaaIndex, currentColorGpuTexture) &&
+                                (existingMsaa === undefined ||
+                                    (!!existingMsaa && this._doesExistingMSAATextureMatch(existingMsaa, texture.samples, currentColorGpuTexture, true, selectedLodLevel)))
+                            ) {
+                                canResolveFallback = true;
+                                fallbackFaceIndex = selectedFaceIndex;
+                                fallbackLodLevel = selectedLodLevel;
+                                fallbackLayer = selectedLayer;
+                            }
+                        }
+                    } else if (
+                        rtWrapper._lastBoundColorTexture &&
+                        (rtWrapper._lastBoundColorTexture !== currentColorTexture || rtWrapper._lastBoundColorGpuTexture !== currentColorGpuTexture)
+                    ) {
+                        if (rtWrapper._clearPendingColorResolves) {
+                            rtWrapper._clearPendingColorResolves(true);
+                        } else {
+                            rtWrapper._colorResolveInvalidated = true;
+                        }
+                    } else if (destinationSubresourceValid) {
+                        const existingMsaa =
+                            typeof currentColorWrapper?._getExistingMSAATexture === "function" ? currentColorWrapper._getExistingMSAATexture(selectedMsaaIndex) : undefined;
+                        if (
+                            this._doesMSAASlotMatchRenderedDestination(currentColorWrapper, selectedMsaaIndex, currentColorGpuTexture) &&
+                            (existingMsaa === undefined ||
+                                (!!existingMsaa && this._doesExistingMSAATextureMatch(existingMsaa, texture.samples, currentColorGpuTexture, true, selectedLodLevel)))
+                        ) {
+                            canResolveFallback = true;
+                            fallbackFaceIndex = selectedFaceIndex;
+                            fallbackLodLevel = selectedLodLevel;
+                            fallbackLayer = selectedLayer;
+                        }
+                    }
+                }
+            }
+
+            if (resolvedSubresourceCount > 0 || canResolveFallback) {
+                if (this._currentRenderTarget === texture) {
+                    this._endCurrentRenderPass();
+                    this._currentRenderTarget = null;
+                }
+
+                const disableAutomaticMSAAResolve = texture.disableAutomaticMSAAResolve;
+                const resolveMSAADepth = texture.resolveMSAADepth;
+                this._colorResolveSubresourceScratchCount = scratchBase + resolvedSubresourceCount;
+
+                try {
+                    texture.resolveMSAADepth = false;
+                    if (resolvedSubresourceCount > 0) {
+                        for (let i = 0; i < resolvedSubresourceCount; i++) {
+                            const subresource = scratch[scratchBase + i];
+                            texture.disableAutomaticMSAAResolve = false;
+                            // Simply bind and unbind the framebuffer to trigger the resolve
+                            this._bindFramebuffer(texture, subresource.faceIndex, undefined, undefined, true, subresource.lodLevel, subresource.layer, false, false);
+                            this._startRenderTargetRenderPass(this._currentRenderTarget!, false, null, false, false, true);
+                            this.unBindFramebuffer(texture, i < resolvedSubresourceCount - 1);
+                        }
+                    } else {
+                        texture.disableAutomaticMSAAResolve = false;
+                        // Simply bind and unbind the framebuffer to trigger the resolve
+                        this._bindFramebuffer(texture, fallbackFaceIndex, undefined, undefined, true, fallbackLodLevel, fallbackLayer, false, false);
+                        this._startRenderTargetRenderPass(this._currentRenderTarget!, false, null, false, false, true);
+                        this.unBindFramebuffer(texture);
+                    }
+                } finally {
+                    this._colorResolveSubresourceScratchCount = scratchBase;
+                    texture.disableAutomaticMSAAResolve = disableAutomaticMSAAResolve;
+                    texture.resolveMSAADepth = resolveMSAADepth;
+                }
+            }
         }
 
         if (resolvesDepth) {
-            // the depth resolve begins a render pass of its own on the command encoder: the one in progress (the one the recorded
-            // clear started above, or the one of the bound target) ends first
-            this._endCurrentRenderPass();
+            const depthStencilTexture = texture._depthStencilTexture!;
+            const gpuTextureWrapper = depthStencilTexture._hardwareTexture as WebGPUHardwareTexture;
+            const currentDepthGpuTexture = gpuTextureWrapper.underlyingResource!;
+            const hasMSAATexture = typeof gpuTextureWrapper._hasMSAATexture === "function";
+            const pendingDepthLayers = rtWrapper._unresolvedDepthLayers;
+            const pendingDepthCount = rtWrapper._unresolvedDepthLayerCount ?? 0;
 
-            const gpuTextureWrapper = texture._depthStencilTexture!._hardwareTexture as WebGPUHardwareTexture;
+            if (pendingDepthLayers && pendingDepthCount > 0) {
+                let resolvedPendingDepth = false;
+                try {
+                    for (let i = 0; i < pendingDepthCount; i++) {
+                        const entry = pendingDepthLayers[i];
+                        if (entry.texture !== depthStencilTexture || entry.gpuTexture !== currentDepthGpuTexture) {
+                            continue;
+                        }
+                        const depthLayer = depthStencilTexture.isCube
+                            ? this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, entry.layer % 6, Math.floor(entry.layer / 6))
+                            : this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, 0, entry.layer);
+                        if (hasMSAATexture && entry.msaaTexture && !gpuTextureWrapper._hasMSAATexture(entry.msaaTexture, depthLayer)) {
+                            continue;
+                        }
+                        if (!this._doesMSAASlotMatchRenderedDestination(gpuTextureWrapper, depthLayer, currentDepthGpuTexture)) {
+                            continue;
+                        }
+                        if (!resolvedPendingDepth) {
+                            // the depth resolve begins a render pass of its own on the command encoder: the one in progress (the one the recorded
+                            // clear started above, or the one of the bound target) ends first
+                            this._endCurrentRenderPass();
+                        }
+                        this._textureHelper.resolveMSAADepthTexture(
+                            gpuTextureWrapper.getMSAATexture(texture.samples, depthLayer)!,
+                            currentDepthGpuTexture,
+                            this._renderEncoder,
+                            depthLayer
+                        );
+                        resolvedPendingDepth = true;
+                    }
+                } finally {
+                    this._clearUnresolvedDepthLayers(rtWrapper);
+                }
+                if (!resolvedPendingDepth) {
+                    if (rtWrapper._clearPendingDepthResolves) {
+                        rtWrapper._clearPendingDepthResolves(true);
+                    } else {
+                        rtWrapper._depthResolveInvalidated = true;
+                    }
+                }
+            } else if (!rtWrapper._depthResolveInvalidated) {
+                let fallbackDepthLayer: number;
+                if (boundFaceIndex !== undefined || boundLayer !== undefined) {
+                    fallbackDepthLayer = this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, boundFaceIndex ?? 0, boundLayer ?? 0);
+                } else if (rtWrapper._lastRenderedDepthTexture) {
+                    fallbackDepthLayer = depthStencilTexture.isCube
+                        ? this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, rtWrapper._lastRenderedDepthLayer % 6, Math.floor(rtWrapper._lastRenderedDepthLayer / 6))
+                        : this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, 0, rtWrapper._lastRenderedDepthLayer);
+                } else {
+                    fallbackDepthLayer = this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, 0, 0);
+                }
 
-            this._textureHelper.resolveMSAADepthTexture(gpuTextureWrapper.getMSAATexture(texture.samples)!, gpuTextureWrapper.underlyingResource!, this._renderEncoder);
+                const depthDestinationValid =
+                    fallbackDepthLayer >= 0 && (typeof currentDepthGpuTexture.depthOrArrayLayers !== "number" || fallbackDepthLayer < currentDepthGpuTexture.depthOrArrayLayers);
+                let msaaDepthTexture: Nullable<GPUTexture> = null;
+
+                if (rtWrapper._lastRenderedDepthTexture) {
+                    const destinationMatchesRendered =
+                        rtWrapper._lastRenderedDepthTexture === depthStencilTexture && rtWrapper._lastRenderedDepthGpuTexture === currentDepthGpuTexture;
+                    if (!destinationMatchesRendered) {
+                        if (rtWrapper._clearPendingDepthResolves) {
+                            rtWrapper._clearPendingDepthResolves(true);
+                        } else {
+                            rtWrapper._depthResolveInvalidated = true;
+                        }
+                    } else {
+                        const lastRenderedDepthLayer = depthStencilTexture.isCube
+                            ? this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, rtWrapper._lastRenderedDepthLayer % 6, Math.floor(rtWrapper._lastRenderedDepthLayer / 6))
+                            : this._getDepthAttachmentBaseArrayLayer(depthStencilTexture, 0, rtWrapper._lastRenderedDepthLayer);
+                        if (fallbackDepthLayer === lastRenderedDepthLayer) {
+                            const renderedMatches =
+                                depthDestinationValid &&
+                                (!hasMSAATexture ||
+                                    (!!rtWrapper._lastRenderedDepthMsaaTexture &&
+                                        gpuTextureWrapper._hasMSAATexture(rtWrapper._lastRenderedDepthMsaaTexture, fallbackDepthLayer))) &&
+                                this._doesMSAASlotMatchRenderedDestination(gpuTextureWrapper, fallbackDepthLayer, currentDepthGpuTexture);
+                            if (renderedMatches) {
+                                msaaDepthTexture = gpuTextureWrapper.getMSAATexture(texture.samples, fallbackDepthLayer);
+                            } else if (rtWrapper._clearPendingDepthResolves) {
+                                rtWrapper._clearPendingDepthResolves(true);
+                            } else {
+                                rtWrapper._depthResolveInvalidated = true;
+                            }
+                        } else if (
+                            depthDestinationValid &&
+                            (!rtWrapper._lastBoundDepthTexture ||
+                                (rtWrapper._lastBoundDepthTexture === depthStencilTexture && rtWrapper._lastBoundDepthGpuTexture === currentDepthGpuTexture))
+                        ) {
+                            const existingDepthMsaa =
+                                typeof gpuTextureWrapper._getExistingMSAATexture === "function"
+                                    ? gpuTextureWrapper._getExistingMSAATexture(fallbackDepthLayer)
+                                    : gpuTextureWrapper.getMSAATexture(texture.samples, fallbackDepthLayer);
+                            if (
+                                existingDepthMsaa &&
+                                this._doesMSAASlotMatchRenderedDestination(gpuTextureWrapper, fallbackDepthLayer, currentDepthGpuTexture) &&
+                                this._doesExistingMSAATextureMatch(existingDepthMsaa, texture.samples, currentDepthGpuTexture, false)
+                            ) {
+                                msaaDepthTexture = existingDepthMsaa;
+                            }
+                        }
+                    }
+                } else if (
+                    rtWrapper._lastBoundDepthTexture &&
+                    (rtWrapper._lastBoundDepthTexture !== depthStencilTexture || rtWrapper._lastBoundDepthGpuTexture !== currentDepthGpuTexture)
+                ) {
+                    if (rtWrapper._clearPendingDepthResolves) {
+                        rtWrapper._clearPendingDepthResolves(true);
+                    } else {
+                        rtWrapper._depthResolveInvalidated = true;
+                    }
+                } else if (depthDestinationValid) {
+                    const existingDepthMsaa =
+                        typeof gpuTextureWrapper._getExistingMSAATexture === "function"
+                            ? gpuTextureWrapper._getExistingMSAATexture(fallbackDepthLayer)
+                            : gpuTextureWrapper.getMSAATexture(texture.samples, fallbackDepthLayer);
+                    if (
+                        existingDepthMsaa &&
+                        this._doesMSAASlotMatchRenderedDestination(gpuTextureWrapper, fallbackDepthLayer, currentDepthGpuTexture) &&
+                        this._doesExistingMSAATextureMatch(existingDepthMsaa, texture.samples, currentDepthGpuTexture, false)
+                    ) {
+                        msaaDepthTexture = existingDepthMsaa;
+                    }
+                }
+
+                if (msaaDepthTexture) {
+                    // the depth resolve begins a render pass of its own on the command encoder: the one in progress (the one the recorded
+                    // clear started above, or the one of the bound target) ends first
+                    this._endCurrentRenderPass();
+                    this._textureHelper.resolveMSAADepthTexture(msaaDepthTexture, currentDepthGpuTexture, this._renderEncoder, fallbackDepthLayer);
+                }
+            }
         }
     }
 
@@ -5138,6 +7198,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     drawContext.setIndirectData(count, instances, start);
                 }
                 bundleList.addBundle(fastBundle);
+                if (this._colorWriteLocal && this._activeMRTMSAAAttachmentCount > 0) {
+                    this._markActiveMRTMSAASlotsWritten(false);
+                }
                 this._reportDrawCall();
                 return;
             }
@@ -5191,6 +7254,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             drawCommand.indirectDrawByteOffset = indirectDrawByteOffset;
 
             commandBatching.batcher.submit(drawCommand);
+            if (this._colorWriteLocal && this._activeMRTMSAAAttachmentCount > 0) {
+                this._markActiveMRTMSAASlotsWritten(false);
+            }
             this._reportDrawCall();
             return;
         }
@@ -5246,6 +7312,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 }
             }
             bundleList.addBundle(bundle);
+        }
+
+        if (this._colorWriteLocal && this._activeMRTMSAAAttachmentCount > 0) {
+            this._markActiveMRTMSAASlotsWritten(this._snapshotRendering.record);
         }
 
         this._reportDrawCall();
@@ -5363,6 +7433,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         draw.count = count;
         draw.instances = instancesCount || 1;
         draw.start = start;
+        draw.colorWrite = this._colorWriteLocal;
         draw.generation = this._recordedDrawsGeneration;
         draw.kept = true;
     }
@@ -5464,6 +7535,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             encoder.drawIndexed(draw.count, draw.instances, draw.start, 0, 0);
         } else {
             encoder.draw(draw.count, draw.instances, draw.start, 0);
+        }
+
+        if (draw.colorWrite !== false && this._activeMRTMSAAAttachmentCount > 0) {
+            this._markActiveMRTMSAASlotsWritten(true);
         }
 
         this._reportDrawCall();
@@ -5633,6 +7708,18 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      */
     public override dispose(): void {
         this._isDisposed = true;
+        this._initGeneration++;
+        if (this._activeInitAttempts) {
+            for (const attempt of this._activeInitAttempts) {
+                attempt.notifyLost();
+            }
+            this._activeInitAttempts.clear();
+        }
+        this._recoveryAttempt = null;
+        this._publicInitWaiterGeneration++;
+        this._settleContextLostRecovery?.(this._contextLostRecovery);
+        this._clearQuad?.dispose();
+        this._disposeWebGLUnpacker?.();
         // the commands not submitted yet never will be: their readbacks go on, and return nothing
         this._resolveSubmitted?.();
         // pipelines still being created complete into nothing

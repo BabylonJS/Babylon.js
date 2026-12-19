@@ -3,8 +3,9 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { type Engine } from "core/Engines/engine";
 import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
-import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
+import { OpenPBRMaterial, type OpenPBRMaterialDefines } from "core/Materials/PBR/openpbrMaterial";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
+import { Texture } from "core/Materials/Textures/texture";
 import { Scene } from "core/scene";
 import { openpbrDirectLighting as openpbrDirectLightingGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLighting";
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
@@ -22,14 +23,19 @@ import { openpbrPixelShader as openpbrPixelShaderGLSL } from "core/Shaders/openp
 import { openpbrPixelShaderWGSL } from "core/ShadersWGSL/openpbr.fragment";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
 import { PointLight } from "core/Lights/pointLight";
+import { SpotLight } from "core/Lights/spotLight";
 import { DirectionalLight } from "core/Lights/directionalLight";
 import { CascadedShadowGenerator } from "core/Lights/Shadows/cascadedShadowGenerator";
 import { FreeCamera } from "core/Cameras/freeCamera";
-import { type RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { Color3 } from "core/Maths/math.color";
+// Serializing a material serializes its image processing configuration, which needs the color curves.
+import "core/Materials/colorCurves";
+import "core/Shaders/openpbr.vertex";
 // Load the shadow map shaders that ShadowGenerator imports on construction before the test environment is torn down.
 import "core/Shaders/shadowMap.fragment";
 import "core/Shaders/shadowMap.vertex";
@@ -49,6 +55,39 @@ describe("OpenPBRMaterial", () => {
             lockstepMaxSteps: 1,
         });
         scene = new Scene(engine);
+    });
+
+    it("reserves the fuzz BRDF and blue noise samplers when fuzz is enabled", () => {
+        const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+        try {
+            engine.getCaps().maxTexturesImageUnits = 4;
+            engine.getCaps().textureLOD = true;
+            const environment = new RenderTargetTexture("environment", 16, scene);
+            vi.spyOn(environment, "isReadyOrNotBlocking").mockReturnValue(true);
+            scene.environmentTexture = environment;
+            const material = new OpenPBRMaterial("fuzz budget", scene);
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = material;
+            const light = new SpotLight("IES spotlight", Vector3.Zero(), new Vector3(0, -1, 0), Math.PI / 4, 2, scene);
+            light.iesProfileTexture = new Texture(null, scene);
+            const subMesh = mesh.subMeshes[0];
+            material.isReadyForSubMesh(mesh, subMesh);
+            const defines = subMesh.materialDefines as OpenPBRMaterialDefines;
+            expect(defines.REFLECTION).toBe(true);
+            expect(defines.LIGHTCOUNT).toBe(1);
+
+            material.fuzzWeight = 1;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, subMesh);
+
+            expect(defines.ENVIRONMENTBRDF).toBe(true);
+            expect(defines.FUZZENVIRONMENTBRDF).toBe(true);
+            expect(defines.LIGHTCOUNT).toBe(0);
+        } finally {
+            textureReadiness.mockRestore();
+            scene.dispose();
+            engine.dispose();
+        }
     });
 
     describe("SSS texture readiness blocking", () => {
@@ -407,6 +446,78 @@ describe("OpenPBRMaterial", () => {
                 expect(uniform.firstLinkedKey, `expected ${uniform.name} to have a cached firstLinkedKey`).not.toBe("");
                 expect(uniform.linkedProperties[uniform.firstLinkedKey], `cached firstLinkedKey on ${uniform.name} must point to a real linked property`).toBeDefined();
             }
+        });
+    });
+
+    // The glTF loader gives the emission a coat of its own with _setEmissionCoat. It is not a serialized property,
+    // so clone, serialize and Parse carry it over themselves.
+    describe("Emission coat", () => {
+        function emissionCoatOf(material: OpenPBRMaterial): { weight: number; color: Color3; ior: number } {
+            const fields = material as any;
+            return { weight: fields._emissionCoatWeight.value, color: fields._emissionCoatColor.value, ior: fields._emissionCoatIor.value };
+        }
+
+        function isEmissionCoatDefined(material: OpenPBRMaterial, mesh = CreateBox("box", {}, scene)): boolean {
+            mesh.material = material;
+            material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            return (mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines).EMISSION_COAT;
+        }
+
+        function createMaterialWithEmissionCoat(): OpenPBRMaterial {
+            const material = new OpenPBRMaterial("mat", scene);
+            material.coatWeight = 1;
+            material.emissionColor = new Color3(0.8, 0.8, 0.8);
+            material._setEmissionCoat(0.5, new Color3(0.9, 0.8, 0.7), 1.6);
+            return material;
+        }
+
+        it("is kept by a clone", () => {
+            const material = createMaterialWithEmissionCoat();
+
+            const clone = material.clone("clone");
+
+            expect(isEmissionCoatDefined(clone)).toBe(true);
+            expect(emissionCoatOf(clone)).toEqual({ weight: 0.5, color: new Color3(0.9, 0.8, 0.7), ior: 1.6 });
+        });
+
+        it("stays on a clone whose coat changes, and is independent of the source's", () => {
+            const material = createMaterialWithEmissionCoat();
+            const clone = material.clone("clone");
+            const mesh = CreateBox("box", {}, scene);
+            expect(isEmissionCoatDefined(clone, mesh)).toBe(true);
+
+            clone.coatWeight = 0.25;
+            clone.coatColor = new Color3(0.1, 0.2, 0.3);
+            clone.coatIor = 1.3;
+
+            expect(isEmissionCoatDefined(clone, mesh)).toBe(true);
+            expect(emissionCoatOf(clone)).toEqual({ weight: 0.5, color: new Color3(0.9, 0.8, 0.7), ior: 1.6 });
+
+            emissionCoatOf(clone).color.r = 1;
+            clone._setEmissionCoat(0.1, new Color3(0.2, 0.2, 0.2), 1.2);
+
+            expect(emissionCoatOf(material)).toEqual({ weight: 0.5, color: new Color3(0.9, 0.8, 0.7), ior: 1.6 });
+        });
+
+        it("round-trips through serialize and Parse", () => {
+            const material = createMaterialWithEmissionCoat();
+
+            const parsed = OpenPBRMaterial.Parse(material.serialize(), scene, "");
+
+            expect(isEmissionCoatDefined(parsed)).toBe(true);
+            expect(emissionCoatOf(parsed)).toEqual({ weight: 0.5, color: new Color3(0.9, 0.8, 0.7), ior: 1.6 });
+        });
+
+        it("stays off, and is not serialized, for a material without one", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            material.coatWeight = 1;
+
+            const serialized = material.serialize();
+
+            expect(serialized).not.toHaveProperty("_emissionCoat");
+            expect(isEmissionCoatDefined(material)).toBe(false);
+            expect(isEmissionCoatDefined(material.clone("clone"))).toBe(false);
+            expect(isEmissionCoatDefined(OpenPBRMaterial.Parse(serialized, scene, ""))).toBe(false);
         });
     });
 });

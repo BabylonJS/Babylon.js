@@ -9,6 +9,7 @@ import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type StandardMaterial } from "core/Materials/standardMaterial.pure";
 import { Logger } from "core/Misc/logger";
+import { Observable } from "core/Misc/observable";
 import { type Nullable } from "core/types";
 import { Scene } from "core/scene";
 import {
@@ -1227,6 +1228,45 @@ describe("WebXRLayers", () => {
             expect(babylonLayer.renderTargetTextures).toEqual([]);
             expect(babylonLayer.renderOnlyInRenderTargetTextures).toBe(false);
             replacement.dispose();
+        });
+
+        it("rolls back paired lens-flare session-init and RTT observers when onXRSessionEnded subscription fails", () => {
+            const projectionLayer = { textureWidth: 1024, textureHeight: 512 };
+            const quadLayer = { layout: "mono", width: 0, height: 0, needsRedraw: true, destroy: vi.fn() };
+            const binding = {
+                createProjectionLayer: vi.fn(() => projectionLayer),
+                createQuadLayer: vi.fn(() => quadLayer),
+                getSubImage: vi.fn(),
+            };
+            testGlobals.XRWebGLBinding = vi.fn().mockImplementation(function () {
+                return binding;
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._gl = {};
+            const hookError = new Error("session-end observer hook failed");
+            let shouldThrowOnEndObserverAdded = false;
+            sessionManager.onXRSessionEnded = new Observable<any>(() => {
+                if (shouldThrowOnEndObserverAdded) {
+                    throw hookError;
+                }
+            });
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager);
+            feature.attach();
+
+            const flareSystem: any = { render: vi.fn() };
+            scene.lensFlareSystems.push(flareSystem);
+            const initObserversBefore = sessionManager.onXRSessionInit.observers.filter((o) => !o._willBeUnregistered).length;
+
+            shouldThrowOnEndObserverAdded = true;
+            expect(() => (feature as any)._addLensFlareSystem(flareSystem)).toThrow(hookError);
+
+            expect(sessionManager.onXRSessionInit.observers.filter((o) => !o._willBeUnregistered)).toHaveLength(initObserversBefore);
+            // Triggering onXRSessionInit must not remove the flare system without a matching restore observer.
+            sessionManager.onXRSessionInit.notifyObservers(sessionManager.session);
+            expect(scene.lensFlareSystems).toContain(flareSystem);
+
+            const provider = (feature as any)._layerToRTTProviderMapping.get(quadLayer);
+            expect(provider.onRenderTargetTextureCreatedObservable.observers.filter((o: any) => !o._willBeUnregistered)).toHaveLength(0);
         });
 
         it("uses a Babylon VideoTexture for media fallbacks without taking control of playback", () => {
