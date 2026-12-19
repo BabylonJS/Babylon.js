@@ -7,12 +7,15 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { type MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
-import { type GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import { ThinTexture } from "core/Materials/Textures/thinTexture";
+import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import { Vector3 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
 import { CreateSphere } from "core/Meshes/Builders/sphereBuilder";
 import { type Mesh } from "core/Meshes/mesh";
+import { type PrePassRenderer } from "core/Rendering/prePassRenderer";
 import { Scene } from "core/scene";
 
 import "core/Engines/Extensions/engine.multiview";
@@ -144,6 +147,149 @@ describe("OpenPBRMaterial subsurface scattering with stereo rigs", () => {
         expect(defines(sphere)).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS");
         // the fragments and the geometry buffer cover the render target: the coordinates of a fragment are its texel in the geometry buffer
         expect(bindings).toEqual([{ camera: "camera", fragmentViewport: [0, 0, 128, 64], textureViewport: [0, 0, 1, 1] }]);
+    });
+
+    it("adds the direct light to the irradiance of a geometry buffer renderer that is no longer the scene's", async () => {
+        const { geometryBuffer: legacy, material, sphere } = createScene();
+        scene.activeCamera = new FreeCamera("camera", Vector3.Zero(), scene);
+        const gBufferTexture = (geometryBuffer: GeometryBufferRenderer, type: number) => geometryBuffer.getGBuffer().textures[geometryBuffer.getTextureIndex(type)];
+        // the legacy geometry buffer keeps rendering the irradiance bound to the material
+        scene.customRenderTargets.push(legacy.getGBuffer());
+        const legacyIrradiance = gBufferTexture(legacy, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
+        material.sssIrradianceTexture = legacyIrradiance;
+        material.sssDepthTexture = gBufferTexture(legacy, GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE);
+        await render();
+        const legacyEffect = sphere.subMeshes[0].effect;
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        const current = new GeometryBufferRenderer(scene);
+        current.enableIrradiance = true;
+        current.enableScreenspaceDepth = true;
+        scene.geometryBufferRenderer = current;
+        expect(scene.geometryBufferRenderer).toBe(current);
+        await render();
+        // the irradiance bound still holds the environment lighting only
+        expect(sphere.subMeshes[0].effect).toBe(legacyEffect);
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // an irradiance that includes the direct light, as the prepass and the frame graph render it
+        const irradiance = new InternalTexture(engine, InternalTextureSource.RenderTarget);
+        irradiance.isReady = true;
+        material.sssIrradianceTexture = new ThinTexture(irradiance);
+        await render();
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
+        expect(defines(sphere)).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // the irradiance of the scene's renderer, resolved, then created again with another layout
+        material.sssIrradianceTexture = null;
+        material.sssDepthTexture = null;
+        await render();
+        expect(material.sssIrradianceTexture).toBe(gBufferTexture(current, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE));
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+        const replaced = material.sssIrradianceTexture;
+        current.enablePosition = true;
+        await render();
+        expect(material.sssIrradianceTexture).not.toBe(replaced);
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // a disposed renderer renders its irradiance no more
+        expect(GeometryBufferRenderer._IsIrradianceWithoutDirectLight(legacyIrradiance)).toBe(true);
+        legacy.dispose();
+        expect(GeometryBufferRenderer._IsIrradianceWithoutDirectLight(legacyIrradiance)).toBe(false);
+    });
+
+    it("adds the direct light to the irradiance of a geometry buffer whose textures were created again", async () => {
+        const { geometryBuffer, material, sphere } = createScene();
+        scene.activeCamera = new FreeCamera("camera", Vector3.Zero(), scene);
+        await render();
+        const irradiance = material.sssIrradianceTexture;
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // the same layout, in textures created again
+        const gBuffer = geometryBuffer.getGBuffer();
+        gBuffer.updateCount(gBuffer.count);
+        expect(material.sssIrradianceTexture).not.toBe(irradiance);
+        await render();
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+    });
+
+    it("adds the direct light to the irradiance of a geometry buffer renderer of another scene of the engine", async () => {
+        const otherScene = new Scene(engine);
+        const other = otherScene.enableGeometryBufferRenderer()!;
+        other.enableIrradiance = true;
+        other.enableScreenspaceDepth = true;
+        const otherIrradiance = other.getGBuffer().textures[other.getTextureIndex(GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE)];
+        // the scene of the material has no geometry buffer renderer
+        const material = new OpenPBRMaterial("skin", scene);
+        material.subsurfaceWeight = 1;
+        const sphere = CreateSphere("sphere", { diameter: 1 }, scene);
+        sphere.position.z = 3;
+        sphere.material = material;
+        scene.activeCamera = new FreeCamera("camera", Vector3.Zero(), scene);
+        material.sssIrradianceTexture = otherIrradiance;
+        material.sssDepthTexture = other.getGBuffer().textures[other.getTextureIndex(GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE)];
+        await render();
+        expect(scene.geometryBufferRenderer).toBeFalsy();
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // an irradiance that includes the direct light
+        const irradiance = new InternalTexture(engine, InternalTextureSource.RenderTarget);
+        irradiance.isReady = true;
+        material.sssIrradianceTexture = new ThinTexture(irradiance);
+        await render();
+        expect(defines(sphere)).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
+        expect(defines(sphere)).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+        // disposing the other scene disposes its renderer
+        expect(GeometryBufferRenderer._IsIrradianceWithoutDirectLight(otherIrradiance)).toBe(true);
+        otherScene.dispose();
+        expect(GeometryBufferRenderer._IsIrradianceWithoutDirectLight(otherIrradiance)).toBe(false);
+    });
+
+    it("indexes the irradiance of a geometry buffer renderer only while the renderer renders it", () => {
+        const { geometryBuffer } = createScene();
+        const textureOf = (gBuffer: MultiRenderTarget, type: number) => gBuffer.textures[geometryBuffer.getTextureIndex(type)];
+        const rendered = (texture: ThinTexture) => GeometryBufferRenderer._IsIrradianceWithoutDirectLight(texture);
+
+        // the irradiance only, not the other outputs
+        const first = textureOf(geometryBuffer.getGBuffer(), GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
+        expect(rendered(first)).toBe(true);
+        expect(rendered(textureOf(geometryBuffer.getGBuffer(), GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE))).toBe(false);
+
+        // disabled, then enabled again in another geometry buffer
+        geometryBuffer.enableIrradiance = false;
+        expect(rendered(first)).toBe(false);
+        expect(geometryBuffer.getGBuffer().textures.some(rendered)).toBe(false);
+        geometryBuffer.enableIrradiance = true;
+        const second = textureOf(geometryBuffer.getGBuffer(), GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
+        expect(second).not.toBe(first);
+        expect(rendered(second)).toBe(true);
+
+        // linked to the prepass, which renders the irradiance with the direct light
+        const unlinked = geometryBuffer.getGBuffer();
+        geometryBuffer._linkPrePassRenderer({} as PrePassRenderer);
+        expect(rendered(second)).toBe(false);
+        // unlinked, in another geometry buffer; the one it leaves behind indexes nothing when its textures are created again
+        geometryBuffer._unlinkPrePassRenderer();
+        const third = textureOf(geometryBuffer.getGBuffer(), GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
+        expect(rendered(third)).toBe(true);
+        unlinked.updateCount(unlinked.count);
+        expect(rendered(textureOf(unlinked, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE))).toBe(false);
+        expect(rendered(third)).toBe(true);
+
+        // the geometry buffer disposed on its own
+        geometryBuffer.getGBuffer().dispose();
+        expect(rendered(third)).toBe(false);
+
+        // the renderer disposed, even if its geometry buffer creates its textures again
+        geometryBuffer.enableIrradiance = true;
+        const gBuffer = geometryBuffer.getGBuffer();
+        expect(rendered(textureOf(gBuffer, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE))).toBe(true);
+        geometryBuffer.dispose();
+        expect(rendered(textureOf(gBuffer, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE))).toBe(false);
+        gBuffer.updateCount(gBuffer.count);
+        expect(rendered(textureOf(gBuffer, GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE))).toBe(false);
     });
 
     it("convolves the view of each eye of a side by side rig in the geometry buffer of the eye", async () => {
