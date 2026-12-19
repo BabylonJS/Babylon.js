@@ -9,6 +9,7 @@ import { type EffectiveBackend, type RuntimeProfile } from "../contracts/documen
 import { type RunState } from "../contracts/runner";
 import { type IDocumentService, type IRunService } from "../contracts/services";
 import { type WorkspaceActions } from "../shell/workspaceActions";
+import { NarrowWorkspaceQuery } from "./workspace";
 
 type WorkspaceStatusProps = {
     actions: WorkspaceActions;
@@ -26,6 +27,7 @@ const RuntimeLabels: Record<RuntimeProfile, string> = {
 
 const RunLabels: Record<RunState, string> = { idle: "Idle", preparing: "Preparing", running: "Running", stopped: "Stopped", failed: "Run failed" };
 const BackendLabels: Record<EffectiveBackend, string> = { webgl1: "WebGL 1", webgl2: "WebGL 2", webgpu: "WebGPU" };
+const NarrowStylesMediaQuery = `@media ${NarrowWorkspaceQuery}`;
 
 const useStyles = makeStyles({
     root: {
@@ -38,6 +40,11 @@ const useStyles = makeStyles({
         overflowWrap: "anywhere",
         color: tokens.colorNeutralForeground2,
         borderTop: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
+    },
+    secondary: {
+        [NarrowStylesMediaQuery]: {
+            display: "none",
+        },
     },
 });
 
@@ -108,17 +115,19 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
     return (
         <div className={classes.root} role="group" aria-label="Playground status">
             <Caption1>{RuntimeLabels[runtime]}</Caption1>
-            {version && <Caption1>Version {version}</Caption1>}
-            {backend && <Caption1>{BackendLabels[backend]}</Caption1>}
-            <Caption1 aria-live="polite">{saveState}</Caption1>
+            {version && <Caption1 className={classes.secondary}>Version {version}</Caption1>}
+            {backend && <Caption1 className={classes.secondary}>{BackendLabels[backend]}</Caption1>}
+            <Caption1 className={classes.secondary} aria-live="polite">
+                {saveState}
+            </Caption1>
             {historyRestoreFailed && (
                 <>
                     <Caption1 role="status">Could not open this history entry. The editor still shows the previous document.</Caption1>
                     <Button appearance="subtle" label="Retry opening history entry" onClick={actions.retryHistoryAsync} />
                 </>
             )}
-            {hasUnpinnedDependencies && <Caption1>Saved link is not reproducible: some dependencies are not pinned.</Caption1>}
-            {!actions.availability.save && <Caption1>Save unavailable</Caption1>}
+            {hasUnpinnedDependencies && <Caption1 className={classes.secondary}>Saved link is not reproducible: some dependencies are not pinned.</Caption1>}
+            {!actions.availability.save && <Caption1 className={classes.secondary}>Save unavailable</Caption1>}
             <Caption1 aria-live="polite">{actions.availability.run ? RunLabels[runState] : "Preview execution unavailable"}</Caption1>
             {actions.availability.run && <WorkspaceFps runService={runService} />}
         </div>
