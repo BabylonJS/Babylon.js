@@ -284,7 +284,7 @@ export class DepthRenderer {
             }
 
             // Culling
-            const detNeg = effectiveMesh._getWorldMatrixDeterminant() < 0;
+            const detNeg = effectiveMesh._getWorldMatrixDeterminantForOrientation() < 0;
             let sideOrientation = material._getEffectiveOrientation(renderingMesh);
 
             if (detNeg) {

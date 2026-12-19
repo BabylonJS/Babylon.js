@@ -888,8 +888,11 @@ export class GLTFLoader implements IGLTFLoader {
                 if (node._babylonTransformNode && node._babylonTransformNode.getClassName() === "TransformNode") {
                     transformNodes.push(node._babylonTransformNode);
                 }
-                if (node._babylonTransformNodeForSkin) {
+                if (node._babylonTransformNodeForSkin && node._babylonTransformNodeForSkin !== node._babylonTransformNode) {
                     transformNodes.push(node._babylonTransformNodeForSkin);
+                }
+                if (node._babylonSkinnedMeshNode && node._babylonSkinnedMeshNode.getClassName() === "TransformNode") {
+                    transformNodes.push(node._babylonSkinnedMeshNode);
                 }
             }
         }
@@ -1007,7 +1010,9 @@ export class GLTFLoader implements IGLTFLoader {
         };
 
         const hasMesh = node.mesh != undefined;
-        const hasSkin = this._parent.loadSkins && node.skin != undefined;
+        const gltfMesh = hasMesh ? ArrayItem.Get(`${context}/mesh`, this._gltf.meshes, node.mesh) : undefined;
+        const isSkinnedPrimitive = (primitive: IMeshPrimitive) => primitive.attributes?.JOINTS_0 !== undefined || primitive.attributes?.WEIGHTS_0 !== undefined;
+        const hasSkin = this._parent.loadSkins && node.skin != undefined && !!gltfMesh?.primitives?.some(isSkinnedPrimitive);
 
         if (!hasMesh || hasSkin) {
             const nodeName = node.name || `node${node.index}`;
@@ -1027,44 +1032,66 @@ export class GLTFLoader implements IGLTFLoader {
                 // This code path will place the skinned mesh as a sibling of the skeleton root node without loading the
                 // transform, which effectively ignores the transform of the skinned mesh, as per spec.
 
-                const mesh = ArrayItem.Get(`${context}/mesh`, this._gltf.meshes, node.mesh);
+                const mesh = gltfMesh!;
+                const skinnedMeshes = new Set<AbstractMesh>();
                 promises.push(
-                    this._loadMeshAsync(`/meshes/${mesh.index}`, node, mesh, (babylonTransformNode) => {
-                        const babylonTransformNodeForSkin = node._babylonTransformNodeForSkin!;
+                    this._loadMeshAsync(
+                        `/meshes/${mesh.index}`,
+                        node,
+                        mesh,
+                        (babylonTransformNode) => {
+                            const babylonTransformNodeForSkin = node._babylonTransformNodeForSkin!;
 
-                        // Merge the metadata from the skin node to the skinned mesh in case a loader extension added metadata.
-                        babylonTransformNode.metadata = deepMerge(babylonTransformNodeForSkin.metadata, babylonTransformNode.metadata || {});
+                            node._babylonSkinnedMeshNode = babylonTransformNode;
+                            node._babylonTransformNode = babylonTransformNodeForSkin;
+                            babylonTransformNode.setEnabled(babylonTransformNodeForSkin.isEnabled(false));
 
-                        const skin = ArrayItem.Get(`${context}/skin`, this._gltf.skins, node.skin);
-                        promises.push(
-                            this._loadSkinAsync(`/skins/${skin.index}`, node, skin, (babylonSkeleton) => {
-                                this._forEachPrimitive(node, (babylonMesh) => {
-                                    babylonMesh.skeleton = babylonSkeleton;
-                                });
+                            // Merge the metadata from the skin node to the skinned mesh in case a loader extension added metadata.
+                            babylonTransformNode.metadata = deepMerge(babylonTransformNodeForSkin.metadata, babylonTransformNode.metadata || {});
 
-                                // Wait until all the nodes are parented before parenting the skinned mesh.
-                                this._postSceneLoadActions.push(() => {
-                                    if (skin.skeleton != undefined) {
-                                        // Place the skinned mesh node as a sibling of the skeleton root node.
-                                        // Handle special case when the parent of the skeleton root is the skinned mesh.
-                                        const parentNode = ArrayItem.Get(`/skins/${skin.index}/skeleton`, this._gltf.nodes, skin.skeleton).parent!;
-                                        if (node.index === parentNode.index) {
-                                            babylonTransformNode.parent = babylonTransformNodeForSkin.parent;
-                                        } else {
-                                            babylonTransformNode.parent = parentNode._babylonTransformNode!;
-                                        }
-                                    } else {
-                                        babylonTransformNode.parent = this._rootBabylonMesh;
+                            const skin = ArrayItem.Get(`${context}/skin`, this._gltf.skins, node.skin);
+                            promises.push(
+                                this._loadSkinAsync(`/skins/${skin.index}`, node, skin, (babylonSkeleton) => {
+                                    for (const babylonMesh of skinnedMeshes) {
+                                        babylonMesh.skeleton = babylonSkeleton;
                                     }
 
-                                    this._parent.onSkinLoadedObservable.notifyObservers({ node: babylonTransformNodeForSkin, skinnedNode: babylonTransformNode });
-                                });
-                            })
-                        );
-                    })
+                                    // Wait until all the nodes are parented before parenting the skinned mesh.
+                                    this._postSceneLoadActions.push(() => {
+                                        if (skin.skeleton != undefined) {
+                                            // Place the skinned mesh node as a sibling of the skeleton root node.
+                                            const parentNode = ArrayItem.Get(`/skins/${skin.index}/skeleton`, this._gltf.nodes, skin.skeleton).parent!;
+                                            babylonTransformNode.parent = parentNode._babylonTransformNode!;
+                                        } else {
+                                            babylonTransformNode.parent = this._rootBabylonMesh;
+                                        }
+
+                                        if (skin.skeleton != undefined) {
+                                            const rootNode = ArrayItem.Get(`/skins/${skin.index}/skeleton`, this._gltf.nodes, skin.skeleton)._babylonTransformNode;
+                                            const rootBoneIndex = babylonSkeleton.bones.findIndex((bone) => bone.getTransformNode() === rootNode);
+                                            if (rootBoneIndex !== -1) {
+                                                for (const babylonMesh of skinnedMeshes) {
+                                                    babylonMesh._windingOrderBoneIndex = rootBoneIndex;
+                                                }
+                                            }
+                                        }
+
+                                        this._parent.onSkinLoadedObservable.notifyObservers({ node: babylonTransformNodeForSkin, skinnedNode: babylonTransformNode });
+                                    });
+                                })
+                            );
+                        },
+                        (primitive, babylonMesh) => {
+                            if (isSkinnedPrimitive(primitive)) {
+                                skinnedMeshes.add(babylonMesh);
+                            } else {
+                                babylonMesh.parent = node._babylonTransformNodeForSkin!;
+                            }
+                        }
+                    )
                 );
             } else {
-                const mesh = ArrayItem.Get(`${context}/mesh`, this._gltf.meshes, node.mesh);
+                const mesh = gltfMesh!;
                 promises.push(this._loadMeshAsync(`/meshes/${mesh.index}`, node, mesh, loadNode));
             }
         }
@@ -1086,7 +1113,13 @@ export class GLTFLoader implements IGLTFLoader {
         });
     }
 
-    private _loadMeshAsync(context: string, node: INode, mesh: IMesh, assign: (babylonTransformNode: TransformNode) => void): Promise<TransformNode> {
+    private _loadMeshAsync(
+        context: string,
+        node: INode,
+        mesh: IMesh,
+        assign: (babylonTransformNode: TransformNode) => void,
+        onPrimitive?: (primitive: IMeshPrimitive, babylonMesh: AbstractMesh) => void
+    ): Promise<TransformNode> {
         const primitives = mesh.primitives;
         if (!primitives || !primitives.length) {
             throw new Error(`${context}: Primitives are missing`);
@@ -1108,6 +1141,7 @@ export class GLTFLoader implements IGLTFLoader {
                 this._loadMeshPrimitiveAsync(`${context}/primitives/${primitive.index}`, name, node, mesh, primitive, (babylonMesh) => {
                     node._babylonTransformNode = babylonMesh;
                     node._primitiveBabylonMeshes = [babylonMesh];
+                    onPrimitive?.(primitive, babylonMesh);
                 })
             );
         } else {
@@ -1119,17 +1153,19 @@ export class GLTFLoader implements IGLTFLoader {
                     this._loadMeshPrimitiveAsync(`${context}/primitives/${primitive.index}`, `${name}_primitive${primitive.index}`, node, mesh, primitive, (babylonMesh) => {
                         babylonMesh.parent = node._babylonTransformNode!;
                         node._primitiveBabylonMeshes!.push(babylonMesh);
+                        onPrimitive?.(primitive, babylonMesh);
                     })
                 );
             }
         }
 
-        assign(node._babylonTransformNode!);
+        const babylonTransformNode = node._babylonTransformNode!;
+        assign(babylonTransformNode);
 
         this.logClose();
 
         return Promise.all(promises).then(() => {
-            return node._babylonTransformNode!;
+            return babylonTransformNode;
         });
     }
 
@@ -1497,12 +1533,6 @@ export class GLTFLoader implements IGLTFLoader {
     }
 
     private static _LoadTransform(node: INode, babylonNode: TransformNode): void {
-        // Ignore the TRS of skinned nodes.
-        // See https://github.com/KhronosGroup/glTF/tree/master/specification/2.0#skins (second implementation note)
-        if (node.skin != undefined) {
-            return;
-        }
-
         let position = Vector3.Zero();
         let rotation = Quaternion.Identity();
         let scaling = Vector3.One();
