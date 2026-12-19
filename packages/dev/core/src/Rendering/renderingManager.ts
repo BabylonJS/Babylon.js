@@ -538,6 +538,28 @@ export class RenderingManager {
         }
     }
 
+    /** @internal */
+    public _hasDispatchedParticles(): boolean {
+        for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
+            const group = this._renderingGroups[index];
+            if (group && group._hasDispatchedParticles()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @internal */
+    public _hasDispatchedSprites(): boolean {
+        for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
+            const group = this._renderingGroups[index];
+            if (group && group._hasDispatchedSprites()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Add a submesh to the manager in order to render it this frame
      * @param subMesh The submesh to dispatch
