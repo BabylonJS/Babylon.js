@@ -185,6 +185,7 @@ export class InputManager {
     private _previousStartingPointerTime = 0;
     private _pointerCaptures: { [pointerId: number]: boolean } = {};
     private _meshUnderPointerId: { [pointerId: number]: Nullable<AbstractMesh> } = {};
+    private readonly _exitingPointerOverMesh: { [pointerId: number]: AbstractMesh } = {};
     private _movePointerInfo: Nullable<PointerInfo> = null;
     private _latestPointerMoveEvents = new Map<number, { event: IPointerEvent; pointerX: number; pointerY: number; unTranslatedPointerX: number; unTranslatedPointerY: number }>();
     private _cameraObserverCount = 0;
@@ -2066,10 +2067,38 @@ export class InputManager {
         const underPointerMesh = this._meshUnderPointerId[pointerId];
 
         let actionManager: Nullable<AbstractActionManager>;
-        if (underPointerMesh) {
+        if (underPointerMesh && this._exitingPointerOverMesh[pointerId] !== underPointerMesh) {
             actionManager = underPointerMesh._getActionManagerForTrigger(Constants.ACTION_OnPointerOutTrigger);
             if (actionManager) {
-                actionManager.processTrigger(Constants.ACTION_OnPointerOutTrigger, new ActionEvent(underPointerMesh, this._pointerX, this._pointerY, mesh, evt, { pointerId }));
+                const previousExiting = this._exitingPointerOverMesh[pointerId];
+                this._exitingPointerOverMesh[pointerId] = underPointerMesh;
+                try {
+                    actionManager.processTrigger(Constants.ACTION_OnPointerOutTrigger, new ActionEvent(underPointerMesh, this._pointerX, this._pointerY, mesh, evt, { pointerId }));
+                } catch (error) {
+                    if (this._meshUnderPointerId[pointerId] === underPointerMesh) {
+                        delete this._meshUnderPointerId[pointerId];
+                        if (this._pointerOverMesh === underPointerMesh) {
+                            this._pointerOverMesh = null;
+                        }
+                        if (this._scene.onMeshUnderPointerUpdatedObservable.hasObservers()) {
+                            try {
+                                this._scene.onMeshUnderPointerUpdatedObservable.notifyObservers({
+                                    mesh: null,
+                                    pointerId,
+                                });
+                            } catch {
+                                // Preserve the original pointer-out action error.
+                            }
+                        }
+                    }
+                    throw error;
+                } finally {
+                    if (previousExiting) {
+                        this._exitingPointerOverMesh[pointerId] = previousExiting;
+                    } else {
+                        delete this._exitingPointerOverMesh[pointerId];
+                    }
+                }
             }
         }
 
@@ -2081,6 +2110,9 @@ export class InputManager {
             if (actionManager) {
                 actionManager.processTrigger(Constants.ACTION_OnPointerOverTrigger, new ActionEvent(mesh, this._pointerX, this._pointerY, mesh, evt, { pointerId, pickResult }));
             }
+        } else if (underPointerMesh && this._meshUnderPointerId[pointerId] !== underPointerMesh) {
+            // A reentrant pointer-out action already cleared or replaced the hovered mesh for this pointer; preserve it.
+            return;
         } else {
             delete this._meshUnderPointerId[pointerId];
             this._pointerOverMesh = null;

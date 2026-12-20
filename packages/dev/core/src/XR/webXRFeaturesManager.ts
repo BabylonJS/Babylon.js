@@ -369,7 +369,7 @@ export class WebXRFeaturesManager implements IDisposable {
      */
     constructor(private _xrSessionManager: WebXRSessionManager) {
         // when session starts / initialized - attach
-        this._xrSessionManager.onXRSessionInit.add(() => {
+        const sessionInitObserver = this._xrSessionManager.onXRSessionInit.add(() => {
             const features = this.getEnabledFeatures();
             for (const featureName of features) {
                 const feature = this._features[featureName];
@@ -405,10 +405,15 @@ export class WebXRFeaturesManager implements IDisposable {
                 throw firstError;
             }
         };
-        if (this._xrSessionManager._addMandatorySessionEndedObserver) {
-            this._xrSessionManager._addMandatorySessionEndedObserver(onSessionEnded);
-        } else {
-            this._xrSessionManager.onXRSessionEnded.add(onSessionEnded);
+        try {
+            if (this._xrSessionManager._addMandatorySessionEndedObserver) {
+                this._xrSessionManager._addMandatorySessionEndedObserver(onSessionEnded);
+            } else {
+                this._xrSessionManager.onXRSessionEnded.add(onSessionEnded);
+            }
+        } catch (error) {
+            this._xrSessionManager.onXRSessionInit.remove(sessionInitObserver);
+            throw error;
         }
     }
 

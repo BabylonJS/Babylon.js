@@ -75,6 +75,8 @@ uniform Material {
     vec2 vGeometryCoatTangent;
     float vGeometryThickness;
     vec3 vEmissionColor;
+    vec4 vEmissionCoat;
+    float vEmissionCoatIor;
     float vThinFilmWeight;
     vec2 vThinFilmThickness;
     float vThinFilmIor;

@@ -23,9 +23,11 @@ import { SpriteManager } from "core/Sprites/spriteManager";
 import "core/Sprites/spriteSceneComponent";
 import { WebXRControllerPointerSelection } from "core/XR/features/WebXRControllerPointerSelection";
 import { WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
+import { WebXRExperienceHelper } from "core/XR/webXRExperienceHelper";
 import { WebXRFeaturesManager } from "core/XR/webXRFeaturesManager";
 import { WebXRInput } from "core/XR/webXRInput";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
+import { WebXRState } from "core/XR/webXRTypes";
 
 // Polyfill PointerEvent for the simulated pointer events where the environment lacks it
 if (typeof PointerEvent === "undefined") {
@@ -831,14 +833,16 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         far.attach();
         const farId: number = (far as any)._controllers["shared-id-input"].id;
 
-        // Align near interaction's counter to the same numeric pointer id as far (matching their separate 200+ counters).
-        const prevNearCounter: number = (WebXRNearInteraction as any)._IdCounter;
-        (WebXRNearInteraction as any)._IdCounter = farId;
+        // Simulate two features sharing a numeric pointer id on the session manager so per-owner unregistration is exercised.
+        const allocateSpy = vi.spyOn(sessionManager, "_allocatePointerId").mockImplementation((owner?: object) => {
+            sessionManager._registerSessionPointerId(farId, owner);
+            return farId;
+        });
         const near = new WebXRNearInteraction(sessionManager, { xrInput, useUtilityLayer: false });
         try {
             near.attach();
         } finally {
-            (WebXRNearInteraction as any)._IdCounter = prevNearCounter;
+            allocateSpy.mockRestore();
         }
         const nearId: number = (near as any)._controllers["shared-id-input"].id;
         expect(nearId).toBe(farId);
@@ -911,6 +915,7 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         expect((far as any)._controllers["transient-held"].pointerDownTriggered).toBe(true);
         xrInput.controllers.pop();
         xrInput.onControllerRemovedObservable.notifyObservers(heldInput);
+        heldInput._onDisposedObservable.notifyObservers(heldInput);
         expect((sessionManager as any)._sessionPointerIds.has(heldId)).toBe(true);
 
         frame();
@@ -1468,5 +1473,212 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         far.dispose();
         meshB.dispose();
         spriteManager.dispose();
+    });
+
+    it("keeps a retiring near controller discoverable via getXRControllerByPointerId during its in-frame terminal cancel and removes it afterward", async () => {
+        await startSession();
+        const { input } = createInput("near-retiring");
+        const near = new WebXRNearInteraction(sessionManager, { xrInput: createXRInput(input), useUtilityLayer: false });
+        near.attach();
+        const nearId: number = (near as any)._controllers["near-retiring"].id;
+        (near as any)._controllers["near-retiring"].touchCollisionMesh.isPickable = false;
+        const nearTarget = MeshBuilder.CreateBox("nearTargetRetire", { size: 1 }, scene);
+        nearTarget.position.x = 3;
+        nearTarget.computeWorldMatrix(true);
+        vi.spyOn(near as any, "_pickWithSphere").mockImplementation(() => {
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.pickedMesh = nearTarget;
+            pick.pickedPoint = new Vector3(2.5, 0, 0);
+            pick.distance = 0.01;
+            return pick;
+        });
+        frame();
+        expect(near.getXRControllerByPointerId(nearId)).toBe(input);
+
+        let controllerSeenDuringCancel: unknown = "not-called";
+        scene.onPointerObservable.add((pointerInfo) => {
+            const event = pointerInfo.event as IPointerEvent;
+            if (event.pointerId === nearId && event._pressCanceled) {
+                controllerSeenDuringCancel = near.getXRControllerByPointerId(event.pointerId);
+            }
+        }, PointerEventTypes.POINTERUP);
+
+        sessionManager.inXRFrameLoop = true;
+        try {
+            near.detach();
+        } finally {
+            sessionManager.inXRFrameLoop = false;
+        }
+
+        expect(controllerSeenDuringCancel).toBe(input);
+        expect(near.getXRControllerByPointerId(nearId)).toBeNull();
+        near.dispose();
+    });
+
+    it("detaches features, disposes XR inputs, and restores XR camera/state even when a first-inserted public onXRSessionEnded observer sets skipNextObservers", async () => {
+        const originalCamera = scene.activeCamera!;
+        let endListener: (() => void) | undefined;
+        const inputSourcesChangeListeners: Array<(evt: any) => void> = [];
+        const session: any = {
+            addEventListener: (type: string, listener: any) => {
+                if (type === "end") {
+                    endListener = listener;
+                } else if (type === "inputsourceschange") {
+                    inputSourcesChangeListeners.push(listener);
+                }
+            },
+            removeEventListener: vi.fn(),
+            requestReferenceSpace: vi.fn().mockResolvedValue({}),
+            updateRenderState: vi.fn(),
+            end: vi.fn(async () => {
+                endListener?.();
+            }),
+        };
+        const prevXrDescriptor = Object.getOwnPropertyDescriptor(navigator, "xr");
+        Object.defineProperty(navigator, "xr", {
+            value: { isSessionSupported: vi.fn().mockResolvedValue(true), requestSession: vi.fn().mockResolvedValue(session) },
+            configurable: true,
+        });
+        try {
+            const experience = await WebXRExperienceHelper.CreateAsync(scene);
+            const manager = experience.sessionManager;
+            const xrInput = new WebXRInput(manager, experience.camera, { disableOnlineControllerRepository: true, doNotLoadControllerMeshes: true });
+            const feature = new WebXRNearInteraction(manager, { xrInput, useUtilityLayer: false });
+            (experience.featuresManager as any)._features["near-test"] = { featureImplementation: feature, enabled: true, version: 1 };
+
+            vi.spyOn(manager, "runXRRenderLoop").mockImplementation(() => {});
+            const renderTargetProvider = {
+                initializeXRLayerAsync: vi.fn().mockResolvedValue({}),
+                xrLayer: {},
+                dispose: vi.fn(),
+            } as any;
+
+            await experience.enterXRAsync("immersive-vr", "local-floor", renderTargetProvider);
+            expect(scene.activeCamera).toBe(experience.camera);
+            expect(experience.state).toBe(WebXRState.ENTERING_XR);
+            feature.attach();
+            expect(feature.attached).toBe(true);
+
+            const source = {
+                handedness: "right",
+                targetRayMode: "tracked-pointer",
+                targetRaySpace: {},
+                gripSpace: {},
+                profiles: [],
+            } as unknown as XRInputSource;
+            inputSourcesChangeListeners.forEach((fn) => fn({ added: [source], removed: [] }));
+            expect(xrInput.controllers.length).toBe(1);
+            const disposeSpy = vi.spyOn(xrInput.controllers[0], "dispose");
+
+            const publicEvents: string[] = [];
+            // Public observer inserted FIRST (ahead of engine handlers) sets skipNextObservers
+            manager.onXRSessionEnded.add(
+                (_, eventState) => {
+                    publicEvents.push("first-public");
+                    eventState.skipNextObservers = true;
+                },
+                undefined,
+                true
+            );
+            manager.onXRSessionEnded.add(() => {
+                publicEvents.push("second-public");
+            });
+
+            endListener!();
+
+            // Public short-circuiting still skips subsequent public observers
+            expect(publicEvents).toEqual(["first-public"]);
+            // Mandatory XR teardown still detaches features, disposes input sources, and restores camera/state
+            expect(feature.attached).toBe(false);
+            expect(xrInput.controllers.length).toBe(0);
+            expect(disposeSpy).toHaveBeenCalledTimes(1);
+            expect(experience.state).toBe(WebXRState.NOT_IN_XR);
+            expect(scene.activeCamera).toBe(originalCamera);
+            expect(scene.cameraToUseForPointers).toBeNull();
+
+            feature.dispose();
+            xrInput.dispose();
+            experience.dispose();
+        } finally {
+            if (prevXrDescriptor) {
+                Object.defineProperty(navigator, "xr", prevXrDescriptor);
+            } else {
+                delete (navigator as any).xr;
+            }
+        }
+    });
+
+    it("notifies late onXRSessionEnded listeners when notifyIfTriggered is enabled, with or without existing/throwing observers", async () => {
+        const runSessionWithLateListener = async (configureObservers: (manager: WebXRSessionManager) => void, expectThrow: boolean) => {
+            let endListener: (() => void) | undefined;
+            const session: any = {
+                addEventListener: (type: string, listener: any) => {
+                    if (type === "end") {
+                        endListener = listener;
+                    }
+                },
+                removeEventListener: vi.fn(),
+                requestReferenceSpace: vi.fn().mockResolvedValue({}),
+                updateRenderState: vi.fn(),
+                end: vi.fn(async () => {
+                    endListener?.();
+                }),
+            };
+            const prevXrDescriptor = Object.getOwnPropertyDescriptor(navigator, "xr");
+            Object.defineProperty(navigator, "xr", {
+                value: { isSessionSupported: vi.fn().mockResolvedValue(true), requestSession: vi.fn().mockResolvedValue(session) },
+                configurable: true,
+            });
+            try {
+                const manager = new WebXRSessionManager(scene);
+                await manager.initializeAsync();
+                manager.onXRSessionEnded.notifyIfTriggered = true;
+                configureObservers(manager);
+                await manager.initializeSessionAsync("immersive-vr");
+
+                let thrownError: unknown = null;
+                try {
+                    endListener!();
+                } catch (error) {
+                    thrownError = error;
+                }
+                expect(thrownError instanceof Error ? thrownError.message : thrownError).toBe(expectThrow ? "observer boom" : null);
+
+                const lateCalls: Array<unknown> = [];
+                manager.onXRSessionEnded.add((data) => {
+                    lateCalls.push(data);
+                });
+                expect(lateCalls).toEqual([null]);
+                manager.dispose();
+            } finally {
+                if (prevXrDescriptor) {
+                    Object.defineProperty(navigator, "xr", prevXrDescriptor);
+                } else {
+                    delete (navigator as any).xr;
+                }
+            }
+        };
+
+        // 1. Existing listener present (default manager mandatory listener + app listener).
+        const existingCalls: Array<unknown> = [];
+        await runSessionWithLateListener((manager) => {
+            manager.onXRSessionEnded.add((data) => {
+                existingCalls.push(data);
+            });
+        }, false);
+        expect(existingCalls).toEqual([null]);
+
+        // 2. Existing listener throws during session end.
+        await runSessionWithLateListener((manager) => {
+            manager.onXRSessionEnded.add(() => {
+                throw new Error("observer boom");
+            });
+        }, true);
+
+        // 3. Zero observers registered on onXRSessionEnded.
+        await runSessionWithLateListener((manager) => {
+            manager.onXRSessionEnded.clear();
+        }, false);
     });
 });

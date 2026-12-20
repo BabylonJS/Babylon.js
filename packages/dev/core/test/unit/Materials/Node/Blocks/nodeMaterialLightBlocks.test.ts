@@ -325,14 +325,16 @@ describe("Node material light blocks", () => {
             const fallbackViewDeclaration = isWGSL ? "uniformu_view:mat4x4f;" : "uniformmat4u_view;";
             const viewDepthDeclaration = isWGSL ? "varyingvViewDepth:f32;" : "varyingfloatvViewDepth;";
             const viewDepthOutput = isWGSL ? "vertexOutputs.vViewDepth=" : "vViewDepth=";
-            // The depth slices of light 0, a member of its uniform block, or a uniform of its own without uniform buffers
-            const sliceData = uniformBuffers ? "light0.vSliceData" : "vSliceData0";
+            // The depth slices of light 0, a member of its uniform block, or a uniform of its own without uniform buffers. Their width and
+            // what else they pack (the origin of the viewport) belong to the clustered light container: only their name matters here
+            const sliceData = uniformBuffers ? String.raw`light0\.vSliceData` : "vSliceData0";
             const sliceDataDeclaration = isWGSL
-                ? /structLight0\{[^}]*vSliceData:vec2f/
+                ? /structLight0\{[^}]*vSliceData:vec\df/
                 : uniformBuffers
-                  ? /uniformLight0\{[^}]*vec2vSliceData;[^}]*\}light0;/
-                  : /uniformvec2vSliceData0;/;
-            const clusteredLookup = `getClusteredSliceIndex(${sliceData},${isWGSL ? "fragmentInputs." : ""}vViewDepth)`;
+                  ? /uniformLight0\{[^}]*vec\dvSliceData;[^}]*\}light0;/
+                  : /uniformvec\dvSliceData0;/;
+            /** The lookup of the depth slice of light 0 from the given view depth, whichever components of the slice data it reads */
+            const clusteredLookup = (viewDepth: string) => new RegExp(String.raw`getClusteredSliceIndex\(${sliceData}(\.[xyzw]+)?,${viewDepth}\)`);
 
             /** Checks that the effect reads the view depth of clustered lights, which the vertex shader writes from the view matrix */
             const expectClusteredViewDepth = (material: NodeMaterial, viewMatrix: string) => {
@@ -340,7 +342,7 @@ describe("Node material light blocks", () => {
                 expect(defines).toContain("#define CLUSTLIGHT0\n");
                 expect(defines).toMatch(/#define CLUSTLIGHT_BATCH [1-9]/);
                 // The clustered lighting reads the view depth, and the depth slices of light 0 as they are declared...
-                expect(fragment).toContain(clusteredLookup);
+                expect(fragment).toMatch(clusteredLookup(isWGSL ? String.raw`fragmentInputs\.vViewDepth` : "vViewDepth"));
                 expect(fragment).toMatch(sliceDataDeclaration);
                 // ...which both stages declare and the vertex shader writes
                 expect(fragment).toContain(viewDepthDeclaration);
@@ -575,7 +577,7 @@ describe("Node material light blocks", () => {
                     expect(vertex).not.toContain("vViewDepth");
                     expect(fragment).not.toContain(viewDepthDeclaration);
                     expect(fragment).toContain(isWGSL ? `varvViewDepth:f32=${sign}(${fallbackView}*` : `floatvViewDepth=${sign}(${fallbackView}*`);
-                    expect(fragment).toContain(`getClusteredSliceIndex(${sliceData},vViewDepth)`);
+                    expect(fragment).toMatch(clusteredLookup("vViewDepth"));
                     expect(fragment).toMatch(sliceDataDeclaration);
                     expect(fragment).toContain(fallbackViewDeclaration);
                     expect(bindFallbackViews(material, mesh)).toEqual([scene.getViewMatrix()]);

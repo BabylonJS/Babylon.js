@@ -71,7 +71,10 @@ export class Geometry implements IGetSetVerticesData {
     /** @internal */
     public _delayInfo: Array<string>;
     private _indexBuffer: Nullable<DataBuffer>;
-    private _indexBufferIsUpdatable = false;
+    /** @internal */
+    public _indexBufferIsUpdatable = false;
+    /** @internal */
+    public _boundingSnapshotVersion = 0;
     /** @internal */
     public _boundingInfo: Nullable<BoundingInfo>;
     /** @internal */
@@ -284,6 +287,9 @@ export class Geometry implements IGetSetVerticesData {
         if (this._vertexBuffers[kind]) {
             this._vertexBuffers[kind].dispose();
             delete this._vertexBuffers[kind];
+            if (kind === VertexBuffer.PositionKind) {
+                this._boundingSnapshotVersion++;
+            }
             this._invalidateVertexBuffers();
         }
 
@@ -314,6 +320,7 @@ export class Geometry implements IGetSetVerticesData {
         const numOfMeshes = meshes.length;
 
         if (kind === VertexBuffer.PositionKind) {
+            this._boundingSnapshotVersion++;
             this._totalVertices = totalVertices ?? buffer._maxVerticesCount;
 
             this._updateExtend(this.useBoundingInfoFromGeometry && this._boundingInfo ? null : buffer.getFloatData(this._totalVertices));
@@ -326,6 +333,7 @@ export class Geometry implements IGetSetVerticesData {
             for (let index = 0; index < numOfMeshes; index++) {
                 const mesh = meshes[index];
                 mesh.buildBoundingInfo(minimum, maximum);
+                mesh._hasCustomBoundingInfo = false;
                 mesh._createGlobalSubMesh(mesh.isUnIndexed);
                 mesh.computeWorldMatrix(true);
                 mesh.synchronizeInstances();
@@ -358,6 +366,9 @@ export class Geometry implements IGetSetVerticesData {
         if (vertexBuffer._alignedBuffer !== alignedBuffer) {
             this._invalidateVertexBuffers();
         }
+        if (kind === VertexBuffer.PositionKind) {
+            this._boundingSnapshotVersion++;
+        }
         this._notifyUpdate(kind);
     }
 
@@ -383,6 +394,7 @@ export class Geometry implements IGetSetVerticesData {
         }
 
         if (kind === VertexBuffer.PositionKind) {
+            this._boundingSnapshotVersion++;
             this._updateBoundingInfo(updateExtends, data);
         }
         this._notifyUpdate(kind);
@@ -403,6 +415,7 @@ export class Geometry implements IGetSetVerticesData {
                 } else {
                     mesh.buildBoundingInfo(this._extend.minimum, this._extend.maximum);
                 }
+                mesh._hasCustomBoundingInfo = false;
 
                 const subMeshes = mesh.subMeshes;
                 for (const subMesh of subMeshes) {
@@ -592,6 +605,7 @@ export class Geometry implements IGetSetVerticesData {
         if (!this._indexBufferIsUpdatable) {
             this.setIndices(indices, null, true);
         } else {
+            this._boundingSnapshotVersion++;
             const needToUpdateSubMeshes = indices.length !== this._indices.length;
 
             if (!gpuMemoryOnly) {
@@ -614,6 +628,7 @@ export class Geometry implements IGetSetVerticesData {
      * @param is32Bits Defines if the indices are 32 bits. If null (default), the value is guessed from the number of vertices
      */
     public setIndexBuffer(indexBuffer: DataBuffer, totalVertices: number, totalIndices: number, is32Bits: Nullable<boolean> = null): void {
+        this._boundingSnapshotVersion++;
         this._indices = [];
         this._indexBufferIsUpdatable = false;
         this._indexBuffer = indexBuffer;
@@ -642,6 +657,7 @@ export class Geometry implements IGetSetVerticesData {
      * @param dontForceSubMeshRecreation defines a boolean indicating that we don't want to force the recreation of sub-meshes if we don't have to (false by default)
      */
     public setIndices(indices: IndicesArray, totalVertices: Nullable<number> = null, updatable: boolean = false, dontForceSubMeshRecreation = false): void {
+        this._boundingSnapshotVersion++;
         if (this._indexBuffer) {
             this._engine._releaseBuffer(this._indexBuffer);
         }
@@ -813,6 +829,7 @@ export class Geometry implements IGetSetVerticesData {
                     this._updateExtend();
                 }
                 mesh.buildBoundingInfo(this._extend.minimum, this._extend.maximum);
+                mesh._hasCustomBoundingInfo = false;
 
                 mesh._createGlobalSubMesh(mesh.isUnIndexed);
 

@@ -386,6 +386,22 @@ void main(void) {
         material_surface_emission *=  vEmissionColorInfos.y;
     #endif
     material_surface_emission *= vLightingIntensity.y;
+    // OpenPBR puts emission beneath the coat. As in the reference open_pbr_surface graph, the coat tints it by
+    // coat_color and passes its Fresnel transmission: lerp(1, coat_color * (1 - F_coat(NdotV)), coat_weight).
+    // The reflectance has coat_weight folded into F0 and F90, so its Schlick value is coat_weight * F_coat.
+    #ifdef EMISSION_COAT
+        // The emission has a coat of its own (OpenPBRMaterial._setEmissionCoat): its color and weight are in
+        // vEmissionCoat, its IOR in vEmissionCoatIor, and it takes the coat's normal.
+        vec3 emission_coat_color = vEmissionCoat.rgb;
+        float emission_coat_weight = vEmissionCoat.a;
+        ReflectanceParams emissionCoatReflectance = dielectricReflectance(vEmissionCoatIor, 1.0, vec3(1.0), emission_coat_weight);
+    #else
+        vec3 emission_coat_color = coat_color;
+        float emission_coat_weight = coat_weight;
+        ReflectanceParams emissionCoatReflectance = coatReflectance;
+    #endif
+    float coatEmissionFresnel = fresnelSchlickGGX(min(coatGeoInfo.NdotV, 1.0), emissionCoatReflectance.F0, emissionCoatReflectance.F90);
+    material_surface_emission *= mix(vec3(1.0), emission_coat_color, emission_coat_weight) - emission_coat_color * coatEmissionFresnel;
 
     // _____________________________ Final Color Composition ________________________
     #define CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION

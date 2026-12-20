@@ -29,6 +29,7 @@ import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { AdvancedDynamicTexture } from "gui/2D/advancedDynamicTexture";
 import { Button } from "gui/2D/controls/button";
 import { type Control } from "gui/2D/controls/control";
+import { Rectangle } from "gui/2D/controls/rectangle";
 import { Slider } from "gui/2D/controls/sliders/slider";
 import { StackPanel } from "gui/2D/controls/stackPanel";
 import { VirtualKeyboard } from "gui/2D/controls/virtualKeyboard";
@@ -2835,6 +2836,257 @@ describe("GUI and a pointer up whose press was canceled", () => {
 
             expect(typed).toEqual(["a", "b"]);
             texture.dispose();
+        });
+    });
+
+    describe("a pointer out without a pick", () => {
+        it("a GUI3D control hovered through a utility layer with its own render camera hears the pointer leave, and the layer and manager keep nothing of it", () => {
+            const manager = new GUI3DManager(scene);
+            const layer = manager.utilityLayer!;
+            const renderCamera = new FreeCamera("renderCamera", new Vector3(0, 0, -10), scene);
+            layer.setRenderCamera(renderCamera);
+            const utilityLayerScene = layer.utilityLayerScene;
+            const control = new MeshButton3D(createBox("button", utilityLayerScene), "button");
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+            const heard: string[] = [];
+            control.onPointerEnterObservable.add(() => heard.push("enter"));
+            control.onPointerOutObservable.add(() => heard.push("out"));
+            // The layer picks through its render camera at the scene's pointer coordinates: the center of the screen, on the control
+            scene.pointerX = 128;
+            scene.pointerY = 128;
+            scene.simulatePointerMove(utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!, pointer);
+            expect(heard).toEqual(["enter"]);
+            expect(manager._lastControlOver[pointer.pointerId]).toBe(control);
+
+            scene._inputManager._simulatePointerOut(pointer.pointerId);
+
+            expect(heard).toEqual(["enter", "out"]);
+            expect(manager._lastControlOver[pointer.pointerId]).toBeUndefined();
+            expect((layer as any)._lastPointerEvents[pointer.pointerId]).toBeUndefined();
+            // Another pointer's hover is not touched
+            scene._inputManager._simulatePointerOut(otherPointer.pointerId);
+            expect(heard).toEqual(["enter", "out"]);
+            manager.dispose();
+        });
+
+        it("a main-scene mesh and a control of a texture on a mesh, hovered by the pointer, each hear it leave once", () => {
+            const plane = MeshBuilder.CreatePlane("plane", { size: 2 }, scene);
+            plane.material = new StandardMaterial("plane", scene);
+            plane.computeWorldMatrix(true);
+            const texture = AdvancedDynamicTexture.CreateForMesh(plane, 1024, 1024);
+            texture.rootContainer._currentMeasure.copyFromFloats(0, 0, 1024, 1024);
+            const button = Button.CreateSimpleButton("button", "button");
+            texture.addControl(button);
+            button._currentMeasure.copyFromFloats(0, 0, 1024, 1024);
+            const heard = observe2D(button);
+            const meshHeard: string[] = [];
+            plane.actionManager = new ActionManager(scene);
+            plane.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => meshHeard.push("out")));
+            scene.simulatePointerMove(scene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!, pointer);
+            expect(heard).toEqual(["enter"]);
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(pointer.pointerId)).toBe(plane);
+
+            scene._inputManager._simulatePointerOut(pointer.pointerId);
+            scene._inputManager._simulatePointerOut(pointer.pointerId);
+
+            expect(heard).toEqual(["enter", "out"]);
+            expect(meshHeard).toEqual(["out"]);
+            expect(texture._lastControlOver[pointer.pointerId]).toBeUndefined();
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(pointer.pointerId)).toBeNull();
+            texture.dispose();
+        });
+
+        it("keeps a 2D control hovered when only one of two hovering pointers leaves via _simulatePointerOut, so the other still clicks", () => {
+            const texture = AdvancedDynamicTexture.CreateFullscreenUI("uiTwoPtrs", true, scene);
+            texture.rootContainer._currentMeasure.copyFromFloats(0, 0, 256, 256);
+            const button = Button.CreateSimpleButton("twoPtrBtn", "twoPtrBtn");
+            texture.addControl(button);
+            button._currentMeasure.copyFromFloats(0, 0, 256, 256);
+            const heard = observe2D(button);
+
+            const pick = new PickingInfo();
+            scene.pointerX = 128;
+            scene.pointerY = 128;
+            // Pointer A (pointer) and Pointer B (otherPointer) both hover the button
+            scene.simulatePointerMove(pick, pointer);
+            scene.simulatePointerMove(pick, otherPointer);
+            expect(texture._lastControlOver[pointer.pointerId]).toBe(button);
+            expect(texture._lastControlOver[otherPointer.pointerId]).toBe(button);
+
+            // Pointer B presses, then pointer A leaves via _simulatePointerOut: button must stay hovered for B
+            scene.simulatePointerDown(pick, otherPointer);
+            scene._inputManager._simulatePointerOut(pointer.pointerId);
+            expect(texture._lastControlOver[pointer.pointerId]).toBeUndefined();
+            expect(texture._lastControlOver[otherPointer.pointerId]).toBe(button);
+            expect(heard).not.toContain("out");
+
+            // Pointer B releases normally and clicks
+            scene.simulatePointerUp(pick, otherPointer);
+            expect(heard).toContain("click");
+
+            // When the last pointer (B) leaves, pointer-out fires once
+            scene._inputManager._simulatePointerOut(otherPointer.pointerId);
+            expect(heard.filter((e) => e === "out")).toHaveLength(1);
+            texture.dispose();
+        });
+
+        it("removes the previous simulated pointer-out observer when attachToMesh is called twice so dispose leaks no listeners", () => {
+            const plane1 = MeshBuilder.CreatePlane("plane1", { size: 2 }, scene);
+            const plane2 = MeshBuilder.CreatePlane("plane2", { size: 2 }, scene);
+            const liveSimOut = () => scene._inputManager._onSimulatedPointerOutObservable.observers.filter((o) => !o._willBeUnregistered).length;
+            const liveCanvasOut = () => engine.onCanvasPointerOutObservable.observers.filter((o) => !o._willBeUnregistered).length;
+            const beforeSimOut = liveSimOut();
+            const beforeCanvasOut = liveCanvasOut();
+
+            const texture = AdvancedDynamicTexture.CreateForMesh(plane1, 512, 512);
+            texture.attachToMesh(plane2);
+
+            expect(liveSimOut()).toBe(beforeSimOut + 1);
+            expect(liveCanvasOut()).toBe(beforeCanvasOut + 1);
+
+            texture.dispose();
+            expect(liveSimOut()).toBe(beforeSimOut);
+            expect(liveCanvasOut()).toBe(beforeCanvasOut);
+        });
+
+        it("does not let a pointer-blocking child keep its exposed parent container hovered on simulated pointer-out", () => {
+            const texture = AdvancedDynamicTexture.CreateFullscreenUI("uiBlockingChild", true, scene);
+            texture.rootContainer._currentMeasure.copyFromFloats(0, 0, 256, 256);
+
+            const container = new Rectangle("exposedContainer");
+            container.isPointerBlocker = false;
+            container.isHitTestVisible = true;
+            texture.addControl(container);
+            container._currentMeasure.copyFromFloats(0, 0, 256, 256);
+
+            const childButton = Button.CreateSimpleButton("blockingChild", "blockingChild");
+            childButton.isPointerBlocker = true;
+            container.addControl(childButton);
+            childButton._currentMeasure.copyFromFloats(128, 0, 128, 256);
+
+            const containerHeard = observe2D(container);
+            const buttonHeard = observe2D(childButton);
+
+            const pick = new PickingInfo();
+            // Pointer A hovers the exposed left half of container
+            scene.pointerX = 32;
+            scene.pointerY = 128;
+            scene.simulatePointerMove(pick, pointer);
+            expect(texture._lastControlOver[pointer.pointerId]).toBe(container);
+            expect(containerHeard).toEqual(["enter"]);
+
+            // Pointer B hovers the blocking child button on the right half (enter stops at button)
+            scene.pointerX = 200;
+            scene.pointerY = 128;
+            scene.simulatePointerMove(pick, otherPointer);
+            expect(texture._lastControlOver[otherPointer.pointerId]).toBe(childButton);
+            expect(buttonHeard).toEqual(["enter"]);
+
+            // Pointer A leaves via _simulatePointerOut: blocking child B must NOT keep container hovered
+            scene._inputManager._simulatePointerOut(pointer.pointerId);
+            expect(containerHeard).toEqual(["enter", "out"]);
+            expect(buttonHeard).toEqual(["enter"]);
+
+            // Pointer B leaving clears the button
+            scene._inputManager._simulatePointerOut(otherPointer.pointerId);
+            expect(buttonHeard).toEqual(["enter", "out"]);
+            texture.dispose();
+        });
+
+        it("still delivers the same canvas-out event to a second texture when the first disposes inside its out handler", () => {
+            const texture1 = AdvancedDynamicTexture.CreateFullscreenUI("uiCanvasOut1", true, scene);
+            texture1.rootContainer._currentMeasure.copyFromFloats(0, 0, 256, 256);
+            const button1 = Button.CreateSimpleButton("btnCanvasOut1", "btn1");
+            texture1.addControl(button1);
+            button1._currentMeasure.copyFromFloats(0, 0, 128, 256);
+
+            const texture2 = AdvancedDynamicTexture.CreateFullscreenUI("uiCanvasOut2", true, scene);
+            texture2.rootContainer._currentMeasure.copyFromFloats(0, 0, 256, 256);
+            const button2 = Button.CreateSimpleButton("btnCanvasOut2", "btn2");
+            texture2.addControl(button2);
+            button2._currentMeasure.copyFromFloats(128, 0, 128, 256);
+
+            const heard1 = observe2D(button1);
+            const heard2 = observe2D(button2);
+            button1.onPointerOutObservable.add(() => {
+                texture1.dispose();
+            });
+
+            const pick = new PickingInfo();
+            scene.pointerX = 32;
+            scene.pointerY = 128;
+            scene.simulatePointerMove(pick, pointer);
+            expect(texture1._lastControlOver[pointer.pointerId]).toBe(button1);
+
+            scene.pointerX = 200;
+            scene.pointerY = 128;
+            scene.simulatePointerMove(pick, pointer);
+            expect(texture2._lastControlOver[pointer.pointerId]).toBe(button2);
+
+            // Manually hover pointer on texture1 as well so both textures hold hover for the same pointerId
+            texture1._lastControlOver[pointer.pointerId] = button1;
+
+            engine.onCanvasPointerOutObservable.notifyObservers({ pointerId: pointer.pointerId } as PointerEvent);
+
+            expect(heard1).toContain("out");
+            expect(heard2).toContain("out");
+            expect(texture2._lastControlOver[pointer.pointerId]).toBeUndefined();
+            texture2.dispose();
+        });
+
+        it("clears hover on mobile xr after a rejected back-side TouchButton3D press and keeps hover-generation bounded", () => {
+            const origIsMobile = engine.hostInformation.isMobile;
+            engine.hostInformation.isMobile = true;
+            const manager = new GUI3DManager(scene);
+            try {
+                const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+                const touchButton = new TouchButton3D("mobileBackSideBtn");
+                manager.addControl(touchButton);
+                const mesh = MeshBuilder.CreateBox("mobileBackSideMesh", { size: 1 }, utilityLayerScene);
+                mesh.computeWorldMatrix(true);
+                touchButton.collisionMesh = mesh;
+                touchButton.collidableFrontDirection = new Vector3(0, 0, -1);
+
+                // Finger is BEHIND the button (z > 0 when front direction is (0, 0, -1)), so press is rejected
+                const backFinger = MeshBuilder.CreateSphere("backFinger", { diameter: 0.1 }, utilityLayerScene);
+                backFinger.position.set(0, 0, 0.5);
+                backFinger.computeWorldMatrix(true);
+                const backPick = () => {
+                    const pick = new PickingInfo();
+                    pick.hit = true;
+                    pick.pickedMesh = mesh;
+                    pick.pickedPoint = Vector3.Zero();
+                    pick.originMesh = backFinger;
+                    return pick;
+                };
+                vi.spyOn(utilityLayerScene, "pick").mockImplementation(() => backPick());
+
+                const xrPointer: PointerEventInit = { pointerId: 350, pointerType: "xr" };
+                scene.simulatePointerMove(backPick(), xrPointer);
+                expect(manager._lastControlOver[350]).toBe(touchButton);
+
+                // Down is swallowed into POINTERMOVE; up is also downgraded into POINTERMOVE by TouchButton3D
+                // but must NOT count as a reentrant hover renewal, so mobile XR pointer-out still clears hover.
+                scene.simulatePointerDown(backPick(), xrPointer);
+                scene.simulatePointerUp(backPick(), xrPointer);
+                expect(manager._lastControlOver[350]).toBeUndefined();
+                expect(manager._lastControlOverGeneration[350]).toBeUndefined();
+
+                // Repeated fresh XR pointer IDs hovering and leaving must leave the generation table empty
+                for (let id = 400; id < 415; id++) {
+                    const p: PointerEventInit = { pointerId: id, pointerType: "xr" };
+                    scene.simulatePointerMove(backPick(), p);
+                    expect(manager._lastControlOver[id]).toBe(touchButton);
+                    scene.simulatePointerUp(backPick(), p);
+                    expect(manager._lastControlOver[id]).toBeUndefined();
+                    expect(manager._lastControlOverGeneration[id]).toBeUndefined();
+                }
+                expect(Object.keys(manager._lastControlOverGeneration)).toHaveLength(0);
+            } finally {
+                manager.dispose();
+                engine.hostInformation.isMobile = origIsMobile;
+            }
         });
     });
 });

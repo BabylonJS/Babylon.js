@@ -1195,27 +1195,42 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             import("../../Misc/dumpTools.pure").then((module) => (this._dumpTools = module));
         }
 
-        this._objectRenderer.prepareRenderList();
+        const scene = this.getScene()!;
+        const engine = scene.getEngine();
+
+        // The effects requested while the target prepares and checks its own content are requests of the target. The bind and unbind
+        // observers stay outside of that: an application can request effects of the ordinary scene from them.
+        engine._renderTargetWorkDepth++;
+        try {
+            this._objectRenderer.prepareRenderList();
+        } finally {
+            engine._renderTargetWorkDepth--;
+        }
 
         // no draw: the view histories must not advance
-        const scene = this.getScene()!;
         const viewHistoryIsReadOnly = scene._viewHistoryIsReadOnly;
         scene._viewHistoryIsReadOnly = true;
 
-        this.onBeforeBindObservable.notifyObservers(this);
+        this._notifyOutsideRenderTargetWork(engine, this.onBeforeBindObservable);
 
         // the passes of the eyes are alike: the first one tells if they are ready
         const eyes = this._getMultiviewEyes();
         const activeCamera = this._objectRenderer.activeCamera;
-        if (eyes) {
-            this._objectRenderer.activeCamera = eyes[0];
+        let isReady: boolean;
+        engine._renderTargetWorkDepth++;
+        try {
+            if (eyes) {
+                this._objectRenderer.activeCamera = eyes[0];
+            }
+
+            this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
+
+            isReady = this._objectRenderer._checkReadiness();
+        } finally {
+            engine._renderTargetWorkDepth--;
         }
 
-        this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
-
-        const isReady = this._objectRenderer._checkReadiness();
-
-        this.onAfterUnbindObservable.notifyObservers(this);
+        this._notifyOutsideRenderTargetWork(engine, this.onAfterUnbindObservable);
 
         this._objectRenderer.finishRender();
 
@@ -1245,14 +1260,24 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             engine._debugPushGroup(`Render to ${this.name}`);
         }
 
-        this._objectRenderer.prepareRenderList();
+        engine._renderTargetWorkDepth++;
+        try {
+            this._objectRenderer.prepareRenderList();
+        } finally {
+            engine._renderTargetWorkDepth--;
+        }
 
-        this.onBeforeBindObservable.notifyObservers(this);
+        this._notifyOutsideRenderTargetWork(engine, this.onBeforeBindObservable);
 
         const eyes = this._getMultiviewEyes();
         if (eyes && this._canRenderEyeLayers(useCameraPostProcess)) {
-            this._renderEyeLayers(eyes, useCameraPostProcess, dumpForDebug);
-            this.onAfterUnbindObservable.notifyObservers(this);
+            engine._renderTargetWorkDepth++;
+            try {
+                this._renderEyeLayers(eyes, useCameraPostProcess, dumpForDebug);
+            } finally {
+                engine._renderTargetWorkDepth--;
+            }
+            this._notifyOutsideRenderTargetWork(engine, this.onAfterUnbindObservable);
             if (engine._debugPopGroup) {
                 engine._debugPopGroup();
             }
@@ -1260,53 +1285,63 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         }
 
         if (eyes && this._canRenderEyeTargets(useCameraPostProcess)) {
-            this._renderEyeTargets(eyes, useCameraPostProcess, dumpForDebug);
-            this.onAfterUnbindObservable.notifyObservers(this);
+            engine._renderTargetWorkDepth++;
+            try {
+                this._renderEyeTargets(eyes, useCameraPostProcess, dumpForDebug);
+            } finally {
+                engine._renderTargetWorkDepth--;
+            }
+            this._notifyOutsideRenderTargetWork(engine, this.onAfterUnbindObservable);
             if (engine._debugPopGroup) {
                 engine._debugPopGroup();
             }
             return;
         }
 
-        // without eye layers, the texture holds the view of the left eye; the materials stop sampling layers rendered before
-        this._disposeEyeLayers();
-        this._disposeEyeTargets();
         const activeCamera = this._objectRenderer.activeCamera;
-        if (eyes) {
-            this._objectRenderer.activeCamera = eyes[0];
-        }
-
-        this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
-
-        // a fresh render id before each pass: a submesh skips its draw when its render id is the scene's (so that a pass draws it
-        // once), and an earlier render, from the scene or by hand, may have drawn it with the current one
-        if ((this.is2DArray || this.is3D) && !this.isMulti) {
-            for (let layer = 0; layer < this.getRenderLayers(); layer++) {
-                scene.incrementRenderId();
-                this._renderToTarget(0, useCameraPostProcess, dumpForDebug, layer);
-                scene.resetCachedMaterial();
+        engine._renderTargetWorkDepth++;
+        try {
+            // without eye layers, the texture holds the view of the left eye; the materials stop sampling layers rendered before
+            this._disposeEyeLayers();
+            this._disposeEyeTargets();
+            if (eyes) {
+                this._objectRenderer.activeCamera = eyes[0];
             }
-        } else if (this.isCube && !this.isMulti) {
-            const selectedFace = this._singleCubeFaceIndex;
-            const singleFaceMode = !engine.snapshotRendering && Number.isInteger(selectedFace) && selectedFace >= 0 && selectedFace < 6;
-            if (singleFaceMode) {
-                const face = selectedFace === 0 ? 0 : selectedFace;
-                scene.incrementRenderId();
-                this._renderToTarget(face, useCameraPostProcess, dumpForDebug, 0, face, true);
-                scene.resetCachedMaterial();
-            } else {
-                for (let face = 0; face < 6; face++) {
+
+            this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
+
+            // a fresh render id before each pass: a submesh skips its draw when its render id is the scene's (so that a pass draws it
+            // once), and an earlier render, from the scene or by hand, may have drawn it with the current one
+            if ((this.is2DArray || this.is3D) && !this.isMulti) {
+                for (let layer = 0; layer < this.getRenderLayers(); layer++) {
                     scene.incrementRenderId();
-                    this._renderToTarget(face, useCameraPostProcess, dumpForDebug, 0, face, false);
+                    this._renderToTarget(0, useCameraPostProcess, dumpForDebug, layer);
                     scene.resetCachedMaterial();
                 }
+            } else if (this.isCube && !this.isMulti) {
+                const selectedFace = this._singleCubeFaceIndex;
+                const singleFaceMode = !engine.snapshotRendering && Number.isInteger(selectedFace) && selectedFace >= 0 && selectedFace < 6;
+                if (singleFaceMode) {
+                    const face = selectedFace === 0 ? 0 : selectedFace;
+                    scene.incrementRenderId();
+                    this._renderToTarget(face, useCameraPostProcess, dumpForDebug, 0, face, true);
+                    scene.resetCachedMaterial();
+                } else {
+                    for (let face = 0; face < 6; face++) {
+                        scene.incrementRenderId();
+                        this._renderToTarget(face, useCameraPostProcess, dumpForDebug, 0, face, false);
+                        scene.resetCachedMaterial();
+                    }
+                }
+            } else {
+                scene.incrementRenderId();
+                this._renderToTarget(0, useCameraPostProcess, dumpForDebug);
             }
-        } else {
-            scene.incrementRenderId();
-            this._renderToTarget(0, useCameraPostProcess, dumpForDebug);
+        } finally {
+            engine._renderTargetWorkDepth--;
         }
 
-        this.onAfterUnbindObservable.notifyObservers(this);
+        this._notifyOutsideRenderTargetWork(engine, this.onAfterUnbindObservable);
 
         this._objectRenderer.finishRender();
 
@@ -1316,6 +1351,18 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         if (engine._debugPopGroup) {
             engine._debugPopGroup();
+        }
+    }
+
+    // The observers of a target run application code: an effect that they request belongs to the ordinary scene, also when this
+    // target is itself drawn from the work of another one.
+    private _notifyOutsideRenderTargetWork(engine: AbstractEngine, observable: Observable<RenderTargetTexture>): void {
+        const depth = engine._renderTargetWorkDepth;
+        engine._renderTargetWorkDepth = 0;
+        try {
+            observable.notifyObservers(this);
+        } finally {
+            engine._renderTargetWorkDepth = depth;
         }
     }
 
