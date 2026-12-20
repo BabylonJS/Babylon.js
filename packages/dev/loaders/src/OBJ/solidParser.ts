@@ -387,6 +387,7 @@ export class SolidParser {
                 positionVectorFromOBJ: this._positions[indicePositionFromObj],
                 textureVectorFromOBJ: this._uvs[indiceUvsFromObj],
                 normalsVectorFromOBJ: this._normals[indiceNormalFromObj],
+                positionColorsFromOBJ: this._getColor(indicePositionFromObj),
             });
         }
         //Reset variable for the next line
