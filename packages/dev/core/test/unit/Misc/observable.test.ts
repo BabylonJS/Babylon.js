@@ -184,16 +184,27 @@ describe("Observable", () => {
         });
 
         it("counts a deferred observer once when it is also removed immediately", () => {
-            const observable = new Observable<number>();
-            const callback = () => {};
-            const observer = observable.add(callback);
-            observable.add(() => {});
+            vi.useFakeTimers();
+            try {
+                const observable = new Observable<number>();
+                const callback = () => {};
+                const observer = observable.add(callback);
+                const remaining = observable.add(() => {});
 
-            observable.removeCallback(callback);
-            observer.remove();
+                observable.removeCallback(callback);
+                observer.remove();
 
-            expect(observable.observers.length).toBe(1);
-            expect(observable.hasObservers()).toBe(true);
+                expect(observable.observers.length).toBe(1);
+                expect(observable.hasObservers()).toBe(true);
+
+                vi.runAllTimers();
+                expect(observable.hasObservers()).toBe(true);
+
+                remaining.remove();
+                expect(observable.hasObservers()).toBe(false);
+            } finally {
+                vi.useRealTimers();
+            }
         });
 
         it("tracks observers added after an immediate removal", () => {
