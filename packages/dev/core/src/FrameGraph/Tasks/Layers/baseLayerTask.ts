@@ -308,7 +308,9 @@ export class FrameGraphBaseLayerTask extends FrameGraphTask {
         this._clearLayerTextureTask.color = this.layer.neutralColor;
         this._clearLayerTextureTask.clearDepth = true;
 
-        const clearTaskPass = this._clearLayerTextureTask.record(true);
+        const clearTaskPass = this._clearLayerTextureTask.record(true, () => {
+            this.layer._recordPreRenderClear(this._clearLayerTextureTask.color, !!this._clearLayerTextureTask.clearColor);
+        });
 
         // Renders the objects to the layer texture
         this._objectRendererForLayerTask.targetTexture = this._clearLayerTextureTask.outputTexture;

@@ -872,7 +872,10 @@ describe("PrePassRenderer camera requirements", () => {
         depth: prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE) !== -1,
     });
 
-    it("draws in the next frame, with its prepass, a camera that an observer of the fourth check after the render targets selects once", () => {
+    it.each([
+        { label: "without late prepass invalidation", dirtyAfterRtt: false },
+        { label: "when onAfterRenderTargetsRenderObservable marks the prepass dirty", dirtyAfterRtt: true },
+    ])("draws in the next frame, with its prepass, a camera that an observer of the fourth check after the render targets selects once ($label)", ({ dirtyAfterRtt }) => {
         const viewport = scene.activeCamera!;
         const other = new FreeCamera("other", Vector3.Zero(), scene);
         // The requested camera's effect needs the normal and depth attachments, as SSAO2 does, and the other cameras need no prepass.
@@ -893,6 +896,15 @@ describe("PrePassRenderer camera requirements", () => {
                 scene.activeCamera = requested;
             }
         });
+        let dirtiedOnce = false;
+        const afterRttObserver = dirtyAfterRtt
+            ? scene.onAfterRenderTargetsRenderObservable.add(() => {
+                  if (!dirtiedOnce && !scene._intermediateRendering) {
+                      dirtiedOnce = true;
+                      prePassRenderer.markAsDirty();
+                  }
+              })
+            : null;
         const atDraw: ReturnType<typeof readPrePass>[] = [];
         scene.onBeforeCameraRenderObservable.add((camera) => {
             atDraw.push(readPrePass(camera));
@@ -900,9 +912,13 @@ describe("PrePassRenderer camera requirements", () => {
 
         scene.render();
         scene.render();
+        if (afterRttObserver) {
+            scene.onAfterRenderTargetsRenderObservable.remove(afterRttObserver);
+        }
 
-        // The other camera, which the fourth check prepared, draws in that frame, and the requested camera in the next.
-        expect(names(checked)).toEqual(["viewport", "other", "viewport", "other", "requested"]);
+        // The other camera, which the fourth check prepared, draws in that frame, and the requested camera in the next,
+        // even when an after-RTT callback triggers a layout-only prepass refresh on the first frame.
+        expect(names(checked)).toEqual(dirtyAfterRtt ? ["viewport", "other", "viewport", "other", "other", "requested"] : ["viewport", "other", "viewport", "other", "requested"]);
         expect(atDraw).toEqual([
             { camera: "other", enabled: false, normal: false, depth: false },
             { camera: "requested", enabled: true, normal: true, depth: true },

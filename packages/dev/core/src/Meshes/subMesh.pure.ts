@@ -163,6 +163,20 @@ export class SubMesh implements ICullable {
     public setEffect(effect: Nullable<Effect>, defines: Nullable<string | MaterialDefines> = null, materialContext?: IMaterialContext, resetContext = true) {
         const drawWrapper = this._drawWrapper;
         drawWrapper.setEffect(effect, defines, resetContext);
+        this._setMaterialContext(drawWrapper, effect, materialContext);
+    }
+
+    /**
+     * @internal
+     * Same as setEffect, for an effect the caller got from engine.createEffect: the draw wrapper takes that reference (see DrawWrapper._takeEffect)
+     */
+    public _takeEffect(effect: Nullable<Effect>, defines: Nullable<string | MaterialDefines> = null, materialContext?: IMaterialContext, resetContext = true) {
+        const drawWrapper = this._drawWrapper;
+        drawWrapper._takeEffect(effect, defines, resetContext);
+        this._setMaterialContext(drawWrapper, effect, materialContext);
+    }
+
+    private _setMaterialContext(drawWrapper: DrawWrapper, effect: Nullable<Effect>, materialContext: IMaterialContext | undefined) {
         if (materialContext !== undefined) {
             drawWrapper.materialContext = materialContext;
         }
@@ -196,7 +210,18 @@ export class SubMesh implements ICullable {
     public _linesIndexCount: number = 0;
     private _mesh: AbstractMesh;
     private _renderingMesh: Mesh;
-    private _boundingInfo: BoundingInfo;
+    private _boundingInfo: BoundingInfo = undefined as any;
+    /** @internal */
+    public _hasCustomBoundingInfo = false;
+    /** @internal */
+    public _geometryBoundingSnapshot: Nullable<{
+        minimum: Vector3;
+        maximum: Vector3;
+        indexStart: number;
+        indexCount: number;
+        geometryId: number;
+        geometryVersion: number;
+    }> = null;
     private _linesIndexBuffer: Nullable<DataBuffer> = null;
     /** @internal */
     public _lastColliderWorldVertices: Nullable<Vector3[]> = null;
@@ -293,6 +318,9 @@ export class SubMesh implements ICullable {
 
         if (createBoundingBox) {
             this.refreshBoundingInfo();
+            if (this.refreshBoundingInfo !== SubMesh.prototype.refreshBoundingInfo) {
+                this._geometryBoundingSnapshot = null;
+            }
             mesh.computeWorldMatrix(true);
         }
     }
@@ -325,6 +353,8 @@ export class SubMesh implements ICullable {
      */
     public setBoundingInfo(boundingInfo: BoundingInfo): SubMesh {
         this._boundingInfo = boundingInfo;
+        this._hasCustomBoundingInfo = true;
+        this._geometryBoundingSnapshot = null;
         return this;
     }
 
@@ -414,9 +444,16 @@ export class SubMesh implements ICullable {
      * @returns the SubMesh
      */
     public refreshBoundingInfo(data: Nullable<FloatArray> = null): SubMesh {
+        return this._refreshBoundingInfo(data, !data);
+    }
+
+    /** @internal */
+    public _refreshBoundingInfo(data: Nullable<FloatArray> = null, isRawGeometry = !data): SubMesh {
         this._lastColliderWorldVertices = null;
 
-        if (this.IsGlobal || !this._renderingMesh || !this._renderingMesh.geometry) {
+        const geometry = this._renderingMesh?.geometry;
+        if (this.IsGlobal || !this._renderingMesh || !geometry) {
+            this._geometryBoundingSnapshot = null;
             return this;
         }
 
@@ -426,11 +463,17 @@ export class SubMesh implements ICullable {
 
         if (!data) {
             this._boundingInfo = this._mesh.getBoundingInfo();
+            this._geometryBoundingSnapshot = null;
             return this;
         }
 
         const indices = <IndicesArray>this._renderingMesh.getIndices();
         let extend: { minimum: Vector3; maximum: Vector3 };
+        let snapshotMinimum: Nullable<Vector3> = null;
+        let snapshotMaximum: Nullable<Vector3> = null;
+        const boundingBias = geometry.boundingBias;
+        const hasBias = !!boundingBias && (boundingBias.x !== 0 || boundingBias.y !== 0);
+        const isDefaultRefresh = this.refreshBoundingInfo === SubMesh.prototype.refreshBoundingInfo;
 
         //is this the only submesh?
         if (this.indexStart === 0 && this.indexCount === indices.length) {
@@ -438,14 +481,44 @@ export class SubMesh implements ICullable {
 
             //the rendering mesh's bounding info can be used, it is the standard submesh for all indices.
             extend = { minimum: boundingInfo.minimum.clone(), maximum: boundingInfo.maximum.clone() };
+            if (isRawGeometry && isDefaultRefresh && !hasBias && indices.length > 0 && geometry.extend) {
+                snapshotMinimum = geometry.extend.minimum.clone();
+                snapshotMaximum = geometry.extend.maximum.clone();
+            }
         } else {
-            extend = extractMinAndMaxIndexed(data, indices, this.indexStart, this.indexCount, this._renderingMesh.geometry.boundingBias);
+            extend = extractMinAndMaxIndexed(data, indices, this.indexStart, this.indexCount, boundingBias);
+            if (isRawGeometry && isDefaultRefresh && !hasBias && indices && indices.length > 0) {
+                snapshotMinimum = extend.minimum;
+                snapshotMaximum = extend.maximum;
+            }
         }
 
         if (this._boundingInfo) {
             this._boundingInfo.reConstruct(extend.minimum, extend.maximum);
         } else {
             this._boundingInfo = new BoundingInfo(extend.minimum, extend.maximum);
+        }
+        this._hasCustomBoundingInfo = false;
+        if (snapshotMinimum && snapshotMaximum) {
+            if (this._geometryBoundingSnapshot) {
+                this._geometryBoundingSnapshot.minimum.copyFrom(snapshotMinimum);
+                this._geometryBoundingSnapshot.maximum.copyFrom(snapshotMaximum);
+                this._geometryBoundingSnapshot.indexStart = this.indexStart;
+                this._geometryBoundingSnapshot.indexCount = this.indexCount;
+                this._geometryBoundingSnapshot.geometryId = geometry.uniqueId;
+                this._geometryBoundingSnapshot.geometryVersion = geometry._boundingSnapshotVersion;
+            } else {
+                this._geometryBoundingSnapshot = {
+                    minimum: snapshotMinimum,
+                    maximum: snapshotMaximum,
+                    indexStart: this.indexStart,
+                    indexCount: this.indexCount,
+                    geometryId: geometry.uniqueId,
+                    geometryVersion: geometry._boundingSnapshotVersion,
+                };
+            }
+        } else {
+            this._geometryBoundingSnapshot = null;
         }
         return this;
     }
@@ -811,6 +884,26 @@ export class SubMesh implements ICullable {
             }
 
             result._boundingInfo = new BoundingInfo(boundingInfo.minimum, boundingInfo.maximum);
+            result._hasCustomBoundingInfo = this._hasCustomBoundingInfo;
+            const snapshot = this._geometryBoundingSnapshot;
+            const targetGeometry = result._renderingMesh.geometry;
+            if (
+                !this._hasCustomBoundingInfo &&
+                this.refreshBoundingInfo === SubMesh.prototype.refreshBoundingInfo &&
+                snapshot &&
+                targetGeometry &&
+                targetGeometry.uniqueId === snapshot.geometryId &&
+                targetGeometry._boundingSnapshotVersion === snapshot.geometryVersion
+            ) {
+                result._geometryBoundingSnapshot = {
+                    minimum: snapshot.minimum.clone(),
+                    maximum: snapshot.maximum.clone(),
+                    indexStart: snapshot.indexStart,
+                    indexCount: snapshot.indexCount,
+                    geometryId: snapshot.geometryId,
+                    geometryVersion: snapshot.geometryVersion,
+                };
+            }
         }
 
         return result;

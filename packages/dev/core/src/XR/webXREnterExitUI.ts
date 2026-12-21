@@ -1,5 +1,5 @@
 import { type Nullable } from "../types";
-import { Observable } from "../Misc/observable";
+import { Observable, type Observer } from "../Misc/observable";
 import { type IDisposable, type Scene } from "../scene";
 import { type WebXRExperienceHelper } from "./webXRExperienceHelper";
 import { type WebXRRenderTarget, WebXRState } from "./webXRTypes";
@@ -85,6 +85,9 @@ export class WebXREnterExitUI implements IDisposable {
     private _buttons: Array<WebXREnterExitUIButton> = [];
     private _helper: WebXRExperienceHelper;
     private _renderTarget?: WebXRRenderTarget;
+    private _stateChangedObserver: Nullable<Observer<WebXRState>> = null;
+    private _operationId = 0;
+    private _unobservedEnterOperationId = 0;
     /**
      * The HTML Div Element to which buttons are added.
      */
@@ -175,14 +178,26 @@ export class WebXREnterExitUI implements IDisposable {
      * @returns a promise that resolves when the ui is ready
      */
     public async setHelperAsync(helper: WebXRExperienceHelper, renderTarget?: WebXRRenderTarget): Promise<void> {
+        if (this._stateChangedObserver && this._helper) {
+            this._helper.onStateChangedObservable.remove(this._stateChangedObserver);
+            this._stateChangedObserver = null;
+        }
+        this._operationId++;
+        this._unobservedEnterOperationId = 0;
         this._helper = helper;
         this._renderTarget = renderTarget;
         const supportedPromises = this._buttons.map(async (btn) => {
             return await helper.sessionManager.isSessionSupportedAsync(btn.sessionMode);
         });
-        helper.onStateChangedObservable.add((state) => {
+        this._stateChangedObserver = helper.onStateChangedObservable.add((state) => {
             if (state == WebXRState.NOT_IN_XR) {
                 this._updateButtons(null);
+            } else if (state == WebXRState.ENTERING_XR) {
+                if (this._unobservedEnterOperationId === this._operationId) {
+                    this._unobservedEnterOperationId = 0;
+                } else {
+                    this._operationId++;
+                }
             }
         });
         const results = await Promise.all(supportedPromises);
@@ -212,16 +227,27 @@ export class WebXREnterExitUI implements IDisposable {
 
     private async _enterXRWithButtonIndexAsync(idx: number = 0) {
         if (this._helper.state == WebXRState.IN_XR) {
+            const operationId = ++this._operationId;
+            this._unobservedEnterOperationId = 0;
             await this._helper.exitXRAsync();
-            this._updateButtons(null);
+            if (this._operationId === operationId) {
+                this._updateButtons(null);
+            }
         } else if (this._helper.state == WebXRState.NOT_IN_XR) {
+            const operationId = ++this._operationId;
+            this._unobservedEnterOperationId = operationId;
             try {
                 await this._helper.enterXRAsync(this._buttons[idx].sessionMode, this._buttons[idx].referenceSpaceType, this._renderTarget, {
                     optionalFeatures: this.options.optionalFeatures,
                     requiredFeatures: this.options.requiredFeatures,
                 });
-                this._updateButtons(this._buttons[idx]);
+                if (this._operationId === operationId && this._helper.state !== WebXRState.NOT_IN_XR && this._helper.state !== WebXRState.EXITING_XR) {
+                    this._updateButtons(this._buttons[idx]);
+                }
             } catch (e) {
+                if (this._operationId !== operationId) {
+                    return;
+                }
                 // make sure button is visible
                 this._updateButtons(null);
                 const element = this._buttons[idx].element;
@@ -231,6 +257,10 @@ export class WebXREnterExitUI implements IDisposable {
                 if (this.options.onError) {
                     this.options.onError(e);
                 }
+            } finally {
+                if (this._unobservedEnterOperationId === operationId) {
+                    this._unobservedEnterOperationId = 0;
+                }
             }
         }
     }
@@ -239,12 +269,18 @@ export class WebXREnterExitUI implements IDisposable {
      * Disposes of the XR UI component
      */
     public dispose() {
+        this._operationId++;
+        this._unobservedEnterOperationId = 0;
+        if (this._stateChangedObserver && this._helper) {
+            this._helper.onStateChangedObservable.remove(this._stateChangedObserver);
+            this._stateChangedObserver = null;
+        }
         const renderCanvas = this._scene.getEngine().getInputElement();
         if (renderCanvas && renderCanvas.parentNode && renderCanvas.parentNode.contains(this.overlay)) {
             renderCanvas.parentNode.removeChild(this.overlay);
         }
         this.activeButtonChangedObservable.clear();
-        (navigator as any).xr.removeEventListener("sessiongranted", this._onSessionGranted);
+        (navigator as any).xr?.removeEventListener("sessiongranted", this._onSessionGranted);
     }
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars

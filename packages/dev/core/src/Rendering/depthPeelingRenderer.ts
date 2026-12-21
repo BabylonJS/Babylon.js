@@ -90,7 +90,8 @@ export class DepthPeelingRenderer extends ThinDepthPeelingRenderer {
             this._thinTextures[i].dispose();
         }
         this._thinTextures = [];
-        this._outputRT.dispose();
+        // undefined when the constructor could not enable the prepass renderer
+        this._outputRT?.dispose();
 
         super._disposeTextures();
     }

@@ -272,8 +272,10 @@ export class PostProcess {
     private _options: number | { width: number; height: number };
     private _reusable = false;
     private _renderId = 0;
-    private _textureType: number;
-    private _textureFormat: number;
+    /** @internal The type of the textures of the post process */
+    public _textureType: number;
+    /** @internal The format of the textures of the post process */
+    public _textureFormat: number;
     /** @internal */
     private _shaderLanguage: ShaderLanguage;
 
@@ -496,6 +498,12 @@ export class PostProcess {
 
     protected readonly _effectWrapper: EffectWrapper;
     protected readonly _useExistingThinPostProcess: boolean;
+    /**
+     * Whether the effect wrapper belongs to this post process and must be disposed with it.
+     * Subclasses that create their own wrapper and pass it in `options.effectWrapper` set this to true after calling super.
+     * @internal
+     */
+    protected _ownsEffectWrapper: boolean;
 
     /**
      * Creates a new instance PostProcess
@@ -602,6 +610,7 @@ export class PostProcess {
         }
 
         this._useExistingThinPostProcess = !!effectWrapper;
+        this._ownsEffectWrapper = !effectWrapper;
 
         this._effectWrapper =
             effectWrapper ??
@@ -1097,7 +1106,7 @@ export class PostProcess {
     public dispose(camera?: Camera): void {
         camera = camera || this._camera;
 
-        if (!this._useExistingThinPostProcess) {
+        if (this._ownsEffectWrapper) {
             this._effectWrapper.dispose();
         }
 

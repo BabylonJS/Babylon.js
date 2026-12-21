@@ -353,7 +353,7 @@ export class MRDLBackplateMaterial extends PushMaterial {
                 maxSimultaneousLights: 4,
             });
 
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     <IEffectCreationOptions>{
@@ -364,6 +364,7 @@ export class MRDLBackplateMaterial extends PushMaterial {
                         defines: join,
                         fallbacks: fallbacks,
                         onCompiled: this.onCompiled,
+                        requester: drawWrapper,
                         onError: this.onError,
                         indexParameters: { maxSimultaneousLights: 4 },
                         extraInitializationsAsync: async () => {

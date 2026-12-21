@@ -150,6 +150,22 @@ export class EffectLayerSceneComponent implements ISceneSerializableComponent {
         return true;
     }
 
+    private _isLayerEligibleForCamera(effectLayer: EffectLayer, camera: Camera, isMultiview: boolean): boolean {
+        if (!effectLayer.shouldRender()) {
+            return false;
+        }
+        if (isMultiview && !effectLayer._supportsMultiview()) {
+            return false;
+        }
+        if (!effectLayer.camera) {
+            return true;
+        }
+        if (effectLayer.camera.cameraRigMode === Camera.RIG_MODE_NONE) {
+            return camera === effectLayer.camera;
+        }
+        return effectLayer.camera._rigCameras.indexOf(camera) > -1 || (isMultiview && camera === effectLayer.camera);
+    }
+
     private _renderMainTexture(camera: Camera): boolean {
         this._renderEffects = false;
         this._needStencil = false;
@@ -159,20 +175,23 @@ export class EffectLayerSceneComponent implements ISceneSerializableComponent {
         const layers = this.scene.effectLayers;
         if (layers && layers.length > 0) {
             this._previousStencilState = this._engine.getStencilBuffer();
+            const isMultiview = !!(camera.outputRenderTarget && camera.outputRenderTarget.getViewCount() > 1 && camera._rigCameras.length >= 2);
             for (const effectLayer of layers) {
-                if (
-                    effectLayer.shouldRender() &&
-                    (!effectLayer.camera ||
-                        (effectLayer.camera.cameraRigMode === Camera.RIG_MODE_NONE && camera === effectLayer.camera) ||
-                        (effectLayer.camera.cameraRigMode !== Camera.RIG_MODE_NONE && effectLayer.camera._rigCameras.indexOf(camera) > -1))
-                ) {
+                if (this._isLayerEligibleForCamera(effectLayer, camera, isMultiview)) {
                     this._renderEffects = true;
                     this._needStencil = this._needStencil || effectLayer.needStencil();
 
                     const renderTarget = <RenderTargetTexture>(<any>effectLayer)._mainTexture;
-                    if (renderTarget._shouldRender()) {
-                        this.scene.incrementRenderId();
-                        renderTarget.render(false, false);
+                    const shouldRender = renderTarget._shouldRender();
+                    const forceCapture = effectLayer._needsCaptureForCamera(camera, isMultiview);
+                    if (shouldRender || forceCapture) {
+                        if (isMultiview) {
+                            effectLayer._renderMultiviewMainTexture(camera);
+                        } else {
+                            effectLayer._beforeMonoCapture(camera);
+                            this.scene.incrementRenderId();
+                            renderTarget.render(false, false);
+                        }
                         needRebind = true;
                     }
                 }
@@ -202,11 +221,21 @@ export class EffectLayerSceneComponent implements ISceneSerializableComponent {
         if (this._renderEffects) {
             this._engine.setDepthBuffer(false);
 
+            const activeCamera = this.scene.activeCamera;
+            const currentRT = this._engine._currentRenderTarget;
+            const isMultiview = currentRT
+                ? !!(currentRT.texture?.isMultiview || (currentRT as { _colorTextureArray?: unknown })._colorTextureArray)
+                : !!(activeCamera?.outputRenderTarget && activeCamera.outputRenderTarget.getViewCount() > 1);
+
             const layers = this.scene.effectLayers;
             for (let i = 0; i < layers.length; i++) {
                 const effectLayer = layers[i];
                 if (effectLayer.renderingGroupId === renderingGroupId) {
-                    if (effectLayer.shouldRender()) {
+                    if (isMultiview) {
+                        if (activeCamera && this._isLayerEligibleForCamera(effectLayer, activeCamera, true)) {
+                            effectLayer.render();
+                        }
+                    } else if (effectLayer.shouldRender()) {
                         effectLayer.render();
                     }
                 }

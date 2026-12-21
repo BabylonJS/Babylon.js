@@ -25,10 +25,15 @@ export function RegisterAbstractEngineTextureSelector(): void {
             return url;
         }
 
-        const lastDot = url.lastIndexOf(".");
-        const lastQuestionMark = url.lastIndexOf("?");
-        const querystring = lastQuestionMark > -1 ? url.substring(lastQuestionMark, url.length) : "";
-        return (lastDot > -1 ? url.substring(0, lastDot) : url) + this._textureFormatInUse + querystring;
+        // the extension is in the last segment of the path, not in the query string, the fragment, the host or a folder name
+        const pathEnd = url.search(/[?#]/);
+        const path = pathEnd > -1 ? url.substring(0, pathEnd) : url;
+        const lastDot = path.lastIndexOf(".");
+        const pathWithoutExtension = lastDot > path.lastIndexOf("/") ? path.substring(0, lastDot) : path;
+        // keep the query string (and any fragment after it). As before, a fragment with no query string is dropped:
+        // it is not sent with the request, and the extension checks done on the new url do not strip it
+        const querystring = pathEnd > -1 && url[pathEnd] === "?" ? url.substring(pathEnd) : "";
+        return pathWithoutExtension + this._textureFormatInUse + querystring;
     }
 
     Object.defineProperty(AbstractEngine.prototype, "texturesSupported", {
