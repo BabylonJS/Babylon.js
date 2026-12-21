@@ -1552,24 +1552,16 @@ export class Vector3 implements Vector<Tuple<number, 3>, IVector3LikeInternal>, 
      * @returns the result
      */
     public getNormalToRef(result: Vector3): Vector3 {
-        /**
-         * Calculates the spherical coordinates of the current vector
-         * so saves on memory rather than importing whole Spherical Class
-         */
-        const radius: number = this.length();
-        let theta: number = Math.atan2(Math.hypot(this._x, this._z), this._y);
-        const phi = Math.atan2(this._z, this._x);
-        //makes angle 90 degs to current vector
-        if (theta > Math.PI / 2) {
-            theta -= Math.PI / 2;
-        } else {
-            theta += Math.PI / 2;
+        const vx = this._x;
+        const vy = this._y;
+        const vz = this._z;
+        const xz = Math.hypot(vx, vz);
+        if (xz === 0) {
+            result.set(Math.abs(vy), 0, 0);
+            return result;
         }
-        //Calculates resutant normal vector from spherical coordinate of perpendicular vector
-        const x = radius * Math.sin(theta) * Math.cos(phi);
-        const y = radius * Math.cos(theta);
-        const z = radius * Math.sin(theta) * Math.sin(phi);
-        result.set(x, y, z);
+        const absY = Math.abs(vy);
+        result.set((vx / xz) * absY, vy < 0 ? xz : -xz, (vz / xz) * absY);
         return result;
     }
 

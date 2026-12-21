@@ -28,16 +28,33 @@ describe("Babylon Math Polar", () => {
             expect(roundTrip.z).toBeCloseTo(input.z, 13);
         });
 
-        it("should return finite spherical coordinates for a zero vector", () => {
-            const spherical = Spherical.FromVector3(Vector3.Zero());
+        it("should canonicalize positive and signed-zero vectors to positive-zero spherical coordinates", () => {
+            const zeroVariants = [Vector3.Zero(), Vector3.Zero().scaleInPlace(-1), new Vector3(-0, 0, -0)];
+            for (const zero of zeroVariants) {
+                const ref = new Spherical(5, 1, 2);
+                Spherical.FromVector3ToRef(zero, ref);
 
-            expect(spherical.radius).toBe(0);
-            expect(spherical.theta).toBe(0);
-            expect(spherical.phi).toBe(0);
-            const roundTrip = spherical.toVector3();
-            expect(roundTrip.x).toBe(0);
-            expect(roundTrip.y).toBe(0);
-            expect(roundTrip.z).toBe(0);
+                expect(Object.is(ref.radius, 0)).toBe(true);
+                expect(Object.is(ref.theta, 0)).toBe(true);
+                expect(Object.is(ref.phi, 0)).toBe(true);
+                const roundTrip = ref.toVector3();
+                expect(roundTrip.x).toBe(0);
+                expect(roundTrip.y).toBe(0);
+                expect(roundTrip.z).toBe(0);
+            }
+        });
+
+        it("should preserve spherical angles for nonzero vectors whose length underflows to zero", () => {
+            const tinySouth = new Vector3(0, -1e-200, 0);
+            expect(tinySouth.length()).toBe(0);
+            const south = Spherical.FromVector3(tinySouth);
+            expect(south.theta).toBeCloseTo(Math.PI, 15);
+
+            const tinyDiag = new Vector3(1e-200, 0, 1e-200);
+            expect(tinyDiag.length()).toBe(0);
+            const diag = Spherical.FromVector3(tinyDiag);
+            expect(diag.theta).toBeCloseTo(Math.PI / 2, 15);
+            expect(diag.phi).toBeCloseTo(Math.PI / 4, 15);
         });
 
         it("should match exact poles and general directions", () => {
