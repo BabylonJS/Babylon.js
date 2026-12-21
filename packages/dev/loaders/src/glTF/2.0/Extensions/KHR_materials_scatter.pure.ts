@@ -3,7 +3,7 @@
 import { type Nullable } from "core/types";
 import { type Material } from "core/Materials/material";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
-import { type IMaterial } from "../glTFLoaderInterfaces";
+import { type IMaterial, type ITextureInfo } from "../glTFLoaderInterfaces";
 import { type IGLTFLoaderExtension } from "../glTFLoaderExtension";
 import { GLTFLoader } from "../glTFLoader.pure";
 import { type IKHRMaterialsScatter } from "babylonjs-gltf2interface";
@@ -100,6 +100,7 @@ export class KHR_materials_scatter implements IGLTFLoaderExtension {
         }
 
         if (extension.scatterStrengthTexture) {
+            (extension.scatterStrengthTexture as ITextureInfo).nonColorData = true;
             promises.push(
                 this._loader.loadTextureInfoAsync(`${context}/scatterStrengthTexture`, extension.scatterStrengthTexture).then((texture: BaseTexture) => {
                     texture.name = `${babylonMaterial.name} (Scatter Strength)`;
