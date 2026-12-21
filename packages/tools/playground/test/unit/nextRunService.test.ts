@@ -273,8 +273,11 @@ describe("Playground next run service", () => {
 
     it("keeps the newest console entries and retires a run that reports failure", async () => {
         const { service, container } = Setup();
+        const consoleChanged = vi.fn();
+        service.onConsoleChanged.add(consoleChanged);
         const start = service.runAsync(Snapshot);
         await Promise.resolve();
+        consoleChanged.mockClear();
         const frame = GetFrame(container);
         frame.send({ type: "ready" });
         for (let i = 0; i < 201; i++) {
@@ -287,6 +290,9 @@ describe("Playground next run service", () => {
         expect(service.errors).toHaveLength(200);
         expect(service.errors[0].message).toBe("1");
         expect(service.errors.at(-1)?.message).toBe("200");
+        expect(consoleChanged).not.toHaveBeenCalled();
+        await Promise.resolve();
+        expect(consoleChanged).toHaveBeenCalledOnce();
 
         const error = { phase: "scene", message: "Scene creation failed" } as const;
         frame.send({ type: "error", error });
