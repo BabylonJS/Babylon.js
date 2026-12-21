@@ -414,7 +414,7 @@ export abstract class GreasedLineBaseMesh extends Mesh {
         const subMesh = this.subMeshes?.length === 1 ? this.subMeshes[0] : null;
         const previousIndices = this.getIndices(true, true);
         let indicesMatch = previousIndices !== null && previousIndices.length === this._indices.length;
-        if (indicesMatch) {
+        if (indicesMatch && previousIndices) {
             for (let index = 0; index < previousIndices.length && indicesMatch; index++) {
                 indicesMatch = previousIndices[index] === this._indices[index];
             }
