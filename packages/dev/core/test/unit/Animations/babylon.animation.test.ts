@@ -3,6 +3,9 @@ import { Engine } from "core/Engines/engine";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
 import { Animation } from "core/Animations/animation";
+import { AnimationKeyInterpolation } from "core/Animations/animationKey";
+import { Vector2 } from "core/Maths/math.vector";
+import { Size } from "core/Maths/math.size";
 import "core/Animations/animatable";
 import "core/Helpers/sceneHelpers";
 
@@ -46,6 +49,40 @@ describe("Babylon Animation", function () {
             scene.beginAnimation(box, 0, 0);
             scene.render();
             expect(box.position.x).toBe(1);
+        });
+    });
+
+    describe("#serialize", () => {
+        it("keeps the keys of a Vector2 animation", () => {
+            const animation = new Animation("anim", "targetScreenOffset", 30, Animation.ANIMATIONTYPE_VECTOR2);
+            animation.setKeys([
+                { frame: 0, value: new Vector2(1, 2), outTangent: new Vector2(3, 4) },
+                { frame: 30, value: new Vector2(5, 6), inTangent: new Vector2(7, 8), interpolation: AnimationKeyInterpolation.STEP },
+            ]);
+
+            const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
+            const keys = parsed.getKeys();
+
+            expect(keys[0].value).toEqual(new Vector2(1, 2));
+            expect(keys[0].outTangent).toEqual(new Vector2(3, 4));
+            expect(keys[1].value).toEqual(new Vector2(5, 6));
+            expect(keys[1].inTangent).toEqual(new Vector2(7, 8));
+            expect(keys[1].interpolation).toBe(AnimationKeyInterpolation.STEP);
+        });
+
+        it("keeps the keys of a Size animation", () => {
+            const animation = new Animation("anim", "size", 30, Animation.ANIMATIONTYPE_SIZE);
+            animation.setKeys([
+                { frame: 0, value: new Size(1, 2) },
+                { frame: 30, value: new Size(3, 4), interpolation: AnimationKeyInterpolation.STEP },
+            ]);
+
+            const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
+            const keys = parsed.getKeys();
+
+            expect(keys[0].value).toEqual(new Size(1, 2));
+            expect(keys[1].value).toEqual(new Size(3, 4));
+            expect(keys[1].interpolation).toBe(AnimationKeyInterpolation.STEP);
         });
     });
 });

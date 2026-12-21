@@ -950,6 +950,7 @@ export class Animation {
                 case Animation.ANIMATIONTYPE_QUATERNION:
                 case Animation.ANIMATIONTYPE_MATRIX:
                 case Animation.ANIMATIONTYPE_VECTOR3:
+                case Animation.ANIMATIONTYPE_VECTOR2:
                 case Animation.ANIMATIONTYPE_COLOR3:
                 case Animation.ANIMATIONTYPE_COLOR4:
                     key.values = animationKey.value.asArray();
@@ -969,6 +970,12 @@ export class Animation {
                         if (animationKey.outTangent === undefined) {
                             key.values.push(undefined);
                         }
+                        key.values.push(animationKey.interpolation);
+                    }
+                    break;
+                case Animation.ANIMATIONTYPE_SIZE:
+                    key.values = [animationKey.value.width, animationKey.value.height];
+                    if (animationKey.interpolation !== undefined) {
                         key.values.push(animationKey.interpolation);
                     }
                     break;
@@ -1554,6 +1561,24 @@ export function AnimationParse(parsedAnimation: any): Animation {
                 }
                 if (key.values[6]) {
                     interpolation = key.values[6];
+                }
+                break;
+            case Animation.ANIMATIONTYPE_VECTOR2:
+                data = Vector2.FromArray(key.values);
+                if (key.values[2]) {
+                    inTangent = Vector2.FromArray(key.values[2]);
+                }
+                if (key.values[3]) {
+                    outTangent = Vector2.FromArray(key.values[3]);
+                }
+                if (key.values[4]) {
+                    interpolation = key.values[4];
+                }
+                break;
+            case Animation.ANIMATIONTYPE_SIZE:
+                data = new Size(key.values[0], key.values[1]);
+                if (key.values[2]) {
+                    interpolation = key.values[2];
                 }
                 break;
             case Animation.ANIMATIONTYPE_VECTOR3:
