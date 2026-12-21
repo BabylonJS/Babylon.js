@@ -1,0 +1,55 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { NullEngine } from "core/Engines/nullEngine";
+import { Texture } from "core/Materials/Textures/texture";
+import { Scene } from "core/scene";
+import { SpriteManager } from "core/Sprites/spriteManager";
+
+describe("SpriteManager serialization", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    // Let the renderers load their shaders before the scene is disposed
+    async function WaitForShadersAsync(...managers: SpriteManager[]) {
+        for (const manager of managers) {
+            await vi.waitFor(() => expect((manager.spriteRenderer as any)._shadersLoaded).toBe(true));
+        }
+    }
+
+    it("restores the texture from its url when the texture is not serialized", async () => {
+        const manager = new SpriteManager("players", "textures/player.png", 10, 64, scene);
+
+        const serialized = manager.serialize();
+        expect(serialized.texture).toBeUndefined();
+        expect(serialized.textureUrl).toBe("textures/player.png");
+
+        const parsed = SpriteManager.Parse(serialized, scene, "https://example.com/");
+
+        expect(parsed.texture).toBeInstanceOf(Texture);
+        expect(parsed.texture.name).toBe("https://example.com/textures/player.png");
+        expect(parsed.texture.invertY).toBe(false);
+
+        await WaitForShadersAsync(manager, parsed);
+    });
+
+    it("restores the texture when the texture is serialized", async () => {
+        const manager = new SpriteManager("players", "textures/player.png", 10, 64, scene);
+
+        const parsed = SpriteManager.Parse(manager.serialize(true), scene, "");
+
+        expect(parsed.texture).toBeInstanceOf(Texture);
+        expect(parsed.texture.name).toBe("textures/player.png");
+
+        await WaitForShadersAsync(manager, parsed);
+    });
+});
