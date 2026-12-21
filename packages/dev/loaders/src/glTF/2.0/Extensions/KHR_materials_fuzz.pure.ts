@@ -73,6 +73,12 @@ export class KHR_materials_fuzz implements IGLTFLoaderExtension {
 
         // Load textures
         if (properties.fuzzTexture) {
+            // The fuzz weight is data. PBRMaterial has no fuzz weight, though: its adapter puts the weight in the sheen texture, which
+            // PBRMaterial reads as a color and the glTF exporter writes as sheenColorTexture. So only OpenPBRMaterial loads it as data.
+            const openPBR = this._loader._pbrMaterialImpls.get("openpbr");
+            if (openPBR && babylonMaterial instanceof openPBR.materialClass) {
+                (properties.fuzzTexture as ITextureInfo).nonColorData = true;
+            }
             promises.push(
                 this._loader.loadTextureInfoAsync(`${context}/fuzzTexture`, properties.fuzzTexture, (texture) => {
                     texture.name = `${babylonMaterial.name} (Fuzz)`;

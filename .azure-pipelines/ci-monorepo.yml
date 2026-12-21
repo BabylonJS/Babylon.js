@@ -876,7 +876,9 @@ jobs:
           - script: |
                 cd
                 cd ..\BabylonNativeNightlyPlayground\RelWithDebInfo
-                Playground.exe app:///Scripts/validation_native.js
+                rem Skip scenes whose Native references only match the pinned Babylon.js packages.
+                echo globalThis._playgroundOptions = { validationProfile: "babylonjs-nightly" };> Scripts\native_nightly_options.js
+                Playground.exe app:///Scripts/native_nightly_options.js app:///Scripts/validation_native.js
             displayName: "Run visualization tests"
 
           - pwsh: |
