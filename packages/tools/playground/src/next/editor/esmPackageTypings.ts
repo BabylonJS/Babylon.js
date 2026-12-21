@@ -29,7 +29,7 @@ function GetExportTarget(value: unknown): { runtime?: string; types?: string } {
     for (const condition of ["browser", "import", "default"]) {
         const branch = GetExportTarget(conditions[condition]);
         if (branch.runtime !== undefined) {
-            return { runtime: branch.runtime, types: branch.types ?? sharedTypes };
+            return { runtime: branch.runtime, types: typesOnly ?? branch.types ?? sharedTypes };
         }
         typesOnly ??= branch.types;
     }

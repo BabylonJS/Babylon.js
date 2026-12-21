@@ -149,6 +149,62 @@ test.describe("Playground next editor", () => {
         await expect(errors).toHaveCount(0, { timeout: 15_000 });
     });
 
+    test("prefers the runtime pin over an erased import and keeps typings with a stylesheet side effect", async ({ page }) => {
+        const name = "editor-types";
+        const cdn = `https://esm.sh/${name}`;
+        const base = `${cdn}@2.0.0`;
+        const document = CreateDefaultDocument("esm-module");
+        const entry = "index.ts";
+        const source = `import { Settings } from "${name}";\nimport { limit } from "${name}/runtime";\nconst settings: Settings = { count: limit };\n`;
+        await page.route("https://snippet.babylonjs.com/TYPERUNTIMEPIN/0", (route) =>
+            route.fulfill({
+                json: BuildPlaygroundDocumentEnvelope({
+                    ...document,
+                    language: "TS",
+                    entry,
+                    files: { [entry]: source },
+                    resolution: {
+                        policyVersion: 3,
+                        dependencies: {
+                            [name]: { specifier: name, version: "1.0.0", url: `${cdn}@1.0.0`, immutable: true },
+                            [`${name}/runtime`]: { specifier: `${name}/runtime`, version: "2.0.0", url: `${base}/runtime`, immutable: true },
+                        },
+                    },
+                }),
+            })
+        );
+        const requests: string[] = [];
+        await page.route(new RegExp(`^${cdn}@`), (route) => {
+            const url = route.request().url();
+            requests.push(url);
+            switch (url) {
+                case `${base}/package.json`:
+                    return route.fulfill({ json: { types: "./index.d.ts", exports: { "./runtime": { types: "./runtime.d.ts" } } } });
+                case `${base}/index.d.ts`:
+                    return route.fulfill({ body: 'import "./theme.css"; export interface Settings { count: number; }' });
+                case `${base}/runtime.d.ts`:
+                    return route.fulfill({ body: "export declare const limit: number;" });
+                default:
+                    return route.fulfill({ status: 404 });
+            }
+        });
+        const url = new URL(nextUrl!);
+        url.hash = "TYPERUNTIMEPIN";
+        await page.goto(url.href);
+        const editor = page.getByTestId("playground-next-monaco");
+        await expect(editor.locator(".view-lines")).toContainText("count: limit");
+        await expect.poll(() => [...requests].sort()).toEqual([`${base}/package.json`, `${base}/index.d.ts`, `${base}/runtime.d.ts`].sort());
+        const input = editor.getByRole("textbox");
+        await input.press("Control+End");
+        await page.keyboard.insertText('const wrong: Settings = { count: "not a number" };');
+        const errors = editor.locator(".squiggly-error");
+        await expect(errors).toHaveCount(1, { timeout: 15_000 });
+        await input.press("Shift+Home");
+        await page.keyboard.insertText("const corrected: Settings = { count: 1 };");
+        await expect(errors).toHaveCount(0, { timeout: 15_000 });
+        expect([...requests].sort()).toEqual([`${base}/package.json`, `${base}/index.d.ts`, `${base}/runtime.d.ts`].sort());
+    });
+
     test("retries a transient declaration failure on the next edit to unchanged pins", async ({ page }) => {
         const packageName = "nanoid";
         const base = `https://esm.sh/${packageName}@5.1.5`;

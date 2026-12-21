@@ -9,11 +9,11 @@ interface ICompileResponse extends Partial<ICompileResult> {
     error?: { message: string; file?: string; line?: number; column?: number };
 }
 
-type CompilerRequest = { kind: "compile" | "imports"; files: Readonly<Record<string, string>> } | { kind: "declaration"; source: string };
+type CompilerRequest = { kind: "compile" | "imports" | "runtime-imports"; files: Readonly<Record<string, string>> } | { kind: "declaration"; source: string };
 
 export interface IModuleCompiler {
     compileAsync(files: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<ICompileResult>;
-    readSourceImportsAsync?(files: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<readonly string[]>;
+    readSourceImportsAsync?(files: Readonly<Record<string, string>>, signal?: AbortSignal, runtimeOnly?: boolean): Promise<readonly string[]>;
     readDeclarationReferencesAsync?(source: string, signal?: AbortSignal): Promise<readonly string[]>;
     dispose(): void;
 }
@@ -105,7 +105,7 @@ export function CreateWorkerCompiler(): IModuleCompiler {
             }
             return { modules, sourceMaps };
         },
-        readSourceImportsAsync: async (files, signal) => await readReferencesAsync({ kind: "imports", files }, signal),
+        readSourceImportsAsync: async (files, signal, runtimeOnly) => await readReferencesAsync({ kind: runtimeOnly ? "runtime-imports" : "imports", files }, signal),
         readDeclarationReferencesAsync: async (source, signal) => await readReferencesAsync({ kind: "declaration", source }, signal),
         dispose: () => {
             stop(new Error("Resolver compiler was disposed."));

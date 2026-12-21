@@ -112,11 +112,13 @@ export class ResolverService implements IResolverService, IDisposable {
      * @returns The package pins the editor can use.
      */
     public async resolveTypingPinsAsync(document: DeepReadonly<IPlaygroundDocument>, signal?: AbortSignal): Promise<IResolutionSnapshot> {
-        if (!this._compiler.readSourceImportsAsync) {
+        const compiler = this._compiler;
+        if (!compiler.readSourceImportsAsync) {
             throw new Error("The Playground compiler does not support authored imports.");
         }
-        const imports = await this._compiler.readSourceImportsAsync(document.files, signal);
-        return await ResolveTypingPinsAsync(document, imports, this._getDocumentVersionResolver(document.imports), signal);
+        const readImportsAsync = compiler.readSourceImportsAsync.bind(compiler, document.files, signal);
+        const imports = await readImportsAsync();
+        return await ResolveTypingPinsAsync(document, imports, this._getDocumentVersionResolver(document.imports), async () => await readImportsAsync(true), signal);
     }
 
     /**

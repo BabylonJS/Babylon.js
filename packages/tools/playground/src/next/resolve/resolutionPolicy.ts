@@ -234,6 +234,7 @@ async function ResolvePackagePinAsync(
  * @param document Document whose saved pins and overrides apply.
  * @param imports Specifiers collected from authored files.
  * @param resolvePackageVersion Resolves an npm package to an exact version.
+ * @param readRuntimeImportsAsync Reads imports that survive TypeScript emit if saved pins disagree.
  * @param signal Optional cancellation signal.
  * @returns Canonical package pins for the editor.
  */
@@ -241,6 +242,7 @@ export async function ResolveTypingPinsAsync(
     document: DeepReadonly<IPlaygroundDocument>,
     imports: readonly string[],
     resolvePackageVersion: PackageVersionResolver,
+    readRuntimeImportsAsync: () => Promise<readonly string[]>,
     signal?: AbortSignal
 ): Promise<IResolutionSnapshot> {
     const specifiers = new Set(
@@ -250,6 +252,13 @@ export async function ResolveTypingPinsAsync(
         )
     );
     const saved = SavedPackageVersions(document, specifiers);
+    let runtimePackages: Set<string> | undefined;
+    let runtimeSaved: ReturnType<typeof SavedPackageVersions> | undefined;
+    if ([...saved.active].some(([name, versions]) => new Set([...versions, ...(saved.unused.get(name) ?? [])]).size > 1)) {
+        const runtimeImports = new Set((await readRuntimeImportsAsync()).filter((specifier) => !Object.prototype.hasOwnProperty.call(document.imports, specifier)));
+        runtimePackages = new Set([...runtimeImports].map(PackageNameFromSpecifier));
+        runtimeSaved = SavedPackageVersions(document, runtimeImports);
+    }
     const dependencies: Record<string, IResolvedDependency> = Object.create(null);
     const failed = new Set<string>();
     for (const specifier of specifiers) {
@@ -261,7 +270,12 @@ export async function ResolveTypingPinsAsync(
         try {
             // Match the runtime resolver's sequential registry lookup.
             // eslint-disable-next-line no-await-in-loop
-            dependencies[specifier] = await ResolvePackagePinAsync(specifier, saved, resolvePackageVersion, signal);
+            dependencies[specifier] = await ResolvePackagePinAsync(
+                specifier,
+                runtimeSaved && runtimePackages?.has(packageName) ? runtimeSaved : saved,
+                resolvePackageVersion,
+                signal
+            );
         } catch (error) {
             signal?.throwIfAborted();
             failed.add(packageName);

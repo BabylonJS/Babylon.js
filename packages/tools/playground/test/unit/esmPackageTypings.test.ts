@@ -228,6 +228,22 @@ test("chooses the browser export's declarations without probing the inactive imp
     }
 });
 
+test("keeps a types-only browser branch when the runtime falls through to import", async () => {
+    const fetchMock = vi.fn(async (url: URL) =>
+        url.href === `${Base}/package.json`
+            ? Response.json({ exports: { ".": { browser: { types: "./b.d.ts" }, import: { types: "./i.d.ts", default: "./i.js" } } } })
+            : new Response("export declare const browser: true;")
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+        const result = await new EsmPackageTypings().loadAsync([Pin], ReadReferencesAsync, new AbortController().signal);
+        expect(result.paths[Package]).toEqual([expect.stringMatching(/\/b\.d\.ts$/)]);
+        expect(fetchMock.mock.calls.map(([url]) => url.href).sort()).toEqual([`${Base}/package.json`, `${Base}/b.d.ts`].sort());
+    } finally {
+        vi.unstubAllGlobals();
+    }
+});
+
 test.each(["leaf.d.ts", "data.json"])("does not install a partial barrel when %s cannot be loaded", async (leaf) => {
     const responses = new Map([
         [`${Base}/package.json`, () => Response.json({ types: "./index.d.ts" })],
