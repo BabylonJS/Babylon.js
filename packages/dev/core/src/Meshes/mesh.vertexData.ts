@@ -73,8 +73,9 @@ export interface IGetSetVerticesData {
      * @param indices defines the indices to store in the index buffer
      * @param totalVertices defines the total number of vertices (could be null)
      * @param updatable defines if the index buffer must be flagged as updatable (false by default)
+     * @param dontForceSubMeshRecreation defines if submeshes should only be recreated when the geometry range no longer fits (false by default)
      */
-    setIndices(indices: IndicesArray, totalVertices: Nullable<number>, updatable?: boolean): void;
+    setIndices(indices: IndicesArray, totalVertices: Nullable<number>, updatable?: boolean, dontForceSubMeshRecreation?: boolean): void;
 }
 
 /** Class used to attach material info to sub section of a vertex data class */
@@ -358,10 +359,11 @@ export class VertexData implements IVertexDataLike {
      * Sets it as updatable or not (default `false`)
      * @param mesh the mesh the vertexData is applied to
      * @param updatable when used and having the value true allows new data to update the vertexData
+     * @param dontForceSubMeshRecreation when used and having the value true avoids recreating submeshes unless the geometry range no longer fits
      * @returns the VertexData
      */
-    public applyToMesh(mesh: Mesh, updatable?: boolean): VertexData {
-        this._applyTo(mesh, updatable, false);
+    public applyToMesh(mesh: Mesh, updatable?: boolean, dontForceSubMeshRecreation = false): VertexData {
+        this._applyTo(mesh, updatable, false, dontForceSubMeshRecreation);
         return this;
     }
 
@@ -402,7 +404,7 @@ export class VertexData implements IVertexDataLike {
     /**
      * @internal
      */
-    public *_applyToCoroutine(meshOrGeometry: IGetSetVerticesData, updatable: boolean = false, isAsync: boolean): Coroutine<VertexData> {
+    public *_applyToCoroutine(meshOrGeometry: IGetSetVerticesData, updatable: boolean = false, isAsync: boolean, dontForceSubMeshRecreation = false): Coroutine<VertexData> {
         if (this.positions) {
             meshOrGeometry.setVerticesData(VertexBuffer.PositionKind, this.positions, updatable);
             if (isAsync) {
@@ -507,12 +509,12 @@ export class VertexData implements IVertexDataLike {
         }
 
         if (this.indices) {
-            meshOrGeometry.setIndices(this.indices, null, updatable);
+            meshOrGeometry.setIndices(this.indices, null, updatable, dontForceSubMeshRecreation);
             if (isAsync) {
                 yield;
             }
         } else {
-            meshOrGeometry.setIndices([], null);
+            meshOrGeometry.setIndices([], null, false, dontForceSubMeshRecreation);
         }
 
         if ((meshOrGeometry as Mesh).subMeshes && this.materialInfos && this.materialInfos.length > 1) {

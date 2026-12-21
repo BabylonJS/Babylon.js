@@ -411,7 +411,14 @@ export abstract class GreasedLineBaseMesh extends Mesh {
             vertexData.normals = [];
             VertexData.ComputeNormals(this._vertexPositions, this._indices, vertexData.normals);
         }
-        vertexData.applyToMesh(this, this._options.updatable);
+        const subMesh = this.subMeshes?.length === 1 ? this.subMeshes[0] : null;
+        const preserveSubMesh =
+            subMesh !== null &&
+            subMesh.indexStart === 0 &&
+            subMesh.indexCount === this._indices.length &&
+            subMesh.verticesStart === 0 &&
+            subMesh.verticesCount === this._vertexPositions.length / 3;
+        vertexData.applyToMesh(this, this._options.updatable, preserveSubMesh);
         return vertexData;
     }
 

@@ -21,6 +21,24 @@ describe("GreasedLine", () => {
         engine.dispose();
     });
 
+    it("should preserve the submesh when setPoints keeps the same geometry range", () => {
+        const line = CreateGreasedLine("line", { points: [-1, 0, 0, 1, 0, 0] }, {}, scene);
+        const subMesh = line.subMeshes[0];
+
+        line.setPoints([[-1, 1, 0, 1, -1, 0]]);
+
+        expect(line.subMeshes[0]).toBe(subMesh);
+    });
+
+    it("should recreate the submesh when setPoints increases the geometry range", () => {
+        const line = CreateGreasedLine("line", { points: [-1, 0, 0, 1, 0, 0] }, {}, scene);
+        const subMesh = line.subMeshes[0];
+
+        line.setPoints([[-2, 0, 0, -1, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0, 3, 0, 0, 4, 1, 0, 5, 0, 0, 6, 1, 0, 7, 0, 0]]);
+
+        expect(line.subMeshes[0]).not.toBe(subMesh);
+    });
+
     describe("dispose and recreate with MATERIAL_TYPE_SIMPLE", () => {
         it("should not dispose the shared EmptyColorsTexture when a simple material is disposed", () => {
             const points = [-1, 0, 0, 1, 0, 0];
