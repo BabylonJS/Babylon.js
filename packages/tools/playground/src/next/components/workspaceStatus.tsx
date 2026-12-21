@@ -40,26 +40,36 @@ const useStyles = makeStyles({
         overflowWrap: "anywhere",
         color: tokens.colorNeutralForeground2,
         borderTop: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
+        [NarrowStylesMediaQuery]: {
+            width: "100%",
+            minWidth: 0,
+            flexWrap: "nowrap",
+            columnGap: tokens.spacingHorizontalXS,
+            overflow: "hidden",
+        },
     },
     secondary: {
         [NarrowStylesMediaQuery]: {
             display: "none",
         },
     },
-    reproducibilityWarningContainer: {
-        display: "contents",
+    narrowReproducibilityWarning: {
+        display: "none",
         [NarrowStylesMediaQuery]: {
-            display: "block",
-            flexBasis: "100%",
+            display: "inline",
         },
     },
     reproducibilityWarning: {
+        minWidth: 0,
         [NarrowStylesMediaQuery]: {
-            display: "block",
-            maxWidth: `calc(100vw - ${tokens.spacingHorizontalM})`,
-            minWidth: 0,
-            whiteSpace: "normal",
+            flex: "1 1 auto",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
         },
+    },
+    runtimeStatus: {
+        flexShrink: 0,
     },
 });
 
@@ -129,7 +139,7 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
 
     return (
         <div className={classes.root} role="group" aria-label="Playground status">
-            <Caption1>{RuntimeLabels[runtime]}</Caption1>
+            <Caption1 className={classes.runtimeStatus}>{RuntimeLabels[runtime]}</Caption1>
             {version && <Caption1 className={classes.secondary}>Version {version}</Caption1>}
             {backend && <Caption1 className={classes.secondary}>{BackendLabels[backend]}</Caption1>}
             <Caption1 className={classes.secondary} aria-live="polite">
@@ -142,12 +152,15 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
                 </>
             )}
             {hasUnpinnedDependencies && (
-                <span className={classes.reproducibilityWarningContainer}>
-                    <Caption1 className={classes.reproducibilityWarning}>Saved link is not reproducible: some dependencies are not pinned.</Caption1>
-                </span>
+                <Caption1 className={classes.reproducibilityWarning} title="Saved link is not reproducible: some dependencies are not pinned.">
+                    <span className={classes.secondary}>Saved link is not reproducible: some dependencies are not pinned.</span>
+                    <span className={classes.narrowReproducibilityWarning}>Unpinned dependencies</span>
+                </Caption1>
             )}
             {!actions.availability.save && <Caption1 className={classes.secondary}>Save unavailable</Caption1>}
-            <Caption1 aria-live="polite">{actions.availability.run ? RunLabels[runState] : "Preview execution unavailable"}</Caption1>
+            <Caption1 className={classes.runtimeStatus} aria-live="polite">
+                {actions.availability.run ? RunLabels[runState] : "Preview execution unavailable"}
+            </Caption1>
             {actions.availability.run && <WorkspaceFps runService={runService} />}
         </div>
     );
