@@ -420,7 +420,7 @@ export abstract class GreasedLineBaseMesh extends Mesh {
             subMesh.verticesCount === this._vertexPositions.length / 3;
         let indicesMatch = false;
         if (rangeMatches) {
-            const previousIndices = this.getIndices(true, true);
+            const previousIndices = this.getIndices();
             indicesMatch = previousIndices !== null && previousIndices.length === this._indices.length;
             if (indicesMatch && previousIndices) {
                 for (let index = 0; index < previousIndices.length && indicesMatch; index++) {

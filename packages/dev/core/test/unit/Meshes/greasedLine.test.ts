@@ -4,6 +4,7 @@ import { CreateGreasedLine } from "core/Meshes";
 import { GreasedLineMeshMaterialType } from "core/Materials/GreasedLine/greasedLineMaterialInterfaces";
 import { GreasedLineMaterialDefaults } from "core/Materials/GreasedLine/greasedLineMaterialDefaults";
 import type { GreasedLineSimpleMaterial } from "core/Materials/GreasedLine/greasedLineSimpleMaterial";
+import { vi } from "vitest";
 
 describe("GreasedLine", () => {
     let engine: NullEngine;
@@ -24,10 +25,14 @@ describe("GreasedLine", () => {
     it("should preserve the submesh when setPoints keeps the same geometry range", () => {
         const line = CreateGreasedLine("line", { points: [-1, 0, 0, 1, 0, 0] }, {}, scene);
         const subMesh = line.subMeshes[0];
+        const indices = line.getIndices()!;
+        const slice = vi.spyOn(indices, "slice");
 
         line.setPoints([[-1, 1, 0, 1, -1, 0]]);
 
         expect(line.subMeshes[0]).toBe(subMesh);
+        expect(slice).not.toHaveBeenCalled();
+        slice.mockRestore();
     });
 
     it("should recreate the submesh when setPoints increases the geometry range", () => {
