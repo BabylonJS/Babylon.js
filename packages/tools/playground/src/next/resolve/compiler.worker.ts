@@ -3,7 +3,7 @@ import * as ts from "typescript";
 import { IsRelativeImport, ResolveLocalSpecifier } from "./localModules";
 
 interface ICompileRequest {
-    kind: "compile" | "imports" | "runtime-imports";
+    kind?: "compile" | "imports" | "runtime-imports";
     id: number;
     files: Record<string, string>;
 }
@@ -99,7 +99,7 @@ self.onmessage = (event: MessageEvent<ICompileRequest | IDeclarationRequest>) =>
         return;
     }
     const { id, files } = event.data;
-    if (event.data.kind !== "compile") {
+    if (event.data.kind === "imports" || event.data.kind === "runtime-imports") {
         const runtimeOnly = event.data.kind === "runtime-imports";
         const references = new Set<string>();
         for (const [file, source] of Object.entries(files)) {
