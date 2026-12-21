@@ -267,4 +267,69 @@ describe("OpenPBRMaterialLoadingAdapter.finalizeAsync texture disposal", () => {
             }
         }
     });
+
+    // glTF puts emission under its clearcoat but not under the base or diffuse transmission tint that the adapter moves
+    // into the coat for volumetric materials, so the emission keeps a coat of its own: the glTF coat.
+    describe("emission coat", () => {
+        function createTintedVolumeAdapter(): { material: OpenPBRMaterial; adapter: OpenPBRMaterialLoadingAdapter; setEmissionCoat: ReturnType<typeof vi.spyOn> } {
+            const material = new OpenPBRMaterial("mat", scene);
+            const setEmissionCoat = vi.spyOn(material, "_setEmissionCoat");
+            const adapter = loader._getOrCreateMaterialAdapter(material) as OpenPBRMaterialLoadingAdapter;
+            adapter.configureTransmission();
+            adapter.transmissionWeight = 1;
+            adapter.configureVolume();
+            adapter.transmissionDepth = 1;
+            adapter.baseColor = new Color3(0.9, 0.5, 0.2);
+            return { material, adapter, setEmissionCoat };
+        }
+
+        it("gives the emission no coat when the glTF has none", async () => {
+            const { material, adapter, setEmissionCoat } = createTintedVolumeAdapter();
+
+            await adapter.finalizeAsync(loader);
+
+            // The base color tint went into a full coat, and the emission doesn't lie under it.
+            expect(material.coatWeight).toBe(1);
+            expect(setEmissionCoat).toHaveBeenCalledTimes(1);
+            expect(setEmissionCoat).toHaveBeenCalledWith(0, new Color3(1, 1, 1), 1.5);
+        });
+
+        it("keeps the glTF coat over the emission", async () => {
+            const { material, adapter, setEmissionCoat } = createTintedVolumeAdapter();
+            adapter.coatWeight = 0.5;
+            adapter.coatColor = new Color3(0.9, 0.8, 0.7);
+            adapter.coatIor = 1.6;
+
+            await adapter.finalizeAsync(loader);
+
+            expect(material.coatWeight).toBe(1);
+            expect(setEmissionCoat).toHaveBeenCalledTimes(1);
+            expect(setEmissionCoat).toHaveBeenCalledWith(0.5, new Color3(0.9, 0.8, 0.7), 1.6);
+        });
+
+        it("keeps the glTF coat over the emission when both tints go into the coat", async () => {
+            const { material, adapter, setEmissionCoat } = createTintedVolumeAdapter();
+            adapter.subsurfaceWeight = 1;
+            adapter.diffuseTransmissionTint = new Color3(0.3, 0.6, 0.9);
+            adapter.coatWeight = 0.5;
+
+            await adapter.finalizeAsync(loader);
+
+            // The second tint sees the coat the first one made, with weight 1, and must not replace the glTF coat.
+            expect(material.coatWeight).toBe(1);
+            expect(setEmissionCoat).toHaveBeenCalledTimes(1);
+            expect(setEmissionCoat).toHaveBeenCalledWith(0.5, new Color3(1, 1, 1), 1.5);
+        });
+
+        it("leaves the emission under the coat when no tint goes into it", async () => {
+            const { material, adapter, setEmissionCoat } = createTintedVolumeAdapter();
+            adapter.geometryThinWalled = true;
+            adapter.coatWeight = 0.5;
+
+            await adapter.finalizeAsync(loader);
+
+            expect(material.coatWeight).toBe(0.5);
+            expect(setEmissionCoat).not.toHaveBeenCalled();
+        });
+    });
 });

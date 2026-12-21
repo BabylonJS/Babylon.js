@@ -36,7 +36,7 @@ export function CreateMockWebGL2Canvas(supportsClipControl = false) {
         clear: vi.fn(),
     };
     const gl = new Proxy<Record<string, unknown>>(
-        { drawingBufferWidth: 300, drawingBufferHeight: 150, getContext: undefined },
+        { drawingBufferWidth: 300, drawingBufferHeight: 150, getContext: undefined, getParameter: methods.getParameter },
         {
             get: (target, name) => {
                 if (typeof name !== "string") {

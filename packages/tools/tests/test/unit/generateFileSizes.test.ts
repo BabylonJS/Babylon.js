@@ -2,7 +2,8 @@ import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const https = require("node:https") as typeof import("node:https");
-const { compareFileSizesAsync, getMasterBaselineUrl } = require("../../scripts/generateFileSizes.js") as {
+const { absoluteGrowthCaps, compareFileSizesAsync, getMasterBaselineUrl } = require("../../scripts/generateFileSizes.js") as {
+    absoluteGrowthCaps: Record<string, number>;
     compareFileSizesAsync: (
         sizes: Record<string, { main: number; async: number }>,
         env: Record<string, string>,
@@ -56,35 +57,39 @@ describe("generateFileSizes growth caps", () => {
         vi.restoreAllMocks();
     });
 
-    const release = { body: { thinEngineOnly: { main: 160000, async: -1 } } };
+    // The over-cap sizes are derived from the cap, so changing the cap does not break these tests.
+    const cap = absoluteGrowthCaps.thinEngineOnly;
+    const releaseSize = 160000;
+    const masterSize = 162000;
+    const release = { body: { thinEngineOnly: { main: releaseSize, async: -1 } } };
+    const master = { body: { thinEngineOnly: { main: masterSize, async: -1 } } };
 
     it("measures the cap against master rather than the release", async () => {
-        const master = { body: { thinEngineOnly: { main: 162000, async: -1 } } };
-        expect((await runAsync(163000, { [releaseUrl]: release, [masterUrl]: master })).passed).toBe(true);
+        expect((await runAsync(masterSize + cap, { [releaseUrl]: release, [masterUrl]: master })).passed).toBe(true);
 
-        const { passed, messages } = await runAsync(164500, { [releaseUrl]: release, [masterUrl]: master });
+        const overCap = masterSize + cap + 500;
+        const { passed, messages } = await runAsync(overCap, { [releaseUrl]: release, [masterUrl]: master });
         expect(passed).toBe(false);
         expect(messages).toContain(
-            "##[error] File size for thinEngineOnly has increased from 162000 (master) to 164500 - grew 2500 bytes, more than the 2000 byte cap for this case"
+            `##[error] File size for thinEngineOnly has increased from ${masterSize} (master) to ${overCap} - grew ${cap + 500} bytes, more than the ${cap} byte cap for this case`
         );
     });
 
     it("falls back to the release when the master entry is malformed", async () => {
-        const { passed, messages } = await runAsync(163000, { [releaseUrl]: release, [masterUrl]: { body: { thinEngineOnly: {} } } });
+        const { passed, messages } = await runAsync(releaseSize + cap + 500, { [releaseUrl]: release, [masterUrl]: { body: { thinEngineOnly: {} } } });
         expect(passed).toBe(false);
         expect(messages.some((message) => message.includes("no valid size for thinEngineOnly"))).toBe(true);
-        expect(messages.some((message) => message.includes("from 160000 (release)"))).toBe(true);
+        expect(messages.some((message) => message.includes(`from ${releaseSize} (release)`))).toBe(true);
     });
 
     it("falls back to the release when the master request stalls", async () => {
-        const { passed, messages } = await runAsync(163000, { [releaseUrl]: release, [masterUrl]: "stall" });
+        const { passed, messages } = await runAsync(releaseSize + cap + 500, { [releaseUrl]: release, [masterUrl]: "stall" });
         expect(passed).toBe(false);
         expect(messages.some((message) => message.includes("timed out"))).toBe(true);
     });
 
     it("checks the cap when the release report lacks the case", async () => {
-        const master = { body: { thinEngineOnly: { main: 162000, async: -1 } } };
-        const { passed } = await runAsync(164500, { [releaseUrl]: { body: {} }, [masterUrl]: master });
+        const { passed } = await runAsync(masterSize + cap + 500, { [releaseUrl]: { body: {} }, [masterUrl]: master });
         expect(passed).toBe(false);
     });
 

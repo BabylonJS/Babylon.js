@@ -292,7 +292,7 @@ export class NormalMaterial extends PushMaterial {
                 shaderLanguage: this._shaderLanguage,
             });
 
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     <IEffectCreationOptions>{
@@ -303,6 +303,7 @@ export class NormalMaterial extends PushMaterial {
                         defines: join,
                         fallbacks: fallbacks,
                         onCompiled: this.onCompiled,
+                        requester: drawWrapper,
                         onError: this.onError,
                         indexParameters: { maxSimultaneousLights: 4 },
                         shaderLanguage: this._shaderLanguage,

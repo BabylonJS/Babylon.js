@@ -312,8 +312,12 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
      */
     @serialize()
     public get gammaSpace(): boolean {
-        if (this._texture && this._texture._gammaSpace === null && this._initializeGammaSpace) {
-            this._texture._gammaSpace = this._gammaSpace;
+        if (this._texture && this._initializeGammaSpace) {
+            if (this._texture._gammaSpace === null) {
+                this._texture._gammaSpace = this._gammaSpace;
+            }
+            // a gamma space a wrapper has read is no longer one a failed clone can take back
+            this._texture._gammaSpaceIsProvisional = false;
         }
         return (this._texture?._gammaSpace ?? this._gammaSpace) && !this._texture?._useSRGBBuffer;
     }
@@ -326,6 +330,8 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
 
             this._gammaSpace = gamma;
         } else {
+            // also when the image already has this gamma space: a gamma space set explicitly is no longer one a failed clone can take back
+            this._texture._gammaSpaceIsProvisional = false;
             if (this._texture._gammaSpace === gamma) {
                 return;
             }

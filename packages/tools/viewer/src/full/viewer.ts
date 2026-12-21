@@ -1939,6 +1939,7 @@ export class Viewer extends ViewerBase implements IDisposable, IViewer {
             await new Promise<void>((resolve, reject) => {
                 const successObserver = (cubeTexture.onLoadObservable as Observable<unknown>).addOnce(() => {
                     errorObserver.remove();
+                    disposeObserver.remove();
                     resolve();
                 });
 
@@ -1946,8 +1947,16 @@ export class Viewer extends ViewerBase implements IDisposable, IViewer {
                     if (texture === cubeTexture) {
                         successObserver.remove();
                         errorObserver.remove();
+                        disposeObserver.remove();
                         reject(new Error("Failed to load environment texture."));
                     }
+                });
+
+                // Disposed before it loaded (as when the viewer is disposed): its load is abandoned, nothing more to wait for
+                const disposeObserver = cubeTexture.onDisposeObservable.addOnce(() => {
+                    successObserver.remove();
+                    errorObserver.remove();
+                    resolve();
                 });
             });
         };

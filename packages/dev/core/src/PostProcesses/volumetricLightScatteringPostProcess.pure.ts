@@ -343,7 +343,7 @@ export class VolumetricLightScatteringPostProcess extends PostProcess {
             ];
             const samplers = ["diffuseSampler", "morphTargets", "boneSampler", "bakedVertexAnimationTexture"];
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 engine.createEffect(
                     "volumetricLightScatteringPass",
                     <IEffectCreationOptions>{

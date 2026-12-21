@@ -36,12 +36,12 @@ describe("Particle neutral velocity shader contract", () => {
     it.each(["Shaders", "ShadersWGSL"])("%s removes the CPU render-space offset before reconstructing local position", (directory) => {
         const vertex = readFileSync(join(sourceDirectory, directory, "particles.vertex.fx"), "utf8");
         expect(vertex).toMatch(/inverseEmitterWM\s*\*\s*vec4f?\(geometryRenderPosition - (?:uniforms\.)?geometryWorldOffset, 1\.0\)/);
-        expect(vertex).toMatch(/geometryRenderPosition = (?:vertexInputs\.)?position \+ \((?:uniforms\.)?invView \* vec4f?\(rotatedCorner, 0\.0\)\)\.xyz/);
+        expect(vertex).toMatch(/geometryRenderPosition = (?:vertexInputs\.)?position \+ \((?:(?:uniforms\.)?invView|activeInvView) \* vec4f?\(rotatedCorner, 0\.0\)\)\.xyz/);
     });
 
     it.each(["Shaders", "ShadersWGSL"])("%s uses the same render-space billboard conversion for GPU local positions", (directory) => {
         const vertex = readFileSync(join(sourceDirectory, directory, "gpuRenderParticles.vertex.fx"), "utf8");
-        expect(vertex).toMatch(/geometryRenderPosition = particleBasePosition\(\) \+ \((?:uniforms\.)?invView \* vec4f?\(rotatedCorner\.xyz, 0\.0\)\)\.xyz/);
+        expect(vertex).toMatch(/geometryRenderPosition = particleBasePosition\(\) \+ \((?:(?:uniforms\.)?invView|activeInvView) \* vec4f?\(rotatedCorner\.xyz, 0\.0\)\)\.xyz/);
         expect(vertex).toMatch(/inverseEmitterWM\s*\*\s*vec4f?\(geometryRenderPosition - (?:uniforms\.)?worldOffset, 1\.0\)/);
     });
 });

@@ -57,6 +57,7 @@ import {
     PrepareAttributesForMorphTargets,
     PrepareDefinesForAttributes,
     PrepareDefinesForFrameBoundValues,
+    PrepareDefinesForReflectionEyeLayers,
     PrepareDefinesForLights,
     PrepareDefinesForIBL,
     PrepareDefinesForMergedUV,
@@ -68,12 +69,17 @@ import {
     PrepareUniformsAndSamplersForIBL,
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
+    AreLightsReady,
+    EffectHasDefine,
+    _GetEffectLightSlots,
+    _AreLightsReadyForEffect,
 } from "../materialHelper.functions";
 import { _ShaderImportLoader } from "../../Misc/shaderImportLoader";
 import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrendering";
 import { UVDefinesMixin } from "../uv.defines";
 import { PrepassDefinesMixin } from "../prepass.defines";
 import { ImageProcessingMixin } from "../imageProcessing";
+import { ShaderLanguage } from "../shaderLanguage";
 
 class PBRMaterialDefinesBase extends PrepassDefinesMixin(UVDefinesMixin(MaterialDefines)) {}
 
@@ -221,6 +227,8 @@ export class PBRMaterialDefines extends ImageProcessingDefinesMixin(PBRMaterialD
     public MORPHTARGETS_TEXTURE = false;
 
     public MULTIVIEW = false;
+    public REFLECTIONMAP_EYE_LAYERS = false;
+    public REFLECTIONMAP_EYE_LAYERS_HIGHP = false;
     public ORDER_INDEPENDENT_TRANSPARENCY = false;
     public ORDER_INDEPENDENT_TRANSPARENCY_16BITS = false;
 
@@ -963,6 +971,37 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
     }
 
     /**
+     * @internal
+     * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
+    /**
+     * @internal
+     * The eye layers are sampled by the reflection in projection mode, with the LOD of the reflection texture (see _samplesEyeLayers): any
+     * other slot, mode or plugin (the refraction of the sub-surface included) samples the texture itself. The reflection and the refraction
+     * of the sub-surface sample the environment texture of the scene when they have no texture of their own.
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        const subSurface = this.subSurface;
+        if (subSurface?.isRefractionEnabled && !subSurface.refractionTexture && texture === this.getScene().environmentTexture) {
+            return false;
+        }
+        if (this._getReflectionTexture() !== texture) {
+            return !this.hasTexture(texture);
+        }
+        if (!this._samplesEyeLayers() || !this.getScene().getEngine().getCaps().textureLOD || texture.isCube || texture.coordinatesMode !== Constants.TEXTURE_PROJECTION_MODE) {
+            return false;
+        }
+        return !this._hasTextureInOtherSlots(texture);
+    }
+
+    /**
      * @returns the name of the material class.
      */
     public override getClassName(): string {
@@ -1076,6 +1115,49 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             ((this._ambientTexture && MaterialFlags.AmbientTextureEnabled) ||
                 (this._metallicTexture && this._useAmbientOcclusionFromMetallicTextureRed && MaterialFlags.SpecularTextureEnabled))
         );
+    }
+
+    /**
+     * Checks that the lights the drawing effect uses are ready, such as the LTC textures of area lights. Only the lights
+     * in its light slots are in the shader, and an unlit variant uses none. Its defines say whether any of them needs
+     * checking.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to check
+     * @param defines the prepared defines of the submesh
+     * @param keptEffect the previous effect, if shader hot swapping keeps it drawing while the effect for the defines compiles
+     * @returns true if the lights are ready
+     */
+    private _areShaderLightsReady(scene: Scene, mesh: AbstractMesh, defines: PBRMaterialDefines, keptEffect: Nullable<Effect> = null): boolean {
+        if (keptEffect) {
+            // The kept effect was built for earlier defines, which may have had other lights in its slots, or been lit while the
+            // prepared ones aren't. Check the lights now in its own slots, which _bindsLightSlotsOf made sure get bound, against
+            // the kinds of light it was built for.
+            return EffectHasDefine(keptEffect, "UNLIT") || _AreLightsReadyForEffect(keptEffect, mesh.lightSources);
+        }
+        if (defines.UNLIT || !(defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"])) {
+            return true;
+        }
+        return AreLightsReady(scene, mesh, defines["LIGHTCOUNT"], this._disableLighting);
+    }
+
+    /**
+     * Tells whether the lights bound for the mesh fill the light slots of an effect, so that shader hot swapping can keep it
+     * drawing while its replacement compiles. Lowering maxSimultaneousLights, or turning off the lighting of the scene or of the
+     * material, binds fewer lights than a previous effect has slots for, and that effect would light the mesh with stale data.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to draw
+     * @param effect the previous effect
+     * @returns true if the lights bound for the mesh fill the light slots of the effect
+     */
+    private _bindsLightSlotsOf(scene: Scene, mesh: AbstractMesh, effect: Effect): boolean {
+        if (EffectHasDefine(effect, "UNLIT")) {
+            return true;
+        }
+        // As bindForSubMesh binds them
+        const boundLightCount = scene.lightsEnabled && !this._disableLighting ? Math.min(mesh.lightSources.length, this._maxSimultaneousLights) : 0;
+        // Shader fallbacks can leave gaps in the light slots, so the highest slot must be bound
+        const lightSlots = _GetEffectLightSlots(effect);
+        return lightSlots.length === 0 || lightSlots[lightSlots.length - 1] < boundLightCount;
     }
 
     /**
@@ -1245,13 +1327,11 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             }
         }
 
-        // Check if Area Lights have LTC texture.
-        if (defines["AREALIGHTUSED"] || defines["CLUSTLIGHT_BATCH"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
+        // Wait for the lights the shader uses, such as the LTC textures of area lights. While the defines prepared
+        // earlier still apply, check them before preparing again; fresh or changed defines are checked once prepared.
+        const definesWereProcessed = !defines.isDirty;
+        if (definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines)) {
+            return false;
         }
 
         if (!engine.getCaps().standardDerivatives && !mesh.isVerticesDataPresent(VertexBuffer.NormalKind)) {
@@ -1265,16 +1345,20 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
         const previousEffect = subMesh.effect;
         const lightDisposed = defines._areLightsDisposed;
-        const effect = this._prepareEffect(mesh, subMesh.getRenderingMesh(), defines, this.onCompiled, this.onError, useInstances, null);
+        const effect = this._prepareEffect(mesh, subMesh.getRenderingMesh(), defines, this.onCompiled, this.onError, useInstances, null, drawWrapper);
 
         let forceWasNotReadyPreviously = false;
+        let keptPreviousEffect = false;
 
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
 
-            // Use previous effect while new one is compiling
-            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
+            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
+                // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
+                keptPreviousEffect = true;
 
                 forceWasNotReadyPreviously = this.isFrozen;
 
@@ -1285,8 +1369,14 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                 }
             } else {
                 scene.resetCachedMaterial();
-                subMesh.setEffect(effect, defines, this._materialContext);
+                subMesh._takeEffect(effect, defines, this._materialContext);
             }
+        }
+
+        // Defines prepared just now can add lights, and an effect compiled earlier for the same defines can be ready at once.
+        // While shader hot swapping keeps the previous effect drawing, check the lights of that effect instead.
+        if (!definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines, keptPreviousEffect ? previousEffect : null)) {
+            return false;
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {
@@ -1321,7 +1411,8 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         onCompiled: Nullable<(effect: Effect) => void> = null,
         onError: Nullable<(effect: Effect, errors: string) => void> = null,
         useInstances: Nullable<boolean> = null,
-        useClipPlane: Nullable<boolean> = null
+        useClipPlane: Nullable<boolean> = null,
+        requester?: IEffectCreationOptions["requester"]
     ): Nullable<Effect> {
         this._prepareDefines(mesh, renderingMesh, defines, useInstances, useClipPlane);
 
@@ -1450,6 +1541,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             "view",
             "viewProjection",
             "vEyePosition",
+            "viewportInfo",
             "vLightsType",
             "vAmbientColor",
             "vAlbedoColor",
@@ -1595,6 +1687,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                 fallbacks: fallbacks,
                 onCompiled: onCompiled,
                 onError: onError,
+                requester,
                 indexParameters,
                 processFinalCode: csnrOptions.processFinalCode,
                 processCodeAfterIncludes: this._eventInfo.customCode,
@@ -1621,10 +1714,6 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
         const scene = this.getScene();
         const engine = scene.getEngine();
-
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
-        defines._needNormals = true;
 
         // Multiview
         PrepareDefinesForMultiview(scene, defines);
@@ -1883,10 +1972,17 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
 
-        // External config
+        // In multiview, a mirror (a 2D reflection texture sampled in projection mode) can hold the view of each eye in a layer
+        PrepareDefinesForReflectionEyeLayers(this._getReflectionTexture(), defines, this._samplesEyeLayers() && defines.LODBASEDMICROSFURACE);
+
+        defines._needNormals = true;
+
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Attribs
         PrepareDefinesForAttributes(mesh, defines, true, true, true, this._transparencyMode !== PBRBaseMaterial.PBRMATERIAL_OPAQUE);
@@ -2233,7 +2329,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                     ubo.setTexture("opacitySampler", this._opacityTexture);
                 }
 
-                BindIBLSamplers(scene, defines, ubo, reflectionTexture, this.realTimeFiltering);
+                BindIBLSamplers(scene, defines, ubo, reflectionTexture, this.realTimeFiltering, effect);
 
                 if (defines.ENVIRONMENTBRDF) {
                     ubo.setTexture("environmentBrdfSampler", this._environmentBRDFTexture);
@@ -2319,7 +2415,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             }
 
             // image processing
-            this._imageProcessingConfiguration.bind(this._activeEffect);
+            this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
 
             // Log. depth
             BindLogDepth(defines, this._activeEffect, scene);
@@ -2411,6 +2507,25 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         return this.getScene().environmentTexture;
     }
 
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: PBRMaterialDefines): number {
+        return (
+            Number(defines.ALBEDO) +
+            Number(defines.BASE_WEIGHT) +
+            Number(defines.BASE_DIFFUSE_ROUGHNESS) +
+            Number(defines.AMBIENT) +
+            Number(defines.BENTNORMAL) +
+            Number(defines.OPACITY) +
+            Number(defines.EMISSIVE) +
+            Number(defines.LIGHTMAP) +
+            Number(defines.REFLECTIVITY) +
+            Number(defines.MICROSURFACEMAP) +
+            Number(defines.METALLIC_REFLECTANCE) +
+            Number(defines.REFLECTANCE) +
+            Number(defines.BUMP)
+        );
+    }
+
     /**
      * Returns an array of the actively used textures.
      * @returns - Array of BaseTextures
@@ -2487,6 +2602,11 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
      * @returns - Boolean specifying if a texture is used in the material.
      */
     public override hasTexture(texture: BaseTexture): boolean {
+        return this._reflectionTexture === texture || this._hasTextureInOtherSlots(texture);
+    }
+
+    // whether the material uses a texture elsewhere than as its reflection (its plugins included)
+    private _hasTextureInOtherSlots(texture: BaseTexture): boolean {
         if (super.hasTexture(texture)) {
             return true;
         }
@@ -2512,10 +2632,6 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         }
 
         if (this._opacityTexture === texture) {
-            return true;
-        }
-
-        if (this._reflectionTexture === texture) {
             return true;
         }
 

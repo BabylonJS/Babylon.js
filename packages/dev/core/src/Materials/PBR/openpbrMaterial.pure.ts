@@ -8,8 +8,11 @@ import { type Scene } from "../../scene.pure";
 import { Color3, Color4 } from "../../Maths/math.color.pure";
 import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { type BaseTexture } from "../../Materials/Textures/baseTexture.pure";
-import { type ThinTexture } from "../../Materials/Textures/thinTexture";
+import { ThinTexture } from "../../Materials/Textures/thinTexture";
+import { type MultiRenderTarget } from "../Textures/multiRenderTarget.pure";
+import { type IViewportLike } from "../../Maths/math.like";
 import { Texture } from "../Textures/texture.pure";
+import { InternalTextureSource } from "../Textures/internalTexture";
 import { Material } from "../material.pure";
 import { SerializationHelper } from "../../Misc/decorators.serialization";
 import { type Engine } from "../../Engines/engine.pure";
@@ -50,6 +53,9 @@ import {
     PrepareUniformsAndSamplersForIBL,
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
+    AreLightsReady,
+    _GetEffectLightSlots,
+    _AreLightsReadyForEffect,
 } from "../materialHelper.functions";
 import { Constants } from "../../Engines/constants";
 import { VertexBuffer } from "../../Buffers/buffer.pure";
@@ -75,6 +81,7 @@ import { Tools } from "../../Misc/tools.pure";
 import { type UniformBuffer } from "../../Materials/uniformBuffer";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer.pure";
 import { RegisterClass } from "../../Misc/typeStore";
+import { ShaderLanguage } from "../shaderLanguage";
 
 function _GetComponentCount(value: PropertyType): number {
     if (typeof value === "number") {
@@ -91,6 +98,22 @@ function _GetComponentCount(value: PropertyType): number {
     }
 
     throw new Error("Unsupported OpenPBR property type.");
+}
+
+/**
+ * Whether a texture is a DynamicTexture or a subclass of one, such as the GUI's AdvancedDynamicTexture.
+ * Subclasses can return their own class name, so this checks the class name each class in the chain declares.
+ * Comparing names avoids importing DynamicTexture, which this module does not otherwise depend on.
+ * @param texture defines the texture to check
+ * @returns true if the texture is a DynamicTexture
+ */
+function _IsDynamicTexture(texture: BaseTexture): boolean {
+    for (let proto = Object.getPrototypeOf(texture); proto; proto = Object.getPrototypeOf(proto)) {
+        if (Object.prototype.hasOwnProperty.call(proto, "getClassName") && proto.getClassName.call(texture) === "DynamicTexture") {
+            return true;
+        }
+    }
+    return false;
 }
 
 class Uniform {
@@ -255,6 +278,9 @@ class OpenPBRMaterialDefinesWithEnvLighting extends EnvironmentLightingDefinesMi
  * @internal
  */
 export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRMaterialDefinesWithEnvLighting) {
+    /** @internal Samplers that are not exposed by getActiveTextures. */
+    public _lightBudgetExtraSamplers = 0;
+
     public NUM_SAMPLES = "0";
     public REALTIME_FILTERING = false;
     public IBL_CDF_FILTERING = false;
@@ -291,6 +317,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public FUZZ_ROUGHNESS_FROM_TEXTURE_ALPHA = false;
     public SUBSURFACE_WEIGHT_FROM_TEXTURE_ALPHA = false;
     public GEOMETRY_THICKNESS_FROM_GREEN_CHANNEL = false;
+    public EMISSION_COAT = false;
 
     public ENVIRONMENTBRDF = false;
     public ENVIRONMENTBRDF_RGBD = false;
@@ -374,6 +401,11 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER = false;
 
     /**
+     * Indicates that the irradiance texture is from a geometry buffer holding the view of each eye (multiview): each eye convolves its own
+     */
+    public USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS = false;
+
+    /**
      * Enables transmission slab
      */
     public TRANSMISSION_SLAB = false;
@@ -417,7 +449,17 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
      * Refraction of the environment texture (IBL).
      */
     public REFRACTED_ENVIRONMENT = false;
+
+    /**
+     * Refraction of the environment texture with the Z axis flipped.
+     * @deprecated The environment refraction now follows REFLECTIONMAP_OPPOSITEZ. This define is no longer set and stays false.
+     */
     public REFRACTED_ENVIRONMENT_OPPOSITEZ = false;
+
+    /**
+     * Refraction of the environment texture parallax-corrected as a local cubemap.
+     * @deprecated The environment refraction now follows REFLECTIONMAP_CUBIC and USE_LOCAL_REFLECTIONMAP_CUBIC. This define is no longer set and stays false.
+     */
     public REFRACTED_ENVIRONMENT_LOCAL_CUBE = false;
 
     public RADIANCEOCCLUSION = false;
@@ -516,6 +558,10 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
         this.ALPHATESTVALUE = "0.5";
         this.NORMALXYSCALE = true;
     }
+}
+
+function UsesBlueNoiseSampler(defines: OpenPBRMaterialDefines): boolean {
+    return defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING;
 }
 
 class OpenPBRMaterialBase extends ImageProcessingMixin(PushMaterial) {}
@@ -1207,6 +1253,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     private _emissionColorTexture: Sampler = new Sampler("emission_color", "emissionColor", "EMISSION_COLOR");
 
+    // The coat the emission lies under when _setEmissionCoat gives it one of its own.
+    private _emissionCoatColor: Property<Color3> = new Property<Color3>("emission_coat_color", Color3.White(), "vEmissionCoat", 4, 0, "EMISSION_COAT");
+    private _emissionCoatWeight: Property<number> = new Property<number>("emission_coat_weight", 0.0, "vEmissionCoat", 4, 3, "EMISSION_COAT");
+    private _emissionCoatIor: Property<number> = new Property<number>("emission_coat_ior", 1.5, "vEmissionCoatIor", 1, 0, "EMISSION_COAT");
+
     /**
      * Defines the weight of the thin film layer on top of the base layer for iridescent effects.
      */
@@ -1290,14 +1341,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
     private _sssIrradianceTexture: Nullable<ThinTexture> = null;
     /**
-     * Defines the irradiance texture used for subsurface scattering.
-     * If it's not provided, the irradiance will be looked for in the scene.geometryBufferRenderer.
+     * Gets or sets the irradiance texture used for subsurface scattering.
+     * With no explicit assignment, the getter resolves the current geometry buffer texture.
      * Accepts a {@link ThinTexture} so that an {@link InternalTexture} obtained from a frame graph
      * handle can be wrapped with `new ThinTexture(internalTexture)` and assigned directly.
      * Setting this property marks all sub-meshes as textures-dirty so the shader recompiles.
      */
     public get sssIrradianceTexture(): Nullable<ThinTexture> {
-        return this._sssIrradianceTexture;
+        return this._sssIrradianceTexture ?? this._getGBufferTexture(GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
     }
     public set sssIrradianceTexture(value: Nullable<ThinTexture>) {
         if (this._sssIrradianceTexture === value) {
@@ -1309,14 +1360,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
     private _sssDepthTexture: Nullable<ThinTexture> = null;
     /**
-     * Defines the depth texture used for subsurface scattering. This is the depth defined
-     * in screen space. If it's not provided, the depth will be looked for in the scene.geometryBufferRenderer.
+     * Gets or sets the screen-space depth texture used for subsurface scattering.
+     * With no explicit assignment, the getter resolves the current geometry buffer texture.
      * Accepts a {@link ThinTexture} so that an {@link InternalTexture} obtained from a frame graph
      * handle can be wrapped with `new ThinTexture(internalTexture)` and assigned directly.
      * Setting this property marks all sub-meshes as textures-dirty so the shader recompiles.
      */
     public get sssDepthTexture(): Nullable<ThinTexture> {
-        return this._sssDepthTexture;
+        return this._sssDepthTexture ?? this._getGBufferTexture(GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE);
     }
     public set sssDepthTexture(value: Nullable<ThinTexture>) {
         if (this._sssDepthTexture === value) {
@@ -1325,6 +1376,86 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         this._sssDepthTexture = value;
         this._markAllSubMeshesAsTexturesDirty();
     }
+
+    private _getGBufferTexture(type: number): Nullable<ThinTexture> {
+        const renderer = this.getScene().geometryBufferRenderer;
+        if (!renderer) {
+            return null;
+        }
+        // A disabled output keeps its last index, which can now hold another output.
+        const enabled = type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? renderer.enableIrradiance : renderer.enableScreenspaceDepth;
+        return enabled ? (renderer.getGBuffer().textures[renderer.getTextureIndex(type)] ?? null) : null;
+    }
+
+    /**
+     * Whether scattering samples the irradiance and depth textures, which the prepass cannot.
+     * @param prePass whether the effect renders into the prepass
+     * @returns true when scattering is enabled and both inputs resolve
+     */
+    private _usesScatteringTextures(prePass: boolean): boolean {
+        const scattering = this.subsurfaceWeight > 0 || (this.transmissionWeight > 0 && this.transmissionDepth > 0);
+        return !prePass && scattering && !!this.sssIrradianceTexture && !!this.sssDepthTexture;
+    }
+
+    // the textures of the right eye of the subsurface scattering in multiview (see _bindScatteringViewports)
+    private _sssIrradianceTextureR: Nullable<ThinTexture> = null;
+    private _sssDepthTextureR: Nullable<ThinTexture> = null;
+
+    /**
+     * Gets the geometry buffer of the scene when the textures of the subsurface scattering are its textures
+     * @param irradiance defines the resolved irradiance texture
+     * @param depth defines the resolved depth texture
+     * @returns the multi render target of the geometry buffer, or null
+     */
+    private _getScatteringGeometryBuffer(irradiance: ThinTexture, depth: ThinTexture): Nullable<MultiRenderTarget> {
+        const gBuffer = this.getScene().geometryBufferRenderer?.getGBuffer();
+        if (!gBuffer?.textures) {
+            return null;
+        }
+        const textures = gBuffer.textures as ThinTexture[];
+        return textures.indexOf(irradiance) !== -1 && textures.indexOf(depth) !== -1 ? gBuffer : null;
+    }
+
+    /**
+     * Binds where the fragments are drawn and where the view of their eye is in the textures of the subsurface scattering, and with
+     * multiview, the textures of the right eye.
+     * @param ubo defines the uniform buffer of the material
+     * @param eyeTargets defines whether each eye convolves its own view (multiview)
+     * @param irradiance defines the resolved irradiance texture
+     * @param depth defines the resolved depth texture
+     */
+    private _bindScatteringViewports(ubo: UniformBuffer, eyeTargets: boolean, irradiance: ThinTexture, depth: ThinTexture): void {
+        const scene = this.getScene();
+        const engine = scene.getEngine();
+        const camera = scene.activeCamera;
+        const width = engine.getRenderWidth();
+        const height = engine.getRenderHeight();
+        // the viewport the fragments are drawn in: the viewport of the eye in a side-by-side framebuffer, the whole layer of the eye with
+        // multiview (which draws both eyes in the whole of their layers)
+        const fragmentViewport: IViewportLike = (!camera?._renderingMultiview && engine.currentViewport) || OpenPBRMaterial._FullViewport;
+        // (WebGPU flips the viewports in the framebuffer of the canvas, whose fragments go down)
+        const fragmentViewportY = engine.isWebGPU && !engine._currentRenderTarget ? 1 - fragmentViewport.y - fragmentViewport.height : fragmentViewport.y;
+        ubo.updateFloat4("sssFragmentViewport", fragmentViewport.x * width, fragmentViewportY * height, fragmentViewport.width * width, fragmentViewport.height * height);
+        // where the view of the eye is in the textures: the geometry buffer renders the view of each eye on its own, in the viewport of the
+        // camera of the rig (see ObjectRenderer.initRender); other textures are laid out as the framebuffer, like the prepass
+        const geometryBuffer = this._getScatteringGeometryBuffer(irradiance, depth);
+        const textureViewport = geometryBuffer && camera ? (camera.rigParent ?? camera).viewport : fragmentViewport;
+        ubo.updateFloat4("sssTextureViewport", textureViewport.x, textureViewport.y, textureViewport.width, textureViewport.height);
+
+        if (eyeTargets) {
+            // the geometry buffer of the right eye, or of the left eye until it renders the right eye
+            const eyeTarget = geometryBuffer?._getEyeTarget(1);
+            const textures = geometryBuffer?.textures as Nullable<ThinTexture[]>;
+            this._sssIrradianceTextureR ??= new ThinTexture(null);
+            this._sssDepthTextureR ??= new ThinTexture(null);
+            this._sssIrradianceTextureR._texture = (eyeTarget && textures && eyeTarget.textures![textures.indexOf(irradiance)]) || irradiance.getInternalTexture();
+            this._sssDepthTextureR._texture = (eyeTarget && textures && eyeTarget.textures![textures.indexOf(depth)]) || depth.getInternalTexture();
+            ubo.setTexture("sceneIrradianceSamplerR", this._sssIrradianceTextureR);
+            ubo.setTexture("sceneDepthSamplerR", this._sssDepthTextureR);
+        }
+    }
+
+    private static readonly _FullViewport: IViewportLike = { x: 0, y: 0, width: 1, height: 1 };
 
     private _propertyList: { [name: string]: Property<any> };
     private _uniformsList: { [name: string]: Uniform } = {};
@@ -1844,6 +1975,25 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      */
     public _useGeometryThicknessFromGreenChannel = false;
 
+    private _hasEmissionCoat = false;
+
+    /**
+     * Puts the emission under a coat of its own, rather than under this material's coat. The emission coat takes the
+     * coat's normal but its own weight, color and IOR. The glTF loader uses it when it turns the coat into a tint
+     * over the whole surface: glTF puts emission under its clearcoat, but not under that tint.
+     * @param weight the weight of the emission coat
+     * @param color the color of the emission coat
+     * @param ior the IOR of the emission coat
+     * @internal
+     */
+    public _setEmissionCoat(weight: number, color: Color3, ior: number): void {
+        this._emissionCoatWeight.value = weight;
+        this._emissionCoatColor.value = color.clone();
+        this._emissionCoatIor.value = ior;
+        this._hasEmissionCoat = true;
+        this._markAllSubMeshesAsTexturesDirty();
+    }
+
     /**
      * Defines the  falloff type used in this material.
      * It by default is Physical.
@@ -1942,6 +2092,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public _environmentFuzzBRDFTexture: Nullable<BaseTexture> = null;
 
     private _backgroundRefractionTexture: Nullable<BaseTexture> = null;
+    private _ownedBackgroundRefractionTexture: Nullable<BaseTexture> = null;
+    private _borrowedCloneTextures?: WeakSet<BaseTexture>;
     /**
      * Set the texture used for refraction of the background of transparent materials
      * @internal
@@ -2295,6 +2447,27 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
+     * @internal
+     * The GLSL shaders sample the eye layers of the background they refract (see RenderTargetTexture.renderEyeLayersInMultiview). The
+     * textures of the material itself (a mirror as its reflection, for e.g.) are sampled in 2D (see Material._samplesEyeLayersOf).
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
+    /**
+     * @internal
+     * The textures of the material are sampled in 2D, its radiance texture included: its own, or the environment texture of the scene
+     * without one
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        return this._getRadianceTexture() !== texture && !this.hasTexture(texture);
+    }
+
+    /**
      * @returns the name of the material class.
      */
     public override getClassName(): string {
@@ -2404,7 +2577,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
-     * Makes a duplicate of the current material.
+     * Makes a duplicate of the current material. Live texture bindings such as render targets and dynamic textures are shared.
      * @param name - name to use for the new material.
      * @param cloneTexturesOnlyOnce - if a texture is used in more than one channel (e.g baseColor and opacity), only clone it once and reuse it on the other channels. Default true.
      * @param rootUrl defines the root URL to use to load textures
@@ -2412,6 +2585,77 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      */
     public override clone(name: string, cloneTexturesOnlyOnce: boolean = true, rootUrl = ""): OpenPBRMaterial {
         const clone = SerializationHelper.Clone(() => new OpenPBRMaterial(name, this.getScene()), this, { cloneTexturesOnlyOnce });
+
+        for (const key in this._propertyList) {
+            const value: PropertyType = this._propertyList[key].value;
+            clone._propertyList[key].value = typeof value === "number" ? value : value.clone();
+        }
+
+        const textureClones = cloneTexturesOnlyOnce ? new Map<BaseTexture, BaseTexture>() : null;
+        const cloneTexture = (texture: Nullable<BaseTexture>): Nullable<BaseTexture> => {
+            if (!texture) {
+                return null;
+            }
+
+            let copy = textureClones?.get(texture);
+            if (!copy) {
+                const source = texture.getInternalTexture()?.source;
+                // Babylon Native creates a dynamic texture's image as a raw texture, so check the wrapper as well.
+                const isLiveTexture =
+                    texture.isRenderTarget ||
+                    _IsDynamicTexture(texture) ||
+                    source === InternalTextureSource.RenderTarget ||
+                    source === InternalTextureSource.MultiRenderTarget ||
+                    source === InternalTextureSource.Depth ||
+                    source === InternalTextureSource.DepthStencil ||
+                    source === InternalTextureSource.Dynamic;
+                copy = isLiveTexture ? texture : (texture.clone() ?? texture);
+                if (copy === texture) {
+                    (clone._borrowedCloneTextures ??= new WeakSet()).add(texture);
+                }
+                textureClones?.set(texture, copy);
+            }
+            return copy;
+        };
+
+        for (const key in this._samplersList) {
+            clone._samplersList[key].value = cloneTexture(this._samplersList[key].value);
+        }
+        clone._backgroundRefractionTexture = cloneTexture(this._backgroundRefractionTexture);
+        if (clone._backgroundRefractionTexture !== this._backgroundRefractionTexture) {
+            clone._ownedBackgroundRefractionTexture = clone._backgroundRefractionTexture;
+        }
+        clone._sssIrradianceTexture = this._sssIrradianceTexture;
+        clone._sssDepthTexture = this._sssDepthTexture;
+
+        clone._refractionHighQualityBlur = this._refractionHighQualityBlur;
+        clone._sssQuality = this._sssQuality;
+        clone._realTimeFiltering = this._realTimeFiltering;
+        clone._realTimeFilteringQuality = this._realTimeFilteringQuality;
+        clone._fuzzSampleNumber = this._fuzzSampleNumber;
+        if (this._environmentBRDFTexture !== clone._environmentBRDFTexture) {
+            clone._environmentBRDFTexture = cloneTexture(this._environmentBRDFTexture);
+        }
+
+        // Preserve the channel layout of textures assigned by the glTF loader.
+        clone._useSpecularWeightFromAlpha = this._useSpecularWeightFromAlpha;
+        clone._useSpecularWeightFromSpecularColorTexture = this._useSpecularWeightFromSpecularColorTexture;
+        clone._useSpecularRoughnessAnisotropyFromTangentTexture = this._useSpecularRoughnessAnisotropyFromTangentTexture;
+        clone._useCoatRoughnessAnisotropyFromTangentTexture = this._useCoatRoughnessAnisotropyFromTangentTexture;
+        clone._useCoatRoughnessFromGreenChannel = this._useCoatRoughnessFromGreenChannel;
+        clone._useGltfStyleAnisotropy = this._useGltfStyleAnisotropy;
+        clone._useFuzzRoughnessFromTextureAlpha = this._useFuzzRoughnessFromTextureAlpha;
+        clone._useSubsurfaceWeightFromTextureAlpha = this._useSubsurfaceWeightFromTextureAlpha;
+        clone._useAlphaFromBaseColorTexture = this._useAlphaFromBaseColorTexture;
+        clone._useAmbientOcclusionFromMetallicTextureRed = this._useAmbientOcclusionFromMetallicTextureRed;
+        clone._useRoughnessFromMetallicTextureGreen = this._useRoughnessFromMetallicTextureGreen;
+        clone._useMetallicFromMetallicTextureBlue = this._useMetallicFromMetallicTextureBlue;
+        clone._useThinFilmThicknessFromTextureGreen = this._useThinFilmThicknessFromTextureGreen;
+        clone._useGeometryThicknessFromGreenChannel = this._useGeometryThicknessFromGreenChannel;
+
+        if (this._hasEmissionCoat) {
+            clone._setEmissionCoat(this._emissionCoatWeight.value, this._emissionCoatColor.value, this._emissionCoatIor.value);
+        }
 
         clone.id = name;
         clone.name = name;
@@ -2431,6 +2675,15 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const serializationObject = super.serialize();
         serializationObject.customType = "BABYLON.OpenPBRMaterial";
 
+        // Written only when _setEmissionCoat has been called, so other materials serialize as before.
+        if (this._hasEmissionCoat) {
+            serializationObject._emissionCoat = {
+                weight: this._emissionCoatWeight.value,
+                color: this._emissionCoatColor.value.asArray(),
+                ior: this._emissionCoatIor.value,
+            };
+        }
+
         return serializationObject;
     }
 
@@ -2447,6 +2700,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         if (source.stencil) {
             material.stencil.parse(source.stencil, scene, rootUrl);
+        }
+
+        const emissionCoat = source._emissionCoat;
+        if (emissionCoat) {
+            material._setEmissionCoat(emissionCoat.weight, Color3.FromArray(emissionCoat.color), emissionCoat.ior);
         }
 
         Material._ParsePlugins(source, material, scene, rootUrl);
@@ -2499,6 +2757,45 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
+     * Checks that the lights the drawing effect uses are ready, such as the LTC textures of area lights. Only the lights
+     * in its light slots are in the shader, and its defines say whether any of them needs checking.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to check
+     * @param defines the prepared defines of the submesh
+     * @param keptEffect the previous effect, if shader hot swapping keeps it drawing while the effect for the defines compiles
+     * @returns true if the lights are ready
+     */
+    private _areShaderLightsReady(scene: Scene, mesh: AbstractMesh, defines: OpenPBRMaterialDefines, keptEffect: Nullable<Effect> = null): boolean {
+        if (keptEffect) {
+            // The kept effect was built for earlier defines, which may have had other lights in its slots. Check the lights now
+            // in its own slots, which _bindsLightSlotsOf made sure get bound, against the kinds of light it was built for. The
+            // OpenPBR direct lighting doesn't sample the batches of clustered light containers.
+            return _AreLightsReadyForEffect(keptEffect, mesh.lightSources, true, false);
+        }
+        if (!defines["AREALIGHTUSED"]) {
+            return true;
+        }
+        return AreLightsReady(scene, mesh, defines.LIGHTCOUNT, this._disableLighting);
+    }
+
+    /**
+     * Tells whether the lights bound for the mesh fill the light slots of an effect, so that shader hot swapping can keep it
+     * drawing while its replacement compiles. Lowering maxSimultaneousLights, or turning off the lighting of the scene or of the
+     * material, binds fewer lights than a previous effect has slots for, and that effect would light the mesh with stale data.
+     * @param scene the scene of the mesh
+     * @param mesh the mesh to draw
+     * @param effect the previous effect
+     * @returns true if the lights bound for the mesh fill the light slots of the effect
+     */
+    private _bindsLightSlotsOf(scene: Scene, mesh: AbstractMesh, effect: Effect): boolean {
+        // As bindForSubMesh binds them
+        const boundLightCount = scene.lightsEnabled && !this._disableLighting ? Math.min(mesh.lightSources.length, this._maxSimultaneousLights) : 0;
+        // Shader fallbacks can leave gaps in the light slots, so the highest slot must be bound
+        const lightSlots = _GetEffectLightSlots(effect);
+        return lightSlots.length === 0 || lightSlots[lightSlots.length - 1] < boundLightCount;
+    }
+
+    /**
      * Specifies that the submesh is ready to be used.
      * @param mesh - BJS mesh.
      * @param subMesh - A submesh of the BJS mesh.  Used to check if it is ready.
@@ -2529,6 +2826,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const defines = <OpenPBRMaterialDefines>subMesh.materialDefines;
         if (this._isReadyForSubMesh(subMesh)) {
             return true;
+        }
+
+        // Implicit scattering inputs come and go with the scene's geometry buffer, which no setter observes.
+        if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING !== this._usesScatteringTextures(defines.PREPASS)) {
+            defines.markAsTexturesDirty();
         }
 
         const scene = this.getScene();
@@ -2593,16 +2895,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     }
                 }
 
-                // When both SSS textures are assigned they will be used for screen-space subsurface
-                // scattering. Block readiness until both underlying textures are loaded so that
-                // scene.onReadyObservable never fires with missing SSS data.
-                if (this._sssIrradianceTexture && this._sssDepthTexture) {
-                    if (!this._sssIrradianceTexture.isReady()) {
-                        return false;
-                    }
-                    if (!this._sssDepthTexture.isReady()) {
-                        return false;
-                    }
+                const scattering = this.subsurfaceWeight > 0 || (this.transmissionWeight > 0 && this.transmissionDepth > 0);
+                const irradiance = scattering ? this.sssIrradianceTexture : this._sssIrradianceTexture;
+                const depth = scattering ? this.sssDepthTexture : this._sssDepthTexture;
+                if (irradiance && depth && (!irradiance.isReady() || !depth.isReady())) {
+                    return false;
                 }
             }
         }
@@ -2622,13 +2919,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             }
         }
 
-        // Check if Area Lights have LTC texture.
-        if (defines["AREALIGHTUSED"]) {
-            for (let index = 0; index < mesh.lightSources.length; index++) {
-                if (!mesh.lightSources[index]._isReady()) {
-                    return false;
-                }
-            }
+        // Wait for the lights the shader uses, such as the LTC textures of area lights. While the defines prepared
+        // earlier still apply, check them before preparing again; fresh or changed defines are checked once prepared.
+        const definesWereProcessed = !defines.isDirty;
+        if (definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines)) {
+            return false;
         }
 
         if (!engine.getCaps().standardDerivatives && !mesh.isVerticesDataPresent(VertexBuffer.NormalKind)) {
@@ -2642,16 +2937,20 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         const previousEffect = subMesh.effect;
         const lightDisposed = defines._areLightsDisposed;
-        const effect = this._prepareEffect(mesh, subMesh.getRenderingMesh(), defines, this.onCompiled, this.onError, useInstances, null);
+        const effect = this._prepareEffect(mesh, subMesh.getRenderingMesh(), defines, this.onCompiled, this.onError, useInstances, null, drawWrapper);
 
         let forceWasNotReadyPreviously = false;
+        let keptPreviousEffect = false;
 
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
 
-            // Use previous effect while new one is compiling
-            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
+            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
+                // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
+                drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
+                keptPreviousEffect = true;
 
                 forceWasNotReadyPreviously = this.isFrozen;
 
@@ -2662,8 +2961,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
             } else {
                 scene.resetCachedMaterial();
-                subMesh.setEffect(effect, defines, this._materialContext);
+                subMesh._takeEffect(effect, defines, this._materialContext);
             }
+        }
+
+        // Defines prepared just now can add lights, and an effect compiled earlier for the same defines can be ready at once.
+        // While shader hot swapping keeps the previous effect drawing, check the lights of that effect instead.
+        if (!definesWereProcessed && !this._areShaderLightsReady(scene, mesh, defines, keptPreviousEffect ? previousEffect : null)) {
+            return false;
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {
@@ -2700,6 +3005,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         ubo.addUniform("vDebugMode", 2);
         ubo.addUniform("renderTargetSize", 2);
+        ubo.addUniform("sssFragmentViewport", 4);
+        ubo.addUniform("sssTextureViewport", 4);
         ubo.addUniform("cameraInfo", 4);
         ubo.addUniform("vTextureRepetitionHexTilingParams", 4);
         ubo.addUniform("backgroundRefractionMatrix", 16);
@@ -2903,17 +3210,19 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
                 }
 
-                if (defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
+                if (UsesBlueNoiseSampler(defines)) {
                     ubo.setTexture("blueNoiseSampler", OpenPBRMaterial._noiseTextures[this.getScene().uniqueId]);
                 }
 
                 if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
-                    if (this.sssIrradianceTexture && this.sssDepthTexture) {
-                        const renderTargetWidth = this.sssIrradianceTexture.getSize().width;
-                        const renderTargetHeight = this.sssIrradianceTexture.getSize().height;
-                        ubo.setTexture("sceneIrradianceSampler", this.sssIrradianceTexture);
-                        ubo.setTexture("sceneDepthSampler", this.sssDepthTexture);
-                        ubo.updateFloat2("renderTargetSize", renderTargetWidth, renderTargetHeight);
+                    const irradiance = this.sssIrradianceTexture;
+                    const depth = this.sssDepthTexture;
+                    if (irradiance && depth) {
+                        const { width, height } = irradiance.getSize();
+                        ubo.setTexture("sceneIrradianceSampler", irradiance);
+                        ubo.setTexture("sceneDepthSampler", depth);
+                        ubo.updateFloat2("renderTargetSize", width, height);
+                        this._bindScatteringViewports(ubo, defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS, irradiance, depth);
                     }
                 }
             }
@@ -2958,7 +3267,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             }
 
             // image processing
-            this._imageProcessingConfiguration.bind(this._activeEffect);
+            this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
 
             // Log. depth
             BindLogDepth(defines, this._activeEffect, scene);
@@ -2990,6 +3299,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         return results;
+    }
+
+    /** @internal */
+    public override _getMaterialSamplerCountForLightBudget(defines: OpenPBRMaterialDefines): number {
+        let count = defines._lightBudgetExtraSamplers;
+        for (const key in this._samplersList) {
+            if (defines[this._samplersList[key].textureDefine]) {
+                count++;
+            }
+        }
+        return count;
     }
 
     /**
@@ -3057,22 +3377,24 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public override dispose(forceDisposeEffect?: boolean, forceDisposeTextures?: boolean): void {
         this._breakShaderLoadedCheck = true;
         if (forceDisposeTextures) {
-            if (this._environmentBRDFTexture && (this.getScene() as any).openPBREnvironmentBRDFTexture !== this._environmentBRDFTexture) {
-                this._environmentBRDFTexture.dispose();
+            const scene = this.getScene();
+            const textures = new Set([this._radianceTexture, this._ownedBackgroundRefractionTexture]);
+            if (this._environmentBRDFTexture !== (scene as any).openPBREnvironmentBRDFTexture) {
+                textures.add(this._environmentBRDFTexture);
             }
-            if (this._environmentFuzzBRDFTexture && this.getScene().environmentFuzzBRDFTexture !== this._environmentFuzzBRDFTexture) {
-                this._environmentFuzzBRDFTexture.dispose();
+            if (this._environmentFuzzBRDFTexture !== scene.environmentFuzzBRDFTexture) {
+                textures.add(this._environmentFuzzBRDFTexture);
             }
-            // The refraction texture will be cleaned up by the transmission helper.
             this._backgroundRefractionTexture = null;
-
-            // Loop through samplers and dispose the textures
+            this._ownedBackgroundRefractionTexture = null;
             for (const key in this._samplersList) {
-                const sampler = this._samplersList[key];
-                sampler.value?.dispose();
+                textures.add(this._samplersList[key].value);
             }
-
-            this._radianceTexture?.dispose();
+            for (const texture of textures) {
+                if (texture && !this._borrowedCloneTextures?.has(texture)) {
+                    texture.dispose();
+                }
+            }
         }
 
         this._renderTargets.dispose();
@@ -3103,7 +3425,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         onCompiled: Nullable<(effect: Effect) => void> = null,
         onError: Nullable<(effect: Effect, errors: string) => void> = null,
         useInstances: Nullable<boolean> = null,
-        useClipPlane: Nullable<boolean> = null
+        useClipPlane: Nullable<boolean> = null,
+        requester?: IEffectCreationOptions["requester"]
     ): Nullable<Effect> {
         this._prepareDefines(mesh, renderingMesh, defines, useInstances, useClipPlane);
 
@@ -3242,8 +3565,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             "viewProjection",
             "projection",
             "vEyePosition",
+            "viewportInfo",
             "inverseProjection",
             "renderTargetSize",
+            "sssFragmentViewport",
+            "sssTextureViewport",
             "vLightsType",
             "visibility",
             "vFogInfos",
@@ -3278,13 +3604,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             samplers.push("backgroundRefractionSampler");
         }
 
-        if (defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
+        if (UsesBlueNoiseSampler(defines)) {
             samplers.push("blueNoiseSampler");
         }
 
         if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
             samplers.push("sceneIrradianceSampler");
             samplers.push("sceneDepthSampler");
+            if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS) {
+                samplers.push("sceneIrradianceSamplerR");
+                samplers.push("sceneDepthSamplerR");
+            }
         }
 
         for (const key in this._samplersList) {
@@ -3367,6 +3697,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 fallbacks: fallbacks,
                 onCompiled: onCompiled,
                 onError: onError,
+                requester,
                 indexParameters,
                 processFinalCode: csnrOptions.processFinalCode,
                 processCodeAfterIncludes: this._eventInfo.customCode,
@@ -3393,10 +3724,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         const scene = this.getScene();
         const engine = scene.getEngine();
-
-        // Lights
-        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting);
-        defines._needNormals = true;
 
         // Multiview
         PrepareDefinesForMultiview(scene, defines);
@@ -3477,12 +3804,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     defines.ENVIRONMENTBRDF_RGBD = false;
                 }
 
-                if (this._environmentFuzzBRDFTexture) {
-                    defines.FUZZENVIRONMENTBRDF = true;
-                } else {
-                    defines.FUZZENVIRONMENTBRDF = false;
-                }
-
                 if (this.hasTransparency) {
                     defines.REFRACTED_BACKGROUND = !!this._backgroundRefractionTexture && MaterialFlags.RefractionTextureEnabled;
                     defines.REFRACTION_HIGH_QUALITY_BLUR = this._refractionHighQualityBlur;
@@ -3490,8 +3811,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     const radianceTexture = this._getRadianceTexture();
                     if (radianceTexture) {
                         defines.REFRACTED_ENVIRONMENT = MaterialFlags.RefractionTextureEnabled;
-                        defines.REFRACTED_ENVIRONMENT_OPPOSITEZ = this.getScene().useRightHandedSystem ? !radianceTexture.invertZ : radianceTexture.invertZ;
-                        defines.REFRACTED_ENVIRONMENT_LOCAL_CUBE = radianceTexture.isCube && (<any>radianceTexture).boundingBoxSize;
                     } else {
                         defines.REFRACTED_ENVIRONMENT = false;
                     }
@@ -3542,6 +3861,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         if (defines._areTexturesDirty) {
             defines.TEXTURE_REPETITION_MODE = engine.version > 1 || engine.isWebGPU ? this.textureRepetitionMode : 0;
+            defines.EMISSION_COAT = this._hasEmissionCoat;
         }
 
         if (defines._areImageProcessingDirty && this._imageProcessingConfiguration) {
@@ -3581,37 +3901,32 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         defines.THIN_FILM = this.thinFilmWeight > 0.0;
         defines.IRIDESCENCE = this.thinFilmWeight > 0.0;
-        defines.DISPERSION = this.transmissionDispersionScale > 0.0;
+        defines.GEOMETRY_THIN_WALLED = this.geometryThinWalled != 0;
+        // A thin wall transmits light without bending it, so it has no refraction for dispersion to spread over wavelengths.
+        defines.DISPERSION = this.transmissionDispersionScale > 0.0 && !defines.GEOMETRY_THIN_WALLED;
         defines.SCATTERING = this.hasScattering;
         const _sssSampleCounts = [8, 16, 32];
         defines.SSS_SAMPLE_COUNT = _sssSampleCounts[this._sssQuality] ?? 16;
         defines.TRANSMISSION_SLAB = this.transmissionWeight > 0;
         defines.TRANSMISSION_SLAB_VOLUME = this.transmissionWeight > 0 && this.transmissionDepth > 0;
         defines.SUBSURFACE_SLAB = this.subsurfaceWeight > 0;
-        // Determine whether we should use the prepass irradiance texture for scattering.
-        // If this IS a prepass, we don't want to use the irradiance texture as it won't be available yet.
-        if (!defines.PREPASS && (defines.SUBSURFACE_SLAB || defines.TRANSMISSION_SLAB_VOLUME)) {
-            let usingGBuffer = false;
-            if (!this.sssIrradianceTexture && scene.geometryBufferRenderer) {
-                const irradianceTextureIndex = scene.geometryBufferRenderer.getTextureIndex(GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
-                this.sssIrradianceTexture = scene.geometryBufferRenderer.getGBuffer().textures[irradianceTextureIndex];
-                usingGBuffer = true;
-            }
-
-            if (!this.sssDepthTexture && scene.geometryBufferRenderer) {
-                const depthIndex = scene.geometryBufferRenderer.getTextureIndex(GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE);
-                this.sssDepthTexture = scene.geometryBufferRenderer.getGBuffer().textures[depthIndex];
-                usingGBuffer = true;
-            }
-            if (this.sssIrradianceTexture && this.sssDepthTexture) {
-                defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING = true;
-                if (usingGBuffer) {
-                    defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER = true;
-                }
-            }
+        defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING = this._usesScatteringTextures(defines.PREPASS);
+        const irradiance = defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING ? this.sssIrradianceTexture : null;
+        // The irradiance a geometry buffer renderer renders has no direct light, so the shader adds it analytically. This depends on
+        // which renderer renders the bound irradiance, not on which one is the scene's: another can render it as a custom render target.
+        const scatteringGBuffer = !!irradiance && GeometryBufferRenderer._IsIrradianceWithoutDirectLight(irradiance);
+        // the geometry buffer when both inputs are its textures, whether resolved from it or assigned
+        const geometryBuffer = irradiance ? this._getScatteringGeometryBuffer(irradiance, this.sssDepthTexture!) : null;
+        // with multiview, both eyes convolve their own view when the geometry buffer holds the view of each eye
+        // (see RenderTargetTexture._renderEyeTargetsInMultiview)
+        const scatteringEyeTargets = !!defines.MULTIVIEW && !!geometryBuffer?._renderEyeTargetsInMultiview;
+        // Both can change while the inputs stay bound: an implicit input follows the scene's geometry buffer renderer, which no setter observes.
+        if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER !== scatteringGBuffer || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS !== scatteringEyeTargets) {
+            defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER = scatteringGBuffer;
+            defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS = scatteringEyeTargets;
+            defines.markAsUnprocessed();
         }
         defines.FUZZ = this.fuzzWeight > 0 && MaterialFlags.ReflectionTextureEnabled;
-        defines.GEOMETRY_THIN_WALLED = this.geometryThinWalled != 0;
 
         if (defines.FUZZ) {
             if (!mesh.isVerticesDataPresent(VertexBuffer.TangentKind)) {
@@ -3622,9 +3937,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.FUZZ_IBL_SAMPLES = this.fuzzSampleNumber;
         } else {
             this._environmentFuzzBRDFTexture = null;
-            defines.FUZZENVIRONMENTBRDF = false;
             defines.FUZZ_IBL_SAMPLES = 0;
         }
+        defines.FUZZENVIRONMENTBRDF = scene.texturesEnabled && !!this._environmentFuzzBRDFTexture;
 
         // Misc.
         if (defines._areMiscDirty) {
@@ -3657,10 +3972,23 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.markAsUnprocessed();
         }
 
-        // External config
+        const extraSamplers =
+            Number(defines.FUZZENVIRONMENTBRDF) +
+            Number(UsesBlueNoiseSampler(defines)) +
+            Number(defines.REFRACTED_BACKGROUND) +
+            (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING ? (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS ? 4 : 2) : 0);
+        if (defines._lightBudgetExtraSamplers !== extraSamplers) {
+            defines._lightBudgetExtraSamplers = extraSamplers;
+            defines.markAsLightDirty();
+        }
+        defines._needNormals = true;
+
+        // Prepare the material and plugin sampler flags before budgeting the light samplers.
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
+
+        PrepareDefinesForLights(scene, mesh, defines, true, this._maxSimultaneousLights, this._disableLighting, this);
 
         // Attribs
         // Vertex alpha is gated by TRANSPARENCY_MODE_BLENDS in the shader, which follows transparencyMode changes.

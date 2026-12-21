@@ -21,6 +21,7 @@ import { type KeyboardInfoPre, type KeyboardInfo } from "./Events/keyboardEvents
 import { ActionEvent } from "./Actions/actionEvent";
 import { PostProcessManager } from "./PostProcesses/postProcessManager";
 import { type IOfflineProvider } from "./Offline/IOfflineProvider";
+import { AddSceneUboUniforms } from "./Materials/sceneUniformBuffer.functions";
 import { FloatingOriginCurrentScene, OverrideMatrixFunctions, ResetMatrixFunctions } from "./Materials/floatingOriginMatrixOverrides";
 import { type RenderingGroupInfo, type IRenderingManagerAutoClearSetup, RenderingManager } from "./Rendering/renderingManager";
 import {
@@ -81,6 +82,7 @@ import { type AbstractMesh } from "./Meshes/abstractMesh.pure";
 import { type MultiMaterial } from "./Materials/multiMaterial.pure";
 import { type Effect } from "./Materials/effect.pure";
 import { type RenderTargetTexture } from "./Materials/Textures/renderTargetTexture.pure";
+import { type RenderTargetWrapper } from "./Engines/renderTargetWrapper";
 import { type Mesh } from "./Meshes/mesh.pure";
 import { type InstancedMesh } from "./Meshes/instancedMesh.pure";
 import { type SubMesh } from "./Meshes/subMesh.pure";
@@ -130,6 +132,9 @@ export interface IDisposable {
 // Defining Temps for the file to avoid misuse of shared TmpVectors
 const TempVect1 = /*#__PURE__*/ new Vector4();
 const TempVect2 = /*#__PURE__*/ new Vector4();
+// Observer masks of the waiters added by executeWhenReady in onReadyObservable. The observers added directly keep the default mask
+const OrdinaryWaiterMask = 1 << 29;
+const RenderTargetsWaiterMask = 1 << 30;
 
 /** Interface defining initialization parameters for Scene class */
 // eslint-disable-next-line @typescript-eslint/naming-convention
@@ -1090,7 +1095,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * Gets or sets a user defined funtion to select LOD from a mesh and a camera.
-     * By default this function is undefined and Babylon.js will select LOD based on distance to camera
+     * By default this function is undefined and Babylon.js will select LOD based on distance to camera (from the rig's camera, the rigParent,
+     * for the cameras of the eyes of a rig: stereo, WebXR, so that both eyes see the same level).
+     * The camera given to the function is the one rendering the mesh (an eye of a rig: a selector can select from its rigParent).
      */
     public customLODSelector: (mesh: AbstractMesh, camera: Camera) => Nullable<AbstractMesh>;
 
@@ -1334,22 +1341,50 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     }
 
     /**
+     * @internal
+     * Binds the viewport the pass renders to, without a scene UBO (see finalizeSceneUbo)
+     * @param effect the effect to bind the viewport to
+     */
+    public _bindViewportInfo(effect: Effect): void {
+        const viewport = this._engine._getViewportInFragmentCoordinates();
+        effect.setFloat4("viewportInfo", viewport.x, viewport.y, 1 / viewport.width, 1 / viewport.height);
+    }
+
+    /**
      * Update the scene ubo before it can be used in rendering processing
      * @returns the scene UniformBuffer
      */
     public finalizeSceneUbo(): UniformBuffer {
         const ubo = this.getSceneUniformBuffer();
         const eyePosition = this.bindEyePosition(null);
-
         const offset = this.floatingOriginOffset;
-        ubo.updateFloat4("vEyePosition", eyePosition.x - offset.x, eyePosition.y - offset.y, eyePosition.z - offset.z, eyePosition.w);
+        const camera = this._activeCamera;
+        // With multiview, both eyes render in one draw and the views are those of the camera's rig: each eye sees from its own position
+        // (view direction, reflections, refraction). A forced view position applies to both.
+        const stereo = this._transformIsStereo;
+        const eyes = stereo && camera && camera._rigCameras.length >= 2 ? camera._rigCameras : null;
+        const left = eyes && !this._forcedViewPosition ? eyes[0].globalPosition : eyePosition;
+        ubo.updateFloat4("vEyePosition", left.x - offset.x, left.y - offset.y, left.z - offset.z, eyePosition.w);
+        if (stereo) {
+            const right = eyes && !this._forcedViewPosition ? eyes[1].globalPosition : eyePosition;
+            ubo.updateFloat4("vEyePositionR", right.x - offset.x, right.y - offset.y, right.z - offset.z, eyePosition.w);
+        }
+
+        // The viewport the pass renders to: what is indexed by the position of a fragment on the screen (noise, vignette) is indexed
+        // relative to it, to be the same at the same place in each viewport (eyes side by side in a framebuffer)
+        const viewport = this._engine._getViewportInFragmentCoordinates();
+        ubo.updateFloat4("viewportInfo", viewport.x, viewport.y, 1 / viewport.width, 1 / viewport.height);
 
         // The temporal data of the view, read by WGSL shaders only (WebGPU): the camera's view-projection in the previous frame and the TAA jitter.
         // A pass that does not render the camera's view (shadow map, mirror, probe face) gets no camera motion and no jitter.
         if (this._engine.isWebGPU) {
-            const camera = this._activeCamera;
-            const cameraView = camera && this._viewMatrix === camera._computedViewMatrix ? camera : null;
-            ubo.updateMatrix("previousViewProjection", cameraView ? this._getPreviousViewProjection(cameraView) : this._transformMatrix);
+            const leftCamera = eyes ? eyes[0] : camera;
+            const cameraView = leftCamera && this._viewMatrix === leftCamera._computedViewMatrix ? leftCamera : null;
+            ubo.updateMatrix("previousViewProjection", cameraView ? this._getPreviousViewProjection(cameraView, this._transformMatrix) : this._transformMatrix);
+            if (stereo) {
+                const rightView = eyes && this._viewMatrixR === eyes[1]._computedViewMatrix ? eyes[1] : null;
+                ubo.updateMatrix("previousViewProjectionR", rightView ? this._getPreviousViewProjection(rightView, this._transformMatrixR) : this._transformMatrixR);
+            }
             const jitter = cameraView ? this._getTaaJitter(cameraView) : Vector2.ZeroReadOnly;
             ubo.updateFloat2("taaJitter", jitter.x, jitter.y);
         }
@@ -1372,11 +1407,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * Gets the camera's view-projection of the previous frame in the current pass, advancing the history on its first use in a frame.
      * It starts again when the camera did not render in that pass in the previous frame.
      * @param camera the camera whose view is being rendered
+     * @param transform the camera's view-projection in the current frame
      * @returns the previous view-projection
      */
-    private _getPreviousViewProjection(camera: Camera): Matrix {
+    private _getPreviousViewProjection(camera: Camera, transform: Matrix): Matrix {
         const frameId = this._engine.frameId;
-        const transform = this._transformMatrix;
         const histories = camera._viewHistories;
         const history = histories.get(this._viewPassId);
         if (this._viewHistoryIsReadOnly) {
@@ -1566,7 +1601,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * Flag indicating that the frame buffer binding is handled by another component
      */
     public get prePass(): boolean {
-        return !!this.prePassRenderer && this.prePassRenderer.defaultRT.enabled;
+        return !!this.prePassRenderer && this.prePassRenderer.defaultRT.enabled && !this.prePassRenderer._sceneTargetSuspended;
     }
 
     private _needsPreviousWorldMatrices = false;
@@ -1904,6 +1939,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     private _renderId = 0;
     private _frameId = 0;
+    private _renderFrameDepth = 0;
+    /** @internal */
+    public _standaloneFrameGraphFrameId = 0;
+    /** @internal */
+    public get _isRenderingFrame(): boolean {
+        return this._renderFrameDepth > 0;
+    }
     private _renderingMeshEvaluationDepth = 0;
     private _executeWhenReadyTimeoutId: Nullable<ReturnType<typeof setTimeout>> = null;
     /** @internal */
@@ -1944,7 +1986,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _activeMeshes = new SmartArray<AbstractMesh>(256);
     private _processedMaterials = new SmartArray<Material>(256);
     private _renderTargets = new SmartArrayNoDuplicate<RenderTargetTexture>(256);
-    private _materialsRenderTargets = new SmartArrayNoDuplicate<RenderTargetTexture>(256);
+    /**
+     * @internal
+     * The textures holding the view of each eye of a camera rendering both eyes at once (see RenderTargetTexture._renderEyeTargetsInMultiview)
+     */
+    public readonly _eyeTargetTextures: RenderTargetTexture[] = [];
+    /** @internal */
+    public _materialsRenderTargets = new SmartArrayNoDuplicate<RenderTargetTexture>(256);
+    /** Flat reusable stack for snapshotting activeCameras around onAfterRenderTargetsRenderObservable without per-frame allocation (safe for nested renders). */
+    private readonly _postRttCameraSnapshotStack: Camera[] = [];
+    /** Tracks the last `_frameId` and backing `RenderTargetWrapper` for which each camera output RTT had its `_cleared` state prepared or updated. */
+    private readonly _preparedCameraRenderTargets = new WeakMap<RenderTargetTexture, { frameId: number; renderTarget: Nullable<RenderTargetWrapper> }>();
     /** @internal */
     public _activeParticleSystems = new SmartArray<IParticleSystem>(256);
     private _activeSkeletons = new SmartArrayNoDuplicate<Skeleton>(32);
@@ -2505,6 +2557,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return this._frameId;
     }
 
+    /**
+     * @internal
+     * Gets a frame token for automatic previous-world-matrix updates that advances across `Scene.render()`,
+     * engine frames, and standalone `FrameGraph.execute()` calls while staying constant across all eyes of a frame.
+     */
+    public _getPreviousWorldMatricesFrameId(): number {
+        return this._engine.frameId + this.getFrameId() + this._standaloneFrameGraphFrameId;
+    }
+
     /** Call this function if you want to manually increment the render Id*/
     public incrementRenderId(): void {
         this._renderId++;
@@ -2578,10 +2639,18 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /**
      * This function will check if the scene can be rendered (textures are loaded, shaders are compiled)
      * Delay loaded resources are not taking in account
+     * executeWhenReady and whenReadyAsync poll this with false. When a wait on the render targets is pending, the poll also probes the render targets
+     * inside that same call, and a class that overrides isReady gets an isReady(true) call for it instead.
      * @param checkRenderTargets true to also check that the meshes rendered as part of a render target are ready (default: true)
      * @returns true if all required resources are ready
      */
     public isReady(checkRenderTargets = true): boolean {
+        // Only the call that the poll makes uses the poll flags. A nested isReady call, from a readiness check or a callback, is an ordinary one
+        const isProbingInPoll = this._isProbingInPoll;
+        const isPollingReadiness = this._isPollingReadiness;
+        this._isProbingInPoll = false;
+        this._isPollingReadiness = false;
+
         if (this._isDisposed) {
             return false;
         }
@@ -2610,7 +2679,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Meshes
-        if (checkRenderTargets) {
+        const collectRenderTargets = checkRenderTargets || isProbingInPoll;
+        if (collectRenderTargets) {
             this._processedMaterials.reset();
             this._materialsRenderTargets.reset();
         }
@@ -2641,7 +2711,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
             }
 
-            if (!checkRenderTargets) {
+            if (!collectRenderTargets) {
                 continue;
             }
 
@@ -2672,19 +2742,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Render targets
         if (checkRenderTargets) {
-            for (index = 0; index < this._materialsRenderTargets.length; ++index) {
-                const rtt = this._materialsRenderTargets.data[index];
-                if (!rtt.isReadyForRendering()) {
-                    isReady = false;
-                }
+            if (!this._probeRenderTargets()) {
+                isReady = false;
             }
-
-            for (index = 0; index < this.customRenderTargets.length; ++index) {
-                const rtt = this.customRenderTargets[index];
-                if (!rtt.isReadyForRendering()) {
-                    isReady = false;
-                }
-            }
+        } else if (isProbingInPoll) {
+            // The poll of a wait on the render targets probes them here, ahead of the checks added with addIsReadyCheck, and keeps their result apart
+            this._polledRenderTargetsReady = this._areRenderTargetsReady(() => this._probeRenderTargets());
         }
 
         // Geometries
@@ -2751,7 +2814,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Effects
-        if (!engine.areAllEffectsReady()) {
+        // The poll of a pending wait leaves out the effects that the render target probes created
+        const ignoredEffects = isPollingReadiness && !checkRenderTargets && this._renderTargetEffects.size ? this._renderTargetEffects : null;
+        if (!(ignoredEffects ? engine._areAllEffectsReadyExcept(ignoredEffects) : engine.areAllEffectsReady())) {
             isReady = false;
         }
 
@@ -2848,6 +2913,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         if (wasLoading && !this.isLoading) {
             this.onDataLoadedObservable.notifyObservers(this);
+            this._restartFastReadyChecks();
         }
     }
 
@@ -2894,13 +2960,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @param checkRenderTargets true to also check that the meshes rendered as part of a render target are ready (default: false)
      */
     public executeWhenReady(func: () => void, checkRenderTargets = false): void {
-        this.onReadyObservable.addOnce(func);
+        // The waiters are kept in onReadyObservable under their own mask, so that removeCallback and clear reach them like any other observer
+        this.onReadyObservable.add(func, checkRenderTargets ? RenderTargetsWaiterMask : OrdinaryWaiterMask, undefined, undefined, true);
 
         if (this._executeWhenReadyTimeoutId !== null) {
+            // The wait that is already running polls for every waiter
             return;
         }
 
-        this._checkIsReady(checkRenderTargets);
+        this._checkIsReady();
     }
 
     /**
@@ -2927,9 +2995,84 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public onReadyTimeoutDuration = 2 * 60 * 1000; // 2 minutes by default
 
     private _timeoutChecksStartTime: number = 0;
+    private _fastReadyChecksStartTime: number = 0;
+    private _readyCheckDueTime: number = 0;
+    private _renderTargetEffects = new Set<Effect>();
+    private _isPollingReadiness = false;
+    private _isProbingInPoll = false;
+    private _polledRenderTargetsReady = false;
+    private _isRecordingRenderTargetEffects = false;
+
+    /**
+     * Same as calling isReadyForRendering() on the render target. An isReady override that probes a render target of its own
+     * for checkRenderTargets should call this instead: the effects that the probe creates while a wait on the render targets
+     * is polled then do not hold back the callbacks that did not ask for the render targets, on the WebGL engines.
+     * A direct probe still works, but those callbacks wait for its effects too.
+     * @param renderTarget defines the render target to probe
+     * @returns true if the render target is ready for rendering
+     */
+    public isRenderTargetReadyForRendering(renderTarget: RenderTargetTexture): boolean {
+        const engine = this.getEngine();
+        let isReady = false;
+
+        // The probe is the work of the render target, also when an override of isReadyForRendering compiles a shader without calling super.
+        // The bind and unbind observers of the target still run outside of it.
+        engine._renderTargetWorkDepth++;
+        try {
+            if (!this._isRecordingRenderTargetEffects) {
+                isReady = renderTarget.isReadyForRendering();
+            } else {
+                engine._collectCreatedEffects(() => (isReady = renderTarget.isReadyForRendering()), this._renderTargetEffects);
+            }
+        } finally {
+            engine._renderTargetWorkDepth--;
+        }
+
+        return isReady;
+    }
+
+    // Probes the custom render targets and those of the materials collected by the last isReady call that looked for them
+    private _probeRenderTargets(): boolean {
+        let isReady = true;
+
+        for (let index = 0; index < this._materialsRenderTargets.length; ++index) {
+            if (!this.isRenderTargetReadyForRendering(this._materialsRenderTargets.data[index])) {
+                isReady = false;
+            }
+        }
+
+        for (let index = 0; index < this.customRenderTargets.length; ++index) {
+            if (!this.isRenderTargetReadyForRendering(this.customRenderTargets[index])) {
+                isReady = false;
+            }
+        }
+
+        return isReady;
+    }
+
+    // Runs the check of a wait on the render targets, and records the effects that its render target probes create.
+    // An effect that the ordinary check also requests is taken out of the record by createEffect, so it still counts for the ordinary check.
+    private _areRenderTargetsReady(check: () => boolean): boolean {
+        const engine = this.getEngine();
+        const currentRenderPassId = engine.currentRenderPassId;
+        const wasRecording = this._isRecordingRenderTargetEffects;
+        engine.currentRenderPassId = this.activeCamera?.renderPassId ?? currentRenderPassId;
+        this._isRecordingRenderTargetEffects = true;
+
+        try {
+            return check();
+        } finally {
+            this._isRecordingRenderTargetEffects = wasRecording;
+            engine.currentRenderPassId = currentRenderPassId;
+        }
+    }
 
     private _clearReadynessChecksData() {
+        if (this._executeWhenReadyTimeoutId !== null) {
+            clearTimeout(this._executeWhenReadyTimeoutId);
+        }
         this._timeoutChecksStartTime = 0;
+        this.getEngine()._releaseCreatedEffects(this._renderTargetEffects);
         this.onReadyTimeoutObservable.clear();
 
         this.onReadyObservable.clear();
@@ -2939,25 +3082,87 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /**
      * @internal
      */
-    public _checkIsReady(checkRenderTargets = false) {
+    public _checkIsReady() {
         this._registerTransientComponents();
 
         // Starts counting time from the first check for timeout purposes
         if (this._timeoutChecksStartTime === 0) {
             this._timeoutChecksStartTime = PrecisionDate.Now;
-        }
-        // Check for timeout
-        else if (this.onReadyTimeoutDuration > 0 && PrecisionDate.Now - this._timeoutChecksStartTime > this.onReadyTimeoutDuration) {
-            this.onReadyTimeoutObservable.notifyObservers(this);
-            this._clearReadynessChecksData();
-            return;
+            this._fastReadyChecksStartTime = this._timeoutChecksStartTime;
         }
 
-        // Check for readyness
-        if (this.isReady(checkRenderTargets)) {
-            this.onReadyObservable.notifyObservers(this);
-            this._clearReadynessChecksData();
-            return;
+        // Check for readyness, before the timeout so that a scene which became ready within the deadline is never reported as timed out by a late timer.
+        // The ordinary and the render targets readiness are collected in the same poll, so that a render target that only starts to initialize when it is first
+        // probed is not held back by an ordinary check that still fails. A waiter that joins while a check is running is only served by a check that starts after it joined.
+        const observers = this._getObservers(() => true);
+        const known = new Set(observers);
+        const timeoutObservers = this.onReadyTimeoutObservable.observers.slice();
+        const renderTargetsWaiting = observers.some((observer) => observer.mask === RenderTargetsWaiterMask);
+        let ordinaryReady = false;
+        let renderTargetsReady = false;
+        const engine = this.getEngine();
+        const currentRenderPassId = engine.currentRenderPassId;
+        const isOverridden = this.isReady !== Scene.prototype.isReady;
+        // The built-in check traverses the scene once and probes the render targets of a wait at their place in the traversal. An override decides on its own
+        // what each argument means, so a wait on the render targets keeps asking isReady(true) for it.
+        this._isProbingInPoll = renderTargetsWaiting && !isOverridden;
+        this._polledRenderTargetsReady = false;
+        this._isPollingReadiness = true;
+        try {
+            ordinaryReady = this.isReady(false);
+        } finally {
+            this._isProbingInPoll = false;
+            this._isPollingReadiness = false;
+            // A check that throws leaves isReady before it restores the render pass id
+            engine.currentRenderPassId = currentRenderPassId;
+        }
+        if (renderTargetsWaiting) {
+            if (isOverridden) {
+                // Probed even when the rest of the scene is not ready, so that the render targets can start to initialize
+                renderTargetsReady = this._areRenderTargetsReady(() => this.isReady(true));
+                ordinaryReady ||= renderTargetsReady;
+            } else {
+                renderTargetsReady = this._polledRenderTargetsReady && ordinaryReady && engine.areAllEffectsReady();
+            }
+        }
+
+        if (ordinaryReady) {
+            // One ordered set of callbacks: the waiters follow their own check, and the observers added to onReadyObservable follow the strictest one
+            const eligible = observers.filter((observer) => {
+                if (observer.mask === RenderTargetsWaiterMask) {
+                    return renderTargetsReady;
+                }
+                return observer.mask === OrdinaryWaiterMask || !renderTargetsWaiting ? ordinaryReady : renderTargetsReady;
+            });
+            const skipper = this._notifyReadyObservers(eligible);
+
+            // If the callbacks cancelled the last wait on the render targets, the observers added directly only need the ordinary check
+            if (renderTargetsWaiting && !renderTargetsReady && !this._isDisposed) {
+                const remaining = this._getObservers((observer) => known.has(observer));
+                if (!remaining.some((observer) => observer.mask === RenderTargetsWaiterMask)) {
+                    const direct = remaining.filter((observer) => observer.mask !== OrdinaryWaiterMask);
+                    if (skipper) {
+                        this._notifyReadyObserversBefore(skipper, observers, direct);
+                    } else {
+                        this._notifyReadyObservers(direct);
+                    }
+                    eligible.push(...direct);
+                }
+            }
+
+            if (!this._isDisposed) {
+                const served = new Set(eligible);
+                const stillWaiting = this._getObservers((observer) => !served.has(observer));
+                if (!stillWaiting.some((observer) => known.has(observer))) {
+                    if (stillWaiting.length === 0) {
+                        this._clearReadynessChecksData();
+                        return;
+                    }
+                    // The callbacks started another wait while the last one was completing: it gets a deadline and checks of its own
+                    this._startReadyWaitOfNewObservers(timeoutObservers);
+                    return;
+                }
+            }
         }
 
         // Clean up if the scene was disposed in the meantime
@@ -2966,11 +3171,146 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
+        // Check for timeout
+        const elapsed = PrecisionDate.Now - this._timeoutChecksStartTime;
+        if (this.onReadyTimeoutDuration > 0 && elapsed >= this.onReadyTimeoutDuration) {
+            const isNextWaitQueued = () => this._getObservers((observer) => !known.has(observer)).length > 0;
+            // A listener added during this poll hears the timeout, unless a callback has queued a next wait that it can belong to
+            const notified = isNextWaitQueued() ? timeoutObservers : this.onReadyTimeoutObservable.observers.slice();
+            this._notifyTimeoutObservers(notified);
+            // The waits that were pending are dropped, but not the ones that callbacks of this poll requested: they get a deadline and checks of their own
+            if (isNextWaitQueued()) {
+                for (const observer of observers) {
+                    this.onReadyObservable.remove(observer);
+                }
+                this._startReadyWaitOfNewObservers(notified);
+                return;
+            }
+            this._clearReadynessChecksData();
+            return;
+        }
+
+        this._scheduleReadyCheck(elapsed);
+    }
+
+    // The observers that are still waiting: an observer that was removed is only taken out of the list later
+    private _getObservers(filter: (observer: Observer<Scene>) => boolean) {
+        return this.onReadyObservable.observers.filter((observer) => !observer._willBeUnregistered && filter(observer));
+    }
+
+    // The direct observers listed after a callback that set skipNextObservers are served without being called
+    private _notifyReadyObserversBefore(skipper: Observer<Scene>, observers: Observer<Scene>[], direct: Observer<Scene>[]) {
+        const pending = new Set(direct);
+        const before: Observer<Scene>[] = [];
+        const after: Observer<Scene>[] = [];
+        let skipped = false;
+        for (const observer of observers) {
+            if (observer === skipper) {
+                skipped = true;
+            } else if (pending.has(observer)) {
+                (skipped ? after : before).push(observer);
+            }
+        }
+
+        this._notifyReadyObservers(before);
+        for (const observer of after) {
+            this.onReadyObservable.remove(observer);
+        }
+    }
+
+    // Returns the observer that set skipNextObservers, if one did
+    private _notifyReadyObservers(observers: Observer<Scene>[]): Nullable<Observer<Scene>> {
+        let skipper: Nullable<Observer<Scene>> = null;
+        // The observers are called through an Observable, to keep its notification contract (mask, scope, last return value, skipNextObservers)
+        const notification = new Observable<Scene>();
+        for (const observer of observers) {
+            notification.add((scene, state) => {
+                // An observer that an earlier callback removed, or cleared, is not called any more
+                if (observer._willBeUnregistered || !this.onReadyObservable.observers.includes(observer) || this._isDisposed) {
+                    return state.lastReturnValue;
+                }
+                // Take the observer out before calling it, so that a wait registered by its callback never calls it again
+                this.onReadyObservable.remove(observer);
+                const result = observer.callback.apply(observer.scope, [scene, state]);
+                if (state.skipNextObservers) {
+                    skipper = observer;
+                }
+                return result;
+            }, observer.mask);
+        }
+        notification.notifyObservers(this);
+
+        // The observers that were served but suppressed by skipNextObservers are served too
+        for (const observer of observers) {
+            if (this.onReadyObservable.observers.includes(observer)) {
+                this.onReadyObservable.remove(observer);
+            }
+        }
+
+        return skipper;
+    }
+
+    // Only the given observers are called, so that one which subscribes during the dispatch cannot keep it going
+    private _notifyTimeoutObservers(observers: Observer<Scene>[]) {
+        const notification = new Observable<Scene>();
+        for (const observer of observers) {
+            notification.add((scene, state) => {
+                if (observer._willBeUnregistered || !this.onReadyTimeoutObservable.observers.includes(observer)) {
+                    return state.lastReturnValue;
+                }
+                if (observer.unregisterOnNextCall) {
+                    this.onReadyTimeoutObservable.remove(observer);
+                }
+                return observer.callback.apply(observer.scope, [scene, state]);
+            }, observer.mask);
+        }
+        notification.notifyObservers(this);
+    }
+
+    // Starts the wait of the observers that joined while a poll was running, with a deadline and a fast polling window of their own
+    private _startReadyWaitOfNewObservers(finishedWaitTimeoutObservers: Observer<Scene>[]) {
+        // The timeout observers of the wait that just ended are not kept for the new one, as when a wait starts after the previous one was cleared
+        for (const observer of finishedWaitTimeoutObservers) {
+            this.onReadyTimeoutObservable.remove(observer);
+        }
+        this._timeoutChecksStartTime = PrecisionDate.Now;
+        this._fastReadyChecksStartTime = this._timeoutChecksStartTime;
+        this._scheduleReadyCheck(0);
+    }
+
+    private _scheduleReadyCheck(elapsed: number, keepEarlierCheck = false) {
+        // Materials and effects are usually ready within a few checks: retry every 16 ms at first, then every 100 ms to limit the cost of isReady() on large scenes
+        let retryDelay = PrecisionDate.Now - this._fastReadyChecksStartTime < 1000 ? 16 : 100;
+        if (this.onReadyTimeoutDuration > 0) {
+            // Do not step over the deadline: the last check has to run at it
+            retryDelay = Math.max(1, Math.min(retryDelay, this.onReadyTimeoutDuration - elapsed));
+        }
+
+        const dueTime = PrecisionDate.Now + retryDelay;
+        if (this._executeWhenReadyTimeoutId !== null) {
+            if (keepEarlierCheck && this._readyCheckDueTime <= dueTime) {
+                return;
+            }
+            // Only one retry may be pending: a restart can run while the check that is delivering a timer is still going
+            clearTimeout(this._executeWhenReadyTimeoutId);
+        }
+        this._readyCheckDueTime = dueTime;
         this._executeWhenReadyTimeoutId = setTimeout(() => {
             // Ensure materials effects are checked outside render loops
             this.incrementRenderId();
-            this._checkIsReady(checkRenderTargets);
-        }, 100);
+            this._checkIsReady();
+        }, retryDelay);
+    }
+
+    // Starts a new fast polling window, without touching the timeout, when a wait that began during a load has to catch up with it
+    private _restartFastReadyChecks() {
+        if (this._executeWhenReadyTimeoutId === null) {
+            return;
+        }
+
+        this._fastReadyChecksStartTime = PrecisionDate.Now;
+        // A check that is already due sooner stays where it is: moving it back at every load would starve the wait while short loads keep finishing
+        this._scheduleReadyCheck(this._fastReadyChecksStartTime - this._timeoutChecksStartTime, true);
     }
 
     /**
@@ -3111,16 +3451,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public createSceneUniformBuffer(name?: string, trackUBOsInFrameOrOptions?: boolean | ICreateSceneUboOptions): UniformBuffer {
         const trackUBOsInFrame = typeof trackUBOsInFrameOrOptions === "boolean" ? trackUBOsInFrameOrOptions : trackUBOsInFrameOrOptions?.trackUBOsInFrame;
         const sceneUbo = new UniformBuffer(this._engine, undefined, false, name ?? "scene", undefined, trackUBOsInFrame);
-        sceneUbo.addUniform("viewProjection", 16);
-        sceneUbo.addUniform("view", 16);
-        sceneUbo.addUniform("projection", 16);
-        sceneUbo.addUniform("vEyePosition", 4);
-        sceneUbo.addUniform("inverseProjection", 16);
-        // the temporal data of the view, for WGSL shaders (see finalizeSceneUbo)
-        if (this._engine.isWebGPU) {
-            sceneUbo.addUniform("previousViewProjection", 16);
-            sceneUbo.addUniform("taaJitter", 2);
-        }
+        // the temporal data of the view is for WGSL shaders (see finalizeSceneUbo)
+        AddSceneUboUniforms(sceneUbo, false, this._engine.isWebGPU);
         return sceneUbo;
     }
 
@@ -5220,6 +5552,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Check each mesh
         const len = meshes.length;
+        // The eyes of a rig select the level of detail from the rig's camera (its position is that of the head, refreshed with the camera at
+        // the start of the frame): both eyes see the same level, also near the distance of a level. The selection is kept per eye. A custom
+        // selector is given the camera rendering the mesh, as before.
+        const lodCamera = this.activeCamera.rigParent ?? this.activeCamera;
         const recordsEvaluation = this._renderingManager._recordsEvaluation;
         const capturedFrozenSubMeshes = recordsEvaluation ? new Set<SubMesh>() : null;
         this._frozenSubMeshCaptureTarget = capturedFrozenSubMeshes;
@@ -5252,7 +5588,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
 
                 // Switch to current LOD
-                let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(this.activeCamera);
+                let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(lodCamera);
                 currentLOD[0] = meshToRender;
                 currentLOD[1] = this._frameId;
                 if (meshToRender === undefined || meshToRender === null) {
@@ -5612,12 +5948,31 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /** @internal */
     public _useCurrentFrameBuffer = false;
 
+    private _isCameraFrameBufferBound(camera: Nullable<Camera>): boolean {
+        if (this._useCurrentFrameBuffer) {
+            return true;
+        }
+        if (camera && camera._multiviewTexture) {
+            const rt = camera._multiviewTexture.renderTarget;
+            return !rt || this._engine._isRenderTargetBound(rt, 0, 0, 0, true, true);
+        }
+        if (camera && camera.outputRenderTarget) {
+            const rt = camera.outputRenderTarget.renderTarget;
+            const isMultiview = camera.outputRenderTarget.getViewCount() > 1 || !!rt?.texture?.isMultiview;
+            return !rt || this._engine._isRenderTargetBound(rt, 0, 0, 0, isMultiview || camera.outputRenderTarget.ignoreCameraViewport, isMultiview);
+        }
+        return this._engine._currentFrameBufferIsDefaultFrameBuffer();
+    }
+
     /** @internal */
     public _bindFrameBuffer(camera: Nullable<Camera>, clear = true, outputRenderTarget: Nullable<RenderTargetTexture> | undefined = undefined) {
         const effectiveOutput = outputRenderTarget !== undefined ? outputRenderTarget : (camera?.outputRenderTarget ?? null);
         if (!this._useCurrentFrameBuffer) {
             if (camera && camera._multiviewTexture) {
                 camera._multiviewTexture._bindFrameBuffer();
+            } else if (camera?._multiviewPostProcessing?.isRenderingScene) {
+                // the views of the eyes go to the target the post-processes of each eye read
+                camera._multiviewPostProcessing.bindSceneTarget();
             } else if (camera && effectiveOutput) {
                 effectiveOutput._bindFrameBuffer();
             } else {
@@ -5671,6 +6026,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // no clearing
         } else if (camera && effectiveOutput && !camera._renderingMultiview) {
             const rtt = effectiveOutput;
+            const renderTarget = rtt.renderTarget;
+            const prepared = this._preparedCameraRenderTargets.get(rtt);
+            if (prepared) {
+                if (prepared.frameId !== this._frameId || prepared.renderTarget !== renderTarget) {
+                    rtt._cleared = false;
+                    prepared.frameId = this._frameId;
+                    prepared.renderTarget = renderTarget;
+                }
+            } else {
+                this._preparedCameraRenderTargets.set(rtt, { frameId: this._frameId, renderTarget });
+            }
             if (rtt.onClearObservable.hasObservers()) {
                 rtt.onClearObservable.notifyObservers(this._engine, -1, this);
             } else if (!rtt.skipInitialClear && !camera.isRightCamera) {
@@ -5699,13 +6065,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (this._settledColorRenderPassId !== null && camera === this._activeCamera) {
             return this._settledColorRenderPassId;
         }
+        let baseRenderPassId: number;
         if (camera?.outputRenderTarget) {
-            return camera.outputRenderTarget.renderPassId;
+            baseRenderPassId = camera.outputRenderTarget.renderPassId;
+        } else if (this.prePassRenderer) {
+            baseRenderPassId = camera?.renderPassId ?? this.prePassRenderer.defaultRT?.renderPassId ?? Constants.RENDERPASS_MAIN;
+        } else {
+            baseRenderPassId = camera?.renderPassId ?? Constants.RENDERPASS_MAIN;
         }
-        if (this.prePassRenderer) {
-            return camera?.renderPassId ?? this.prePassRenderer.defaultRT?.renderPassId ?? Constants.RENDERPASS_MAIN;
-        }
-        return camera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+        return this.prePassRenderer?._getCameraRenderPassId && camera ? this.prePassRenderer._getCameraRenderPassId(camera, baseRenderPassId) : baseRenderPassId;
     }
 
     /** @internal */
@@ -5726,6 +6094,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._settledOutputRenderTarget = undefined;
         this._settledOutputCamera = null;
 
+        let prePassRendererToRestore: typeof this.prePassRenderer = null;
+        let multiviewPostProcessing: ReturnType<NonNullable<typeof this._prepareMultiviewPostProcessing>> = null;
+
         try {
             // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged
             this._activeCamera = camera;
@@ -5741,8 +6112,43 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this.resetCachedMaterial();
             this._renderId++;
 
+            // If a previous camera's observer invalidated or changed prepass requirements between camera draws,
+            // refresh the prepass and revalidate this camera before capturing multiview compositor resources.
+            if (camera._renderingMultiview && this.prePassRenderer) {
+                this._refreshPrePassBeforeMultiview(camera);
+                if (!this._isCameraInScene(camera) || camera._skipRendering) {
+                    return;
+                }
+                this._activeCamera = camera;
+                engine.setViewport(camera.viewport);
+                this._checkCameraRenderTarget(camera);
+                if (camera._multiviewPostProcessing && !camera._renderingMultiview) {
+                    camera._multiviewPostProcessing.dispose();
+                }
+            }
+
+            // A camera rendering both eyes at once (multiview) renders them into a target of its own when they have post-processes, which then
+            // run for each eye
+            multiviewPostProcessing = camera._renderingMultiview ? (this._prepareMultiviewPostProcessing?.(camera) ?? null) : null;
+            // Such a camera renders the prepass of the scene through the path of its eyes only: until that path renders the scene, the camera
+            // renders without the prepass (framebuffer, material defines and composition alike)
+            const prePassRenderer = this.prePassRenderer;
+            if (prePassRenderer) {
+                // (the camera draws in its own render pass with the prepass renderer: see PrePassRenderer._setRenderTarget)
+                prePassRenderer._setSceneTargetSuspended(!!camera._renderingMultiview && !multiviewPostProcessing?.renderingPrePass, camera);
+                prePassRendererToRestore = prePassRenderer;
+            }
+            if (multiviewPostProcessing && this.prePass) {
+                // the prepass of both eyes, cleared as the prepass of a single view is before the cameras render
+                this.prePassRenderer!._setRenderTarget(null);
+                this.prePassRenderer!._clear();
+                this._clear();
+            }
+
+            // A camera rendering both eyes at once binds its views itself, wherever it is in the active cameras: nothing before it binds them (its
+            // output, a multiview framebuffer, or the target of its eyes), and a multiview draw into another framebuffer is an error
             const initialOutputRenderTarget = camera.outputRenderTarget;
-            if (!this.prePass && bindFrameBuffer) {
+            if (!this.prePass && (bindFrameBuffer || camera._renderingMultiview)) {
                 this._bindCameraOutputFrameBufferWithClearPolicy(this._activeCamera, initialOutputRenderTarget);
             }
 
@@ -5888,8 +6294,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // If a callback disposed the settled offscreen output target mid-frame, skip the camera draw and
             // finalization rather than falling back to the default framebuffer (screen).
             if (!settledOutputDisposed()) {
+                // The post-processes of the camera render single views: with both eyes in one target, they run for each eye (above), or not at all
+                // until they can (a single view drawn into a target of two views is an error)
+                const singleViewPostProcesses =
+                    !multiviewPostProcessing && !(camera._renderingMultiview && settledOutputRenderTarget && settledOutputRenderTarget.getViewCount() > 1);
+
                 // Prepare Frame
-                if (this.postProcessManager && !camera._multiviewTexture && !this.prePass) {
+                if (this.postProcessManager && !camera._multiviewTexture && !this.prePass && singleViewPostProcesses) {
                     this.postProcessManager._prepareFrame(settledOutputRenderTarget?.getInternalTexture());
                 }
 
@@ -5937,7 +6348,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
 
                 // Finalize frame
-                if (this.postProcessManager && !camera._multiviewTexture && !settledOutputDisposed()) {
+                if (multiviewPostProcessing && !settledOutputDisposed()) {
+                    multiviewPostProcessing.renderEyes(settledOutputRenderTarget);
+                    // what renders after the post-processes renders both eyes again, in the output of the camera
+                    if (this._afterCameraPostProcessStage.length) {
+                        this._bindFrameBuffer(camera, false, settledOutputRenderTarget);
+                    }
+                } else if (this.postProcessManager && !camera._multiviewTexture && singleViewPostProcesses && !settledOutputDisposed()) {
                     // if the camera has a settled output render target, render the post process to that render target
                     const texture = settledOutputRenderTarget ? settledOutputRenderTarget.renderTarget! : undefined;
                     this.postProcessManager._finalizeFrame(camera.isIntermediate, texture, undefined, undefined, false, undefined, this.prePass, settledOutputRenderTarget);
@@ -5959,8 +6376,20 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // Reset some special arrays
             this._renderTargets.reset();
 
+            if (prePassRendererToRestore) {
+                // what renders after the camera renders with the prepass of the scene again
+                prePassRendererToRestore._sceneTargetSuspended = false;
+                prePassRendererToRestore = null;
+            }
+
             this.onAfterCameraRenderObservable.notifyObservers(this.activeCamera);
         } finally {
+            if (multiviewPostProcessing) {
+                multiviewPostProcessing.isRenderingScene = false;
+            }
+            if (prePassRendererToRestore) {
+                prePassRendererToRestore._sceneTargetSuspended = false;
+            }
             this._settledColorRenderPassId = prevSettledColorRenderPassId;
             this._settledOutputRenderTarget = prevSettledOutputRenderTarget;
             this._settledOutputCamera = prevSettledOutputCamera;
@@ -6039,14 +6468,35 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @returns the render pass ID
      */
     public _getCameraRenderPassId(camera: Camera): number {
-        return camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+        const renderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+        return this.prePassRenderer?._getCameraRenderPassId ? this.prePassRenderer._getCameraRenderPassId(camera, renderPassId) : renderPassId;
     }
 
     private _isCameraInScene(camera: Nullable<Camera>): camera is Camera {
         return !!camera && !camera.isDisposed() && this.cameras.indexOf(camera) !== -1;
     }
 
+    private _refreshPrePassBeforeMultiview(camera: Camera): void {
+        for (let check = 0; check < 4; check++) {
+            const prePass = this.prePassRenderer;
+            if (!prePass || !this._isCameraInScene(camera) || camera._skipRendering || !camera._renderingMultiview) {
+                return;
+            }
+            const firstCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+            if (!prePass._hasPendingFrameUpdate && prePass._isPreparedFor(firstCamera, this.activeCameras)) {
+                return;
+            }
+            const inheritedCamera = prePass._getInheritedCameraForRefresh(this._activeCamera || firstCamera);
+            prePass._updateForFrame(firstCamera, inheritedCamera);
+        }
+    }
+
     private _processSubCameras(camera: Camera, bindFrameBuffer = true): void {
+        if (camera._multiviewPostProcessing && !camera._renderingMultiview) {
+            // the camera stopped rendering both eyes at once: its eyes render one at a time, and run their post-processes themselves
+            camera._multiviewPostProcessing.dispose();
+        }
+
         if (camera.cameraRigMode === Constants.RIG_MODE_NONE || camera._renderingMultiview) {
             if (camera._renderingMultiview && !this._multiviewSceneUbo) {
                 this._createMultiviewUbo();
@@ -6198,15 +6648,30 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
+    private _prepareCameraOutputRenderTarget(rtt: RenderTargetTexture): void {
+        const renderTarget = rtt.renderTarget;
+        const prepared = this._preparedCameraRenderTargets.get(rtt);
+        if (prepared && prepared.frameId === this._frameId && prepared.renderTarget === renderTarget) {
+            return;
+        }
+        if (prepared) {
+            prepared.frameId = this._frameId;
+            prepared.renderTarget = renderTarget;
+        } else {
+            this._preparedCameraRenderTargets.set(rtt, { frameId: this._frameId, renderTarget });
+        }
+        rtt._cleared = false;
+    }
+
     private _checkCameraRenderTarget(camera: Nullable<Camera>) {
         if (camera?.outputRenderTarget && !camera?.isRigCamera) {
-            camera.outputRenderTarget._cleared = false;
+            this._prepareCameraOutputRenderTarget(camera.outputRenderTarget);
         }
         if (camera?.rigCameras?.length) {
             for (let i = 0; i < camera.rigCameras.length; ++i) {
                 const rtt = camera.rigCameras[i].outputRenderTarget;
                 if (rtt) {
-                    rtt._cleared = false;
+                    this._prepareCameraOutputRenderTarget(rtt);
                 }
             }
         }
@@ -6421,9 +6886,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         const renderingMeshEvaluationDepth = this._renderingMeshEvaluationDepth;
+        this._renderFrameDepth++;
         try {
             this._renderFrame(updateCameras, ignoreAnimations);
         } finally {
+            this._renderFrameDepth--;
             this._renderingMeshEvaluationDepth = renderingMeshEvaluationDepth;
         }
     }
@@ -6589,12 +7056,157 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     break;
                 }
             }
-            const drawsCameras = check <= 8;
+            let drawsCameras = check <= 8;
             this._activeCamera = drawCamera;
             if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(drawCamera, false);
             }
-            this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
+            const hasAfterRttObservers = this.onAfterRenderTargetsRenderObservable.hasObservers();
+            const prePassBeforeAfterRtt = this.prePassRenderer;
+            const snapshotStack = this._postRttCameraSnapshotStack;
+            const snapshotStart = snapshotStack.length;
+            let snapshotLength = 0;
+            if (drawsCameras && hasAfterRttObservers && this.activeCameras?.length) {
+                const activeCameras = this.activeCameras;
+                snapshotLength = activeCameras.length;
+                for (let i = 0; i < snapshotLength; i++) {
+                    snapshotStack.push(activeCameras[i]);
+                }
+            }
+            let activeCamerasChanged = false;
+            try {
+                this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
+
+                if (drawsCameras && hasAfterRttObservers) {
+                    const postRttCameras = this.activeCameras?.length ? this.activeCameras : null;
+                    const postRttLength = postRttCameras?.length ?? 0;
+                    activeCamerasChanged = postRttLength !== snapshotLength;
+                    if (!activeCamerasChanged && postRttCameras) {
+                        for (let i = 0; i < snapshotLength; i++) {
+                            if (postRttCameras[i] !== snapshotStack[snapshotStart + i]) {
+                                activeCamerasChanged = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } finally {
+                snapshotStack.length = snapshotStart;
+            }
+
+            // Revalidate camera selection and prepass setup before drawing if onAfterRenderTargetsRenderObservable
+            // switched cameras or invalidated the prepass, keeping the original RTT inherited camera (`defaultCamera`).
+            if (drawsCameras && hasAfterRttObservers) {
+                const postRttCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                const needsPostRttRecheck =
+                    postRttCamera !== drawCamera || activeCamerasChanged || this.prePassRenderer !== prePassBeforeAfterRtt || !!this.prePassRenderer?._hasPendingFrameUpdate;
+                if (needsPostRttRecheck) {
+                    const boundCamera = drawCamera;
+                    const boundPrePass = this.prePass;
+                    if (postRttCamera !== drawCamera || activeCamerasChanged) {
+                        deferredCameraSelection = null;
+                    }
+                    drawCamera = postRttCamera;
+                    this._activeCamera = drawCamera;
+                    if (drawCamera !== boundCamera) {
+                        this._checkCameraRenderTarget(drawCamera);
+                        this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                    }
+                    let postCheck = 1;
+                    for (; postCheck <= 8; postCheck++) {
+                        this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera);
+                        const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                        const isPrepared = !this.prePassRenderer?._needsUpdate;
+                        if (selectedCamera === drawCamera && (!drawCamera || this._isCameraInScene(drawCamera))) {
+                            if (isPrepared) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if (postCheck >= 4 && isPrepared && this.prePassRenderer && this._isCameraInScene(drawCamera)) {
+                            const cameras = this.activeCameras?.length ? this.activeCameras : null;
+                            this._selectPreparedCamera(drawCamera);
+                            deferredCameraSelection = {
+                                camera: selectedCamera,
+                                cameras,
+                                preparedCamera: drawCamera,
+                                preparedCameras: this.activeCameras,
+                                preparedCameraList: this.activeCameras ? this.activeCameras.slice() : [],
+                            };
+                            break;
+                        }
+                        if (selectedCamera !== drawCamera) {
+                            deferredCameraSelection = null;
+                        }
+                        drawCamera = selectedCamera;
+                        this._activeCamera = drawCamera;
+                        if (drawCamera !== currentActiveCamera) {
+                            this._checkCameraRenderTarget(drawCamera);
+                        }
+                        this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                        if (!this.prePassRenderer) {
+                            break;
+                        }
+                    }
+                    drawsCameras = postCheck <= 8;
+                    this._activeCamera = drawCamera;
+                    if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass && (drawCamera !== boundCamera || boundPrePass)) {
+                        this._bindFrameBuffer(drawCamera, false);
+                    }
+                }
+            }
+
+            // Reconcile camera-local customRenderTargets added or removed during onAfterRenderTargetsRenderObservable
+            // inside a bounded camera/framebuffer recheck so setPrePassRenderer hooks and imageProcessing notifications
+            // can switch cameras or flip applyByPostProcess before the final framebuffer bind, clear, and draw.
+            if (drawsCameras && this.prePassRenderer?._hasCameraListedRenderTargetChanges()) {
+                const postRttCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                if (postRttCamera !== drawCamera) {
+                    deferredCameraSelection = null;
+                    drawCamera = postRttCamera;
+                    this._activeCamera = drawCamera;
+                    this._checkCameraRenderTarget(drawCamera);
+                    this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                }
+                let postCheck = 1;
+                for (; postCheck <= 8; postCheck++) {
+                    this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera, true);
+                    const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                    const isPrepared = !this.prePassRenderer?._needsUpdate && !this.prePassRenderer?._hasCameraListedRenderTargetChanges();
+                    if (selectedCamera === drawCamera) {
+                        if (isPrepared) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (postCheck >= 4 && isPrepared && this.prePassRenderer && this._isCameraInScene(drawCamera)) {
+                        const cameras = this.activeCameras?.length ? this.activeCameras : null;
+                        this._selectPreparedCamera(drawCamera);
+                        deferredCameraSelection = {
+                            camera: selectedCamera,
+                            cameras,
+                            preparedCamera: drawCamera,
+                            preparedCameras: this.activeCameras,
+                            preparedCameraList: this.activeCameras ? this.activeCameras.slice() : [],
+                        };
+                        break;
+                    }
+                    drawCamera = selectedCamera;
+                    this._activeCamera = drawCamera;
+                    if (drawCamera !== currentActiveCamera) {
+                        this._checkCameraRenderTarget(drawCamera);
+                    }
+                    this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                    if (!this.prePassRenderer) {
+                        break;
+                    }
+                }
+                drawsCameras = postCheck <= 8;
+                this._activeCamera = drawCamera;
+                if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass && !this._isCameraFrameBufferBound(drawCamera)) {
+                    this._bindFrameBuffer(drawCamera, false);
+                }
+            }
 
             if (drawsCameras) {
                 for (const step of this._beforeClearStage) {
@@ -6777,6 +7389,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._softwareSkinnedMeshes.dispose();
         this._renderTargets.dispose();
         this._materialsRenderTargets.dispose();
+        this._postRttCameraSnapshotStack.length = 0;
         this._registeredForLateAnimationBindings.dispose();
         this._animationWrites.length = 0;
         this._animationWriteCount = 0;
@@ -6799,6 +7412,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         this.detachControl();
+        this._inputManager._clearSimulatedPresses();
 
         // Detach cameras
         const canvas = this._engine.getInputElement?.();
@@ -6835,6 +7449,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Release postProcesses
         this._disposeList(this.postProcesses);
+
+        // Release reflection probes (the list only exists once a probe was created)
+        if (this.reflectionProbes) {
+            this._disposeList(this.reflectionProbes);
+        }
 
         // Release textures
         this._disposeList(this.textures);
@@ -6878,7 +7497,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             while (engineIndex >= 0) {
                 const engine = EngineStore.Instances[engineIndex];
                 if (engine.scenes.length > 0) {
-                    EngineStore._LastCreatedScene = engine.scenes[this._engine.scenes.length - 1];
+                    EngineStore._LastCreatedScene = engine.scenes[engine.scenes.length - 1];
                     break;
                 }
                 engineIndex--;
@@ -6914,7 +7533,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onBeforeCameraRenderObservable.clear();
         this.onAfterCameraRenderObservable.clear();
         this.onAfterRenderCameraObservable.clear();
-        this.onReadyObservable.clear();
+        this._clearReadynessChecksData();
         this.onNewCameraAddedObservable.clear();
         this.onCameraRemovedObservable.clear();
         this.onNewLightAddedObservable.clear();

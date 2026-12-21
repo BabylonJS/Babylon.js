@@ -718,4 +718,139 @@ describe("WebXRSessionManager", () => {
             expect(scene.textures).not.toContain(nextTarget);
         });
     });
+
+    describe("session-specific reference space and exit guards", () => {
+        const originalRigidTransform = (globalThis as any).XRRigidTransform;
+
+        beforeEach(() => {
+            (globalThis as any).XRRigidTransform = class {
+                constructor(public position: DOMPointInit = {}) {}
+            };
+        });
+
+        afterEach(() => {
+            (globalThis as any).XRRigidTransform = originalRigidTransform;
+        });
+
+        it("rejects setReferenceSpaceTypeAsync when no XR session is active", async () => {
+            await expect(sessionManager.setReferenceSpaceTypeAsync("local-floor")).rejects.toThrow("XR session ended before reference space initialization completed.");
+        });
+
+        it("does not publish fallback viewer spaces from an ended session after a newer session initializes its own spaces", async () => {
+            const endHandlers: Array<() => void> = [];
+            let markFallbackViewerStarted!: () => void;
+            const fallbackViewerStarted = new Promise<void>((resolve) => {
+                markFallbackViewerStarted = resolve;
+            });
+            let resolveFallbackViewer!: (space: XRReferenceSpace) => void;
+
+            const getOffsetReferenceSpace = vi.fn(() => ({ id: "offset-1" }) as unknown as XRReferenceSpace);
+            const viewer1 = { id: "viewer-1", getOffsetReferenceSpace } as unknown as XRReferenceSpace;
+            const space2 = { id: "space-2" } as unknown as XRReferenceSpace;
+            const viewer2 = { id: "viewer-2" } as unknown as XRReferenceSpace;
+
+            const session1 = {
+                addEventListener: vi.fn((event: string, cb: () => void) => {
+                    if (event === "end") {
+                        endHandlers.push(cb);
+                    }
+                }),
+                requestReferenceSpace: vi.fn((type: XRReferenceSpaceType) => {
+                    if (type === "local-floor") {
+                        return Promise.reject(new DOMException("unsupported", "NotSupportedError"));
+                    }
+                    markFallbackViewerStarted();
+                    return new Promise<XRReferenceSpace>((resolve) => {
+                        resolveFallbackViewer = resolve;
+                    });
+                }),
+                end: vi.fn(async () => {}),
+            };
+            const session2 = {
+                addEventListener: vi.fn((event: string, cb: () => void) => {
+                    if (event === "end") {
+                        endHandlers.push(cb);
+                    }
+                }),
+                requestReferenceSpace: vi.fn(async (type: XRReferenceSpaceType) => (type === "viewer" ? viewer2 : space2)),
+                end: vi.fn(async () => {}),
+            };
+            (sessionManager as any)._xrNavigator = {
+                xr: { requestSession: vi.fn().mockResolvedValueOnce(session1).mockResolvedValueOnce(session2) },
+            };
+
+            await sessionManager.initializeSessionAsync("immersive-vr", {});
+            const firstSetSpace = sessionManager.setReferenceSpaceTypeAsync("local-floor");
+            await fallbackViewerStarted;
+
+            // Session 1 ends while fallback "viewer" is still pending, and Session 2 initializes its reference spaces.
+            endHandlers[0]();
+            await sessionManager.initializeSessionAsync("immersive-vr", {});
+            await sessionManager.setReferenceSpaceTypeAsync("local-floor");
+            expect(sessionManager.referenceSpace).toBe(space2);
+            expect(sessionManager.baseReferenceSpace).toBe(space2);
+            expect(sessionManager.viewerReferenceSpace).toBe(viewer2);
+
+            const changedSpy = vi.fn();
+            const initSpy = vi.fn();
+            sessionManager.onXRReferenceSpaceChanged.add(changedSpy);
+            sessionManager.onXRReferenceSpaceInitialized.add(initSpy);
+
+            // Resolving Session 1's fallback "viewer" must abort without computing offset or overwriting Session 2's spaces.
+            resolveFallbackViewer(viewer1);
+            await expect(firstSetSpace).rejects.toThrow("XR session ended before reference space initialization completed.");
+
+            expect(getOffsetReferenceSpace).not.toHaveBeenCalled();
+            expect(sessionManager.referenceSpace).toBe(space2);
+            expect(sessionManager.baseReferenceSpace).toBe(space2);
+            expect(sessionManager.viewerReferenceSpace).toBe(viewer2);
+            expect(changedSpy).not.toHaveBeenCalled();
+            expect(initSpy).not.toHaveBeenCalled();
+        });
+
+        it("does not clean up a newer session when a prior session's exitXRAsync resolves after native end", async () => {
+            const endHandlers: Array<() => void> = [];
+            let resolveSession1End!: () => void;
+            const session1 = {
+                addEventListener: vi.fn((event: string, cb: () => void) => {
+                    if (event === "end") {
+                        endHandlers.push(cb);
+                    }
+                }),
+                end: vi.fn(async () => {
+                    endHandlers[0]();
+                    await new Promise<void>((resolve) => {
+                        resolveSession1End = resolve;
+                    });
+                }),
+            };
+            const session2 = {
+                addEventListener: vi.fn((event: string, cb: () => void) => {
+                    if (event === "end") {
+                        endHandlers.push(cb);
+                    }
+                }),
+                end: vi.fn(async () => {
+                    endHandlers[1]();
+                }),
+            };
+            (sessionManager as any)._xrNavigator = {
+                xr: { requestSession: vi.fn().mockResolvedValueOnce(session1).mockResolvedValueOnce(session2) },
+            };
+
+            await sessionManager.initializeSessionAsync("immersive-vr", {});
+            const exit1 = sessionManager.exitXRAsync();
+            expect(sessionManager.inXRSession).toBe(false);
+
+            await sessionManager.initializeSessionAsync("immersive-vr", {});
+            expect(sessionManager.inXRSession).toBe(true);
+            expect(sessionManager.session).toBe(session2);
+
+            resolveSession1End();
+            await exit1;
+
+            expect(sessionManager.inXRSession).toBe(true);
+            expect(sessionManager.session).toBe(session2);
+        });
+    });
 });
