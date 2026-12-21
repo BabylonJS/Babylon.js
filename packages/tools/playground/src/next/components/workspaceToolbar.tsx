@@ -18,10 +18,8 @@ import {
 } from "@fluentui/react-components";
 import {
     AddRegular,
+    ChevronDownRegular,
     CodeRegular,
-    FullScreenMaximizeRegular,
-    FullScreenMinimizeRegular,
-    LayoutColumnTwoRegular,
     MoreHorizontalRegular,
     OpenRegular,
     PlayRegular,
@@ -39,9 +37,10 @@ import { Link } from "shared-ui-components/fluent/primitives/link";
 import { ToggleButton } from "shared-ui-components/fluent/primitives/toggleButton";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 
+import { type RuntimeProfile } from "../contracts/document";
 import { type IDocumentService, type IRunService } from "../contracts/services";
 import { type WorkspaceActions } from "../shell/workspaceActions";
-import { type IWorkspaceController, type WorkspaceView, NarrowWorkspaceQuery } from "./workspace";
+import { type IWorkspaceController, NarrowWorkspaceQuery } from "./workspace";
 
 type WorkspaceIdentityProps = {
     documentService: IDocumentService;
@@ -61,6 +60,34 @@ const NarrowStylesMediaQuery = `@media ${NarrowWorkspaceQuery}`;
 const CompactActionsMediaQuery = "@media (max-width: 900px)";
 const CompactIdentityMediaQuery = "@media (max-width: 430px)";
 const CurrentPlaygroundUrl = import.meta.env.DEV ? `${location.protocol}//${location.hostname}:${import.meta.env.PLAYGROUND_LEGACY_PORT}/` : "../index.html";
+const RuntimeOptions: readonly { runtime: RuntimeProfile; label: string; description: string }[] = [
+    { runtime: "classic", label: "Classic", description: "Global BABYLON APIs with one executable file." },
+    { runtime: "babylon-esm", label: "Babylon.js ESM", description: "Package imports with Babylon.js Inspector support." },
+    { runtime: "esm-module", label: "ESM module", description: "A lightweight standard JavaScript module." },
+];
+
+function useCurrentPlaygroundDestination(documentService: IDocumentService) {
+    const savedHash = useObservableState(() => {
+        const { origin } = documentService;
+        return origin.kind === "snippet" && origin.legacyFormat ? `#${origin.id}#${origin.revision}` : "";
+    }, documentService.onChanged);
+    const snapshot = /(?:^\?|&)snapshot=([^&]*)/.exec(location.search)?.[1];
+    // Classic splits the raw query and inserts the ref as a replacement string in a CDN URL.
+    const snapshotQuery = snapshot ? `?snapshot=${snapshot.replace(/%(?![\da-f]{2})|[=$&#?\\]/gi, encodeURIComponent)}` : "";
+    return {
+        url: `${CurrentPlaygroundUrl}${snapshotQuery}${savedHash}`,
+        target: savedHash ? "new" : "current",
+        title: savedHash ? "Open the saved revision in a new tab (local edits stay in the preview)" : "Open the current Playground",
+    } as const;
+}
+
+function OpenCurrentPlayground(url: string, target: "new" | "current"): void {
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = target === "new" ? "_blank" : "_self";
+    link.rel = "noopener";
+    link.click();
+}
 
 const useStyles = makeStyles({
     identity: {
@@ -78,7 +105,7 @@ const useStyles = makeStyles({
         alignItems: "baseline",
         gap: tokens.spacingHorizontalS,
         minWidth: 0,
-        [CompactIdentityMediaQuery]: {
+        [NarrowStylesMediaQuery]: {
             display: "none",
         },
     },
@@ -97,13 +124,11 @@ const useStyles = makeStyles({
         alignItems: "center",
         gap: tokens.spacingHorizontalXXS,
     },
-    splitToggle: {
-        [NarrowStylesMediaQuery]: {
-            display: "none",
-        },
-    },
     viewControls: {
+        display: "none",
         [NarrowStylesMediaQuery]: {
+            display: "flex",
+            marginRight: tokens.spacingHorizontalXXS,
             "& button[aria-pressed='true']": {
                 borderBottom: `${tokens.strokeWidthThick} solid ${tokens.colorBrandStroke1}`,
             },
@@ -132,7 +157,38 @@ const useStyles = makeStyles({
             display: "flex",
         },
     },
+    classicLink: {
+        [NarrowStylesMediaQuery]: {
+            display: "none",
+        },
+    },
+    newCommand: {
+        display: "flex",
+        alignItems: "center",
+    },
+    runtimeMenuItem: {
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "flex-start",
+    },
 });
+
+const RuntimeMenuItems: FunctionComponent<{ disabled: boolean; onSelect: (runtime: RuntimeProfile) => void }> = (props) => {
+    const { disabled, onSelect } = props;
+    const classes = useStyles();
+    return (
+        <>
+            {RuntimeOptions.map(({ runtime, label, description }) => (
+                <MenuItem key={runtime} disabled={disabled} onClick={() => onSelect(runtime)}>
+                    <div className={classes.runtimeMenuItem}>
+                        <Body1>{label}</Body1>
+                        <Caption1>{description}</Caption1>
+                    </div>
+                </MenuItem>
+            ))}
+        </>
+    );
+};
 
 /**
  * Displays the Playground brand and current snippet title.
@@ -162,22 +218,12 @@ export const WorkspaceIdentity: FunctionComponent<WorkspaceIdentityProps> = (pro
  */
 export const CurrentPlaygroundLink: FunctionComponent<WorkspaceIdentityProps> = (props) => {
     const { documentService } = props;
-    const savedHash = useObservableState(() => {
-        const { origin } = documentService;
-        return origin.kind === "snippet" && origin.legacyFormat ? `#${origin.id}#${origin.revision}` : "";
-    }, documentService.onChanged);
-    const snapshot = /(?:^\?|&)snapshot=([^&]*)/.exec(location.search)?.[1];
-    // Classic splits the raw query and inserts the ref as a replacement string in a CDN URL.
-    const snapshotQuery = snapshot ? `?snapshot=${snapshot.replace(/%(?![\da-f]{2})|[=$&#?\\]/gi, encodeURIComponent)}` : "";
-
+    const destination = useCurrentPlaygroundDestination(documentService);
+    const classes = useStyles();
     return (
-        <Link
-            url={`${CurrentPlaygroundUrl}${snapshotQuery}${savedHash}`}
-            target={savedHash ? "new" : "current"}
-            size="small"
-            value="Classic"
-            title={savedHash ? "Open the saved revision in a new tab (local edits stay in the preview)" : "Open the current Playground"}
-        />
+        <div className={classes.classicLink}>
+            <Link url={destination.url} target={destination.target} size="small" value="Classic" title={destination.title} />
+        </div>
     );
 };
 
@@ -210,20 +256,21 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
     const canShare = useObservableState(() => actions.canShare, actions.onChanged, documentService.onChanged);
     const isDirty = useObservableState(() => documentService.isDirty, documentService.onChanged);
     const isLegacySnippet = useObservableState(() => documentService.origin.kind === "snippet" && documentService.origin.legacyFormat, documentService.onChanged);
-    const [confirmNew, setConfirmNew] = useState(false);
+    const [confirmNewRuntime, setConfirmNewRuntime] = useState<RuntimeProfile>();
     const [opening, setOpening] = useState<"clean" | "kept" | "unpersisted">();
     const [reference, setReference] = useState("");
+    const classicDestination = useCurrentPlaygroundDestination(documentService);
 
     const requestOpen = () => {
         setReference("");
         setOpening(!documentService.isDirty ? "clean" : documentService.flushDraft?.() ? "kept" : "unpersisted");
     };
 
-    const requestNewAsync = async () => {
+    const requestNewAsync = async (runtime = documentService.document.runtime) => {
         if (documentService.isDirty) {
-            setConfirmNew(true);
+            setConfirmNewRuntime(runtime);
         } else {
-            await actions.newDocumentAsync();
+            await actions.newDocumentAsync(false, runtime);
         }
     };
 
@@ -253,7 +300,19 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                     onClick={actions.saveAsync}
                 />
                 <Button className={classes.command} appearance="subtle" icon={SaveCopyRegular} label="Save As" disabled={!canSave} onClick={actions.saveAsAsync} />
-                <Button className={classes.command} appearance="subtle" icon={AddRegular} label="New" disabled={!canChangeDocument} onClick={requestNewAsync} />
+                <div className={classes.newCommand}>
+                    <Button className={classes.command} appearance="subtle" icon={AddRegular} label="New" disabled={!canChangeDocument} onClick={() => void requestNewAsync()} />
+                    <Menu>
+                        <MenuTrigger disableButtonEnhancement>
+                            <Button appearance="subtle" icon={ChevronDownRegular} title="Choose new document runtime" disabled={!canChangeDocument} />
+                        </MenuTrigger>
+                        <MenuPopover>
+                            <MenuList>
+                                <RuntimeMenuItems disabled={!canChangeDocument} onSelect={(runtime) => void requestNewAsync(runtime)} />
+                            </MenuList>
+                        </MenuPopover>
+                    </Menu>
+                </div>
                 <Button className={classes.command} appearance="subtle" icon={OpenRegular} label="Open" disabled={!canChangeDocument} onClick={requestOpen} />
                 <Button className={classes.command} appearance="subtle" icon={ShareRegular} label="Share" disabled={!canShare} onClick={actions.shareAsync} />
             </div>
@@ -273,14 +332,29 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                             <MenuItem icon={<SaveCopyRegular />} disabled={!canSave} onClick={actions.saveAsAsync}>
                                 Save As
                             </MenuItem>
-                            <MenuItem icon={<AddRegular />} disabled={!canChangeDocument} onClick={requestNewAsync}>
+                            <MenuItem icon={<AddRegular />} disabled={!canChangeDocument} onClick={() => void requestNewAsync()}>
                                 New
                             </MenuItem>
+                            <Menu>
+                                <MenuTrigger disableButtonEnhancement>
+                                    <MenuItem icon={<ChevronDownRegular />} disabled={!canChangeDocument}>
+                                        New with runtime
+                                    </MenuItem>
+                                </MenuTrigger>
+                                <MenuPopover>
+                                    <MenuList>
+                                        <RuntimeMenuItems disabled={!canChangeDocument} onSelect={(runtime) => void requestNewAsync(runtime)} />
+                                    </MenuList>
+                                </MenuPopover>
+                            </Menu>
                             <MenuItem icon={<OpenRegular />} disabled={!canChangeDocument} onClick={requestOpen}>
                                 Open
                             </MenuItem>
                             <MenuItem icon={<ShareRegular />} disabled={!canShare} onClick={actions.shareAsync}>
                                 Share
+                            </MenuItem>
+                            <MenuItem icon={<OpenRegular />} onClick={() => OpenCurrentPlayground(classicDestination.url, classicDestination.target)}>
+                                Open Classic Playground
                             </MenuItem>
                         </MenuList>
                     </MenuPopover>
@@ -288,16 +362,19 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
             </div>
             <Dialog
                 title="Start a new snippet?"
-                open={confirmNew}
-                onDismiss={() => setConfirmNew(false)}
+                open={confirmNewRuntime !== undefined}
+                onDismiss={() => setConfirmNewRuntime(undefined)}
                 actions={[
-                    { label: "Cancel", onClick: () => setConfirmNew(false) },
+                    { label: "Cancel", onClick: () => setConfirmNewRuntime(undefined) },
                     {
                         label: "Discard and start new",
                         appearance: "primary",
                         onClick: () => {
-                            setConfirmNew(false);
-                            void actions.newDocumentAsync(true);
+                            const runtime = confirmNewRuntime;
+                            setConfirmNewRuntime(undefined);
+                            if (runtime) {
+                                void actions.newDocumentAsync(true, runtime);
+                            }
                         },
                     },
                 ]}
@@ -339,69 +416,26 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
 export const WorkspaceViewControls: FunctionComponent<WorkspaceViewControlsProps> = (props) => {
     const { controller } = props;
     const classes = useStyles();
-    const view = useObservableState(
-        useCallback(() => controller.view, [controller]),
-        controller.onChanged
-    );
     const narrowView = useObservableState(
         useCallback(() => controller.narrowView, [controller]),
         controller.onChanged
     );
-    const isFullscreen = useObservableState(
-        useCallback(() => controller.isFullscreen, [controller]),
-        controller.onChanged
-    );
-    const canFullscreen = useObservableState(
-        useCallback(() => controller.canFullscreen, [controller]),
-        controller.onChanged
-    );
-    const isNarrow = useObservableState(
-        useCallback(() => controller.isNarrow, [controller]),
-        controller.onChanged
-    );
 
-    const setView = (nextView: WorkspaceView, checked: boolean) => {
-        if (!checked) {
-            return;
-        }
-        if (isNarrow && nextView !== "split") {
+    const setView = (nextView: "code" | "scene", checked: boolean) => {
+        if (checked) {
             controller.setNarrowView(nextView);
-        } else {
-            controller.setView(nextView);
         }
     };
 
     return (
         <div className={mergeClasses(classes.controls, classes.viewControls)} role="group" aria-label="Workspace view">
-            <div className={classes.splitToggle}>
-                <ToggleButton
-                    title="Split code and preview"
-                    appearance="transparent"
-                    checkedIcon={LayoutColumnTwoRegular}
-                    value={view === "split"}
-                    onChange={(checked) => setView("split", checked)}
-                />
-            </div>
+            <ToggleButton title="Code view" appearance="transparent" checkedIcon={CodeRegular} value={narrowView === "code"} onChange={(checked) => setView("code", checked)} />
             <ToggleButton
-                title="Code view"
-                appearance="transparent"
-                checkedIcon={CodeRegular}
-                value={isNarrow ? narrowView === "code" : view === "code"}
-                onChange={(checked) => setView("code", checked)}
-            />
-            <ToggleButton
-                title="Preview view"
+                title="Scene view"
                 appearance="transparent"
                 checkedIcon={WindowDevToolsRegular}
-                value={isNarrow ? narrowView === "preview" : view === "preview"}
-                onChange={(checked) => setView("preview", checked)}
-            />
-            <Button
-                title={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
-                appearance="transparent"
-                icon={isFullscreen ? FullScreenMinimizeRegular : FullScreenMaximizeRegular}
-                disabled={!canFullscreen}
-                onClick={async () => await controller.toggleFullscreenAsync()}
+                value={narrowView === "scene"}
+                onChange={(checked) => setView("scene", checked)}
             />
         </div>
     );
