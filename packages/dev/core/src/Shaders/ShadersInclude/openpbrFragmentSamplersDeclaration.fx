@@ -27,6 +27,9 @@
 #include<samplerFragmentDeclaration>(_DEFINENAME_,GEOMETRY_COAT_TANGENT,_VARYINGNAME_,GeometryCoatTangent,_SAMPLERNAME_,geometryCoatTangent)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,GEOMETRY_THICKNESS,_VARYINGNAME_,GeometryThickness,_SAMPLERNAME_,geometryThickness)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSION_COLOR,_VARYINGNAME_,EmissionColor,_SAMPLERNAME_,emissionColor)
+#include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSION_COAT_WEIGHT,_VARYINGNAME_,EmissionCoatWeight,_SAMPLERNAME_,emissionCoatWeight)
+#include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSION_COAT_COLOR,_VARYINGNAME_,EmissionCoatColor,_SAMPLERNAME_,emissionCoatColor)
+#include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSION_COAT_NORMAL,_VARYINGNAME_,EmissionCoatNormal,_SAMPLERNAME_,emissionCoatNormal)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,THIN_FILM_WEIGHT,_VARYINGNAME_,ThinFilmWeight,_SAMPLERNAME_,thinFilmWeight)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,THIN_FILM_THICKNESS,_VARYINGNAME_,ThinFilmThickness,_SAMPLERNAME_,thinFilmThickness)
 

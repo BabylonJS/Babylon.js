@@ -91,7 +91,7 @@ uniform vec2 vGeometryNormalInfos;
 uniform vec2 vGeometryTangentInfos;
 #endif
 
-#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL)
+#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL) || defined(EMISSION_COAT_NORMAL)
     uniform vec2 vTangentSpaceParams;
 #endif
 
@@ -109,6 +109,22 @@ uniform vec2 vGeometryThicknessInfos;
 
 #ifdef EMISSION_COLOR
 uniform vec2 vEmissionColorInfos;
+#endif
+
+// The emission coat textures apply their texture matrix in the fragment shader.
+#ifdef EMISSION_COAT_WEIGHT
+uniform vec2 vEmissionCoatWeightInfos;
+uniform mat4 emissionCoatWeightMatrix;
+#endif
+
+#ifdef EMISSION_COAT_COLOR
+uniform vec2 vEmissionCoatColorInfos;
+uniform mat4 emissionCoatColorMatrix;
+#endif
+
+#ifdef EMISSION_COAT_NORMAL
+uniform vec2 vEmissionCoatNormalInfos;
+uniform mat4 emissionCoatNormalMatrix;
 #endif
 
 #ifdef TRANSMISSION_WEIGHT

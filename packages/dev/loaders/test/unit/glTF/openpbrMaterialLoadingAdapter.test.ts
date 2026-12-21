@@ -121,6 +121,7 @@ describe("OpenPBRMaterialLoadingAdapter.finalizeAsync texture disposal", () => {
         packedCoat.name = "packedCoat";
         const coatColor = new Texture(null, scene);
         const coatNormal = new Texture(null, scene);
+        adapter.coatWeight = 1;
         adapter.coatWeightTexture = packedCoat;
         adapter.coatRoughnessTexture = packedCoat;
         adapter.coatColorTexture = coatColor;
@@ -132,6 +133,12 @@ describe("OpenPBRMaterialLoadingAdapter.finalizeAsync texture disposal", () => {
         expect(material.coatRoughnessTexture).not.toBe(packedCoat);
         expect(material.coatColorTexture).not.toBe(coatColor);
         expect(material.geometryCoatNormalTexture).not.toBe(coatNormal);
+        // The emission coat still uses them.
+        expect(isDisposed(packedCoat)).toBe(false);
+        expect(isDisposed(coatColor)).toBe(false);
+        expect(isDisposed(coatNormal)).toBe(false);
+
+        material.dispose(false, true);
         expect(isDisposed(packedCoat)).toBe(true);
         expect(isDisposed(coatColor)).toBe(true);
         expect(isDisposed(coatNormal)).toBe(true);
@@ -291,7 +298,7 @@ describe("OpenPBRMaterialLoadingAdapter.finalizeAsync texture disposal", () => {
             // The base color tint went into a full coat, and the emission doesn't lie under it.
             expect(material.coatWeight).toBe(1);
             expect(setEmissionCoat).toHaveBeenCalledTimes(1);
-            expect(setEmissionCoat).toHaveBeenCalledWith(0, new Color3(1, 1, 1), 1.5);
+            expect(setEmissionCoat).toHaveBeenCalledWith(0, new Color3(1, 1, 1), 1.5, null, null, null);
         });
 
         it("keeps the glTF coat over the emission", async () => {
@@ -304,7 +311,7 @@ describe("OpenPBRMaterialLoadingAdapter.finalizeAsync texture disposal", () => {
 
             expect(material.coatWeight).toBe(1);
             expect(setEmissionCoat).toHaveBeenCalledTimes(1);
-            expect(setEmissionCoat).toHaveBeenCalledWith(0.5, new Color3(0.9, 0.8, 0.7), 1.6);
+            expect(setEmissionCoat).toHaveBeenCalledWith(0.5, new Color3(0.9, 0.8, 0.7), 1.6, null, null, null);
         });
 
         it("keeps the glTF coat over the emission when both tints go into the coat", async () => {
@@ -318,7 +325,66 @@ describe("OpenPBRMaterialLoadingAdapter.finalizeAsync texture disposal", () => {
             // The second tint sees the coat the first one made, with weight 1, and must not replace the glTF coat.
             expect(material.coatWeight).toBe(1);
             expect(setEmissionCoat).toHaveBeenCalledTimes(1);
-            expect(setEmissionCoat).toHaveBeenCalledWith(0.5, new Color3(1, 1, 1), 1.5);
+            expect(setEmissionCoat).toHaveBeenCalledWith(0.5, new Color3(1, 1, 1), 1.5, null, null, null);
+        });
+
+        function createCoatTextures(adapter: OpenPBRMaterialLoadingAdapter): Texture[] {
+            const textures = ["coat weight", "coat color", "coat normal"].map((name) => {
+                const texture = new Texture(null, scene);
+                texture.name = name;
+                return texture;
+            });
+            adapter.coatWeightTexture = textures[0];
+            adapter.coatColorTexture = textures[1];
+            adapter.geometryCoatNormalTexture = textures[2];
+            return textures;
+        }
+
+        it("keeps the glTF coat's textures over the emission", async () => {
+            const { material, adapter, setEmissionCoat } = createTintedVolumeAdapter();
+            adapter.coatWeight = 0.5;
+            const textures = createCoatTextures(adapter);
+
+            await adapter.finalizeAsync(loader);
+
+            // The coat's own slots hold the merged textures, the emission coat the glTF coat's.
+            expect(material.coatWeightTexture).toBeNull();
+            expect(material.coatColorTexture).not.toBe(textures[1]);
+            expect(material.geometryCoatNormalTexture).not.toBe(textures[2]);
+            expect(setEmissionCoat).toHaveBeenCalledTimes(1);
+            expect(setEmissionCoat).toHaveBeenCalledWith(0.5, new Color3(1, 1, 1), 1.5, textures[0], textures[1], textures[2]);
+            for (const texture of textures) {
+                expect(material.hasTexture(texture)).toBe(true);
+            }
+        });
+
+        it("keeps the glTF coat's textures over the emission when both tints go into the coat", async () => {
+            const { adapter, setEmissionCoat } = createTintedVolumeAdapter();
+            adapter.subsurfaceWeight = 1;
+            adapter.diffuseTransmissionTint = new Color3(0.3, 0.6, 0.9);
+            adapter.coatWeight = 0.5;
+            const textures = createCoatTextures(adapter);
+
+            await adapter.finalizeAsync(loader);
+
+            // The second tint sees the merged textures of the first, and must not replace the glTF coat's.
+            expect(setEmissionCoat).toHaveBeenCalledTimes(1);
+            expect(setEmissionCoat).toHaveBeenCalledWith(0.5, new Color3(1, 1, 1), 1.5, textures[0], textures[1], textures[2]);
+        });
+
+        it("keeps no textures over the emission for a glTF coat of weight 0, and disposes them", async () => {
+            const { material, adapter, setEmissionCoat } = createTintedVolumeAdapter();
+            adapter.coatWeight = 0;
+            const textures = createCoatTextures(adapter);
+
+            await adapter.finalizeAsync(loader);
+
+            // Without a weight the coat can't change the emission, so the merge leaves its textures unused.
+            expect(setEmissionCoat).toHaveBeenCalledWith(0, new Color3(1, 1, 1), 1.5, null, null, null);
+            for (const texture of textures) {
+                expect(material.hasTexture(texture)).toBe(false);
+                expect(isDisposed(texture)).toBe(true);
+            }
         });
 
         it("leaves the emission under the coat when no tint goes into it", async () => {

@@ -622,6 +622,34 @@ function GetLightSamplerCount(defines: any, lightIndex: number, isWebGPU: boolea
     return samplerCount;
 }
 
+/**
+ * @internal
+ * Counts the fragment texture units an effect uses once PrepareDefinesForLights has prepared its defines, as that function
+ * counts them: the units of the material, the environment and the renderer, and those the lights and shadows it kept take.
+ * @param scene the scene the effect renders
+ * @param material the material of the effect
+ * @param defines the defines of the effect, with its lights prepared
+ * @returns the number of fragment texture units
+ */
+export function _GetFragmentSamplerUnitsUsed(scene: Scene, material: Material, defines: any): number {
+    const isWebGPU = scene.getEngine().isWebGPU;
+    let samplerCount = GetSharedSamplerCount(scene, material, defines);
+    if (defines["AREALIGHTUSED"]) {
+        samplerCount += 2;
+    }
+    if (defines["SPECULARTERM"] && defines["SPECULAR"]) {
+        samplerCount++;
+    }
+    for (let lightIndex = 0; lightIndex < (defines["LIGHTCOUNT"] ?? 0); lightIndex++) {
+        samplerCount += GetLightSamplerCount(defines, lightIndex, isWebGPU);
+        // As BudgetShadowSamplers counts them
+        if (defines["SHADOW" + lightIndex]) {
+            samplerCount += defines["SHADOWPCSS" + lightIndex] ? 2 : 1;
+        }
+    }
+    return samplerCount;
+}
+
 function BudgetShadowSamplers(engine: AbstractEngine, defines: any, lightCount: number, samplerUnitsAvailable: number): boolean {
     let hasShadows = false;
     let shadowsDropped = false;
