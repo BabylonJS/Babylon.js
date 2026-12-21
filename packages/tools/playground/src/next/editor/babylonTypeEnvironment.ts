@@ -85,7 +85,7 @@ export class BabylonTypeEnvironment {
             this._clearEsm();
             this._esmDocumentGeneration = documentGeneration;
         }
-        if (this._esmDocument === document || !resolver?.readDeclarationReferencesAsync) {
+        if (this._esmDocument === document || !resolver?.readDeclarationReferencesAsync || !resolver.resolveTypingPinsAsync) {
             return;
         }
         this._esmDocument = document;
@@ -93,7 +93,8 @@ export class BabylonTypeEnvironment {
         const controller = new AbortController();
         this._esmController = controller;
         const readReferencesAsync = resolver.readDeclarationReferencesAsync.bind(resolver);
-        this._esmTimer = setTimeout(() => void this._loadEsmAsync(resolver, document, controller.signal, readReferencesAsync), 200);
+        const resolvePinsAsync = resolver.resolveTypingPinsAsync.bind(resolver);
+        this._esmTimer = setTimeout(() => void this._loadEsmAsync(resolvePinsAsync, document, controller.signal, readReferencesAsync), 200);
     }
 
     private _updateBabylon(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>, imports: Readonly<Record<string, string>>, documentGeneration: number): void {
@@ -154,23 +155,25 @@ export class BabylonTypeEnvironment {
     }
 
     private async _loadEsmAsync(
-        resolver: IResolverService,
+        resolvePinsAsync: NonNullable<IResolverService["resolveTypingPinsAsync"]>,
         document: DeepReadonly<IPlaygroundDocument>,
         signal: AbortSignal,
         readReferencesAsync: NonNullable<IResolverService["readDeclarationReferencesAsync"]>
     ): Promise<void> {
-        // Incomplete edits or unresolved imports belong to the editor/Run diagnostics, not a typing toast.
-        let snapshot: Awaited<ReturnType<IResolverService["createSnapshotAsync"]>>;
+        let resolution: Awaited<ReturnType<typeof resolvePinsAsync>>;
         try {
-            snapshot = await resolver.createSnapshotAsync(document, signal);
-        } catch {
+            resolution = await resolvePinsAsync(document, signal);
+        } catch (error) {
+            if (!signal.aborted) {
+                Logger.Warn(`Playground IntelliSense could not resolve package pins: ${error instanceof Error ? error.message : String(error)}`);
+            }
             return;
         }
         if (signal.aborted) {
             return;
         }
 
-        const pins = EsmPackageTypings.Select(snapshot.resolution);
+        const pins = EsmPackageTypings.Select(resolution);
         const key = JSON.stringify(pins);
         if (this._esmPending?.key === key) {
             return;

@@ -9,10 +9,11 @@ interface ICompileResponse extends Partial<ICompileResult> {
     error?: { message: string; file?: string; line?: number; column?: number };
 }
 
-type CompilerRequest = { kind: "compile"; files: Readonly<Record<string, string>> } | { kind: "declaration"; source: string };
+type CompilerRequest = { kind: "compile" | "imports"; files: Readonly<Record<string, string>> } | { kind: "declaration"; source: string };
 
 export interface IModuleCompiler {
     compileAsync(files: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<ICompileResult>;
+    readSourceImportsAsync?(files: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<readonly string[]>;
     readDeclarationReferencesAsync?(source: string, signal?: AbortSignal): Promise<readonly string[]>;
     dispose(): void;
 }
@@ -88,6 +89,14 @@ export function CreateWorkerCompiler(): IModuleCompiler {
         });
     };
 
+    const readReferencesAsync = async (input: CompilerRequest, signal?: AbortSignal) => {
+        const { references } = await requestAsync(input, signal);
+        if (!references) {
+            throw new Error("Resolver compiler worker did not return references.");
+        }
+        return references;
+    };
+
     return {
         compileAsync: async (files, signal) => {
             const { modules, sourceMaps } = await requestAsync({ kind: "compile", files }, signal);
@@ -96,13 +105,8 @@ export function CreateWorkerCompiler(): IModuleCompiler {
             }
             return { modules, sourceMaps };
         },
-        readDeclarationReferencesAsync: async (source, signal) => {
-            const { references } = await requestAsync({ kind: "declaration", source }, signal);
-            if (!references) {
-                throw new Error("Resolver compiler worker did not return declaration references.");
-            }
-            return references;
-        },
+        readSourceImportsAsync: async (files, signal) => await readReferencesAsync({ kind: "imports", files }, signal),
+        readDeclarationReferencesAsync: async (source, signal) => await readReferencesAsync({ kind: "declaration", source }, signal),
         dispose: () => {
             stop(new Error("Resolver compiler was disposed."));
         },

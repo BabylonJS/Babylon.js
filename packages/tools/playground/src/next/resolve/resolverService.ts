@@ -2,9 +2,17 @@ import { type IDisposable } from "core/index";
 import { init, parse } from "es-module-lexer";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 
-import { ResolverServiceIdentity, type DeepReadonly, type IExecutionSnapshot, type IPlaygroundDocument, type IResolverService, type IRunError } from "../contracts";
+import {
+    ResolverServiceIdentity,
+    type DeepReadonly,
+    type IExecutionSnapshot,
+    type IPlaygroundDocument,
+    type IResolutionSnapshot,
+    type IResolverService,
+    type IRunError,
+} from "../contracts";
 import { CreateClassicSnapshot } from "../runtime/adapters/classic/classicSnapshot";
-import { ResolveDependenciesAsync, type IResolutionOptions, type PackageVersionResolver } from "./resolutionPolicy";
+import { ResolveDependenciesAsync, ResolveTypingPinsAsync, type IResolutionOptions, type PackageVersionResolver } from "./resolutionPolicy";
 import { CreateWorkerCompiler, type IModuleCompiler } from "./workerCompiler";
 
 const HistoricalAssetBaseUrl = "https://playground.babylonjs.com/";
@@ -95,6 +103,20 @@ export class ResolverService implements IResolverService, IDisposable {
 
     public dispose(): void {
         this._compiler.dispose();
+    }
+
+    /**
+     * Resolves editor pins from authored imports, including imports erased during compilation.
+     * @param document The generic ESM document.
+     * @param signal Cancels the pending resolution.
+     * @returns The package pins the editor can use.
+     */
+    public async resolveTypingPinsAsync(document: DeepReadonly<IPlaygroundDocument>, signal?: AbortSignal): Promise<IResolutionSnapshot> {
+        if (!this._compiler.readSourceImportsAsync) {
+            throw new Error("The Playground compiler does not support authored imports.");
+        }
+        const imports = await this._compiler.readSourceImportsAsync(document.files, signal);
+        return await ResolveTypingPinsAsync(document, imports, this._getDocumentVersionResolver(document.imports), signal);
     }
 
     /**

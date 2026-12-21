@@ -2,40 +2,38 @@ import { Logger } from "core/Misc/logger";
 
 import { type IResolutionSnapshot } from "../contracts/document";
 import { type IResolverService } from "../contracts/services";
-import { CreateThirdPartyCdnUrl, IsReplayablePackagePin, PackageNameFromSpecifier } from "../resolve/resolutionPolicy";
+import { CreateThirdPartyCdnUrl, IsBarePackageSpecifier, IsReplayablePackagePin, PackageNameFromSpecifier } from "../resolve/resolutionPolicy";
 
 const DeclarationExtension = /\.d\.(?:ts|mts|cts)$/;
-const PackageSpecifier = /^(?:@[\w.-]+\/)?[\w.-]+(?:\/[\w.-]+)*$/;
 const MaxConcurrentReads = 4;
 const MaxPackageFiles = 128;
 const MaxPackageBytes = 2 * 1024 * 1024;
+const MaxCachedPackages = 8;
 const FetchTimeoutMs = 10_000;
 
 function AsRecord(value: unknown): Record<string, unknown> | undefined {
     return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-function GetExportTarget(value: unknown, typesOnly: boolean): string | undefined {
+function GetExportTarget(value: unknown): { runtime?: string; types?: string } {
     if (typeof value === "string") {
-        return typesOnly ? undefined : value;
+        return { runtime: value };
     }
     const conditions = AsRecord(value);
     if (!conditions) {
-        return undefined;
+        return {};
     }
-    if (typesOnly) {
-        const target = GetExportTarget(conditions.types, false);
-        if (target !== undefined) {
-            return target;
-        }
-    }
+    const shared = GetExportTarget(conditions.types);
+    const sharedTypes = shared.types ?? shared.runtime;
+    let typesOnly: string | undefined;
     for (const condition of ["browser", "import", "default"]) {
-        const target = GetExportTarget(conditions[condition], typesOnly);
-        if (target !== undefined) {
-            return target;
+        const branch = GetExportTarget(conditions[condition]);
+        if (branch.runtime !== undefined) {
+            return { runtime: branch.runtime, types: branch.types ?? sharedTypes };
         }
+        typesOnly ??= branch.types;
     }
-    return undefined;
+    return { types: sharedTypes ?? typesOnly };
 }
 
 function GetEntry(metadata: Record<string, unknown>, subpath: string): string | undefined {
@@ -56,7 +54,8 @@ function GetEntry(metadata: Record<string, unknown>, subpath: string): string | 
         }
     }
     const expand = (path: string | undefined) => (wildcard === undefined ? path : path?.replaceAll("*", wildcard));
-    const types = expand(GetExportTarget(target, true));
+    const selected = GetExportTarget(target);
+    const types = expand(selected.types);
     if (types !== undefined) {
         return types;
     }
@@ -68,7 +67,7 @@ function GetEntry(metadata: Record<string, unknown>, subpath: string): string | 
             return metadata.typings;
         }
     }
-    const runtime = expand(GetExportTarget(target, false));
+    const runtime = expand(selected.runtime);
     return runtime && (DeclarationExtension.test(runtime) ? runtime : GetDeclarationSibling(runtime));
 }
 
@@ -91,13 +90,17 @@ function GetDeclarationSibling(path: string): string | undefined {
 }
 
 function GetReferencePaths(reference: string): string[] {
+    // Monaco does not have the JSON sources or a JSON module configuration for these declarations.
+    if (reference.endsWith(".json")) {
+        return [];
+    }
     const declaration = DeclarationExtension.test(reference) ? reference : GetDeclarationSibling(reference);
     return declaration ? [declaration] : [`${reference}.d.ts`, `${reference.replace(/\/$/, "")}/index.d.ts`];
 }
 
 type DeclarationFile = { readonly uri: string; readonly content: string };
 type LoadedFile = { readonly content: string; readonly bytes: number; readonly metadata?: Record<string, unknown> };
-type DeclarationJob = { readonly urls: URL[]; readonly subpaths: string[] };
+type DeclarationJob = { readonly urls: URL[]; readonly subpaths: string[]; required: boolean; loaded: boolean };
 type ReadDeclarationReferences = NonNullable<IResolverService["readDeclarationReferencesAsync"]>;
 
 async function CancelBodyAsync(body: Pick<ReadableStream, "cancel"> | null): Promise<void> {
@@ -120,7 +123,7 @@ class PinnedPackageTypings {
      * @param subpaths The imported paths relative to this package name.
      * @param readReferencesAsync Reads local declaration references in the compiler worker.
      * @param callerSignal Cancels the graph when the editor no longer needs it.
-     * @returns The entry declarations and their shared graph, or no typings if the budget was exhausted.
+     * @returns The entry declarations and their shared graph, or no typings if the graph is incomplete or over budget.
      */
     public async loadAsync(subpaths: readonly string[], readReferencesAsync: ReadDeclarationReferences, callerSignal: AbortSignal) {
         const controller = new AbortController();
@@ -157,12 +160,14 @@ class PinnedPackageTypings {
         const libraries = new Map<string, DeclarationFile>();
         const queued = new Map<string, DeclarationJob>();
         const jobs: DeclarationJob[] = [];
+        let incomplete = false;
         const enqueue = (candidates: string[], from: URL, subpath?: string) => {
             const urls = candidates.flatMap((candidate) => {
                 const url = ResolveDeclarationPath(candidate, from, this._base);
                 return url && DeclarationExtension.test(url.pathname) ? [url] : [];
             });
             if (!urls.length) {
+                incomplete ||= subpath === undefined;
                 return;
             }
             const key = urls.map((url) => url.href).join("\n");
@@ -172,24 +177,27 @@ class PinnedPackageTypings {
                 if (queued.size >= MaxPackageFiles) {
                     throw new PackageBudgetExceeded();
                 }
-                job = { urls, subpaths: [] };
+                job = { urls, subpaths: [], required: false, loaded: false };
                 queued.set(key, job);
                 jobs.push(job);
             }
             if (subpath !== undefined) {
                 job.subpaths.push(subpath);
+            } else {
+                job.required = true;
             }
         };
 
-        const visitAsync = async ({ urls, subpaths }: DeclarationJob) => {
-            for (const url of urls) {
+        const visitAsync = async (job: DeclarationJob) => {
+            for (const url of job.urls) {
                 // Prefer a declaration sibling before probing a directory index.
                 // eslint-disable-next-line no-await-in-loop
                 const file = await readAsync(url);
                 signal.throwIfAborted();
                 if (file) {
+                    job.loaded = true;
                     const uri = `file:///playground-next/packages${url.pathname}`;
-                    for (const subpath of subpaths) {
+                    for (const subpath of job.subpaths) {
                         paths.set(subpath, uri);
                     }
                     if (!libraries.has(uri)) {
@@ -230,7 +238,10 @@ class PinnedPackageTypings {
                     throw error;
                 }
             }
-            return { paths, libraries };
+            if (!incomplete && jobs.every(({ required, loaded }) => !required || loaded)) {
+                return { paths, libraries };
+            }
+            return undefined;
         } catch (error) {
             if (error instanceof PackageBudgetExceeded) {
                 return undefined;
@@ -311,7 +322,7 @@ export class EsmPackageTypings {
     public static Select(resolution: Readonly<IResolutionSnapshot>) {
         return Object.entries(resolution.dependencies)
             .flatMap(([specifier, dependency]) =>
-                PackageSpecifier.test(specifier) && IsReplayablePackagePin(specifier, dependency) ? [{ specifier, version: dependency.version }] : []
+                IsBarePackageSpecifier(specifier) && IsReplayablePackagePin(specifier, dependency) ? [{ specifier, version: dependency.version }] : []
             )
             .sort((left, right) => left.specifier.localeCompare(right.specifier));
     }
@@ -359,10 +370,14 @@ export class EsmPackageTypings {
         let retry = false;
         signal.throwIfAborted();
         for (const [base, subpaths] of packages) {
-            let typings = this._packages.get(base);
-            if (!typings) {
-                typings = new PinnedPackageTypings(new URL(base));
-                this._packages.set(base, typings);
+            const typings = this._packages.get(base) ?? new PinnedPackageTypings(new URL(base));
+            this._packages.delete(base);
+            this._packages.set(base, typings);
+            if (this._packages.size > MaxCachedPackages) {
+                const oldest = this._packages.keys().next();
+                if (!oldest.done) {
+                    this._packages.delete(oldest.value);
+                }
             }
             let result: Awaited<ReturnType<PinnedPackageTypings["loadAsync"]>>;
             try {

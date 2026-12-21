@@ -114,6 +114,41 @@ test.describe("Playground next editor", () => {
         expect(requests).toHaveLength(pinnedRequests.length);
     });
 
+    test("types authored type-only imports and re-exports while another file cannot compile", async ({ page }) => {
+        const name = "editor-types";
+        const base = `https://esm.sh/${name}@1.0.0`;
+        const document = CreateDefaultDocument("esm-module");
+        const entry = "index.ts";
+        const files = { [entry]: "export {};\n", "broken.ts": 'import "./missing";\nimport "node:fs";\nconst invalid = ;' };
+        await page.route("https://snippet.babylonjs.com/AUTHOREDTYPES/0", (route) =>
+            route.fulfill({ json: BuildPlaygroundDocumentEnvelope({ ...document, language: "TS", entry, files }) })
+        );
+        await page.route(`https://registry.npmjs.org/${name}/latest`, (route) => route.fulfill({ json: { version: "1.0.0" } }));
+        await page.route(`${base}/package.json`, (route) =>
+            route.fulfill({ json: { types: "./index.d.ts", exports: { "./settings": { types: "./settings.d.ts" }, "./feature": { types: "./feature.d.ts" } } } })
+        );
+        await page.route(`${base}/index.d.ts`, (route) => route.fulfill({ body: "export interface Options { label: string; }" }));
+        await page.route(`${base}/settings.d.ts`, (route) => route.fulfill({ body: "export interface Settings { count: number; }" }));
+        await page.route(`${base}/feature.d.ts`, (route) => route.fulfill({ body: "export interface Feature { enabled: boolean; }" }));
+        const url = new URL(nextUrl!);
+        url.hash = "AUTHOREDTYPES";
+        await page.goto(url.href);
+        const editor = page.getByTestId("playground-next-monaco");
+        const input = editor.getByRole("textbox");
+        await expect(editor.locator(".view-lines")).toContainText("export {};");
+        await input.press("Control+End");
+        const declarations = Promise.all(["index", "settings", "feature"].map((file) => page.waitForResponse(`${base}/${file}.d.ts`)));
+        await page.keyboard.insertText(
+            `import type { Options } from "${name}";\nimport { Settings } from "${name}/settings";\nexport type { Feature } from "${name}/feature";\nconst settings: Settings = { count: 1 };\nconst options: Options = { label: settings.count };`
+        );
+        await declarations;
+        const errors = editor.locator(".squiggly-error");
+        await expect(errors).toHaveCount(1, { timeout: 15_000 });
+        await input.press("Shift+Home");
+        await page.keyboard.insertText("const options: Options = { label: String(settings.count) };");
+        await expect(errors).toHaveCount(0, { timeout: 15_000 });
+    });
+
     test("retries a transient declaration failure on the next edit to unchanged pins", async ({ page }) => {
         const packageName = "nanoid";
         const base = `https://esm.sh/${packageName}@5.1.5`;

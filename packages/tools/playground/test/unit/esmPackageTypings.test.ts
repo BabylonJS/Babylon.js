@@ -210,3 +210,67 @@ test("probes declaration siblings for nanoid/non-secure and JS, MJS, and CJS roo
         vi.unstubAllGlobals();
     }
 });
+
+test("chooses the browser export's declarations without probing the inactive import branch", async () => {
+    const fetchMock = vi.fn(async (url: URL) =>
+        url.href === `${Base}/package.json`
+            ? Response.json({ exports: { ".": { browser: "./b.js", import: { types: "./i.d.ts", default: "./i.js" } } } })
+            : new Response(url.href === `${Base}/b.d.ts` ? "export declare const browser: true;" : "export declare const other: true;")
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+        const result = await new EsmPackageTypings().loadAsync([Pin], ReadReferencesAsync, new AbortController().signal);
+        expect(result.paths[Package]).toEqual([expect.stringMatching(/\/b\.d\.ts$/)]);
+        expect(result.libraries).toEqual([expect.objectContaining({ content: "export declare const browser: true;" })]);
+        expect(fetchMock.mock.calls.map(([url]) => url.href).sort()).toEqual([`${Base}/package.json`, `${Base}/b.d.ts`].sort());
+    } finally {
+        vi.unstubAllGlobals();
+    }
+});
+
+test.each(["leaf.d.ts", "data.json"])("does not install a partial barrel when %s cannot be loaded", async (leaf) => {
+    const responses = new Map([
+        [`${Base}/package.json`, () => Response.json({ types: "./index.d.ts" })],
+        [`${Base}/index.d.ts`, () => new Response(`export * from "./${leaf}";`)],
+    ]);
+    const fetchMock = vi.fn(async (url: URL) => responses.get(url.href)?.() ?? new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+        const loader = new EsmPackageTypings();
+        const loadAsync = () => loader.loadAsync([Pin], ReadReferencesAsync, new AbortController().signal);
+        const first = await loadAsync();
+        expect(first.paths).toEqual({});
+        expect(first.libraries).toEqual([expect.objectContaining({ content: `declare module "${Package}";` })]);
+        expect(first.retry).toBe(false);
+        expect(await loadAsync()).toEqual(first);
+        const expected = [...responses.keys(), ...(leaf.endsWith(".json") ? [] : [`${Base}/${leaf}`])];
+        expect(fetchMock.mock.calls.map(([url]) => url.href).sort()).toEqual(expected.sort());
+    } finally {
+        vi.unstubAllGlobals();
+    }
+});
+
+test("evicts least recently used versions while retaining recently reused versions", async () => {
+    const fetchMock = vi.fn(async (url: URL) =>
+        url.pathname.endsWith("/package.json") ? Response.json({ types: "./index.d.ts" }) : new Response("export declare const value: string;")
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+        const loader = new EsmPackageTypings();
+        const { signal } = new AbortController();
+        const loadAsync = (major: number) => loader.loadAsync([{ specifier: Package, version: `${major}.0.0` }], ReadReferencesAsync, signal);
+        for (let major = 1; major <= 8; major++) {
+            await loadAsync(major);
+        }
+        const first = await loadAsync(1);
+        expect(fetchMock).toHaveBeenCalledTimes(16);
+        await loadAsync(9);
+        expect(await loadAsync(1)).toEqual(first);
+        expect(fetchMock).toHaveBeenCalledTimes(18);
+        await loadAsync(2);
+        expect(fetchMock.mock.calls.slice(-2).map(([url]) => url.href)).toEqual([`${Cdn}${Package}@2.0.0/package.json`, `${Cdn}${Package}@2.0.0/index.d.ts`]);
+        expect(fetchMock).toHaveBeenCalledTimes(20);
+    } finally {
+        vi.unstubAllGlobals();
+    }
+});

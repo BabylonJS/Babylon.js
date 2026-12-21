@@ -3,7 +3,7 @@ import * as ts from "typescript";
 import { IsRelativeImport, ResolveLocalSpecifier } from "./localModules";
 
 interface ICompileRequest {
-    kind: "compile";
+    kind: "compile" | "imports";
     id: number;
     files: Record<string, string>;
 }
@@ -75,6 +75,18 @@ self.onmessage = (event: MessageEvent<ICompileRequest | IDeclarationRequest>) =>
         return;
     }
     const { id, files } = event.data;
+    if (event.data.kind === "imports") {
+        const references = new Set<string>();
+        for (const [file, source] of Object.entries(files)) {
+            if (/\.(?:[jt]sx?|[mc][jt]s)$/.test(file)) {
+                for (const { fileName } of ts.preProcessFile(source, true).importedFiles) {
+                    references.add(fileName);
+                }
+            }
+        }
+        self.postMessage({ id, references: [...references] });
+        return;
+    }
     const modules = new Map<string, string>();
     const sourceMaps = new Map<string, string>();
     const hasModule = (path: string) => Object.prototype.hasOwnProperty.call(files, path) && !IsDeclaration(path);

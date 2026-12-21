@@ -51,6 +51,33 @@ describe("Playground resolver", () => {
         expect(resolveVersion).toHaveBeenCalledTimes(2);
     });
 
+    it("resolves authored typing imports independently and shares the runtime version lookup", async () => {
+        const resolveVersion = vi.fn(async (name: string) => {
+            if (name === "broken") {
+                throw new Error("Missing package");
+            }
+            return "1.2.3";
+        });
+        const compileAsync = vi.fn(async () => ({ modules: { "index.ts": 'import "shared";' }, sourceMaps: {} }));
+        const readSourceImportsAsync = vi.fn(async () => ["broken", "shared", "saved/types", "node:fs", "fs/promises", "./missing", "override"]);
+        const service = new ResolverService({ compileAsync, readSourceImportsAsync, dispose: () => {} }, resolveVersion);
+        const input = document({
+            runtime: "esm-module",
+            imports: { override: "https://example.com/override.js" },
+            resolution: {
+                policyVersion: 3,
+                dependencies: { saved: { specifier: "saved", url: "https://esm.sh/saved@2.0.0", version: "2.0.0", immutable: true } },
+            },
+        });
+        const { dependencies } = await service.resolveTypingPinsAsync(input);
+        expect(compileAsync).not.toHaveBeenCalled();
+        expect(Object.keys(dependencies)).toEqual(["shared", "saved/types"]);
+        expect(dependencies["saved/types"]).toMatchObject({ version: "2.0.0", url: "https://esm.sh/saved@2.0.0/types" });
+        const snapshot = await service.createSnapshotAsync(input);
+        expect(snapshot.resolution.dependencies.shared).toEqual(dependencies.shared);
+        expect(resolveVersion.mock.calls.map(([name]) => name)).toEqual(["broken", "shared"]);
+    });
+
     it("pins Babylon packages to one exact framework version", async () => {
         const source = [
             'import { Scene } from "@babylonjs/core";',
