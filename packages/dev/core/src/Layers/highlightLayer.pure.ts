@@ -67,6 +67,7 @@ class GlowBlurPostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinGlowBlurPostProcess(name, engine, direction, kernel, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this.onApplyObservable.add(() => {
             this._effectWrapper.textureWidth = this.width;

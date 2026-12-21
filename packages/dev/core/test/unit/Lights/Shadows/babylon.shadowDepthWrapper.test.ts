@@ -511,24 +511,31 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         const material = createScaledShaderMaterial(scene, "1.0", false);
         const mesh = CreateSphere("sphere", { diameter: 1, segments: 4 }, scene);
         const own = material._getDrawWrapper();
+        // the material compiled the effect on its own draw wrapper first
+        await vi.waitFor(() => expect(material.isReady(mesh)).toBe(true));
+        const effect = own.effect!;
         const lent = [new DrawWrapper(engine), new DrawWrapper(engine)];
         for (const drawWrapper of lent) {
             material._setDrawWrapper(drawWrapper);
             await vi.waitFor(() => expect(material.isReady(mesh)).toBe(true));
         }
+        expect(lent.map((drawWrapper) => drawWrapper.effect)).toEqual([effect, effect]);
+        expect(effect._refCount).toBe(3);
+
+        // disposed while the second renderer lends it its draw wrapper (from an observer of the effect it creates, say): the material
+        // releases the reference of its own draw wrapper, not the one of the renderer
+        material.dispose();
         material._setDrawWrapper(own);
-        const effect = lent[0].effect!;
-        expect(lent[1].effect).toBe(effect);
+        expect([lent[1].effect, effect._refCount]).toEqual([effect, 2]);
 
         lent[0].dispose(true);
         // the second renderer still draws with it
         expect([effect.isDisposed, effect._refCount]).toEqual([false, 1]);
         lent[1].dispose(true);
         expect(effect.isDisposed).toBe(true);
-        material.dispose();
     });
 
-    it("forgets the variants a ShaderMaterial holds when the engine releases its effect cache, while it is not made ready again", async () => {
+    it("holds one reference to each variant of a ShaderMaterial it switches between, which the engine can still release with its effect cache", async () => {
         const material = createScaledShaderMaterial(scene, "1.0", false);
         const plain: Mesh = CreateSphere("plain", { diameter: 1, segments: 4 }, scene);
         const colored: Mesh = CreateSphere("colored", { diameter: 1, segments: 4 }, scene);
@@ -542,21 +549,20 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         // switched back: the reference the cache added is given back
         expect(await variantOf(plain)).toBe(variants[0]);
         expect(variants.map((effect) => effect._refCount)).toEqual([1, 1]);
-        const internals = material as unknown as { _heldEffects: Set<Effect>; _onReleaseEffects: { observer: unknown } };
-        const held = internals._heldEffects;
-        expect(held.size).toBe(2);
+        // the draw wrapper of the material holds one reference to each variant, the most recently used last
+        const drawWrapper = material._getDrawWrapper();
+        expect(drawWrapper._heldEffects).toEqual([variants[1], variants[0]]);
 
         // the NullEngine releases nothing: flush the cache as ThinEngine.releaseEffects does, the effects disposing themselves
         (engine as unknown as { _compiledEffects: object })._compiledEffects = {};
         engine.onReleaseEffectsObservable.notifyObservers(engine);
         expect(variants.map((effect) => effect.isDisposed)).toEqual([true, true]);
-        // the material is not made ready again (paused, hidden): it keeps none of them, and no longer watches the engine
-        expect(held.size).toBe(0);
-        expect(internals._onReleaseEffects.observer).toBe(null);
         const disposals = variants.map((effect) => vi.spyOn(effect, "dispose"));
         material.dispose();
-        // Material.dispose releases the current effect, as on master; the material releases nothing else
-        expect(disposals.map((spy) => spy.mock.calls.length)).toEqual([1, 0]);
+        // the material does not release again the effects the engine released
+        expect(disposals.map((spy) => spy.mock.calls.length)).toEqual([0, 0]);
+        expect(variants.map((effect) => effect._refCount)).toEqual([0, 0]);
+        expect(drawWrapper._heldEffects).toBe(null);
     });
 
     it("holds the variants a ShaderMaterial compiles again after the engine released its effect cache, released with the material", async () => {
@@ -576,8 +582,6 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         expect(compiled).not.toBe(flushed);
         await vi.waitFor(() => expect(material.isReady(colored)).toBe(true));
         expect(compiled._refCount).toBe(1);
-        // watching the engine again while it holds an effect
-        expect((material as unknown as { _onReleaseEffects: { observer: unknown } })._onReleaseEffects.observer).not.toBe(null);
         material.dispose();
         expect(compiled.isDisposed).toBe(true);
     });
@@ -1649,6 +1653,87 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
         scene.render();
         engine.endFrame();
     };
+
+    it("releases the depth effect a pass got from another pass once it builds its own and is disposed", async () => {
+        const material = new StandardMaterial("caster", scene);
+        const wrapper = new ShadowDepthWrapper(material, scene);
+        material.shadowDepthWrapper = wrapper;
+        const generator = createGenerator();
+        const renderPassId = generator.getShadowMap()!.renderPassId;
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        sphere.material = material;
+        generator.addShadowCaster(sphere);
+        const subMesh = sphere.subMeshes[0];
+        // the defines the shadow generator checks the wrapper with
+        let defines: string[] = [];
+        const isReadyForSubMesh = wrapper.isReadyForSubMesh.bind(wrapper);
+        vi.spyOn(wrapper, "isReadyForSubMesh").mockImplementation((...args) => {
+            defines = args[1];
+            return isReadyForSubMesh(...args);
+        });
+        await vi.waitFor(() => {
+            frame();
+            expect(wrapper.getEffect(subMesh, generator, renderPassId)?.effect?.isReady()).toBe(true);
+        });
+        const lent = wrapper.getEffect(subMesh, generator, renderPassId)!.effect!;
+        const references = lent._refCount;
+
+        // another pass of the generator, not made ready yet, draws with the depth effect of the first one
+        const otherPassId = engine.createRenderPassId("other pass");
+        expect(wrapper.getEffect(subMesh, generator, otherPassId)!.effect).toBe(lent);
+        expect(lent._refCount).toBe(references + 1);
+        // then builds its own: another normal bias changes the depth defines
+        generator.normalBias = 0.5;
+        await vi.waitFor(() => {
+            frame();
+            expect(isReadyForSubMesh(subMesh, defines, generator, false, otherPassId)).toBe(true);
+        });
+        const own = wrapper.getEffect(subMesh, generator, otherPassId)!.effect!;
+        expect(own).not.toBe(lent);
+
+        sphere.dispose();
+        generator.dispose();
+        material.dispose();
+        frame();
+        // both references of the other pass are released: the one it got on the effect of the first pass, and the one of its own
+        expect([lent.isDisposed, own.isDisposed]).toEqual([true, true]);
+    });
+
+    it("releases the depth effects of a standalone source changed again and again in a shadow map, but the last ones", async () => {
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        const cameraMaterial = new StandardMaterial("camera", scene);
+        sphere.material = cameraMaterial;
+        const sourceMaterial = createScaledShaderMaterial(scene, "1.0");
+        cameraMaterial.shadowDepthWrapper = new ShadowDepthWrapper(sourceMaterial, scene, { standalone: true });
+        const generator = createGenerator();
+        generator.addShadowCaster(sphere);
+        let drawn: Effect | null = null;
+        generator.onBeforeShadowMapRenderObservable.add((effect) => (drawn = effect));
+
+        const depthEffects: Effect[] = [];
+        for (const scale of ["1.0", "0.5", "0.25", "2.0", "3.0"]) {
+            sourceMaterial.shaderPath = { vertexSource: scaledVertexSource(scale), fragmentSource: plainFragmentSource };
+            sphere.resetDrawCache(generator.getShadowMap()!.renderPassId);
+            await vi.waitFor(() => {
+                frame();
+                expect(drawn?.vertexSourceCodeBeforeMigration).toContain(`position * ${scale}`);
+            });
+            depthEffects.push(drawn!);
+        }
+        expect(new Set(depthEffects).size).toBe(5);
+        // released at the end of the frame that follows
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        frame();
+        expect(depthEffects.map((effect) => effect.isDisposed)).toEqual([true, true, false, false, false]);
+
+        sphere.dispose();
+        generator.dispose();
+        cameraMaterial.dispose();
+        sourceMaterial.dispose();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        frame();
+        expect(depthEffects.every((effect) => effect.isDisposed)).toBe(true);
+    });
 
     it("releases the depth effects of each caster sharing a standalone source that keeps its effect itself when the caster is disposed", async () => {
         // the draw contexts alive (WebGPU: each one holds uniform buffer slots), the NullEngine creating none

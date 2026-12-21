@@ -32,6 +32,7 @@ import { Constants } from "../../../../Engines/constants";
 import { Color3 } from "../../../../Maths/math.color.pure";
 import { Logger } from "core/Misc/logger";
 import {
+    AddMissingUniformsAndSamplersOfLightKind,
     BindLight,
     BindLights,
     EffectHasDefine,
@@ -837,14 +838,13 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             nodeMaterial.imageProcessingConfiguration.prepareDefines(defines);
         }
 
-        if (!defines._areLightsDirty) {
+        if (!defines._areLightsDirty && !defines._areTexturesDirty && !defines._areImageProcessingDirty) {
             return;
         }
 
         if (!this.light) {
-            // Lights. With a light cap of 0, the block emits no code for the automatic lights and binds none (BindLights), so it
-            // prepares no light slot for them either, whereas PrepareDefinesForLights would prepare one for every light.
-            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights, nodeMaterial.maxSimultaneousLights <= 0);
+            // With a light cap of 0, the block emits no code for the automatic lights and binds none (BindLights).
+            PrepareDefinesForLights(scene, mesh, defines, true, nodeMaterial.maxSimultaneousLights, nodeMaterial.maxSimultaneousLights <= 0, nodeMaterial);
             defines._needNormals = true;
 
             // Multiview
@@ -892,6 +892,18 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
                 state.shaderLanguage === ShaderLanguage.WGSL,
                 !!defines["SHADOWCSMUBO" + lightIndex]
             );
+            if (onlyUpdateBuffersList) {
+                AddMissingUniformsAndSamplersOfLightKind(
+                    lightIndex,
+                    state.uniforms,
+                    state.samplers,
+                    defines["PROJECTEDLIGHTTEXTURE" + lightIndex],
+                    defines["IESLIGHTTEXTURE" + lightIndex],
+                    defines["CLUSTLIGHT" + lightIndex],
+                    defines["RECTAREALIGHTEMISSIONTEXTURE" + lightIndex],
+                    state.shaderLanguage === ShaderLanguage.WGSL
+                );
+            }
         }
     }
 
@@ -1079,10 +1091,12 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             state.compilationString += `${state._declareLocalVar("worldPos", NodeMaterialBlockConnectionPointTypes.Vector4)} = ${worldPos.associatedVariableName};\n`;
             if (this.view.isConnected) {
                 state.compilationString += `${state._declareLocalVar("view", NodeMaterialBlockConnectionPointTypes.Matrix)} = ${this.view.associatedVariableName};\n`;
-                state._emitVaryingFromString("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float);
-                state.compilationString +=
-                    (state.shaderLanguage === ShaderLanguage.WGSL ? "vertexOutputs." : "") +
-                    `vViewDepth = ${scene.useRightHandedSystem ? "-" : ""}(${this.view.associatedVariableName} * ${worldPos.associatedVariableName}).z;\n`;
+                // A LightBlock can have declared it first, only for clustered lights, and then writes it
+                if (state._emitVaryingFromString("vViewDepth", NodeMaterialBlockConnectionPointTypes.Float)) {
+                    state.compilationString +=
+                        (state.shaderLanguage === ShaderLanguage.WGSL ? "vertexOutputs." : "") +
+                        `vViewDepth = ${scene.useRightHandedSystem ? "-" : ""}(${this.view.associatedVariableName} * ${worldPos.associatedVariableName}).z;\n`;
+                }
             }
             state.compilationString += state._emitCodeFromInclude("shadowsVertex", comments, {
                 repeatKey: "maxSimultaneousLights",
@@ -1319,6 +1333,12 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
         state._emitFunctionFromInclude("shadowsFragmentFunctions", comments);
 
         state._emitFunctionFromInclude("pbrDirectLightingSetupFunctions", comments);
+        // The LTC textures of area lights, which pbrDirectLightingSetupFunctions declares and AreaLight.transferTexturesToEffect binds
+        for (const sampler of ["areaLightsLTC1Sampler", "areaLightsLTC2Sampler"]) {
+            if (state.samplers.indexOf(sampler) === -1) {
+                state.samplers.push(sampler);
+            }
+        }
 
         state._emitFunctionFromInclude("pbrDirectLightingFalloffFunctions", comments);
         state._emitFunctionFromInclude("pbrBRDFFunctions", comments, {

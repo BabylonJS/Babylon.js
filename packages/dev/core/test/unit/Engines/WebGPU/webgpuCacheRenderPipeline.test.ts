@@ -276,6 +276,23 @@ describe("WebGPUCacheRenderPipeline", () => {
         });
     });
 
+    describe("ReleaseEffect", () => {
+        it("forgets the pipelines of a released effect and keeps the others", () => {
+            const effect2 = createMockEffect(2);
+            cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+            cache.getRenderPipeline(Constants.MATERIAL_WireFrameFillMode, effect, 1, 0);
+            cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect2, 1, 0);
+            expect(WebGPUCacheRenderPipelineTree.GetNodeCounts().pipelineCount).toBe(3);
+
+            WebGPUCacheRenderPipelineTree.ReleaseEffect(effect.uniqueId);
+
+            expect(WebGPUCacheRenderPipelineTree.GetNodeCounts().pipelineCount).toBe(1);
+            expect(WebGPUCacheRenderPipelineTree.GetPipelines().every((path) => !path.includes(effect.uniqueId))).toBe(true);
+            cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect2, 1, 0);
+            expect(device.createRenderPipeline).toHaveBeenCalledTimes(3);
+        });
+    });
+
     describe("preWarmPipeline", () => {
         it("should return null when pipeline is already cached", () => {
             // First, create the pipeline synchronously

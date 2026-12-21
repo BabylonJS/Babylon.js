@@ -2130,19 +2130,17 @@ export class GLTFLoader implements IGLTFLoader {
                 if (accessor.componentType === AccessorComponentType.FLOAT && !accessor.normalized && (!bufferView.byteStride || bufferView.byteStride === byteStride)) {
                     return GLTFLoader._GetTypedArray(context, accessor.componentType, data, accessor.byteOffset, length);
                 } else {
+                    const offset = accessor.byteOffset || 0;
+                    const stride = bufferView.byteStride || byteStride;
+                    const availableBytes = Math.min(bufferView.byteLength, data.byteLength) - offset;
+                    const availableCount = Math.max(0, 1 + Math.floor((availableBytes - byteStride) / stride));
+                    if (accessor.count > availableCount) {
+                        throw new Error(`${context}: Accessor element count is ${accessor.count}, but only ${availableCount} fit in the buffer view.`);
+                    }
                     const typedArray = new constructor(length);
-                    VertexBufferForEach(
-                        data,
-                        accessor.byteOffset || 0,
-                        bufferView.byteStride || byteStride,
-                        numComponents,
-                        accessor.componentType,
-                        typedArray.length,
-                        accessor.normalized || false,
-                        (value, index) => {
-                            typedArray[index] = value;
-                        }
-                    );
+                    VertexBufferForEach(data, offset, stride, numComponents, accessor.componentType, typedArray.length, accessor.normalized || false, (value, index) => {
+                        typedArray[index] = value;
+                    });
                     return typedArray;
                 }
             });

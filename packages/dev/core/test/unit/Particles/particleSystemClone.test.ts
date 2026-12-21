@@ -1,9 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
-import { Vector3 } from "core/Maths/math.vector";
+import { Vector2, Vector3 } from "core/Maths/math.vector";
 import { ParticleSystem } from "core/Particles/particleSystem";
+import { SubEmitter } from "core/Particles/subEmitter";
 import { Texture } from "core/Materials/Textures/texture";
 import { Scene } from "core/scene";
+
+// A sub emitter creates the mesh it emits from, by class name.
+import "core/Meshes/abstractMesh";
+import "core/Meshes/mesh";
 
 // Preload the particle shaders so the async import triggered by the ParticleSystem constructor
 // resolves from cache and does not race the test environment teardown.
@@ -79,5 +84,59 @@ describe("ParticleSystem.clone", () => {
         expect(clone.particleTexture!.name).toBe("https://example.com/flare.png");
 
         clone.dispose();
+    });
+
+    describe("layer mask, fog, depth write and pivot", () => {
+        const createSystem = () => {
+            const system = new ParticleSystem("source", 100, scene);
+            system.emitter = new Vector3(0, 0, 0);
+            system.preventAutoStart = true;
+            system.layerMask = 0x10000000;
+            system.applyFog = true;
+            system.forceDepthWrite = true;
+            system.translationPivot = new Vector2(0.5, -0.25);
+            return system;
+        };
+
+        const expectSameSettings = (system: ParticleSystem) => {
+            expect(system.layerMask).toBe(0x10000000);
+            expect(system.applyFog).toBe(true);
+            expect(system.forceDepthWrite).toBe(true);
+            expect(system.translationPivot.asArray()).toEqual([0.5, -0.25]);
+        };
+
+        it("are kept by clone", () => {
+            const system = createSystem();
+            const clone = system.clone("clone", undefined);
+
+            expectSameSettings(clone);
+            expect(clone.translationPivot).not.toBe(system.translationPivot);
+        });
+
+        it("are kept by a serialize and Parse round trip", () => {
+            const data = JSON.parse(JSON.stringify(createSystem().serialize()));
+
+            expectSameSettings(ParticleSystem.Parse(data, scene, ""));
+        });
+
+        it("are kept when a sub emitter is cloned", () => {
+            expectSameSettings(new SubEmitter(createSystem()).clone().particleSystem);
+        });
+
+        it("get their defaults from data saved without them", () => {
+            const data = JSON.parse(JSON.stringify(createSystem().serialize()));
+            delete data.layerMask;
+            delete data.applyFog;
+            delete data.forceDepthWrite;
+            delete data.translationPivot;
+            scene.defaultRenderableLayerMask = 0x20000000;
+
+            const system = ParticleSystem.Parse(data, scene, "");
+
+            expect(system.layerMask).toBe(0x20000000);
+            expect(system.applyFog).toBe(false);
+            expect(system.forceDepthWrite).toBe(false);
+            expect(system.translationPivot.asArray()).toEqual([0, 0]);
+        });
     });
 });

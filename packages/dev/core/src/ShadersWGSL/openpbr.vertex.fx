@@ -1,6 +1,7 @@
 #define OPENPBR_VERTEX_SHADER
 
 #include<openpbrUboDeclaration>
+#include<multiviewEyeDeclaration>
 
 #define CUSTOM_VERTEX_BEGIN
 
@@ -111,6 +112,11 @@ varying vDirectionW: vec3f;
 
 @vertex
 fn main(input : VertexInputs) -> FragmentInputs {
+#ifdef MULTIVIEW
+    // the eye rendered, for the fragment stage, and its position (see multiviewEyeDeclaration)
+    vertexOutputs.vEyeLayer = vertexInputs.viewIndex;
+    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, vertexInputs.viewIndex != 0u).xyz;
+#endif
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN
 
@@ -221,7 +227,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #define CUSTOM_VERTEX_UPDATE_WORLDPOS
 
 #ifdef MULTIVIEW
-	if (gl_ViewID_OVR == 0u) {
+	if (vertexInputs.viewIndex == 0u) {
 		vertexOutputs.position = scene.viewProjection * worldPos;
 	} else {
 		vertexOutputs.position = scene.viewProjectionR * worldPos;

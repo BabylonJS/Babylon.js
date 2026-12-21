@@ -4,6 +4,8 @@ import { type Nullable } from "../../types";
 import { type Vector3 } from "../../Maths/math.vector.pure";
 import { type PhysicsBody } from "./physicsBody";
 import { TransformNode } from "../../Meshes/transformNode.pure";
+import { Node } from "../../node";
+import { type Observer } from "../../Misc/observable";
 
 let _Registered = false;
 /**
@@ -16,22 +18,46 @@ export function RegisterPhysicsV2PhysicsEngineComponent(): void {
     }
     _Registered = true;
 
-    Object.defineProperty(TransformNode.prototype, "physicsBody", {
+    Object.defineProperty(TransformNode.prototype, "_physicsBody", {
         get: function (this: TransformNode) {
-            return this._physicsBody;
+            return this._nodeDataStorage._physicsBody;
         },
         set: function (this: TransformNode, value: Nullable<PhysicsBody>) {
-            if (this._physicsBody === value) {
+            this._nodeDataStorage._physicsBody = value;
+        },
+        enumerable: false,
+        configurable: true,
+    });
+
+    if (!Object.getOwnPropertyDescriptor(Node.prototype, "_disposePhysicsObserver")) {
+        Object.defineProperty(Node.prototype, "_disposePhysicsObserver", {
+            get: function (this: Node) {
+                return this._nodeDataStorage._disposePhysicsObserver;
+            },
+            set: function (this: Node, value: Nullable<Observer<Node>>) {
+                this._nodeDataStorage._disposePhysicsObserver = value;
+            },
+            enumerable: false,
+            configurable: true,
+        });
+    }
+
+    Object.defineProperty(TransformNode.prototype, "physicsBody", {
+        get: function (this: TransformNode) {
+            return this._nodeDataStorage._physicsBody;
+        },
+        set: function (this: TransformNode, value: Nullable<PhysicsBody>) {
+            if (this._nodeDataStorage._physicsBody === value) {
                 return;
             }
-            if (this._disposePhysicsObserver) {
-                this.onDisposeObservable.remove(this._disposePhysicsObserver);
+            if (this._nodeDataStorage._disposePhysicsObserver) {
+                this.onDisposeObservable.remove(this._nodeDataStorage._disposePhysicsObserver);
             }
 
-            this._physicsBody = value;
+            this._nodeDataStorage._physicsBody = value;
 
             if (value) {
-                this._disposePhysicsObserver = this.onDisposeObservable.add(() => {
+                this._nodeDataStorage._disposePhysicsObserver = this.onDisposeObservable.add(() => {
                     // Physics
                     if (this.physicsBody) {
                         this.physicsBody.dispose(/*!doNotRecurse*/);
