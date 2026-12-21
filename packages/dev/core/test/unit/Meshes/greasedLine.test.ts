@@ -61,6 +61,18 @@ describe("GreasedLine", () => {
         expect(line.subMeshes[0]).not.toBe(subMesh);
     });
 
+    it("should invalidate collision geometry when same-range points move", () => {
+        const line = CreateGreasedLine("line", { points: [-1, 0, 0, 1, 0, 0] }, {}, scene);
+        const subMesh = line.subMeshes[0];
+        subMesh._lastColliderWorldVertices = [{ x: 0, y: 0, z: 0 }];
+        subMesh._trianglePlanes = [{} as never];
+
+        line.setPoints([[-1, 1, 0, 1, -1, 0]]);
+
+        expect(subMesh._lastColliderWorldVertices).toBeNull();
+        expect(subMesh._trianglePlanes).toHaveLength(0);
+    });
+
     describe("dispose and recreate with MATERIAL_TYPE_SIMPLE", () => {
         it("should not dispose the shared EmptyColorsTexture when a simple material is disposed", () => {
             const points = [-1, 0, 0, 1, 0, 0];

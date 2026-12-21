@@ -2,7 +2,7 @@ import { type Scene } from "../../scene";
 import { type IGreasedLineMaterial } from "../../Materials/GreasedLine/greasedLineMaterialInterfaces";
 import { GreasedLinePluginMaterial } from "../../Materials/GreasedLine/greasedLinePluginMaterial.pure";
 import { Mesh } from "../mesh.pure";
-import { Buffer } from "../../Buffers/buffer.pure";
+import { Buffer, VertexBuffer } from "../../Buffers/buffer.pure";
 import { type Vector3 } from "../../Maths/math.vector";
 import { VertexData } from "../mesh.vertexData";
 import { DeepCopier } from "../../Misc/deepCopier";
@@ -412,21 +412,34 @@ export abstract class GreasedLineBaseMesh extends Mesh {
             VertexData.ComputeNormals(this._vertexPositions, this._indices, vertexData.normals);
         }
         const subMesh = this.subMeshes?.length === 1 ? this.subMeshes[0] : null;
-        const previousIndices = this.getIndices(true, true);
-        let indicesMatch = previousIndices !== null && previousIndices.length === this._indices.length;
-        if (indicesMatch && previousIndices) {
-            for (let index = 0; index < previousIndices.length && indicesMatch; index++) {
-                indicesMatch = previousIndices[index] === this._indices[index];
-            }
-        }
-        const preserveSubMesh =
+        const rangeMatches =
             subMesh !== null &&
-            indicesMatch &&
             subMesh.indexStart === 0 &&
             subMesh.indexCount === this._indices.length &&
             subMesh.verticesStart === 0 &&
             subMesh.verticesCount === this._vertexPositions.length / 3;
-        vertexData.applyToMesh(this, this._options.updatable, preserveSubMesh);
+        let indicesMatch = false;
+        if (rangeMatches) {
+            const previousIndices = this.getIndices(true, true);
+            indicesMatch = previousIndices !== null && previousIndices.length === this._indices.length;
+            if (indicesMatch && previousIndices) {
+                for (let index = 0; index < previousIndices.length && indicesMatch; index++) {
+                    indicesMatch = previousIndices[index] === this._indices[index];
+                }
+            }
+        }
+        if (indicesMatch && subMesh) {
+            subMesh._lastColliderWorldVertices = null;
+            subMesh._trianglePlanes = [];
+        }
+        this.setVerticesData(VertexBuffer.PositionKind, this._vertexPositions, this._options.updatable);
+        if (vertexData.uvs) {
+            this.setVerticesData(VertexBuffer.UVKind, vertexData.uvs, this._options.updatable);
+        }
+        if (vertexData.normals) {
+            this.setVerticesData(VertexBuffer.NormalKind, vertexData.normals, this._options.updatable);
+        }
+        this.setIndices(this._indices, null, this._options.updatable, indicesMatch);
         return vertexData;
     }
 
