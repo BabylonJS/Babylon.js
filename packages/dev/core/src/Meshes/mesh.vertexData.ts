@@ -2391,6 +2391,18 @@ export class VertexData implements IVertexDataLike {
             vertexData.set(matricesWeights, VertexBuffer.MatricesWeightsKind);
         }
 
+        // matricesIndicesExtra
+        const matricesIndicesExtra = parsedVertexData.matricesIndicesExtra;
+        if (matricesIndicesExtra) {
+            vertexData.set(matricesIndicesExtra, VertexBuffer.MatricesIndicesExtraKind);
+        }
+
+        // matricesWeightsExtra
+        const matricesWeightsExtra = parsedVertexData.matricesWeightsExtra;
+        if (matricesWeightsExtra) {
+            vertexData.set(matricesWeightsExtra, VertexBuffer.MatricesWeightsExtraKind);
+        }
+
         // indices
         const indices = parsedVertexData.indices;
         if (indices) {
