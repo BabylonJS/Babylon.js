@@ -157,11 +157,8 @@ export class WebGPUDurationMeasure {
     private _useNoopDispatchForCurrentMeasure = false;
     // Tracks pending [0, 0] raw timestamp readbacks so stop() can reuse an instance-owned callback without allocating a closure per frame
     private _zeroTimestampPairCount = 0;
-    private readonly _onRawTimestampValues = (first: bigint, second: bigint): void => {
-        const zero = BigInt(0);
-        if (first === zero && second === zero) {
-            this._zeroTimestampPairCount++;
-        }
+    private readonly _onZeroTimestampValues = (): void => {
+        this._zeroTimestampPairCount++;
     };
 
     /**
@@ -243,7 +240,7 @@ export class WebGPUDurationMeasure {
         const pipeline = usedNoopDispatch ? WebGPUDurationMeasure._NoopTimestampPipelines.get(this._device) : undefined;
         this._recordStampPass(encoder, usedNoopDispatch ? this._fallbackStopDescriptor : this._stopDescriptor, pipeline);
 
-        const duration = await this._querySet.readTwoValuesAndSubtract(0, encoder, usedNoopDispatch ? undefined : this._onRawTimestampValues);
+        const duration = await this._querySet.readTwoValuesAndSubtract(0, encoder, usedNoopDispatch ? undefined : this._onZeroTimestampValues);
         if (!usedNoopDispatch && duration === 0 && this._zeroTimestampPairCount > 0) {
             this._zeroTimestampPairCount--;
             WebGPUDurationMeasure._RequestNoopTimestampPipeline(this._device);

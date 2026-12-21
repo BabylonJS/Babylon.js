@@ -2254,11 +2254,8 @@ export class ThinEngine extends AbstractEngine {
 
         const name = vertex + "+" + fragment + "@" + fullDefines;
         if (this._compiledEffects[name]) {
-            const compiledEffect = this._compiledEffects[name];
-            if (onCompiled && compiledEffect.isReady()) {
-                onCompiled(compiledEffect);
-            }
-            compiledEffect._refCount++;
+            // The effect takes the reference of the caller and calls its callbacks with the result of the compilation
+            const compiledEffect = this._compiledEffects[name]._getFromCache(isOptions ? <IEffectCreationOptions>attributesNamesOrOptions : null, onCompiled, onError);
             if (!this._renderTargetWorkDepth) {
                 // A request from the ordinary scene makes the effect count for every check again, whoever created it first
                 for (const collection of this._effectCollections) {

@@ -1788,7 +1788,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._cacheBindGroups = new WebGPUCacheBindGroups(acquiredDevice, this._cacheSampler, this);
             this._cacheTextureViews = new WebGPUCacheTextureView();
             this._timestampQuery = new WebGPUTimestampQuery(this, acquiredDevice, this._bufferManager, this._gpuTimingScope !== "frame");
-            this._occlusionQuery = (acquiredDevice as any).createQuerySet ? new WebGPUOcclusionQuery(this, acquiredDevice, this._bufferManager) : (undefined as any);
+            this._occlusionQuery = this._caps.supportOcclusionQuery ? new WebGPUOcclusionQuery(this, acquiredDevice, this._bufferManager) : (undefined as any);
             this._bundleList = new WebGPUBundleList(acquiredDevice);
             this._snapshotRendering = new WebGPUSnapshotRendering(this, this._snapshotRenderingMode, this._bundleList);
 
@@ -2387,6 +2387,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     private _initializeLimits(): void {
         // Init caps
         const textureFormatsTier1 = this._deviceEnabledExtensions.indexOf(WebGPUConstants.FeatureName.TextureFormatsTier1) >= 0;
+        const canCreateQuerySet = typeof this._device.createQuerySet === "function";
 
         this._caps = {
             maxTexturesImageUnits: this._deviceLimits.maxSampledTexturesPerShaderStage,
@@ -2429,9 +2430,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             depthTextureExtension: true,
             vertexArrayObject: false,
             instancedArrays: true,
-            timerQuery:
-                typeof BigUint64Array !== "undefined" && this._deviceEnabledExtensions.indexOf(WebGPUConstants.FeatureName.TimestampQuery) !== -1 ? (true as any) : undefined,
-            supportOcclusionQuery: typeof BigUint64Array !== "undefined",
+            timerQuery: canCreateQuerySet && this._deviceEnabledExtensions.includes(WebGPUConstants.FeatureName.TimestampQuery) ? (true as any) : undefined,
+            supportOcclusionQuery: canCreateQuerySet,
             canUseTimestampForTimerQuery: true,
             multiview: false,
             oculusMultiview: false,
@@ -4048,12 +4048,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         const name = vertex + "+" + fragment + "@" + fullDefines;
         if (this._compiledEffects[name]) {
-            const compiledEffect = this._compiledEffects[name];
-            if (onCompiled && compiledEffect.isReady()) {
-                onCompiled(compiledEffect);
-            }
-            compiledEffect._refCount++;
-            return compiledEffect;
+            // The effect takes the reference of the caller and calls its callbacks with the result of the compilation
+            return this._compiledEffects[name]._getFromCache(isOptions ? <IEffectCreationOptions>attributesNamesOrOptions : null, onCompiled, onError);
         }
         const effect = new Effect(
             baseName,

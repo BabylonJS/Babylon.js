@@ -154,7 +154,10 @@ export function RegisterAbstractEngineCubeTexture(): void {
         }
 
         const originalRootUrl = rootUrl;
-        if (this._transformTextureUrl && !fallback) {
+        // with six files, the root url only picks the loader. The texture selector formats are all KTX,
+        // which can't load six files, so the root url is left as is.
+        const loadsSixFiles = !buffer && !!files && files.length === 6;
+        if (this._transformTextureUrl && !fallback && !loadsSixFiles) {
             rootUrl = this._transformTextureUrl(rootUrl);
         }
 
