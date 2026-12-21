@@ -7,13 +7,20 @@ fn computeClusteredLighting{X}(
 	viewDirectionW: vec3f,
 	vNormal: vec3f,
 	lightData: vec4f,
+	viewportOrigin: vec2f,
 	sliceRange: vec2u,
 	glossiness: f32
 ) -> lightingInfo {
 	var result: lightingInfo;
-	let tilePosition = vec2u(fragmentInputs.position.xy * lightData.xy);
+	// The tiles cover the viewport: eyes side by side in a framebuffer each have their own
+	let tilePosition = vec2u((fragmentInputs.position.xy - viewportOrigin) * lightData.xy);
+	// The masks of a tile: the batches of each eye
 	let maskResolution = vec2u(lightData.zw);
 	var tileIndex = (tilePosition.x * maskResolution.x + tilePosition.y) * maskResolution.y;
+	#ifdef MULTIVIEW_EYE_LAYER
+		// Each eye has its masks, after the masks of the eye before
+		tileIndex += fragmentInputs.vEyeLayer * (maskResolution.y / 2u);
+	#endif
 
 	let batchRange = sliceRange / CLUSTLIGHT_BATCH;
 	var batchOffset = batchRange.x * CLUSTLIGHT_BATCH;

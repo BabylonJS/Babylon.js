@@ -370,20 +370,13 @@
             );
         #else
             vec3 forwardScatteredEnvironmentLight = vec3(0., 0., 0.);
+            // The refraction samples the reflection texture, so it maps the refracted direction as the reflection maps its own.
             #ifdef DISPERSION
                 for (int i = 0; i < 3; i++) {
-                    vec3 iblRefractionCoords = refractedViewVectors[i];
+                    vec3 iblRefractionCoords = createReflectionCoordsFromDirection(vPositionW, refractedViewVectors[i]);
             #else
-                vec3 iblRefractionCoords = refractedViewVector;
+                vec3 iblRefractionCoords = createReflectionCoordsFromDirection(vPositionW, refractedViewVector);
             #endif
-            #ifdef REFRACTED_ENVIRONMENT_OPPOSITEZ
-                iblRefractionCoords.z *= -1.0;
-            #endif
-            #ifdef REFRACTED_ENVIRONMENT_LOCAL_CUBE
-                iblRefractionCoords = parallaxCorrectNormal(vPositionW, refractedViewVector, refractionSize, refractionPosition);
-            #endif
-
-            iblRefractionCoords = vec3(reflectionMatrix * vec4(iblRefractionCoords, 0));
             #ifdef DISPERSION
                 forwardScatteredEnvironmentLight[i] = sampleRadiance(transmission_roughness_alpha, vReflectionMicrosurfaceInfos.rgb, vReflectionInfos
                     , baseGeoInfo

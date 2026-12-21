@@ -5,6 +5,8 @@ uniform pointSize: f32;
 
 uniform vDebugMode: vec2f;
 uniform renderTargetSize: vec2f;
+uniform sssFragmentViewport: vec4f;
+uniform sssTextureViewport: vec4f;
 uniform cameraInfo: vec4f;
 uniform vTextureRepetitionHexTilingParams: vec4f;
 uniform backgroundRefractionMatrix: mat4x4f;
@@ -70,6 +72,8 @@ uniform vGeometryThinWalled: f32;
 uniform vGeometryCoatTangent: vec2f;
 uniform vGeometryThickness: f32;
 uniform vEmissionColor: vec3f;
+uniform vEmissionCoat: vec4f;
+uniform vEmissionCoatIor: f32;
 uniform vThinFilmWeight: f32;
 uniform vThinFilmThickness: vec2f;
 uniform vThinFilmIor: f32;

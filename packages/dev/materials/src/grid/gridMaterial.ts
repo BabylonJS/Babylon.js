@@ -361,7 +361,7 @@ export class GridMaterial extends PushMaterial {
             // Defines
             const join = defines.toString();
             AddClipPlaneUniforms(uniforms);
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     "grid",
                     {
@@ -372,6 +372,7 @@ export class GridMaterial extends PushMaterial {
                         defines: join,
                         fallbacks: null,
                         onCompiled: this.onCompiled,
+                        requester: drawWrapper,
                         onError: this.onError,
                         shaderLanguage: this._shaderLanguage,
                         extraInitializationsAsync: GridMaterial._ShaderLoader.getLoadCallback(this._shaderLanguage),

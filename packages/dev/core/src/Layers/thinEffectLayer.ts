@@ -9,7 +9,7 @@ import { EngineStore } from "../Engines/engineStore";
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type SubMesh } from "../Meshes/subMesh";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
-import { type Mesh } from "../Meshes/mesh";
+import { type Mesh, type _InstancesBatch } from "../Meshes/mesh";
 import { type EffectWrapperCreationOptions, EffectWrapper } from "core/Materials/effectRenderer.pure";
 import { type BaseTexture } from "../Materials/Textures/baseTexture";
 import { type Effect } from "../Materials/effect";
@@ -132,6 +132,8 @@ export class ThinEffectLayer {
     private _vertexBuffers: { [key: string]: Nullable<VertexBuffer> } = {};
     private _indexBuffer: Nullable<DataBuffer>;
     private _mergeDrawWrapper: DrawWrapper[];
+    private _mergeDrawWrapperSingle: DrawWrapper[];
+    private _mergeDrawWrapperMultiview: DrawWrapper[];
     protected _dontCheckIfReady = false;
 
     protected _scene: Scene;
@@ -139,6 +141,7 @@ export class ThinEffectLayer {
     /** @internal */
     public _options: Required<IThinEffectLayerOptions>;
     protected _objectRenderer: ObjectRenderer;
+    protected _layerCustomRenderFunction: Nullable<ObjectRenderer["customRenderFunction"]> = null;
     /** @internal */
     public _shouldRender = true;
     /** @internal */
@@ -323,7 +326,9 @@ export class ThinEffectLayer {
 
         this._engine = this._scene.getEngine();
 
-        this._mergeDrawWrapper = [];
+        this._mergeDrawWrapperSingle = [];
+        this._mergeDrawWrapperMultiview = [];
+        this._mergeDrawWrapper = this._mergeDrawWrapperSingle;
 
         // Generate Buffers
         this._generateIndexBuffer();
@@ -473,7 +478,7 @@ export class ThinEffectLayer {
         };
 
         // Custom render function
-        this._objectRenderer.customRenderFunction = (
+        this._layerCustomRenderFunction = (
             opaqueSubMeshes: SmartArray<SubMesh>,
             alphaTestSubMeshes: SmartArray<SubMesh>,
             transparentSubMeshes: SmartArray<SubMesh>,
@@ -517,6 +522,7 @@ export class ThinEffectLayer {
 
             engine.setAlphaMode(previousAlphaMode);
         };
+        this._objectRenderer.customRenderFunction = this._layerCustomRenderFunction;
     }
 
     /** @internal */
@@ -721,7 +727,7 @@ export class ThinEffectLayer {
 
             AddClipPlaneUniforms(uniforms);
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this._engine.createEffect(
                     "glowMapGeneration",
                     attribs,
@@ -764,6 +770,31 @@ export class ThinEffectLayer {
         this._additionalImportShadersAsync?.();
     }
 
+    protected _supportsMultiviewCompose(): boolean {
+        return false;
+    }
+
+    protected _areMultiviewTexturesReady(): boolean {
+        return false;
+    }
+
+    /** @internal */
+    public _createMultiviewMergeEffect(): Nullable<Effect> {
+        return null;
+    }
+
+    private _isCurrentTargetMultiview(): boolean {
+        const currentRT = this._engine._currentRenderTarget;
+        if (currentRT) {
+            return !!(currentRT.texture?.isMultiview || (currentRT as { _colorTextureArray?: unknown })._colorTextureArray);
+        }
+        return !!(this._scene.activeCamera?.outputRenderTarget && this._scene.activeCamera.outputRenderTarget.getViewCount() > 1);
+    }
+
+    private _isMultiviewCompose(): boolean {
+        return this._supportsMultiviewCompose() && this._isCurrentTargetMultiview();
+    }
+
     /** @internal */
     public _internalIsLayerReady(): boolean {
         let isReady = true;
@@ -773,12 +804,18 @@ export class ThinEffectLayer {
         }
 
         const numDraws = this._numInternalDraws();
+        const useMultiview = this._isMultiviewCompose();
+        this._mergeDrawWrapper = useMultiview ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {
             let currentEffect = this._mergeDrawWrapper[i];
             if (!currentEffect) {
+                const effect = useMultiview ? this._createMultiviewMergeEffect() : this._createMergeEffect();
+                if (!effect) {
+                    return false;
+                }
                 currentEffect = this._mergeDrawWrapper[i] = new DrawWrapper(this._engine);
-                currentEffect.setEffect(this._createMergeEffect());
+                currentEffect.setEffect(effect);
             }
             isReady = currentEffect.effect!.isReady() && isReady;
         }
@@ -787,10 +824,15 @@ export class ThinEffectLayer {
     }
 
     protected _disposeMergeEffects(): void {
-        for (const drawWrapper of this._mergeDrawWrapper) {
+        for (const drawWrapper of this._mergeDrawWrapperSingle) {
             drawWrapper.dispose();
         }
-        this._mergeDrawWrapper = [];
+        this._mergeDrawWrapperSingle = [];
+        for (const drawWrapper of this._mergeDrawWrapperMultiview) {
+            drawWrapper.dispose();
+        }
+        this._mergeDrawWrapperMultiview = [];
+        this._mergeDrawWrapper = this._mergeDrawWrapperSingle;
     }
 
     /**
@@ -806,6 +848,10 @@ export class ThinEffectLayer {
      * @returns true if the rendering was successful
      */
     public compose(): boolean {
+        const targetMultiview = this._isCurrentTargetMultiview();
+        if (targetMultiview && (!this._supportsMultiviewCompose() || !this._areMultiviewTexturesReady())) {
+            return false;
+        }
         if (!this._dontCheckIfReady && !this.isLayerReady()) {
             return false;
         }
@@ -816,9 +862,13 @@ export class ThinEffectLayer {
         this.onBeforeComposeObservable.notifyObservers(this);
 
         const previousAlphaMode = engine.getAlphaMode();
+        this._mergeDrawWrapper = this._isMultiviewCompose() ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {
             const currentEffect = this._mergeDrawWrapper[i];
+            if (!currentEffect || !currentEffect.effect) {
+                continue;
+            }
 
             // Render
             engine.enableEffect(currentEffect);
@@ -932,9 +982,13 @@ export class ThinEffectLayer {
         this.onBeforeRenderMeshToEffect.notifyObservers(ownerMesh);
 
         if (this._useMeshMaterial(renderingMesh)) {
+            const currentColorWrite = engine.getColorWrite();
             subMesh.getMaterial()!._glowModeEnabled = true;
             renderingMesh.render(subMesh, enableAlphaMode, replacementMesh || undefined);
             subMesh.getMaterial()!._glowModeEnabled = false;
+            if (currentColorWrite && !material.disableColorWrite) {
+                this._onSubMeshRenderedToEffect(subMesh, renderingMesh, effectiveMesh, batch, true);
+            }
         } else if (this._isSubMeshReady(subMesh, hardwareInstancedRendering, this._emissiveTextureAndColor.texture)) {
             const renderingMaterial = effectiveMesh._internalAbstractMeshDataInfo._materialForRenderPass?.[engine.currentRenderPassId];
 
@@ -1050,6 +1104,9 @@ export class ThinEffectLayer {
             renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, world) =>
                 effect.setMatrix("world", world)
             );
+            if (engine.getColorWrite()) {
+                this._onSubMeshRenderedToEffect(subMesh, renderingMesh, effectiveMesh, batch, !!renderingMaterial);
+            }
 
             if (material.disableDepthWrite || material.forceDepthWrite) {
                 engine.setDepthWrite(currentDepthWrite);
@@ -1067,6 +1124,14 @@ export class ThinEffectLayer {
 
         this.onAfterRenderMeshToEffect.notifyObservers(ownerMesh);
     }
+
+    protected _onSubMeshRenderedToEffect(_subMesh: SubMesh, _renderingMesh: Mesh, _effectiveMesh: AbstractMesh, _batch: _InstancesBatch, _usesCustomMaterial: boolean): void {}
+
+    /** @internal */
+    public _recordOwnClear(_clearColor: Color4, _isSoleClear: boolean): void {}
+
+    /** @internal */
+    public _recordPreRenderClear(_clearColor: Color4, _clearsColor: boolean): void {}
 
     /** @internal */
     public _useMeshMaterial(_mesh: AbstractMesh): boolean {
@@ -1100,6 +1165,11 @@ export class ThinEffectLayer {
         }
 
         this._disposeMergeEffects();
+
+        for (const postProcess of this._postProcesses) {
+            postProcess.dispose();
+        }
+        this._postProcesses = [];
 
         this._objectRenderer.dispose();
 

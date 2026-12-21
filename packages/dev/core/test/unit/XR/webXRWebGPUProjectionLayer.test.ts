@@ -52,14 +52,29 @@ describe("WebXRWebGPUProjectionLayer", () => {
         let updateSpy: ReturnType<typeof vi.fn>;
 
         function createProvider(subImage: any, sessionMode: "immersive-vr" | "immersive-ar" = "immersive-vr", depthFormat: GPUTextureFormat = "depth24plus-stencil8") {
+            const getSubImage = typeof subImage === "function" ? subImage : () => subImage;
             const binding: any = {
-                getViewSubImage: vi.fn(() => subImage),
-                getSubImage: vi.fn(() => subImage),
+                getViewSubImage: vi.fn((_layer: unknown, view: XRView) => getSubImage(view.eye)),
+                getSubImage: vi.fn((_layer: unknown, _frame: unknown, eye: XREye) => getSubImage(eye)),
             };
             const layer: any = { textureWidth: 512, textureHeight: 512 };
             const wrapper = new WebXRWebGPUProjectionLayerWrapper(layer, false, binding, depthFormat);
             const sessionManager = { scene, sessionMode } as unknown as WebXRSessionManager;
             return wrapper.createRenderTargetTextureProvider(sessionManager);
+        }
+
+        function createStereoCameras(leftRtt: WebXRLayerRenderTargetTexture, rightRtt: WebXRLayerRenderTargetTexture) {
+            const xrCamera = new FreeCamera("xr", Vector3.Zero(), scene);
+            const leftEye = new FreeCamera("leftEye", Vector3.Zero(), scene);
+            leftEye.isRigCamera = true;
+            leftEye.rigParent = xrCamera;
+            leftEye.outputRenderTarget = leftRtt;
+            const rightEye = new FreeCamera("rightEye", Vector3.Zero(), scene);
+            rightEye.isRigCamera = true;
+            rightEye.rigParent = xrCamera;
+            rightEye.outputRenderTarget = rightRtt;
+            xrCamera.rigCameras.push(leftEye, rightEye);
+            return { xrCamera, leftEye, rightEye };
         }
 
         beforeEach(() => {
@@ -76,10 +91,15 @@ describe("WebXRWebGPUProjectionLayer", () => {
                 const internalTexture = new InternalTexture(engine, InternalTextureSource.External, true);
                 internalTexture.width = internalTexture.baseWidth = texture.width;
                 internalTexture.height = internalTexture.baseHeight = texture.height;
+                internalTexture._hardwareTexture = { underlyingResource: texture } as any;
                 wrappedTextures.push(internalTexture);
                 return internalTexture;
             });
-            updateSpy = vi.fn();
+            updateSpy = vi.fn((internalTexture: InternalTexture, texture: unknown) => {
+                if (internalTexture._hardwareTexture) {
+                    (internalTexture._hardwareTexture as any).underlyingResource = texture;
+                }
+            });
             (engine as any).wrapWebGPUTexture = wrapSpy;
             (engine as any).updateWrappedWebGPUTexture = updateSpy;
         });
@@ -265,15 +285,68 @@ describe("WebXRWebGPUProjectionLayer", () => {
             expect(clearSpy).not.toHaveBeenCalled();
         });
 
-        it("the per-eye clear observer does not clear when scene.autoClear is disabled", () => {
+        it("clears depth and stencil without clearing color when scene.autoClear is disabled and autoClearDepthAndStencil is enabled", () => {
             const provider = createProvider(createSubImage(512, 512));
             const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
             scene.autoClear = false;
+            scene.autoClearDepthAndStencil = true;
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            rtt!.onClearObservable.notifyObservers(engine);
+
+            expect(clearSpy).toHaveBeenCalledWith(scene.clearColor, false, true, true);
+        });
+
+        it("does not clear when both scene.autoClear and scene.autoClearDepthAndStencil are disabled", () => {
+            const provider = createProvider(createSubImage(512, 512));
+            const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
+            scene.autoClear = false;
+            scene.autoClearDepthAndStencil = false;
 
             const clearSpy = vi.spyOn(engine, "clear");
             rtt!.onClearObservable.notifyObservers(engine);
 
             expect(clearSpy).not.toHaveBeenCalled();
+        });
+
+        it("clears color when scene.autoClear is disabled but forceWireframe is enabled", () => {
+            const provider = createProvider(createSubImage(512, 512));
+            const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
+            scene.autoClear = false;
+            scene.forceWireframe = true;
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            rtt!.onClearObservable.notifyObservers(engine);
+
+            expect(clearSpy).toHaveBeenCalledWith(scene.clearColor, true, true, true);
+        });
+
+        it("respects a second scene's depth/stencil policy when the owning scene disables autoClear", () => {
+            const provider = createProvider(createSubImage(512, 512));
+            const rtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView)!;
+            scene.autoClear = false;
+            scene.autoClearDepthAndStencil = true;
+
+            const xrCamera = new FreeCamera("xr", Vector3.Zero(), scene);
+            const eyeCamera = new FreeCamera("eye", Vector3.Zero(), scene);
+            eyeCamera.isRigCamera = true;
+            eyeCamera.outputRenderTarget = rtt;
+            xrCamera.rigCameras.push(eyeCamera);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(eyeCamera);
+            expect(clearSpy).toHaveBeenCalledTimes(1);
+            expect(clearSpy).toHaveBeenLastCalledWith(scene.clearColor, false, true, true);
+
+            const utilityScene = new Scene(engine);
+            utilityScene.autoClear = false;
+            utilityScene.autoClearDepthAndStencil = false;
+            (utilityScene as any)._checkCameraRenderTarget(xrCamera);
+            (utilityScene as any)._clearFrameBuffer(eyeCamera);
+            expect(clearSpy).toHaveBeenCalledTimes(1);
+
+            utilityScene.dispose();
         });
 
         it("clears immersive AR projection textures to transparent when scene.autoClear is disabled", () => {
@@ -363,6 +436,227 @@ describe("WebXRWebGPUProjectionLayer", () => {
             const registry = (provider as any)._renderTargetTextures as unknown[];
             expect(registry.length).toBe(1);
             expect(registry[0]).toBe(second);
+        });
+
+        it("skips the right-eye clear when both eyes share color and depth at layer 0 and clears again next frame", () => {
+            const sharedColor = { width: 1024, height: 512 };
+            const sharedDepth = { width: 1024, height: 512 };
+            const provider = createProvider((eye: XREye) => ({
+                colorTexture: sharedColor,
+                depthStencilTexture: sharedDepth,
+                viewport: eye === "right" ? { x: 512, y: 0, width: 512, height: 512 } : { x: 0, y: 0, width: 512, height: 512 },
+                getViewDescriptor: () => ({ baseArrayLayer: 0 }),
+            }));
+            const leftRtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView) as WebXRLayerRenderTargetTexture;
+            const rightRtt = provider.getRenderTargetTextureForView({ eye: "right" } as XRView) as WebXRLayerRenderTargetTexture;
+            const { xrCamera, leftEye, rightEye } = createStereoCameras(leftRtt, rightRtt);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(leftEye);
+            (scene as any)._clearFrameBuffer(rightEye);
+            expect(clearSpy).toHaveBeenCalledTimes(1);
+            expect(clearSpy).toHaveBeenLastCalledWith(scene.clearColor, true, true, true);
+
+            // Next frame: shared attachment clears once again on the left eye and skips the right eye.
+            engine.endFrame();
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(leftEye);
+            (scene as any)._clearFrameBuffer(rightEye);
+            expect(clearSpy).toHaveBeenCalledTimes(2);
+            expect(clearSpy).toHaveBeenLastCalledWith(scene.clearColor, true, true, true);
+        });
+
+        it("loads shared color and still clears independent right-eye depth at layer 0", () => {
+            const sharedColor = { width: 1024, height: 512 };
+            const leftDepth = { width: 1024, height: 512 };
+            const rightDepth = { width: 1024, height: 512 };
+            const provider = createProvider((eye: XREye) => ({
+                colorTexture: sharedColor,
+                depthStencilTexture: eye === "right" ? rightDepth : leftDepth,
+                viewport: eye === "right" ? { x: 512, y: 0, width: 512, height: 512 } : { x: 0, y: 0, width: 512, height: 512 },
+                getViewDescriptor: () => ({ baseArrayLayer: 0 }),
+            }));
+            const leftRtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView) as WebXRLayerRenderTargetTexture;
+            const rightRtt = provider.getRenderTargetTextureForView({ eye: "right" } as XRView) as WebXRLayerRenderTargetTexture;
+            const { xrCamera, leftEye, rightEye } = createStereoCameras(leftRtt, rightRtt);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(leftEye);
+            (scene as any)._clearFrameBuffer(rightEye);
+
+            expect(clearSpy).toHaveBeenCalledTimes(2);
+            expect(clearSpy).toHaveBeenNthCalledWith(1, scene.clearColor, true, true, true);
+            expect(clearSpy).toHaveBeenNthCalledWith(2, scene.clearColor, false, true, true);
+        });
+
+        it("clears both eyes independently when they share a GPUTexture on distinct array layers", () => {
+            const arrayColor = { width: 512, height: 512, depthOrArrayLayers: 2 };
+            const arrayDepth = { width: 512, height: 512, depthOrArrayLayers: 2 };
+            const provider = createProvider((eye: XREye) => ({
+                colorTexture: arrayColor,
+                depthStencilTexture: arrayDepth,
+                viewport: { x: 0, y: 0, width: 512, height: 512 },
+                getViewDescriptor: () => ({ baseArrayLayer: eye === "right" ? 1 : 0 }),
+            }));
+            const leftRtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView) as WebXRLayerRenderTargetTexture;
+            const rightRtt = provider.getRenderTargetTextureForView({ eye: "right" } as XRView) as WebXRLayerRenderTargetTexture;
+            const { xrCamera, leftEye, rightEye } = createStereoCameras(leftRtt, rightRtt);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(leftEye);
+            (scene as any)._clearFrameBuffer(rightEye);
+
+            expect(clearSpy).toHaveBeenCalledTimes(2);
+            expect(clearSpy).toHaveBeenNthCalledWith(1, scene.clearColor, true, true, true);
+            expect(clearSpy).toHaveBeenNthCalledWith(2, scene.clearColor, true, true, true);
+        });
+
+        it.each([true, false])("respects a second scene's depth/stencil policy (%s) on shared side-by-side attachments", (clearDepthStencil) => {
+            const sharedColor = { width: 1024, height: 512 };
+            const sharedDepth = { width: 1024, height: 512 };
+            const provider = createProvider((eye: XREye) => ({
+                colorTexture: sharedColor,
+                depthStencilTexture: sharedDepth,
+                viewport: eye === "right" ? { x: 512, y: 0, width: 512, height: 512 } : { x: 0, y: 0, width: 512, height: 512 },
+                getViewDescriptor: () => ({ baseArrayLayer: 0 }),
+            }));
+            const leftRtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView) as WebXRLayerRenderTargetTexture;
+            const rightRtt = provider.getRenderTargetTextureForView({ eye: "right" } as XRView) as WebXRLayerRenderTargetTexture;
+            const { xrCamera, leftEye, rightEye } = createStereoCameras(leftRtt, rightRtt);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(leftEye);
+            (scene as any)._clearFrameBuffer(rightEye);
+            expect(clearSpy).toHaveBeenCalledTimes(1);
+            expect(clearSpy).toHaveBeenLastCalledWith(scene.clearColor, true, true, true);
+
+            const utilityScene = new Scene(engine);
+            utilityScene.autoClear = false;
+            utilityScene.autoClearDepthAndStencil = clearDepthStencil;
+            (utilityScene as any)._checkCameraRenderTarget(xrCamera);
+            (utilityScene as any)._clearFrameBuffer(leftEye);
+            (utilityScene as any)._clearFrameBuffer(rightEye);
+
+            const expectedCalls = clearDepthStencil
+                ? [
+                      [scene.clearColor, true, true, true],
+                      [scene.clearColor, false, true, true],
+                  ]
+                : [[scene.clearColor, true, true, true]];
+            expect(clearSpy.mock.calls).toEqual(expectedCalls);
+
+            utilityScene.dispose();
+        });
+
+        it("clears immersive AR transparent color only once on a shared side-by-side color texture", () => {
+            const sharedColor = { width: 1024, height: 512 };
+            const sharedDepth = { width: 1024, height: 512 };
+            const provider = createProvider(
+                (eye: XREye) => ({
+                    colorTexture: sharedColor,
+                    depthStencilTexture: sharedDepth,
+                    viewport: eye === "right" ? { x: 512, y: 0, width: 512, height: 512 } : { x: 0, y: 0, width: 512, height: 512 },
+                    getViewDescriptor: () => ({ baseArrayLayer: 0 }),
+                }),
+                "immersive-ar"
+            );
+            scene.autoClear = false;
+            const leftRtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView) as WebXRLayerRenderTargetTexture;
+            const rightRtt = provider.getRenderTargetTextureForView({ eye: "right" } as XRView) as WebXRLayerRenderTargetTexture;
+            const { xrCamera, leftEye, rightEye } = createStereoCameras(leftRtt, rightRtt);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(leftEye);
+            (scene as any)._clearFrameBuffer(rightEye);
+
+            expect(clearSpy).toHaveBeenCalledTimes(1);
+            expect(clearSpy).toHaveBeenLastCalledWith(new Color4(0, 0, 0, 0), true, true, true);
+        });
+
+        it("loads immersive AR transparent color while clearing independent right-eye depth on a shared color texture", () => {
+            const sharedColor = { width: 1024, height: 512 };
+            const leftDepth = { width: 1024, height: 512 };
+            const rightDepth = { width: 1024, height: 512 };
+            const provider = createProvider(
+                (eye: XREye) => ({
+                    colorTexture: sharedColor,
+                    depthStencilTexture: eye === "right" ? rightDepth : leftDepth,
+                    viewport: eye === "right" ? { x: 512, y: 0, width: 512, height: 512 } : { x: 0, y: 0, width: 512, height: 512 },
+                    getViewDescriptor: () => ({ baseArrayLayer: 0 }),
+                }),
+                "immersive-ar"
+            );
+            scene.autoClear = false;
+            const leftRtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView) as WebXRLayerRenderTargetTexture;
+            const rightRtt = provider.getRenderTargetTextureForView({ eye: "right" } as XRView) as WebXRLayerRenderTargetTexture;
+            const { xrCamera, leftEye, rightEye } = createStereoCameras(leftRtt, rightRtt);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(leftEye);
+            (scene as any)._clearFrameBuffer(rightEye);
+
+            expect(clearSpy).toHaveBeenCalledTimes(2);
+            expect(clearSpy).toHaveBeenNthCalledWith(1, new Color4(0, 0, 0, 0), true, true, true);
+            expect(clearSpy).toHaveBeenNthCalledWith(2, new Color4(0, 0, 0, 0), false, true, true);
+        });
+
+        it("does not let skipInitialClear on the left eye suppress the right eye's clear on a shared attachment", () => {
+            const sharedColor = { width: 1024, height: 512 };
+            const sharedDepth = { width: 1024, height: 512 };
+            const provider = createProvider((eye: XREye) => ({
+                colorTexture: sharedColor,
+                depthStencilTexture: sharedDepth,
+                viewport: eye === "right" ? { x: 512, y: 0, width: 512, height: 512 } : { x: 0, y: 0, width: 512, height: 512 },
+                getViewDescriptor: () => ({ baseArrayLayer: 0 }),
+            }));
+            const leftRtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView) as WebXRLayerRenderTargetTexture;
+            const rightRtt = provider.getRenderTargetTextureForView({ eye: "right" } as XRView) as WebXRLayerRenderTargetTexture;
+            leftRtt.skipInitialClear = true;
+            rightRtt.skipInitialClear = false;
+            const { xrCamera, leftEye, rightEye } = createStereoCameras(leftRtt, rightRtt);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(leftEye);
+            expect(clearSpy).not.toHaveBeenCalled();
+
+            (scene as any)._clearFrameBuffer(rightEye);
+            expect(clearSpy).toHaveBeenCalledTimes(1);
+            expect(clearSpy).toHaveBeenLastCalledWith(scene.clearColor, true, true, true);
+        });
+
+        it("handles null underlying resources and missing depth safely without cross-eye collisions, and clears tracking on dispose", () => {
+            const provider = createProvider(() => ({
+                colorTexture: { width: 512, height: 512 },
+                depthStencilTexture: null,
+                viewport: { x: 0, y: 0, width: 512, height: 512 },
+                getViewDescriptor: () => ({ baseArrayLayer: 0 }),
+            }));
+            const leftRtt = provider.getRenderTargetTextureForView({ eye: "left" } as XRView) as WebXRLayerRenderTargetTexture;
+            const rightRtt = provider.getRenderTargetTextureForView({ eye: "right" } as XRView) as WebXRLayerRenderTargetTexture;
+            (leftRtt._texture!._hardwareTexture as any).underlyingResource = null;
+            (rightRtt._texture!._hardwareTexture as any).underlyingResource = null;
+            const { xrCamera, leftEye, rightEye } = createStereoCameras(leftRtt, rightRtt);
+
+            const clearSpy = vi.spyOn(engine, "clear");
+            (scene as any)._checkCameraRenderTarget(xrCamera);
+            (scene as any)._clearFrameBuffer(leftEye);
+            (scene as any)._clearFrameBuffer(rightEye);
+
+            expect(clearSpy).toHaveBeenCalledTimes(2);
+            expect(clearSpy).toHaveBeenNthCalledWith(1, scene.clearColor, true, true, true);
+            expect(clearSpy).toHaveBeenNthCalledWith(2, scene.clearColor, true, true, true);
+
+            provider.dispose();
+            expect((provider as any)._clearedColorAttachments).toHaveLength(0);
+            expect((provider as any)._clearedDepthAttachments).toHaveLength(0);
         });
     });
 });

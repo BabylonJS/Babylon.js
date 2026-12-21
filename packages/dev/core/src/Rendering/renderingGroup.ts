@@ -667,6 +667,16 @@ export class RenderingGroup {
         this._empty = false;
     }
 
+    /** @internal */
+    public _hasDispatchedParticles(): boolean {
+        return this._particleSystems.length > 0;
+    }
+
+    /** @internal */
+    public _hasDispatchedSprites(): boolean {
+        return this._spriteManagers.length > 0;
+    }
+
     private _renderParticles(activeMeshes: Nullable<AbstractMesh[]>): void {
         if (this._particleSystems.length === 0) {
             return;

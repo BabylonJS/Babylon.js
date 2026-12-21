@@ -1,7 +1,8 @@
 import { ShaderLanguage } from "../../Materials/shaderLanguage";
 import { type IShaderProcessor } from "../Processors/iShaderProcessor";
 
-const VaryingRegex = /varying/;
+// The qualifier, a word of its own: not "varying" inside a name, as in a parameter called varyingValue
+const VaryingRegex = /\bvarying\b/;
 const ExtensionDirectiveRegex = /#extension[^\r\n]*/g;
 const RemovableExtensions = ["GL_OVR_multiview2", "GL_OES_standard_derivatives", "GL_EXT_shader_texture_lod", "GL_EXT_frag_depth", "GL_EXT_draw_buffers"];
 const RemovableBehaviors = ["enable", "require"];
@@ -44,7 +45,7 @@ export class WebGL2ShaderProcessor implements IShaderProcessor {
     }
 
     public varyingProcessor(varying: string, isFragment: boolean) {
-        return varying.replace("varying", isFragment ? "in" : "out");
+        return varying.replace(VaryingRegex, isFragment ? "in" : "out");
     }
 
     public postProcessor(code: string, defines: string[], isFragment: boolean) {

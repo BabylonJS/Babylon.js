@@ -380,6 +380,8 @@ export class Layer {
             this._indexBuffer = null;
         }
 
+        this._drawWrapper.dispose();
+
         if (this.texture) {
             this.texture.dispose();
             this.texture = null;

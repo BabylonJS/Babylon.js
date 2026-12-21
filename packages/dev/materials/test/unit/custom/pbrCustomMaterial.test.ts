@@ -41,7 +41,7 @@ describe("PBRCustomMaterial", () => {
         expect(Effect.ShadersStore[shaderName + "PixelShader"]).toBeUndefined();
     });
 
-    it("releases a previous custom effect when a new custom effect is created for the same submesh", () => {
+    it("holds a previous custom effect of a submesh once, until the material is disposed", () => {
         const shaderName = material.Builder("", [], [], [], []);
         const mesh = MeshBuilder.CreateBox("box", {}, scene);
         const subMesh = mesh.subMeshes[0];
@@ -78,11 +78,19 @@ describe("PBRCustomMaterial", () => {
             engine
         );
 
-        subMesh.setEffect(firstEffect);
+        material.onEffectCreatedObservable.notifyObservers({ effect: firstEffect, subMesh });
+        subMesh._takeEffect(firstEffect);
         material.onEffectCreatedObservable.notifyObservers({ effect: secondEffect, subMesh });
+        subMesh._takeEffect(secondEffect);
 
+        // the draw wrapper of the submesh holds the first variant (one reference), which it can switch back to
+        expect(firstEffect.isDisposed).toBe(false);
+        expect(firstEffect._refCount).toBe(1);
+        expect(secondEffect._refCount).toBe(1);
+
+        material.dispose();
         expect(firstEffect.isDisposed).toBe(true);
-        expect(secondEffect.isDisposed).toBe(false);
+        expect(secondEffect.isDisposed).toBe(true);
     });
 
     it("releases custom effects on dispose even if the effect was retrieved from the cache more than once", () => {
@@ -141,9 +149,9 @@ describe("PBRCustomMaterial", () => {
         expect(cachedSecondEffect).toBe(secondEffect);
         expect(secondEffect._refCount).toBe(2);
 
-        subMesh.setEffect(firstEffect);
+        subMesh._takeEffect(firstEffect);
         material.onEffectCreatedObservable.notifyObservers({ effect: secondEffect, subMesh });
-        subMesh.setEffect(secondEffect);
+        subMesh._takeEffect(secondEffect);
         material.dispose(true, true);
 
         expect(firstEffect.isDisposed).toBe(true);

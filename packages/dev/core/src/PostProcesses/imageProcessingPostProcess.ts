@@ -404,6 +404,7 @@ export class ImageProcessingPostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinImageProcessingPostProcess(name, engine, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         // Applied here (not just inside ThinImageProcessingPostProcess's own constructor) so that `temperature`/
         // `tint` are honored even when a caller supplies their own pre-built `effectWrapper`, in which case the

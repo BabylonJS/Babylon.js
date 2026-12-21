@@ -87,13 +87,15 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
     /**
      * Enables or disables GPU timing measurements.
      * Note that this is only supported if the "timestamp-query" extension is enabled in the options.
+     * Before engine initialization completes (for example, before awaiting `initAsync()`), the getter returns `false`
+     * and writes are ignored rather than deferred, so callers must set this property to `true` after `initAsync()` resolves.
      */
     public get enableGPUTimingMeasurements(): boolean {
-        return this._timestampQuery.enable;
+        return this._timestampQuery?.enable ?? false;
     }
 
     public set enableGPUTimingMeasurements(enable: boolean) {
-        if (this._timestampQuery.enable === enable) {
+        if (!this._timestampQuery || this._timestampQuery.enable === enable) {
             return;
         }
         this._timestampQuery.enable = enable;
@@ -188,6 +190,11 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
             }
         } else if (texture._source === InternalTextureSource.Raw) {
             this._textureHelper.generateMipmaps(gpuHardwareTexture, texture.mipLevelCount, 0, commandEncoder);
+        } else if (texture.is2DArray) {
+            // each layer of a render target texture array (the view of each eye, one per layer, for instance)
+            for (let layer = 0; layer < texture.depth; ++layer) {
+                this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, layer, commandEncoder);
+            }
         } else {
             this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, 0, commandEncoder);
         }

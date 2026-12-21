@@ -150,6 +150,7 @@ export class MotionBlurPostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinMotionBlurPostProcess(name, scene, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         if (forceGeometryBuffer instanceof GeometryBufferRenderer) {
             this._forceGeometryBuffer = true;
