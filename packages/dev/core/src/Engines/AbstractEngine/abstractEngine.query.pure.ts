@@ -234,7 +234,7 @@ export function RegisterAbstractEngineQuery(): void {
                 this._occlusionQuery = engine.createQuery();
             }
 
-            if (this._occlusionQuery && engine.beginOcclusionQuery(dataStorage.occlusionQueryAlgorithmType, this._occlusionQuery)) {
+            if (this._occlusionQuery !== null && this._occlusionQuery !== undefined && engine.beginOcclusionQuery(dataStorage.occlusionQueryAlgorithmType, this._occlusionQuery)) {
                 occlusionBoundingBoxRenderer.renderOcclusionBoundingBox(this);
                 engine.endOcclusionQuery(dataStorage.occlusionQueryAlgorithmType);
                 this._occlusionDataStorage.isOcclusionQueryInProgress = true;
