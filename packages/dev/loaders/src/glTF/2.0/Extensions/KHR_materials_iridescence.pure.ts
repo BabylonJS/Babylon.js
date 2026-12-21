@@ -1,6 +1,6 @@
 import { type Nullable } from "core/types";
 import { type Material } from "core/Materials/material";
-import { type IMaterial } from "../glTFLoaderInterfaces";
+import { type IMaterial, type ITextureInfo } from "../glTFLoaderInterfaces";
 import { type IGLTFLoaderExtension } from "../glTFLoaderExtension";
 import { GLTFLoader } from "../glTFLoader.pure";
 import { type IKHRMaterialsIridescence } from "babylonjs-gltf2interface";
@@ -70,6 +70,7 @@ export class KHR_materials_iridescence implements IGLTFLoaderExtension {
 
         // Load textures
         if (properties.iridescenceTexture) {
+            (properties.iridescenceTexture as ITextureInfo).nonColorData = true;
             promises.push(
                 this._loader.loadTextureInfoAsync(`${context}/iridescenceTexture`, properties.iridescenceTexture, (texture) => {
                     texture.name = `${babylonMaterial.name} (Iridescence)`;
@@ -79,6 +80,7 @@ export class KHR_materials_iridescence implements IGLTFLoaderExtension {
         }
 
         if (properties.iridescenceThicknessTexture) {
+            (properties.iridescenceThicknessTexture as ITextureInfo).nonColorData = true;
             promises.push(
                 this._loader.loadTextureInfoAsync(`${context}/iridescenceThicknessTexture`, properties.iridescenceThicknessTexture, (texture) => {
                     texture.name = `${babylonMaterial.name} (Iridescence Thickness)`;
