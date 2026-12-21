@@ -390,6 +390,8 @@ export function MakeWorkspaceActions(
                 documentService.newDocument(documentService.document.runtime, { keepSnippetDraft: true });
             }
             runStateOverride = undefined;
+            preparationErrors = [];
+            inspectorSupported = false;
             frameworkVersion = undefined;
         } catch (error) {
             if (!load.abort.signal.aborted) {

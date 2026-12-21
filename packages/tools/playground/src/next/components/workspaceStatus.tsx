@@ -46,6 +46,21 @@ const useStyles = makeStyles({
             display: "none",
         },
     },
+    reproducibilityWarningContainer: {
+        display: "contents",
+        [NarrowStylesMediaQuery]: {
+            display: "block",
+            flexBasis: "100%",
+        },
+    },
+    reproducibilityWarning: {
+        [NarrowStylesMediaQuery]: {
+            display: "block",
+            maxWidth: `calc(100vw - ${tokens.spacingHorizontalM})`,
+            minWidth: 0,
+            whiteSpace: "normal",
+        },
+    },
 });
 
 const WorkspaceFps: FunctionComponent<{ runService: IRunService }> = (props) => {
@@ -126,7 +141,11 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
                     <Button appearance="subtle" label="Retry opening history entry" onClick={actions.retryHistoryAsync} />
                 </>
             )}
-            {hasUnpinnedDependencies && <Caption1 className={classes.secondary}>Saved link is not reproducible: some dependencies are not pinned.</Caption1>}
+            {hasUnpinnedDependencies && (
+                <span className={classes.reproducibilityWarningContainer}>
+                    <Caption1 className={classes.reproducibilityWarning}>Saved link is not reproducible: some dependencies are not pinned.</Caption1>
+                </span>
+            )}
             {!actions.availability.save && <Caption1 className={classes.secondary}>Save unavailable</Caption1>}
             <Caption1 aria-live="polite">{actions.availability.run ? RunLabels[runState] : "Preview execution unavailable"}</Caption1>
             {actions.availability.run && <WorkspaceFps runService={runService} />}
