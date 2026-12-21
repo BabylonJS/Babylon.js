@@ -813,6 +813,20 @@ describe("Babylon Vector tests", () => {
                 expect(result.z).toBeCloseTo(1.8973665961010269 /* 3 * sqrt(2 / 5) */);
                 shouldNotChange = true;
             });
+
+            it("should stay orthogonal to vectors near the poles", () => {
+                const result = new Vector3();
+                const nearNorth = new Vector3(1e-9, 1, 2e-9);
+                nearNorth.getNormalToRef(result);
+                expect(Math.abs(Vector3.Dot(nearNorth, result))).toBeLessThan(1e-14);
+                expect(result.y).toBeCloseTo(-Math.hypot(1e-9, 2e-9), 14);
+
+                const nearSouth = new Vector3(3e-7, -1, -4e-7);
+                nearSouth.getNormalToRef(result);
+                expect(Math.abs(Vector3.Dot(nearSouth, result))).toBeLessThan(1e-13);
+                expect(result.y).toBeCloseTo(5e-7, 13);
+                shouldNotChange = true;
+            });
         });
 
         describe("isNonUniformWithinEpsilon", () => {

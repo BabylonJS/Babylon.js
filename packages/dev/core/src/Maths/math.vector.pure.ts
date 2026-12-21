@@ -1557,7 +1557,7 @@ export class Vector3 implements Vector<Tuple<number, 3>, IVector3LikeInternal>, 
          * so saves on memory rather than importing whole Spherical Class
          */
         const radius: number = this.length();
-        let theta: number = Math.acos(this._y / radius);
+        let theta: number = Math.atan2(Math.hypot(this._x, this._z), this._y);
         const phi = Math.atan2(this._z, this._x);
         //makes angle 90 degs to current vector
         if (theta > Math.PI / 2) {
