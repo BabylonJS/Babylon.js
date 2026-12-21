@@ -154,7 +154,7 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
             {hasUnpinnedDependencies && (
                 <Caption1 className={classes.reproducibilityWarning} title="Saved link is not reproducible: some dependencies are not pinned.">
                     <span className={classes.secondary}>Saved link is not reproducible: some dependencies are not pinned.</span>
-                    <span className={classes.narrowReproducibilityWarning}>Unpinned dependencies</span>
+                    <span className={classes.narrowReproducibilityWarning}>Link not reproducible</span>
                 </Caption1>
             )}
             {!actions.availability.save && <Caption1 className={classes.secondary}>Save unavailable</Caption1>}

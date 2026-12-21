@@ -443,9 +443,11 @@ for (const { runtime, source, saveCommand } of [
         await expect(warning).toBeVisible();
         await page.setViewportSize({ width: 320, height: 700 });
         await expect(warning).toBeVisible();
-        await expect(warning.getByText("Unpinned dependencies", { exact: true })).toBeVisible();
+        await expect(warning.getByText("Link not reproducible", { exact: true })).toBeVisible();
         const status = page.getByRole("group", { name: "Playground status" });
         const runState = status.getByText("Idle", { exact: true });
+        await expect(warning).toBeInViewport({ ratio: 1 });
+        await expect(runState).toBeInViewport({ ratio: 1 });
         const warningBounds = await warning.boundingBox();
         const runStateBounds = await runState.boundingBox();
         const statusBounds = await status.boundingBox();
