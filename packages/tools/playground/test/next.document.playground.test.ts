@@ -343,6 +343,62 @@ for (const { status, restore } of [
     });
 }
 
+test("History restoration clears preparation errors after navigating during Save As", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    const releaseSave = Promise.withResolvers<void>();
+    const first = BuildPlaygroundDocumentEnvelope({
+        ...CreateDefaultDocument("classic"),
+        files: { "index.js": "// First history snippet" },
+    });
+    const validSecond = CreateDefaultDocument("esm-module");
+    const second = BuildPlaygroundDocumentEnvelope({
+        ...validSecond,
+        files: { "index.js": `import "./missing.js";\n${validSecond.files["index.js"]}` },
+    });
+    const response = (record: typeof first) => {
+        const { payload, ...metadata } = record;
+        return { ...metadata, jsonPayload: payload };
+    };
+    await page.route("https://snippet.babylonjs.com/**", async (route) => {
+        const request = route.request();
+        if (request.method() === "POST") {
+            await releaseSave.promise;
+            await route.fulfill({ json: { id: "SAVECOPY", version: 0 } });
+            return;
+        }
+        await route.fulfill({ json: response(request.url().includes("/HISTORYA/") ? first : second) });
+    });
+    const url = new URL(nextUrl!);
+    url.hash = "HISTORYA";
+    await page.goto(url.href);
+    const editor = page.getByTestId("playground-next-monaco");
+    const source = editor.locator(".view-lines");
+    await expect(source).toContainText("First history snippet");
+    await page.evaluate(() => (location.hash = "HISTORYB#7"));
+    await expect(source).toContainText("missing.js");
+
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await page.getByRole("radio", { name: "Problems" }).click();
+    const problems = page.getByTestId("playground-next-problems-pane");
+    await expect(problems).toContainText("missing.js");
+    await editor.getByRole("textbox").press("ControlOrMeta+a");
+    await page.keyboard.insertText(validSecond.files["index.js"]);
+
+    const post = page.waitForRequest((request) => request.url() === "https://snippet.babylonjs.com/" && request.method() === "POST");
+    await page.getByRole("button", { name: "Save As", exact: true }).click();
+    await post;
+    try {
+        await page.goBack();
+        await expect(page).toHaveURL(url.href);
+    } finally {
+        releaseSave.resolve();
+    }
+
+    await expect(source).toContainText("First history snippet");
+    await expect(problems).not.toContainText("missing.js");
+    await expect(problems.getByText("No problems detected.")).toBeVisible();
+});
+
 for (const { runtime, source, saveCommand } of [
     { runtime: "babylon-esm", source: `import "./unfinished.js";\nexport const unfinished = true;`, saveCommand: "Save" },
     {
@@ -382,8 +438,30 @@ for (const { runtime, source, saveCommand } of [
         await expect(sourceLines).toContainText(marker);
         await page.getByRole("button", { name: saveCommand, exact: true }).click();
         await expect(page).toHaveURL(saveCommand === "Save" ? /#UNVERIFIED#1$/ : /#UNVERIFIEDCOPY$/);
-        const warning = page.getByText("Saved link is not reproducible:", { exact: false });
+        const warningText = "Saved link is not reproducible: some dependencies are not pinned.";
+        const warning = page.getByTitle(warningText);
         await expect(warning).toBeVisible();
+        await page.setViewportSize({ width: 320, height: 700 });
+        await expect(warning).toBeVisible();
+        await expect(warning.getByText("Link not reproducible", { exact: true })).toBeVisible();
+        const status = page.getByRole("group", { name: "Playground status" });
+        const runState = status.getByText("Idle", { exact: true });
+        await expect(warning).toBeInViewport({ ratio: 1 });
+        await expect(runState).toBeInViewport({ ratio: 1 });
+        const warningBounds = await warning.boundingBox();
+        const runStateBounds = await runState.boundingBox();
+        const statusBounds = await status.boundingBox();
+        expect(warningBounds).not.toBeNull();
+        expect(runStateBounds).not.toBeNull();
+        expect(statusBounds).not.toBeNull();
+        expect(warningBounds!.x).toBeGreaterThanOrEqual(statusBounds!.x);
+        expect(warningBounds!.x + warningBounds!.width).toBeLessThanOrEqual(statusBounds!.x + statusBounds!.width);
+        expect(warningBounds!.y).toBeGreaterThanOrEqual(statusBounds!.y);
+        expect(warningBounds!.y + warningBounds!.height).toBeLessThanOrEqual(statusBounds!.y + statusBounds!.height);
+        expect(runStateBounds!.x).toBeGreaterThanOrEqual(statusBounds!.x);
+        expect(runStateBounds!.x + runStateBounds!.width).toBeLessThanOrEqual(statusBounds!.x + statusBounds!.width);
+        expect(runStateBounds!.y).toBeGreaterThanOrEqual(statusBounds!.y);
+        expect(runStateBounds!.y + runStateBounds!.height).toBeLessThanOrEqual(statusBounds!.y + statusBounds!.height);
         await page.reload();
         await expect(sourceLines).toContainText(marker);
         await expect(warning).toBeVisible();

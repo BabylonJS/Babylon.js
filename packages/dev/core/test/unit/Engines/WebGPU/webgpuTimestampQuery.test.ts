@@ -2,7 +2,7 @@ import { type QueryType } from "core/Engines/WebGPU/webgpuConstants";
 import { ComputeShader } from "core/Compute/computeShader.pure";
 import { WebGPUClearQuad } from "core/Engines/WebGPU/webgpuClearQuad";
 import { WebGPUPerfCounter } from "core/Engines/WebGPU/webgpuPerfCounter";
-import { WebGPUQuerySet } from "core/Engines/WebGPU/webgpuQuerySet";
+import { ReadQueryValue, WebGPUQuerySet } from "core/Engines/WebGPU/webgpuQuerySet";
 import { WebGPURenderTargetWrapper } from "core/Engines/WebGPU/webgpuRenderTargetWrapper";
 import { WebGPUDurationMeasure, WebGPUTimestampQuery } from "core/Engines/WebGPU/webgpuTimestampQuery";
 import { WebGPUEngine, type WebGPUEngineOptions } from "core/Engines/webgpuEngine";
@@ -275,6 +275,32 @@ describe("WebGPU frame timestamps", () => {
 
         expect(order).toEqual(["submit", "released"]);
         expect(after).not.toBe(before);
+    });
+});
+
+describe("WebGPU numeric query readback", () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it("reads full occlusion counts and subtracts large timestamps without BigInt", async () => {
+        const t = setup();
+        const counts = new BigUint64Array([0n, 0x1_0000_0007n]).buffer;
+        const timestamps = new BigUint64Array([0x20_0000_ffff_ffffn, 0x20_0001_0000_0000n]).buffer;
+        vi.stubGlobal("BigUint64Array", undefined);
+        vi.stubGlobal("BigInt", undefined);
+        const querySet = new WebGPUQuerySet(t.engine as any, 2, "timestamp" as QueryType, t.device as any, t.bufferManager as any);
+
+        t.getMappedRange.mockReturnValueOnce(counts);
+        await expect(querySet.readValues(0, 2)).resolves.toEqual(new Float64Array([0, 0x1_0000_0007]));
+        t.getMappedRange.mockReturnValueOnce(counts);
+        const raw = (await querySet.readRawValues(0, 2))!;
+        expect(raw.buffer).not.toBe(counts);
+        expect(ReadQueryValue(raw, 1)).toBe(0x1_0000_0007);
+        t.getMappedRange.mockReturnValueOnce(counts.slice(8));
+        await expect(querySet.readValue(1)).resolves.toBe(0x1_0000_0007);
+        t.getMappedRange.mockReturnValueOnce(timestamps);
+        await expect(querySet.readTwoValuesAndSubtract()).resolves.toBe(1);
     });
 });
 
@@ -738,7 +764,7 @@ function pooledQuerySet(canUseMultipleBuffers: boolean) {
 }
 
 const Readers = [
-    { reader: "readValues", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readValues(0, 2), value: new BigUint64Array([1000n, 3500n]) },
+    { reader: "readValues", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readValues(0, 2), value: new Float64Array([1000, 3500]) },
     { reader: "readValue", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readValue(0), value: 1000 },
     { reader: "readTwoValuesAndSubtract", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readTwoValuesAndSubtract(0), value: 2500 },
 ];
@@ -798,7 +824,7 @@ describe("WebGPU query set disposed during a readback", () => {
             const pending = q.querySet.readValues(0, 2);
             await tick();
             q.buffers[q.buffers.length - 1].mapped();
-            await expect(pending).resolves.toEqual(new BigUint64Array([1000n, 3500n]));
+            await expect(pending).resolves.toEqual(new Float64Array([1000, 3500]));
         }
         // The query buffer and one readback buffer, for the three readbacks.
         expect(q.buffers).toHaveLength(2);
@@ -936,6 +962,7 @@ describe("WebGPU frame-only timing scope isolation and counter gating", () => {
     });
 
     it("snapshots gpuTimingScope in the WebGPUEngine constructor across caller option mutation and re-initialization", async () => {
+        vi.stubGlobal("BigUint64Array", undefined);
         const createdQuerySets: GPUQuerySetDescriptor[] = [];
         const makeMockDevice = () => {
             const createBuffer = () => ({ mapAsync: vi.fn(async () => {}), getMappedRange: vi.fn(() => new ArrayBuffer(16)), unmap: vi.fn(), destroy: vi.fn() });
@@ -1028,6 +1055,8 @@ describe("WebGPU frame-only timing scope isolation and counter gating", () => {
         options.gpuTimingScope = "frame-and-passes";
 
         await engine.initAsync();
+        expect(engine.getCaps().supportOcclusionQuery).toBe(true);
+        expect(engine.getCaps().timerQuery).toBe(true);
         engine.enableGPUTimingMeasurements = true;
         expect(createdQuerySets.at(-1)?.count).toBe(2);
         expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
@@ -1043,6 +1072,7 @@ describe("WebGPU frame-only timing scope isolation and counter gating", () => {
 describe("WebGPUDurationMeasure empty compute pass fallback", () => {
     afterEach(() => {
         vi.restoreAllMocks();
+        vi.unstubAllGlobals();
     });
 
     function setupComputeDevice() {
@@ -1105,6 +1135,27 @@ describe("WebGPUDurationMeasure empty compute pass fallback", () => {
         t.submitEncoders();
         expect(await pending).toBe(0);
         expect(t.createComputePipelineAsync).not.toHaveBeenCalled();
+    });
+
+    it("discards an all-zero frame and records the next frame with BigInt and BigUint64Array unavailable", async () => {
+        const t = setupComputeDevice();
+        t.getMappedRange.mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer).mockReturnValueOnce(new BigUint64Array([5000n, 9200n]).buffer);
+        const query = new WebGPUTimestampQuery(t.engine as any, t.device as any, t.bufferManager as any, false);
+        query.enable = true;
+        vi.stubGlobal("BigUint64Array", undefined);
+        vi.stubGlobal("BigInt", undefined);
+
+        for (const expectedCount of [0, 1]) {
+            const e = t.makeEncoder();
+            query.startFrame(e as any);
+            query.endFrame(e as any);
+            t.submitEncoders();
+            await tick();
+            expect(query.gpuFrameTimeCounter.count).toBe(expectedCount);
+        }
+
+        expect(t.createComputePipelineAsync).toHaveBeenCalledOnce();
+        expect(query.gpuFrameTimeCounter.current).toBe(4200);
     });
 
     it("arms a cached 1x1x1 no-op compute dispatch asynchronously after observing [0n, 0n], uses fallback descriptors outside the dispatches, and reuses it across measures on the same device", async () => {
@@ -1260,7 +1311,7 @@ describe("WebGPUDurationMeasure empty compute pass fallback", () => {
         expect(t.recordedPasses[5].setPipeline).toHaveBeenCalledWith(t.pipeline);
     });
 
-    it("reuses a single instance-owned onRawValues callback across stop() calls and omits it once fallback is active", async () => {
+    it("reuses a single instance-owned zero timestamp callback across stop() calls and omits it once fallback is active", async () => {
         const t = setupComputeDevice();
         t.getMappedRange
             .mockReturnValueOnce(new BigUint64Array([1000n, 3500n]).buffer)
