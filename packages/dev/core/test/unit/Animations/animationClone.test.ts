@@ -77,6 +77,26 @@ describe("Animation.clone", () => {
             expect(clipped.getEasingFunction()).toBe(easingFunction);
         });
 
+        it("keeps the easing function of a key in AnimationGroup.ClipKeys", () => {
+            animation.getKeys()[0].easingFunction = { ease: (gradient) => gradient };
+
+            const clipped = AnimationGroup.ClipKeys(CreateGroup(), 0, 1, "clipped").targetedAnimations[0].animation;
+
+            // The key is linear, which takes precedence over the cubic easing of the animation (1.25).
+            expect(clipped.evaluate(5)).toBeCloseTo(5);
+            expect(clipped.evaluate(5)).toBeCloseTo(animation.evaluate(5));
+        });
+
+        it("keeps the easing function of a key for the rest of a segment split by AnimationGroup.ClipFrames", () => {
+            animation.getKeys()[0].easingFunction = { ease: (gradient) => gradient };
+
+            const clipped = AnimationGroup.ClipFrames(CreateGroup(), 5, 10, "clipped").targetedAnimations[0].animation;
+
+            // The key is linear, which takes precedence over the cubic easing of the animation (5.625).
+            expect(clipped.evaluate(2.5)).toBeCloseTo(7.5);
+            expect(clipped.evaluate(2.5)).toBeCloseTo(animation.evaluate(7.5));
+        });
+
         it("keeps the easing function in Mesh.clone", () => {
             const mesh = new Mesh("mesh", scene);
             mesh.animations.push(animation);
