@@ -320,6 +320,9 @@ export function evaluatePBROpenPBRSpecularModelTests(engineName: "webgl2" | "web
                 openpbr.baseMetalness = 1;
                 openpbr.specularRoughness = 0.3;
                 openpbr.specularColor = tint;
+                // Compare the lobes alone: without its BRDF lookup table, OpenPBRMaterial doesn't compensate the lobe for
+                // multiple scattering, which PBRMaterial's direct lights don't do either.
+                openpbr.environmentBRDFTexture = null;
                 return {
                     pbr: { dielectric: await render(createPBR(0)), half: await render(createPBR(0.5)), metal: await render(createPBR(1)) },
                     openpbrMetal: await render(openpbr),
