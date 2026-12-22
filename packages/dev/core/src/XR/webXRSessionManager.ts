@@ -1,5 +1,5 @@
 import { Logger } from "../Misc/logger";
-import { type Observer, Observable } from "../Misc/observable";
+import { EventState, Observer, Observable } from "../Misc/observable";
 import { type Nullable } from "../types";
 import { type IDisposable, type Scene } from "../scene";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture";
@@ -22,6 +22,56 @@ import {
 } from "./webXRGraphicsBinding";
 import { type AbstractEngine } from "../Engines/abstractEngine";
 
+// Notifies every observer of an observable in order while preserving Observable.notifyObservers dispatch semantics
+// (notifyIfTriggered, scope, mask, unregisterOnNextCall, skipNextObservers) and continuing past a throwing observer;
+// returns the first error thrown, if any.
+function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T, mandatoryObservers?: WeakSet<Observer<any>>, mask: number = -1): Nullable<{ error: unknown }> {
+    if (observable.notifyIfTriggered) {
+        // Record triggered state on the observable before dispatching observers (matching Observable.notifyObservers),
+        // using notifyObserver with an already-unregistered marker so no callback runs here and late subscribers still see the event.
+        const marker = new Observer<T>(() => {}, 0);
+        marker._willBeUnregistered = true;
+        observable.notifyObserver(marker, eventData, mask);
+    }
+    let failure: Nullable<{ error: unknown }> = null;
+    if (!observable.hasObservers()) {
+        return null;
+    }
+    const state = new EventState(mask);
+    state.lastReturnValue = eventData;
+    let skipped = false;
+    for (const observer of observable.observers.slice()) {
+        if (observer._willBeUnregistered) {
+            continue;
+        }
+        const isMandatory = !!mandatoryObservers?.has(observer);
+        if (skipped && !isMandatory) {
+            continue;
+        }
+        if (observer.mask & mask) {
+            if (observer.unregisterOnNextCall) {
+                observable.remove(observer);
+            }
+            if (isMandatory) {
+                state.skipNextObservers = false;
+            }
+            try {
+                if (observer.scope) {
+                    state.lastReturnValue = observer.callback.apply(observer.scope, [eventData, state]);
+                } else {
+                    state.lastReturnValue = observer.callback(eventData, state);
+                }
+            } catch (error) {
+                failure ||= { error };
+            }
+        }
+        if (!isMandatory && state.skipNextObservers) {
+            skipped = true;
+        }
+    }
+    return failure;
+}
+
 // XRSession.updateRenderState returns nothing per the WebXR spec; some runtimes return a promise.
 function IsPromiseLike(value: unknown): value is PromiseLike<void> {
     return typeof value === "object" && value !== null && typeof Reflect.get(value, "then") === "function";
@@ -41,7 +91,9 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     private _sessionMode: XRSessionMode;
     private _onEngineDisposedObserver: Nullable<Observer<AbstractEngine>>;
     private _sessionCleanup: Nullable<() => void> = null;
+    private _sessionId = 0;
     private _referenceSpaceInitialized = false;
+    private readonly _mandatorySessionEndedObservers = new WeakSet<Observer<any>>();
     /**
      * The render state requests that set layers in the current session, see {@link _requestRenderState}.
      */
@@ -86,12 +138,21 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     private _retiredLayers: Array<{ wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>; frame: Nullable<XRFrame>; timestamp: number }> = [];
     private _removeRetirementObservers: Nullable<() => void> = null;
+    private _retirementFrameObserver: Nullable<Observer<XRFrame>> = null;
+    private _retirementSessionEndedObserver: Nullable<Observer<any>> = null;
+    private _retirementCleanupObserver: Nullable<Observer<void>> = null;
     /**
      * Whether the session manager confirmed that the session it cleaned up has ended. It is false while cleaning up after
      * `session.end()` failed, when the runtime may still be running the session.
      * @internal
      */
     public _sessionEndConfirmed = true;
+    /**
+     * Notified synchronously once {@link initializeSessionAsync} publishes a newly acquired native session,
+     * before {@link onXRSessionInit} observers run, so callers can record ownership even if init fails.
+     * @internal
+     */
+    public _onSessionAcquired: Nullable<(session: XRSession) => void> = null;
 
     /**
      * The base reference space from which the session started. good if you want to reset your
@@ -126,10 +187,22 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     /**
      * Notified once the session has ended, after {@link onXRSessionEnded}, whether the session's end event or the
      * manager's own cleanup ended it. Unlike the public observables, {@link dispose} does not clear it: dispose() starts an
-     * asynchronous exit and clears those before it completes. Observers release what they hold for the session.
+     * asynchronous exit and clears those before it completes. Observers release what they hold for the session; every
+     * observer is notified even if an earlier one throws.
      * @internal
      */
     public readonly _onSessionCleanupObservable = new Observable<void>();
+    // The pointer ids given to the controllers of the XR features (see _allocatePointerId)
+    private static _NextPointerId = 200;
+    private static readonly _DefaultPointerOwner = {};
+    // Pointer ids used during the current XR session, keyed by controller owner so near and far features
+    // sharing a numeric id do not unregister each other's session-end hover sweep entry.
+    private readonly _sessionPointerIds = new Map<number, Set<object>>();
+    // The frame observers of the runInXRFrame callbacks the current session queued (see runInXRFrame), in their places among
+    // the other frame observers: the session's end removes those that have not run, so that none reaches a frame of a later
+    // session. Weak: an observer that has run is removed from the frame observable, and from here with it.
+    private readonly _sessionFrameCallbacks = new WeakSet<Observer<XRFrame>>();
+    private _hasSessionFrameCallbacks = false;
     /**
      * Fires when the xr session is initialized: right after requestSession was called and returned with a successful result
      */
@@ -189,6 +262,23 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     }
 
     /**
+     * @internal
+     * Registers a mandatory session-end teardown observer on {@link onXRSessionEnded} that still runs during session
+     * teardown even if an earlier public observer sets `eventState.skipNextObservers = true`.
+     */
+    public _addMandatorySessionEndedObserver(
+        callback: (eventData: any, eventState: EventState) => void,
+        mask?: number,
+        insertFirst?: boolean,
+        scope?: any,
+        unregisterOnFirstCall?: boolean
+    ): Observer<any> {
+        const observer = this.onXRSessionEnded._addWithoutNotifyIfTriggered(callback, mask, insertFirst, scope, unregisterOnFirstCall);
+        this._mandatorySessionEndedObservers.add(observer);
+        return observer;
+    }
+
+    /**
      * Constructs a WebXRSessionManager, this must be initialized within a user action before usage
      * @param scene The scene which the session should be created for
      */
@@ -204,7 +294,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             this.dispose();
         });
 
-        this.onXRSessionEnded.add(() => {
+        this._addMandatorySessionEndedObserver(() => {
             // Set the scene's pointer camera to null to stop the XR camera being used for picking.
             scene.cameraToUseForPointers = null;
         });
@@ -267,16 +357,22 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     public async exitXRAsync() {
         if (this.session && this.inXRSession) {
+            const session = this.session;
+            const sessionCleanup = this._sessionCleanup;
             try {
-                await this.session.end();
+                await session.end();
             } catch {
                 Logger.Warn("Could not end XR session.");
-                this._sessionEndConfirmed = false;
+                if (this.session === session && this._sessionCleanup === sessionCleanup) {
+                    this._sessionEndConfirmed = false;
+                }
             }
-            try {
-                this._sessionCleanup?.();
-            } catch {
-                Logger.Warn("Could not fully clean up XR state after the session ended.");
+            if (sessionCleanup && this._sessionCleanup === sessionCleanup) {
+                try {
+                    sessionCleanup();
+                } catch {
+                    Logger.Warn("Could not fully clean up XR state after the session ended.");
+                }
             }
         }
     }
@@ -472,6 +568,9 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns a promise which will resolve once the session has been initialized
      */
     public async initializeSessionAsync(xrSessionMode: XRSessionMode = "immersive-vr", xrSessionInit: XRSessionInit = {}): Promise<XRSession> {
+        const onSessionAcquired = this._onSessionAcquired;
+        this._onSessionAcquired = null;
+
         const isWebGPU = !!this._engine?.isWebGPU;
         if (isWebGPU && !IsWebGPUXREngineCompatible(this._engine!)) {
             throw new Error(WebGPUXREngineNotCompatibleErrorMessage);
@@ -502,6 +601,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             throw error;
         }
 
+        this._sessionId++;
         this.session = session;
         this._layerRequests = null;
         this._pendingBaseLayer = null;
@@ -532,11 +632,42 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             const engine = this._engine;
 
             try {
+                // Every end observer, then every cleanup observer, runs even after one throws: each releases what it holds
+                // for the session (the features manager detaches the features, the input removes its sources), and the ones
+                // after it would otherwise hold theirs. The first error surfaces once all have run.
+                const endFailure = NotifyEveryObserver(this.onXRSessionEnded, null, this._mandatorySessionEndedObservers);
+                const cleanupFailure = NotifyEveryObserver(this._onSessionCleanupObservable, undefined);
+                let failure = endFailure || cleanupFailure;
+                // No frame follows the end of the session: what waited for its next frame does not wait for a later
+                // session's, and a press the session's inputs dispatched whose pointer up was left for that frame (e.g. by a
+                // feature detached at the end) is canceled now, once every observer has released its own. Only those presses:
+                // an application's own simulated presses go on, whatever their pointer ids, and so do another manager's.
+                if (this._hasSessionFrameCallbacks) {
+                    this._hasSessionFrameCallbacks = false;
+                    for (const observer of this.onXRFrameObservable.observers) {
+                        if (this._sessionFrameCallbacks.has(observer)) {
+                            this.onXRFrameObservable.remove(observer);
+                        }
+                    }
+                }
                 try {
-                    // Notify frame observers
-                    this.onXRSessionEnded.notifyObservers(null);
-                } finally {
-                    this._onSessionCleanupObservable.notifyObservers();
+                    this.scene._inputManager._cancelSimulatedPresses(this);
+                } catch (error) {
+                    failure ||= { error };
+                }
+                if (this._sessionPointerIds.size > 0) {
+                    const sessionPointerIds = Array.from(this._sessionPointerIds.keys());
+                    this._sessionPointerIds.clear();
+                    for (const pointerId of sessionPointerIds) {
+                        try {
+                            this.scene._inputManager._simulatePointerOut(pointerId, this);
+                        } catch (error) {
+                            failure ||= { error };
+                        }
+                    }
+                }
+                if (failure) {
+                    throw failure.error;
                 }
             } finally {
                 try {
@@ -557,14 +688,15 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             }
         };
         this._sessionCleanup = cleanupSession;
-        this.session.addEventListener("end", cleanupSession, { once: true });
+        onSessionAcquired?.(session);
+        session.addEventListener("end", cleanupSession, { once: true });
 
         try {
             this.onXRSessionInit.notifyObservers(session);
         } catch (error) {
             let sessionEnded = false;
             try {
-                await this.session.end();
+                await session.end();
                 sessionEnded = true;
             } catch {
                 Logger.Warn("Could not end XR session after initialization failed.");
@@ -651,29 +783,53 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns a promise that will resolve once the reference space has been set
      */
     public async setReferenceSpaceTypeAsync(referenceSpaceType: XRReferenceSpaceType = "local-floor"): Promise<XRReferenceSpace> {
+        const originatingSession = this.session;
+        const originatingSessionId = this._sessionId;
+        const ensureOriginatingSessionActive = () => {
+            if (!originatingSession || !this.inXRSession || this.session !== originatingSession || this._sessionId !== originatingSessionId) {
+                throw new Error("XR session ended before reference space initialization completed.");
+            }
+        };
+        ensureOriginatingSessionActive();
+
         let referenceSpace: XRReferenceSpace;
         let viewerReferenceSpace: Nullable<XRReferenceSpace> = null;
         try {
-            referenceSpace = await this.session.requestReferenceSpace(referenceSpaceType);
+            referenceSpace = await originatingSession.requestReferenceSpace(referenceSpaceType);
         } catch (rejectionReason) {
+            ensureOriginatingSessionActive();
             Logger.Error("XR.requestReferenceSpace failed for the following reason: ");
             Logger.Error(rejectionReason);
             Logger.Log('Defaulting to universally-supported "viewer" reference space type.');
 
             try {
-                viewerReferenceSpace = (await this.session.requestReferenceSpace("viewer")) as XRReferenceSpace;
+                viewerReferenceSpace = (await originatingSession.requestReferenceSpace("viewer")) as XRReferenceSpace;
+                ensureOriginatingSessionActive();
                 const heightCompensation = new XRRigidTransform({ x: 0, y: -this.defaultHeightCompensation, z: 0 });
                 referenceSpace = viewerReferenceSpace.getOffsetReferenceSpace(heightCompensation);
             } catch (rejectionReason) {
+                ensureOriginatingSessionActive();
                 Logger.Error(rejectionReason);
                 // eslint-disable-next-line no-throw-literal
                 throw 'XR initialization failed: required "viewer" reference space type not supported.';
             }
         }
+        ensureOriginatingSessionActive();
         // create viewer reference space before setting the first reference space
-        this.viewerReferenceSpace = viewerReferenceSpace ?? ((await this.session.requestReferenceSpace("viewer")) as XRReferenceSpace);
+        let resolvedViewerReferenceSpace = viewerReferenceSpace;
+        if (!resolvedViewerReferenceSpace) {
+            try {
+                resolvedViewerReferenceSpace = (await originatingSession.requestReferenceSpace("viewer")) as XRReferenceSpace;
+            } catch (rejectionReason) {
+                ensureOriginatingSessionActive();
+                throw rejectionReason;
+            }
+            ensureOriginatingSessionActive();
+        }
+        this.viewerReferenceSpace = resolvedViewerReferenceSpace;
         // initialize the base and offset (currently the same)
         this.referenceSpace = this.baseReferenceSpace = referenceSpace;
+        ensureOriginatingSessionActive();
         this.onXRReferenceSpaceInitialized.notifyObservers(referenceSpace);
         return this.referenceSpace;
     }
@@ -1012,21 +1168,33 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * end of the session, while a base layer switch is pending or a layer is retired.
      */
     private _observeFrameStarts(): void {
+        if (this._removeRetirementObservers && this._retirementFrameObserver && this._retirementSessionEndedObserver) {
+            return;
+        }
+        const disposeAll = () => {
+            this._pendingBaseLayer = null;
+            this._baseLayerNotInEffect = false;
+            this._disposeRetiredLayers(null);
+        };
         if (!this._removeRetirementObservers) {
-            const disposeAll = () => {
-                this._pendingBaseLayer = null;
-                this._baseLayerNotInEffect = false;
-                this._disposeRetiredLayers(null);
-            };
-            const frameObserver = this.onXRFrameObservable.add((frame) => this._onFrameStart(frame), undefined, true);
-            const sessionEndedObserver = this.onXRSessionEnded.add(disposeAll);
             // dispose() clears the public observables before the session it ends has ended; this one survives that.
-            const sessionCleanupObserver = this._onSessionCleanupObservable.add(disposeAll);
+            // Install guaranteed cleanup and the remover before invoking public observable hooks so retired layers
+            // and any already-installed frame observer are still released at session end if a public hook throws.
+            this._retirementCleanupObserver = this._onSessionCleanupObservable.add(disposeAll);
             this._removeRetirementObservers = () => {
-                this.onXRFrameObservable.remove(frameObserver);
-                this.onXRSessionEnded.remove(sessionEndedObserver);
-                this._onSessionCleanupObservable.remove(sessionCleanupObserver);
+                this.onXRFrameObservable.remove(this._retirementFrameObserver);
+                this.onXRSessionEnded.remove(this._retirementSessionEndedObserver);
+                this._onSessionCleanupObservable.remove(this._retirementCleanupObserver);
+                this._retirementFrameObserver = null;
+                this._retirementSessionEndedObserver = null;
+                this._retirementCleanupObserver = null;
             };
+        }
+        if (!this._retirementFrameObserver) {
+            this._retirementFrameObserver = this.onXRFrameObservable.add((frame) => this._onFrameStart(frame), undefined, true);
+        }
+        if (!this._retirementSessionEndedObserver) {
+            this._retirementSessionEndedObserver = this._addMandatorySessionEndedObserver(disposeAll);
         }
     }
 
@@ -1384,13 +1552,67 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     /**
      * Run a callback in the xr render loop
      * @param callback the callback to call when in XR Frame
-     * @param ignoreIfNotInSession if no session is currently running, run it first thing on the next session
+     * @param ignoreIfNotInSession if true (the default), the callback runs in the current session only: it is ignored if no
+     * session is running, and dropped if the session ends before its next frame. If false and no session is running, it runs
+     * first thing on the next session.
      */
     public runInXRFrame(callback: () => void, ignoreIfNotInSession = true): void {
         if (this.inXRFrameLoop) {
             callback();
         } else if (this.inXRSession || !ignoreIfNotInSession) {
-            this.onXRFrameObservable.addOnce(callback);
+            // In its place among the frame observers, whichever way it is queued
+            const observer = this.onXRFrameObservable.addOnce(callback);
+            if (this.inXRSession && ignoreIfNotInSession) {
+                this._sessionFrameCallbacks.add(observer);
+                this._hasSessionFrameCallbacks = true;
+            }
+        }
+    }
+
+    /**
+     * Gives a controller of an XR feature the pointer id its simulated pointer events carry. Every controller of every feature
+     * gets its own, so that two inputs never share a pointer (Pointer Events: a pointerId identifies one pointer). The presses
+     * the features dispatch belong to this manager (see InputManager._simulatePointerDown): when the session ends, those
+     * still held are canceled, and no other press is.
+     * @param owner optional controller registration owner for per-controller unregistration
+     * @returns the pointer id
+     * @internal
+     */
+    public _allocatePointerId(owner?: object): number {
+        const id = WebXRSessionManager._NextPointerId++;
+        this._registerSessionPointerId(id, owner);
+        return id;
+    }
+
+    /**
+     * Records a feature-allocated pointer id as belonging to the active XR session so its hover is retired when the session ends.
+     * @param pointerId the pointer id
+     * @param owner optional controller registration owner for per-controller unregistration
+     * @internal
+     */
+    public _registerSessionPointerId(pointerId: number, owner: object = WebXRSessionManager._DefaultPointerOwner): void {
+        let owners = this._sessionPointerIds.get(pointerId);
+        if (!owners) {
+            owners = new Set<object>();
+            this._sessionPointerIds.set(pointerId, owners);
+        }
+        owners.add(owner);
+    }
+
+    /**
+     * Removes a controller's pointer id registration from the active XR session once its detach cleanup has finished.
+     * @param pointerId the pointer id
+     * @param owner optional controller registration owner for per-controller unregistration
+     * @internal
+     */
+    public _unregisterSessionPointerId(pointerId: number, owner: object = WebXRSessionManager._DefaultPointerOwner): void {
+        const owners = this._sessionPointerIds.get(pointerId);
+        if (!owners) {
+            return;
+        }
+        owners.delete(owner);
+        if (owners.size === 0) {
+            this._sessionPointerIds.delete(pointerId);
         }
     }
 

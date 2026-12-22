@@ -368,11 +368,26 @@ export function BindIBLParameters(
  * @param ubo The uniform buffer to update
  * @param reflectionTexture The IBL texture
  * @param realTimeFiltering Whether realtime filtering of IBL texture is being used
+ * @param effect The effect drawing (its defines select the sampler bound for a mirror's eye layers in multiview)
  */
-export function BindIBLSamplers(scene: Scene, defines: any, ubo: UniformBuffer, reflectionTexture: Nullable<BaseTexture> = null, realTimeFiltering: boolean = false): void {
+export function BindIBLSamplers(
+    scene: Scene,
+    defines: any,
+    ubo: UniformBuffer,
+    reflectionTexture: Nullable<BaseTexture> = null,
+    realTimeFiltering: boolean = false,
+    effect: Nullable<Effect> = null
+): void {
     if (reflectionTexture && MaterialFlags.ReflectionTextureEnabled) {
         if (defines.LODBASEDMICROSFURACE) {
-            ubo.setTexture("reflectionSampler", reflectionTexture);
+            // (bound for each draw: a single view checks no more than its defines)
+            ubo.setTexture(
+                "reflectionSampler",
+                defines.MULTIVIEW || defines.REFLECTIONMAP_EYE_LAYERS ? GetReflectionSamplerTexture(reflectionTexture, defines, effect) : reflectionTexture
+            );
+        } else if ((defines.MULTIVIEW || defines.REFLECTIONMAP_EYE_LAYERS) && EffectHasDefine(effect, "REFLECTIONMAP_EYE_LAYERS")) {
+            // sampled with texture LOD (the background material's TEXTURELODSUPPORT)
+            ubo.setTexture("reflectionSampler", GetReflectionSamplerTexture(reflectionTexture, defines, effect));
         } else {
             ubo.setTexture("reflectionSampler", reflectionTexture._lodTextureMid || reflectionTexture);
             ubo.setTexture("reflectionSamplerLow", reflectionTexture._lodTextureLow || reflectionTexture);
@@ -468,12 +483,37 @@ export function BindBonesParameters(mesh?: AbstractMesh, effect?: Effect, prePas
 
             if (matrices) {
                 effect.setMatrices("mBones", matrices);
-                if (prePassConfiguration && mesh.getScene().prePassRenderer && mesh.getScene().prePassRenderer!.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE)) {
-                    if (!prePassConfiguration.previousBones[mesh.uniqueId]) {
-                        prePassConfiguration.previousBones[mesh.uniqueId] = matrices.slice();
+                const scene = mesh.getScene();
+                const prePassRenderer = scene.prePassRenderer;
+                const currentPrePassRT = prePassRenderer?.getRenderTarget?.();
+                const effectWritesSkinnedVelocity =
+                    typeof effect.defines === "string"
+                        ? EffectHasDefine(effect, "BONES_VELOCITY_ENABLED") && (EffectHasDefine(effect, "PREPASS_VELOCITY") || EffectHasDefine(effect, "PREPASS_VELOCITY_LINEAR"))
+                        : true;
+                if (
+                    prePassConfiguration &&
+                    prePassRenderer &&
+                    prePassRenderer.enabled &&
+                    (!currentPrePassRT || currentPrePassRT.enabled) &&
+                    effectWritesSkinnedVelocity &&
+                    (prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE) !== -1 || prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE) !== -1)
+                ) {
+                    const isExcluded = !!prePassRenderer.excludedSkinnedMesh && prePassRenderer.excludedSkinnedMesh.indexOf(mesh) !== -1;
+                    if (isExcluded) {
+                        // When a mesh is excluded after a velocity-writing shader is already compiled and still bound,
+                        // bind the current pose as mPreviousBones so bone velocity is zero without advancing or allocating history.
+                        if (typeof effect.defines === "string") {
+                            effect.setMatrices("mPreviousBones", matrices);
+                        }
+                    } else {
+                        // the bones of the prepass target and view being rendered (each target and rig eye has its own)
+                        const history = prePassConfiguration._getEyeConfiguration(scene, currentPrePassRT);
+                        if (!history.previousBones[mesh.uniqueId]) {
+                            history.previousBones[mesh.uniqueId] = matrices.slice();
+                        }
+                        effect.setMatrices("mPreviousBones", history.previousBones[mesh.uniqueId]);
+                        CopyBonesTransformationMatrices(matrices, history.previousBones[mesh.uniqueId]);
                     }
-                    effect.setMatrices("mPreviousBones", prePassConfiguration.previousBones[mesh.uniqueId]);
-                    CopyBonesTransformationMatrices(matrices, prePassConfiguration.previousBones[mesh.uniqueId]);
                 }
             }
         }
@@ -579,6 +619,34 @@ function GetLightSamplerCount(defines: any, lightIndex: number, isWebGPU: boolea
         samplerCount += isWebGPU ? 1 : 2;
     }
 
+    return samplerCount;
+}
+
+/**
+ * @internal
+ * Counts the fragment texture units an effect uses once PrepareDefinesForLights has prepared its defines, as that function
+ * counts them: the units of the material, the environment and the renderer, and those the lights and shadows it kept take.
+ * @param scene the scene the effect renders
+ * @param material the material of the effect
+ * @param defines the defines of the effect, with its lights prepared
+ * @returns the number of fragment texture units
+ */
+export function _GetFragmentSamplerUnitsUsed(scene: Scene, material: Material, defines: any): number {
+    const isWebGPU = scene.getEngine().isWebGPU;
+    let samplerCount = GetSharedSamplerCount(scene, material, defines);
+    if (defines["AREALIGHTUSED"]) {
+        samplerCount += 2;
+    }
+    if (defines["SPECULARTERM"] && defines["SPECULAR"]) {
+        samplerCount++;
+    }
+    for (let lightIndex = 0; lightIndex < (defines["LIGHTCOUNT"] ?? 0); lightIndex++) {
+        samplerCount += GetLightSamplerCount(defines, lightIndex, isWebGPU);
+        // As BudgetShadowSamplers counts them
+        if (defines["SHADOW" + lightIndex]) {
+            samplerCount += defines["SHADOWPCSS" + lightIndex] ? 2 : 1;
+        }
+    }
     return samplerCount;
 }
 
@@ -1613,7 +1681,7 @@ const EffectDefineCaches = /*#__PURE__*/ new Map<string, WeakMap<Effect, boolean
  * @returns whether the effect was compiled with the define
  */
 export function EffectHasDefine(effect: Nullable<Effect>, define: string): boolean {
-    if (!effect) {
+    if (!effect || typeof effect.defines !== "string") {
         return false;
     }
     let cache = EffectDefineCaches.get(define);
@@ -1623,7 +1691,19 @@ export function EffectHasDefine(effect: Nullable<Effect>, define: string): boole
     }
     let hasDefine = cache.get(effect);
     if (hasDefine === undefined) {
-        hasDefine = effect.defines.indexOf(`#define ${define}\n`) !== -1;
+        const needle = `#define ${define}`;
+        const defines = effect.defines;
+        let index = defines.indexOf(needle);
+        hasDefine = false;
+        while (index !== -1) {
+            const prevChar = index > 0 ? defines.charCodeAt(index - 1) : 10;
+            const nextChar = defines.charCodeAt(index + needle.length);
+            if ((prevChar === 10 || prevChar === 13) && (Number.isNaN(nextChar) || nextChar === 10 || nextChar === 13)) {
+                hasDefine = true;
+                break;
+            }
+            index = defines.indexOf(needle, index + needle.length);
+        }
         cache.set(effect, hasDefine);
     }
     return hasDefine;
@@ -1736,6 +1816,79 @@ export function _AreLightsReadyForEffect(effect: Effect, lights: ArrayLike<Nulla
         }
     }
     return true;
+}
+
+/**
+ * Prepares the defines of a 2D reflection texture sampled in projection mode (a mirror) for multiview: when the texture rendered the view
+ * of each eye in a layer (see GetMultiviewEyeLayers), the material samples its eye's layer with its eye's view-projection.
+ * @param texture the reflection texture
+ * @param defines the defines of the material (REFLECTION, REFLECTIONMAP_3D, REFLECTIONMAP_PROJECTION and MULTIVIEW prepared)
+ * @param canSampleLayers whether the material's shader can sample the layers in its current configuration
+ */
+export function PrepareDefinesForReflectionEyeLayers(texture: Nullable<BaseTexture>, defines: any, canSampleLayers = true): void {
+    // (prepared for each draw: a single view, its defines off, checks no more)
+    if (!defines.MULTIVIEW && !defines.REFLECTIONMAP_EYE_LAYERS) {
+        return;
+    }
+    const eyeLayers =
+        canSampleLayers && defines.REFLECTION && !defines.REFLECTIONMAP_3D && defines.REFLECTIONMAP_PROJECTION ? GetMultiviewEyeLayers(texture, defines.MULTIVIEW) : null;
+    const highp = EyeLayersNeedHighPrecision(eyeLayers);
+    if (defines.REFLECTIONMAP_EYE_LAYERS !== !!eyeLayers || defines.REFLECTIONMAP_EYE_LAYERS_HIGHP !== highp) {
+        defines.REFLECTIONMAP_EYE_LAYERS = !!eyeLayers;
+        defines.REFLECTIONMAP_EYE_LAYERS_HIGHP = highp;
+        defines.markAsUnprocessed();
+    }
+}
+
+/**
+ * Prepares the defines of a 2D texture sampled in projection mode (a refraction, a mirror reflection) for multiview: when the texture rendered
+ * the view of each eye in a layer (see GetMultiviewEyeLayers), the material samples its eye's layer with its eye's view-projection.
+ * @param texture the texture
+ * @param defines the defines of the material (MULTIVIEW prepared)
+ * @param define the define of the layers
+ * @param highpDefine the define selecting their precision (the define of the layers with "_HIGHP")
+ * @param sampledInProjection whether the material samples the texture in projection mode, in a configuration that can sample the layers
+ */
+export function PrepareDefinesForEyeLayers(texture: Nullable<BaseTexture>, defines: any, define: string, highpDefine: string, sampledInProjection: boolean): void {
+    // (prepared for each draw: a single view, its defines off, checks no more)
+    if (!defines.MULTIVIEW && !defines[define]) {
+        return;
+    }
+    const eyeLayers = sampledInProjection ? GetMultiviewEyeLayers(texture, defines.MULTIVIEW) : null;
+    const highp = EyeLayersNeedHighPrecision(eyeLayers);
+    if (defines[define] !== !!eyeLayers || defines[highpDefine] !== highp) {
+        defines[define] = !!eyeLayers;
+        defines[highpDefine] = highp;
+        defines.markAsUnprocessed();
+    }
+}
+
+/**
+ * Gets the texture to bind as the reflection sampler of an effect: the eye layers of the texture when the effect drawing was compiled to
+ * sample them (it can be the previous variant while the next one compiles), else the texture itself
+ * @param texture the reflection texture
+ * @param defines the defines of the material
+ * @param effect the effect drawing
+ * @returns the texture to bind
+ */
+export function GetReflectionSamplerTexture(texture: BaseTexture, defines: any, effect: Nullable<Effect>): Nullable<ThinTexture> {
+    return GetEyeLayersSamplerTexture(texture, defines, effect, "REFLECTIONMAP_EYE_LAYERS");
+}
+
+/**
+ * Gets the texture to bind as the sampler of a texture sampled in projection mode (see PrepareDefinesForEyeLayers): its eye layers when the
+ * effect drawing was compiled to sample them (it can be the previous variant while the next one compiles), else the texture itself
+ * @param texture the texture
+ * @param defines the defines of the material
+ * @param effect the effect drawing
+ * @param define the define of the layers
+ * @returns the texture to bind
+ */
+export function GetEyeLayersSamplerTexture(texture: BaseTexture, defines: any, effect: Nullable<Effect>, define: string): Nullable<ThinTexture> {
+    if ((defines.MULTIVIEW || defines[define]) && EffectHasDefine(effect, define)) {
+        return (texture as RenderTargetTexture)._eyeLayersTexture;
+    }
+    return texture;
 }
 
 /**
@@ -1981,6 +2134,53 @@ export function PrepareUniformsAndSamplersForLight(
         samplersList.push("lightDataTexture" + lightIndex);
         if (!clusteredLightStorageBuffer) {
             samplersList.push("tileMaskTexture" + lightIndex);
+        }
+    }
+}
+
+/**
+ * @internal
+ * Adds the uniforms and samplers of the light's kind that the lists of a light slot lack: those PrepareUniformsAndSamplersForLight adds
+ * after the ones every light of the slot uses. A node material keeps its lists from one effect to the next, so they hold the slot's
+ * resources from the light the slot had then, which can be of another kind, and it updates only their buffers (updateOnlyBuffersList).
+ * @param lightIndex defines the light index
+ * @param uniformsList The uniform list
+ * @param samplersList The sampler list
+ * @param projectedLightTexture defines if projected texture must be used
+ * @param iesLightTexture defines if IES texture must be used
+ * @param clusteredLightTextures defines if the clustered light textures must be used
+ * @param rectAreaLightTexture defines if rect area light is using a emission texture.
+ * @param clusteredLightStorageBuffer defines if the clustered light tile mask uses a storage buffer instead of a texture
+ */
+export function AddMissingUniformsAndSamplersOfLightKind(
+    lightIndex: number,
+    uniformsList: string[],
+    samplersList: string[],
+    projectedLightTexture?: any,
+    iesLightTexture = false,
+    clusteredLightTextures = false,
+    rectAreaLightTexture = false,
+    clusteredLightStorageBuffer = false
+): void {
+    const addIfMissing = (list: string[], name: string) => {
+        if (list.indexOf(name) === -1) {
+            list.push(name);
+        }
+    };
+    if (projectedLightTexture) {
+        addIfMissing(samplersList, "projectionLightTexture" + lightIndex);
+        addIfMissing(uniformsList, "textureProjectionMatrix" + lightIndex);
+    }
+    if (iesLightTexture) {
+        addIfMissing(samplersList, "iesLightTexture" + lightIndex);
+    }
+    if (rectAreaLightTexture) {
+        addIfMissing(samplersList, "rectAreaLightEmissionTexture" + lightIndex);
+    }
+    if (clusteredLightTextures) {
+        addIfMissing(samplersList, "lightDataTexture" + lightIndex);
+        if (!clusteredLightStorageBuffer) {
+            addIfMissing(samplersList, "tileMaskTexture" + lightIndex);
         }
     }
 }

@@ -696,8 +696,14 @@ export class Spherical {
      * @returns the updated ref
      */
     public static FromVector3ToRef(vector: DeepImmutable<Vector3>, ref: Spherical): Spherical {
+        if (vector.x === 0 && vector.y === 0 && vector.z === 0) {
+            ref.radius = 0;
+            ref.theta = 0;
+            ref.phi = 0;
+            return ref;
+        }
         ref.radius = vector.length();
-        ref.theta = Math.acos(vector.y / ref.radius);
+        ref.theta = Math.atan2(Math.hypot(vector.x, vector.z), vector.y);
         ref.phi = Math.atan2(vector.z, vector.x);
         return ref;
     }

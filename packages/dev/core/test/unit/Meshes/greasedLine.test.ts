@@ -4,6 +4,7 @@ import { CreateGreasedLine } from "core/Meshes";
 import { GreasedLineMeshMaterialType } from "core/Materials/GreasedLine/greasedLineMaterialInterfaces";
 import { GreasedLineMaterialDefaults } from "core/Materials/GreasedLine/greasedLineMaterialDefaults";
 import type { GreasedLineSimpleMaterial } from "core/Materials/GreasedLine/greasedLineSimpleMaterial";
+import { vi } from "vitest";
 
 describe("GreasedLine", () => {
     let engine: NullEngine;
@@ -19,6 +20,62 @@ describe("GreasedLine", () => {
     afterEach(() => {
         scene.dispose();
         engine.dispose();
+    });
+
+    it("should preserve the submesh when setPoints keeps the same geometry range", () => {
+        const line = CreateGreasedLine("line", { points: [-1, 0, 0, 1, 0, 0] }, {}, scene);
+        const subMesh = line.subMeshes[0];
+        const indices = line.getIndices()!;
+        const slice = vi.spyOn(indices, "slice");
+
+        line.setPoints([[-1, 1, 0, 1, -1, 0]]);
+
+        expect(line.subMeshes[0]).toBe(subMesh);
+        expect(slice).not.toHaveBeenCalled();
+        slice.mockRestore();
+    });
+
+    it("should recreate the submesh when setPoints increases the geometry range", () => {
+        const line = CreateGreasedLine("line", { points: [-1, 0, 0, 1, 0, 0] }, {}, scene);
+        const subMesh = line.subMeshes[0];
+
+        line.setPoints([[-2, 0, 0, -1, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0, 3, 0, 0, 4, 1, 0, 5, 0, 0, 6, 1, 0, 7, 0, 0]]);
+
+        expect(line.subMeshes[0]).not.toBe(subMesh);
+    });
+
+    it("should recreate the submesh when same-range topology changes", () => {
+        const line = CreateGreasedLine(
+            "line",
+            {
+                points: [
+                    [-1, 0, 0, 1, 0, 0],
+                    [-2, 0, 0, 0, 1, 0, 2, 0, 0],
+                ],
+            },
+            {},
+            scene
+        );
+        const subMesh = line.subMeshes[0];
+
+        line.setPoints([
+            [-1, 0, 0, 0, 1, 0, 1, 0, 0],
+            [-2, 0, 0, 2, 0, 0],
+        ]);
+
+        expect(line.subMeshes[0]).not.toBe(subMesh);
+    });
+
+    it("should invalidate collision geometry when same-range points move", () => {
+        const line = CreateGreasedLine("line", { points: [-1, 0, 0, 1, 0, 0] }, {}, scene);
+        const subMesh = line.subMeshes[0];
+        subMesh._lastColliderWorldVertices = [{ x: 0, y: 0, z: 0 }];
+        subMesh._trianglePlanes = [{} as never];
+
+        line.setPoints([[-1, 1, 0, 1, -1, 0]]);
+
+        expect(subMesh._lastColliderWorldVertices).toBeNull();
+        expect(subMesh._trianglePlanes).toHaveLength(0);
     });
 
     describe("dispose and recreate with MATERIAL_TYPE_SIMPLE", () => {

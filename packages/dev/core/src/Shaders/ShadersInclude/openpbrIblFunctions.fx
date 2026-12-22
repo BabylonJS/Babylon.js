@@ -143,6 +143,25 @@
         return reflectionCoords;
     }
 
+    #ifdef REFLECTIONMAP_3D
+        // Maps a world-space direction, such as a refracted one, to the direction that samples the environment, as
+        // createReflectionCoords maps the reflected direction of a cubic map: parallax-corrected for a local cubemap,
+        // rotated and flipped for an inverted cubic map, then flipped for opposite Z.
+        #define pbr_inline
+        vec3 createReflectionCoordsFromDirection(in vec3 vPositionW, in vec3 directionW)
+        {
+            #if defined(REFLECTIONMAP_CUBIC) && defined(USE_LOCAL_REFLECTIONMAP_CUBIC)
+                directionW = parallaxCorrectNormal(vPositionW, directionW, vReflectionSize, vReflectionPosition);
+            #endif
+            vec3 reflectionCoords = computeCubicCoordsFromDirection(directionW, reflectionMatrix);
+
+            #ifdef REFLECTIONMAP_OPPOSITEZ
+                reflectionCoords.z *= -1.0;
+            #endif
+            return reflectionCoords;
+        }
+    #endif
+
     #define pbr_inline
     #define inline
     vec3 sampleRadiance(
@@ -238,10 +257,10 @@
         reflectionLOD = reflectionLOD * vReflectionMicrosurfaceInfos.y + vReflectionMicrosurfaceInfos.z;
 
         #ifdef REALTIME_FILTERING
-            vec3 view = (reflectionMatrix * vec4(viewDirectionW, 0.0)).xyz;
-            vec3 tangent = (reflectionMatrix * vec4(geoInfo.anisotropicTangent, 0.0)).xyz;
-            vec3 bitangent = (reflectionMatrix * vec4(geoInfo.anisotropicBitangent, 0.0)).xyz;
-            vec3 normal = (reflectionMatrix * vec4(normalW, 0.0)).xyz;
+            vec3 view = computeCubicCoordsFromDirection(viewDirectionW, reflectionMatrix);
+            vec3 tangent = computeCubicCoordsFromDirection(geoInfo.anisotropicTangent, reflectionMatrix);
+            vec3 bitangent = computeCubicCoordsFromDirection(geoInfo.anisotropicBitangent, reflectionMatrix);
+            vec3 normal = computeCubicCoordsFromDirection(normalW, reflectionMatrix);
             #ifdef REFLECTIONMAP_OPPOSITEZ
                 view.z *= -1.0;
                 tangent.z *= -1.0;
@@ -293,10 +312,7 @@
                     } else {
                         reflectionCoords = reflect(-viewDirectionW, bentNormal);
                     }
-                    reflectionCoords = vec3(reflectionMatrix * vec4(reflectionCoords, 0));
-                    #ifdef REFLECTIONMAP_OPPOSITEZ
-                        reflectionCoords.z *= -1.0;
-                    #endif
+                    reflectionCoords = createReflectionCoordsFromDirection(positionW, reflectionCoords);
                 #else
                     vec3 sampleDirection;
                     if (isRefraction) {

@@ -1,7 +1,7 @@
 import { type Nullable } from "core/types";
 import { type Material } from "core/Materials/material";
 
-import { type IMaterial } from "../glTFLoaderInterfaces";
+import { type IMaterial, type ITextureInfo } from "../glTFLoaderInterfaces";
 import { type IGLTFLoaderExtension } from "../glTFLoaderExtension";
 import { GLTFLoader } from "../glTFLoader.pure";
 import { type IKHRMaterialsDiffuseRoughness } from "babylonjs-gltf2interface";
@@ -67,6 +67,7 @@ export class KHR_materials_diffuse_roughness implements IGLTFLoaderExtension {
         adapter.baseDiffuseRoughness = properties.diffuseRoughnessFactor ?? 0;
 
         if (properties.diffuseRoughnessTexture) {
+            (properties.diffuseRoughnessTexture as ITextureInfo).nonColorData = true;
             promises.push(
                 this._loader.loadTextureInfoAsync(`${context}/diffuseRoughnessTexture`, properties.diffuseRoughnessTexture, (texture) => {
                     texture.name = `${babylonMaterial.name} (Diffuse Roughness)`;

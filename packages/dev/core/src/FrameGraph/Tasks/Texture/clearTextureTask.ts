@@ -1,4 +1,4 @@
-import { type FrameGraph, type FrameGraphTextureHandle, type FrameGraphRenderPass } from "core/index";
+import { type FrameGraph, type FrameGraphTextureHandle, type FrameGraphRenderPass, type FrameGraphRenderContext } from "core/index";
 import { Color4, TmpColors } from "../../../Maths/math.color.pure";
 import { FrameGraphTaskMultiRenderTarget } from "../../frameGraphTaskMultiRenderTarget";
 import { backbufferColorTextureHandle } from "../../frameGraphTypes";
@@ -73,7 +73,13 @@ export class FrameGraphClearTextureTask extends FrameGraphTaskMultiRenderTarget 
         return "FrameGraphClearTextureTask";
     }
 
-    public record(skipCreationOfDisabledPasses = false): FrameGraphRenderPass {
+    /**
+     * Records the clear texture task into the frame graph.
+     * @param skipCreationOfDisabledPasses defines whether disabled passes should be skipped
+     * @param additionalExecute defines an optional callback executed by the pass
+     * @returns the recorded render pass
+     */
+    public record(skipCreationOfDisabledPasses = false, additionalExecute?: (context: FrameGraphRenderContext) => void): FrameGraphRenderPass {
         if (this.targetTexture === undefined && this.depthTexture === undefined) {
             throw new Error(`FrameGraphClearTextureTask ${this.name}: targetTexture and depthTexture can't both be undefined.`);
         }
@@ -133,6 +139,7 @@ export class FrameGraphClearTextureTask extends FrameGraphTaskMultiRenderTarget 
             }
 
             context.clearAttachments(color, attachments, !!this.clearColor, !!this.clearDepth, !!this.clearStencil, this.stencilValue);
+            additionalExecute?.(context);
         });
 
         if (!skipCreationOfDisabledPasses) {

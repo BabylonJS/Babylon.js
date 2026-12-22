@@ -33,6 +33,12 @@ void main() {
     uv = 0.5 * position.xy + vec2(0.5);
 
     #if COMPUTE_WORLD_RAY
+    #ifdef MULTIVIEW
+    // Both eyes render at once: each eye sees the sky through its own view and (off-axis) projection.
+    mat4 inverseViewProjectionOfEye = gl_ViewID_OVR == 0u ? inverseViewProjectionWithoutTranslation : inverseViewProjectionWithoutTranslationR;
+    positionOnNearPlane = (inverseViewProjectionOfEye * vec4(position.xy, nearPlaneNDC, 1.)).xyz;
+    #else
     positionOnNearPlane = (inverseViewProjectionWithoutTranslation * vec4(position.xy, nearPlaneNDC, 1.)).xyz;
+    #endif
     #endif
 }
