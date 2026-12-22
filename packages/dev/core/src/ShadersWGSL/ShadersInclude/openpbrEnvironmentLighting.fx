@@ -266,6 +266,10 @@
 
     // Conductor IBL Fresnel
     var conductorIblFresnel: vec3f = computeConductorIblFresnel(baseConductorReflectance, baseGeoInfo.environmentBrdf);
+    #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
+        // OpenPBR: F_metal = specular_weight * F82(base_color, specular_color).
+        conductorIblFresnel *= specular_weight;
+    #endif
     #ifdef THIN_FILM
         // Conductor thin film — keep using coloredF0 (no scalar IOR available for metals).
         // Normal-incidence F0 for energy-correct split-sum magnitude.
@@ -355,20 +359,13 @@
             );
         #else
             var forwardScatteredEnvironmentLight: vec3f = vec3f(0., 0., 0.);
+            // The refraction samples the reflection texture, so it maps the refracted direction as the reflection maps its own.
             #ifdef DISPERSION
                 for (var i: i32 = 0; i < 3; i++) {
-                    var iblRefractionCoords: vec3f = refractedViewVectors[i];
+                    let iblRefractionCoords: vec3f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, refractedViewVectors[i]);
             #else
-                var iblRefractionCoords: vec3f = refractedViewVector;
+                let iblRefractionCoords: vec3f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, refractedViewVector);
             #endif
-            #ifdef REFRACTED_ENVIRONMENT_OPPOSITEZ
-                iblRefractionCoords.z *= -1.0f;
-            #endif
-            #ifdef REFRACTED_ENVIRONMENT_LOCAL_CUBE
-                iblRefractionCoords = parallaxCorrectNormal(fragmentInputs.vPositionW, refractedViewVector, uniforms.refractionSize, uniforms.refractionPosition);
-            #endif
-
-            iblRefractionCoords = (uniforms.reflectionMatrix * vec4f(iblRefractionCoords, 0.0f)).xyz;
             #ifdef DISPERSION
                 forwardScatteredEnvironmentLight[i] = sampleRadiance(transmission_roughness_alpha, uniforms.vReflectionMicrosurfaceInfos.rgb, uniforms.vReflectionInfos
                     , baseGeoInfo

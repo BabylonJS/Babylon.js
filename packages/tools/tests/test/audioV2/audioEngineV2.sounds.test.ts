@@ -28,4 +28,26 @@ test.describe("AudioEngineV2 sounds", () => {
 
         expect(soundCount).toBe(0);
     });
+
+    test("Sound metadata should be readable in onNodeRemovedObservable when sound is disposed", async ({ page }) => {
+        const removedMetadata = await page.evaluate(async () => {
+            const audioEngine = await AudioV2Test.CreateAudioEngineAsync();
+            const sound = await AudioV2Test.CreateSoundAsync(audioTestConfig.pulseTrainSoundFile);
+
+            sound.metadata = { id: "test-record" };
+
+            let metadata: any = undefined;
+            audioEngine.onNodeRemovedObservable.add((node) => {
+                if (node === sound) {
+                    metadata = node.metadata;
+                }
+            });
+
+            sound.dispose();
+
+            return metadata;
+        });
+
+        expect(removedMetadata).toEqual({ id: "test-record" });
+    });
 });

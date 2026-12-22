@@ -5,6 +5,8 @@ import { type FunctionComponent, type PropsWithChildren } from "react";
 type CollapseProps = {
     visible: boolean;
     orientation?: "horizontal" | "vertical";
+    /** Keeps stateful children mounted while hidden when the caller can guarantee they will not be portalled. */
+    unmountOnExit?: boolean;
 };
 
 const useCollapseStyles = makeStyles({
@@ -30,11 +32,10 @@ export const Collapse: FunctionComponent<PropsWithChildren<CollapseProps>> = (pr
     Collapse.displayName = "Collapse";
     const classes = useCollapseStyles();
 
-    // Since portalling breaks DOM hierarchy, `unmountOnExit` is required to ensure descendants are unmounted when the logical ancestor collapses.
-    // If this is a breaking change, the alternative would be creating a context to pass the `visible` state down to the descendants.
+    // Portalled descendants must normally unmount when their logical ancestor collapses. Stateful shell panes opt out only while docked.
 
     return (
-        <FluentCollapse visible={props.visible} orientation={props.orientation} unmountOnExit>
+        <FluentCollapse visible={props.visible} orientation={props.orientation} unmountOnExit={props.unmountOnExit ?? true}>
             <div className={`${classes.collapseContent} ${props.orientation === "horizontal" ? classes.horizontal : classes.vertical}`}>{props.children}</div>
         </FluentCollapse>
     );

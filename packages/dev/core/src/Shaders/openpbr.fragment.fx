@@ -2,7 +2,7 @@
 
 #define CUSTOM_FRAGMENT_EXTENSION
 
-#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL) || !defined(NORMAL) || defined(FORCENORMALFORWARD) || defined(SPECULARAA)
+#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL) || defined(EMISSION_COAT_NORMAL) || !defined(NORMAL) || defined(FORCENORMALFORWARD) || defined(SPECULARAA)
 #extension GL_OES_standard_derivatives : enable
 #endif
 
@@ -28,6 +28,7 @@ precision highp float;
 
 // Declaration
 #include<__decl__openpbrFragment>
+#include<multiviewEyeDeclaration>
 
 #include<pbrFragmentExtraDeclaration>
 #include<__decl__lightFragment>[0..maxSimultaneousLights]
@@ -51,6 +52,7 @@ precision highp float;
 #include<pbrBRDFFunctions>
 #include<hdrFilteringFunctions>
 #include<pbrDirectLightingFunctions>
+#include<openpbrDirectLightingFunctions>
 #include<pbrIBLFunctions>
 #include<openpbrNormalMapFragmentMainFunctions>
 #include<openpbrNormalMapFragmentFunctions>
@@ -109,6 +111,10 @@ void main(void) {
     // _____________________________ Geometry Information ____________________________
     #include<pbrBlockNormalGeometric>
     vec3 coatNormalW = normalW;
+    #ifdef EMISSION_COAT
+        // The normal of the emission's own coat: the geometric normal, unless openpbrNormalMapFragment perturbs it.
+        vec3 emissionCoatNormalW = normalW;
+    #endif
 
     #include<openpbrNormalMapFragment>
 
@@ -210,7 +216,7 @@ void main(void) {
 
     // Base Metallic
     ReflectanceParams baseConductorReflectance;
-    baseConductorReflectance = conductorReflectance(base_color, specular_color, specular_weight);
+    baseConductorReflectance = conductorReflectance(base_color, specular_color);
 
     // Absorption for entire volume thickness
     vec3 volume_absorption = vec3(1.0);
@@ -325,11 +331,21 @@ void main(void) {
                 // transmission_roughness_alpha = transmission_roughness;
             #else
 
-                #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING
+                // With multiview, each eye convolves the irradiance of its own view, which the geometry buffer holds for each eye
+                #if defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) && (!defined(MULTIVIEW) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS))
                     // If we have a precomputed multi-scatter texture, we can use the scatter vector to sample it and get a more accurate scattered environment light.
                     // This allows us to capture higher order scattering effects that aren't possible with just a single scatter sample.
                     vec3 mfp = vec3(100.0) / volumeParams.extinction_coeff;
-                    vec3 scattered_light_from_irradiance_texture = sss_convolve(sceneIrradianceSampler, sceneDepthSampler, renderTargetSize, mfp, projection, inverseProjection, SSS_SAMPLE_COUNT, noise.xy);
+                    #ifdef MULTIVIEW
+                        vec3 scattered_light_from_irradiance_texture;
+                        if (vEyeLayer < 0.5) {
+                            scattered_light_from_irradiance_texture = sss_convolve(sceneIrradianceSampler, sceneDepthSampler, renderTargetSize, sssFragmentViewport, sssTextureViewport, mfp, projection, inverseProjection, SSS_SAMPLE_COUNT, noise.xy);
+                        } else {
+                            scattered_light_from_irradiance_texture = sss_convolve(sceneIrradianceSamplerR, sceneDepthSamplerR, renderTargetSize, sssFragmentViewport, sssTextureViewport, mfp, projectionR, inverseProjectionR, SSS_SAMPLE_COUNT, noise.xy);
+                        }
+                    #else
+                        vec3 scattered_light_from_irradiance_texture = sss_convolve(sceneIrradianceSampler, sceneDepthSampler, renderTargetSize, sssFragmentViewport, sssTextureViewport, mfp, projection, inverseProjection, SSS_SAMPLE_COUNT, noise.xy);
+                    #endif
                     float numLights = float(LIGHTCOUNT);
                     #ifdef REFLECTION
                         numLights += 1.0;
@@ -484,6 +500,40 @@ void main(void) {
         material_surface_emission *=  vEmissionColorInfos.y;
     #endif
     material_surface_emission *= vLightingIntensity.y;
+    // OpenPBR puts emission beneath the coat. As in the reference open_pbr_surface graph, the coat tints it by
+    // coat_color and passes its Fresnel transmission: lerp(1, coat_color * (1 - F_coat(NdotV)), coat_weight).
+    // The reflectance has coat_weight folded into F0 and F90, so its Schlick value is coat_weight * F_coat.
+    #ifdef EMISSION_COAT
+        // The emission has a coat of its own (OpenPBRMaterial._setEmissionCoat): its color and weight are in
+        // vEmissionCoat, its IOR in vEmissionCoatIor, and its textures apply as the coat's own do.
+        vec3 emission_coat_color = vEmissionCoat.rgb;
+        float emission_coat_weight = vEmissionCoat.a;
+        // Its textures read the shared varying of their UV set, so their texture matrix applies here.
+        #ifdef EMISSION_COAT_WEIGHT
+            vec2 emissionCoatWeightUV = (emissionCoatWeightMatrix * vec4(vEmissionCoatWeightUV, 1.0, 0.0)).xy;
+            emission_coat_weight *= TEXRD(emissionCoatWeightSampler, emissionCoatWeightUV + uvOffset).r;
+        #endif
+        #ifdef EMISSION_COAT_COLOR
+            vec2 emissionCoatColorUV = (emissionCoatColorMatrix * vec4(vEmissionCoatColorUV, 1.0, 0.0)).xy;
+            vec3 emissionCoatColorFromTexture = TEXRD(emissionCoatColorSampler, emissionCoatColorUV + uvOffset).rgb;
+            #ifdef EMISSION_COAT_COLOR_GAMMA
+                emission_coat_color *= toLinearSpace(emissionCoatColorFromTexture);
+            #else
+                emission_coat_color *= emissionCoatColorFromTexture;
+            #endif
+            emission_coat_color *= vEmissionCoatColorInfos.y;
+        #endif
+        ReflectanceParams emissionCoatReflectance = dielectricReflectance(vEmissionCoatIor, 1.0, vec3(1.0), emission_coat_weight);
+        // As geometryInfo takes NdotV for the coat.
+        float emissionCoatNdotV = absEps(dot(emissionCoatNormalW, viewDirectionW));
+    #else
+        vec3 emission_coat_color = coat_color;
+        float emission_coat_weight = coat_weight;
+        ReflectanceParams emissionCoatReflectance = coatReflectance;
+        float emissionCoatNdotV = coatGeoInfo.NdotV;
+    #endif
+    float coatEmissionFresnel = fresnelSchlickGGX(min(emissionCoatNdotV, 1.0), emissionCoatReflectance.F0, emissionCoatReflectance.F90);
+    material_surface_emission *= mix(vec3(1.0), emission_coat_color, emission_coat_weight) - emission_coat_color * coatEmissionFresnel;
 
     // _____________________________ Final Color Composition ________________________
     #define CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION

@@ -36,6 +36,8 @@ function GetColorTextureSpace(texture: Nullable<BaseTexture>): TextureColorSpace
 export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
     private _material: OpenPBRMaterial;
     private _specWorkflow: boolean = false;
+    // Whether copySurfaceToCoatAsync has turned the coat into a tint over the whole surface.
+    private _hasSurfaceTintCoat: boolean = false;
     /**
      * Creates a new instance of the OpenPBRMaterialLoadingAdapter.
      * @param material - The OpenPBR material to adapt.
@@ -1584,6 +1586,23 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
         const origCoatColor = this._material.coatColor.clone();
         const origCoatColorTexture = this._material.coatColorTexture;
         const origCoatNormalTexture = this._material.geometryCoatNormalTexture;
+
+        // glTF puts emission under its clearcoat but not under the tint this coat is about to carry, so the emission keeps
+        // the glTF coat alone, with its own textures and normal: below, the coat's are merged with the tint and the base
+        // normal. Only the first call sees that coat; a second one sees the tint coat of the first. Without a coat
+        // weight, the textures can't change the emission, so they aren't kept for it.
+        if (!this._hasSurfaceTintCoat) {
+            this._hasSurfaceTintCoat = true;
+            const hasCoat = origCoatWeight > 0;
+            this._material._setEmissionCoat(
+                origCoatWeight,
+                origCoatColor,
+                this._material.coatIor,
+                hasCoat ? origCoatWeightTexture : null,
+                hasCoat ? origCoatColorTexture : null,
+                hasCoat ? origCoatNormalTexture : null
+            );
+        }
 
         const origCoatWeightCol4 = new Color4(origCoatWeight, origCoatWeight, origCoatWeight, origCoatWeight);
         const weightCol4 = new Color4(weight, weight, weight, weight);

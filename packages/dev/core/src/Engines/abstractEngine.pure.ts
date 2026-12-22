@@ -405,6 +405,36 @@ export abstract class AbstractEngine {
     public abstract areAllEffectsReady(): boolean;
 
     /**
+     * Same as areAllEffectsReady, leaving some effects out. Engines that do not track readiness effect by effect keep them in.
+     * @internal
+     */
+    public _areAllEffectsReadyExcept(_ignoredEffects: ReadonlySet<Effect>): boolean {
+        return this.areAllEffectsReady();
+    }
+
+    /**
+     * Runs the action and adds the effects that it creates to the set. Engines that cannot leave effects out of their readiness only run the action.
+     * @internal
+     */
+    public _collectCreatedEffects(action: () => void, _created: Set<Effect>): void {
+        action();
+    }
+
+    /**
+     * Empties a set filled by _collectCreatedEffects and lets go of it
+     * @internal
+     */
+    public _releaseCreatedEffects(created: Set<Effect>): void {
+        created.clear();
+    }
+
+    /**
+     * Number of render targets currently checking or drawing their own content. An effect requested from there is not a request of the ordinary scene.
+     * @internal
+     */
+    public _renderTargetWorkDepth = 0;
+
+    /**
      * @internal
      */
     public abstract _executeWhenRenderingStateIsCompiled(pipelineContext: IPipelineContext, action: () => void): void;
@@ -769,35 +799,45 @@ export abstract class AbstractEngine {
         this._contextWasLost = false;
     }
 
+    protected _onContextRestoreFailed(_error: unknown): void {
+        // Hook for subclasses to clean up/settle recovery tracking when restoration throws.
+    }
+
     protected _restoreEngineAfterContextLost(initEngine: () => void | Promise<void>): void {
         // Adding a timeout to avoid race condition at browser level
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
         setTimeout(async () => {
-            this._clearEmptyResources();
-            if (this._lazyClearPending) {
-                this._cancelLazyClear();
-            }
-
-            const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
-            const depthFunc = this._depthCullingState.depthFunc;
-            const depthMask = this._depthCullingState.depthMask;
-            const stencilTest = this._stencilState.stencilTest;
-
-            // Rebuild context
-            try {
-                await initEngine();
-            } catch (error) {
-                Logger.Error(`${this.name}: context restoration failed: ${String(error)}`);
+            if (this._isDisposed) {
                 return;
             }
-            this._rebuildGraphicsResources();
+            try {
+                this._clearEmptyResources();
+                if (this._lazyClearPending) {
+                    this._cancelLazyClear();
+                }
 
-            this._depthCullingState.depthTest = depthTest;
-            this._depthCullingState.depthFunc = depthFunc;
-            this._depthCullingState.depthMask = depthMask;
-            this._stencilState.stencilTest = stencilTest;
+                const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
+                const depthFunc = this._depthCullingState.depthFunc;
+                const depthMask = this._depthCullingState.depthMask;
+                const stencilTest = this._stencilState.stencilTest;
 
-            this._flagContextRestored();
+                // Rebuild context
+                await initEngine();
+                if (this._isDisposed) {
+                    return;
+                }
+                this._rebuildGraphicsResources();
+
+                this._depthCullingState.depthTest = depthTest;
+                this._depthCullingState.depthFunc = depthFunc;
+                this._depthCullingState.depthMask = depthMask;
+                this._stencilState.stencilTest = stencilTest;
+
+                this._flagContextRestored();
+            } catch (error) {
+                Logger.Error(`${this.name}: context restoration failed: ${String(error)}`);
+                this._onContextRestoreFailed(error);
+            }
         }, 0);
     }
 
@@ -1772,6 +1812,48 @@ export abstract class AbstractEngine {
         return this._cachedViewport;
     }
 
+    private readonly _fragmentViewport = { x: 0, y: 0, width: 0, height: 0 };
+
+    /**
+     * @internal
+     * Gets the current viewport in the coordinates the shaders give their fragments (gl_FragCoord in GLSL, the position builtin in WGSL), in
+     * pixels of the bound framebuffer. A viewport that does not start at the corner of the framebuffer (the eyes of a stereo rig side by side
+     * in one framebuffer) gets fragment coordinates that start at its origin: what is indexed by the position of a fragment on the screen
+     * (a tile of lights, a noise pattern) must be indexed relative to that origin and size to be the same in each viewport.
+     * The full framebuffer is returned until a viewport is set.
+     * @returns the origin and the size of the viewport (a shared object, read it right away)
+     */
+    public _getViewportInFragmentCoordinates(): Readonly<{ x: number; y: number; width: number; height: number }> {
+        const viewport = this._viewportCached;
+        const result = this._fragmentViewport;
+        // the viewport of the graphics API is made of integers
+        const width = Math.floor(viewport.z);
+        const height = Math.floor(viewport.w);
+        if (width <= 0 || height <= 0) {
+            result.x = 0;
+            result.y = 0;
+            result.width = this.getRenderWidth();
+            result.height = this.getRenderHeight();
+            return result;
+        }
+        result.x = Math.floor(viewport.x);
+        result.y = this._getViewportFragmentY(Math.floor(viewport.y), height);
+        result.width = width;
+        result.height = height;
+        return result;
+    }
+
+    /**
+     * @internal
+     * Gets the vertical origin of a viewport in fragment coordinates, from its origin in the coordinates of setViewport (from the bottom)
+     * @param y the vertical origin of the viewport, in pixels from the bottom of the framebuffer
+     * @param _height the height of the viewport, in pixels
+     * @returns the vertical origin of the viewport in fragment coordinates (gl_FragCoord starts at the bottom of the framebuffer)
+     */
+    protected _getViewportFragmentY(y: number, _height: number): number {
+        return y;
+    }
+
     /**
      * Set the WebGL's viewport
      * @param viewport defines the viewport element to be used
@@ -2123,31 +2205,36 @@ export abstract class AbstractEngine {
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
             // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
 
+            const effectiveFormat = (texture.format !== -1 ? texture.format : format) ?? undefined;
+            const effectiveType = texture.type !== -1 ? texture.type : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+
             if (this._isUploadableDecodedPixels(buffer)) {
                 onload(<ImageBitmap>buffer);
             } else if (!fromData || isBase64) {
                 if (buffer && (typeof (<HTMLImageElement>buffer).decoding === "string" || (<ImageBitmap>buffer).close)) {
                     onload(<HTMLImageElement>buffer);
                 } else {
-                    AbstractEngine._FileToolsLoadImage(
+                    this._loadTextureImage(
                         url || "",
                         onload,
                         onInternalError,
                         scene ? scene.offlineProvider : null,
                         mimeType,
                         texture.invertY && this._features.needsInvertingBitmap ? { imageOrientation: "flipY" } : undefined,
-                        this
+                        effectiveFormat,
+                        effectiveType
                     );
                 }
             } else if (typeof buffer === "string" || buffer instanceof ArrayBuffer || ArrayBuffer.isView(buffer) || buffer instanceof Blob) {
-                AbstractEngine._FileToolsLoadImage(
+                this._loadTextureImage(
                     buffer,
                     onload,
                     onInternalError,
                     scene ? scene.offlineProvider : null,
                     mimeType,
                     texture.invertY && this._features.needsInvertingBitmap ? { imageOrientation: "flipY" } : undefined,
-                    this
+                    effectiveFormat,
+                    effectiveType
                 );
             } else if (buffer) {
                 onload(buffer);
@@ -2170,6 +2257,32 @@ export abstract class AbstractEngine {
      * @returns inlined code
      */
     public abstract inlineShaderCode(code: string): string;
+
+    /**
+     * Loads an image source for texture creation. Subclasses may override this to decode
+     * into uploadable pixel buffers when needed, falling back to the default FileTools loader.
+     * @param input URL, ArrayBuffer, ArrayBufferView, or Blob to load
+     * @param onLoad Callback invoked with the loaded image
+     * @param onError Callback invoked on load failure
+     * @param offlineProvider Optional offline provider
+     * @param mimeType Optional MIME type
+     * @param imageBitmapOptions Optional ImageBitmap decoding options
+     * @param _format Optional destination texture format
+     * @param _type Optional destination texture type
+     * @internal
+     */
+    protected _loadTextureImage(
+        input: string | ArrayBuffer | ArrayBufferView | Blob,
+        onLoad: (img: HTMLImageElement | ImageBitmap) => void,
+        onError: (message?: string, exception?: any) => void,
+        offlineProvider: Nullable<IOfflineProvider>,
+        mimeType: string = "",
+        imageBitmapOptions?: ImageBitmapOptions,
+        _format?: Nullable<number>,
+        _type?: Nullable<number>
+    ): void {
+        AbstractEngine._FileToolsLoadImage(input, onLoad, onError, offlineProvider, mimeType, imageBitmapOptions, this);
+    }
 
     /**
      * Gets a boolean indicating that the engine supports uniform buffers
@@ -3164,6 +3277,16 @@ export abstract class AbstractEngine {
             }
         });
         return request;
+    }
+
+    /**
+     * Applies the shared image URL cleaning and preprocessing steps if FileTools is registered.
+     * @param url Raw image URL
+     * @returns Cleaned and preprocessed image URL
+     * @internal
+     */
+    public static _FileToolsPrepareImageUrl(url: string): string {
+        return EngineFunctionContext.prepareImageUrl ? EngineFunctionContext.prepareImageUrl(url) : url;
     }
 
     /**
