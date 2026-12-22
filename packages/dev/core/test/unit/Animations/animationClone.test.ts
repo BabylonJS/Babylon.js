@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Animation } from "core/Animations/animation";
 import { AnimationGroup } from "core/Animations/animationGroup";
 import { AnimationKeyInterpolation, type IAnimationKey } from "core/Animations/animationKey";
@@ -15,6 +15,10 @@ function CreateAnimation(): Animation {
         { frame: 10, value: 10 },
     ]);
     return animation;
+}
+
+function GetFramesAndValues(animation: Animation): number[][] {
+    return animation.getKeys().map((key) => [key.frame, key.value]);
 }
 
 describe("Animation.clone", () => {
@@ -151,6 +155,60 @@ describe("Animation.clone", () => {
 
             expect(clipped.evaluate(0)).toBeCloseTo(startValue);
             expect(clipped.evaluate(3)).toBeCloseTo(endValue);
+        });
+
+        it("creates the end key of AnimationGroup.ClipFrames when the segment split at the start is 0 there", () => {
+            animation.setEasingFunction(null);
+            animation.setKeys([
+                { frame: 0, value: -15, easingFunction },
+                { frame: 8, value: 49 },
+            ]);
+
+            const clipped = AnimationGroup.ClipFrames(CreateGroup(), 4, 6, "clipped").targetedAnimations[0].animation;
+
+            // Between the new start key and the last key, the value at the end is -7 + 56 * 0.5^3 = 0.
+            expect(GetFramesAndValues(clipped)).toEqual([
+                [0, -7],
+                [2, 12],
+            ]);
+        });
+
+        it.each([
+            ["start", 5, 8, [0, 0], [3, 6]],
+            ["end", 2, 5, [0, -6], [3, 0]],
+        ])("creates the %s key of AnimationGroup.ClipFrames when its value is 0", (_name, start, end, startKey, endKey) => {
+            animation.setEasingFunction(null);
+            animation.setKeys([
+                { frame: 0, value: -10 },
+                { frame: 10, value: 10 },
+            ]);
+
+            const clipped = AnimationGroup.ClipFrames(CreateGroup(), start, end, "clipped").targetedAnimations[0].animation;
+
+            expect(GetFramesAndValues(clipped)).toEqual([startKey, endKey]);
+        });
+
+        it("creates a single key in AnimationGroup.ClipFrames when both bounds are the same frame", () => {
+            const clipped = AnimationGroup.ClipFrames(CreateGroup(), 5, 5, "clipped").targetedAnimations[0].animation;
+
+            expect(GetFramesAndValues(clipped)).toEqual([[0, 1.25]]);
+        });
+
+        it.each([
+            ["on a key", 10, 2],
+            ["after the last key", 30, 3],
+        ])("doesn't call the value function of a key in AnimationGroup.ClipFrames when the end is %s", (_name, end, keyCount) => {
+            const getValue = vi.fn(() => 20);
+            animation.setKeys([
+                { frame: 0, value: 0 },
+                { frame: 10, value: 10 },
+                { frame: 20, value: getValue },
+            ]);
+
+            const clipped = AnimationGroup.ClipFrames(CreateGroup(), 0, end, "clipped").targetedAnimations[0].animation;
+
+            expect(getValue).not.toHaveBeenCalled();
+            expect(clipped.getKeys()).toHaveLength(keyCount);
         });
 
         it("keeps the easing function in Mesh.clone", () => {

@@ -886,7 +886,7 @@ export class Animation {
         EvaluateAnimationState.key = 0;
         const value = this._interpolate(frame, EvaluateAnimationState, true);
 
-        if (!value) {
+        if (value === undefined) {
             // A key corresponding to this frame already exists
             return this._keys[EvaluateAnimationState.key].frame === frame ? EvaluateAnimationState.key : EvaluateAnimationState.key + 1;
         }
