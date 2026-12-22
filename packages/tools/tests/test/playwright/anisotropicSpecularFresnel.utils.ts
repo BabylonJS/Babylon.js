@@ -273,6 +273,9 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
                         material.specularRoughness = roughness;
                         material.specularWeight = specularWeight;
                         material.specularRoughnessAnisotropy = anisotropy;
+                        // Compare the lobes alone: without its BRDF lookup table, OpenPBRMaterial doesn't compensate them for
+                        // multiple scattering, which it does for the isotropic lobe and not yet for the anisotropic one.
+                        material.environmentBRDFTexture = null;
                         if (thinFilm) {
                             // The metal lobe's Fresnel then includes the thin film, and the IRIDESCENCE define is set too.
                             material.thinFilmWeight = 1;
