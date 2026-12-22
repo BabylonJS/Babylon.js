@@ -46,4 +46,20 @@ describe("EffectFallbacks.reduce", () => {
         expect(reduceOnce("/* commented out\n#define BROKEN BROKEN */ /* reopened\n*/\n#define GREEN", "BROKEN")).toBe("/* commented out\n*/ /* reopened\n*/\n#define GREEN");
         expect(reduceOnce("/*\n#define BROKEN BROKEN\n*/\n#define BROKEN", "BROKEN")).toBe("/*\n*/");
     });
+
+    it("removes a define after block comments that close on its line, which GLSL reads as whitespace", () => {
+        expect(reduceOnce("/* optional path */ #define BROKEN\n#define GREEN", "BROKEN")).toBe("#define GREEN");
+        expect(reduceOnce("\t/* a */ /* b *//**/  #define BROKEN 1 /* opens\n*/\n#define GREEN", "BROKEN")).toBe("/* opens\n*/\n#define GREEN");
+        expect(reduceOnce("/* optional path */ #define BROKEN_EXTRA\n#define GREEN", "BROKEN")).toBe("/* optional path */ #define BROKEN_EXTRA\n#define GREEN");
+    });
+
+    it("removes a define after the end of a block comment that an earlier line opens, keeping the end of the comment", () => {
+        expect(reduceOnce("/* note\nstill a note */ #define BROKEN\n#define GREEN", "BROKEN")).toBe("/* note\n*/\n#define GREEN");
+        expect(reduceOnce("/* note\n*/ /* more */ #define BROKEN /* reopened\n*/\n#define GREEN", "BROKEN")).toBe("/* note\n*/ /* reopened\n*/\n#define GREEN");
+    });
+
+    it("leaves a define in a block comment that its line opens, and one after other text", () => {
+        expect(reduceOnce("/* #define BROKEN */\n#define GREEN", "BROKEN")).toBe("/* #define BROKEN */\n#define GREEN");
+        expect(reduceOnce("/* a */ x #define BROKEN\n#define GREEN", "BROKEN")).toBe("/* a */ x #define BROKEN\n#define GREEN");
+    });
 });

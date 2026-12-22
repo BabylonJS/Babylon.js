@@ -579,11 +579,14 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
                     if (isNaN(maxIndex)) {
                         const parameterName = indexSplits[1];
                         const stage = options.isFragment ? "fragment" : "vertex";
-                        // A value recorded for this stage takes precedence, and any other is read from the index parameters themselves.
-                        const recorded = options.recordedIndexParameters?.[stage];
-                        maxIndex = recorded && Object.prototype.hasOwnProperty.call(recorded, parameterName) ? recorded[parameterName] : options.indexParameters[parameterName];
-                        if (options.indexParametersUsed) {
-                            options.indexParametersUsed[stage][parameterName] = maxIndex;
+                        const key = includeFile + ":" + parameterName;
+                        // The counts recorded for this include and parameter take precedence, in the order the stage expanded them, the last
+                        // one for any further expansion; any other is read from the index parameters themselves.
+                        const recorded = options.recordedIndexParameters?.[stage][key];
+                        maxIndex = recorded ? (recorded.length > 1 ? recorded.shift() : recorded[0]) : options.indexParameters[parameterName];
+                        const used = options.indexParametersUsed?.[stage];
+                        if (used) {
+                            (used[key] ??= []).push(maxIndex);
                         }
                     }
 

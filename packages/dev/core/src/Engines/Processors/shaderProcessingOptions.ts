@@ -14,10 +14,13 @@ export interface _IShaderProcessingContext {
     vertexBufferKindToNumberOfComponents?: { [kind: string]: number };
 }
 
-/** @internal The value of each index parameter the indexed includes of a shader stage were expanded with, by stage and parameter name. */
+/**
+ * @internal The counts the indexed includes of each stage whose range ends at an index parameter were expanded with, by stage and by
+ * "include:parameter", in the order the stage expanded them: an index parameter can give a different count each time it is read.
+ */
 export interface _IStageIndexParameters {
-    vertex: { [key: string]: any };
-    fragment: { [key: string]: any };
+    vertex: { [includeAndParameter: string]: any[] };
+    fragment: { [includeAndParameter: string]: any[] };
 }
 
 /** @internal What the prepared sources of an effect, whose conditionals Babylon evaluated, were prepared with. */
@@ -26,7 +29,7 @@ export interface _IPreparedSources {
     defines: string;
     /** The includes they expanded, if recorded, by name. */
     includes?: { [key: string]: string };
-    /** The index parameters each stage expanded its indexed includes with, if recorded. */
+    /** The counts each stage expanded its indexed includes with, if recorded. */
     indexParameters?: _IStageIndexParameters;
     /** The integer vertex inputs they were prepared for. */
     integerVertexInputs?: { [kind: string]: number };
@@ -52,9 +55,9 @@ export interface _IProcessingOptions {
     processCodeAfterIncludes?: ShaderCustomProcessingFunction;
     /** If set, the content of each include the sources expand is recorded here, by include name. */
     includesUsed?: { [key: string]: string };
-    /** If set, the value of each index parameter the sources expand an indexed include with is recorded here, by stage and parameter name. */
+    /** If set, the count the sources expand each indexed include with, when an index parameter gives it, is recorded here, by stage, include and parameter. */
     indexParametersUsed?: _IStageIndexParameters;
-    /** If set, the index parameter values each stage expands its indexed includes with ahead of `indexParameters`, by stage and parameter name. */
+    /** If set, the counts each stage expands its indexed includes with, ahead of `indexParameters`. Consumed as they are used, but for the last one. */
     recordedIndexParameters?: _IStageIndexParameters;
     /** If set, an include missing from the includes store throws instead of being loaded. */
     failOnMissingInclude?: boolean;

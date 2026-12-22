@@ -576,13 +576,18 @@ export class Effect implements IDisposable {
         // filled for, so that a reprocessing whose shader file fails to load leaves the effect with a matching pair to rebuild from
         const processingContext = shaderProcessingContext || this._engine._getShaderProcessingContext(this._shaderLanguage, false);
         const defines = this.defines;
-        const integerVertexInputs = processingContext?.vertexBufferKindToNumberOfComponents;
-        // A copy, as the WebGPU shader processors clear them from the processing context.
-        const prepared: _IPreparedSources = { defines, integerVertexInputs: integerVertexInputs && { ...integerVertexInputs } };
-        // Only a define fallback prepares the sources again, so record what they used only while a fallback rank remains.
-        if (this._fallbacks?.hasMoreFallbacks) {
-            prepared.includes = {};
-            prepared.indexParameters = { vertex: {}, fragment: {} };
+        const fallbacks = this._fallbacks;
+        // Only a fallback that prepares the sources again reads what they were prepared with.
+        let prepared: _IPreparedSources | undefined;
+        if (fallbacks?._prepareSourcesAgain) {
+            const integerVertexInputs = processingContext?.vertexBufferKindToNumberOfComponents;
+            // A copy, as the WebGPU shader processors clear them from the processing context.
+            prepared = { defines, integerVertexInputs: integerVertexInputs && { ...integerVertexInputs } };
+            // It prepares them again for a define fallback, so record what they used only while a fallback rank remains.
+            if (fallbacks.hasMoreFallbacks) {
+                prepared.includes = {};
+                prepared.indexParameters = { vertex: {}, fragment: {} };
+            }
         }
 
         const processorOptions: _IProcessingOptions = {
@@ -594,8 +599,8 @@ export class Effect implements IDisposable {
             supportsUniformBuffers: this._engine.supportsUniformBuffers,
             shadersRepository: EngineShaderStore.GetShadersRepository(this._shaderLanguage),
             includesShadersStore: EngineShaderStore.GetIncludesShadersStore(this._shaderLanguage),
-            includesUsed: prepared.includes,
-            indexParametersUsed: prepared.indexParameters,
+            includesUsed: prepared?.includes,
+            indexParametersUsed: prepared?.indexParameters,
             version: (this._engine.version * 100).toString(),
             platformName: this._engine.shaderPlatformName,
             processingContext,

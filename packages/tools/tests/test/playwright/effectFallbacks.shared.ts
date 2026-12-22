@@ -25,14 +25,21 @@ export type EffectFallbackResult = {
  * @param engineName "webgl2" or "webgpu"
  * @param glslES3 whether the shader is written in GLSL ES 3, whose conditionals WebGL leaves to the driver
  * @param brokenDefine the directive that defines BROKEN, which may carry comments
+ * @param fixedAfter the last published release that the case fails on, whose builds and older ones skip it
  * @returns whether the effect compiled, its defines, and the color it drew
  */
-export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2" | "webgpu", glslES3 = false, brokenDefine = "#define BROKEN 1"): Promise<EffectFallbackResult> => {
+export const renderEffectFallbackAsync = async (
+    page: Page,
+    engineName: "webgl2" | "webgpu",
+    glslES3 = false,
+    brokenDefine = "#define BROKEN 1",
+    fixedAfter = "9.38.1"
+): Promise<EffectFallbackResult> => {
     const baseUrl = getGlobalConfig().baseUrl;
     await page.goto(baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
-    await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
+    await skipOnPublishedBuildsUpToAsync(page, fixedAfter);
     // Load the GLSL translators that WebGPU needs from the build under test.
     await page.evaluate(evaluateInitEngine, { engineName, baseUrl });
 

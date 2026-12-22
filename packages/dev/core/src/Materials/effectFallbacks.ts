@@ -6,8 +6,25 @@ import { type Effect } from "./effect";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { ShaderStore } from "../Engines/shaderStore";
 
-/** Matches a #define directive and captures the name of the macro it defines. */
+/** Matches a #define directive at the start of a line and captures the name of the macro it defines. */
 const DefineDirectiveRegex = /^\s*#define\s+([A-Za-z_]\w*)/;
+/** Matches a #define directive after leading block comments that close on its line, which GLSL reads as whitespace. */
+const CommentedDefineDirectiveRegex = /^(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*#define\s+([A-Za-z_]\w*)/;
+/** Matches a #define directive after the end of a block comment that an earlier line opened, and block comments that close on its line. */
+const DefineDirectiveAfterCommentRegex = /^(?:[^*]|\*(?!\/))*\*\/(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*#define\s+([A-Za-z_]\w*)/;
+
+/**
+ * Copies the counts some indexed includes were expanded with.
+ * @param counts defines the counts, by include and index parameter
+ * @returns a copy that a preparation can consume
+ */
+function CopyCounts(counts: { [includeAndParameter: string]: any[] }): { [includeAndParameter: string]: any[] } {
+    const copy: { [includeAndParameter: string]: any[] } = {};
+    for (const key in counts) {
+        copy[key] = counts[key].slice();
+    }
+    return copy;
+}
 
 /**
  * Finds the comments of a line from a position.
@@ -50,7 +67,8 @@ function ScanComments(line: string, start: number, inBlockComment: boolean): { c
  * A block comment that a removed directive's line closes keeps its end delimiter, and one still open where the line ends keeps its
  * text, so that they stay balanced; the line's other text goes, as the shader processors read every line of the defines, and would
  * read the rest of a comment that the line closes as a define.
- * A #define inside a block comment goes too, as Babylon's own preprocessor reads it as a define.
+ * A #define inside a block comment goes too, as Babylon's own preprocessor reads it as a define, and so does one after block comments
+ * that leave only whitespace before it on its line, as the driver's preprocessor reads them as whitespace.
  * @param defines defines the define statements
  * @param names defines the names of the macros to remove
  * @returns the define statements without the directives of these macros
@@ -59,14 +77,17 @@ function RemoveDefineDirectives(defines: string, names: string[]): string {
     const result: string[] = [];
     let inBlockComment = false;
     for (const line of defines.split("\n")) {
-        const directive = DefineDirectiveRegex.exec(line);
+        // A directive at the start of a line that a block comment continues is inside that comment.
+        const directiveInComment = inBlockComment && DefineDirectiveRegex.exec(line);
+        const directive = directiveInComment || (inBlockComment ? DefineDirectiveAfterCommentRegex : CommentedDefineDirectiveRegex).exec(line);
         if (directive && names.indexOf(directive[1]) !== -1) {
-            const { comments, inBlockComment: endsInBlockComment } = ScanComments(line, directive[0].length, inBlockComment);
+            const { comments, inBlockComment: endsInBlockComment } = ScanComments(line, directive[0].length, !!directiveInComment);
             const kept: string[] = [];
-            if (inBlockComment && (comments.length > 1 || !endsInBlockComment)) {
+            // The block comment the line starts in ends before the directive, or after it on the line.
+            if (inBlockComment && (!directiveInComment || comments.length > 1 || !endsInBlockComment)) {
                 kept.push("*/");
             }
-            if (endsInBlockComment && (comments.length > 1 || !inBlockComment)) {
+            if (endsInBlockComment && (comments.length > 1 || !directiveInComment)) {
                 kept.push(comments[comments.length - 1]);
             }
             inBlockComment = endsInBlockComment;
@@ -227,9 +248,10 @@ export class EffectFallbacks implements IEffectFallbacks {
         const options: Partial<_IProcessingOptions> = {
             includesShadersStore: { ...ShaderStore.GetIncludesShadersStore(effect.shaderLanguage), ...prepared.includes },
             failOnMissingInclude: true,
-            // Likewise for the index parameters each stage expanded its indexed includes with, which the caller may have changed since.
-            // Any other is read from the caller's index parameters, and an effect created without any expands no copies of a range it did not record.
-            recordedIndexParameters: prepared.indexParameters,
+            // Likewise for the count each stage expanded each of its indexed includes with, which the caller may have changed since. A copy,
+            // as the preparation consumes them. Without recorded counts they are read from the caller's index parameters, and an effect
+            // created without any expands no copies of a range.
+            recordedIndexParameters: prepared.indexParameters && { vertex: CopyCounts(prepared.indexParameters.vertex), fragment: CopyCounts(prepared.indexParameters.fragment) },
             indexParameters: effect.getIndexParameters() ?? {},
         };
         // The previous pipeline is gone: the effect is ready again once the retry compiles.
