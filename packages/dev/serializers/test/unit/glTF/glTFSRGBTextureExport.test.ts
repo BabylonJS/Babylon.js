@@ -878,6 +878,24 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(Array.from((await ReadTexelsAsSRGBAsync(texture)).texels)).toEqual(Array.from(EncodeLinearRGBAsSRGB(new Uint8Array(swapped))));
     });
 
+    it("reads a BGRA texture that WebGPU reads back in storage order in RGBA order for a bake, as stored", async () => {
+        // A weight map read from red, whose bake copies its red into every channel.
+        const texture = createTexture("bgra", linearTexels, false);
+        const internal = texture.getInternalTexture()!;
+        internal.format = Constants.TEXTUREFORMAT_BGRA;
+        vi.spyOn(internal, "getEngine").mockReturnValue({ isWebGPU: true } as ReturnType<InternalTexture["getEngine"]>);
+        // Each texel read back as blue, green, red, alpha
+        const swapped = linearTexels.map((_, i) => linearTexels[i % 4 === 3 || i % 4 === 1 ? i : i ^ 2]);
+        vi.spyOn(texture, "readPixels").mockImplementation(async () => new Uint8Array(swapped));
+        const exporter = new GLTFExporter(scene);
+        try {
+            const { texels } = await exporter._materialExporter._readTexelsAsync(texture, internal, false, scene);
+            expect(Array.from(texels)).toEqual(linearTexels);
+        } finally {
+            exporter.dispose();
+        }
+    });
+
     it("decides the encoding once the texture has loaded, and finds the export it recorded", async () => {
         // A loader can set the color space once the texture loads, as KTX2 does from its metadata.
         const texture = createTexture("loading", linearTexels, false);

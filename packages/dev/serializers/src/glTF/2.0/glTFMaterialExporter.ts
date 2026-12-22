@@ -40,12 +40,15 @@ import { SpecularPowerToRoughness } from "core/Helpers/materialConversionHelper"
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput, CreateConstantInput } from "core/Materials/Textures/textureMerger";
 import {
+    EncodeDisplayGammaRGBAsSRGB,
     GetCachedImageAsync,
     GetFileExtensionFromMimeType,
     GetUnreadableTexelsReason,
+    type ITexelsReadBack,
     ReadTexelsAsSRGBAsync,
     ReadTexelsAsStoredAsync,
     StoresSRGB,
+    SwapReadBackBGRA,
     TextureSourceChangedError,
 } from "../../exportImageUtils";
 import { CopyTextureSampling, GetSampledTextureKey, GetTextureImageSource } from "./glTFUtilities";
@@ -417,6 +420,61 @@ export class GLTFMaterialExporter {
             });
         }
         return undefined;
+    }
+
+    /**
+     * Reads back the texels of a loaded texture's first level, in RGBA order, for the export to convert them on the CPU.
+     * Texels the engine can read back directly are read so, and any other texels, such as compressed ones or ones the
+     * engine cannot render to, are read by rendering them, as the export as stored reads them (see _readTextureAsync).
+     * @param babylonTexture The texture
+     * @param internalTexture The image to read: if the texture has another one before its texels are read, or once they
+     * are, the readback rejects with a TextureSourceChangedError
+     * @param asSRGB Whether to encode the RGB of the texels as sRGB, keeping the alpha, for a texture that stores linear
+     * RGB, rather than read them as stored
+     * @param scene The scene to render a texture without one in
+     * @returns RGBA bytes, with the size they were read at
+     * @internal
+     */
+    public async _readTexelsAsync(babylonTexture: BaseTexture, internalTexture: InternalTexture, asSRGB: boolean, scene: Scene): Promise<ITexelsReadBack> {
+        if (babylonTexture.getInternalTexture() !== internalTexture) {
+            throw new TextureSourceChangedError();
+        }
+        if (!GetUnreadableTexelsReason(babylonTexture)) {
+            if (asSRGB) {
+                return await ReadTexelsAsSRGBAsync(babylonTexture, internalTexture);
+            }
+            const read = await ReadTexelsAsStoredAsync(babylonTexture, internalTexture);
+            SwapReadBackBGRA(babylonTexture, read.texels);
+            return read;
+        }
+        const { width, height } = babylonTexture.getSize();
+        // Rendered texels are quantized to bytes. Linear ones are read with the display gamma, which keeps the precision
+        // of dark values, and encoded as sRGB from it.
+        const texels = await this._readTextureAsync(babylonTexture, asSRGB, scene, true);
+        if (babylonTexture.getInternalTexture() !== internalTexture) {
+            throw new TextureSourceChangedError();
+        }
+        if (asSRGB) {
+            EncodeDisplayGammaRGBAsSRGB(texels);
+        }
+        return { texels, width, height };
+    }
+
+    /**
+     * Exports texels the export made on the CPU as the image of a texture made to carry the sampling, UV set and
+     * transform to export them with, which has no image of its own: as a PNG image, and a glTF texture of their own,
+     * which getTextureInfo then gets for the texture.
+     * @param babylonTexture The texture, which has no internal texture
+     * @param texels RGBA bytes
+     * @param width The width of the texels
+     * @param height The height of the texels
+     * @internal
+     */
+    public async _exportTexelsAsync(babylonTexture: Texture, texels: Uint8Array, width: number, height: number): Promise<void> {
+        const index = await this._exportImageAsync(babylonTexture.name, await EncodeImageAsync(texels, width, height, ImageMimeType.PNG));
+        await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._textureMap.set(babylonTexture.uniqueId ?? babylonTexture, textureInfo), {
+            image: { index, internalTexture: undefined },
+        });
     }
 
     public async exportStandardMaterialAsync(babylonStandardMaterial: StandardMaterial, hasUVs: boolean): Promise<number> {
@@ -2005,16 +2063,18 @@ export class GLTFMaterialExporter {
     /**
      * Reads the texels of a texture back. A texture that must be rendered to be read, such as a compressed one, is
      * rendered in its scene, so a texture without one, as a texture created with an engine has, is read through a
-     * texture of the given scene that shares its internal texture. Any other texture is read directly, as it is.
+     * texture of the given scene that shares its internal texture. Any other texture is read directly, as it is,
+     * unless it is to be rendered whatever its format.
      * @param babylonTexture The texture
      * @param applyGammaCorrection Whether to read the texels as previewed rather than with their channels as stored
      * @param scene The scene to render a texture without one in
+     * @param forceRTT Whether to render the texture to read it, as for float texels the engine cannot read back directly
      * @returns The texels, as RGBA bytes
      */
-    private async _readTextureAsync(babylonTexture: BaseTexture, applyGammaCorrection: boolean, scene?: Scene): Promise<Uint8Array> {
+    private async _readTextureAsync(babylonTexture: BaseTexture, applyGammaCorrection: boolean, scene?: Scene, forceRTT = false): Promise<Uint8Array> {
         const internalTexture = babylonTexture.getInternalTexture();
         if (babylonTexture.getScene() || !scene || !internalTexture) {
-            return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
+            return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, forceRTT, 0, applyGammaCorrection);
         }
         // Its format is known once it is loaded. Disposing it while it loads ends the wait, but it can also be disposed,
         // or given another internal texture, after it loads and before the read resumes.
@@ -2026,7 +2086,7 @@ export class GLTFMaterialExporter {
         }
         // Decided, and the internal texture held, before anything yields, so that the read does not wait on, or read
         // through, a texture disposed meanwhile.
-        if (!this._mustRenderToRead(babylonTexture)) {
+        if (!forceRTT && !this._mustRenderToRead(babylonTexture)) {
             return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
         }
         // The texture reading it holds a reference of its own, so that disposing it, here or with the scene while it
@@ -2035,7 +2095,7 @@ export class GLTFMaterialExporter {
         const readable = new BaseTexture(scene, internalTexture);
         readable.name = babylonTexture.name;
         try {
-            return await GetTextureDataAsync(readable, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
+            return await GetTextureDataAsync(readable, undefined, undefined, 0, 0, forceRTT, 0, applyGammaCorrection);
         } finally {
             readable.dispose();
         }

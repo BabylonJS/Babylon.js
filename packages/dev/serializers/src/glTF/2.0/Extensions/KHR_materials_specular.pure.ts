@@ -6,17 +6,15 @@ import { PBRMaterial } from "core/Materials/PBR/pbrMaterial.pure";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { Texture } from "core/Materials/Textures/texture.pure";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial.pure";
-import { type ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
-import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput } from "core/Materials/Textures/textureMerger";
-import { CreateTextureOperand, ExtractChannelAsync, TextureChannel, TextureColorSpace } from "core/Materials/Textures/textureProcessor";
 import { WhenTextureReadyAsync } from "core/Misc/textureTools";
 import { Logger } from "core/Misc/logger";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine.pure";
-import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { type InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type Nullable } from "core/types";
 import { type Scene } from "core/scene";
 import { GetSampledTextureKey } from "../glTFUtilities";
+import { DecodeSRGBByte, StoresHardwareSRGB, StoresSRGB, TextureSourceChangedError } from "../../../exportImageUtils";
 
 const NAME = "KHR_materials_specular";
 
@@ -31,6 +29,11 @@ type ExportedSpecularTextures = {
  * specular map that has nothing to load, in milliseconds.
  */
 const NoSourceTextureWaitTime = 10000;
+
+/**
+ * How many times the image of a specular map can be replaced while it is baked, before the export fails.
+ */
+const MaxSourceChanges = 3;
 
 /**
  * Gets the texture an OpenPBR material reads its specular weight from, as the renderer does: the alpha channel of
@@ -73,16 +76,16 @@ function GetEffectiveSamplingMode(texture: BaseTexture): number {
 
 /**
  * Captures how a source texture is sampled, which a texture baked from it gets: its UV set, wrapping and transform, and
- * the filtering it is sampled with. The export gives the baked texture what it captured before the bake, rather than
- * what the bake copies from the source, which can change while it bakes, so that the baked texture is sampled as the
- * key it is kept under says. A baked texture can only be shared by sources that are sampled and filtered identically.
+ * the filtering it is sampled with. The export gives the baked texture what it captured before the bake, as the source
+ * can change while its texels are read back, so that the baked texture is sampled as the key it is kept under says. A
+ * baked texture can only be shared by sources that are sampled and filtered identically.
  * @param texture The source texture
- * @returns The key of a texture baked from the source with this sampling, its sampling mode, and a function that gives
- * a baked texture this sampling
+ * @returns The key of a texture baked from the source with this sampling, and a function that creates a texture
+ * without an image, which carries this sampling to the export of the baked texels
  */
-function CaptureBakedSampling(texture: BaseTexture): { key: string; samplingMode: number; applyTo: (baked: ProceduralTexture) => void } {
+function CaptureBakedSampling(texture: BaseTexture): { key: string; createTexture: (name: string, scene: Scene) => Texture } {
     const samplingMode = GetEffectiveSamplingMode(texture);
-    // The UV set, wrapping and transform, as a bake of a single texture copies them.
+    // The UV set, wrapping and transform of the source.
     const { coordinatesIndex, wrapU, wrapV } = texture;
     const source = texture as BaseTexture & Partial<Texture>;
     const transform: Partial<Texture> = {
@@ -100,15 +103,33 @@ function CaptureBakedSampling(texture: BaseTexture): { key: string; samplingMode
     };
     return {
         key: `${GetSampledTextureKey(texture, `${texture.uniqueId}`)}:${samplingMode}`,
-        samplingMode,
-        applyTo: (baked) => {
+        createTexture: (name, scene) => {
+            // A texture without an image is sampled with the sampling mode it was created with.
+            const baked = new Texture(null, scene, true, false, samplingMode);
+            baked.name = name;
             baked.coordinatesIndex = coordinatesIndex;
             baked.wrapU = wrapU;
             baked.wrapV = wrapV;
             Object.assign(baked, transform);
-            baked.updateSamplingMode(samplingMode);
+            return baked;
         },
     };
+}
+
+/**
+ * Repacks the specular weight that RGBA texels hold in red into every channel, as glTF reads it from alpha: the weight
+ * the renderer samples, which the GPU decodes from texels that store sRGB in hardware.
+ * @param texels RGBA bytes, repacked in place
+ * @param decodeSRGB Whether the texels store sRGB that the GPU decodes as it samples them
+ */
+function RepackWeightFromRed(texels: Uint8Array, decodeSRGB: boolean): void {
+    for (let i = 0; i < texels.length; i += 4) {
+        const weight = decodeSRGB ? DecodeSRGBByte(texels[i]) : texels[i];
+        texels[i] = weight;
+        texels[i + 1] = weight;
+        texels[i + 2] = weight;
+        texels[i + 3] = weight;
+    }
 }
 
 /**
@@ -181,11 +202,16 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     // The specular textures each PBR material was exported with, which the material refers to even if it changes meanwhile
     private _exportedTextures = new Map<Material, ExportedSpecularTextures>();
 
-    /** OpenPBR specular weight textures read from red, repacked with the weight in alpha as glTF stores it */
-    private _repackedSpecularWeightTextures = new Map<string, ProceduralTexture>();
+    /**
+     * The textures baked from OpenPBR specular maps, by kind and by the key of the source and its sampling (see
+     * CaptureBakedSampling): weight maps read from red, repacked with the weight in alpha as glTF stores it, and color
+     * maps that store linear RGB, encoded as sRGB as glTF stores it. A bake resolves to null when the extension is
+     * disposed before it finishes.
+     */
+    private _bakes = new Map<string, Promise<Nullable<Texture>>>();
 
-    /** OpenPBR specular color textures that store linear RGB, encoded as sRGB as glTF stores it */
-    private _encodedSpecularColorTextures = new Map<string, ProceduralTexture>();
+    /** The textures made for the bakes, which carry their sampling, disposed with the extension */
+    private _bakedTextures: Texture[] = [];
 
     /** The textures exported as the glTF specular color and specular textures of each OpenPBR material */
     private _openPBRSpecularTextures = new Map<
@@ -214,14 +240,11 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         // Stop waiting for textures, which would keep the export reachable from their observers.
         this._disposal.abort(new Error(`${NAME}: the export was disposed.`));
         this._disposedSources.clear();
-        for (const texture of this._repackedSpecularWeightTextures.values()) {
+        for (const texture of this._bakedTextures) {
             texture.dispose();
         }
-        this._repackedSpecularWeightTextures.clear();
-        for (const texture of this._encodedSpecularColorTextures.values()) {
-            texture.dispose();
-        }
-        this._encodedSpecularColorTextures.clear();
+        this._bakedTextures.length = 0;
+        this._bakes.clear();
         this._openPBRSpecularTextures.clear();
     }
 
@@ -355,16 +378,19 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * Gets the texture to export as the glTF specular color texture of an OpenPBR material. glTF reads it as sRGB, but
      * the exporter writes texels as stored, so a texture that stores linear RGB is encoded into a copy that keeps its
      * alpha (which can hold the specular weight) unchanged, and the UV set, wrapping, transform and filtering of the
-     * source. A texture in gamma space or in a hardware sRGB buffer already stores sRGB bytes and is exported as is.
+     * source. A texture in gamma space, in a hardware sRGB buffer or in an sRGB format already stores sRGB bytes and is
+     * exported as is.
      * @param material The OpenPBR material
      * @param texture The specular color texture of the material
      * @param bakeSources The textures found to need a bake, which this adds the texture to when it does
+     * @param sourceChanges How many times the image of the texture was replaced while it was baked
      * @returns The texture, or null when the material has no specular color texture
      */
     private async _exportedOpenPBRSpecularColorTextureAsync(
         material: OpenPBRMaterial,
         texture: Nullable<BaseTexture>,
-        bakeSources: Set<BaseTexture>
+        bakeSources: Set<BaseTexture>,
+        sourceChanges = 0
     ): Promise<Nullable<BaseTexture>> {
         if (!texture) {
             return null;
@@ -381,7 +407,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         // The encoded texture takes its size and texels from the source, so wait for it to load.
         await this._whenTextureReadyAsync(texture, material, "color");
-        const isSRGB = texture.gammaSpace || !!texture.getInternalTexture()?._useSRGBBuffer;
+        // A texture in an sRGB format reads back as the sRGB bytes it stores. The image this is decided for is the one baked.
+        const isSRGB = StoresSRGB(texture);
+        const image = texture.getInternalTexture();
         if (!isSRGB) {
             bakeSources.add(texture);
         }
@@ -391,23 +419,15 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (isSRGB) {
             return texture;
         }
-        // The copy takes the UV set, wrapping and transform of the source, and the filtering it is sampled with, as
-        // they are before the bake.
-        const sampling = CaptureBakedSampling(texture);
-        const encoded = this._encodedSpecularColorTextures.get(sampling.key);
-        if (encoded) {
-            return encoded;
+        try {
+            return await this._bakeAsync("SpecularColorTexture", texture, image, material);
+        } catch (error) {
+            // Export the image that replaced the one read back, which can store sRGB.
+            if (error instanceof TextureSourceChangedError && sourceChanges < MaxSourceChanges) {
+                return await this._exportedOpenPBRSpecularColorTextureAsync(material, texture, bakeSources, sourceChanges + 1);
+            }
+            throw error;
         }
-        if (this._isDisposed) {
-            return null;
-        }
-        const source = CreateTextureOperand(texture);
-        const output = await ExtractChannelAsync("SpecularColorTexture", source, TextureChannel.RGBA, material.getScene(), TextureColorSpace.SRGB, undefined, {
-            samplingMode: sampling.samplingMode,
-        });
-        const baked = output.texture as ProceduralTexture;
-        sampling.applyTo(baked);
-        return this._keepBakedTexture(this._encodedSpecularColorTextures, sampling.key, baked);
     }
 
     /**
@@ -419,6 +439,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * @param colorSource The specular color texture of the material
      * @param colorTexture The texture exported as the glTF specular color texture of the material
      * @param bakeSources The textures found to need a bake, which this adds the weight texture to when it does
+     * @param sourceChanges How many times the image of the weight texture was replaced while it was baked
      * @returns The texture, or null when the material has no specular weight texture
      */
     private async _exportedOpenPBRSpecularTextureAsync(
@@ -426,7 +447,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         weightSource: ReturnType<typeof GetOpenPBRSpecularWeightSource>,
         colorSource: Nullable<BaseTexture>,
         colorTexture: Nullable<BaseTexture>,
-        bakeSources: Set<BaseTexture>
+        bakeSources: Set<BaseTexture>,
+        sourceChanges = 0
     ): Promise<Nullable<BaseTexture>> {
         if (!weightSource) {
             return null;
@@ -454,25 +476,93 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             return weightSource.texture;
         }
         // glTF reads the specular weight from alpha, so copy a weight read from red into every channel.
-        const sampling = CaptureBakedSampling(weightSource.texture);
-        const repacked = this._repackedSpecularWeightTextures.get(sampling.key);
-        if (repacked) {
-            return repacked;
+        try {
+            return await this._bakeAsync("SpecularWeightTexture", weightSource.texture, weightSource.texture.getInternalTexture(), material);
+        } catch (error) {
+            // Bake the image that replaced the one read back.
+            if (error instanceof TextureSourceChangedError && sourceChanges < MaxSourceChanges) {
+                return await this._exportedOpenPBRSpecularTextureAsync(material, weightSource, colorSource, colorTexture, bakeSources, sourceChanges + 1);
+            }
+            throw error;
         }
-        if (this._isDisposed) {
-            return null;
+    }
+
+    /**
+     * Bakes a specular map of an OpenPBR material into the texture glTF reads, on the CPU, from the texels of the map
+     * read back: a color map that stores linear RGB, encoded as sRGB, or a weight map read from red, repacked into
+     * every channel. The bake draws nothing, so the state of the engine does not affect it, and a failure to read the
+     * texels back or write their image fails the export. Texels the engine cannot read back directly, such as
+     * compressed ones, are read back by rendering them, as the export reads any texture (see
+     * GLTFMaterialExporter._readTexelsAsync). The baked texture takes the UV set, wrapping and transform of the map,
+     * and the filtering it is sampled with, as they are when the bake starts, and is shared by the materials that
+     * sample the map the same way. The bake is of the image the caller decided it for: if the map has another image
+     * when the bake starts, or gets one before its texels are read, the bake rejects with a TextureSourceChangedError,
+     * and is not kept, so that the caller decides again for the new image.
+     * @param name The kind of bake, which the baked texture and its image are named after
+     * @param source The specular map, loaded
+     * @param image The image of the map to bake
+     * @param material The OpenPBR material
+     * @returns The baked texture, whose texture info the exporter has, or null when the extension was disposed
+     */
+    private async _bakeAsync(
+        name: "SpecularColorTexture" | "SpecularWeightTexture",
+        source: BaseTexture,
+        image: Nullable<InternalTexture>,
+        material: OpenPBRMaterial
+    ): Promise<Nullable<Texture>> {
+        if (!image) {
+            throw new Error(`${NAME}: ${source.name} has no image to bake.`);
         }
-        const weight = CreateTextureInput(weightSource.texture, 0);
-        const configuration = CreateRGBAConfiguration(weight, weight, weight, weight);
-        // The merge renders to a half-float texture by default. The exported image has 8 bits per channel, so render to
-        // bytes on an engine that cannot render to half floats.
-        if (!material.getScene().getEngine().getCaps().textureHalfFloatRender) {
-            configuration.outputTextureType = Constants.TEXTURETYPE_UNSIGNED_BYTE;
+        if (source.getInternalTexture() !== image) {
+            throw new TextureSourceChangedError();
         }
-        const merged = await MergeTexturesAsync("SpecularWeightTexture", configuration, material.getScene());
-        // The merge renders with nearest filtering; export the filtering of the source instead.
-        sampling.applyTo(merged);
-        return this._keepBakedTexture(this._repackedSpecularWeightTextures, sampling.key, merged);
+        // The key and whether the GPU decodes the image from sRGB are those of the image baked.
+        const sampling = CaptureBakedSampling(source);
+        const decodeSRGB = StoresHardwareSRGB(source);
+        const key = `${name}:${sampling.key}`;
+        let bake = this._bakes.get(key);
+        if (!bake) {
+            if (this._isDisposed) {
+                return null;
+            }
+            const scene = material.getScene();
+            const baked = sampling.createTexture(name, scene);
+            this._bakedTextures.push(baked);
+            let created: Promise<Nullable<Texture>> | undefined = undefined;
+            created = (async () => {
+                const materialExporter = this._exporter._materialExporter;
+                const isColor = name === "SpecularColorTexture";
+                let read;
+                try {
+                    read = await materialExporter._readTexelsAsync(source, image, isColor, scene);
+                } catch (error) {
+                    // The texels of a replaced image are not baked, so neither the bake nor its texture is kept.
+                    if (error instanceof TextureSourceChangedError) {
+                        if (this._bakes.get(key) === created) {
+                            this._bakes.delete(key);
+                        }
+                        const index = this._bakedTextures.indexOf(baked);
+                        if (index !== -1) {
+                            this._bakedTextures.splice(index, 1);
+                            baked.dispose();
+                        }
+                    }
+                    throw error;
+                }
+                const { texels, width, height } = read;
+                if (!isColor) {
+                    RepackWeightFromRed(texels, decodeSRGB);
+                }
+                if (this._isDisposed) {
+                    return null;
+                }
+                await materialExporter._exportTexelsAsync(baked, texels, width, height);
+                return this._isDisposed ? null : baked;
+            })();
+            bake = created;
+            this._bakes.set(key, bake);
+        }
+        return await bake;
     }
 
     /**
@@ -656,8 +746,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     }
 
     /**
-     * Gets whether the export of an OpenPBR material runs on a NullEngine, which can neither render a bake nor read a
-     * texture back.
+     * Gets whether the export of an OpenPBR material runs on a NullEngine, which cannot read a texture back, which a bake
+     * needs.
      * @param material The OpenPBR material
      * @returns Whether the engine of the material is a NullEngine
      */
@@ -693,7 +783,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         const description = `${NAME}: the specular ${slot} texture ${texture.name} of ${material.name}`;
         if (bakeReason) {
-            Logger.Warn(`${description} ${bakeReason}; the export converts it by rendering, which a NullEngine cannot do, so it is not exported.`);
+            Logger.Warn(`${description} ${bakeReason}; the export converts it from its texels, which a NullEngine cannot read back, so it is not exported.`);
             return false;
         }
         const internalTexture = texture.getInternalTexture();
@@ -732,25 +822,6 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (error !== undefined && !this._isDisposed) {
             Logger.Warn(`${description} is not exported for the graph, as its image could not be exported: ${error instanceof Error ? error.message : String(error)}`);
         }
-    }
-
-    /**
-     * Keeps a texture baked for the export, to be disposed with the extension, or disposes it right away when the
-     * extension was disposed while it baked, as when the export failed, or when the same texture was baked meanwhile.
-     * @param cache The baked textures to keep it in
-     * @param key The key to keep it under
-     * @param texture The baked texture
-     * @returns The texture kept under the key, or null when the extension was disposed
-     */
-    private _keepBakedTexture(cache: Map<string, ProceduralTexture>, key: string, texture: ProceduralTexture): Nullable<ProceduralTexture> {
-        const kept = this._isDisposed ? null : (cache.get(key) ?? texture);
-        if (kept !== texture) {
-            texture.dispose();
-        }
-        if (kept) {
-            cache.set(key, kept);
-        }
-        return kept;
     }
 
     private _isExtensionEnabled(mat: PBRMaterial): boolean {

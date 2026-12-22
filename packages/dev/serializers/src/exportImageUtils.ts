@@ -136,7 +136,17 @@ function IsCompressedSRGBTexture(texture: BaseTexture): boolean | undefined {
  * @returns true if the texture stores sRGB
  */
 export function StoresSRGB(texture: BaseTexture): boolean {
-    return texture.gammaSpace || !!texture.getInternalTexture()?._useSRGBBuffer || !!IsCompressedSRGBTexture(texture);
+    return texture.gammaSpace || StoresHardwareSRGB(texture);
+}
+
+/**
+ * Whether a texture stores sRGB-encoded color that the GPU decodes as it samples it: in an sRGB buffer, or in an sRGB
+ * format. Its texels are read back as stored, still encoded.
+ * @param texture the texture
+ * @returns true if the GPU decodes the texture from sRGB
+ */
+export function StoresHardwareSRGB(texture: BaseTexture): boolean {
+    return !!texture.getInternalTexture()?._useSRGBBuffer || !!IsCompressedSRGBTexture(texture);
 }
 
 /**
@@ -150,6 +160,22 @@ function LinearToSRGB(value: number): number {
 
 /** The sRGB byte of each linear byte, built when first needed */
 let LinearToSRGBBytes: Nullable<Uint8Array> = null;
+
+/** The linear byte of each sRGB byte, built when first needed */
+let SRGBToLinearBytes: Nullable<Uint8Array> = null;
+
+/**
+ * Decodes an sRGB-encoded byte to the linear byte the GPU samples, with the exact sRGB transfer function.
+ * @param byte sRGB-encoded byte
+ * @returns linear byte
+ */
+export function DecodeSRGBByte(byte: number): number {
+    SRGBToLinearBytes ??= Uint8Array.from({ length: 256 }, (_, value) => {
+        const encoded = value / 255;
+        return Math.round((encoded <= 0.04045 ? encoded / 12.92 : Math.pow((encoded + 0.055) / 1.055, 2.4)) * 255);
+    });
+    return SRGBToLinearBytes[byte];
+}
 
 /**
  * Encodes the RGB of RGBA texels that store linear values as sRGB, and keeps their alpha.
@@ -174,6 +200,25 @@ export function EncodeLinearRGBAsSRGB(pixels: Uint8Array | Float32Array): Uint8A
     return result;
 }
 
+/** The sRGB byte of each byte encoded with the display gamma, built when first needed */
+let DisplayGammaToSRGBBytes: Nullable<Uint8Array> = null;
+
+/**
+ * Encodes the RGB of RGBA texels that were read back encoded with the display gamma, as GetTextureDataAsync previews linear
+ * texels it renders to read them (an approximate gamma of 2.2), as sRGB with the exact transfer function, and keeps their
+ * alpha. The display gamma keeps the precision of dark values that quantizing linear values to bytes loses: the result is
+ * within one level of encoding the linear values themselves.
+ * @param texels RGBA bytes with the display gamma, re-encoded in place
+ */
+export function EncodeDisplayGammaRGBAsSRGB(texels: Uint8Array): void {
+    const table = (DisplayGammaToSRGBBytes ??= Uint8Array.from({ length: 256 }, (_, byte) => Math.round(LinearToSRGB(Math.pow(byte / 255, 2.2)) * 255)));
+    for (let i = 0; i < texels.length; i++) {
+        if (i % 4 !== 3) {
+            texels[i] = table[texels[i]];
+        }
+    }
+}
+
 /**
  * Gets why the texels of a loaded texture cannot be read back directly, without drawing. The export as stored would read
  * them back by drawing them, which changes the engine's state, or into a zero-filled buffer.
@@ -190,22 +235,25 @@ export function GetUnreadableTexelsReason(texture: BaseTexture): Nullable<string
     if (IsCompressedSRGBTexture(texture) !== undefined) {
         return "its compressed texels cannot be read back without drawing";
     }
-    // WebGL reads float texels back from a framebuffer, and leaves the buffer zero-filled if it cannot render to them. Its float
-    // render capabilities only cover RGBA textures, and on WebGL 2 also R and RG ones: RGB, luminance and alpha float formats are
-    // not color-renderable. WebGPU and Babylon Native, which has no WebGL context, read every float format back.
+    // WebGL reads texels back from a framebuffer, and leaves the buffer zero-filled if it cannot render to them. It renders to
+    // RGBA textures, to RGB byte ones, and on WebGL 2 also to R and RG ones, floats only with the float render capabilities:
+    // luminance and alpha formats, and RGB float ones, are not color-renderable. WebGPU and Babylon Native, which has no WebGL
+    // context, read every format back.
     const textureType = texture.textureType;
     const renderable = textureType === Constants.TEXTURETYPE_FLOAT ? "textureFloatRender" : textureType === Constants.TEXTURETYPE_HALF_FLOAT ? "textureHalfFloatRender" : null;
-    if (renderable) {
-        const engine = internalTexture.getEngine();
-        const format = texture.textureFormat;
-        const readsWebGLFramebuffer = !engine.isWebGPU && !!(engine as { _gl?: unknown })._gl;
-        const renderableFormat =
-            !readsWebGLFramebuffer ||
-            format === Constants.TEXTUREFORMAT_RGBA ||
-            ((format === Constants.TEXTUREFORMAT_R || format === Constants.TEXTUREFORMAT_RG) && engine.version > 1);
-        if (!renderableFormat || !engine.getCaps()[renderable]) {
-            return "its float texels cannot be read back on this engine";
-        }
+    const engine = internalTexture.getEngine();
+    const format = texture.textureFormat;
+    const readsWebGLFramebuffer = !engine.isWebGPU && !!(engine as { _gl?: unknown })._gl;
+    const renderableFormat =
+        !readsWebGLFramebuffer ||
+        format === Constants.TEXTUREFORMAT_RGBA ||
+        (format === Constants.TEXTUREFORMAT_RGB && !renderable) ||
+        ((format === Constants.TEXTUREFORMAT_R || format === Constants.TEXTUREFORMAT_RG) && engine.version > 1);
+    if (renderable && (!renderableFormat || !engine.getCaps()[renderable])) {
+        return "its float texels cannot be read back on this engine";
+    }
+    if (!renderableFormat) {
+        return "its texels cannot be read back on this engine";
     }
     return null;
 }
@@ -296,7 +344,17 @@ export async function ReadTexelsAsSRGBAsync(texture: BaseTexture, internalTextur
     }
 
     const texels = EncodeLinearRGBAsSRGB(pixels);
-    // WebGPU reads BGRA textures back in storage order, as the KTX2 encoder also handles
+    SwapReadBackBGRA(texture, texels);
+    return { texels, width: read.width, height: read.height };
+}
+
+/**
+ * Puts RGBA bytes read back directly from a texture in RGBA order: WebGPU reads BGRA textures back in storage order, as the
+ * KTX2 encoder also handles.
+ * @param texture the texture the texels were read back from
+ * @param texels RGBA bytes, reordered in place
+ */
+export function SwapReadBackBGRA(texture: BaseTexture, texels: Uint8Array): void {
     if (texture.textureFormat === Constants.TEXTUREFORMAT_BGRA && texture.getInternalTexture()!.getEngine().isWebGPU) {
         for (let i = 0; i < texels.length; i += 4) {
             const blue = texels[i];
@@ -304,7 +362,6 @@ export async function ReadTexelsAsSRGBAsync(texture: BaseTexture, internalTextur
             texels[i + 2] = blue;
         }
     }
-    return { texels, width: read.width, height: read.height };
 }
 
 /**

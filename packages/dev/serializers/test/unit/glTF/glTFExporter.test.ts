@@ -721,7 +721,7 @@ describe("glTF exporter", () => {
         const linear = "stores linear RGB, which glTF reads as sRGB";
         const red = "stores the weight in red, which glTF reads from alpha";
         const leftOut = (slot: string, name: string, reason: string) =>
-            `KHR_materials_specular: the specular ${slot} texture ${name} of material ${reason}; the export converts it by rendering, which a NullEngine cannot do, so it is not exported.`;
+            `KHR_materials_specular: the specular ${slot} texture ${name} of material ${reason}; the export converts it from its texels, which a NullEngine cannot read back, so it is not exported.`;
         const noImageData = (slot: string, name: string) =>
             `KHR_materials_specular: the specular ${slot} texture ${name} of material has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported.`;
 
