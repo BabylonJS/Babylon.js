@@ -33,6 +33,9 @@ import { lightFragmentWGSL } from "core/ShadersWGSL/ShadersInclude/lightFragment
 import { openpbrPixelShader as openpbrPixelShaderGLSL } from "core/Shaders/openpbr.fragment";
 import { openpbrPixelShaderWGSL } from "core/ShadersWGSL/openpbr.fragment";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
+import { VertexBuffer } from "core/Buffers/buffer";
+import { Skeleton } from "core/Bones/skeleton";
+import { Bone } from "core/Bones/bone";
 import { Effect } from "core/Materials/effect";
 import { PointLight } from "core/Lights/pointLight";
 import { SpotLight } from "core/Lights/spotLight";
@@ -434,6 +437,53 @@ describe("OpenPBRMaterial", () => {
             expect(rankOf("SHADOWCSM1")).toEqual([shadowRank]);
             expect(rankOf("SHADOW0")).toEqual([]);
             expect(rankOf("SHADOWCSM0")).toEqual([]);
+        });
+
+        it("falls back to dropping the shadow before switching a receiver skinned on the GPU to CPU skinning", () => {
+            const caster = CreateBox("caster", {}, scene);
+            new FreeCamera("camera", new Vector3(0, 5, -10), scene);
+            new ShadowGenerator(64, new PointLight("light", new Vector3(0, 2, 0), scene)).addShadowCaster(caster);
+
+            const mesh = CreateBox("receiver", {}, scene);
+            const vertexCount = mesh.getTotalVertices();
+            const weights = new Float32Array(vertexCount * 4);
+            for (let i = 0; i < vertexCount; i++) {
+                weights[i * 4] = 1;
+            }
+            mesh.setVerticesData(VertexBuffer.MatricesIndicesKind, new Float32Array(vertexCount * 4));
+            mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, weights);
+            mesh.skeleton = new Skeleton("skeleton", "skeleton", scene);
+            new Bone("bone", mesh.skeleton);
+            mesh.numBoneInfluencers = 1;
+            mesh.receiveShadows = true;
+            mesh.material = new OpenPBRMaterial("mat", scene);
+
+            const addCPUSkinningFallback = vi.spyOn(EffectFallbacks.prototype, "addCPUSkinningFallback");
+            // The effect can compile on the null engine before the test reduces its fallbacks, which unbinds the mesh from them:
+            // keep it bound, as it is while a compilation fails.
+            const unBindMesh = vi.spyOn(EffectFallbacks.prototype, "unBindMesh").mockImplementation(() => {});
+            mesh.material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            const fallbacks = addCPUSkinningFallback.mock.contexts[0] as EffectFallbacks;
+            addCPUSkinningFallback.mockRestore();
+            unBindMesh.mockRestore();
+            const effect = mesh.subMeshes[0].effect!;
+            expect(fallbacks).toBeInstanceOf(EffectFallbacks);
+            expect(effect.defines).toContain("#define NUM_BONE_INFLUENCERS 1\n");
+            expect(effect.defines).toContain("#define SHADOW0\n");
+
+            // The first retry drops the shadow and keeps the mesh skinned on the GPU.
+            const withoutShadow = fallbacks.reduce(effect.defines, effect);
+            expect(withoutShadow).not.toContain("#define SHADOW0\n");
+            expect(withoutShadow).toContain("#define NUM_BONE_INFLUENCERS 1\n");
+            expect(mesh.computeBonesUsingShaders).toBe(true);
+            expect(effect._bonesComputationForcedToCPU).toBe(false);
+
+            // CPU skinning stays a fallback for when dropping the shadow is not enough.
+            expect(fallbacks.hasMoreFallbacks).toBe(true);
+            const withCPUSkinning = fallbacks.reduce(withoutShadow, effect);
+            expect(withCPUSkinning).toContain("#define NUM_BONE_INFLUENCERS 0\n");
+            expect(mesh.computeBonesUsingShaders).toBe(false);
+            expect(effect._bonesComputationForcedToCPU).toBe(true);
         });
     });
 
