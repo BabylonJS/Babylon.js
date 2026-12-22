@@ -15,6 +15,7 @@ import { type IDocumentService } from "../../src/next/contracts/services";
 type ModelMock = {
     language: string;
     path: string;
+    uri: { path: string };
     value: string;
     change: (() => void) | undefined;
     dispose: ReturnType<typeof vi.fn>;
@@ -24,6 +25,14 @@ type ModelMock = {
     onDidChangeContent: (callback: () => void) => void;
 };
 
+const typeLibDisposables = vi.hoisted(() => [] as Array<{ dispose: ReturnType<typeof vi.fn> }>);
+const addExtraLib = vi.hoisted(() =>
+    vi.fn(() => {
+        const disposable = { dispose: vi.fn() };
+        typeLibDisposables.push(disposable);
+        return disposable;
+    })
+);
 const models: ModelMock[] = [];
 const setModel = vi.fn();
 const setPosition = vi.fn();
@@ -44,8 +53,29 @@ const createEditor = vi.fn((_host: HTMLElement, _options: { ariaLabel: string; m
     updateOptions,
 }));
 const registerLanguage = vi.fn();
+let markerChange: ((resources: Array<{ path: string }>) => void) | undefined;
+let markers: Array<{ resource: { path: string }; severity: number; startLineNumber: number; startColumn: number; message: string }> = [];
 
 vi.mock("monaco-editor/editor/editor.main", () => ({}));
+vi.mock("monaco-editor/languages/features/register.all", () => ({
+    typescript: {
+        ModuleKind: { ESNext: 99 },
+        ModuleResolutionKind: { NodeJs: 2 },
+        ScriptTarget: { ESNext: 99 },
+        javascriptDefaults: {
+            addExtraLib,
+            setCompilerOptions: vi.fn(),
+            setDiagnosticsOptions: vi.fn(),
+            setEagerModelSync: vi.fn(),
+        },
+        typescriptDefaults: {
+            addExtraLib,
+            setCompilerOptions: vi.fn(),
+            setDiagnosticsOptions: vi.fn(),
+            setEagerModelSync: vi.fn(),
+        },
+    },
+}));
 vi.mock("monaco-editor/editor/editor.api", () => ({
     Uri: {
         from: ({ path }: { path: string }) => ({ path }),
@@ -61,6 +91,7 @@ vi.mock("monaco-editor/editor/editor.api", () => ({
             const model: ModelMock = {
                 language,
                 path: uri.path,
+                uri,
                 value,
                 change: undefined,
                 dispose: vi.fn(),
@@ -82,7 +113,13 @@ vi.mock("monaco-editor/editor/editor.api", () => ({
             model.language = language;
         },
         setTheme: vi.fn(),
+        getModelMarkers: ({ resource }: { resource: { path: string } }) => markers.filter((marker) => marker.resource.path === resource.path),
+        onDidChangeMarkers: (callback: (resources: Array<{ path: string }>) => void) => {
+            markerChange = callback;
+            return { dispose: vi.fn() };
+        },
     },
+    MarkerSeverity: { Error: 8, Warning: 4, Info: 2 },
 }));
 
 type DocumentServiceMock = IDocumentService & {
@@ -90,7 +127,7 @@ type DocumentServiceMock = IDocumentService & {
     updateDocument(document: IPlaygroundDocument): void;
 };
 
-function createDocumentService(): DocumentServiceMock {
+function createDocumentService(imports: Readonly<Record<string, string>> = {}): DocumentServiceMock {
     const onChanged = new Observable<void>();
     let documentGeneration = 0;
     let document: IPlaygroundDocument = {
@@ -105,7 +142,7 @@ function createDocumentService(): DocumentServiceMock {
         },
         backend: "auto",
         framework: { channel: "stable", version: "9.0.0" },
-        imports: {},
+        imports,
     };
 
     return {
@@ -143,7 +180,14 @@ function createDocumentService(): DocumentServiceMock {
 describe("PlaygroundEditorService", () => {
     beforeEach(() => {
         models.length = 0;
+        markers = [];
+        markerChange = undefined;
+        typeLibDisposables.length = 0;
         vi.clearAllMocks();
+        vi.stubGlobal(
+            "fetch",
+            vi.fn(async () => new Response("declare namespace BABYLON { class Scene {} }"))
+        );
     });
 
     test("creates one model per document file and navigates between them", () => {
@@ -172,6 +216,52 @@ describe("PlaygroundEditorService", () => {
         expect(models.every((model) => model.dispose.mock.calls.length === 1)).toBe(true);
     });
 
+    test("publishes Monaco markers as navigable editor diagnostics", () => {
+        const service = new PlaygroundEditorService(createDocumentService());
+        const observed = vi.fn();
+        service.onDiagnosticsChanged.add(observed);
+        markers = [
+            {
+                resource: models[1].uri,
+                severity: 8,
+                startLineNumber: 3,
+                startColumn: 7,
+                message: "Type mismatch",
+            },
+        ];
+
+        markerChange?.([models[1].uri]);
+
+        expect(service.diagnostics).toEqual([{ file: "helper.ts", line: 3, column: 7, message: "Type mismatch", severity: "error" }]);
+        expect(observed).toHaveBeenCalledOnce();
+        service.dispose();
+    });
+
+    test("does not republish diagnostics for content-only document changes", () => {
+        const documentService = createDocumentService();
+        const service = new PlaygroundEditorService(documentService);
+        const observed = vi.fn();
+        service.onDiagnosticsChanged.add(observed);
+        markers = [
+            {
+                resource: models[0].uri,
+                severity: 8,
+                startLineNumber: 1,
+                startColumn: 1,
+                message: "Existing error",
+            },
+        ];
+        markerChange?.([models[0].uri]);
+        observed.mockClear();
+
+        models[0].value = "export const value = helper + 1;";
+        models[0].change?.();
+
+        expect(service.diagnostics).toEqual([{ file: "index.ts", line: 1, column: 1, message: "Existing error", severity: "error" }]);
+        expect(observed).not.toHaveBeenCalled();
+        service.dispose();
+    });
+
     test("replaces removed models and follows the new document entry", () => {
         const documentService = createDocumentService();
         const service = new PlaygroundEditorService(documentService);
@@ -192,6 +282,106 @@ describe("PlaygroundEditorService", () => {
         expect(service.activeFile).toBe("replacement.js");
 
         service.dispose();
+    });
+
+    test("disposes Babylon typings when the runtime profile changes", async () => {
+        const documentService = createDocumentService();
+        const service = new PlaygroundEditorService(documentService);
+        await vi.waitFor(() => expect(typeLibDisposables.length).toBeGreaterThan(0));
+        const esmDisposables = [...typeLibDisposables];
+
+        documentService.updateDocument({ ...documentService.document, runtime: "esm-module" });
+
+        expect(esmDisposables.every((disposable) => disposable.dispose.mock.calls.length === 1)).toBe(true);
+        service.dispose();
+    });
+
+    test("reuses the typing selection while only source files change", () => {
+        let importMapReads = 0;
+        const imports = new Proxy(
+            {},
+            {
+                ownKeys: () => {
+                    importMapReads++;
+                    return [];
+                },
+            }
+        );
+        const documentService = createDocumentService(imports);
+        documentService.updateDocument({ ...documentService.document, runtime: "classic" });
+        const service = new PlaygroundEditorService(documentService);
+        const initialReads = importMapReads;
+        expect(initialReads).toBeGreaterThan(0);
+
+        documentService.setFileContent("index.ts", "export const changed = true;");
+
+        expect(importMapReads).toBe(initialReads);
+        service.dispose();
+    });
+
+    test("retries failed core declarations only when the document is reopened", async () => {
+        const documentService = createDocumentService();
+        let coreRequests = 0;
+        vi.stubGlobal(
+            "fetch",
+            vi.fn(async (input: RequestInfo | URL) => {
+                const url = String(input);
+                if (url.endsWith("/babylon.d.ts") && ++coreRequests === 1) {
+                    return new Response("", { status: 503 });
+                }
+                return new Response("declare namespace BABYLON { class Scene {} }");
+            })
+        );
+        const service = new PlaygroundEditorService(documentService);
+        await vi.waitFor(() => expect(coreRequests).toBe(1));
+        expect(typeLibDisposables).toHaveLength(0);
+
+        documentService.updateDocument({ ...documentService.document, files: { "index.ts": "export const changed = true;" } });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(coreRequests).toBe(1);
+
+        documentService.replaceDocument(documentService.document);
+        await vi.waitFor(() => expect(coreRequests).toBe(2));
+        await vi.waitFor(() => expect(typeLibDisposables.length).toBeGreaterThan(0));
+        service.dispose();
+    });
+
+    test("loads local framework typings from the paired CDN port", async () => {
+        const documentService = createDocumentService();
+        vi.stubGlobal("__CDN_PORT__", 1447);
+        documentService.updateDocument({ ...documentService.document, framework: { channel: "local" } });
+        const service = new PlaygroundEditorService(documentService);
+
+        await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("//localhost:1447/babylon.d.ts", expect.anything()));
+        expect(service.typingStatus).toBeUndefined();
+        service.dispose();
+    });
+
+    test("shows a subtle status when local core typings are unavailable", async () => {
+        const documentService = createDocumentService();
+        vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+        vi.stubGlobal("__CDN_PORT__", 1447);
+        vi.mocked(fetch).mockImplementation(async (input) => new Response("", { status: String(input).endsWith("/babylon.d.ts") ? 503 : 200 }));
+        documentService.updateDocument({ ...documentService.document, framework: { channel: "local" } });
+        const service = new PlaygroundEditorService(documentService);
+
+        await vi.waitFor(() => expect(service.typingStatus).toBe("Local typings unavailable"));
+        const host = document.createElement("div");
+        const root = createRoot(host);
+        const Editor = service.component;
+        act(() =>
+            root.render(
+                <FluentProvider theme={webLightTheme}>
+                    <SettingsStoreContext.Provider value={new SettingsStore("playground-editor-test")}>
+                        <Editor />
+                    </SettingsStoreContext.Provider>
+                </FluentProvider>
+            )
+        );
+        expect(host.querySelector('[role="status"]')?.textContent).toBe("Local typings unavailable");
+        act(() => root.unmount());
+        service.dispose();
+        vi.unstubAllGlobals();
     });
 
     test("replaces identical files with fresh undo and view state while ordinary changes retain their models", () => {

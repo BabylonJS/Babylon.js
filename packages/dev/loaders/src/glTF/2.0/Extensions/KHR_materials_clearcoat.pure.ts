@@ -69,6 +69,7 @@ export class KHR_materials_clearcoat implements IGLTFLoaderExtension {
 
         // Load textures
         if (properties.clearcoatTexture) {
+            (properties.clearcoatTexture as ITextureInfo).nonColorData = true;
             promises.push(
                 this._loader.loadTextureInfoAsync(`${context}/clearcoatTexture`, properties.clearcoatTexture, (texture) => {
                     texture.name = `${babylonMaterial.name} (ClearCoat)`;

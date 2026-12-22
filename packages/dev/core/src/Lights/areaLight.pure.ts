@@ -33,26 +33,47 @@ function CreateSceneLTCTextures(scene: Scene): void {
 
     scene.useDelayedTextureLoading = useDelayedTextureLoading;
 
+    // The textures are created on the engine, not the scene, so the scene doesn't dispose them by itself. Dispose them
+    // with the scene whether or not their data ever arrives.
+    const ltcTextures = scene._ltcTextures;
+    scene.onDisposeObservable.addOnce(() => {
+        ltcTextures.LTC1.dispose();
+        ltcTextures.LTC2.dispose();
+    });
+
+    const upload = (ltc1: Uint16Array, ltc2: Uint16Array) => {
+        // The scene may have been disposed while the data loaded, and its textures with it.
+        if (scene.isDisposed) {
+            return;
+        }
+        try {
+            (ltcTextures.LTC1 as RawTexture).update(ltc1);
+            (ltcTextures.LTC2 as RawTexture).update(ltc2);
+        } catch (error) {
+            Logger.Error(`Area Light fail to upload LTC textures data. Error: ${error}`);
+        }
+    };
+
     DecodeLTCTextureDataAsync()
         // eslint-disable-next-line github/no-then
-        .then((textureData) => {
-            if (scene._ltcTextures) {
-                const ltc1 = scene._ltcTextures?.LTC1 as RawTexture;
-                ltc1.update(textureData[0]);
+        .then(
+            (textureData) => upload(textureData[0], textureData[1]),
+            (error) => {
+                Logger.Error(`Area Light fail to get LTC textures data. Error: ${error}`);
 
-                const ltc2 = scene._ltcTextures?.LTC2 as RawTexture;
-                ltc2.update(textureData[1]);
-
-                scene.onDisposeObservable.addOnce(() => {
-                    scene._ltcTextures?.LTC1.dispose();
-                    scene._ltcTextures?.LTC2.dispose();
-                });
+                // Fail open, so materials lit by area lights still become ready: upload a stand-in table whose inverse
+                // matrices are the identity and whose Fresnel terms are zero. Area lights then light the diffuse term,
+                // which doesn't use the table, and add no specular.
+                const texelCount = 64 * 64;
+                const ltc1 = new Uint16Array(texelCount * 4);
+                for (let texel = 0; texel < texelCount; texel++) {
+                    // 0x3c00 is 1 as a half float.
+                    ltc1[texel * 4] = 0x3c00;
+                    ltc1[texel * 4 + 3] = 0x3c00;
+                }
+                upload(ltc1, new Uint16Array(texelCount * 4));
             }
-        })
-        // eslint-disable-next-line github/no-then
-        .catch((error) => {
-            Logger.Error(`Area Light fail to get LTC textures data. Error: ${error}`);
-        });
+        );
 }
 
 /**
@@ -99,6 +120,13 @@ export abstract class AreaLight extends Light {
     public prepareLightSpecificDefines(defines: any, lightIndex: number): void {
         defines["AREALIGHT" + lightIndex] = true;
         defines["AREALIGHTUSED"] = true;
+    }
+
+    /**
+     * @internal
+     */
+    public override _getSlotResourceKind(): "area" | "clustered" | null {
+        return "area";
     }
 
     public override _isReady(): boolean {

@@ -25,6 +25,7 @@ import { EngineStore } from "../Engines/engineStore";
 import { type Scene } from "../scene.pure";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { type MaterialPluginBase } from "./materialPluginBase.pure";
+import { type MaterialDefines } from "./materialDefines";
 import { ProcessIncludes } from "../Engines/Processors/shaderProcessor";
 import { ShaderLanguage } from "./shaderLanguage";
 import { ShaderStore } from "../Engines/shaderStore";
@@ -48,6 +49,8 @@ export class MaterialPluginManager {
     /** @internal */
     public _plugins: MaterialPluginBase[] = [];
     protected _activePlugins: MaterialPluginBase[] = [];
+    private readonly _pluginSamplerCounts = new WeakMap<MaterialPluginBase, number>();
+    private readonly _samplerCountScratch: string[] = [];
 
     /**
      * @internal Whether an active plugin binds what can change on each draw: one that binds on extra events (hard bind), or one that does
@@ -171,6 +174,38 @@ export class MaterialPluginManager {
             }
         }
         return null;
+    }
+
+    /**
+     * @internal
+     * @param defines the prepared material defines
+     * @returns the number of fragment samplers to reserve for enabled plugins
+     */
+    public _getFragmentSamplerCountForLightBudget(defines: MaterialDefines): number {
+        let count = 0;
+        const plugins = this._activePlugins;
+        for (let i = 0; i < plugins.length; i++) {
+            const plugin = plugins[i];
+            if (!plugin._samplersEnabled) {
+                continue;
+            }
+            const enabledCount = plugin._getFragmentSamplerCountForLightBudget(defines);
+            if (enabledCount !== undefined) {
+                count += enabledCount;
+                continue;
+            }
+            let declaredCount = this._pluginSamplerCounts.get(plugin);
+            if (declaredCount === undefined) {
+                // Some materials prepare their light defines before building the uniform layout.
+                const samplers = this._samplerCountScratch;
+                samplers.length = 0;
+                plugin.getSamplers(samplers);
+                declaredCount = samplers.length;
+                this._pluginSamplerCounts.set(plugin, declaredCount);
+            }
+            count += declaredCount;
+        }
+        return count;
     }
 
     protected _handlePluginEventIsReadyForSubMesh(eventData: MaterialPluginIsReadyForSubMesh): void {
@@ -361,7 +396,9 @@ export class MaterialPluginManager {
                             this._uniformList.push(...uniforms.externalUniforms);
                         }
                     }
+                    const firstSampler = this._samplerList.length;
                     plugin.getSamplers(this._samplerList);
+                    this._pluginSamplerCounts.set(plugin, this._samplerList.length - firstSampler);
                     plugin.getUniformBuffersNames(this._uboList);
                 }
                 this._uboDeclaration = uboDeclaration.join("");

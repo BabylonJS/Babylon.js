@@ -474,6 +474,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
                     samplers: samplers,
                     defines: join,
                     onCompiled: this.onCompiled,
+                    requester: drawWrapper,
                     onError: this.onError,
                     indexParameters: { SCENE_MRT_COUNT: defines.SCENE_MRT_COUNT },
                     processCodeAfterIncludes: this._eventInfo.customCode,
@@ -489,7 +490,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
                 },
                 engine
             );
-            subMesh.setEffect(effect, defines, this._materialContext);
+            subMesh._takeEffect(effect, defines, this._materialContext);
         }
 
         if (!subMesh.effect || !subMesh.effect.isReady()) {

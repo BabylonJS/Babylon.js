@@ -73,7 +73,6 @@ export class MeshBlendingPostProcess extends PostProcess {
     private _meshBlendTagTexture: BaseTexture;
     private _depthTexture: BaseTexture;
     private _baseColorTexture: Nullable<BaseTexture>;
-    private readonly _ownsEffectWrapper: boolean;
 
     /**
      * Gets the compile-time quality variant.
@@ -255,9 +254,6 @@ export class MeshBlendingPostProcess extends PostProcess {
     public override dispose(camera?: Camera): void {
         super.dispose(camera);
         _ReleaseMeshBlendingEffectWrapper(this._effectWrapper, this);
-        if (this._ownsEffectWrapper) {
-            this._effectWrapper.dispose();
-        }
     }
 
     /**

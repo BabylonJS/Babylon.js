@@ -36,6 +36,8 @@ export interface IWebGPURecordedDraw {
     count: number;
     instances: number;
     start: number;
+    /** whether color writes were enabled when this draw was recorded */
+    colorWrite?: boolean;
 }
 
 export class WebGPUDrawContext implements IDrawContext {

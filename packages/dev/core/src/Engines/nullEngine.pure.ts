@@ -373,6 +373,19 @@ export class NullEngine extends Engine {
         return this._options.renderHeight;
     }
 
+    /** @internal */
+    public override _viewport(x: number, y: number, width: number, height: number): void {
+        this._viewportCached.x = x;
+        this._viewportCached.y = y;
+        this._viewportCached.z = width;
+        this._viewportCached.w = height;
+    }
+
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        return this._currentFramebuffer === this._getFramebuffer(rtWrapper);
+    }
+
     /**
      * Set the WebGL's viewport
      * @param viewport defines the viewport element to be used
@@ -380,7 +393,13 @@ export class NullEngine extends Engine {
      * @param requiredHeight defines the height required for rendering. If not provided the rendering canvas' height is used
      */
     public override setViewport(viewport: IViewportLike, requiredWidth?: number, requiredHeight?: number): void {
+        const width = requiredWidth || this.getRenderWidth();
+        const height = requiredHeight || this.getRenderHeight();
+        const x = viewport.x || 0;
+        const y = viewport.y || 0;
+
         this._cachedViewport = viewport;
+        this._viewport(x * width, y * height, width * viewport.width, height * viewport.height);
     }
 
     /**
@@ -985,6 +1004,15 @@ export class NullEngine extends Engine {
     }
 
     /**
+     * Copies a layer of texture arrays for headless render-state tests: nothing to copy.
+     * @param _layers defines the render target wrappers of the texture arrays
+     * @param _layer defines the layer to copy
+     * @param _targets defines the 2D textures receiving the layer of each texture array
+     * @internal
+     */
+    public override _copyMultiviewLayer(_layers: RenderTargetWrapper[], _layer: number, _targets: InternalTexture[]): void {}
+
+    /**
      * Binds a multiview framebuffer for headless render-state tests.
      * @param multiviewTexture render target wrapper to bind
      */
@@ -1187,6 +1215,20 @@ export class NullEngine extends Engine {
         this._bindUnboundFramebuffer(this._getFramebuffer(rtWrapper));
         if (this._cachedViewport && !forceFullscreenViewport) {
             this.setViewport(this._cachedViewport, requiredWidth, requiredHeight);
+        } else {
+            if (!requiredWidth) {
+                requiredWidth = rtWrapper.width;
+                if (lodLevel) {
+                    requiredWidth = requiredWidth / Math.pow(2, lodLevel);
+                }
+            }
+            if (!requiredHeight) {
+                requiredHeight = rtWrapper.height;
+                if (lodLevel) {
+                    requiredHeight = requiredHeight / Math.pow(2, lodLevel);
+                }
+            }
+            this._viewport(0, 0, requiredWidth, requiredHeight);
         }
     }
 

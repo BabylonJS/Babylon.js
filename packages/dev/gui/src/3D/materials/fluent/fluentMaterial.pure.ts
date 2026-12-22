@@ -215,7 +215,7 @@ export class FluentMaterial extends PushMaterial {
             });
 
             const join = defines.toString();
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     <IEffectCreationOptions>{
@@ -226,6 +226,7 @@ export class FluentMaterial extends PushMaterial {
                         defines: join,
                         fallbacks: null,
                         onCompiled: this.onCompiled,
+                        requester: drawWrapper,
                         onError: this.onError,
                         indexParameters: { maxSimultaneousLights: 4 },
                         shaderLanguage: this._shaderLanguage,

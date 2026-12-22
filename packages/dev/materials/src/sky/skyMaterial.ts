@@ -332,7 +332,7 @@ export class SkyMaterial extends PushMaterial {
             ];
             AddClipPlaneUniforms(uniforms);
             const join = defines.toString();
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     <IEffectCreationOptions>{
@@ -343,6 +343,7 @@ export class SkyMaterial extends PushMaterial {
                         defines: join,
                         fallbacks: fallbacks,
                         onCompiled: this.onCompiled,
+                        requester: drawWrapper,
                         onError: this.onError,
                         shaderLanguage: this._shaderLanguage,
                         extraInitializationsAsync: SkyMaterial._ShaderLoader.getLoadCallback(this._shaderLanguage),
@@ -504,6 +505,11 @@ export class SkyMaterial extends PushMaterial {
      */
     public override getClassName(): string {
         return "SkyMaterial";
+    }
+
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(): boolean {
+        return true;
     }
 
     /**

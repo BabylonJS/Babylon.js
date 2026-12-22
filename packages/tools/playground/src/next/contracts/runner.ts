@@ -55,6 +55,8 @@ export interface IExecutionSnapshot {
     importMap: Record<string, string>;
     /** Exact dependency versions this snapshot resolved to. Saved with the document to pin shares. */
     resolution: IResolutionSnapshot;
+    /** Whether module imports can bypass the resolver's dependency list. */
+    hasUnverifiedImports?: boolean;
     /** Base URL for relative assets. */
     assetBase?: string;
 }

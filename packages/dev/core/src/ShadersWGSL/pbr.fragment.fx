@@ -12,6 +12,7 @@
 
 // Declaration
 #include<pbrUboDeclaration>
+#include<multiviewEyeDeclaration>
 
 #include<pbrFragmentExtraDeclaration>
 #include<lightUboDeclaration>[0..maxSimultaneousLights]
@@ -59,6 +60,10 @@
 // _____________________________ MAIN FUNCTION ____________________________
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
+#ifdef MULTIVIEW
+    // the position of the eye rendered (see multiviewEyeDeclaration)
+    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;
+#endif
 
     #define CUSTOM_FRAGMENT_MAIN_BEGIN
 

@@ -28,6 +28,8 @@ class NodeState {
 /** @internal */
 export class WebGPUCacheRenderPipelineTree extends WebGPUCacheRenderPipeline {
     private static _Cache: NodeState = new NodeState();
+    // For each effect id, the nodes its pipelines are cached under, so that they can be forgotten when the effect is released
+    private static _EffectParentNodes = new Map<number, NodeState[]>();
 
     private _nodeStack: NodeState[];
 
@@ -58,7 +60,22 @@ export class WebGPUCacheRenderPipelineTree extends WebGPUCacheRenderPipeline {
 
     public static ResetCache() {
         WebGPUCacheRenderPipelineTree._Cache = new NodeState();
+        WebGPUCacheRenderPipelineTree._EffectParentNodes.clear();
         WebGPUCacheRenderPipeline._ResetAsyncCreations();
+    }
+
+    /**
+     * Forgets the pipelines created for an effect, as its id will never be used again
+     * @param effectUniqueId the uniqueId of the effect being released
+     */
+    public static ReleaseEffect(effectUniqueId: number): void {
+        const parentNodes = WebGPUCacheRenderPipelineTree._EffectParentNodes.get(effectUniqueId);
+        if (parentNodes) {
+            for (const node of parentNodes) {
+                delete node.values[effectUniqueId];
+            }
+            WebGPUCacheRenderPipelineTree._EffectParentNodes.delete(effectUniqueId);
+        }
     }
 
     public override reset(): void {
@@ -74,6 +91,14 @@ export class WebGPUCacheRenderPipelineTree extends WebGPUCacheRenderPipeline {
             if (!nn) {
                 nn = new NodeState();
                 node.values[this._states[i]] = nn;
+                if (i === WebGPUCacheRenderPipeline._ShaderStageIndex) {
+                    const parentNodes = WebGPUCacheRenderPipelineTree._EffectParentNodes.get(this._states[i]);
+                    if (parentNodes) {
+                        parentNodes.push(node);
+                    } else {
+                        WebGPUCacheRenderPipelineTree._EffectParentNodes.set(this._states[i], [node]);
+                    }
+                }
             }
             node = nn;
             this._nodeStack[i + 1] = node;

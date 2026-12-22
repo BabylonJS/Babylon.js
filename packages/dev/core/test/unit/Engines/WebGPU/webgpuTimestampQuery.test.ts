@@ -1,10 +1,17 @@
 import { type QueryType } from "core/Engines/WebGPU/webgpuConstants";
-import { WebGPUQuerySet } from "core/Engines/WebGPU/webgpuQuerySet";
+import { ComputeShader } from "core/Compute/computeShader.pure";
+import { WebGPUClearQuad } from "core/Engines/WebGPU/webgpuClearQuad";
+import { WebGPUPerfCounter } from "core/Engines/WebGPU/webgpuPerfCounter";
+import { ReadQueryValue, WebGPUQuerySet } from "core/Engines/WebGPU/webgpuQuerySet";
+import { WebGPURenderTargetWrapper } from "core/Engines/WebGPU/webgpuRenderTargetWrapper";
 import { WebGPUDurationMeasure, WebGPUTimestampQuery } from "core/Engines/WebGPU/webgpuTimestampQuery";
-import { WebGPUEngine } from "core/Engines/webgpuEngine";
+import { WebGPUEngine, type WebGPUEngineOptions } from "core/Engines/webgpuEngine";
+import { RegisterEnginesWebGPUExtensionsEngineComputeShader } from "core/Engines/WebGPU/Extensions/engine.computeShader.pure";
 import { RegisterEnginesWebGPUExtensionsEngineQuery } from "core/Engines/WebGPU/Extensions/engine.query.pure";
+import { EngineStore } from "core/Engines/engineStore";
+import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // A device, buffer manager, engine and command encoder that record what is asked of them; the mapped range holds two timestamps 2500 ns apart.
 // The engine waits for submissions with WebGPUEngine's own methods; submitEncoders() is what flushFramebuffer does right after queue.submit
@@ -78,6 +85,31 @@ function frameEngine(order: string[] = []): WebGPUEngine {
 }
 
 describe("WebGPU frame timestamps", () => {
+    it("measures the whole frame without stamping or resolving intermediate passes in frame-only mode", async () => {
+        const t = setup();
+        const query = new WebGPUTimestampQuery(t.engine as any, t.device as any, t.bufferManager as any, false);
+        const e = encoder();
+        query.enable = true;
+        expect(t.device.createQuerySet).toHaveBeenCalledWith(expect.objectContaining({ count: 2 }));
+        query.startFrame(e as any);
+        for (const pass of [{ colorAttachments: [] }, {}]) {
+            const descriptor = { ...pass, timestampWrites: {} as GPUComputePassTimestampWrites };
+            query.startPass(descriptor, 40);
+            query.endPass(40, {
+                _addDuration: () => {
+                    throw new Error("unexpected pass sample");
+                },
+            } as any);
+            expect(descriptor.timestampWrites).toBeUndefined();
+        }
+        expect(e.resolveQuerySet).not.toHaveBeenCalled();
+        query.endFrame(e as any);
+        t.submitEncoders();
+        await tick();
+        expect(e.resolveQuerySet).toHaveBeenCalledOnce();
+        expect(query.gpuFrameTimeCounter.current).toBe(2500);
+    });
+
     it("timestamps the first upload encoder before begin-frame observers even when they flush", () => {
         const engine = frameEngine();
         const start = vi.fn();
@@ -243,6 +275,32 @@ describe("WebGPU frame timestamps", () => {
 
         expect(order).toEqual(["submit", "released"]);
         expect(after).not.toBe(before);
+    });
+});
+
+describe("WebGPU numeric query readback", () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it("reads full occlusion counts and subtracts large timestamps without BigInt", async () => {
+        const t = setup();
+        const counts = new BigUint64Array([0n, 0x1_0000_0007n]).buffer;
+        const timestamps = new BigUint64Array([0x20_0000_ffff_ffffn, 0x20_0001_0000_0000n]).buffer;
+        vi.stubGlobal("BigUint64Array", undefined);
+        vi.stubGlobal("BigInt", undefined);
+        const querySet = new WebGPUQuerySet(t.engine as any, 2, "timestamp" as QueryType, t.device as any, t.bufferManager as any);
+
+        t.getMappedRange.mockReturnValueOnce(counts);
+        await expect(querySet.readValues(0, 2)).resolves.toEqual(new Float64Array([0, 0x1_0000_0007]));
+        t.getMappedRange.mockReturnValueOnce(counts);
+        const raw = (await querySet.readRawValues(0, 2))!;
+        expect(raw.buffer).not.toBe(counts);
+        expect(ReadQueryValue(raw, 1)).toBe(0x1_0000_0007);
+        t.getMappedRange.mockReturnValueOnce(counts.slice(8));
+        await expect(querySet.readValue(1)).resolves.toBe(0x1_0000_0007);
+        t.getMappedRange.mockReturnValueOnce(timestamps);
+        await expect(querySet.readTwoValuesAndSubtract()).resolves.toBe(1);
     });
 });
 
@@ -706,7 +764,7 @@ function pooledQuerySet(canUseMultipleBuffers: boolean) {
 }
 
 const Readers = [
-    { reader: "readValues", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readValues(0, 2), value: new BigUint64Array([1000n, 3500n]) },
+    { reader: "readValues", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readValues(0, 2), value: new Float64Array([1000, 3500]) },
     { reader: "readValue", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readValue(0), value: 1000 },
     { reader: "readTwoValuesAndSubtract", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readTwoValuesAndSubtract(0), value: 2500 },
 ];
@@ -766,12 +824,587 @@ describe("WebGPU query set disposed during a readback", () => {
             const pending = q.querySet.readValues(0, 2);
             await tick();
             q.buffers[q.buffers.length - 1].mapped();
-            await expect(pending).resolves.toEqual(new BigUint64Array([1000n, 3500n]));
+            await expect(pending).resolves.toEqual(new Float64Array([1000, 3500]));
         }
         // The query buffer and one readback buffer, for the three readbacks.
         expect(q.buffers).toHaveLength(2);
         expect(q.buffers[1].unmap).toHaveBeenCalledTimes(3);
         expect(q.destroyed()).toEqual([]);
         expect(q.deferred).toEqual([]);
+    });
+});
+
+describe("WebGPU frame-only timing scope isolation and counter gating", () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        EngineStore.Instances.length = 0;
+    });
+
+    it("omits per-pass counters in frame-only mode and allocates them in frame-and-passes mode", () => {
+        const makeEngine = (measurePasses: boolean, createQuerySetImpl?: () => unknown) => {
+            const t = setup();
+            if (createQuerySetImpl) {
+                t.device.createQuerySet = vi.fn(createQuerySetImpl) as any;
+            }
+            const engine = Object.assign(frameEngine(), {
+                getCaps: () => ({ supportComputeShaders: true }),
+                createComputeContext: () => ({ clear: () => {}, bindGroupsToPass: () => {} }),
+                createComputeEffect: () => ({}),
+                createRenderTargetTexture: () => ({}),
+                _createInternalTexture: () => ({}),
+                _releaseRenderTargetWrapper: () => {},
+            }) as WebGPUEngine;
+            (engine as any)._timestampQuery = new WebGPUTimestampQuery(engine, t.device as any, t.bufferManager as any, measurePasses);
+            return { engine, t };
+        };
+
+        const frameOnly = makeEngine(false);
+        frameOnly.engine.enableGPUTimingMeasurements = true;
+        expect(frameOnly.engine.enableGPUTimingMeasurements).toBe(true);
+        expect(frameOnly.engine._enableGPUPassTimingMeasurements).toBe(false);
+        expect(frameOnly.engine.gpuTimeInFrameForMainPass).toBeUndefined();
+        expect(new WebGPURenderTargetWrapper(false, false, { width: 16, height: 16 }, frameOnly.engine).gpuTimeInFrame).toBeUndefined();
+        expect(new ComputeShader("frameOnlyCS", frameOnly.engine, { computeSource: "" }, { bindingsMapping: {} }).gpuTimeInFrame).toBeUndefined();
+
+        frameOnly.engine.enableGPUTimingMeasurements = false;
+        expect(frameOnly.engine.enableGPUTimingMeasurements).toBe(false);
+        expect(frameOnly.engine._enableGPUPassTimingMeasurements).toBe(false);
+        expect(frameOnly.engine.gpuTimeInFrameForMainPass).toBeUndefined();
+
+        const full = makeEngine(true);
+        full.engine.enableGPUTimingMeasurements = true;
+        expect(full.engine.enableGPUTimingMeasurements).toBe(true);
+        expect(full.engine._enableGPUPassTimingMeasurements).toBe(true);
+        expect(full.engine.gpuTimeInFrameForMainPass).toBeInstanceOf(WebGPUPerfCounter);
+        expect(new WebGPURenderTargetWrapper(false, false, { width: 16, height: 16 }, full.engine).gpuTimeInFrame).toBeInstanceOf(WebGPUPerfCounter);
+        expect(new ComputeShader("fullCS", full.engine, { computeSource: "" }, { bindingsMapping: {} }).gpuTimeInFrame).toBeInstanceOf(WebGPUPerfCounter);
+
+        full.engine.enableGPUTimingMeasurements = false;
+        expect(full.engine.gpuTimeInFrameForMainPass).toBeUndefined();
+
+        // If timestamp-query creation fails, enableGPUTimingMeasurements rolls back and gpuTimeInFrameForMainPass stays undefined.
+        const unsupported = makeEngine(true, () => {
+            throw new Error("timestamp-query not enabled");
+        });
+        unsupported.engine.enableGPUTimingMeasurements = true;
+        expect(unsupported.engine.enableGPUTimingMeasurements).toBe(false);
+        expect(unsupported.engine._enableGPUPassTimingMeasurements).toBe(false);
+        expect(unsupported.engine.gpuTimeInFrameForMainPass).toBeUndefined();
+    });
+
+    it("passes undefined to beginComputePass without leaking another engine's QuerySet via shared ComputePassDescriptor", () => {
+        RegisterEnginesWebGPUExtensionsEngineComputeShader();
+
+        const makeComputeEngine = (measurePasses: boolean, tag: string) => {
+            const t = setup();
+            const querySet = { tag, destroy: vi.fn() };
+            t.device.createQuerySet = vi.fn(() => querySet) as any;
+            const recordedDescriptors: Array<GPUComputePassDescriptor | undefined> = [];
+            const renderEncoder = {
+                ...encoder(),
+                beginComputePass: vi.fn((descriptor?: GPUComputePassDescriptor) => {
+                    // Snapshot the descriptor as WebGPU reads it at call time.
+                    recordedDescriptors.push(
+                        descriptor ? { ...descriptor, timestampWrites: descriptor.timestampWrites ? { ...descriptor.timestampWrites } : undefined } : undefined
+                    );
+                    return {
+                        setPipeline: vi.fn(),
+                        dispatchWorkgroups: vi.fn(),
+                        dispatchWorkgroupsIndirect: vi.fn(),
+                        end: vi.fn(),
+                    };
+                }),
+            };
+            const engine = Object.assign(frameEngine(), {
+                _renderEncoder: renderEncoder,
+                _timestampIndex: 0,
+                _lazyClearTarget: null,
+            }) as WebGPUEngine;
+            (engine as any)._timestampQuery = new WebGPUTimestampQuery(engine, t.device as any, t.bufferManager as any, measurePasses);
+            engine.enableGPUTimingMeasurements = true;
+            return { engine, querySet, renderEncoder, recordedDescriptors };
+        };
+
+        const effect = { _pipelineContext: { computePipeline: {} } } as any;
+        const context = { bindGroupsToPass: vi.fn() } as any;
+
+        const fullEngine = makeComputeEngine(true, "full");
+        const frameOnlyEngine = makeComputeEngine(false, "frameOnly");
+        const fullCounter = new WebGPUPerfCounter();
+        const frameOnlyCounter = new WebGPUPerfCounter();
+        const addDurationSpy = vi.spyOn(frameOnlyCounter, "_addDuration");
+
+        // 1. Full-timing engine dispatches with a counter -> stamps its own querySet.
+        fullEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1, undefined, fullCounter);
+        expect(fullEngine.recordedDescriptors).toHaveLength(1);
+        expect(fullEngine.recordedDescriptors[0]?.timestampWrites?.querySet).toBe(fullEngine.querySet);
+        expect(fullEngine.engine._timestampIndex).toBe(2);
+
+        // 2. Frame-only engine dispatches WITHOUT a counter -> must pass undefined, never fullEngine's querySet.
+        frameOnlyEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1);
+        expect(frameOnlyEngine.recordedDescriptors[0]).toBeUndefined();
+        expect(frameOnlyEngine.engine._timestampIndex).toBe(0);
+
+        // 3. Frame-only engine dispatches WITH a counter -> startPass clears timestampWrites, so must pass undefined and skip endPass.
+        frameOnlyEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1, undefined, frameOnlyCounter);
+        expect(frameOnlyEngine.recordedDescriptors[1]).toBeUndefined();
+        expect(frameOnlyEngine.engine._timestampIndex).toBe(0);
+        expect(addDurationSpy).not.toHaveBeenCalled();
+
+        // 4. Even if beginComputePass throws on fullEngine, shared ComputePassDescriptor.timestampWrites is cleared in finally.
+        fullEngine.renderEncoder.beginComputePass.mockImplementationOnce(() => {
+            throw new Error("simulated pass error");
+        });
+        expect(() => fullEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1, undefined, fullCounter)).toThrow("simulated pass error");
+        frameOnlyEngine.engine.computeDispatch(effect, context, {}, 1, 1, 1);
+        expect(frameOnlyEngine.recordedDescriptors[2]).toBeUndefined();
+    });
+
+    it("snapshots gpuTimingScope in the WebGPUEngine constructor across caller option mutation and re-initialization", async () => {
+        vi.stubGlobal("BigUint64Array", undefined);
+        const createdQuerySets: GPUQuerySetDescriptor[] = [];
+        const makeMockDevice = () => {
+            const createBuffer = () => ({ mapAsync: vi.fn(async () => {}), getMappedRange: vi.fn(() => new ArrayBuffer(16)), unmap: vi.fn(), destroy: vi.fn() });
+            const createTexture = () => ({ createView: () => ({}), destroy: vi.fn() });
+            return {
+                features: new Set<string>(["timestamp-query"]),
+                limits: {
+                    maxTextureDimension2D: 8192,
+                    maxTextureArrayLayers: 256,
+                    maxBindGroups: 4,
+                    maxDynamicUniformBuffersPerPipelineLayout: 8,
+                    maxDynamicStorageBuffersPerPipelineLayout: 4,
+                    maxSampledTexturesPerShaderStage: 16,
+                    maxSamplersPerShaderStage: 16,
+                    maxStorageBuffersPerShaderStage: 8,
+                    maxStorageTexturesPerShaderStage: 4,
+                    maxUniformBuffersPerShaderStage: 12,
+                    maxUniformBufferBindingSize: 65536,
+                    maxStorageBufferBindingSize: 134217728,
+                    minUniformBufferOffsetAlignment: 256,
+                    minStorageBufferOffsetAlignment: 256,
+                    maxVertexBuffers: 8,
+                    maxVertexAttributes: 16,
+                    maxVertexBufferArrayStride: 2048,
+                    maxColorAttachments: 8,
+                    maxComputeWorkgroupStorageSize: 16384,
+                    maxComputeInvocationsPerWorkgroup: 256,
+                    maxComputeWorkgroupSizeX: 256,
+                    maxComputeWorkgroupSizeY: 256,
+                    maxComputeWorkgroupSizeZ: 64,
+                    maxComputeWorkgroupsPerDimension: 65535,
+                },
+                queue: { submit: vi.fn(), writeBuffer: vi.fn() },
+                addEventListener: vi.fn(),
+                lost: new Promise(() => {}),
+                createCommandEncoder: vi.fn(() => encoder()),
+                createBuffer: vi.fn(createBuffer),
+                createTexture: vi.fn(createTexture),
+                createSampler: vi.fn(() => ({})),
+                createBindGroupLayout: vi.fn(() => ({})),
+                createPipelineLayout: vi.fn(() => ({})),
+                createBindGroup: vi.fn(() => ({})),
+                createShaderModule: vi.fn(() => ({ getCompilationInfo: vi.fn(async () => ({ messages: [] })) })),
+                createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn(() => ({})) })),
+                createQuerySet: vi.fn((desc: GPUQuerySetDescriptor) => {
+                    createdQuerySets.push(desc);
+                    return { destroy: vi.fn() };
+                }),
+            };
+        };
+
+        vi.stubGlobal("navigator", {
+            userAgent: "",
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(["timestamp-query"]),
+                    limits: makeMockDevice().limits,
+                    info: { vendor: "", architecture: "", device: "", description: "" },
+                    requestDevice: vi.fn(async () => makeMockDevice()),
+                })),
+            },
+        });
+        vi.spyOn(WebGPUClearQuad, "LoadShadersAsync").mockResolvedValue();
+        vi.spyOn(WebGPUClearQuad.prototype, "whenReadyAsync").mockResolvedValue();
+
+        const canvas = {
+            width: 64,
+            height: 64,
+            clientWidth: 64,
+            clientHeight: 64,
+            style: {},
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            setAttribute: () => {},
+            getContext: () => ({
+                configure: vi.fn(),
+                getCurrentTexture: vi.fn(() => ({ createView: () => ({}) })),
+            }),
+        };
+
+        const options: WebGPUEngineOptions = { antialias: false, gpuTimingScope: "frame" };
+        const engine = new WebGPUEngine(canvas as unknown as HTMLCanvasElement, options);
+        // Stub main attachment / resize setup that requires full shader compilation not relevant to timestamp scope.
+        vi.spyOn(engine as any, "_initializeContextAndSwapChain").mockImplementation(() => {});
+        vi.spyOn(engine as any, "_initializeMainAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "resize").mockImplementation(() => {});
+
+        // Mutate the caller's options object before initAsync() and before a simulated restoration initAsync().
+        options.gpuTimingScope = "frame-and-passes";
+
+        await engine.initAsync();
+        expect(engine.getCaps().supportOcclusionQuery).toBe(true);
+        expect(engine.getCaps().timerQuery).toBe(true);
+        engine.enableGPUTimingMeasurements = true;
+        expect(createdQuerySets.at(-1)?.count).toBe(2);
+        expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
+
+        // Simulate device restoration re-running initAsync() after context loss.
+        await engine.initAsync();
+        engine.enableGPUTimingMeasurements = true;
+        expect(createdQuerySets.at(-1)?.count).toBe(2);
+        expect(engine.gpuTimeInFrameForMainPass).toBeUndefined();
+    });
+});
+
+describe("WebGPUDurationMeasure empty compute pass fallback", () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+    });
+
+    function setupComputeDevice() {
+        const t = setup();
+        const pipeline = { label: "noop-pipeline" };
+        const createShaderModule = vi.fn(() => ({ label: "noop-shader" }));
+        const createComputePipelineAsync = vi.fn(async () => pipeline);
+        Object.assign(t.device, { createShaderModule, createComputePipelineAsync });
+        const recordedPasses: Array<{
+            descriptor: GPUComputePassDescriptor;
+            setPipeline: ReturnType<typeof vi.fn>;
+            dispatchWorkgroups: ReturnType<typeof vi.fn>;
+            end: ReturnType<typeof vi.fn>;
+        }> = [];
+        const makeEncoder = () => ({
+            beginComputePass: vi.fn((descriptor: GPUComputePassDescriptor) => {
+                const pass = { descriptor, setPipeline: vi.fn(), dispatchWorkgroups: vi.fn(), end: vi.fn() };
+                recordedPasses.push(pass);
+                return pass;
+            }),
+            resolveQuerySet: vi.fn(),
+            copyBufferToBuffer: vi.fn(),
+            finish: vi.fn(() => ({})),
+        });
+        const passWriteIndices = (passes = recordedPasses) =>
+            passes.map((p) => [p.descriptor.timestampWrites!.beginningOfPassWriteIndex, p.descriptor.timestampWrites!.endOfPassWriteIndex]);
+        return { ...t, pipeline, createShaderModule, createComputePipelineAsync, recordedPasses, makeEncoder, passWriteIndices };
+    }
+
+    it("does not compile or dispatch a no-op compute shader when empty compute passes produce timestamps", async () => {
+        const t = setupComputeDevice();
+        const m = measure(t);
+        const e = t.makeEncoder();
+
+        m.start(e as any);
+        const pending = m.stop(e as any);
+        t.submitEncoders();
+        expect(await pending).toBe(2500);
+        expect(t.createShaderModule).not.toHaveBeenCalled();
+        expect(t.createComputePipelineAsync).not.toHaveBeenCalled();
+        expect(t.recordedPasses).toHaveLength(2);
+        expect(t.passWriteIndices()).toEqual([
+            [0, undefined],
+            [undefined, 1],
+        ]);
+        expect(t.recordedPasses[0].setPipeline).not.toHaveBeenCalled();
+        expect(t.recordedPasses[0].dispatchWorkgroups).not.toHaveBeenCalled();
+        expect(t.recordedPasses[1].setPipeline).not.toHaveBeenCalled();
+        expect(t.recordedPasses[1].dispatchWorkgroups).not.toHaveBeenCalled();
+    });
+
+    it("does not trigger fallback when start and end are equal but non-zero", async () => {
+        const t = setupComputeDevice();
+        t.getMappedRange.mockReturnValue(new BigUint64Array([1000n, 1000n]).buffer);
+        const m = measure(t);
+        const e = t.makeEncoder();
+
+        m.start(e as any);
+        const pending = m.stop(e as any);
+        t.submitEncoders();
+        expect(await pending).toBe(0);
+        expect(t.createComputePipelineAsync).not.toHaveBeenCalled();
+    });
+
+    it("discards an all-zero frame and records the next frame with BigInt and BigUint64Array unavailable", async () => {
+        const t = setupComputeDevice();
+        t.getMappedRange.mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer).mockReturnValueOnce(new BigUint64Array([5000n, 9200n]).buffer);
+        const query = new WebGPUTimestampQuery(t.engine as any, t.device as any, t.bufferManager as any, false);
+        query.enable = true;
+        vi.stubGlobal("BigUint64Array", undefined);
+        vi.stubGlobal("BigInt", undefined);
+
+        for (const expectedCount of [0, 1]) {
+            const e = t.makeEncoder();
+            query.startFrame(e as any);
+            query.endFrame(e as any);
+            t.submitEncoders();
+            await tick();
+            expect(query.gpuFrameTimeCounter.count).toBe(expectedCount);
+        }
+
+        expect(t.createComputePipelineAsync).toHaveBeenCalledOnce();
+        expect(query.gpuFrameTimeCounter.current).toBe(4200);
+    });
+
+    it("arms a cached 1x1x1 no-op compute dispatch asynchronously after observing [0n, 0n], uses fallback descriptors outside the dispatches, and reuses it across measures on the same device", async () => {
+        const t = setupComputeDevice();
+        let resolvePipeline!: (pipeline: unknown) => void;
+        t.createComputePipelineAsync.mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    resolvePipeline = resolve;
+                })
+        );
+        t.getMappedRange
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([5000n, 9200n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([10000n, 13400n]).buffer);
+
+        const query = new WebGPUTimestampQuery(t.engine as any, t.device as any, t.bufferManager as any, false);
+        query.enable = true;
+
+        // Frame 1: empty compute passes elided -> [0n, 0n] -> discarded (not recorded as 0) and async pipeline creation started.
+        const e1 = t.makeEncoder();
+        query.startFrame(e1 as any);
+        query.endFrame(e1 as any);
+        t.submitEncoders();
+        await tick();
+
+        expect(t.createShaderModule).toHaveBeenCalledTimes(1);
+        expect(t.createComputePipelineAsync).toHaveBeenCalledTimes(1);
+        expect(query.gpuFrameTimeCounter.count).toBe(0);
+
+        // Frame 2 (while creation is still pending): stays in empty-pass mode, never binds a pipeline, does not duplicate creation, and treats [0n, 0n] as missing.
+        const e2 = t.makeEncoder();
+        query.startFrame(e2 as any);
+        query.endFrame(e2 as any);
+        t.submitEncoders();
+        await tick();
+
+        expect(t.createComputePipelineAsync).toHaveBeenCalledTimes(1);
+        expect(query.gpuFrameTimeCounter.count).toBe(0);
+        expect(t.passWriteIndices(t.recordedPasses.slice(0, 4))).toEqual([
+            [0, undefined],
+            [undefined, 1],
+            [0, undefined],
+            [undefined, 1],
+        ]);
+        for (const pass of t.recordedPasses.slice(0, 4)) {
+            expect(pass.setPipeline).not.toHaveBeenCalled();
+            expect(pass.dispatchWorkgroups).not.toHaveBeenCalled();
+        }
+
+        // Async pipeline creation confirms: cache is populated now.
+        resolvePipeline(t.pipeline);
+        await tick();
+
+        // Frame 3: both start and stop passes dispatch the cached no-op pipeline with fallback descriptors that exclude the dispatches.
+        const e3 = t.makeEncoder();
+        query.startFrame(e3 as any);
+        query.endFrame(e3 as any);
+        t.submitEncoders();
+        await tick();
+
+        expect(t.recordedPasses).toHaveLength(6);
+        expect(t.passWriteIndices(t.recordedPasses.slice(4, 6))).toEqual([
+            [undefined, 0],
+            [1, undefined],
+        ]);
+        for (const pass of t.recordedPasses.slice(4, 6)) {
+            expect(pass.setPipeline).toHaveBeenCalledWith(t.pipeline);
+            expect(pass.dispatchWorkgroups).toHaveBeenCalledWith(1);
+            expect(pass.end).toHaveBeenCalledTimes(1);
+        }
+        expect(query.gpuFrameTimeCounter.count).toBe(1);
+        expect(query.gpuFrameTimeCounter.current).toBe(4200);
+
+        // Toggle off and back on: new WebGPUDurationMeasure reuses the cached pipeline immediately without recompiling.
+        query.enable = false;
+        query.enable = true;
+        const e4 = t.makeEncoder();
+        query.startFrame(e4 as any);
+        query.endFrame(e4 as any);
+        t.submitEncoders();
+        await tick();
+
+        expect(t.createComputePipelineAsync).toHaveBeenCalledTimes(1);
+        expect(t.passWriteIndices(t.recordedPasses.slice(6, 8))).toEqual([
+            [undefined, 0],
+            [1, undefined],
+        ]);
+        expect(t.recordedPasses[6].setPipeline).toHaveBeenCalledWith(t.pipeline);
+        expect(t.recordedPasses[6].dispatchWorkgroups).toHaveBeenCalledWith(1);
+        expect(t.recordedPasses[7].setPipeline).toHaveBeenCalledWith(t.pipeline);
+        expect(t.recordedPasses[7].dispatchWorkgroups).toHaveBeenCalledWith(1);
+        expect(query.gpuFrameTimeCounter.count).toBe(2);
+        expect(query.gpuFrameTimeCounter.current).toBe(3400);
+    });
+
+    it("keeps start and stop paired when async fallback creation resolves between start and stop", async () => {
+        const t = setupComputeDevice();
+        let resolvePipeline!: (pipeline: unknown) => void;
+        t.createComputePipelineAsync.mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    resolvePipeline = resolve;
+                })
+        );
+        t.getMappedRange
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([5000n, 9200n]).buffer);
+        const m1 = measure(t);
+        const m2 = measure(t);
+
+        const e1 = t.makeEncoder();
+        m1.start(e1 as any);
+        const p1 = m1.stop(e1 as any);
+        t.submitEncoders();
+        expect(await p1).toBeNull();
+        expect(t.createComputePipelineAsync).toHaveBeenCalledTimes(1);
+
+        // m2 starts while async pipeline creation is still pending.
+        const e2 = t.makeEncoder();
+        m2.start(e2 as any);
+
+        // Async creation finishes before m2.stop() runs.
+        resolvePipeline(t.pipeline);
+        await tick();
+
+        // m2.stop() must stay paired with m2.start() (empty-pass descriptor, no dispatch) so it cannot mix empty and fallback timestamps.
+        const p2 = m2.stop(e2 as any);
+        t.submitEncoders();
+        expect(await p2).toBeNull();
+        expect(t.passWriteIndices(t.recordedPasses.slice(2, 4))).toEqual([
+            [0, undefined],
+            [undefined, 1],
+        ]);
+        expect(t.recordedPasses[2].setPipeline).not.toHaveBeenCalled();
+        expect(t.recordedPasses[2].dispatchWorkgroups).not.toHaveBeenCalled();
+        expect(t.recordedPasses[3].setPipeline).not.toHaveBeenCalled();
+        expect(t.recordedPasses[3].dispatchWorkgroups).not.toHaveBeenCalled();
+
+        // Next frame picks up the confirmed fallback pipeline and descriptors.
+        const e3 = t.makeEncoder();
+        m2.start(e3 as any);
+        const p3 = m2.stop(e3 as any);
+        t.submitEncoders();
+        expect(await p3).toBe(4200);
+        expect(t.passWriteIndices(t.recordedPasses.slice(4, 6))).toEqual([
+            [undefined, 0],
+            [1, undefined],
+        ]);
+        expect(t.recordedPasses[4].setPipeline).toHaveBeenCalledWith(t.pipeline);
+        expect(t.recordedPasses[5].setPipeline).toHaveBeenCalledWith(t.pipeline);
+    });
+
+    it("reuses a single instance-owned zero timestamp callback across stop() calls and omits it once fallback is active", async () => {
+        const t = setupComputeDevice();
+        t.getMappedRange
+            .mockReturnValueOnce(new BigUint64Array([1000n, 3500n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([4000n, 6500n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([5000n, 9200n]).buffer);
+        const spy = vi.spyOn(WebGPUQuerySet.prototype, "readTwoValuesAndSubtract");
+        const m = measure(t);
+
+        for (const expected of [2500, 2500, null, 4200]) {
+            const e = t.makeEncoder();
+            m.start(e as any);
+            const pending = m.stop(e as any);
+            t.submitEncoders();
+            expect(await pending).toBe(expected);
+            // Allow the async pipeline creation triggered by [0n, 0n] to settle before the next frame.
+            await tick();
+        }
+
+        expect(spy).toHaveBeenCalledTimes(4);
+        const callbacks = spy.mock.calls.map((call) => call[2]);
+        expect(typeof callbacks[0]).toBe("function");
+        expect(callbacks[1]).toBe(callbacks[0]);
+        expect(callbacks[2]).toBe(callbacks[0]);
+        expect(callbacks[3]).toBeUndefined();
+    });
+
+    it("caches rejected async pipeline creation per device, warns once, never binds a pipeline, and treats [0n, 0n] as missing", async () => {
+        const t = setupComputeDevice();
+        const warnSpy = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+        const pipelineError = Object.assign(new DOMException("Invalid compute pipeline.", "GPUPipelineError"), { reason: "validation" });
+        t.createComputePipelineAsync.mockRejectedValue(pipelineError);
+        t.getMappedRange
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([1000n, 1000n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer)
+            .mockReturnValueOnce(new BigUint64Array([0n, 0n]).buffer);
+
+        const query = new WebGPUTimestampQuery(t.engine as any, t.device as any, t.bufferManager as any, false);
+        query.enable = true;
+
+        const runQueryFrame = async () => {
+            const e = t.makeEncoder();
+            query.startFrame(e as any);
+            query.endFrame(e as any);
+            t.submitEncoders();
+            await tick();
+        };
+
+        // Frame 1: [0n, 0n] starts async pipeline creation, which rejects with GPUPipelineError, caches null, and warns once.
+        await runQueryFrame();
+        expect(t.createComputePipelineAsync).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Invalid compute pipeline."));
+        expect(query.gpuFrameTimeCounter.count).toBe(0);
+
+        // Frame 2: later [0n, 0n] stays in empty-pass mode, never retries or warns again, and is NOT recorded as a 0 sample.
+        await runQueryFrame();
+        expect(t.createComputePipelineAsync).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(query.gpuFrameTimeCounter.count).toBe(0);
+
+        // Frame 3: a genuine 0 ns duration between non-zero timestamps is still recorded.
+        await runQueryFrame();
+        expect(query.gpuFrameTimeCounter.count).toBe(1);
+        expect(query.gpuFrameTimeCounter.current).toBe(0);
+
+        // Frame 4: a subsequent [0n, 0n] is still treated as missing (not recorded as 0).
+        await runQueryFrame();
+        expect(query.gpuFrameTimeCounter.count).toBe(1);
+
+        // Direct measure call on the same failed device also returns null for [0n, 0n] without retrying or warning.
+        const m = measure(t);
+        const e5 = t.makeEncoder();
+        m.start(e5 as any);
+        const p5 = m.stop(e5 as any);
+        t.submitEncoders();
+        expect(await p5).toBeNull();
+        expect(t.createComputePipelineAsync).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+
+        // Across all frames, every pass remained in empty-pass mode and never called setPipeline or dispatchWorkgroups.
+        expect(t.recordedPasses).toHaveLength(10);
+        for (let i = 0; i < t.recordedPasses.length; i += 2) {
+            expect(t.passWriteIndices(t.recordedPasses.slice(i, i + 2))).toEqual([
+                [0, undefined],
+                [undefined, 1],
+            ]);
+        }
+        for (const pass of t.recordedPasses) {
+            expect(pass.setPipeline).not.toHaveBeenCalled();
+            expect(pass.dispatchWorkgroups).not.toHaveBeenCalled();
+        }
     });
 });
