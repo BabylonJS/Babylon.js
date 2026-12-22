@@ -126,6 +126,9 @@ async function renderCasesAsync(page: Page, cases: IFresnelCase[]): Promise<numb
                     openpbr.specularRoughness = 0.3;
                     openpbr.baseColor = BABYLON.Color3.FromArray(fresnelCase.albedo);
                     openpbr.specularColor = BABYLON.Color3.FromArray(fresnelCase.edgeTint ?? [1, 1, 1]);
+                    // Keep the reflection to the light's specular lobe alone, as for PBRMaterial below: without its BRDF
+                    // lookup table, OpenPBRMaterial doesn't compensate the lobe for multiple scattering.
+                    openpbr.environmentBRDFTexture = null;
                     material = openpbr;
                 } else {
                     const pbr = new BABYLON.PBRMaterial(fresnelCase.name, scene);
