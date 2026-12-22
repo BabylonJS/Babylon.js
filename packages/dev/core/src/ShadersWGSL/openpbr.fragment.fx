@@ -172,11 +172,21 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         let fuzzNormalW = normalize(mix(normalW, coatNormalW, coat_weight));
         var fuzzTangent = normalize(TBN[0]);
         fuzzTangent = normalize(fuzzTangent - dot(fuzzTangent, fuzzNormalW) * fuzzNormalW);
-        let fuzzBitangent = cross(fuzzNormalW, fuzzTangent);
 
         let fuzzGeoInfo: geometryInfoOutParams = geometryInfo(
             fuzzNormalW, viewDirectionW.xyz, fuzz_roughness, geometricNormalW
         );
+
+        // The fuzz lobe's directional albedo and inverse LTC (pbrBRDFFunctions) depend on the view alone. Its LTC frame
+        // turns X towards the view; looking straight down the normal, the lobe is symmetric about it and any tangent will do.
+        let fuzzNdotV: f32 = min(fuzzGeoInfo.NdotV, 1.0);
+        let fuzzLtcRoughness: f32 = clamp(fuzz_roughness, 0.01, 1.0);
+        let fuzzAlbedo: f32 = getFuzzDirectionalAlbedo(fuzzNdotV, fuzzLtcRoughness);
+        let fuzzLtcInverse: vec2f = getFuzzLTCInverse(fuzzNdotV, fuzzLtcRoughness);
+        let fuzzLtcProjectedView: vec3f = viewDirectionW - fuzzNormalW * fuzzGeoInfo.NdotVUnclamped;
+        let fuzzLtcXLengthSquared: f32 = dot(fuzzLtcProjectedView, fuzzLtcProjectedView);
+        let fuzzLtcX: vec3f = select(fuzzTangent, fuzzLtcProjectedView * inverseSqrt(fuzzLtcXLengthSquared), fuzzLtcXLengthSquared > 1e-8);
+        let fuzzLtcY: vec3f = cross(fuzzNormalW, fuzzLtcX);
     #endif
 
     // _______________________ F0 and F90 Reflectance _______________________________

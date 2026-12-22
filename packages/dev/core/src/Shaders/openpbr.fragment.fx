@@ -180,10 +180,20 @@ void main(void) {
         vec3 fuzzNormalW = normalize(mix(normalW, coatNormalW, coat_weight));
         vec3 fuzzTangent = normalize(TBN[0]);
         fuzzTangent = normalize(fuzzTangent - dot(fuzzTangent, fuzzNormalW) * fuzzNormalW);
-        vec3 fuzzBitangent = cross(fuzzNormalW, fuzzTangent);
         geometryInfoOutParams fuzzGeoInfo = geometryInfo(
             fuzzNormalW, viewDirectionW.xyz, fuzz_roughness, geometricNormalW
         );
+
+        // The fuzz lobe's directional albedo and inverse LTC (pbrBRDFFunctions) depend on the view alone. Its LTC frame
+        // turns X towards the view; looking straight down the normal, the lobe is symmetric about it and any tangent will do.
+        float fuzzNdotV = min(fuzzGeoInfo.NdotV, 1.0);
+        float fuzzLtcRoughness = clamp(fuzz_roughness, 0.01, 1.0);
+        float fuzzAlbedo = getFuzzDirectionalAlbedo(fuzzNdotV, fuzzLtcRoughness);
+        vec2 fuzzLtcInverse = getFuzzLTCInverse(fuzzNdotV, fuzzLtcRoughness);
+        vec3 fuzzLtcX = viewDirectionW - fuzzNormalW * fuzzGeoInfo.NdotVUnclamped;
+        float fuzzLtcXLengthSquared = dot(fuzzLtcX, fuzzLtcX);
+        fuzzLtcX = fuzzLtcXLengthSquared > 1e-8 ? fuzzLtcX * inversesqrt(fuzzLtcXLengthSquared) : fuzzTangent;
+        vec3 fuzzLtcY = cross(fuzzNormalW, fuzzLtcX);
     #endif
 
     // _______________________ F0 and F90 Reflectance _______________________________

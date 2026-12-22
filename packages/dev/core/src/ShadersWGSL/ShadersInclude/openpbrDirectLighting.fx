@@ -40,11 +40,6 @@
         slab_diffuse *= computeProjectionTextureDiffuseLighting(projectionLightTexture{X}, textureProjectionMatrix{X}, fragmentInputs.vPositionW);
     #endif
 
-    #ifdef FUZZ
-        let fuzzNdotH: f32 = max(dot(fuzzNormalW, preInfo{X}.H), 0.0f);
-        let fuzzBrdf: vec3f = getFuzzBRDFLookup(fuzzNdotH, sqrt(fuzz_roughness));
-    #endif
-
     #ifdef THIN_FILM
         let thin_film_desaturation_scale: f32 = (thin_film_ior - 1.0f) * sqrt(thin_film_thickness * 0.001f);
     #endif
@@ -394,11 +389,10 @@
     }
 
     #ifdef FUZZ
-        fuzzFresnel = fuzzBrdf.z;
-        let fuzzNormalW = mix(normalW, coatNormalW, coat_weight);
-        let fuzzNdotV: f32 = max(dot(fuzzNormalW, viewDirectionW.xyz), 0.0f);
-        let fuzzNdotL: f32 = max(dot(fuzzNormalW, preInfo{X}.L), 0.0);
-        slab_fuzz = shadowedLightColor * preInfo{X}.attenuation * evalFuzz(preInfo{X}.L, fuzzNdotL, fuzzNdotV, fuzzTangent, fuzzBitangent, fuzzBrdf);
+        // Like the reference's sheen_bsdf, the lobe is weighted by its directional albedo at the view, which layer() also
+        // takes from the layers below, in proportion to the fuzz weight.
+        fuzzFresnel = fuzzAlbedo;
+        slab_fuzz = shadowedLightColor * preInfo{X}.attenuation * evalFuzz(preInfo{X}.L, fuzzNormalW, fuzzLtcX, fuzzLtcY, fuzzLtcInverse);
     #else
         let fuzz_color = vec3f(0.0);
     #endif

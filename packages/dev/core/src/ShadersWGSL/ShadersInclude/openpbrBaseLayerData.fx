@@ -71,7 +71,7 @@ var geometry_thickness: f32 = 0.0;
     #endif
 #endif
 
-#if defined(ANISOTROPIC) || defined(FUZZ) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
+#if defined(ANISOTROPIC) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
     // the same noise at the same place in each viewport (eyes side by side in a framebuffer)
     let noise = vec3f(2.0) * textureSample(blueNoiseSampler, blueNoiseSamplerSampler, (fragmentInputs.position.xy - scene.viewportInfo.xy) / 256.0).xyz - vec3f(1.0);
 #endif

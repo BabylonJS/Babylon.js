@@ -76,7 +76,7 @@ float geometry_thickness = 0.0;
     #endif
 #endif
 
-#if defined(ANISOTROPIC) || defined(FUZZ) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
+#if defined(ANISOTROPIC) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
     #ifdef SCENE_VIEWPORT_INFO
         // the same noise at the same place in each viewport (eyes side by side in a framebuffer)
         vec3 noise = vec3(2.0) * TEXRD(blueNoiseSampler, (gl_FragCoord.xy - viewportInfo.xy) / 256.0).xyz - vec3(1.0);

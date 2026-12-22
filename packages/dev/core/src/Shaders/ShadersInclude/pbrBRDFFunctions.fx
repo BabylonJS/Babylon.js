@@ -66,22 +66,29 @@
     }
 #endif
 
-#ifdef FUZZENVIRONMENTBRDF
-    vec3 getFuzzBRDFLookup(float NdotV, float perceptualRoughness) {
-        // Indexed on cos(theta) and roughness
-        vec2 UV = vec2(perceptualRoughness, NdotV);
-        
-        // We can find the scale and offset to apply to the specular value.
-        vec4 brdfLookup = texture2D(environmentFuzzBrdfSampler, UV);
+#ifdef FUZZ
+    // The fuzz lobe is the sheen of Zeltner et al. 2022, "Practical Multiple-Scattering Sheen Using Linearly Transformed
+    // Cosines", which the OpenPBR reference (MaterialX open_pbr_surface) uses. These are MaterialX's analytic fits to its
+    // tables (mx_microfacet_sheen.glsl), in N.V and the fuzz roughness, which the caller clamps to [0.01, 1] like the
+    // original implementation.
 
-        const vec2 RiRange = vec2(0.0, 0.75);
-        const vec2 ARange  = vec2(0.005, 0.88);
-        const vec2 BRange  = vec2(-0.18, 0.002);
-        brdfLookup.r = mix(ARange.x,  ARange.y,  brdfLookup.r);
-        brdfLookup.g = mix(BRange.x,  BRange.y,  brdfLookup.g);
-        brdfLookup.b = mix(RiRange.x, RiRange.y, brdfLookup.b);
+    // Directional albedo of the lobe: the share of the light from the view direction that the fuzz reflects.
+    float getFuzzDirectionalAlbedo(float NdotV, float roughness) {
+        float y = roughness;
+        float s = y * (0.0206607 + 1.58491 * y) / (0.0379424 + y * (1.32227 + y));
+        float m = y * (-0.193854 + y * (-1.14885 + y * (1.7932 - 0.95943 * y * y))) / (0.046391 + y);
+        float o = y * (0.000654023 + (-0.0207818 + 0.119681 * y) * y) / (1.26264 + y * (-1.92021 + y));
+        float t = (NdotV - m) / s;
+        return clamp(exp(-0.5 * t * t) / (s * sqrt(2.0 * PI)) + o, 0.0, 1.0);
+    }
 
-        return brdfLookup.rgb;
+    // The two coefficients of the inverse LTC matrix, aInv and bInv, which map the lobe back to a clamped cosine.
+    vec2 getFuzzLTCInverse(float NdotV, float roughness) {
+        float x = NdotV;
+        float y = roughness;
+        float aInv = (2.58126 * x + 0.813703 * y) * y / (1.0 + 0.310327 * x * x + 2.60994 * x * y);
+        float bInv = sqrt(1.0 - x) * (y - 1.0) * y * y * y / (0.0000254053 + 1.71228 * x - 1.71506 * x * y + 1.34174 * y * y);
+        return vec2(aInv, bInv);
     }
 #endif
 

@@ -29,10 +29,6 @@
 // _____________________________ Base Diffuse Layer IBL _______________________________________
 #ifdef REFLECTION
 
-    #if defined(FUZZ) && defined(FUZZENVIRONMENTBRDF)
-        vec3 environmentFuzzBrdf = getFuzzBRDFLookup(fuzzGeoInfo.NdotV, sqrt(fuzz_roughness));
-    #endif
-
     // Pass in a vector to sample the irradiance with. A normal can be used for
     // diffuse irradiance while a refracted vector can be used for diffuse transmission.
     vec3 baseDiffuseEnvironmentLight = sampleIrradiance(
@@ -138,73 +134,37 @@
         #endif
     }
 
-    #if defined(FUZZ) && defined(FUZZENVIRONMENTBRDF)
+    #ifdef FUZZ
         // _____________________________ Fuzz Layer IBL _______________________________________
-        
-        // From the LUT, the y component represents a slight skewing of the lobe. I'm using this to
-        // bump the roughness up slightly.
-        float modifiedFuzzRoughness = clamp(fuzz_roughness * fuzz_roughness * (1.0 + 0.5 * environmentFuzzBrdf.y), 0.0, 1.0);
-        
-        // The x component of the LUT, represents the anisotropy of the lobe (0 being anisotropic, 1 being isotropic)
-        // We'll do a simple approximation by sampling the environment multiple times around an imaginary fiber.
-        // This will be scaled by the anisotropy value from the LUT so that, for isotropic fuzz, we just use the surface normal.
-        vec3 fuzzEnvironmentLight = vec3(0.0);
-        float fuzzIblFresnel = min(environmentFuzzBrdf.z * 2.0, 1.0);
-        // Generate a normal on the fiber cylinder evenly spaced around the side of the cylinder that we can see.
-        vec2 viewTangent = vec2(dot(viewDirectionW, fuzzTangent), dot(viewDirectionW, fuzzBitangent));
-        float centerAngle = atan(viewTangent.y, viewTangent.x);
-        for (int i = 0; i < FUZZ_IBL_SAMPLES; ++i) {
-            // Sample only the visible ±90° of cylinder normals
-            float angle = centerAngle + (float(i) / float(FUZZ_IBL_SAMPLES) - 0.5 + noise.x / float(FUZZ_IBL_SAMPLES)) * 3.141592;
-            vec3 fiberCylinderNormal = normalize(cos(angle) * fuzzTangent + sin(angle) * fuzzBitangent);
-            vec3 fuzzReflectionCoords = vec3(reflectionMatrix * vec4(fiberCylinderNormal, 0));
-
-            vec3 radianceSample = sampleRadiance(modifiedFuzzRoughness, vReflectionMicrosurfaceInfos.rgb, vReflectionInfos
-                , fuzzGeoInfo
-                , reflectionSampler
-                , fuzzReflectionCoords
-                #ifdef REALTIME_FILTERING
-                    , vReflectionFilteringInfo
+        // Like the reference (MaterialX sheen_bsdf), the fuzz reflects the irradiance at its normal, weighted by the lobe's
+        // directional albedo at the view, which also attenuates the layers below. The irradiance is sampled without the base's
+        // diffuse roughness, which bends the base's own sample toward the view.
+        float fuzzIblFresnel = fuzzAlbedo;
+        vec3 fuzzEnvironmentLight = sampleIrradiance(
+            fuzzNormalW
+            #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
+                , vEnvironmentIrradiance
+            #endif
+            #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+                , reflectionMatrix
+            #endif
+            #ifdef USEIRRADIANCEMAP
+                , irradianceSampler
+                #ifdef USE_IRRADIANCE_DOMINANT_DIRECTION
+                    , vReflectionDominantDirection
                 #endif
-            );
-            fuzzEnvironmentLight += radianceSample;
-        }
-        fuzzEnvironmentLight /= float(FUZZ_IBL_SAMPLES);
-
-        // If coat is present and either coat or base normal maps are present, we will sample the irradiance for the diffuse component of the fuzz layer.
-        #if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL)
-            vec3 fuzzDiffuseEnvironmentLight = sampleIrradiance(
-                fuzzNormalW
-                #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-                    , vEnvironmentIrradiance
+            #endif
+            #ifdef REALTIME_FILTERING
+                , vReflectionFilteringInfo
+                #ifdef IBL_CDF_FILTERING
+                    , icdfSampler
                 #endif
-                #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
-                    , reflectionMatrix
-                #endif
-                #ifdef USEIRRADIANCEMAP
-                    , irradianceSampler
-                    #ifdef USE_IRRADIANCE_DOMINANT_DIRECTION
-                        , vReflectionDominantDirection
-                    #endif
-                #endif
-                #ifdef REALTIME_FILTERING
-                    , vReflectionFilteringInfo
-                    #ifdef IBL_CDF_FILTERING
-                        , icdfSampler
-                    #endif
-                #endif
-                , vReflectionInfos
-                , viewDirectionW
-                , 0.0
-                , vec3(1.0)
-            );
-        #else
-            // Otherwise, the base diffuse environment light will be used for the diffuse component of the fuzz layer.
-            vec3 fuzzDiffuseEnvironmentLight = baseDiffuseEnvironmentLight;
-        #endif
-        // The fibers are modeled as cylinders at fuzz_roughness = 0. At fuzz_roughness = 1, the fibers are modeled as spheres.
-        // Therefore, we'll blend fuzz toward the diffuse environment light based on the modified roughness.
-        fuzzEnvironmentLight = mix(min(fuzzEnvironmentLight, fuzzDiffuseEnvironmentLight), fuzzDiffuseEnvironmentLight, modifiedFuzzRoughness);
+            #endif
+            , vReflectionInfos
+            , viewDirectionW
+            , 0.0
+            , vec3(1.0)
+        );
     #endif
     // ______________________________ IBL Fresnel Reflectance ____________________________
 
@@ -324,7 +284,7 @@
         #endif
     }
 
-    #if defined(FUZZ) && defined(FUZZENVIRONMENTBRDF)
+    #ifdef FUZZ
         vec3 slab_fuzz_ibl = fuzzEnvironmentLight * vLightingIntensity.z;
     #endif
 
@@ -495,7 +455,7 @@
     vec3 material_dielectric_gloss_ibl = material_dielectric_base_ibl * (1.0 - dielectricIblFresnel) + slab_glossy_ibl * dielectricIblColoredFresnel * coat_base_darkening;
     vec3 material_base_substrate_ibl = mix(material_dielectric_gloss_ibl, slab_metal_ibl * coat_base_darkening, base_metalness);
     vec3 material_coated_base_ibl = layer(material_base_substrate_ibl, slab_coat_ibl, coatIblFresnel, coatAbsorption, vec3(1.0));
-    #if defined(FUZZ) && defined(FUZZENVIRONMENTBRDF)
+    #ifdef FUZZ
         slab_fuzz_ibl *= min(vec3(specular_ambient_occlusion), ambient_occlusion);
         material_surface_ibl = layer(material_coated_base_ibl, slab_fuzz_ibl, fuzzIblFresnel * fuzz_weight, vec3(1.0), fuzz_color);
     #else

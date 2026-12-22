@@ -61,22 +61,29 @@
     }
 #endif
 
-#ifdef FUZZENVIRONMENTBRDF
-    fn getFuzzBRDFLookup(NdotV: f32, perceptualRoughness: f32) -> vec3f {
-        // Indexed on cos(theta) and roughness
-        let UV: vec2f = vec2f(perceptualRoughness, NdotV);
+#ifdef FUZZ
+    // The fuzz lobe is the sheen of Zeltner et al. 2022, "Practical Multiple-Scattering Sheen Using Linearly Transformed
+    // Cosines", which the OpenPBR reference (MaterialX open_pbr_surface) uses. These are MaterialX's analytic fits to its
+    // tables (mx_microfacet_sheen.glsl), in N.V and the fuzz roughness, which the caller clamps to [0.01, 1] like the
+    // original implementation.
 
-        // We can find the scale and offset to apply to the specular value.
-        var brdfLookup: vec4f = textureSample(environmentFuzzBrdfSampler, environmentFuzzBrdfSamplerSampler, UV);
+    // Directional albedo of the lobe: the share of the light from the view direction that the fuzz reflects.
+    fn getFuzzDirectionalAlbedo(NdotV: f32, roughness: f32) -> f32 {
+        let y: f32 = roughness;
+        let s: f32 = y * (0.0206607 + 1.58491 * y) / (0.0379424 + y * (1.32227 + y));
+        let m: f32 = y * (-0.193854 + y * (-1.14885 + y * (1.7932 - 0.95943 * y * y))) / (0.046391 + y);
+        let o: f32 = y * (0.000654023 + (-0.0207818 + 0.119681 * y) * y) / (1.26264 + y * (-1.92021 + y));
+        let t: f32 = (NdotV - m) / s;
+        return clamp(exp(-0.5 * t * t) / (s * sqrt(2.0 * PI)) + o, 0.0, 1.0);
+    }
 
-        const RiRange: vec2f = vec2f(0.0f, 0.75f);
-        const ARange: vec2f = vec2f(0.005f, 0.88f);
-        const BRange: vec2f = vec2f(-0.18f, 0.002f);
-        brdfLookup.r = mix(ARange.x,  ARange.y,  brdfLookup.r);
-        brdfLookup.g = mix(BRange.x,  BRange.y,  brdfLookup.g);
-        brdfLookup.b = mix(RiRange.x, RiRange.y, brdfLookup.b);
-
-        return brdfLookup.rgb;
+    // The two coefficients of the inverse LTC matrix, aInv and bInv, which map the lobe back to a clamped cosine.
+    fn getFuzzLTCInverse(NdotV: f32, roughness: f32) -> vec2f {
+        let x: f32 = NdotV;
+        let y: f32 = roughness;
+        let aInv: f32 = (2.58126 * x + 0.813703 * y) * y / (1.0 + 0.310327 * x * x + 2.60994 * x * y);
+        let bInv: f32 = sqrt(1.0 - x) * (y - 1.0) * y * y * y / (0.0000254053 + 1.71228 * x - 1.71506 * x * y + 1.34174 * y * y);
+        return vec2f(aInv, bInv);
     }
 #endif
 
