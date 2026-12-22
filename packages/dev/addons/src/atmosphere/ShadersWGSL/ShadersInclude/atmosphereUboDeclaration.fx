@@ -52,7 +52,9 @@ struct Atmosphere {
     multiScatteringLutSampleCount: f32,
     multiScatteringAzimuthSampleCount: f32,
     multiScatteringInclinationSampleCount: f32,
-    diffuseSkyIrradianceLutSampleCount: f32
+    diffuseSkyIrradianceLutSampleCount: f32,
+    inverseViewProjectionWithoutTranslationR: mat4x4<f32>,
+    viewProjectionWithoutTranslation: mat4x4<f32>
 };
 
 var<uniform> atmosphere : Atmosphere;

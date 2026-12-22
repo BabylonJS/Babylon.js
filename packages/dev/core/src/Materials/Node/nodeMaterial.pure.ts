@@ -254,7 +254,7 @@ export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMateria
      */
     public setValue(name: string, value: any, markAsUnprocessedIfDirty = false) {
         if (this[name] === undefined) {
-            this._keys.push(name);
+            this._addKey(name);
         }
 
         if (markAsUnprocessedIfDirty && this[name] !== value) {
@@ -2101,6 +2101,7 @@ export class NodeMaterial extends NodeMaterialBase {
                     defines: join,
                     fallbacks: result.fallbacks,
                     onCompiled: this.onCompiled,
+                    requester: drawWrapper,
                     onError: this.onError,
                     multiTarget: defines.PREPASS,
                     indexParameters: { maxSimultaneousLights: this.maxSimultaneousLights, maxSimultaneousMorphTargets: defines.NUM_MORPH_INFLUENCERS },

@@ -499,8 +499,14 @@ export abstract class EffectLayer {
         this._mainTexture.renderList = null;
         this._mainTexture.ignoreCameraViewport = true;
 
-        this._mainTexture.onClearObservable.add((engine: AbstractEngine) => {
+        const clearObserver = this._mainTexture.onClearObservable.add((engine: AbstractEngine) => {
             engine.clear(this.neutralColor, true, true, true);
+            const isSoleClear =
+                this._mainTexture.onClearObservable.observers.length === 1 &&
+                this._mainTexture.onClearObservable.observers[0] === clearObserver &&
+                !this._mainTexture.postProcesses?.length &&
+                !this._mainTexture.useCameraPostProcesses;
+            this._thinEffectLayer._recordOwnClear(this.neutralColor, isSoleClear);
         });
     }
 

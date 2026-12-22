@@ -1,6 +1,6 @@
 /** This file must only contain pure code and pure imports */
 
-import { Matrix } from "../Maths/math.vector.pure";
+import { type Matrix } from "../Maths/math.vector.pure";
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
 import { Constants } from "../Engines/constants";
@@ -8,6 +8,7 @@ import { type SmartArray } from "../Misc/smartArray";
 import { Texture } from "../Materials/Textures/texture.pure";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
+import { type ThinTexture } from "../Materials/Textures/thinTexture";
 import { MultiRenderTarget } from "../Materials/Textures/multiRenderTarget.pure";
 import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type Scene } from "../scene.pure";
@@ -37,6 +38,7 @@ import { type OpenPBRMaterial } from "../Materials/PBR/openpbrMaterial.pure";
 import { type IblShadowsRenderPipeline } from "./IBLShadows/iblShadowsRenderPipeline.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
 import { _IsGaussianSplattingMesh } from "../Meshes/GaussianSplatting/gaussianSplatting.functions";
+import { GetEyeIndex } from "../Cameras/cameraEyes.functions";
 import { _CanBlendWithMeshBlendTag, _IsMeshBlendingSupported } from "../Meshes/meshBlendingTag";
 import {
     _GetGeometryRenderingMeshBlendTag,
@@ -51,6 +53,13 @@ const TempDimensions = { width: 0, height: 0 };
 interface ISavedTransformationMatrix {
     world: Matrix;
     viewProjection: Matrix;
+    // The histories of the other eyes of a rig (the first eye's is this one, as for a single view): the geometry buffer renders the view of
+    // each eye, and each eye reads and writes its own, with its own view-projection
+    eyes?: ISavedTransformationMatrix[];
+    // the bones of the mesh in an eye after the first (the first eye's are in _previousBonesTransformationMatrices)
+    bones?: Float32Array;
+    // true when another eye created this entry before eye 0 rendered the mesh for the first time
+    _eye0Uninitialized?: boolean;
 }
 
 /**
@@ -192,6 +201,20 @@ export class GeometryBufferRenderer {
      */
     public static readonly MESH_BLEND_TAG_TEXTURE_TYPE = 9;
 
+    // the irradiance texture of each geometry buffer renderer that renders its irradiance itself (see _indexIrradianceTexture)
+    private static readonly _IrradianceTexturesWithoutDirectLight = /*#__PURE__*/ new WeakSet<ThinTexture>();
+
+    /**
+     * @internal
+     * Whether a texture is the irradiance texture a geometry buffer renderer renders now. It holds the environment lighting only, unlike
+     * the irradiance of the prepass or the frame graph, so a material sampling it adds the direct lighting itself.
+     * @param texture defines the texture
+     * @returns true if a geometry buffer renderer renders its irradiance in the texture
+     */
+    public static _IsIrradianceWithoutDirectLight(texture: ThinTexture): boolean {
+        return GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight.has(texture);
+    }
+
     /**
      * Dictionary used to store the previous transformation matrices of each rendered mesh
      * in order to compute objects velocities when enableVelocity is set to "true"
@@ -269,6 +292,8 @@ export class GeometryBufferRenderer {
     private _enablePosition: boolean = false;
     private _enableVelocity: boolean = false;
     private _enableVelocityLinear: boolean = false;
+    // the eye of a rig whose view is being rendered (see GetEyeIndex): the slot of the velocity history the meshes read and write
+    private _velocityEye = 0;
     private _enableReflectivity: boolean = false;
     private _enableScreenspaceDepth: boolean = false;
     private _enableIrradiance: boolean = false;
@@ -293,6 +318,8 @@ export class GeometryBufferRenderer {
     private _colorAttachmentCount: number = 0;
 
     private _linkedWithPrePass: boolean = false;
+    // the irradiance texture of the renderer while it renders it (see _indexIrradianceTexture)
+    private _indexedIrradianceTexture: Nullable<ThinTexture> = null;
     private _prePassRenderer: PrePassRenderer;
     private _attachmentsFromPrePass: number[];
     private _useUbo: boolean;
@@ -312,8 +339,12 @@ export class GeometryBufferRenderer {
         this._linkedWithPrePass = true;
         this._prePassRenderer = prePassRenderer;
         this._scene._setPreviousWorldMatricesRequired(this, false);
+        // the prepass renders the outputs, with the direct light in its irradiance
+        this._indexIrradianceTexture(null);
 
         if (this._multiRenderTarget) {
+            // its textures are the prepass's
+            this._multiRenderTarget._renderEyeTargetsInMultiview = false;
             // prevents clearing of the RT since it's done by prepass
             this._multiRenderTarget.onClearObservable.clear();
             this._multiRenderTarget.onClearObservable.add(() => {
@@ -1412,7 +1443,26 @@ export class GeometryBufferRenderer {
         if (this._multiRenderTarget?.renderTarget && this.scene.getEngine()._currentRenderTarget === this._multiRenderTarget.renderTarget) {
             this.scene.getEngine().unBindFramebuffer(this._multiRenderTarget?.renderTarget);
         }
-        this.getGBuffer().dispose();
+        const gBuffer = this.getGBuffer();
+        // (its textures, released, leave the index)
+        gBuffer.dispose();
+        gBuffer._onTexturesChanged = null;
+    }
+
+    /**
+     * Records the irradiance texture of the geometry buffer in the index the materials look up, while the renderer renders it itself.
+     * @param textures defines the textures of the geometry buffer, or null once they are released
+     */
+    private _indexIrradianceTexture(textures: Nullable<ThinTexture[]>): void {
+        const index = GeometryBufferRenderer._IrradianceTexturesWithoutDirectLight;
+        if (this._indexedIrradianceTexture) {
+            index.delete(this._indexedIrradianceTexture);
+        }
+        const texture = (this._enableIrradiance && !this._linkedWithPrePass && textures?.[this._irradianceIndex]) || null;
+        if (texture) {
+            index.add(texture);
+        }
+        this._indexedIrradianceTexture = texture;
     }
 
     private _assignRenderTargetIndices(): [number, string[], Array<IGeometryBufferTextureTypeAndFormat | undefined>] {
@@ -1552,12 +1602,23 @@ export class GeometryBufferRenderer {
         if (!this.isSupported) {
             return;
         }
+        // MultiRenderTarget.updateCount creates the textures again, and disposing the geometry buffer releases them
+        const gBuffer = this._multiRenderTarget;
+        gBuffer._onTexturesChanged = (textures) => {
+            // (a geometry buffer the renderer no longer uses, after it unlinks from the prepass, changes nothing)
+            if (gBuffer === this._multiRenderTarget) {
+                this._indexIrradianceTexture(textures);
+            }
+        };
+        this._indexIrradianceTexture(gBuffer.textures);
         this._scene._setPreviousWorldMatricesRequired(this, !this._linkedWithPrePass && (this._enableVelocity || this._enableVelocityLinear));
         this._multiRenderTarget.wrapU = Texture.CLAMP_ADDRESSMODE;
         this._multiRenderTarget.wrapV = Texture.CLAMP_ADDRESSMODE;
         this._multiRenderTarget.refreshRate = 1;
         this._multiRenderTarget.renderParticles = false;
         this._multiRenderTarget.renderList = null;
+        // with multiview, it holds the view of each eye, for the post-processes of each eye and the materials of both
+        this._multiRenderTarget._renderEyeTargetsInMultiview = !this._linkedWithPrePass;
 
         // Depth is always the first texture in the geometry buffer renderer!
         const layoutAttachmentsAll = [true];
@@ -1605,21 +1666,9 @@ export class GeometryBufferRenderer {
 
             effectiveMesh._internalAbstractMeshDataInfo._isActiveIntermediate = false;
 
-            // Velocity
-            if ((this._enableVelocity || this._enableVelocityLinear) && !this._previousTransformationMatrices[effectiveMesh.uniqueId]) {
-                this._previousTransformationMatrices[effectiveMesh.uniqueId] = {
-                    world: Matrix.Identity(),
-                    viewProjection: scene.getTransformMatrix(),
-                };
-
-                if (renderingMesh.skeleton) {
-                    const bonesTransformations = renderingMesh.skeleton.getTransformMatrices(renderingMesh);
-                    this._previousBonesTransformationMatrices[renderingMesh.uniqueId] = this._copyBonesTransformationMatrices(
-                        bonesTransformations,
-                        new Float32Array(bonesTransformations.length)
-                    );
-                }
-            }
+            // Velocity: the history of the eye being rendered (see _getVelocityHistory)
+            const velocity = this._enableVelocity || this._enableVelocityLinear;
+            const history = velocity ? this._getVelocityHistory(effectiveMesh, renderingMesh) : null;
 
             // Managing instances
             const batch = renderingMesh._getInstancesRenderList(subMesh._id, !!subMesh.getReplacementMesh());
@@ -1905,8 +1954,8 @@ export class GeometryBufferRenderer {
                         effect.setMatrices("mBones", renderingMesh.skeleton.getTransformMatrices(renderingMesh));
                     }
 
-                    if (this._enableVelocity || this._enableVelocityLinear) {
-                        effect.setMatrices("mPreviousBones", this._previousBonesTransformationMatrices[renderingMesh.uniqueId]);
+                    if (history) {
+                        effect.setMatrices("mPreviousBones", this._velocityEye > 0 ? history.bones! : this._previousBonesTransformationMatrices[renderingMesh.uniqueId]);
                     }
                 }
 
@@ -1917,9 +1966,9 @@ export class GeometryBufferRenderer {
                 }
 
                 // Velocity
-                if (this._enableVelocity || this._enableVelocityLinear) {
-                    effect.setMatrix("previousWorld", this._previousTransformationMatrices[effectiveMesh.uniqueId].world);
-                    effect.setMatrix("previousViewProjection", this._previousTransformationMatrices[effectiveMesh.uniqueId].viewProjection);
+                if (history) {
+                    effect.setMatrix("previousWorld", history.world);
+                    effect.setMatrix("previousViewProjection", history.viewProjection);
                 }
 
                 if (this._enableObjectId) {
@@ -1949,14 +1998,14 @@ export class GeometryBufferRenderer {
                 });
             }
 
-            // Velocity
-            if (this._enableVelocity || this._enableVelocityLinear) {
-                this._previousTransformationMatrices[effectiveMesh.uniqueId].world = world.clone();
-                this._previousTransformationMatrices[effectiveMesh.uniqueId].viewProjection = this._scene.getTransformMatrix().clone();
+            // Velocity: the eye being rendered keeps its matrices for its next frame, in place (no allocation)
+            if (history) {
+                history.world.copyFrom(world);
+                history.viewProjection.copyFrom(this._scene.getTransformMatrix());
                 if (renderingMesh.skeleton) {
                     this._copyBonesTransformationMatrices(
                         renderingMesh.skeleton.getTransformMatrices(renderingMesh),
-                        this._previousBonesTransformationMatrices[effectiveMesh.uniqueId]
+                        this._velocityEye > 0 ? history.bones! : this._previousBonesTransformationMatrices[effectiveMesh.uniqueId]
                     );
                 }
             }
@@ -1992,6 +2041,9 @@ export class GeometryBufferRenderer {
             depthOnlySubMeshes: SmartArray<SubMesh>
         ): void => {
             let index;
+
+            // the eye whose view renders (the geometry buffer renders the view of each eye of a rig): it reads and writes its own velocity history
+            this._velocityEye = this._enableVelocity || this._enableVelocityLinear ? GetEyeIndex(this._scene.activeCamera) : 0;
 
             if (this._linkedWithPrePass) {
                 if (!this._prePassRenderer.enabled) {
@@ -2054,6 +2106,56 @@ export class GeometryBufferRenderer {
         result.width = Math.max(1, Math.floor(baseWidth * this._ratioOrDimensions));
         result.height = Math.max(1, Math.floor(baseHeight * this._ratioOrDimensions));
         return result;
+    }
+
+    // Gets the velocity history of a mesh for the eye being rendered (_velocityEye), created the first time the eye renders the mesh: the
+    // matrices of the mesh and the view-projection of the eye when the eye last rendered it. The first eye (and a single view) uses the history
+    // of the mesh itself; each other eye has its own, so that no eye reads the matrices of the other eye as its previous ones.
+    private _getVelocityHistory(effectiveMesh: AbstractMesh, renderingMesh: AbstractMesh): ISavedTransformationMatrix {
+        const transformMatrix = this._scene.getTransformMatrix();
+        const worldMatrix = effectiveMesh.getWorldMatrix();
+        const eye = this._velocityEye;
+        let history = this._previousTransformationMatrices[effectiveMesh.uniqueId];
+        if (!history) {
+            history = this._previousTransformationMatrices[effectiveMesh.uniqueId] = {
+                world: worldMatrix.clone(),
+                viewProjection: transformMatrix.clone(),
+                _eye0Uninitialized: eye > 0 ? true : undefined,
+            };
+            if (eye === 0 && renderingMesh.skeleton) {
+                const bonesTransformations = renderingMesh.skeleton.getTransformMatrices(renderingMesh);
+                this._previousBonesTransformationMatrices[renderingMesh.uniqueId] = this._copyBonesTransformationMatrices(
+                    bonesTransformations,
+                    new Float32Array(bonesTransformations.length)
+                );
+            }
+        }
+        if (eye === 0) {
+            if (history._eye0Uninitialized) {
+                history.world.copyFrom(worldMatrix);
+                history.viewProjection.copyFrom(transformMatrix);
+                if (renderingMesh.skeleton) {
+                    const bonesTransformations = renderingMesh.skeleton.getTransformMatrices(renderingMesh);
+                    const previousBones = this._previousBonesTransformationMatrices[renderingMesh.uniqueId];
+                    this._previousBonesTransformationMatrices[renderingMesh.uniqueId] = this._copyBonesTransformationMatrices(
+                        bonesTransformations,
+                        previousBones && previousBones.length === bonesTransformations.length ? previousBones : new Float32Array(bonesTransformations.length)
+                    );
+                }
+                history._eye0Uninitialized = false;
+            }
+            return history;
+        }
+        const eyes = (history.eyes ??= []);
+        let eyeHistory = eyes[eye - 1];
+        if (!eyeHistory) {
+            eyeHistory = eyes[eye - 1] = { world: worldMatrix.clone(), viewProjection: transformMatrix.clone() };
+        }
+        if (renderingMesh.skeleton && !eyeHistory.bones) {
+            const bonesTransformations = renderingMesh.skeleton.getTransformMatrices(renderingMesh);
+            eyeHistory.bones = this._copyBonesTransformationMatrices(bonesTransformations, new Float32Array(bonesTransformations.length));
+        }
+        return eyeHistory;
     }
 
     // Copies the bones transformation matrices into the target array and returns the target's reference
