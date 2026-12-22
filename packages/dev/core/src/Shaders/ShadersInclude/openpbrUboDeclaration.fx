@@ -7,6 +7,8 @@ uniform Material {
 
     vec2 vDebugMode;
     vec2 renderTargetSize;
+    vec4 sssFragmentViewport;
+    vec4 sssTextureViewport;
 
     vec4 cameraInfo;
     vec4 vTextureRepetitionHexTilingParams;
@@ -73,6 +75,8 @@ uniform Material {
     vec2 vGeometryCoatTangent;
     float vGeometryThickness;
     vec3 vEmissionColor;
+    vec4 vEmissionCoat;
+    float vEmissionCoatIor;
     float vThinFilmWeight;
     vec2 vThinFilmThickness;
     float vThinFilmIor;
@@ -139,6 +143,12 @@ uniform Material {
     mat4 geometryThicknessMatrix;
     vec2 vEmissionColorInfos;
     mat4 emissionColorMatrix;
+    vec2 vEmissionCoatWeightInfos;
+    mat4 emissionCoatWeightMatrix;
+    vec2 vEmissionCoatColorInfos;
+    mat4 emissionCoatColorMatrix;
+    vec2 vEmissionCoatNormalInfos;
+    mat4 emissionCoatNormalMatrix;
     vec2 vThinFilmWeightInfos;
     mat4 thinFilmWeightMatrix;
     vec2 vThinFilmThicknessInfos;

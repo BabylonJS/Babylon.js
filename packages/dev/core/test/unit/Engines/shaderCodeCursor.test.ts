@@ -11,6 +11,23 @@ function cursorLines(source: string): string[] {
     return lines;
 }
 
+// The lines as they are written out: a line that goes on joins the next one on its line, with a space
+function sourceLines(source: string): string[] {
+    const cursor = new ShaderCodeCursor();
+    cursor.lines = source.split("\n");
+    const lines: string[] = [];
+    let goesOn = false;
+    for (cursor.lineIndex = 0; cursor.currentLine !== undefined; cursor.lineIndex++) {
+        if (goesOn) {
+            lines[lines.length - 1] += " " + cursor.currentLine;
+        } else {
+            lines.push(cursor.currentLine);
+        }
+        goesOn = cursor.currentLineGoesOn;
+    }
+    return lines;
+}
+
 describe("ShaderCodeCursor", () => {
     it("keeps both semicolons of an empty for loop header", () => {
         expect(cursorLines("for (;;) {")).toEqual(["for (;;", ") {"]);
@@ -29,9 +46,9 @@ describe("ShaderCodeCursor", () => {
     });
 
     it("ignores parentheses in comments", () => {
-        expect(cursorLines("for (/* ) */;;) {")).toEqual(["for (/* ) */;;", ") {"]);
+        expect(cursorLines("for (/* ) */;;) {")).toEqual(["for (;;", "/* ) */", ") {"]);
         expect(cursorLines("float a = 1.0; /* ( */;; float b = 2.0;")).toEqual(["float a = 1.0;", "/* ( */;", "float b = 2.0;"]);
-        expect(cursorLines("float a = f(1.0); // (;;")).toEqual(["float a = f(1.0);", "// (;"]);
+        expect(cursorLines("float a = f(1.0); // (;;")).toEqual(["float a = f(1.0);", "// (;;"]);
     });
 
     it("never moves a semicolon to another line", () => {
@@ -45,10 +62,50 @@ describe("ShaderCodeCursor", () => {
     });
 
     it("keeps a for loop header that follows a block comment closed on this line", () => {
-        expect(cursorLines("/*\n * // */ for (;;) { break; }")).toEqual(["/*", "* // */ for (;;", ") { break;", "}"]);
+        expect(cursorLines("/*\n * // */ for (;;) { break; }")).toEqual(["/*", "* // */", "for (;;", ") { break;", "}"]);
     });
 
     it("still drops empty statements outside parentheses", () => {
         expect(cursorLines("float a = 1.0;; float b = 2.0;")).toEqual(["float a = 1.0;", "float b = 2.0;"]);
+    });
+
+    it("keeps a line comment that holds a semicolon in one piece", () => {
+        expect(cursorLines("let a = b; // past the border; its copy across")).toEqual(["let a = b;", "// past the border; its copy across"]);
+        expect(cursorLines("foo( // first; second")).toEqual(["foo(", "// first; second"]);
+    });
+
+    it("still splits the statements before a line comment", () => {
+        expect(cursorLines("a = 1; b = 2; // one; two;")).toEqual(["a = 1;", "b = 2;", "// one; two;"]);
+    });
+
+    it("does not read a line comment inside a block comment", () => {
+        expect(cursorLines("/* // */ a = 1; b = 2;")).toEqual(["/* // */", "a = 1;", "b = 2;"]);
+    });
+
+    it("keeps the semicolon of an empty statement after a comment", () => {
+        expect(cursorLines("if (tint < 0.0)\n/* intentionally empty */;\ncolor = vec4(1.0);")).toEqual(["if (tint < 0.0)", "/* intentionally empty */;", "color = vec4(1.0);"]);
+        expect(cursorLines("if (tint < 0.0) /* intentionally\nempty */ ;\ncolor = vec4(1.0);")).toEqual(["if (tint < 0.0)", "/* intentionally", "empty */;", "color = vec4(1.0);"]);
+    });
+
+    it("keeps a directive, indented or not, and the lines it goes on to whole, a statement at a time", () => {
+        for (const indent of ["", "    "]) {
+            const source = `${indent}#define PICK(c) \\\n    /* choose; the color */ \\\n    a = c; b = c; \\\n    vec4(c)\nx = 1; y = 2;`;
+            expect(cursorLines(source)).toEqual(["#define PICK(c) \\", "/* choose; the color */", "\\", "a = c;", "b = c;", "\\", "vec4(c)", "x = 1;", "y = 2;"]);
+            expect(sourceLines(source)).toEqual(["#define PICK(c) \\", "/* choose; the color */ \\", "a = c; b = c; \\", "vec4(c)", "x = 1;", "y = 2;"]);
+        }
+    });
+
+    it("reads a statement without the comments inside it", () => {
+        const cursor = new ShaderCodeCursor();
+        cursor.lines = ["const VALUE = 1.0 /* uniform tint:; */ + 2.0; // note", "/* #if FOO */"];
+        const read: string[][] = [];
+        for (cursor.lineIndex = 0; cursor.currentLine !== undefined; cursor.lineIndex++) {
+            read.push([cursor.currentLine, cursor.currentCode]);
+        }
+        expect(read).toEqual([
+            ["const VALUE = 1.0 /* uniform tint:; */ + 2.0;", "const VALUE = 1.0   + 2.0;"],
+            ["// note", ""],
+            ["/* #if FOO */", ""],
+        ]);
     });
 });

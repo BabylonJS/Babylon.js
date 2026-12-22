@@ -63,6 +63,7 @@ export class DepthOfFieldMergePostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinDepthOfFieldMergePostProcess(name, engine, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this.externalTextureSamplerBinding = true;
         this.onApplyObservable.add((effect: Effect) => {

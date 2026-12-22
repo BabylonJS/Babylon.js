@@ -130,6 +130,16 @@ describe("Playground V3 document codec", () => {
         expect(() => ParsePlaygroundDocumentPayload({ version: 3, code: JSON.stringify(invalid) })).toThrow("resolution snapshot is invalid");
     });
 
+    it("round-trips an incomplete resolution snapshot", () => {
+        const incompleteDocument: IPlaygroundDocument = { ...document, resolution: { policyVersion: 3, dependencies: {}, incomplete: true } };
+        expect(ParsePlaygroundDocumentPayload(BuildPlaygroundDocumentPayload(incompleteDocument))).toEqual(incompleteDocument);
+    });
+
+    it.each(["true", false, null])("rejects a malformed incomplete resolution marker (%j)", (incomplete) => {
+        const invalid = { ...document, resolution: { policyVersion: 3, dependencies: {}, incomplete } };
+        expect(() => ParsePlaygroundDocumentPayload({ version: 3, code: JSON.stringify(invalid) })).toThrow("resolution snapshot is invalid");
+    });
+
     it("round-trips an absolute dependency URL when URL.canParse is unavailable", () => {
         const UrlWithoutCanParse = class extends URL {};
         Object.defineProperty(UrlWithoutCanParse, "canParse", { value: undefined });

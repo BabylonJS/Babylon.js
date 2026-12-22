@@ -813,6 +813,76 @@ describe("Babylon Vector tests", () => {
                 expect(result.z).toBeCloseTo(1.8973665961010269 /* 3 * sqrt(2 / 5) */);
                 shouldNotChange = true;
             });
+
+            it("should stay orthogonal to vectors near the poles", () => {
+                const result = new Vector3();
+                const nearNorth = new Vector3(1e-9, 1, 2e-9);
+                nearNorth.getNormalToRef(result);
+                expect(Math.abs(Vector3.Dot(nearNorth, result))).toBeLessThan(1e-14);
+                expect(result.y).toBeCloseTo(-Math.hypot(1e-9, 2e-9), 14);
+
+                const nearSouth = new Vector3(3e-7, -1, -4e-7);
+                nearSouth.getNormalToRef(result);
+                expect(Math.abs(Vector3.Dot(nearSouth, result))).toBeLessThan(1e-13);
+                expect(result.y).toBeCloseTo(5e-7, 13);
+                shouldNotChange = true;
+            });
+
+            it("should preserve components and orthogonality for scaled near-pole vectors", () => {
+                const result = new Vector3();
+
+                const scaledNorth = new Vector3(1, 1e16, 0);
+                scaledNorth.getNormalToRef(result);
+                expect(result.x).toBe(1e16);
+                expect(result.y).toBe(-1);
+                expect(result.z).toBe(0);
+                expect(Vector3.Dot(scaledNorth, result)).toBe(0);
+
+                const scaledSouth = new Vector3(3, -1e16, -4);
+                scaledSouth.getNormalToRef(result);
+                expect(result.x).toBeCloseTo(0.6e16, -2);
+                expect(result.y).toBe(5);
+                expect(result.z).toBeCloseTo(-0.8e16, -2);
+                expect(Math.abs(Vector3.Dot(scaledSouth, result))).toBeLessThan(1);
+                shouldNotChange = true;
+            });
+
+            it("should preserve hemisphere orientation, exact-axis fallback, and zero handling", () => {
+                const result = new Vector3();
+
+                const southGeneral = new Vector3(1, -2, 3);
+                southGeneral.getNormalToRef(result);
+                expect(result.x).toBeCloseTo(0.6324555320336757);
+                expect(result.y).toBeCloseTo(3.1622776601683795);
+                expect(result.z).toBeCloseTo(1.8973665961010269);
+
+                new Vector3(0, 5, 0).getNormalToRef(result);
+                expect(result.x).toBe(5);
+                expect(result.y).toBe(0);
+                expect(result.z).toBe(0);
+
+                new Vector3(0, -5, 0).getNormalToRef(result);
+                expect(result.x).toBe(5);
+                expect(result.y).toBe(0);
+                expect(result.z).toBe(0);
+
+                new Vector3(3, 0, 4).getNormalToRef(result);
+                expect(result.x).toBe(0);
+                expect(result.y).toBe(-5);
+                expect(result.z).toBe(0);
+
+                Vector3.Zero().scaleInPlace(-1).getNormalToRef(result);
+                expect(Object.is(result.x, 0)).toBe(true);
+                expect(Object.is(result.y, 0)).toBe(true);
+                expect(Object.is(result.z, 0)).toBe(true);
+
+                const aliased = new Vector3(1, 2, 3);
+                aliased.getNormalToRef(aliased);
+                expect(aliased.x).toBeCloseTo(0.6324555320336757);
+                expect(aliased.y).toBeCloseTo(-3.1622776601683795);
+                expect(aliased.z).toBeCloseTo(1.8973665961010269);
+                shouldNotChange = true;
+            });
         });
 
         describe("isNonUniformWithinEpsilon", () => {

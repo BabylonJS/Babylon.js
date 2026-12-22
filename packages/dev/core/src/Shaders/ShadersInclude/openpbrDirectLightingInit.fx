@@ -26,6 +26,10 @@
         #elif defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
             preInfo{X} = computeAreaPreLightingInfo(areaLightsLTC1Sampler, areaLightsLTC2Sampler, viewDirectionW, normalW, vPositionW, light{X}.vLightData, light{X}.vLightWidth.xyz, light{X}.vLightHeight.xyz, specular_roughness);
             preInfoCoat{X} = computeAreaPreLightingInfo(areaLightsLTC1Sampler, areaLightsLTC2Sampler, viewDirectionW, coatNormalW, vPositionW, light{X}.vLightData, light{X}.vLightWidth.xyz, light{X}.vLightHeight.xyz, coat_roughness);
+            // Area prelighting has no single light direction. Approximate the coat's light cosine, which the coat
+            // darkening reads, with the direction to the center of the rect.
+            preInfoCoat{X}.NdotLUnclamped = dot(coatNormalW, normalize(light{X}.vLightData.xyz - vPositionW));
+            preInfoCoat{X}.NdotL = saturateEps(preInfoCoat{X}.NdotLUnclamped);
         #endif
 
         preInfo{X}.NdotV = baseGeoInfo.NdotV;

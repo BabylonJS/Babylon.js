@@ -216,7 +216,7 @@ export class FireMaterial extends PushMaterial {
             AddClipPlaneUniforms(uniforms);
 
             const join = defines.toString();
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     {
@@ -232,6 +232,7 @@ export class FireMaterial extends PushMaterial {
                         defines: join,
                         fallbacks: fallbacks,
                         onCompiled: this.onCompiled,
+                        requester: drawWrapper,
                         onError: this.onError,
                         indexParameters: null,
                         maxSimultaneousLights: 4,

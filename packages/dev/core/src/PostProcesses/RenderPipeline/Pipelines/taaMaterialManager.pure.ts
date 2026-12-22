@@ -202,6 +202,10 @@ export class TAAMaterialManager {
 
     private readonly _scene: Scene;
 
+    // the material plugin factory is global: it stays registered while a manager of any scene is not disposed
+    private static _LiveCount = 0;
+    private _isDisposed = false;
+
     /**
      * @param scene All materials in this scene will have a jitter offset applied to them.
      */
@@ -212,17 +216,25 @@ export class TAAMaterialManager {
         for (const material of scene.materials) {
             this._getPlugin(material);
         }
-        RegisterMaterialPlugin(TAAJitterMaterialPlugin.Name, (material) => this._getPlugin(material));
+        TAAMaterialManager._LiveCount++;
+        // a new material gets the manager of its scene
+        RegisterMaterialPlugin(TAAJitterMaterialPlugin.Name, (material) => material.getScene()._taaMaterialManager?._getPlugin(material) ?? null);
     }
 
     /**
      * Disposes of the material manager.
      */
     public dispose(): void {
+        if (this._isDisposed) {
+            return;
+        }
+        this._isDisposed = true;
         if (this._scene._taaMaterialManager === this) {
             this._scene._taaMaterialManager = null;
         }
-        UnregisterMaterialPlugin(TAAJitterMaterialPlugin.Name);
+        if (--TAAMaterialManager._LiveCount === 0) {
+            UnregisterMaterialPlugin(TAAJitterMaterialPlugin.Name);
+        }
         this._cameraJitters.clear();
         const plugins = this._materialPlugins.splice(0, this._materialPlugins.length);
         for (const plugin of plugins) {
@@ -230,7 +242,8 @@ export class TAAMaterialManager {
         }
     }
 
-    private _getPlugin(material: Material): Nullable<TAAJitterMaterialPlugin> {
+    /** @internal */
+    public _getPlugin(material: Material): Nullable<TAAJitterMaterialPlugin> {
         if (!material.pluginManager) {
             return null;
         }

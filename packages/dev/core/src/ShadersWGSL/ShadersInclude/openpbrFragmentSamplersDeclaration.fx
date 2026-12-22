@@ -27,6 +27,9 @@
 #include<samplerFragmentDeclaration>(_DEFINENAME_,GEOMETRY_COAT_TANGENT,_VARYINGNAME_,GeometryCoatTangent,_SAMPLERNAME_,geometryCoatTangent)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,GEOMETRY_THICKNESS,_VARYINGNAME_,GeometryThickness,_SAMPLERNAME_,geometryThickness)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSION_COLOR,_VARYINGNAME_,EmissionColor,_SAMPLERNAME_,emissionColor)
+#include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSION_COAT_WEIGHT,_VARYINGNAME_,EmissionCoatWeight,_SAMPLERNAME_,emissionCoatWeight)
+#include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSION_COAT_COLOR,_VARYINGNAME_,EmissionCoatColor,_SAMPLERNAME_,emissionCoatColor)
+#include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSION_COAT_NORMAL,_VARYINGNAME_,EmissionCoatNormal,_SAMPLERNAME_,emissionCoatNormal)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,THIN_FILM_WEIGHT,_VARYINGNAME_,ThinFilmWeight,_SAMPLERNAME_,thinFilmWeight)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,THIN_FILM_THICKNESS,_VARYINGNAME_,ThinFilmThickness,_SAMPLERNAME_,thinFilmThickness)
 
@@ -47,7 +50,12 @@
 
 #ifdef REFRACTED_BACKGROUND
     var backgroundRefractionSamplerSampler: sampler;
-    var backgroundRefractionSampler: texture_2d<f32>;
+    #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+        // the view of each eye in a layer, rendered with the eye's view-projection
+        var backgroundRefractionSampler: texture_2d_array<f32>;
+    #else
+        var backgroundRefractionSampler: texture_2d<f32>;
+    #endif
 #endif
 
 #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING
