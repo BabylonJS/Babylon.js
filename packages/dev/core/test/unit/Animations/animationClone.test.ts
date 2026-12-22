@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Animation } from "core/Animations/animation";
 import { AnimationGroup } from "core/Animations/animationGroup";
-import { CubicEase } from "core/Animations/easing";
+import { AnimationKeyInterpolation, type IAnimationKey } from "core/Animations/animationKey";
+import { CubicEase, EasingFunction } from "core/Animations/easing";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Mesh } from "core/Meshes/mesh";
 import { TransformNode } from "core/Meshes/transformNode";
@@ -95,6 +96,61 @@ describe("Animation.clone", () => {
             // The key is linear, which takes precedence over the cubic easing of the animation (5.625).
             expect(clipped.evaluate(2.5)).toBeCloseTo(7.5);
             expect(clipped.evaluate(2.5)).toBeCloseTo(animation.evaluate(7.5));
+        });
+
+        it.each([
+            ["ease in", EasingFunction.EASINGMODE_EASEIN, false],
+            ["ease in, animations not cloned", EasingFunction.EASINGMODE_EASEIN, true],
+            ["ease in and out", EasingFunction.EASINGMODE_EASEINOUT, false],
+        ])("keeps the values of the source at both bounds of AnimationGroup.ClipFrames (%s)", (_name, easingMode, dontCloneAnimations) => {
+            easingFunction.setEasingMode(easingMode);
+            // Both frames are in the same segment. With ease in, the values are 1.25 and 5.12.
+            const startValue = animation.evaluate(5);
+            const endValue = animation.evaluate(8);
+
+            const clipped = AnimationGroup.ClipFrames(CreateGroup(), 5, 8, "clipped", dontCloneAnimations).targetedAnimations[0].animation;
+
+            expect(clipped.evaluate(0)).toBeCloseTo(startValue);
+            expect(clipped.evaluate(3)).toBeCloseTo(endValue);
+        });
+
+        it("keeps the values of the source at both bounds of AnimationGroup.ClipFrames when only the key has an easing function", () => {
+            animation.setEasingFunction(null);
+            animation.getKeys()[0].easingFunction = easingFunction;
+            const startValue = animation.evaluate(5);
+            const endValue = animation.evaluate(8);
+
+            const clipped = AnimationGroup.ClipFrames(CreateGroup(), 5, 8, "clipped").targetedAnimations[0].animation;
+
+            expect(clipped.evaluate(0)).toBeCloseTo(startValue);
+            expect(clipped.evaluate(3)).toBeCloseTo(endValue);
+        });
+
+        it.each<[string, IAnimationKey[]]>([
+            [
+                "tangents",
+                [
+                    { frame: 0, value: 0, outTangent: 0 },
+                    { frame: 10, value: 10, inTangent: 0 },
+                ],
+            ],
+            [
+                "STEP interpolation",
+                [
+                    { frame: 0, value: 1, interpolation: AnimationKeyInterpolation.STEP },
+                    { frame: 10, value: 10 },
+                ],
+            ],
+        ])("keeps the values of the source at both bounds of AnimationGroup.ClipFrames without easing (%s)", (_name, keys) => {
+            animation.setEasingFunction(null);
+            animation.setKeys(keys);
+            const startValue = animation.evaluate(5);
+            const endValue = animation.evaluate(8);
+
+            const clipped = AnimationGroup.ClipFrames(CreateGroup(), 5, 8, "clipped").targetedAnimations[0].animation;
+
+            expect(clipped.evaluate(0)).toBeCloseTo(startValue);
+            expect(clipped.evaluate(3)).toBeCloseTo(endValue);
         });
 
         it("keeps the easing function in Mesh.clone", () => {

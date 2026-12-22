@@ -1480,14 +1480,22 @@ export function AnimationGroupClipInPlace(animationGroup: AnimationGroup, start:
         const keys = animation.getKeys();
 
         if (useFrame) {
+            // The key created for start can split the segment that contains end, so evaluate end on the original keys first
+            const endValue = animation.evaluate(end);
+
             // Make sure we have keys corresponding to the bounds of the frame range
-            const keyCount = keys.length;
+            let keyCount = keys.length;
             const startIndex = animation.createKeyForFrame(start);
             if (keys.length > keyCount) {
                 // The new key splits a segment, and the part after it must keep the easing of that segment
                 keys[startIndex].easingFunction = keys[startIndex - 1].easingFunction;
             }
-            animation.createKeyForFrame(end);
+
+            keyCount = keys.length;
+            const endIndex = animation.createKeyForFrame(end);
+            if (keys.length > keyCount) {
+                keys[endIndex].value = endValue;
+            }
         }
 
         const newKeys: IAnimationKey[] = [];
