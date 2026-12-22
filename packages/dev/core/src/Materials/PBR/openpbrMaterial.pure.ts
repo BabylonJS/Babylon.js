@@ -4121,15 +4121,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS = scatteringEyeTargets;
             defines.markAsUnprocessed();
         }
-        // The fuzz layer evaluates analytic fits, so it needs no texture.
+        // The fuzz layer evaluates analytic fits in a frame built from the normal and the view, so it needs no texture, texture
+        // coordinates or tangents.
         defines.FUZZ = this.fuzzWeight > 0;
-
-        if (defines.FUZZ) {
-            if (!mesh.isVerticesDataPresent(VertexBuffer.TangentKind)) {
-                defines._needUVs = true;
-                defines.MAINUV1 = true;
-            }
-        }
 
         // Misc.
         if (defines._areMiscDirty) {

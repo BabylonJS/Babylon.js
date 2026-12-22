@@ -305,6 +305,15 @@ describe("OpenPBRMaterial", () => {
             ["GLSL", openpbrPixelShaderGLSL.shader, openpbrDirectLightingGLSL.shader, openpbrEnvironmentLightingGLSL.shader],
             ["WGSL", openpbrPixelShaderWGSL.shader, openpbrDirectLightingWGSL.shader, openpbrEnvironmentLightingWGSL.shader],
         ])("weights the sheen lobe by its directional albedo at the view in both lighting paths in %s", (_language, fragment, direct, environment) => {
+            // The fuzz normal faces the viewer before either lighting path sees it.
+            expect(fragment).toMatch(
+                /fuzzNormalW=dot\(fuzzNormalW,viewDirectionW\)<0\.0 \? -fuzzNormalW : fuzzNormalW;|fuzzNormalW: vec3f=select\(fuzzBlendedNormalW,-fuzzBlendedNormalW,dot\(fuzzBlendedNormalW,viewDirectionW\)<0\.0\);/
+            );
+            // Head-on, the LTC frame comes from the normal alone, not from a tangent frame the mesh may lack.
+            expect(fragment).toMatch(
+                /fuzzLtcX(?:: vec3f)?=(?:select\(fuzzAcrossNormal,|fuzzLtcXLengthSquared>1e-8 \? fuzzLtcX\*inversesqrt\(fuzzLtcXLengthSquared\) : fuzzAcrossNormal;)/
+            );
+            expect(fragment).not.toContain("fuzzTangent");
             // The albedo and the LTC are computed once, from N.V clamped to 1 and the roughness clamped to the fits' range.
             expect(fragment).toMatch(/fuzzNdotV(?:: f32)?=min\(fuzzGeoInfo\.NdotV,1\.0\);/);
             expect(fragment).toMatch(/fuzzLtcRoughness(?:: f32)?=clamp\(fuzz_roughness,0\.01,1\.0\);/);

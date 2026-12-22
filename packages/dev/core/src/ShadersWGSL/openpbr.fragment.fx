@@ -169,23 +169,28 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
     #ifdef FUZZ
         // _____________________________ Compute Geometry info for fuzz layer _________________________
-        let fuzzNormalW = normalize(mix(normalW, coatNormalW, coat_weight));
-        var fuzzTangent = normalize(TBN[0]);
-        fuzzTangent = normalize(fuzzTangent - dot(fuzzTangent, fuzzNormalW) * fuzzNormalW);
+        let fuzzBlendedNormalW: vec3f = normalize(mix(normalW, coatNormalW, coat_weight));
+        // Like the reference (mx_sheen_bsdf), both lighting paths see the fuzz from the viewer's side, even where a normal map
+        // tilts the normal away from the viewer.
+        let fuzzNormalW: vec3f = select(fuzzBlendedNormalW, -fuzzBlendedNormalW, dot(fuzzBlendedNormalW, viewDirectionW) < 0.0);
 
         let fuzzGeoInfo: geometryInfoOutParams = geometryInfo(
             fuzzNormalW, viewDirectionW.xyz, fuzz_roughness, geometricNormalW
         );
 
         // The fuzz lobe's directional albedo and inverse LTC (pbrBRDFFunctions) depend on the view alone. Its LTC frame
-        // turns X towards the view; looking straight down the normal, the lobe is symmetric about it and any tangent will do.
+        // turns X towards the view. Looking straight down the normal, the lobe is symmetric about it and any direction across
+        // it will do, so take one from the normal alone (Duff et al. 2017): the mesh may have no usable tangent.
         let fuzzNdotV: f32 = min(fuzzGeoInfo.NdotV, 1.0);
         let fuzzLtcRoughness: f32 = clamp(fuzz_roughness, 0.01, 1.0);
         let fuzzAlbedo: f32 = getFuzzDirectionalAlbedo(fuzzNdotV, fuzzLtcRoughness);
         let fuzzLtcInverse: vec2f = getFuzzLTCInverse(fuzzNdotV, fuzzLtcRoughness);
         let fuzzLtcProjectedView: vec3f = viewDirectionW - fuzzNormalW * fuzzGeoInfo.NdotVUnclamped;
         let fuzzLtcXLengthSquared: f32 = dot(fuzzLtcProjectedView, fuzzLtcProjectedView);
-        let fuzzLtcX: vec3f = select(fuzzTangent, fuzzLtcProjectedView * inverseSqrt(fuzzLtcXLengthSquared), fuzzLtcXLengthSquared > 1e-8);
+        let fuzzBasisSign: f32 = select(-1.0, 1.0, fuzzNormalW.z >= 0.0);
+        let fuzzBasisScale: f32 = -1.0 / (fuzzBasisSign + fuzzNormalW.z);
+        let fuzzAcrossNormal: vec3f = vec3f(1.0 + fuzzBasisSign * fuzzNormalW.x * fuzzNormalW.x * fuzzBasisScale, fuzzBasisSign * fuzzNormalW.x * fuzzNormalW.y * fuzzBasisScale, -fuzzBasisSign * fuzzNormalW.x);
+        let fuzzLtcX: vec3f = select(fuzzAcrossNormal, fuzzLtcProjectedView * inverseSqrt(fuzzLtcXLengthSquared), fuzzLtcXLengthSquared > 1e-8);
         let fuzzLtcY: vec3f = cross(fuzzNormalW, fuzzLtcX);
     #endif
 

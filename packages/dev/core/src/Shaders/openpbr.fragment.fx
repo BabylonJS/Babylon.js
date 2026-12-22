@@ -178,21 +178,26 @@ void main(void) {
     #ifdef FUZZ
         // _____________________________ Compute Geometry info for fuzz layer _________________________
         vec3 fuzzNormalW = normalize(mix(normalW, coatNormalW, coat_weight));
-        vec3 fuzzTangent = normalize(TBN[0]);
-        fuzzTangent = normalize(fuzzTangent - dot(fuzzTangent, fuzzNormalW) * fuzzNormalW);
+        // Like the reference (mx_sheen_bsdf), both lighting paths see the fuzz from the viewer's side, even where a normal map
+        // tilts the normal away from the viewer.
+        fuzzNormalW = dot(fuzzNormalW, viewDirectionW) < 0.0 ? -fuzzNormalW : fuzzNormalW;
         geometryInfoOutParams fuzzGeoInfo = geometryInfo(
             fuzzNormalW, viewDirectionW.xyz, fuzz_roughness, geometricNormalW
         );
 
         // The fuzz lobe's directional albedo and inverse LTC (pbrBRDFFunctions) depend on the view alone. Its LTC frame
-        // turns X towards the view; looking straight down the normal, the lobe is symmetric about it and any tangent will do.
+        // turns X towards the view. Looking straight down the normal, the lobe is symmetric about it and any direction across
+        // it will do, so take one from the normal alone (Duff et al. 2017): the mesh may have no usable tangent.
         float fuzzNdotV = min(fuzzGeoInfo.NdotV, 1.0);
         float fuzzLtcRoughness = clamp(fuzz_roughness, 0.01, 1.0);
         float fuzzAlbedo = getFuzzDirectionalAlbedo(fuzzNdotV, fuzzLtcRoughness);
         vec2 fuzzLtcInverse = getFuzzLTCInverse(fuzzNdotV, fuzzLtcRoughness);
         vec3 fuzzLtcX = viewDirectionW - fuzzNormalW * fuzzGeoInfo.NdotVUnclamped;
         float fuzzLtcXLengthSquared = dot(fuzzLtcX, fuzzLtcX);
-        fuzzLtcX = fuzzLtcXLengthSquared > 1e-8 ? fuzzLtcX * inversesqrt(fuzzLtcXLengthSquared) : fuzzTangent;
+        float fuzzBasisSign = fuzzNormalW.z >= 0.0 ? 1.0 : -1.0;
+        float fuzzBasisScale = -1.0 / (fuzzBasisSign + fuzzNormalW.z);
+        vec3 fuzzAcrossNormal = vec3(1.0 + fuzzBasisSign * fuzzNormalW.x * fuzzNormalW.x * fuzzBasisScale, fuzzBasisSign * fuzzNormalW.x * fuzzNormalW.y * fuzzBasisScale, -fuzzBasisSign * fuzzNormalW.x);
+        fuzzLtcX = fuzzLtcXLengthSquared > 1e-8 ? fuzzLtcX * inversesqrt(fuzzLtcXLengthSquared) : fuzzAcrossNormal;
         vec3 fuzzLtcY = cross(fuzzNormalW, fuzzLtcX);
     #endif
 

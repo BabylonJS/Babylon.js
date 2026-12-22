@@ -69,6 +69,36 @@ function integrateSheenLobe(NdotV: number, roughness: number): number {
     return (sum * 2 * Math.PI) / (thetaSteps * phiSteps);
 }
 
+/**
+ * The fuzz lobe alone under a directional light of intensity LightIntensity, for a view and light given in world space,
+ * as the test's camera sees the plane: MaterialX's sheen, with the normal turned toward the viewer as mx_sheen_bsdf does.
+ * @param ndotV the cosine of the angle between the view and the plane's geometric normal, -Z
+ * @param normal the shading normal in world space
+ * @param light the direction to the light in world space
+ * @param roughness the fuzz roughness
+ * @returns the reflected radiance
+ */
+function worldSheen(ndotV: number, normal: [number, number, number], light: [number, number, number], roughness: number): number {
+    const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const normalize = (a: number[]) => a.map((value) => value / Math.sqrt(dot(a, a)));
+    const view = [Math.sqrt(1 - ndotV * ndotV), 0, -ndotV];
+    let n = normalize(normal);
+    if (dot(n, view) < 0) {
+        n = n.map((value) => -value);
+    }
+    const nDotV = dot(n, view);
+    let x = view.map((value, i) => value - n[i] * nDotV);
+    // Head-on, the lobe is symmetric about the normal, so any direction across it will do.
+    if (dot(x, x) < 1e-12) {
+        const across = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+        x = across.map((value, i) => value - n[i] * dot(across, n));
+    }
+    x = normalize(x);
+    const y = [n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0]];
+    const l = normalize(light);
+    return LightIntensity * sheenAlbedo(Math.min(nDotV, 1), roughness) * sheenLobe([dot(l, x), dot(l, y), dot(l, n)], Math.min(nDotV, 1), roughness);
+}
+
 /** OpenPBRMaterial properties to set, by name. Colors are linear RGB triplets. */
 type MaterialInputs = Record<string, number | [number, number, number]>;
 
@@ -85,6 +115,12 @@ interface IFuzzCase {
      * and their cross product (y). Without it, the plane is lit by a uniform environment of radiance 1 instead.
      */
     light?: [number, number, number];
+    /** The direction to the directional light in world space, in place of light. */
+    worldLight?: [number, number, number];
+    /** A shading normal in world space, applied with an object-space normal map (the plane has no transform). */
+    shadingNormal?: [number, number, number];
+    /** Removes the plane's texture coordinates. The plane has no tangents either. */
+    withoutUVs?: boolean;
     /** The material's inputs. */
     inputs: MaterialInputs;
     /** Renders with scene.texturesEnabled set to false. */
@@ -138,8 +174,6 @@ async function renderFuzzCasesAsync(page: Page, cases: IFuzzCase[]): Promise<Rec
             camera.orthoBottom = -1;
             camera.minZ = 1;
             camera.maxZ = 200;
-            // The plane faces -Z, toward the camera at a view angle of 0. It is large enough to fill the view at N.V = 0.1.
-            const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 24 }, scene);
             const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
             light.intensity = lightIntensity;
 
@@ -147,7 +181,6 @@ async function renderFuzzCasesAsync(page: Page, cases: IFuzzCase[]): Promise<Rec
             const size = 17;
             const target = new BABYLON.RenderTargetTexture("target", size, scene, false, true, BABYLON.Constants.TEXTURETYPE_FLOAT);
             target.activeCamera = camera;
-            target.renderList = [plane];
 
             const face = new Float32Array(4 * 4 * 4).fill(1);
             const uniformEnvironment = new BABYLON.RawCubeTexture(
@@ -168,7 +201,17 @@ async function renderFuzzCasesAsync(page: Page, cases: IFuzzCase[]): Promise<Rec
                 const viewAngle = Math.acos(fuzzCase.ndotV);
                 camera.position.set(100 * Math.sin(viewAngle), 0, -100 * fuzzCase.ndotV);
                 camera.setTarget(BABYLON.Vector3.Zero());
-                if (fuzzCase.light) {
+                // The plane faces -Z, toward the camera at a view angle of 0. It is large enough to fill the view at N.V = 0.1.
+                const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 24 }, scene);
+                if (fuzzCase.withoutUVs) {
+                    plane.removeVerticesData(BABYLON.VertexBuffer.UVKind);
+                }
+                target.renderList = [plane];
+                if (fuzzCase.worldLight) {
+                    light.direction = BABYLON.Vector3.FromArray(fuzzCase.worldLight).normalize().negate();
+                    light.setEnabled(true);
+                    scene.environmentTexture = null;
+                } else if (fuzzCase.light) {
                     const [x, y, z] = fuzzCase.light;
                     light.direction = new BABYLON.Vector3(x, -y, -z).normalize().negate();
                     light.setEnabled(true);
@@ -185,6 +228,21 @@ async function renderFuzzCasesAsync(page: Page, cases: IFuzzCase[]): Promise<Rec
                 material.allowShaderHotSwapping = false;
                 for (const [name, value] of Object.entries(fuzzCase.inputs)) {
                     (material as unknown as Record<string, unknown>)[name] = Array.isArray(value) ? BABYLON.Color3.FromArray(value) : value;
+                }
+                if (fuzzCase.shadingNormal) {
+                    const [x, y, z] = fuzzCase.shadingNormal;
+                    const texel = new Float32Array([0.5 * x + 0.5, 0.5 * y + 0.5, 0.5 * z + 0.5, 1]);
+                    material.geometryNormalTexture = BABYLON.RawTexture.CreateRGBATexture(
+                        texel,
+                        1,
+                        1,
+                        scene,
+                        false,
+                        false,
+                        BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+                        BABYLON.Constants.TEXTURETYPE_FLOAT
+                    );
+                    material.useObjectSpaceNormalMap = true;
                 }
                 plane.material = material;
 
@@ -213,7 +271,8 @@ async function renderFuzzCasesAsync(page: Page, cases: IFuzzCase[]): Promise<Rec
                     throw new Error(`The "${fuzzCase.name}" case was not drawn with the fuzz layer`);
                 }
                 readings[fuzzCase.name] = Array.from(pixel).slice(0, 3);
-                material.dispose();
+                material.dispose(false, true);
+                plane.dispose();
             }
             scene.dispose();
             return readings;
@@ -352,6 +411,52 @@ export function evaluateOpenPBRFuzzSheenTests(engineName: "webgl2" | "webgpu") {
         const albedo = sheenAlbedo(0.5, 0.3);
         for (let channel = 0; channel < 3; channel++) {
             close(readings["over gray"][channel], 0.5 * (1 - albedo) + albedo, `over gray channel ${channel}`);
+        }
+    });
+
+    test(`OpenPBR fuzz turns its normal toward the viewer and needs no tangent frame (${engineName})`, async ({ page }) => {
+        // A shading normal tilted 45 degrees away from a camera at N.V = 0.5 faces away from it: N.V = cos(105 deg).
+        const tilted: [number, number, number] = [-Math.SQRT1_2, 0, -Math.SQRT1_2];
+        const view = [Math.sqrt(0.75), 0, -0.5];
+        const facing = tilted.map((value) => -value);
+        const facingNdotV = facing[0] * view[0] + facing[2] * view[2];
+        // A grazing light from behind the view, as the normal turned toward the viewer sees it: N.L = 0.2 for that normal,
+        // and the light is behind the tilted normal.
+        const across = view.map((value, i) => value - facing[i] * facingNdotV);
+        const acrossLength = Math.hypot(across[0], across[1], across[2]);
+        const grazing = across.map((value, i) => -Math.sqrt(1 - 0.2 * 0.2) * (value / acrossLength) + 0.2 * facing[i]) as [number, number, number];
+        // Head-on, a light 84 degrees off the normal.
+        const headOnLight: [number, number, number] = [Math.sqrt(1 - 0.1 * 0.1), 0, -0.1];
+        const sideLight: [number, number, number] = [0, Math.sqrt(1 - 0.1 * 0.1), -0.1];
+        const readings = await renderFuzzCasesAsync(page, [
+            // Positive control: the normal map applies. A white Lambert base lit along the tilted normal reads 1, where the
+            // plane's own normal would read cos(45 deg).
+            { name: "lambert, tilted normal", ndotV: 0.5, shadingNormal: tilted, worldLight: tilted, inputs: { baseColor: [1, 1, 1], specularWeight: 0 } },
+            { name: "tilted away, light in front", ndotV: 0.5, shadingNormal: tilted, worldLight: grazing, inputs: { ...FuzzOnly, fuzzRoughness: 0.5 } },
+            // Behind the normal that faces the viewer, the fuzz is not lit, though the light is in front of the tilted normal.
+            { name: "tilted away, light behind", ndotV: 0.5, shadingNormal: tilted, worldLight: tilted, inputs: { ...FuzzOnly, fuzzRoughness: 0.5 } },
+            // Without texture coordinates or tangents, there is no tangent frame. Head-on, the view gives no direction either.
+            { name: "head-on without UVs", ndotV: 1, withoutUVs: true, worldLight: headOnLight, inputs: { ...FuzzOnly, fuzzRoughness: 1 } },
+            { name: "head-on without UVs, side light", ndotV: 1, withoutUVs: true, worldLight: sideLight, inputs: { ...FuzzOnly, fuzzRoughness: 1 } },
+        ]);
+        const message = JSON.stringify(readings);
+        const close = (actual: number, expected: number, what: string) =>
+            expect(Math.abs(actual - expected), `${what}: expected ${expected}, got ${actual}; ${message}`).toBeLessThan(0.01 * expected + 1e-4);
+
+        const expected: Record<string, number> = {
+            "lambert, tilted normal": 1,
+            "tilted away, light in front": worldSheen(0.5, tilted, grazing, 0.5),
+            "tilted away, light behind": 0,
+            "head-on without UVs": worldSheen(1, [0, 0, -1], headOnLight, 1),
+            "head-on without UVs, side light": worldSheen(1, [0, 0, -1], sideLight, 1),
+        };
+        expect(expected["tilted away, light in front"]).toBeGreaterThan(0.01);
+        expect(expected["head-on without UVs"]).toBeGreaterThan(0.01);
+        for (const [name, value] of Object.entries(expected)) {
+            for (let channel = 0; channel < 3; channel++) {
+                expect(Number.isFinite(readings[name][channel]), `${name} channel ${channel}: ${message}`).toBe(true);
+                close(readings[name][channel], value, `${name} channel ${channel}`);
+            }
         }
     });
 }
