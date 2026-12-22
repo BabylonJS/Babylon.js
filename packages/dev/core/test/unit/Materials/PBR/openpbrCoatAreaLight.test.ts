@@ -92,7 +92,7 @@ describe("OpenPBR coat under area lights", () => {
         it(`in ${language}, keeps the punctual coat composition`, () => {
             expect(coatStatements(source, ["SPECULARTERM"], platformName)).toEqual([
                 "coatFresnel=0.0",
-                "coatFresnel=fresnelSchlickGGX(NdotH,coatReflectance.F0,coatReflectance.F90)",
+                "coatFresnel=fresnelSchlickGGX(preInfoCoat0.VdotH,coatReflectance.F0,coatReflectance.F90)",
                 "material_coated_base=layer(material_base_substrate,slab_coat,coatFresnel,coatAbsorption,vec3f(1.0))",
             ]);
         });
