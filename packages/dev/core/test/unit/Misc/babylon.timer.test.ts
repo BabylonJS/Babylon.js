@@ -228,4 +228,20 @@ describe("AdvancedTimer", () => {
 
         vi.useRealTimers();
     });
+
+    it("ends once when restarted on a context that replays its last notification", () => {
+        const observable = new Observable<void>(undefined, true);
+        const onEnded = vi.fn();
+        const timer = new AdvancedTimer({ timeout: 100, contextObservable: observable, onEnded });
+
+        timer.start();
+        timer.stop();
+        observable.notifyObservers();
+
+        timer.start(0);
+        observable.notifyObservers();
+
+        expect(onEnded).toHaveBeenCalledTimes(1);
+        expect(observable.hasObservers()).toBe(false);
+    });
 });

@@ -215,8 +215,15 @@ export class AdvancedTimer<T = any> implements IDisposable {
         this._startTime = Date.now();
         this._timer = 0;
         this._breakOnNextTick = false;
-        this._observer = this._contextObservable.add(this._tick, this._observableParameters.mask, this._observableParameters.insertFirst, this._observableParameters.scope);
+        this._observer = this._contextObservable._addWithoutNotifyIfTriggered(
+            this._tick,
+            this._observableParameters.mask,
+            this._observableParameters.insertFirst,
+            this._observableParameters.scope
+        );
         this._setState(TimerState.STARTED);
+        // The replay can end the timer, so it needs the observer and the state to be set
+        this._contextObservable._replayIfTriggered(this._observer);
     }
 
     /**
