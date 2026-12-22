@@ -328,6 +328,9 @@ describe("OpenPBRMaterial", () => {
                 expect(index).toBeGreaterThan(fragment.indexOf("multi_scatter_color=mix(volumeParams.ss_albedo"));
                 expect(index).toBeLessThan(darkening);
             }
+            // The backscatter color it reads stays finite for a volume that absorbs nothing and scatters only forward, where
+            // the reduced albedo would be 0 / 0.
+            expect(fragment).toMatch(/reduced_albedo(?:: vec3f)?=reduced_scatter\/maxEps(?:Vec3)?\(volumeParams\.absorption_coeff\+reduced_scatter\);/);
             // The albedo is the light the volume scatters back, without the light that passes straight through.
             expect(fragment).toMatch(/coat_darkening_transmission_albedo=\(0\.5f?-0\.5f?\*transmission_slab_anisotropy\)\*volumeParams\.multi_scatter_color;/);
             expect(fragment).toMatch(

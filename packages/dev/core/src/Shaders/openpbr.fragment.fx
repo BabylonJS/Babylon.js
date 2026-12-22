@@ -306,7 +306,9 @@ void main(void) {
             vec3 backscatter_color = vec3(1.0);
             {
                 vec3 reduced_scatter = volumeParams.scatter_coeff * vec3(1.0 - volumeParams.anisotropy);
-                vec3 reduced_albedo = reduced_scatter / (volumeParams.absorption_coeff + reduced_scatter);
+                // A volume that absorbs nothing in a channel and scatters only forward (anisotropy 1) has neither, so keep
+                // the division finite: such a volume sends nothing back.
+                vec3 reduced_albedo = reduced_scatter / maxEps(volumeParams.absorption_coeff + reduced_scatter);
                 vec3 sqrt_term = max(sqrt(1.0 - reduced_albedo), 0.0001);
                 backscatter_color = (1.0 - sqrt_term) / (1.0 + sqrt_term);
             }

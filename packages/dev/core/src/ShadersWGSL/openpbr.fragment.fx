@@ -289,7 +289,9 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
             var backscatter_color: vec3f = vec3f(1.0f);
             {
                 let reduced_scatter: vec3f = volumeParams.scatter_coeff * vec3f(1.0f - volumeParams.anisotropy);
-                let reduced_albedo: vec3f = reduced_scatter / (volumeParams.absorption_coeff + reduced_scatter);
+                // A volume that absorbs nothing in a channel and scatters only forward (anisotropy 1) has neither, so keep
+                // the division finite: such a volume sends nothing back.
+                let reduced_albedo: vec3f = reduced_scatter / maxEpsVec3(volumeParams.absorption_coeff + reduced_scatter);
                 let sqrt_term: vec3f = max(sqrt(vec3f(1.0f) - reduced_albedo), vec3f(0.0001f));
                 backscatter_color = (vec3f(1.0f) - sqrt_term) / (vec3f(1.0f) + sqrt_term);
             }
