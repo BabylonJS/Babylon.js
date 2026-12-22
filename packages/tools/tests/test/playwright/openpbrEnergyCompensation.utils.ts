@@ -9,6 +9,32 @@ const ReadyTimeoutMs = 10000;
 const MinimumVariance = 0.0005;
 
 /**
+ * MaterialX's analytic fit of the directional albedo of a GGX lobe with a white Fresnel (mx_ggx_dir_albedo_analytic), which
+ * MaterialX compensates its lobes with, and which the shader takes for a lobe far from the roughness it looked up.
+ * @param NdotV the cosine of the view angle
+ * @param alpha the GGX alpha, the squared roughness
+ * @returns the fraction of the light that the lobe reflects
+ */
+function analyticAlbedo(NdotV: number, alpha: number): number {
+    const [x, y] = [NdotV, alpha];
+    const terms = [1, x, y, x * y, x * x, y * y, x * x * y, x * y * y, x * x * y * y];
+    const coefficients = [
+        [0.1003, 0.9345, 1.0, 1.0],
+        [-0.6303, -2.323, -1.765, 0.2281],
+        [9.748, 2.229, 8.263, 15.94],
+        [-2.038, -3.748, 11.53, -55.83],
+        [29.34, 1.424, 28.96, 13.08],
+        [-8.245, -0.7684, -7.507, 41.26],
+        [-26.44, 1.436, -36.11, 54.9],
+        [19.99, 0.2913, 15.86, 300.2],
+        [-5.448, 0.6286, 33.37, -285.1],
+    ];
+    const r = [0, 1, 2, 3].map((k) => terms.reduce((sum, term, i) => sum + coefficients[i][k] * term, 0));
+    const clamp = (value: number) => Math.min(1, Math.max(0, value));
+    return clamp(r[0] / r[2]) + clamp(r[1] / r[3]);
+}
+
+/**
  * The single-scattering directional albedo Ess of the GGX lobe that Babylon evaluates (GGX distribution, height-correlated
  * Smith visibility, white Fresnel), by numerical integration over the half vectors.
  * @param NdotV the cosine of the view angle
@@ -91,6 +117,26 @@ interface ICase {
     viewAngle?: number;
     // The radius of the directional light, which broadens the lobes by as much roughness. Defaults to the light's own.
     lightRadius?: number;
+    // The anisotropy of the lobe. Defaults to 0, an isotropic lobe.
+    anisotropy?: number;
+    // Whether to expect MaterialX's analytic albedo rather than the integrated one, where the two differ by more than the
+    // tolerance.
+    analyticAlbedo?: boolean;
+}
+
+/**
+ * The perceptual roughness of the isotropic lobe with the average slope, sqrt(alphaT * alphaB), of an anisotropic OpenPBR lobe.
+ * Seen head-on, the two lobes reflect the same, and the compensation takes the isotropic lobe's albedo, as MaterialX does.
+ * @param roughness the perceptual roughness of the anisotropic lobe
+ * @param anisotropy its anisotropy
+ * @returns the perceptual roughness of the isotropic lobe
+ */
+function averageRoughness(roughness: number, anisotropy: number): number {
+    // OpenPBR's anisotropic roughness, with Babylon's minimum variance, as the shader computes it.
+    const alpha = roughness * roughness + MinimumVariance;
+    const alphaT = Math.max(alpha * Math.sqrt(2 / (1 + (1 - anisotropy) ** 2)), MinimumVariance);
+    const alphaB = Math.max(alphaT * (1 - anisotropy), MinimumVariance);
+    return Math.sqrt(Math.sqrt(alphaT * alphaB));
 }
 
 const Cases: ICase[] = [
@@ -117,6 +163,23 @@ const Cases: ICase[] = [
     { name: "rough thin film on a substrate of IOR 1", lobe: "thin film", roughness: 0.7, fresnel: null },
     // The environment lighting must also stop reading the lookup table when textures are disabled.
     { name: "rough white metal with an environment", lobe: "metal", roughness: 0.7, fresnel: 1, environment: true },
+    // Anisotropic lobes are compensated as the isotropic lobe of their average slope. At anisotropy 0.9 that lobe is much
+    // smoother than the material's roughness, so compensating for the material's roughness would overshoot by about 30%.
+    { name: "rough white metal with anisotropy 0.9", lobe: "metal", roughness: 0.7, fresnel: 1, anisotropy: 0.9 },
+    { name: "rough dielectric with anisotropy 0.5", lobe: "dielectric", roughness: 0.7, fresnel: 0.25, anisotropy: 0.5 },
+    { name: "rough coat with anisotropy 0.5", lobe: "coat", roughness: 0.7, fresnel: 0.25, anisotropy: 0.5 },
+    // Near grazing angles the lookup must hand over to the analytic albedo of the narrower average-slope lobe, as it does for
+    // a lobe the light broadens: the table's albedo scaled by the ratio of the two analytic albedos overshoots by 4% here.
+    // MaterialX compensates with that analytic albedo, which is 3% below the integrated one at this angle.
+    {
+        name: "white metal of roughness 0.27 with anisotropy 0.95 seen with N.V = 0.1",
+        lobe: "metal",
+        roughness: 0.27,
+        fresnel: 1,
+        anisotropy: 0.95,
+        viewAngle: (Math.acos(0.1) * 180) / Math.PI,
+        analyticAlbedo: true,
+    },
     // Positive control: a smooth lobe loses almost no energy, so the compensation leaves it alone.
     { name: "smooth white metal", lobe: "metal", roughness: 0.15, fresnel: 1 },
 ];
@@ -126,8 +189,10 @@ const Cases: ICase[] = [
  * (metal, dielectric specular and coat) gets the multiple-scattering energy compensation that MaterialX applies: the
  * single-scattering lobe scaled by 1 + F (1 - Ess) / Ess. With the light mirrored, N.H = 1, and the single-scattering lobe is
  * known in closed form (F / (4 pi alpha^2) times the light's illuminance head-on). Each case is rendered again with reflection
- * textures disabled (MaterialFlags.ReflectionTextureEnabled), which drops the BRDF lookup table: the material must then
- * render the single-scattering lobe.
+ * textures disabled (MaterialFlags.ReflectionTextureEnabled), which drops the BRDF lookup table, or for an anisotropic lobe
+ * without the material's table, since disabled reflection textures also turn anisotropy off: the material must then render
+ * the single-scattering lobe. Seen head-on, an anisotropic lobe reflects as the isotropic lobe of its average slope; at
+ * other angles only its compensation is checked, against that lobe's albedo.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "webgpu") {
@@ -202,7 +267,7 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     };
 
                     const results: { name: string; value: number[]; defines: string; uncompensated: number[]; uncompensatedDefines: string }[] = [];
-                    for (const { name, lobe, roughness, fresnel, environment, viewAngle, lightRadius } of cases) {
+                    for (const { name, lobe, roughness, fresnel, environment, viewAngle, lightRadius, anisotropy } of cases) {
                         scene.environmentTexture = environment ? uniformEnvironment : null;
                         // The camera looks at the plane from the case's angle, and the light travels the mirrored direction, so
                         // the plane reflects it to the camera through microfacets along the normal. Head-on by default.
@@ -223,11 +288,13 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                             material.baseColor = new BABYLON.Color3(reflectance, reflectance, reflectance);
                             material.specularColor = new BABYLON.Color3(1, 1, 1);
                             material.specularRoughness = roughness;
+                            material.specularRoughnessAnisotropy = anisotropy ?? 0;
                         } else if (lobe === "dielectric") {
                             // A black base leaves only the specular lobe.
                             material.baseColor = new BABYLON.Color3(0, 0, 0);
                             material.specularIor = 3;
                             material.specularRoughness = roughness;
+                            material.specularRoughnessAnisotropy = anisotropy ?? 0;
                         } else if (lobe === "thin film") {
                             material.baseColor = new BABYLON.Color3(0, 0, 0);
                             material.specularIor = 1;
@@ -243,17 +310,24 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                             material.coatWeight = 1;
                             material.coatIor = 3;
                             material.coatRoughness = roughness;
+                            material.coatRoughnessAnisotropy = anisotropy ?? 0;
                         }
                         plane.material = material;
 
                         const compensated = await renderCenter(name, material);
-                        // The same material without the lookup table.
-                        BABYLON.MaterialFlags.ReflectionTextureEnabled = false;
+                        // The same material without the lookup table. Disabled reflection textures also turn anisotropy off, so
+                        // an anisotropic material drops its own table instead.
                         let uncompensated;
-                        try {
+                        if (anisotropy) {
+                            material.environmentBRDFTexture = null;
                             uncompensated = await renderCenter(name, material);
-                        } finally {
-                            BABYLON.MaterialFlags.ReflectionTextureEnabled = true;
+                        } else {
+                            BABYLON.MaterialFlags.ReflectionTextureEnabled = false;
+                            try {
+                                uncompensated = await renderCenter(name, material);
+                            } finally {
+                                BABYLON.MaterialFlags.ReflectionTextureEnabled = true;
+                            }
                         }
                         results.push({
                             name,
@@ -276,20 +350,24 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
             expect(errors).toEqual([]);
             const hasDefine = (defines: string, define: string) => defines.split("\n").includes(`#define ${define}`);
             for (const [index, { name, value, defines, uncompensated, uncompensatedDefines }] of results.results.entries()) {
-                const { roughness, fresnel, environment, viewAngle, lightRadius } = Cases[index];
+                const { lobe, roughness, fresnel, environment, viewAngle, lightRadius, anisotropy, analyticAlbedo: expectsAnalyticAlbedo } = Cases[index];
                 // The compensation needs the BRDF lookup table, which OpenPBR binds even without an environment.
                 expect(hasDefine(defines, "MS_BRDF_ENERGY_CONSERVATION"), name).toBe(true);
                 expect(hasDefine(defines, "ENVIRONMENTBRDF"), name).toBe(true);
                 expect(hasDefine(defines, "REFLECTION"), name).toBe(!!environment);
-                // Without reflection textures, neither the table nor the environment.
+                // Without reflection textures or without its own table, neither the table nor the environment.
                 expect(hasDefine(uncompensatedDefines, "ENVIRONMENTBRDF"), name).toBe(false);
                 expect(hasDefine(uncompensatedDefines, "REFLECTION"), name).toBe(false);
 
-                // The lobe drawn, broadened by the light's radius.
-                const drawnRoughness = Math.min(1, roughness + (lightRadius ?? 0));
+                // An anisotropic lobe takes the anisotropic shader path, with and without the table.
+                expect(hasDefine(defines, lobe === "coat" ? "ANISOTROPIC_COAT" : "ANISOTROPIC_BASE"), name).toBe(!!anisotropy);
+                expect(hasDefine(uncompensatedDefines, lobe === "coat" ? "ANISOTROPIC_COAT" : "ANISOTROPIC_BASE"), name).toBe(!!anisotropy);
+                // The lobe drawn, broadened by the light's radius, as the isotropic lobe of its average slope if anisotropic.
+                const broadenedRoughness = Math.min(1, roughness + (lightRadius ?? 0));
+                const drawnRoughness = anisotropy ? averageRoughness(broadenedRoughness, anisotropy) : broadenedRoughness;
                 // N.V = N.L = V.H
                 const cosine = Math.cos(((viewAngle ?? 0) * Math.PI) / 180);
-                const albedo = directionalAlbedo(cosine, drawnRoughness * drawnRoughness);
+                const albedo = expectsAnalyticAlbedo ? analyticAlbedo(cosine, drawnRoughness * drawnRoughness) : directionalAlbedo(cosine, drawnRoughness * drawnRoughness);
                 for (let channel = 0; channel < 3; channel++) {
                     // Schlick's Fresnel at V.H, with F90 = 1. The Fresnel of a thin film is read back from the single-scattering lobe.
                     const channelFresnel =
@@ -297,8 +375,11 @@ export function evaluateOpenPBREnergyCompensationTests(engineName: "webgl2" | "w
                     const singleScattering = singleScatteringLobe(channelFresnel, drawnRoughness, cosine);
                     const factor = 1 + (channelFresnel * (1 - albedo)) / albedo;
                     const message = `${name}, channel ${channel}: read ${JSON.stringify(value)}, without the table ${JSON.stringify(uncompensated)}, F ${channelFresnel.toFixed(4)}, Ess ${albedo.toFixed(4)}, expected factor ${factor.toFixed(4)}`;
-                    // Without the table, the single-scattering lobe alone, with no environment light.
-                    expect(Math.abs(uncompensated[channel] - singleScattering), message).toBeLessThanOrEqual(0.02 * singleScattering);
+                    // Without the table, the single-scattering lobe alone, with no environment light. Only head-on does an
+                    // anisotropic lobe reflect as the isotropic lobe of its average slope.
+                    if (!anisotropy || !viewAngle) {
+                        expect(Math.abs(uncompensated[channel] - singleScattering), message).toBeLessThanOrEqual(0.02 * singleScattering);
+                    }
                     if (environment) {
                         // The environment adds light that this test doesn't predict.
                         expect(value[channel], message).toBeGreaterThan(uncompensated[channel] * factor);
