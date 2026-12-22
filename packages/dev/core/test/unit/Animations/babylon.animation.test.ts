@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Engine } from "core/Engines/engine";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
@@ -99,6 +100,58 @@ describe("Babylon Animation", function () {
             expect(keys[0].value).toEqual(new Size(1, 2));
             expect(keys[1].value).toEqual(new Size(3, 4));
             expect(keys[1].interpolation).toBe(AnimationKeyInterpolation.STEP);
+        });
+
+        it.each([
+            ["Float", Animation.ANIMATIONTYPE_FLOAT, 1],
+            ["Vector2", Animation.ANIMATIONTYPE_VECTOR2, new Vector2(1, 2)],
+            ["Size", Animation.ANIMATIONTYPE_SIZE, new Size(1, 2)],
+        ])("saves the current value of a %s key defined by a function", (_name, dataType, value) => {
+            const getValue = vi.fn(() => value);
+            const animation = new Animation("anim", "property", 30, dataType);
+            animation.setKeys([{ frame: 0, value: getValue }]);
+
+            const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
+
+            expect(getValue).toHaveBeenCalledTimes(1);
+            expect(parsed.getKeys()[0].value).toEqual(value);
+        });
+
+        it("saves a Vector2 key defined by a plain object", () => {
+            const animation = new Animation("anim", "property", 30, Animation.ANIMATIONTYPE_VECTOR2);
+            animation.setKeys([{ frame: 0, value: { x: 1, y: 2 } }]);
+
+            const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
+
+            expect(parsed.getKeys()[0].value).toEqual(new Vector2(1, 2));
+        });
+
+        it.each([
+            ["outTangent", { outTangent: null }],
+            ["inTangent", { inTangent: null }],
+            ["inTangent and outTangent", { inTangent: null, outTangent: null }],
+        ])("keeps the interpolation of a key with a null %s", (_name, tangents) => {
+            const animation = new Animation("anim", "property", 30, Animation.ANIMATIONTYPE_VECTOR2);
+            animation.setKeys([{ frame: 0, value: new Vector2(1, 2), interpolation: AnimationKeyInterpolation.STEP, ...tangents }]);
+
+            const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
+            const key = parsed.getKeys()[0];
+
+            expect(key.inTangent).toBeUndefined();
+            expect(key.outTangent).toBeUndefined();
+            expect(key.interpolation).toBe(AnimationKeyInterpolation.STEP);
+        });
+
+        it.each([
+            ["Vector2", Animation.ANIMATIONTYPE_VECTOR2, new Vector2(1, 2)],
+            ["Size", Animation.ANIMATIONTYPE_SIZE, new Size(1, 2)],
+        ])("keeps the NONE interpolation of a %s key", (_name, dataType, value) => {
+            const animation = new Animation("anim", "property", 30, dataType);
+            animation.setKeys([{ frame: 0, value, interpolation: AnimationKeyInterpolation.NONE }]);
+
+            const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
+
+            expect(parsed.getKeys()[0].interpolation).toBe(AnimationKeyInterpolation.NONE);
         });
     });
 });
