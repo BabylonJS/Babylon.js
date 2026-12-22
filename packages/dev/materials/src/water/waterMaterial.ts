@@ -555,7 +555,7 @@ export class WaterMaterial extends PushMaterial {
                 maxSimultaneousLights: this.maxSimultaneousLights,
                 shaderLanguage: this._shaderLanguage,
             });
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     <IEffectCreationOptions>{
@@ -566,6 +566,7 @@ export class WaterMaterial extends PushMaterial {
                         defines: join,
                         fallbacks: fallbacks,
                         onCompiled: this.onCompiled,
+                        requester: drawWrapper,
                         onError: this.onError,
                         indexParameters: { maxSimultaneousLights: this._maxSimultaneousLights },
                         shaderLanguage: this._shaderLanguage,
@@ -887,6 +888,24 @@ export class WaterMaterial extends PushMaterial {
 
     public override getClassName(): string {
         return "WaterMaterial";
+    }
+
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(subMesh?: SubMesh, renderPassId?: number, useInstances?: boolean): boolean {
+        if (this.isFrozen && subMesh) {
+            const drawWrapper = subMesh._drawWrapperOverride ?? subMesh._getDrawWrapper(renderPassId, false);
+            const defines = drawWrapper?.defines;
+            if (
+                drawWrapper?.effect &&
+                drawWrapper._wasPreviouslyReady &&
+                (useInstances === undefined || drawWrapper._wasPreviouslyUsingInstances === useInstances) &&
+                defines &&
+                typeof defines !== "string"
+            ) {
+                return !(defines as WaterMaterialDefines).USE_WORLD_COORDINATES;
+            }
+        }
+        return !this._useWorldCoordinatesForWaveDeformation;
     }
 
     // Statics

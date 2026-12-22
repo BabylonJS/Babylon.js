@@ -214,6 +214,10 @@ export class WebGPUSnapshotRendering {
         if (bundleList) {
             bundleList.run(currentRenderPass);
 
+            if (this._play && bundleList.mrtWrittenAttachmentMask) {
+                this._engine._stampActiveMRTMSAAWrittenMask?.(bundleList.mrtWrittenAttachmentMask);
+            }
+
             if (this._mode === Constants.SNAPSHOTRENDERING_FAST) {
                 this._engine._reportDrawCall(bundleList.numDrawCalls);
             }
@@ -248,6 +252,9 @@ export class WebGPUSnapshotRendering {
         this._allClearSequences.length = 0;
         this._clearSequence = null;
         this._clearSequenceDepth = 0;
+        if (this._bundleList) {
+            this._bundleList.mrtWrittenAttachmentMask = 0;
+        }
     }
 
     public reset(): void {

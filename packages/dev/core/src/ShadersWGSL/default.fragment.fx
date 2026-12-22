@@ -1,4 +1,5 @@
 #include<defaultUboDeclaration>
+#include<multiviewEyeDeclaration>
 
 #include<prePassDeclaration>[SCENE_MRT_COUNT]
 #include<oitDeclaration>
@@ -96,6 +97,10 @@ varying vDirectionW: vec3f;
 
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
+#ifdef MULTIVIEW
+    // the position of the eye rendered (see multiviewEyeDeclaration)
+    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;
+#endif
 
 #define CUSTOM_FRAGMENT_MAIN_BEGIN
 

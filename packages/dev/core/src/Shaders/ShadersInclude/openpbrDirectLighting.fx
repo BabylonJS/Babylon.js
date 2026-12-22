@@ -47,13 +47,16 @@
 
     // Specular Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_glossy = computeAreaSpecularLighting(
-            preInfo{X},
-            shadowedLightSpecular,
-            baseDielectricReflectance.coloredF0,
-            baseDielectricReflectance.coloredF90
-        );
-        specularFresnel = computeOpenPBRAreaFresnel(preInfo{X}, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
+        // The LTC specular helpers, and the preLightingInfo terms they read, only exist with SPECULARTERM.
+        #ifdef SPECULARTERM
+            slab_glossy = computeAreaSpecularLighting(
+                preInfo{X},
+                shadowedLightSpecular,
+                baseDielectricReflectance.coloredF0,
+                baseDielectricReflectance.coloredF90
+            );
+            specularFresnel = computeOpenPBRAreaFresnel(preInfo{X}, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
+        #endif
     #else
         {
             #ifdef ANISOTROPIC_BASE
@@ -234,27 +237,29 @@
 
     // Metal Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
-            slab_metal = computeOpenPBRAreaConductorSpecularLighting(
-                preInfo{X},
-                shadowedLightSpecular,
-                baseConductorReflectance.coloredF0,
-                baseConductorReflectance.coloredF90
-            );
-        #else
-            slab_metal = computeAreaSpecularLighting(
-                preInfo{X},
-                shadowedLightSpecular,
-                baseConductorReflectance.coloredF0,
-                baseConductorReflectance.coloredF90
-            );
+        #ifdef SPECULARTERM
+            #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                slab_metal = specular_weight * computeOpenPBRAreaConductorSpecularLighting(
+                    preInfo{X},
+                    shadowedLightSpecular,
+                    baseConductorReflectance.coloredF0,
+                    baseConductorReflectance.coloredF90
+                );
+            #else
+                slab_metal = computeAreaSpecularLighting(
+                    preInfo{X},
+                    shadowedLightSpecular,
+                    baseConductorReflectance.coloredF0,
+                    baseConductorReflectance.coloredF90
+                );
+            #endif
         #endif
     #else
         {
             // For OpenPBR, we use the F82 specular model for metallic materials and mix with the
             // usual Schlick lobe.
             #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
-                vec3 coloredFresnel = getF82Specular(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90, specular_roughness);
+                vec3 coloredFresnel = specular_weight * getF82Specular(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90, specular_roughness);
             #else
                 vec3 coloredFresnel = fresnelSchlickGGX(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90);
             #endif
@@ -283,12 +288,15 @@
 
     // Coat Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_coat = computeAreaSpecularLighting(
-            preInfoCoat{X},
-            shadowedLightSpecular,
-            vec3(coatReflectance.F0),
-            vec3(coatReflectance.F90)
-        );
+        #ifdef SPECULARTERM
+            slab_coat = computeAreaSpecularLighting(
+                preInfoCoat{X},
+                shadowedLightSpecular,
+                vec3(coatReflectance.F0),
+                vec3(coatReflectance.F90)
+            );
+            coatFresnel = computeOpenPBRAreaFresnel(preInfoCoat{X}, coatReflectance.F0, coatReflectance.F90);
+        #endif
     #else
         {
             #ifdef ANISOTROPIC_COAT
@@ -364,7 +372,11 @@
         vec3 material_dielectric_gloss = material_dielectric_base * (1.0 - specularFresnel) + slab_glossy * specularColoredFresnel;
     #endif
     vec3 material_base_substrate = mix(material_dielectric_gloss, slab_metal, base_metalness);
-    vec3 material_coated_base = layer(material_base_substrate, slab_coat, coatFresnel, coatAbsorption, vec3(1.0));
+    #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
+        vec3 material_coated_base = material_base_substrate * coatAbsorption * (1.0 - coatFresnel) + slab_coat;
+    #else
+        vec3 material_coated_base = layer(material_base_substrate, slab_coat, coatFresnel, coatAbsorption, vec3(1.0));
+    #endif
     material_surface_direct += layer(material_coated_base, slab_fuzz, fuzzFresnel * fuzz_weight, vec3(1.0), fuzz_color);
 }
 #endif

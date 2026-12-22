@@ -461,7 +461,6 @@ jobs:
                   -F "zip=@snapshot.zip"
             displayName: "Upload file size results"
 
-
     # ============================================================================
     # INTERACTION TESTS
     # Depends on: Build
@@ -830,33 +829,42 @@ jobs:
                 reg query HKCU\Software\Microsoft\VisualStudio\Debugger\JIT\{F200A7E7-DEA5-11D0-B854-00A0244A1DE2} /s
             displayName: "Disable JIT Debugging for Script"
 
-          - script: |
-                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_SNAPSHOT_CHECK)?buildNumber=$(BuildName)&fileTocheck=cdnSnapshot.zip" -o ./tmp.json -H "Authorization: Bearer $(DEPLOY_TOKEN)"
-                if errorlevel 1 exit /b %errorlevel%
-                findstr "true" .\tmp.json >nul 2>&1
-                if %errorlevel% equ 0 (
-                   echo snapshot exists
-                ) else (
-                    echo snapshot does not exist
-                )
+          - pwsh: |
+                $ErrorActionPreference = "Stop"
+                curl.exe --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_SNAPSHOT_CHECK)?buildNumber=$(BuildName)&fileTocheck=cdnSnapshot.zip" -o ./tmp.json -H "Authorization: Bearer $env:DEPLOY_TOKEN"
+                if ($LASTEXITCODE -ne 0) { throw "Snapshot check failed (curl exit $LASTEXITCODE)" }
+                if (Select-String -Path ./tmp.json -Pattern "true" -Quiet) {
+                    Write-Host "snapshot exists"
+                } else {
+                    Write-Host "snapshot does not exist"
+                }
 
-                curl --fail-with-body --silent --show-error "$(SNAPSHOT_CDN_URL)/$(BuildName)/cdnSnapshot.zip" -o snapshot.zip
-                if errorlevel 1 exit /b %errorlevel%
+                curl.exe --fail-with-body --silent --show-error "$(SNAPSHOT_CDN_URL)/$(BuildName)/cdnSnapshot.zip" -o snapshot.zip
+                if ($LASTEXITCODE -ne 0) { throw "Snapshot download failed (curl exit $LASTEXITCODE)" }
 
-                setlocal EnableDelayedExpansion
-                set destDir=..\BabylonNativeNightlyUnitTests\RelWithDebInfo\Assets
-                for /f %%i in ('dir /b %destDir%\babylon*') do (
-                  unzip -p snapshot.zip "**%%i" > %destDir%\%%i
-                  if errorlevel 1 exit /b !errorlevel!
-                )
-
-                set destDir=..\BabylonNativeNightlyPlayground\RelWithDebInfo\Scripts
-                for /f %%i in ('dir /b %destDir%\babylon*') do (
-                  unzip -p snapshot.zip "**%%i" > %destDir%\%%i
-                  if errorlevel 1 exit /b !errorlevel!
-                )
+                $archive = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $PWD "snapshot.zip"))
+                try {
+                    foreach ($destination in @(
+                        "../BabylonNativeNightlyUnitTests/RelWithDebInfo/Assets",
+                        "../BabylonNativeNightlyPlayground/RelWithDebInfo/Scripts"
+                    )) {
+                        $files = @(Get-ChildItem -LiteralPath $destination -Filter "babylon*" -File)
+                        if ($files.Count -eq 0) { throw "No Babylon scripts found in $destination" }
+                        foreach ($file in $files) {
+                            $entries = @($archive.Entries | Where-Object { $_.Name -ceq $file.Name })
+                            if ($entries.Count -ne 1) {
+                                throw "Expected one snapshot entry for $($file.Name), found $($entries.Count)"
+                            }
+                            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $file.FullName, $true)
+                        }
+                    }
+                } finally {
+                    $archive.Dispose()
+                }
             displayName: "Update scripts from snapshot (ES5)"
             retryCountOnTaskFailure: 5
+            env:
+                DEPLOY_TOKEN: $(DEPLOY_TOKEN)
 
           - script: |
                 cd
@@ -868,7 +876,9 @@ jobs:
           - script: |
                 cd
                 cd ..\BabylonNativeNightlyPlayground\RelWithDebInfo
-                Playground.exe app:///Scripts/validation_native.js
+                rem Skip scenes whose Native references only match the pinned Babylon.js packages.
+                echo globalThis._playgroundOptions = { validationProfile: "babylonjs-nightly" };> Scripts\native_nightly_options.js
+                Playground.exe app:///Scripts/native_nightly_options.js app:///Scripts/validation_native.js
             displayName: "Run visualization tests"
 
           - pwsh: |

@@ -273,8 +273,11 @@ describe("Playground next run service", () => {
 
     it("keeps the newest console entries and retires a run that reports failure", async () => {
         const { service, container } = Setup();
+        const consoleChanged = vi.fn();
+        service.onConsoleChanged.add(consoleChanged);
         const start = service.runAsync(Snapshot);
         await Promise.resolve();
+        consoleChanged.mockClear();
         const frame = GetFrame(container);
         frame.send({ type: "ready" });
         for (let i = 0; i < 201; i++) {
@@ -287,6 +290,9 @@ describe("Playground next run service", () => {
         expect(service.errors).toHaveLength(200);
         expect(service.errors[0].message).toBe("1");
         expect(service.errors.at(-1)?.message).toBe("200");
+        expect(consoleChanged).not.toHaveBeenCalled();
+        await Promise.resolve();
+        expect(consoleChanged).toHaveBeenCalledOnce();
 
         const error = { phase: "scene", message: "Scene creation failed" } as const;
         frame.send({ type: "error", error });
@@ -301,16 +307,25 @@ describe("Playground next run service", () => {
         expect(service.errors.at(-1)).toEqual(error);
     });
 
-    it("rejects a scheme-relative cross-origin runner URL before mounting a frame", async () => {
+    it("resolves a scheme-relative cross-origin runner URL while keeping the frame opaque", async () => {
         const container = CreateContainer();
         const runnerOrigin = `${location.protocol}//runner.invalid`;
         const service = new RunService("//runner.invalid/runner.html?preview=1");
         service.attach(container);
-        await service.runAsync(Snapshot);
+        const start = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const frame = GetFrame(container);
 
         expect(runnerOrigin).not.toBe(location.origin);
-        expect(container.querySelector("iframe")).toBeNull();
-        expect(service.state).toBe("failed");
-        expect(service.errors).toEqual([{ phase: "load", message: expect.stringContaining("Cross-origin Playground runners are not supported") }]);
+        expect(new URL(frame.element.src).origin).toBe(runnerOrigin);
+        expect(frame.element.getAttribute("sandbox")).toBe("allow-scripts allow-pointer-lock");
+        frame.send({ type: "ready" }, { origin: runnerOrigin });
+        expect(frame.post).not.toHaveBeenCalled();
+        frame.send({ type: "ready" });
+        frame.send({ type: "state", state: "running" });
+        await start;
+        const stop = service.stopAsync();
+        frame.send({ type: "disposed" });
+        await stop;
     });
 });

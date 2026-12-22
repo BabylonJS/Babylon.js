@@ -99,6 +99,8 @@ export class SceneComponentConstants {
     public static readonly STEP_GATHERACTIVECAMERARENDERTARGETS_DEPTHRENDERER = 0;
     public static readonly STEP_GATHERACTIVECAMERARENDERTARGETS_FLUIDRENDERER = 1;
     public static readonly STEP_GATHERACTIVECAMERARENDERTARGETS_CLUSTEREDLIGHTING = 2;
+    public static readonly STEP_GATHERACTIVECAMERARENDERTARGETS_GEOMETRYBUFFERRENDERER = 3;
+    public static readonly STEP_GATHERACTIVECAMERARENDERTARGETS_PREPASSRENDERER = 4;
 
     public static readonly STEP_POINTERMOVE_SPRITE = 0;
     public static readonly STEP_POINTERDOWN_SPRITE = 0;
@@ -228,13 +230,17 @@ export type PointerMoveStageAction = (
 
 /**
  * Strong typing of a pointer up/down action.
+ * A pointer up action is also called when a simulated press that began in the pointer down stage is canceled rather than
+ * completed: `canceled` is true and `pickResult` is the pick that pointer down action returned. The action then releases
+ * what that press holds, without picking anything up or clicking.
  */
 export type PointerUpDownStageAction = (
     unTranslatedPointerX: number,
     unTranslatedPointerY: number,
     pickResult: Nullable<PickingInfo>,
     evt: IPointerEvent,
-    doubleClick: boolean
+    doubleClick: boolean,
+    canceled?: boolean
 ) => Nullable<PickingInfo>;
 
 /**

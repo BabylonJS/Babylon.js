@@ -222,6 +222,16 @@ export class SolidParser {
      */
     private _unwrapData() {
         try {
+            let hasSourceColors = false;
+            if (this._wrappedColorsForBabylon.length) {
+                for (let l = 0; l < this._wrappedColorsForBabylon.length; l++) {
+                    if (this._wrappedColorsForBabylon[l] !== this._grayColor) {
+                        hasSourceColors = true;
+                        break;
+                    }
+                }
+            }
+
             //Every array has the same length
             for (let l = 0; l < this._wrappedPositionForBabylon.length; l++) {
                 //Push the x, y, z values of each element in the unwrapped array
@@ -240,7 +250,7 @@ export class SolidParser {
                 if (this._wrappedUvsForBabylon.length) {
                     this._unwrappedUVForBabylon.push(this._wrappedUvsForBabylon[l].x, this._wrappedUvsForBabylon[l].y); //z is an optional value not supported by BABYLON
                 }
-                if (this._wrappedColorsForBabylon.length) {
+                if (hasSourceColors) {
                     //Push the r, g, b, a values of each element in the unwrapped array
                     this._unwrappedColorsForBabylon.push(
                         this._wrappedColorsForBabylon[l].r,
@@ -387,6 +397,7 @@ export class SolidParser {
                 positionVectorFromOBJ: this._positions[indicePositionFromObj],
                 textureVectorFromOBJ: this._uvs[indiceUvsFromObj],
                 normalsVectorFromOBJ: this._normals[indiceNormalFromObj],
+                positionColorsFromOBJ: this._getColor(indicePositionFromObj),
             });
         }
         //Reset variable for the next line

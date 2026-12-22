@@ -886,6 +886,8 @@ export class ProceduralTexture extends Texture {
             this._indexBuffer = null;
         }
 
+        this._drawWrapper.dispose();
+
         this.onGeneratedObservable.clear();
         this.onBeforeGenerationObservable.clear();
 

@@ -56,6 +56,18 @@ fn computePlanarCoords(worldPos: vec4f, worldNormal: vec3f, eyePosition: vec3f, 
 	return  (reflectionMatrix *  vec4f(coords, 1)).xyz;
 }
 
+// Maps a world-space direction to the direction that samples a cubic map.
+fn computeCubicCoordsFromDirection(direction: vec3f, reflectionMatrix: mat4x4f) -> vec3f
+{
+    var coords: vec3f = (reflectionMatrix * vec4f(direction, 0)).xyz;
+
+    #ifdef INVERTCUBICMAP
+        coords.y *= -1.0;
+    #endif
+
+    return coords;
+}
+
 fn computeCubicCoords(worldPos: vec4f, worldNormal: vec3f, eyePosition: vec3f, reflectionMatrix: mat4x4f) -> vec3f
 {
     var viewDir: vec3f = normalize(worldPos.xyz - eyePosition);
@@ -63,13 +75,7 @@ fn computeCubicCoords(worldPos: vec4f, worldNormal: vec3f, eyePosition: vec3f, r
     // worldNormal has already been normalized.
     var coords: vec3f = reflect(viewDir, worldNormal);
 
-    coords =  (reflectionMatrix *  vec4f(coords, 0)).xyz;
-
-    #ifdef INVERTCUBICMAP
-        coords.y *= -1.0;
-    #endif
-
-    return coords;
+    return computeCubicCoordsFromDirection(coords, reflectionMatrix);
 }
 
 fn computeCubicLocalCoords(worldPos: vec4f, worldNormal: vec3f, eyePosition: vec3f, reflectionMatrix: mat4x4f, reflectionSize: vec3f, reflectionPosition: vec3f) -> vec3f
@@ -81,13 +87,7 @@ fn computeCubicLocalCoords(worldPos: vec4f, worldNormal: vec3f, eyePosition: vec
 
 	coords = parallaxCorrectNormal(worldPos.xyz, coords, reflectionSize, reflectionPosition);
 
-    coords = (reflectionMatrix *  vec4f(coords, 0)).xyz;
-
-    #ifdef INVERTCUBICMAP
-        coords.y *= -1.0;
-    #endif
-
-    return coords;
+    return computeCubicCoordsFromDirection(coords, reflectionMatrix);
 }
 
 fn computeProjectionCoords(worldPos: vec4f, view: mat4x4f, reflectionMatrix: mat4x4f) -> vec3f
