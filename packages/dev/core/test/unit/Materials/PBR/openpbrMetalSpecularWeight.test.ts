@@ -70,9 +70,10 @@ describe("OpenPBR metal specular weight", () => {
         });
 
         it(`in ${language}, weights the F82 Fresnel of a punctual light once`, () => {
-            const fresnel = statements(directLighting, ["LIGHT0"], platformName).filter((statement) => /^(?:coloredFresnel|slab_metal)=/.test(statement));
+            const fresnel = statements(directLighting, ["LIGHT0"], platformName).filter((statement) => /^(?:metalLobeFresnel|coloredFresnel|slab_metal)=/.test(statement));
             expect(fresnel).toEqual([
-                "coloredFresnel=specular_weight*getF82Specular(preInfo0.VdotH,baseConductorReflectance.coloredF0,baseConductorReflectance.coloredF90,specular_roughness)",
+                "metalLobeFresnel=getF82Specular(preInfo0.VdotH,baseConductorReflectance.coloredF0,baseConductorReflectance.coloredF90,specular_roughness)",
+                "coloredFresnel=specular_weight*metalLobeFresnel",
                 `slab_metal=computeSpecularLighting(preInfo0,normalW,${language === "WGSL" ? "vec3f(1.0f)" : "vec3(1.0)"},coloredFresnel,specular_roughness,shadowedLightColor)`,
             ]);
         });

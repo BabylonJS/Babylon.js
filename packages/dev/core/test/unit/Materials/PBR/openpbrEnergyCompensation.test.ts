@@ -36,7 +36,8 @@ const PunctualSpecular = [
     "specularColoredFresnel*=specularEnergyConservationFactor",
     "specularLobeFresnel=min(specularLobeFresnel*specularEnergyConservationFactor,vec3(1.0))",
 ];
-const PunctualMetal = "slab_metal*=getEnergyConservationFactor(coloredFresnel,baseLightEnvironmentBrdf)";
+// The metal's factor takes its Fresnel before the specular weight, so the lobe stays linear in the weight.
+const PunctualMetal = "slab_metal*=getEnergyConservationFactor(metalLobeFresnel,baseLightEnvironmentBrdf)";
 const PunctualCoat = "coatFresnel=min(coatFresnel*getEnergyConservationFactor(vec3(coatFresnel),coatLightEnvironmentBrdf).x,1.0)";
 
 // The lookups of the punctual lobes, at the roughness the light's radius broadens them to.

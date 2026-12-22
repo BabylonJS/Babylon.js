@@ -57,7 +57,8 @@ function createLTCTable(): Buffer {
 /**
  * Renders a fully metallic OpenPBR plane lit by a directional light, a rectangular area light or a uniform environment,
  * and checks that the metal lobe scales linearly with the specular weight. The OpenPBR specification defines the metallic
- * Fresnel term as specular_weight * F82(base_color, specular_color), so the weight must not enter the F82 curve itself.
+ * Fresnel term as specular_weight * F82(base_color, specular_color), so the weight must not enter the F82 curve itself, nor
+ * the multiple-scattering compensation of a rough metal.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateOpenPBRMetalSpecularWeightTests(engineName: "webgl2" | "webgpu") {
@@ -86,7 +87,7 @@ export function evaluateOpenPBRMetalSpecularWeightTests(engineName: "webgl2" | "
                 // light is mirrored about the normal, so the half vector is the normal and VdotH is the cosine of this angle.
                 const angles = { normal: 0, grazing: 80 };
 
-                const renderWeights = async (name: string, lighting: Lighting, angleDegrees: number, thinFilm: boolean) => {
+                const renderWeights = async (name: string, lighting: Lighting, angleDegrees: number, thinFilm: boolean, roughness: number) => {
                     const scene = new BABYLON.Scene(window.engine!);
                     scene.clearColor = new BABYLON.Color4(0, 0, 0, 1);
                     // Write linear values: image processing is left to a post process that this render target doesn't run.
@@ -136,7 +137,7 @@ export function evaluateOpenPBRMetalSpecularWeightTests(engineName: "webgl2" | "
                     // Gold, with an edge tint far from white so the F82 dip is strong.
                     material.baseColor = new BABYLON.Color3(1.0, 0.766, 0.336);
                     material.specularColor = new BABYLON.Color3(0.5, 0.8, 1.0);
-                    material.specularRoughness = 0.15;
+                    material.specularRoughness = roughness;
                     if (thinFilm) {
                         // The thin film conductor Fresnel is weighted separately from the F82 one.
                         material.thinFilmWeight = 1;
@@ -194,10 +195,15 @@ export function evaluateOpenPBRMetalSpecularWeightTests(engineName: "webgl2" | "
                     ["directional", true],
                     ["environment", true],
                 ];
+                // A smooth metal, and a rough one whose lobe the multiple-scattering compensation brightens: with Ess about 0.7,
+                // compensating with the weighted Fresnel would give a weight of 0.5 about 42% of the full lobe.
+                const roughnesses = { smooth: 0.15, rough: 0.7 };
                 for (const [lighting, thinFilm] of cases) {
                     for (const [angleName, angleDegrees] of Object.entries(angles)) {
-                        const name = `${lighting} light${thinFilm ? " with a thin film" : ""}, ${angleName} incidence`;
-                        results.push({ name, values: await renderWeights(name, lighting, angleDegrees, thinFilm) });
+                        for (const [roughnessName, roughness] of Object.entries(roughnesses)) {
+                            const name = `${roughnessName} metal, ${lighting} light${thinFilm ? " with a thin film" : ""}, ${angleName} incidence`;
+                            results.push({ name, values: await renderWeights(name, lighting, angleDegrees, thinFilm, roughness) });
+                        }
                     }
                 }
                 return { weights, results };

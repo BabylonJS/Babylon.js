@@ -293,9 +293,11 @@
             // For OpenPBR, we use the F82 specular model for metallic materials and mix with the
             // usual Schlick lobe.
             #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
-                vec3 coloredFresnel = specular_weight * getF82Specular(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90, specular_roughness);
+                vec3 metalLobeFresnel = getF82Specular(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90, specular_roughness);
+                vec3 coloredFresnel = specular_weight * metalLobeFresnel;
             #else
-                vec3 coloredFresnel = fresnelSchlickGGX(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90);
+                vec3 metalLobeFresnel = fresnelSchlickGGX(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90);
+                vec3 coloredFresnel = metalLobeFresnel;
             #endif
 
             #ifdef THIN_FILM
@@ -310,6 +312,7 @@
                 // closer to path-tracing reference.
                 thinFilmConductorFresnel = mix(thinFilmConductorFresnel, vec3(dot(thinFilmConductorFresnel, vec3(0.3333))), thin_film_desaturation_scale);
                 coloredFresnel = mix(coloredFresnel, specular_weight * thinFilmConductorFresnel, thin_film_weight * thin_film_ior_scale);
+                metalLobeFresnel = mix(metalLobeFresnel, thinFilmConductorFresnel, thin_film_weight * thin_film_ior_scale);
             #endif
 
             #ifdef ANISOTROPIC_BASE
@@ -317,9 +320,10 @@
             #else
                 slab_metal = computeSpecularLighting(preInfo{X}, normalW, vec3(1.0), coloredFresnel, specular_roughness, shadowedLightColor);
             #endif
-            // Not the anisotropic lobe (see the specular lobe).
+            // Not the anisotropic lobe (see the specular lobe). Compensate with the lobe's Fresnel before the specular weight,
+            // which coloredFresnel already applies once, so that the lobe stays linear in the weight.
             #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF) && !defined(ANISOTROPIC_BASE)
-                slab_metal *= getEnergyConservationFactor(coloredFresnel, baseLightEnvironmentBrdf);
+                slab_metal *= getEnergyConservationFactor(metalLobeFresnel, baseLightEnvironmentBrdf);
             #endif
         }
     #endif
