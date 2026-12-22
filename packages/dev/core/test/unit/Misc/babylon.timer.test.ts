@@ -1,5 +1,5 @@
 import { Observable } from "core/Misc/observable";
-import { setAndStartTimer } from "core/Misc/timer";
+import { AdvancedTimer, setAndStartTimer } from "core/Misc/timer";
 
 describe("setAndStartTimer", () => {
     it("calls onEnded when timeout is reached", () => {
@@ -196,6 +196,35 @@ describe("setAndStartTimer", () => {
         observable.notifyObservers();
 
         expect(endedCount).toBe(1);
+
+        vi.useRealTimers();
+    });
+});
+
+describe("AdvancedTimer", () => {
+    it("runs to the end when started again after stop()", () => {
+        vi.useFakeTimers();
+
+        const observable = new Observable<void>();
+        const onTick = vi.fn();
+        const onEnded = vi.fn();
+        const onAborted = vi.fn();
+        const timer = new AdvancedTimer({ timeout: 100, contextObservable: observable, onTick, onEnded, onAborted });
+
+        timer.start();
+        timer.stop();
+        observable.notifyObservers();
+        expect(onAborted).toHaveBeenCalledTimes(1);
+
+        timer.start();
+        vi.advanceTimersByTime(50);
+        observable.notifyObservers();
+        expect(onTick).toHaveBeenCalledTimes(1);
+
+        vi.advanceTimersByTime(100);
+        observable.notifyObservers();
+        expect(onEnded).toHaveBeenCalledTimes(1);
+        expect(onAborted).toHaveBeenCalledTimes(1);
 
         vi.useRealTimers();
     });
