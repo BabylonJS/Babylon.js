@@ -1431,8 +1431,8 @@ export class AssetsManager {
             return this;
         }
         this._isLoading = true;
-        this._waitingTasksCount = this._tasks.length;
-        this._totalTasksCount = this._tasks.length;
+        this._waitingTasksCount = this._tasks.filter((task) => task.taskState === AssetTaskState.INIT).length;
+        this._totalTasksCount = this._waitingTasksCount;
 
         if (this._waitingTasksCount === 0) {
             this._isLoading = false;
