@@ -938,7 +938,7 @@ export class Animation {
                         key.values.push(animationKey.outTangent);
                     }
                     if (animationKey.interpolation !== undefined) {
-                        if (animationKey.inTangent === undefined) {
+                        if (animationKey.inTangent === undefined && animationKey.outTangent === undefined) {
                             key.values.push(undefined);
                         }
                         if (animationKey.outTangent === undefined) {
@@ -964,7 +964,7 @@ export class Animation {
                         key.values.push(animationKey.outTangent.asArray());
                     }
                     if (animationKey.interpolation !== undefined) {
-                        if (animationKey.inTangent === undefined) {
+                        if (animationKey.inTangent === undefined && animationKey.outTangent === undefined) {
                             key.values.push(undefined);
                         }
                         if (animationKey.outTangent === undefined) {

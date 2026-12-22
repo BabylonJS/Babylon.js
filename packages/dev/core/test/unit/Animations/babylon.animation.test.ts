@@ -4,7 +4,7 @@ import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
 import { Animation } from "core/Animations/animation";
 import { AnimationKeyInterpolation } from "core/Animations/animationKey";
-import { Vector2 } from "core/Maths/math.vector";
+import { Vector2, Vector3 } from "core/Maths/math.vector";
 import { Size } from "core/Maths/math.size";
 import "core/Animations/animatable";
 import "core/Helpers/sceneHelpers";
@@ -68,6 +68,22 @@ describe("Babylon Animation", function () {
             expect(keys[1].value).toEqual(new Vector2(5, 6));
             expect(keys[1].inTangent).toEqual(new Vector2(7, 8));
             expect(keys[1].interpolation).toBe(AnimationKeyInterpolation.STEP);
+        });
+
+        it.each([
+            ["Float", Animation.ANIMATIONTYPE_FLOAT, 1, 2],
+            ["Vector2", Animation.ANIMATIONTYPE_VECTOR2, new Vector2(1, 2), new Vector2(3, 4)],
+            ["Vector3", Animation.ANIMATIONTYPE_VECTOR3, new Vector3(1, 2, 3), new Vector3(4, 5, 6)],
+        ])("keeps the interpolation of a %s key that only has an outTangent", (_name, dataType, value, outTangent) => {
+            const animation = new Animation("anim", "property", 30, dataType);
+            animation.setKeys([{ frame: 0, value, outTangent, interpolation: AnimationKeyInterpolation.STEP }]);
+
+            const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
+            const key = parsed.getKeys()[0];
+
+            expect(key.inTangent).toBeUndefined();
+            expect(key.outTangent).toEqual(outTangent);
+            expect(key.interpolation).toBe(AnimationKeyInterpolation.STEP);
         });
 
         it("keeps the keys of a Size animation", () => {
