@@ -1,6 +1,6 @@
 {
     "name": "@babylonjs/core",
-    "version": "9.39.0",
+    "version": "9.40.0",
     "main": "index.js",
     "module": "index.js",
     "types": "index.d.ts",

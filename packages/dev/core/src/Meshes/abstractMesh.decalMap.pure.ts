@@ -15,12 +15,23 @@ export function RegisterAbstractMeshDecalMap(): void {
     }
     _Registered = true;
 
-    Object.defineProperty(AbstractMesh.prototype, "decalMap", {
+    Object.defineProperty(AbstractMesh.prototype, "_decalMap", {
         get: function (this: AbstractMesh) {
-            return this._decalMap;
+            return this._internalAbstractMeshDataInfo._decalMap;
         },
         set: function (this: AbstractMesh, decalMap: Nullable<MeshUVSpaceRenderer>) {
-            this._decalMap = decalMap;
+            this._internalAbstractMeshDataInfo._decalMap = decalMap;
+        },
+        enumerable: false,
+        configurable: true,
+    });
+
+    Object.defineProperty(AbstractMesh.prototype, "decalMap", {
+        get: function (this: AbstractMesh) {
+            return this._internalAbstractMeshDataInfo._decalMap;
+        },
+        set: function (this: AbstractMesh, decalMap: Nullable<MeshUVSpaceRenderer>) {
+            this._internalAbstractMeshDataInfo._decalMap = decalMap;
         },
         enumerable: true,
         configurable: true,

@@ -9,6 +9,7 @@ import { type WebGPUHardwareTexture } from "./webgpuHardwareTexture";
 import { type InternalTexture } from "../../Materials/Textures/internalTexture";
 import { type ExternalTexture } from "../../Materials/Textures/externalTexture";
 import { type WebGPUDrawContext } from "./webgpuDrawContext";
+import { type DataBuffer } from "../../Buffers/dataBuffer";
 
 /**
  * Sampler hash codes are 19 bits long, so using a start value of 2^20 for buffer ids will ensure we can't have any collision with the sampler hash codes
@@ -44,6 +45,12 @@ export class WebGPUCacheBindGroups {
     // multiview alternate the view buffer, so each layout keeps its two most recently used one-buffer groups.
     private static _RecentBufferGroups = new WeakMap<GPUBindGroupLayout, (GPUBufferBinding & { group: GPUBindGroup })[]>();
 
+    // Cache keys of the buffers and textures released since the last purge of the cache
+    private static _ReleasedIds = new Set<number>();
+    // Number of bind group sets in the cache, and that number right after the last purge
+    private static _NumCachedSets = 0;
+    private static _NumCachedSetsAfterPurge = 0;
+
     private static _NumBindGroupsCreatedCurrentFrame = 0;
     private static _NumBindGroupsLookupCurrentFrame = 0;
     private static _NumBindGroupsNoLookupCurrentFrame = 0;
@@ -66,6 +73,9 @@ export class WebGPUCacheBindGroups {
     public static ResetCache() {
         WebGPUCacheBindGroups._Cache = new WebGPUBindGroupCacheNode();
         WebGPUCacheBindGroups._RecentBufferGroups = new WeakMap();
+        WebGPUCacheBindGroups._ReleasedIds.clear();
+        WebGPUCacheBindGroups._NumCachedSets = 0;
+        WebGPUCacheBindGroups._NumCachedSetsAfterPurge = 0;
         WebGPUCacheBindGroups.NumBindGroupsCreatedTotal = 0;
         WebGPUCacheBindGroups.NumBindGroupsCreatedLastFrame = 0;
         WebGPUCacheBindGroups.NumBindGroupsLookupLastFrame = 0;
@@ -73,6 +83,45 @@ export class WebGPUCacheBindGroups {
         WebGPUCacheBindGroups._NumBindGroupsCreatedCurrentFrame = 0;
         WebGPUCacheBindGroups._NumBindGroupsLookupCurrentFrame = 0;
         WebGPUCacheBindGroups._NumBindGroupsNoLookupCurrentFrame = 0;
+    }
+
+    /**
+     * Forgets the bind groups that use a buffer, as its id will never be bound again
+     * @param buffer the buffer being released
+     */
+    public static ReleaseBuffer(buffer: DataBuffer): void {
+        WebGPUCacheBindGroups._Release(buffer.uniqueId + BufferIdStart);
+    }
+
+    /**
+     * Forgets the bind groups that use a texture id, as it will never be bound again
+     * @param textureUniqueId the uniqueId of the texture being released or given a new id
+     */
+    public static ReleaseTexture(textureUniqueId: number): void {
+        WebGPUCacheBindGroups._Release(textureUniqueId + TextureIdStart);
+    }
+
+    private static _Release(id: number): void {
+        const releasedIds = WebGPUCacheBindGroups._ReleasedIds;
+        releasedIds.add(id);
+        // A purge walks the whole cache, so it waits until the releases and the sets created since the last purge are as many as the sets that purge kept
+        if (releasedIds.size + WebGPUCacheBindGroups._NumCachedSets >= 2 * WebGPUCacheBindGroups._NumCachedSetsAfterPurge) {
+            WebGPUCacheBindGroups._NumCachedSets = WebGPUCacheBindGroups._NumCachedSetsAfterPurge = WebGPUCacheBindGroups._Purge(WebGPUCacheBindGroups._Cache);
+            releasedIds.clear();
+        }
+    }
+
+    // Removes the branches keyed by a released id and returns the number of bind group sets left under the node
+    private static _Purge(node: WebGPUBindGroupCacheNode): number {
+        let numSets = node.bindGroups ? 1 : 0;
+        for (const key in node.values) {
+            if (WebGPUCacheBindGroups._ReleasedIds.has(+key)) {
+                delete node.values[key];
+            } else {
+                numSets += WebGPUCacheBindGroups._Purge(node.values[key]);
+            }
+        }
+        return numSets;
     }
 
     constructor(device: GPUDevice, cacheSampler: WebGPUCacheSampler, engine: WebGPUEngine) {
@@ -157,6 +206,7 @@ export class WebGPUCacheBindGroups {
 
         if (!cacheIsDisabled) {
             node.bindGroups = bindGroups;
+            WebGPUCacheBindGroups._NumCachedSets++;
         }
 
         WebGPUCacheBindGroups.NumBindGroupsCreatedTotal++;

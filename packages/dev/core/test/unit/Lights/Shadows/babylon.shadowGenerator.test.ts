@@ -114,6 +114,46 @@ describe("ShadowGenerator", () => {
             expect(parsedOptIn.useLightFacingNormalBias).toBe(true);
         });
 
+        it("keeps the soft transparent shadow options when serializing and parsing", () => {
+            const scene = new Scene(subject);
+            const light = new DirectionalLight("Directional", new Vector3(0, -1, 0), scene);
+            const generator = new ShadowGenerator(32, light);
+            generator.transparencyShadow = true;
+
+            const legacy = generator.serialize();
+            expect(legacy).not.toHaveProperty("enableSoftTransparentShadow");
+            expect(legacy).not.toHaveProperty("useOpacityTextureForTransparentShadow");
+
+            generator.enableSoftTransparentShadow = true;
+            const soft = generator.serialize();
+            expect(soft.enableSoftTransparentShadow).toBe(true);
+            expect(soft).not.toHaveProperty("useOpacityTextureForTransparentShadow");
+
+            generator.enableSoftTransparentShadow = false;
+            generator.useOpacityTextureForTransparentShadow = true;
+            const opacityTexture = generator.serialize();
+            expect(opacityTexture).not.toHaveProperty("enableSoftTransparentShadow");
+            expect(opacityTexture.useOpacityTextureForTransparentShadow).toBe(true);
+            generator.dispose();
+
+            const parsedLegacy = ShadowGenerator.Parse(legacy, scene);
+            expect(parsedLegacy.transparencyShadow).toBe(true);
+            expect(parsedLegacy.enableSoftTransparentShadow).toBe(false);
+            expect(parsedLegacy.useOpacityTextureForTransparentShadow).toBe(false);
+            parsedLegacy.dispose();
+
+            const parsedSoft = ShadowGenerator.Parse(soft, scene);
+            expect(parsedSoft.transparencyShadow).toBe(true);
+            expect(parsedSoft.enableSoftTransparentShadow).toBe(true);
+            expect(parsedSoft.useOpacityTextureForTransparentShadow).toBe(false);
+            parsedSoft.dispose();
+
+            const parsedOpacityTexture = ShadowGenerator.Parse(opacityTexture, scene);
+            expect(parsedOpacityTexture.transparencyShadow).toBe(true);
+            expect(parsedOpacityTexture.enableSoftTransparentShadow).toBe(false);
+            expect(parsedOpacityTexture.useOpacityTextureForTransparentShadow).toBe(true);
+        });
+
         it("should throw a descriptive error when cascaded shadow maps are not supported", () => {
             const scene = new Scene(subject);
             const light = new DirectionalLight("Directional", new Vector3(0, -1, 0), scene);

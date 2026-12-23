@@ -52,3 +52,5 @@ uniform float multiScatteringLutSampleCount;
 uniform float multiScatteringAzimuthSampleCount;
 uniform float multiScatteringInclinationSampleCount;
 uniform float diffuseSkyIrradianceLutSampleCount;
+uniform mat4 inverseViewProjectionWithoutTranslationR;
+uniform mat4 viewProjectionWithoutTranslation;

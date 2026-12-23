@@ -63,7 +63,11 @@ export class ResolverService implements IResolverService, IDisposable {
                     file: document.entry,
                 });
             }
-            return CreateClassicSnapshot(document, compiled.modules[document.entry]);
+            const snapshot = CreateClassicSnapshot(document, compiled.modules[document.entry]);
+            if (imports.some(({ d }) => d >= 0)) {
+                snapshot.hasUnverifiedImports = true;
+            }
+            return snapshot;
         }
 
         try {

@@ -499,8 +499,14 @@ export abstract class EffectLayer {
         this._mainTexture.renderList = null;
         this._mainTexture.ignoreCameraViewport = true;
 
-        this._mainTexture.onClearObservable.add((engine: AbstractEngine) => {
+        const clearObserver = this._mainTexture.onClearObservable.add((engine: AbstractEngine) => {
             engine.clear(this.neutralColor, true, true, true);
+            const isSoleClear =
+                this._mainTexture.onClearObservable.observers.length === 1 &&
+                this._mainTexture.onClearObservable.observers[0] === clearObserver &&
+                !this._mainTexture.postProcesses?.length &&
+                !this._mainTexture.useCameraPostProcesses;
+            this._thinEffectLayer._recordOwnClear(this.neutralColor, isSoleClear);
         });
     }
 
@@ -572,6 +578,41 @@ export abstract class EffectLayer {
      */
     public hasMesh(mesh: AbstractMesh): boolean {
         return this._internalThinEffectLayer ? this._thinEffectLayer._internalHasMesh(mesh) : this._thinEffectLayer.hasMesh(mesh);
+    }
+
+    /**
+     * Returns whether this effect layer can capture and compose into a multiview render target.
+     * @internal
+     */
+    public _supportsMultiview(): boolean {
+        return false;
+    }
+
+    /**
+     * Returns whether cached effect-layer textures must be recaptured because the rendering camera or mono/multiview mode changed.
+     * @internal
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _needsCaptureForCamera(camera: Camera, isMultiview: boolean): boolean {
+        return false;
+    }
+
+    /**
+     * Notifies the layer right before a mono main-texture capture runs.
+     * @internal
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _beforeMonoCapture(camera: Camera): void {
+        // Nothing to do by default.
+    }
+
+    /**
+     * Renders both stereo views into per-eye effect textures for layers that support multiview.
+     * @internal
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _renderMultiviewMainTexture(camera: Camera): void {
+        // Nothing to do by default.
     }
 
     /**

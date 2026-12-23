@@ -6,6 +6,7 @@ import { ShaderCodeTestNode } from "./shaderCodeTestNode";
 import { ShaderDefineIsDefinedOperator } from "./Expressions/Operators/shaderDefineIsDefinedOperator";
 import { ShaderDefineOrOperator } from "./Expressions/Operators/shaderDefineOrOperator";
 import { ShaderDefineAndOperator } from "./Expressions/Operators/shaderDefineAndOperator";
+import { ShaderDefineNotOperator } from "./Expressions/Operators/shaderDefineNotOperator";
 import { ShaderDefineExpression } from "./Expressions/shaderDefineExpression";
 import { ShaderDefineArithmeticOperator } from "./Expressions/Operators/shaderDefineArithmeticOperator";
 import { type _IProcessingOptions } from "./shaderProcessingOptions";
@@ -26,8 +27,10 @@ const RegexShaderDecl = /__decl__/;
 const RegexLightX = /light\{X\}.(\w*)/g;
 const RegexX = /\{X\}/g;
 interface IShaderIncludeMatch {
-    /** The complete include directive */
-    directive: string;
+    /** The position of the directive in the shader code */
+    start: number;
+    /** The position after the directive */
+    end: number;
     /** The include name */
     name: string;
     /** The comma separated replacements inside parentheses, if any */
@@ -37,6 +40,34 @@ interface IShaderIncludeMatch {
 }
 
 const ReusableMatches: IShaderIncludeMatch[] = [];
+
+/**
+ * Finds where the name of an include directive opens, if "#include" at a position starts one.
+ * @param sourceCode The shader code
+ * @param directiveStart The position of "#include" in the shader code
+ * @returns the position of the angle bracket that opens the name, or -1 if "#include" does not start a directive there
+ */
+function FindIncludeNameStart(sourceCode: string, directiveStart: number): number {
+    let position = directiveStart + 8;
+    if (sourceCode[position] === " " || sourceCode[position] === "\t") {
+        position++;
+    }
+    return sourceCode[position] === "<" ? position : -1;
+}
+
+/**
+ * Checks whether some shader code has an include directive, as FindShaderIncludes starts them.
+ * @param sourceCode The shader code
+ * @returns true if the code has an include directive
+ */
+function HasShaderInclude(sourceCode: string): boolean {
+    for (let directiveStart = sourceCode.indexOf("#include"); directiveStart !== -1; directiveStart = sourceCode.indexOf("#include", directiveStart + 1)) {
+        if (FindIncludeNameStart(sourceCode, directiveStart) !== -1) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /**
  * Finds the "#include<name>(replacements)[indices]" directives of a shader. The replacements extend to the last ")"
@@ -59,11 +90,8 @@ function FindShaderIncludes(sourceCode: string, matches: IShaderIncludeMatch[]):
         }
         searchFrom = directiveStart + 1;
 
-        let position = directiveStart + 8;
-        if (sourceCode[position] === " " || sourceCode[position] === "\t") {
-            position++;
-        }
-        if (sourceCode[position] !== "<") {
+        let position = FindIncludeNameStart(sourceCode, directiveStart);
+        if (position === -1) {
             continue;
         }
         const nameStart = position + 1;
@@ -86,7 +114,7 @@ function FindShaderIncludes(sourceCode: string, matches: IShaderIncludeMatch[]):
             continue;
         }
 
-        const match: IShaderIncludeMatch = { directive: "", name: sourceCode.substring(nameStart, nextClosingAngle) };
+        const match: IShaderIncludeMatch = { start: directiveStart, end: 0, name: sourceCode.substring(nameStart, nextClosingAngle) };
         position = nextClosingAngle + 1;
 
         if (sourceCode[position] === "(" && lastParenthesisInLine > position) {
@@ -105,7 +133,7 @@ function FindShaderIncludes(sourceCode: string, matches: IShaderIncludeMatch[]):
             }
         }
 
-        match.directive = sourceCode.substring(directiveStart, position);
+        match.end = position;
         matches.push(match);
         searchFrom = position;
     }
@@ -223,7 +251,22 @@ function BuildSubExpression(expression: string): ShaderDefineExpression {
     const stack: (string | ShaderDefineExpression)[] = [];
 
     for (const c of postfix) {
-        if (c !== "||" && c !== "&&") {
+        if ((c === "!" || c === "!!") && stack.length >= 1) {
+            // a group negated with "!(...)", or twice with "!!(...)"
+            let v = stack[stack.length - 1];
+
+            if (typeof v === "string") {
+                v = v.replace(RegexSeRevert, "defined($1)");
+            }
+
+            const operator = new ShaderDefineNotOperator();
+            operator.double = c === "!!";
+            operator.operand = typeof v === "string" ? ExtractOperation(v) : v;
+            // a literal alone keeps the reading it had as a condition: #if !(1), as #if !1, tests a define that never exists. Under another
+            // negation it is negated by its value
+            operator.literalAlone = operator.operand instanceof ShaderDefineIsDefinedOperator && !RegexMacroName.test(operator.operand.define);
+            stack[stack.length - 1] = operator;
+        } else if (c !== "||" && c !== "&&") {
             stack.push(c);
         } else if (stack.length >= 2) {
             let v1 = stack[stack.length - 1],
@@ -301,9 +344,10 @@ function MoveCursor(cursor: ShaderCodeCursor, rootNode: ShaderCodeNode, preProce
     while (cursor.canRead) {
         cursor.lineIndex++;
         const line = cursor.currentLine;
+        const code = cursor.currentCode;
 
-        if (line.indexOf("#") >= 0) {
-            const matches = MoveCursorRegex.exec(line);
+        if (code.indexOf("#") >= 0) {
+            const matches = MoveCursorRegex.exec(code);
 
             if (matches && matches.length) {
                 const keyword = matches[0];
@@ -348,11 +392,15 @@ function MoveCursor(cursor: ShaderCodeCursor, rootNode: ShaderCodeNode, preProce
 
         const newNode = new ShaderCodeNode();
         newNode.line = line;
+        if (code !== line) {
+            newNode.code = code;
+        }
+        newNode.goesOn = cursor.currentLineGoesOn;
         rootNode.children.push(newNode);
 
         // Detect additional defines
-        if (line[0] === "#" && line[1] === "d") {
-            const split = line.replace(";", "").split(" ");
+        if (code[0] === "#" && code[1] === "d") {
+            const split = code.replace(";", "").split(" ");
             newNode.additionalDefineKey = split[1];
 
             if (split.length === 3) {
@@ -373,6 +421,7 @@ function EvaluatePreProcessors(
     const cursor = new ShaderCodeCursor();
 
     cursor.lineIndex = -1;
+    cursor.nestedBlockComments = options.processor?.shaderLanguage === ShaderLanguage.WGSL;
     cursor.lines = sourceCode.split("\n");
 
     // Decompose (We keep it in 2 steps so it is easier to maintain and perf hit is insignificant)
@@ -384,14 +433,25 @@ function EvaluatePreProcessors(
     return rootNode.process(preprocessors, options, preProcessorsFromCode);
 }
 
+/**
+ * Reads the name and the value of the macro that a line of the defines gives Babylon's own preprocessor, which reads every line
+ * of the defines as a define, whatever it holds.
+ * @param define The line of the defines
+ * @returns the name of the macro and its value
+ * @internal
+ */
+export function _ReadDefine(define: string): [string, string] {
+    const split = define.replace("#define", "").replace(";", "").trim().split(" ");
+    return [split[0], split.length > 1 ? split[1] : ""];
+}
+
 function PreparePreProcessors(options: _IProcessingOptions, engine?: AbstractEngine): { [key: string]: string } {
     const defines = options.defines;
     const preprocessors: { [key: string]: string } = {};
 
     for (const define of defines) {
-        const keyValue = define.replace("#define", "").replace(";", "").trim();
-        const split = keyValue.split(" ");
-        preprocessors[split[0]] = split.length > 1 ? split[1] : "";
+        const [name, value] = _ReadDefine(define);
+        preprocessors[name] = value;
     }
 
     if (options.processor?.shaderLanguage === ShaderLanguage.GLSL) {
@@ -507,12 +567,31 @@ function ApplyPreProcessing(sourceCode: string, options: _IProcessingOptions, en
 export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions, callback: (data: any) => void): void {
     ReusableMatches.length = 0;
     FindShaderIncludes(sourceCode, ReusableMatches);
+    ExpandIncludes(sourceCode, ReusableMatches, [], 0, false, options, callback);
+}
 
-    let parts = [sourceCode];
-
-    let keepProcessing = false;
-
-    for (const match of ReusableMatches) {
+/**
+ * Expands the include directives of a pass over some shader code, then the includes they bring in, in later passes.
+ * @param sourceCode defines the shader code of the pass
+ * @param matches defines the include directives of the pass that are left to expand
+ * @param parts defines the code the pass expanded so far
+ * @param processedUpTo defines the position in the shader code that the code expanded so far ends at
+ * @param keepProcessing defines whether the includes expanded so far bring in includes
+ * @param options defines the processing options
+ * @param callback defines the function called with the code once every include is expanded
+ */
+function ExpandIncludes(
+    sourceCode: string,
+    matches: IShaderIncludeMatch[],
+    parts: string[],
+    processedUpTo: number,
+    keepProcessing: boolean,
+    options: _IProcessingOptions,
+    callback: (data: any) => void
+): void {
+    const stage = options.isFragment ? "fragment" : "vertex";
+    for (let matchIndex = 0; matchIndex < matches.length; matchIndex++) {
+        const match = matches[matchIndex];
         let includeFile = match.name;
 
         // Uniform declaration
@@ -524,11 +603,12 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
             includeFile = includeFile + "Declaration";
         }
 
-        if (options.includesShadersStore[includeFile]) {
+        // The includes recorded for this stage take precedence over the store.
+        let includeContent = options.recordedIncludes?.[stage][includeFile] ?? options.includesShadersStore[includeFile];
+        if (includeContent) {
             // Substitution
-            let includeContent = options.includesShadersStore[includeFile];
             if (options.includesUsed) {
-                options.includesUsed[includeFile] = includeContent;
+                options.includesUsed[stage][includeFile] = includeContent;
             }
             if (match.replacements !== undefined) {
                 const splits = match.replacements.split(",");
@@ -552,14 +632,15 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
                     includeContent = "";
 
                     if (isNaN(maxIndex)) {
-                        const parameterName = indexSplits[1];
-                        const stage = options.isFragment ? "fragment" : "vertex";
-                        // A value recorded for this stage takes precedence, and any other is read from the index parameters themselves.
+                        const parameter = indexSplits[1];
+                        // The first recorded expansion of this include and parameter that is left is this one: a stage prepared again
+                        // from the includes it recorded expands them in the order it first did, and one prepared from other includes
+                        // still matches the expansions of each include and parameter in order. Its count takes precedence; any other is
+                        // read from the index parameters themselves.
                         const recorded = options.recordedIndexParameters?.[stage];
-                        maxIndex = recorded && Object.prototype.hasOwnProperty.call(recorded, parameterName) ? recorded[parameterName] : options.indexParameters[parameterName];
-                        if (options.indexParametersUsed) {
-                            options.indexParametersUsed[stage][parameterName] = maxIndex;
-                        }
+                        const recordedIndex = recorded?.findIndex((expansion) => expansion.include === includeFile && expansion.parameter === parameter) ?? -1;
+                        maxIndex = recorded && recordedIndex !== -1 ? recorded.splice(recordedIndex, 1)[0].count : options.indexParameters[parameter];
+                        options.indexParametersUsed?.[stage].push({ include: includeFile, parameter, count: maxIndex });
                     }
 
                     for (let i = minIndex; i < maxIndex; i++) {
@@ -582,33 +663,28 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
                 }
             }
 
-            // Replace
-            // Split all parts on the directive and intersperse the parts with the include content
-            const newParts = [];
-            for (const part of parts) {
-                const splitPart = part.split(match.directive);
-                for (let i = 0; i < splitPart.length - 1; i++) {
-                    newParts.push(splitPart[i]);
-                    newParts.push(includeContent);
-                }
-                newParts.push(splitPart[splitPart.length - 1]);
-            }
-            parts = newParts;
+            // Replace the directive with the include content
+            parts.push(sourceCode.substring(processedUpTo, match.start), includeContent);
+            processedUpTo = match.end;
 
-            keepProcessing = keepProcessing || includeContent.indexOf("#include<") >= 0 || includeContent.indexOf("#include <") >= 0;
+            keepProcessing = keepProcessing || HasShaderInclude(includeContent);
         } else if (options.failOnMissingInclude) {
             throw new Error(`Shader include "${includeFile}" is not available.`);
         } else {
             const includeShaderUrl = options.shadersRepository + "ShadersInclude/" + includeFile + ".fx";
+            // The pass goes on from this include once it is loaded, so that the includes expand in the same order whether or not one
+            // is loaded from a file. A copy of the directives left, as another processing reuses the matches meanwhile.
+            const pendingMatches = matches.slice(matchIndex);
 
             _FunctionContainer.loadFile(includeShaderUrl, (fileContent) => {
                 options.includesShadersStore[includeFile] = fileContent as string;
-                ProcessIncludes(parts.join(""), options, callback);
+                ExpandIncludes(sourceCode, pendingMatches, parts, processedUpTo, keepProcessing, options, callback);
             });
             return;
         }
     }
     ReusableMatches.length = 0;
+    parts.push(sourceCode.substring(processedUpTo));
 
     const returnValue = parts.join("");
 

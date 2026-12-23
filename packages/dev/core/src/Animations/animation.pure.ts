@@ -82,6 +82,8 @@ export interface IMakeAnimationAdditiveOptions {
 export interface _IAnimationState {
     key: number;
     repeatCount: number;
+    /** Use the state-local key cursor without reading or updating playback cursors. */
+    useIndependentKeyLookup?: boolean;
     workValue?: any;
     loopMode?: number;
     offsetValue?: any;
@@ -599,7 +601,7 @@ export class Animation {
         const keys = this._keys;
         let key: number;
 
-        if (!this._coreAnimation) {
+        if (state.useIndependentKeyLookup || !this._coreAnimation) {
             const keysLength = keys.length;
 
             key = state.key;
@@ -620,7 +622,9 @@ export class Animation {
                 return searchClosestKeyOnly ? undefined : this._getKeyValue(keys[keysLength - 1].value);
             }
 
-            this._key = key;
+            if (!state.useIndependentKeyLookup) {
+                this._key = key;
+            }
         } else {
             key = this._coreAnimation._key;
         }
@@ -813,7 +817,7 @@ export class Animation {
     }
 
     /**
-     * Makes a copy of the animation
+     * Makes a copy of the animation, with the same easing function
      * @param cloneKeys Whether to clone the keys or not (default is false, so the keys are not cloned). Note that the key array itself is always cloned (that is, a new array is created),
      *  but the individual keys inside the array are only cloned if this parameter is true.
      * @returns Cloned animation
@@ -823,6 +827,7 @@ export class Animation {
 
         clone.enableBlending = this.enableBlending;
         clone.blendingSpeed = this.blendingSpeed;
+        clone._easingFunction = this._easingFunction;
 
         if (this._keys) {
             clone.setKeys(this._keys, false, cloneKeys);
@@ -881,7 +886,7 @@ export class Animation {
         EvaluateAnimationState.key = 0;
         const value = this._interpolate(frame, EvaluateAnimationState, true);
 
-        if (!value) {
+        if (value === undefined) {
             // A key corresponding to this frame already exists
             return this._keys[EvaluateAnimationState.key].frame === frame ? EvaluateAnimationState.key : EvaluateAnimationState.key + 1;
         }

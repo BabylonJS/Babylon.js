@@ -11,10 +11,11 @@
 
         #if defined(PBR) && defined(CLUSTLIGHT{X})
         {
-            let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
+            let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData.xy, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
             info = computeClusteredLighting{X}(
                 lightDataTexture{X},
                 light{X}.vLightData,
+                light{X}.vSliceData.zw,
                 vec2u(light{X}.vSliceRanges[sliceIndex].xy),
                 viewDirectionW,
                 normalW,
@@ -259,8 +260,8 @@
                 #endif
             #elif defined(CLUSTLIGHT{X})
             {
-                let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
-                info = computeClusteredLighting{X}(lightDataTexture{X}, viewDirectionW, normalW, light{X}.vLightData, vec2u(light{X}.vSliceRanges[sliceIndex].xy), glossiness);
+                let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData.xy, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
+                info = computeClusteredLighting{X}(lightDataTexture{X}, viewDirectionW, normalW, light{X}.vLightData, light{X}.vSliceData.zw, vec2u(light{X}.vSliceRanges[sliceIndex].xy), glossiness);
             }
             #endif
         #endif

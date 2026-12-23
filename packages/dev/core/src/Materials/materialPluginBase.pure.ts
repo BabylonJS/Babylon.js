@@ -58,6 +58,9 @@ export class MaterialPluginBase {
      */
     public _bindsMaterialValuesOnly = false;
 
+    /** @internal Whether the plugin is currently enabled, even if it stays registered for define updates. */
+    public _samplersEnabled = false;
+
     /**
      * Specifies if the material plugin should be serialized, `true` to skip serialization
      */
@@ -82,6 +85,10 @@ export class MaterialPluginBase {
     }
 
     protected _enable(enable: boolean) {
+        if (this._samplersEnabled !== enable) {
+            this._samplersEnabled = enable;
+            this._material.markAsDirty(Constants.MATERIAL_LightDirtyFlag);
+        }
         if (enable) {
             this._pluginManager._activatePlugin(this);
         }
@@ -274,6 +281,15 @@ export class MaterialPluginBase {
      * @param _samplers list that the sampler names should be added to.
      */
     public getSamplers(_samplers: string[]): void {}
+
+    /**
+     * @internal
+     * @param _defines the prepared material defines
+     * @returns the enabled fragment sampler count, or undefined to reserve all declared plugin samplers
+     */
+    public _getFragmentSamplerCountForLightBudget(_defines: MaterialDefines): number | undefined {
+        return undefined;
+    }
 
     /**
      * Gets the attributes used by the plugin.

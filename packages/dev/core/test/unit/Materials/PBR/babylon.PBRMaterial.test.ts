@@ -9,6 +9,8 @@ import { MaterialFlags } from "core/Materials/materialFlags";
 import { Material } from "core/Materials/material";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
+import { SpotLight } from "core/Lights/spotLight";
+import { Vector3 } from "core/Maths/math.vector";
 import { PrePassRenderer } from "core/Rendering";
 import "core/Rendering/prePassRendererSceneComponent";
 import "core/Rendering/subSurfaceSceneComponent";
@@ -27,6 +29,64 @@ describe("PBRMaterial", () => {
             lockstepMaxSteps: 1,
         });
         scene = new Scene(subject);
+    });
+
+    describe("first effect sampler budget", () => {
+        afterEach(() => {
+            vi.restoreAllMocks();
+            scene.dispose();
+            subject.dispose();
+        });
+
+        it("counts assigned metallic and reflectivity maps as one enabled sampler", () => {
+            subject.getCaps().maxTexturesImageUnits = 3;
+            const material = new PBRMaterial("sampler-budget", scene);
+            material.metallicTexture = new Texture(null, scene);
+            material.reflectivityTexture = new Texture(null, scene);
+            vi.spyOn(material.metallicTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            vi.spyOn(material.reflectivityTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            const light = new SpotLight("spot", Vector3.Zero(), new Vector3(0, -1, 0), Math.PI / 4, 2, scene);
+            light.iesProfileTexture = new Texture(null, scene);
+            vi.spyOn(light.iesProfileTexture, "isReady").mockReturnValue(true);
+            const mesh = CreatePlane("plane", {}, scene);
+            mesh.material = material;
+            const subMesh = mesh.subMeshes[0];
+
+            material.isReadyForSubMesh(mesh, subMesh);
+
+            const defines = subMesh.materialDefines as PBRMaterialDefines;
+            expect(defines.REFLECTIVITY).toBe(true);
+            expect(defines.ENVIRONMENTBRDF).toBe(true);
+            expect(defines.LIGHTCOUNT).toBe(1);
+        });
+
+        it.each([false, true])("budgets IES light textures on the first effect (with environment: %s)", (withEnvironment) => {
+            subject.getCaps().maxTexturesImageUnits = 1;
+            subject.getCaps().textureLOD = true;
+            if (withEnvironment) {
+                const environmentTexture = new RenderTargetTexture("environment", 16, scene);
+                vi.spyOn(environmentTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+                scene.environmentTexture = environmentTexture;
+            }
+
+            const light = new SpotLight("spot", Vector3.Zero(), new Vector3(0, -1, 0), Math.PI / 4, 2, scene);
+            const iesTexture = new Texture(null, scene);
+            vi.spyOn(iesTexture, "isReady").mockReturnValue(true);
+            vi.spyOn(iesTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            light.iesProfileTexture = iesTexture;
+
+            const material = new PBRMaterial("sampler-budget", scene);
+            material.environmentBRDFTexture = null;
+            const mesh = CreatePlane("plane", {}, scene);
+            mesh.material = material;
+
+            material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+
+            const defines = mesh.subMeshes[0].materialDefines as PBRMaterialDefines;
+            expect(mesh.subMeshes[0].effect).not.toBeNull();
+            expect(defines.REFLECTION).toBe(withEnvironment);
+            expect(defines.LIGHTCOUNT).toBe(withEnvironment ? 0 : 1);
+        });
     });
 
     describe("bent normal texture", () => {

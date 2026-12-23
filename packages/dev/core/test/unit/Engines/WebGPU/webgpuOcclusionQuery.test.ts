@@ -81,6 +81,8 @@ describe("WebGPUOcclusionQuery", () => {
         expect(oldReadback.destroy).toHaveBeenCalledOnce();
         expect(deferred).toEqual([oldQueryBuffer]);
         expect(query.getQueryResult(0)).toBe(1);
+        expect(query.isQueryResultAvailable(1)).toBe(false);
+        expect(query.getQueryResult(1)).toBe(-1);
 
         // The buffers of the new set are untouched.
         expect(buffers).toHaveLength(4);

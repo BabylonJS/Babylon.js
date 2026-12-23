@@ -326,16 +326,9 @@ export class PBRCustomMaterial extends PBRMaterial {
         PBRCustomMaterial.ShaderIndexer++;
         this._createdShaderName = "custompbr_" + PBRCustomMaterial.ShaderIndexer;
 
-        this.onEffectCreatedObservable.add(({ effect, subMesh }) => {
-            const previousEffect = subMesh?.effect;
+        this.onEffectCreatedObservable.add(({ effect }) => {
             if (this._isCreatedShaderEffect(effect)) {
                 this._customEffects.add(effect);
-            }
-            if ((!this.allowShaderHotSwapping || effect.isReady()) && previousEffect && previousEffect !== effect && this._isCreatedShaderEffect(previousEffect)) {
-                previousEffect.dispose();
-                if (previousEffect.isDisposed) {
-                    this._customEffects.delete(previousEffect);
-                }
             }
         });
     }
