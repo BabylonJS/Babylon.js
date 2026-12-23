@@ -52,6 +52,7 @@ export class FxaaPostProcess extends PostProcess {
             effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinFXAAPostProcess(name, engine, localOptions) : undefined,
             ...localOptions,
         });
+        this._ownsEffectWrapper = typeof options === "number" || !options.effectWrapper;
 
         this.onApplyObservable.add((_effect: Effect) => {
             this._effectWrapper.texelSize = this.texelSize;

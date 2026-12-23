@@ -3,6 +3,90 @@ import { Clamp, WithinEpsilon } from "./math.scalar.functions";
 import { Vector2, Vector3, Quaternion, Matrix, type Vector4 } from "./math.vector.pure";
 import { Epsilon } from "./math.constants";
 
+// Reads the bits of a double through a big-endian DataView so the result does not depend on platform byte order
+const DoubleView = new DataView(new ArrayBuffer(8));
+
+// Adds the finite double x, scaled by 2^-minExponent, into little-endian base-2^16 limbs. Every double is
+// mantissa * 2^exponent with an integer mantissa below 2^53, so the scaled value is an exact integer.
+function AddDoubleToLimbs(limbs: number[], x: number, minExponent: number): void {
+    DoubleView.setFloat64(0, x);
+    const hi = DoubleView.getUint32(0);
+    const lo = DoubleView.getUint32(4);
+    const biasedExponent = (hi >>> 20) & 0x7ff;
+    const sign = hi >>> 31 ? -1 : 1;
+    // Four 16-bit chunks of the mantissa, with the implicit leading bit for normal numbers
+    const chunks = [lo & 0xffff, lo >>> 16, hi & 0xffff, ((hi >>> 16) & 0xf) + (biasedExponent ? 16 : 0)];
+    const shift = DoubleExponent(biasedExponent) - minExponent;
+    const offset = shift >> 4;
+    const scale = Math.pow(2, shift & 15);
+    for (let i = 0; i < 4; i++) {
+        // chunk * scale < 2^32, so splitting it into two limbs is exact
+        const value = chunks[i] * scale;
+        const high = Math.floor(value / 65536);
+        limbs[offset + i] += sign * (value - high * 65536);
+        limbs[offset + i + 1] += sign * high;
+    }
+}
+
+// Power of two of the last mantissa bit for a biased IEEE exponent (subnormals share the smallest one)
+function DoubleExponent(biasedExponent: number): number {
+    return (biasedExponent || 1) - 1075;
+}
+
+// Sign of (hy - ly) * (px - lx) - (hx - lx) * (py - ly) computed exactly from the original finite coordinates.
+// The coordinates are scaled to integers sharing one power of two and the determinant is evaluated on base-2^16
+// limbs. Limbs stay signed and below 2^17 in magnitude, so every limb product and column sum is an exact double.
+function ExactOrientationSign(px: number, py: number, lx: number, ly: number, hx: number, hy: number): number {
+    const coordinates = [px, py, lx, ly, hx, hy];
+    let minExponent = Infinity;
+    let maxExponent = -Infinity;
+    for (const c of coordinates) {
+        if (c !== 0) {
+            DoubleView.setFloat64(0, c);
+            const exponent = DoubleExponent((DoubleView.getUint32(0) >>> 20) & 0x7ff);
+            minExponent = Math.min(minExponent, exponent);
+            maxExponent = Math.max(maxExponent, exponent);
+        }
+    }
+    if (minExponent === Infinity) {
+        return 0;
+    }
+    const length = ((maxExponent - minExponent + 53) >> 4) + 2;
+    const limbs = coordinates.map((c) => {
+        const result = new Array<number>(length).fill(0);
+        if (c !== 0) {
+            AddDoubleToLimbs(result, c, minExponent);
+        }
+        return result;
+    });
+    const [ipx, ipy, ilx, ily, ihx, ihy] = limbs;
+    const subtract = (a: number[], b: number[]) => a.map((value, i) => value - b[i]);
+    const a = subtract(ihy, ily);
+    const b = subtract(ipx, ilx);
+    const c = subtract(ihx, ilx);
+    const d = subtract(ipy, ily);
+    const det = new Array<number>(2 * length).fill(0);
+    for (let i = 0; i < length; i++) {
+        for (let j = 0; j < length; j++) {
+            det[i + j] += a[i] * b[j] - c[i] * d[j];
+        }
+    }
+    // Carry from the lowest limb up: every limb ends in [0, 2^16) and the final carry decides the sign
+    let carry = 0;
+    let nonZero = false;
+    for (const limb of det) {
+        const value = limb + carry;
+        carry = Math.floor(value / 65536);
+        if (value !== carry * 65536) {
+            nonZero = true;
+        }
+    }
+    return carry < 0 ? -1 : carry > 0 || nonZero ? 1 : 0;
+}
+
+// Relative error bound of the floating-point orientation test below (Shewchuk's ccwerrboundA)
+const OrientationErrorBound = (3 + 16 * Number.EPSILON * 0.5) * Number.EPSILON * 0.5;
+
 /**
  * Defines potential orientation for back face culling
  */
@@ -27,23 +111,106 @@ export class BezierCurve {
      * @returns the interpolated value
      */
     public static Interpolate(t: number, x1: number, y1: number, x2: number, y2: number): number {
-        if (t === 0) {
+        if (t <= 0) {
             return 0;
         }
+        if (t >= 1) {
+            return 1;
+        }
+
         // Extract X (which is equal to time here)
         const f0 = 1 - 3 * x2 + 3 * x1;
         const f1 = 3 * x2 - 6 * x1;
         const f2 = 3 * x1;
 
+        // Find the curve parameter whose x is t. Newton's method converges in a few steps
+        // where the curve is steep, but its slope is 0 at an end point when x1 is 0 or x2 is 1
+        // (as in the common ease-in curve (0.42, 0, 1, 1)), and in the middle of (1, 0, 0, 1).
+        // Dividing by that slope gave NaN, so keep a bracket around the root and fall back to
+        // bisection when the slope collapses or a Newton step leaves the bracket.
+        //
+        // Newton stops on the step size, not the residual: near a flat X slope the residual can be
+        // below 1e-7 while the parameter (and Y output) is still wrong by >0.003.
+        let lo = 0;
+        let hi = 1;
         let refinedT = t;
-        for (let i = 0; i < 5; i++) {
-            const refinedT2 = refinedT * refinedT;
-            const refinedT3 = refinedT2 * refinedT;
+        let converged = false;
+        for (let i = 0; i < 8; i++) {
+            const x = ((f0 * refinedT + f1) * refinedT + f2) * refinedT - t;
+            if (x === 0) {
+                // The residual is computed zero. Near a stationary point (e.g. the midpoint of
+                // (1, 0, 0, 1) or a small-x2 perturbation of it) the polynomial rounds to t by
+                // cancellation even though the parameter is off. Only accept as an exact root
+                // when the slope is large enough that a true residual of 0 is not just cancellation.
+                const slope = (3.0 * f0 * refinedT + 2.0 * f1) * refinedT + f2;
+                if (Math.abs(slope) > 1e-3) {
+                    converged = true;
+                }
+                break;
+            }
+            if (x < 0) {
+                lo = refinedT;
+            } else {
+                hi = refinedT;
+            }
+            const slope = (3.0 * f0 * refinedT + 2.0 * f1) * refinedT + f2;
+            if (Math.abs(slope) < 1e-6) {
+                break;
+            }
+            const step = x / slope;
+            const next = refinedT - step;
+            if (next < lo || next > hi) {
+                break;
+            }
+            refinedT = next;
+            if (Math.abs(step) < 1e-7) {
+                converged = true;
+                break;
+            }
+        }
 
-            const x = f0 * refinedT3 + f1 * refinedT2 + f2 * refinedT;
-            const slope = 1.0 / (3.0 * f0 * refinedT2 + 2.0 * f1 * refinedT + f2);
-            refinedT -= (x - t) * slope;
-            refinedT = Math.min(1, Math.max(0, refinedT));
+        if (!converged) {
+            // x grows monotonically from 0 to 1 for x1 and x2 in [0, 1]; bisect until the
+            // parameter bracket is narrow enough.
+            for (let i = 0; i < 40; i++) {
+                if (hi - lo < 1e-7) {
+                    break;
+                }
+                const mid = (lo + hi) / 2;
+                const x = ((f0 * mid + f1) * mid + f2) * mid;
+                if (x === t) {
+                    // Horner residual is zero. Near the stationary center this can be cancellation
+                    // (e.g. x2 = 2**-53 shifts the root by ~2e-6 but x(0.5) still rounds to t).
+                    // Use the Bernstein form with compensated summation to get the sign of the
+                    // true residual before accepting equality or bracketing.
+                    const sm = 1 - mid;
+                    const a = 3 * sm * sm * mid * x1;
+                    const b = 3 * sm * mid * mid * x2;
+                    const c = mid * mid * mid;
+                    const p = a + b;
+                    const ep = b - (p - a);
+                    const q = p + c;
+                    const eq = c - (q - p) + ep;
+                    const r = q - t;
+                    const er = -t - (r - q) + eq;
+                    const cr = r + er;
+                    if (cr === 0) {
+                        lo = mid;
+                        hi = mid;
+                        break;
+                    }
+                    if (cr < 0) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                } else if (x < t) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            refinedT = (lo + hi) / 2;
         }
 
         // Resolve cubic bezier for the given x
@@ -185,26 +352,17 @@ export class Arc2 {
 
         this.startAngle = Angle.BetweenTwoPoints(this.centerPoint, this.startPoint);
 
-        const a1 = this.startAngle.degrees();
-        let a2 = Angle.BetweenTwoPoints(this.centerPoint, this.midPoint).degrees();
-        let a3 = Angle.BetweenTwoPoints(this.centerPoint, this.endPoint).degrees();
+        // Work in radians: converting both endpoint angles to degrees first can round two distinct angles to the same value
+        const a1 = this.startAngle.radians();
+        const a3 = Angle.BetweenTwoPoints(this.centerPoint, this.endPoint).radians();
 
-        // angles correction
-        if (a2 - a1 > +180.0) {
-            a2 -= 360.0;
-        }
-        if (a2 - a1 < -180.0) {
-            a2 += 360.0;
-        }
-        if (a3 - a2 > +180.0) {
-            a3 -= 360.0;
-        }
-        if (a3 - a2 < -180.0) {
-            a3 += 360.0;
-        }
-
-        this.orientation = a2 - a1 < 0 ? Orientation.CW : Orientation.CCW;
-        this.angle = Angle.FromDegrees(this.orientation === Orientation.CW ? a1 - a3 : a3 - a1);
+        // The arc goes from start to end through mid, so it turns the same way as the triangle start, mid, end.
+        // Its sweep can be anything up to a full turn, so it is not the shorter way around.
+        this.orientation = det < 0 ? Orientation.CW : Orientation.CCW;
+        const sweep = this.orientation === Orientation.CW ? a1 - a3 : a3 - a1;
+        // A second modulo rounds a very small positive sweep to zero (2 * PI + epsilon == 2 * PI in float64).
+        // Wrap only the negative case: the Angle constructor adds one full turn to a negative value.
+        this.angle = new Angle(sweep);
     }
 }
 
@@ -299,7 +457,7 @@ export class Path2 {
             return res;
         };
         const startPoint = this._points[this._points.length - 1];
-        for (let i = 0; i <= numberOfSegments; i++) {
+        for (let i = 1; i <= numberOfSegments; i++) {
             const step = i / numberOfSegments;
             const x = equation(step, startPoint.x, controlX, endX);
             const y = equation(step, startPoint.y, controlY, endY);
@@ -337,7 +495,7 @@ export class Path2 {
             return res;
         };
         const startPoint = this._points[this._points.length - 1];
-        for (let i = 0; i <= numberOfSegments; i++) {
+        for (let i = 1; i <= numberOfSegments; i++) {
             const step = i / numberOfSegments;
             const x = equation(step, startPoint.x, originTangentX, destinationTangentX, endX);
             const y = equation(step, startPoint.y, originTangentY, destinationTangentY, endY);
@@ -361,8 +519,8 @@ export class Path2 {
             let edgeDx = edgeHigh.x - edgeLow.x;
             let edgeDy = edgeHigh.y - edgeLow.y;
 
-            if (Math.abs(edgeDy) > Number.EPSILON) {
-                // Not parallel
+            if (edgeDy !== 0) {
+                // Not horizontal: orient so edgeDy > 0 and apply the half-open interval [low, high)
                 if (edgeDy < 0) {
                     edgeLow = this._points[q];
                     edgeDx = -edgeDx;
@@ -370,18 +528,42 @@ export class Path2 {
                     edgeDy = -edgeDy;
                 }
 
-                if (point.y < edgeLow.y || point.y > edgeHigh.y) {
+                // Half-open in y: include the low endpoint, exclude the high endpoint.
+                // A vertex on the ray is then counted exactly once: by the edge where it is the lower end.
+                // Exception: if the point is exactly on the upper vertex it is on the boundary.
+                if (point.y < edgeLow.y || point.y >= edgeHigh.y) {
+                    if (point.y === edgeHigh.y && point.x === edgeHigh.x) {
+                        return true;
+                    }
                     continue;
                 }
 
                 if (point.y === edgeLow.y && point.x === edgeLow.x) {
                     return true;
                 } else {
-                    const perpEdge = edgeDy * (point.x - edgeLow.x) - edgeDx * (point.y - edgeLow.y);
-                    if (perpEdge === 0) {
+                    let side: number;
+                    if (edgeDx === 0) {
+                        // Vertical edge: compare x directly, no products that could overflow or underflow
+                        side = point.x - edgeLow.x;
+                    } else {
+                        const lhs = edgeDy * (point.x - edgeLow.x);
+                        const rhs = edgeDx * (point.y - edgeLow.y);
+                        const det = lhs - rhs;
+                        const detSum = Math.abs(lhs) + Math.abs(rhs);
+                        if (Math.abs(det) > OrientationErrorBound * detSum && detSum > Math.pow(2, -960) && isFinite(detSum)) {
+                            // The rounding error of the differences and products cannot change the sign
+                            side = det;
+                        } else if (isFinite(point.x) && isFinite(point.y) && isFinite(edgeLow.x) && isFinite(edgeLow.y) && isFinite(edgeHigh.x) && isFinite(edgeHigh.y)) {
+                            // Close to the edge, or the products underflow or overflow: decide from the original coordinates exactly
+                            side = ExactOrientationSign(point.x, point.y, edgeLow.x, edgeLow.y, edgeHigh.x, edgeHigh.y);
+                        } else {
+                            side = det;
+                        }
+                    }
+                    if (side === 0) {
                         return true;
                     }
-                    if (perpEdge < 0) {
+                    if (side < 0) {
                         continue;
                     }
                     isInside = !isInside;
@@ -725,7 +907,8 @@ export class Path3D {
         }
 
         slicePoints.push(...curvePoints.slice(startIndex, endIndex));
-        if (end !== 1.0 || start === 1.0) {
+        // An end at an existing vertex is already included. Keep two points for a zero-length slice.
+        if ((end !== 1.0 || start === 1.0) && (slicePoints.length < 2 || !slicePoints[slicePoints.length - 1].equals(endPoint))) {
             slicePoints.push(endPoint);
         }
         return new Path3D(slicePoints, this.getNormalAt(start), this._raw, this._alignTangentsWithPath);
@@ -1140,13 +1323,30 @@ export class Curve3 {
             }
         } else {
             const dStep = 1 / steps;
-            let theta = 0;
-            let point: Vector3;
-            do {
-                point = center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta))));
-                arc.push(point);
-                theta += dStep;
-            } while (!point.equalsWithEpsilon(third, radius * dStep * 1.1));
+            // Angle from first to third around zAxis, in (0, 2 * PI]. An arc of almost a full turn ends next to
+            // where it starts, so the closeness test below only counts in the last half turn of the arc.
+            const thirdFromCenter = third.subtract(center);
+            let sweep = Math.atan2(Vector3.Dot(thirdFromCenter, yAxis), Vector3.Dot(thirdFromCenter, xAxis));
+            if (sweep <= 0) {
+                sweep += 2 * Math.PI;
+            }
+            const minEndTheta = sweep - Math.PI;
+            if (dStep < sweep) {
+                // Sample from the start (theta = 0) until a sample in the last half turn is close to third.
+                // A short arc whose start already passes the end test reduces to [first, third].
+                let theta = 0;
+                let pointTheta: number;
+                let point: Vector3;
+                do {
+                    pointTheta = theta;
+                    point = center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta))));
+                    arc.push(point);
+                    theta += dStep;
+                } while (pointTheta < minEndTheta || !point.equalsWithEpsilon(third, radius * dStep * 1.1));
+            } else {
+                // One step spans the whole arc (this includes steps = 0, where dStep is Infinity): keep only the start
+                arc.push(center.add(xAxis.scale(radius)));
+            }
             arc.push(third);
             if (closed) {
                 arc.push(first);

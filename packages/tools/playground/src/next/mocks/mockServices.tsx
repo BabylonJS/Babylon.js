@@ -44,6 +44,7 @@ const MockTemplates: Record<RuntimeProfile, string> = {
     camera.attachControl(canvas, true);
     new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, 0), scene);
     BABYLON.MeshBuilder.CreateSphere("sphere", { diameter: 2 }, scene);
+    BABYLON.MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, scene);
     return scene;
 };
 `,
@@ -81,7 +82,7 @@ function CreateMockDocument(runtime: RuntimeProfile): IPlaygroundDocument {
         // eslint-disable-next-line @typescript-eslint/naming-convention
         files: { "index.js": MockTemplates[runtime] },
         backend: "auto",
-        framework: { channel: "stable", version: "0.0.0-mock" },
+        framework: { channel: "stable", version: "9.38.0" },
         imports: {},
     };
 }
@@ -91,7 +92,8 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
     produces: [DocumentServiceIdentity],
     factory: () => {
         const onChanged = new Observable<void>();
-        let document = CreateMockDocument("babylon-esm");
+        let document = CreateMockDocument("classic");
+        let documentGeneration = 0;
         let metadata: IDocumentMetadata = { ...EmptyMetadata };
         let origin: DocumentOrigin = { kind: "new" };
         let isDirty = false;
@@ -110,6 +112,9 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
             get document() {
                 return document;
             },
+            get documentGeneration() {
+                return documentGeneration;
+            },
             get metadata() {
                 return metadata;
             },
@@ -120,16 +125,24 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
                 return isDirty;
             },
             onChanged,
-            newDocument: (runtime) => {
+            newDocument: (runtime, options) => {
+                if (isDirty && !options?.discardUnsavedChanges) {
+                    throw new Error("Confirm before discarding mock edits.");
+                }
                 document = CreateMockDocument(runtime);
+                documentGeneration++;
                 metadata = { ...EmptyMetadata };
                 origin = { kind: "new" };
                 isDirty = false;
                 onChanged.notifyObservers();
             },
-            loadSnippetAsync: async (id) => {
-                const [snippetId, revision = "0"] = id.split("#");
+            loadSnippetAsync: async (id, options) => {
+                if (isDirty && !options?.discardUnsavedChanges) {
+                    throw new Error("Mock edits are not stored. Confirm before discarding them.");
+                }
+                const [snippetId, revision = "0"] = id.replace(/^#/, "").split("#");
                 document = CreateMockDocument("babylon-esm");
+                documentGeneration++;
                 metadata = { ...EmptyMetadata, name: `Mock snippet ${snippetId}` };
                 origin = { kind: "snippet", id: snippetId, revision, legacyFormat: false };
                 isDirty = false;
@@ -137,6 +150,23 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
             },
             setFileContent: (path, content) => {
                 document = { ...document, files: { ...document.files, [path]: content } };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
+            addFile: (path, content = "") => {
+                document = { ...document, files: { ...document.files, [path]: content } };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
+            renameFile: (path, nextPath) => {
+                const files = Object.fromEntries(Object.entries(document.files).map(([file, content]) => [file === path ? nextPath : file, content]));
+                document = { ...document, entry: document.entry === path ? nextPath : document.entry, files };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
+            removeFile: (path) => {
+                const files = Object.fromEntries(Object.entries(document.files).filter(([file]) => file !== path));
+                document = { ...document, entry: document.entry === path ? Object.keys(files)[0] : document.entry, files };
                 isDirty = true;
                 onChanged.notifyObservers();
             },
@@ -231,6 +261,8 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
     produces: [RunServiceIdentity],
     factory: () => {
         const onChanged = new Observable<void>();
+        const onConsoleChanged = new Observable<void>();
+        const onErrorsChanged = new Observable<void>();
         let state: RunState = "idle";
         let errors: IRunError[] = [];
         let console: IConsoleEntry[] = [];
@@ -262,6 +294,8 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
                 return backend;
             },
             onChanged,
+            onConsoleChanged,
+            onErrorsChanged,
             attach: (container) => {
                 const placeholder = container.ownerDocument.createElement("div");
                 placeholder.dataset.testid = "playground-next-mock-runner";
@@ -270,8 +304,10 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
             },
             runAsync: async (snapshot) => {
                 errors = [];
+                onErrorsChanged.notifyObservers();
                 // Console history covers the latest run only.
                 console = [{ id: nextConsoleId++, level: "info", text: `Mock run of ${snapshot.entry}`, timestamp: Date.now() }];
+                onConsoleChanged.notifyObservers();
                 setState("preparing");
                 // Generic ESM entries own rendering, so no backend is reported for them.
                 setState("running", snapshot.runtime === "esm-module" ? undefined : snapshot.backend === "auto" ? "webgl2" : snapshot.backend);
@@ -279,10 +315,14 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
             stopAsync: async () => setState("stopped"),
             clearConsole: () => {
                 console = [];
-                onChanged.notifyObservers();
+                onConsoleChanged.notifyObservers();
             },
             setInspectorVisibleAsync: async () => {},
-            dispose: () => onChanged.clear(),
+            dispose: () => {
+                onChanged.clear();
+                onConsoleChanged.clear();
+                onErrorsChanged.clear();
+            },
         } satisfies IRunService & IDisposable;
     },
 };

@@ -143,6 +143,25 @@
         return reflectionCoords;
     }
 
+    #ifdef REFLECTIONMAP_3D
+        // Maps a world-space direction, such as a refracted one, to the direction that samples the environment, as
+        // createReflectionCoords maps the reflected direction of a cubic map: parallax-corrected for a local cubemap,
+        // rotated and flipped for an inverted cubic map, then flipped for opposite Z.
+        fn createReflectionCoordsFromDirection(vPositionW: vec3f, directionW: vec3f) -> vec3f
+        {
+            #if defined(REFLECTIONMAP_CUBIC) && defined(USE_LOCAL_REFLECTIONMAP_CUBIC)
+                var reflectionCoords: vec3f = computeCubicCoordsFromDirection(parallaxCorrectNormal(vPositionW, directionW, uniforms.vReflectionSize, uniforms.vReflectionPosition), uniforms.reflectionMatrix);
+            #else
+                var reflectionCoords: vec3f = computeCubicCoordsFromDirection(directionW, uniforms.reflectionMatrix);
+            #endif
+
+            #ifdef REFLECTIONMAP_OPPOSITEZ
+                reflectionCoords.z *= -1.0f;
+            #endif
+            return reflectionCoords;
+        }
+    #endif
+
     fn sampleRadiance(
         alphaG: f32
         , reflectionMicrosurfaceInfos: vec3f
@@ -164,7 +183,7 @@
         var environmentRadiance: vec4f = vec4f(0.f, 0.f, 0.f, 0.f);
         // _____________________________ 2D vs 3D Maps ________________________________
         #if defined(LODINREFLECTIONALPHA) && !defined(REFLECTIONMAP_SKYBOX)
-            var reflectionLOD: f32 = getLodFromAlphaG(reflectionMicrosurfaceInfos.x, alphaG, geoInfo.NdotVUnclamped);
+            var reflectionLOD: f32 = getLodFromAlphaGNdotV(reflectionMicrosurfaceInfos.x, alphaG, geoInfo.NdotVUnclamped);
         #elif defined(LINEARSPECULARREFLECTION)
             var reflectionLOD: f32 = getLinearLodFromRoughness(reflectionMicrosurfaceInfos.x, roughness);
         #else
@@ -227,7 +246,7 @@
         let modifiedAlphaG = alphaB;
         // _____________________________ 2D vs 3D Maps ________________________________
         #if defined(LODINREFLECTIONALPHA) && !defined(REFLECTIONMAP_SKYBOX)
-            var reflectionLOD: f32 = getLodFromAlphaG(reflectionMicrosurfaceInfos.x, modifiedAlphaG, geoInfo.NdotVUnclamped);
+            var reflectionLOD: f32 = getLodFromAlphaGNdotV(reflectionMicrosurfaceInfos.x, modifiedAlphaG, geoInfo.NdotVUnclamped);
         #elif defined(LINEARSPECULARREFLECTION)
             var reflectionLOD: f32 = getLinearLodFromRoughness(reflectionMicrosurfaceInfos.x, roughness);
         #else
@@ -238,10 +257,10 @@
         reflectionLOD = reflectionLOD * reflectionMicrosurfaceInfos.y + reflectionMicrosurfaceInfos.z;
 
         #ifdef REALTIME_FILTERING
-            var view = (uniforms.reflectionMatrix * vec4f(viewDirectionW, 0.0f)).xyz;
-            var tangent = (uniforms.reflectionMatrix * vec4f(geoInfo.anisotropicTangent, 0.0f)).xyz;
-            var bitangent = (uniforms.reflectionMatrix * vec4f(geoInfo.anisotropicBitangent, 0.0f)).xyz;
-            var normal = (uniforms.reflectionMatrix * vec4f(normalW, 0.0f)).xyz;
+            var view = computeCubicCoordsFromDirection(viewDirectionW, uniforms.reflectionMatrix);
+            var tangent = computeCubicCoordsFromDirection(geoInfo.anisotropicTangent, uniforms.reflectionMatrix);
+            var bitangent = computeCubicCoordsFromDirection(geoInfo.anisotropicBitangent, uniforms.reflectionMatrix);
+            var normal = computeCubicCoordsFromDirection(normalW, uniforms.reflectionMatrix);
             #ifdef REFLECTIONMAP_OPPOSITEZ
                 view.z *= -1.0f;
                 tangent.z *= -1.0f;
@@ -300,10 +319,7 @@
                     } else {
                         reflectionCoords = reflect(-viewDirectionW, bentNormal);
                     }
-                    reflectionCoords = (uniforms.reflectionMatrix * vec4f(reflectionCoords, 0.f)).xyz;
-                    #ifdef REFLECTIONMAP_OPPOSITEZ
-                        reflectionCoords.z *= -1.0f;
-                    #endif
+                    reflectionCoords = createReflectionCoordsFromDirection(positionW, reflectionCoords);
                 #else
                     var sampleDirection: vec3f;
                     if (isRefraction) {

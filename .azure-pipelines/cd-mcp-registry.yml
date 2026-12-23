@@ -30,7 +30,7 @@
 #
 # Secret variable (configure in pipeline UI, mark as secret):
 #   - MCP_PRIVATE_KEY: hex Ed25519 private key for
-#     "mcp-publisher login dns --domain babylonjs.com". It is mapped only to
+#     "mcp-publisher login http --domain babylonjs.com". It is mapped only to
 #     the final publish step; checkout and dependency installation never see it.
 # =============================================================================
 

@@ -8,6 +8,8 @@ import { Engine } from "core/Engines/engine";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Mesh } from "core/Meshes/mesh";
 import { Scene } from "core/scene";
+import { MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { CreateMockWebGL2Canvas } from "../Engines/mockWebGL2Canvas";
 
 type ClientRectSize = {
@@ -26,6 +28,15 @@ type GPUPickerInternals = {
     }>;
     _isDepthTexturePacked: boolean;
     _useDepthPicking: boolean;
+    _engine: Nullable<NullEngine>;
+    _pickingTexture: Nullable<RenderTargetTexture | MultiRenderTarget>;
+    _isUsingDepthPickingRenderTarget: boolean;
+    _readbuffer: Nullable<Uint8Array>;
+    _pickableMeshes: Mesh[];
+    _idMap: number[];
+    _enableScissor: (x: number, y: number, width: number, height: number) => void;
+    _readTexturePixelsAsync: (x: number, y: number, width: number, height: number) => Promise<boolean>;
+    _getMeshFromMultiplePoints: GPUPicker["_getMeshFromMultiplePoints"];
     _getDepthFromBuffer: (pixels: ArrayBufferView, x: number, y: number, width: number, height: number) => Nullable<number>;
     _getDepthPickingView: GPUPicker["_getDepthPickingView"];
     _getDepthPickingInfoFromBuffer: GPUPicker["_getDepthPickingInfoFromBuffer"];
@@ -42,6 +53,68 @@ const createPicker = (): GPUPickerInternals => {
 };
 
 describe("GPUPicker", () => {
+    it.each([false, true])("keeps the render-target Y coordinate for scissor and color/depth readbacks (WebGPU: %s)", async (isWebGPU) => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        const picker = createPicker();
+        engine.getCaps().drawBuffersExtension = true;
+        const color = new RenderTargetTexture("color", { width: 100, height: 80 }, scene);
+        const depth = new RenderTargetTexture("depth", { width: 100, height: 80 }, scene);
+        const target = new MultiRenderTarget("picking", { width: 100, height: 80 }, 0, scene);
+        vi.spyOn(target, "textures", "get").mockReturnValue([color, depth]);
+        Object.defineProperty(engine, "isWebGPU", { value: isWebGPU });
+        picker._cachedScene = scene;
+        picker._engine = engine;
+        picker._pickingTexture = color;
+        const scissor = vi.spyOn(engine, "enableScissor").mockImplementation(() => {});
+        const read = vi.spyOn(engine, "_readTexturePixels").mockResolvedValue(new Uint8Array(24));
+
+        try {
+            picker._enableScissor(7, 51, 2, 3);
+            expect(scissor).toHaveBeenCalledWith(7, 51, 2, 3);
+
+            await picker._readTexturePixelsAsync(7, 51, 2, 3);
+            expect(read.mock.calls[0][0]).toBe(color._texture);
+            expect(read.mock.calls[0].slice(-2)).toEqual([7, 51]);
+
+            picker._pickingTexture = target;
+            picker._isUsingDepthPickingRenderTarget = true;
+            await picker._readTexturePixelsAsync(7, 51, 2, 3);
+            await picker._readDepthTexturePixelsAsync(7, 51, 2, 3);
+            expect(read.mock.calls[1][0]).toBe(color._texture);
+            expect(read.mock.calls[2][0]).toBe(depth._texture);
+            expect(read.mock.calls[1].slice(-2)).toEqual([7, 51]);
+            expect(read.mock.calls[2].slice(-2)).toEqual([7, 51]);
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it.each([false, true])("decodes distinct color and depth rows in render-target order (WebGPU: %s)", (isWebGPU) => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        const picker = createPicker();
+        Object.defineProperty(engine, "isWebGPU", { value: isWebGPU });
+        picker._cachedScene = scene;
+        const bottomMesh = new Mesh("bottom", scene);
+        const topMesh = new Mesh("top", scene);
+        picker._pickableMeshes = [bottomMesh, topMesh];
+        picker._idMap = [0, 0, 1];
+        picker._readbuffer = new Uint8Array([0, 0, 1, 255, 0, 0, 2, 255]);
+        const depths = new Float32Array([0.25, 0, 0, 1, 0.75, 0, 0, 1]);
+
+        try {
+            expect(picker._getMeshFromMultiplePoints(7, 28, 7, 51, 80, 1, 2).pickedMesh).toBe(bottomMesh);
+            expect(picker._getMeshFromMultiplePoints(7, 27, 7, 51, 80, 1, 2).pickedMesh).toBe(topMesh);
+            expect(picker._getDepthFromBuffer(depths, 0, 0, 1, 2)).toBe(0.25);
+            expect(picker._getDepthFromBuffer(depths, 0, 1, 1, 2)).toBe(0.75);
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
     it.each(["single", "multi", "box"] as const)("allows retrying a %s pick after material readiness throws", async (mode) => {
         const engine = new NullEngine();
         const scene = new Scene(engine);

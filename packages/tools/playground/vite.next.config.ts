@@ -10,13 +10,15 @@ import { commonDevViteConfiguration } from "../../public/viteToolsHelper.mjs";
 const base = commonDevViteConfiguration({
     port: parseInt(process.env.PLAYGROUND_NEXT_PORT ?? "1339"),
     aliases: {
+        // The standalone preview must use the current codec even when its dist is stale.
+        "@tools/snippet-loader": path.resolve("../snippetLoader/src/index.ts"),
         core: path.resolve("../../dev/core/dist"),
         "shared-ui-components": path.resolve("../../dev/sharedUiComponents/src"),
     },
     publicDir: false,
 });
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
     ...base,
     build: {
         ...base.build,
@@ -26,7 +28,7 @@ export default defineConfig({
             ...base.build?.rollupOptions,
             input: {
                 next: path.resolve(__dirname, "next/index.html"),
-                runner: path.resolve(__dirname, "next/runner.html"),
+                ...(mode !== "production-release" && { runner: path.resolve(__dirname, "next/runner.html") }),
             },
         },
     },
@@ -38,4 +40,4 @@ export default defineConfig({
         // Lets the standalone preview link to the legacy dev server, parsing PLAYGROUND_PORT exactly as vite.config.ts does.
         "import.meta.env.PLAYGROUND_LEGACY_PORT": JSON.stringify(String(parseInt(process.env.PLAYGROUND_PORT ?? "1338"))),
     },
-});
+}));

@@ -43,7 +43,7 @@ describe("next runner bridge validation", () => {
         expect(IsHostToRunnerMessage({ ...Envelope, type: "stop" }, Context)).toBe(true);
         expect(IsHostToRunnerMessage({ ...Envelope, nonce: "other", type: "stop" }, Context)).toBe(false);
         expect(IsHostToRunnerMessage({ ...Envelope, runId: "stale", type: "stop" }, Context)).toBe(false);
-        expect(IsHostToRunnerMessage({ ...Envelope, protocol: 2, type: "stop" }, Context)).toBe(false);
+        expect(IsHostToRunnerMessage({ ...Envelope, protocol: RunnerProtocolVersion + 1, type: "stop" }, Context)).toBe(false);
         expect(IsHostToRunnerMessage({ ...Envelope, channel: "other", type: "stop" }, Context)).toBe(false);
         expect(IsHostToRunnerMessage({ ...Envelope, type: "setInspectorVisible", visible: "yes" }, Context)).toBe(false);
     });
@@ -122,7 +122,7 @@ describe("next runner bridge validation", () => {
 
     it("checks origin and source before delivering a runner message", () => {
         const eventWindow = CreateMessageWindow();
-        const runnerWindow = { postMessage: vi.fn() } as unknown as Window;
+        const runnerWindow = {} as Window;
         const onMessage = vi.fn();
         const bridge = CreateHostRunnerBridge({
             ...Context,
@@ -138,31 +138,36 @@ describe("next runner bridge validation", () => {
         eventWindow.dispatch({ data: { ...message, nonce: "other" }, origin: "null", source: runnerWindow });
         expect(onMessage).not.toHaveBeenCalled();
 
-        eventWindow.dispatch({ data: message, origin: "null", source: runnerWindow });
+        const commandPort = { postMessage: vi.fn(), close: vi.fn(), start: vi.fn() } as unknown as MessagePort;
+        eventWindow.dispatch({ data: message, origin: "null", source: runnerWindow, ports: [commandPort] });
         expect(onMessage).toHaveBeenCalledOnce();
 
         bridge.post({ type: "stop" });
-        expect(runnerWindow.postMessage).toHaveBeenCalledWith({ ...Envelope, type: "stop" }, "*");
+        expect(commandPort.postMessage).toHaveBeenCalledWith({ ...Envelope, type: "stop" });
+
+        const replacementPort = { postMessage: vi.fn(), close: vi.fn(), start: vi.fn() } as unknown as MessagePort;
+        eventWindow.dispatch({ data: message, origin: "null", source: runnerWindow, ports: [replacementPort] });
+        bridge.post({ type: "resize" });
+        expect(replacementPort.close).toHaveBeenCalledOnce();
+        expect(commandPort.postMessage).toHaveBeenLastCalledWith({ ...Envelope, type: "resize" });
     });
 
-    it("checks the host origin and source inside the runner", () => {
-        const eventWindow = CreateMessageWindow();
+    it("accepts host commands only through the document-owned channel", async () => {
         const hostWindow = { postMessage: vi.fn() } as unknown as Window;
         const onMessage = vi.fn();
         const bridge = CreateRunnerHostBridge({
             ...Context,
-            eventWindow: eventWindow.window,
+            eventWindow: CreateMessageWindow().window,
             hostWindow,
             hostOrigin: "https://playground.babylonjs.com",
             onMessage,
         });
         const message = { ...Envelope, type: "resize" } as const;
 
-        eventWindow.dispatch({ data: message, origin: "https://attacker.invalid", source: hostWindow });
-        eventWindow.dispatch({ data: message, origin: "https://playground.babylonjs.com", source: {} as MessageEventSource });
-        expect(onMessage).not.toHaveBeenCalled();
-
-        eventWindow.dispatch({ data: message, origin: "https://playground.babylonjs.com", source: hostWindow });
+        bridge.post({ type: "ready" });
+        const port = (hostWindow.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][2][0] as MessagePort;
+        port.postMessage(message);
+        await vi.waitFor(() => expect(onMessage).toHaveBeenCalledOnce());
         expect(onMessage).toHaveBeenCalledOnce();
 
         bridge.post({ type: "console", level: "info", text: "ready" });
@@ -195,7 +200,8 @@ describe("next runner bridge validation", () => {
         const extra = { unused: new Uint8Array(32) };
         for (const message of messages) {
             const data = message.type === "error" ? { ...message, extra, error: { ...message.error, extra } } : { ...message, extra };
-            eventWindow.dispatch({ data: structuredClone(data), origin: "null", source: runnerWindow });
+            const ports = message.type === "ready" ? ([{ postMessage: vi.fn(), close: vi.fn(), start: vi.fn() } as unknown as MessagePort] as MessagePort[]) : [];
+            eventWindow.dispatch({ data: structuredClone(data), origin: "null", source: runnerWindow, ports });
         }
 
         expect(onMessage.mock.calls).toStrictEqual(messages.map((message) => [message]));

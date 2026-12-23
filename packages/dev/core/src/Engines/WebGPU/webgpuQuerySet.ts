@@ -5,6 +5,20 @@ import { type WebGPUBufferManager } from "./webgpuBufferManager";
 import * as WebGPUConstants from "./webgpuConstants";
 import { type QueryType } from "./webgpuConstants";
 
+const Uint32Range = 0x1_0000_0000;
+
+/**
+ * Reads one 64-bit query result as a number, which may round values above Number.MAX_SAFE_INTEGER.
+ * @param values query results
+ * @param index index of the result in values
+ * @returns the result
+ * @internal
+ */
+export function ReadQueryValue(values: DataView, index: number): number {
+    const offset = index * 8;
+    return values.getUint32(offset + 4, true) * Uint32Range + values.getUint32(offset, true);
+}
+
 /** @internal */
 export class WebGPUQuerySet {
     private _engine: WebGPUEngine;
@@ -16,6 +30,7 @@ export class WebGPUQuerySet {
     private _querySet: GPUQuerySet;
     private _queryBuffer: GPUBuffer;
     private _dstBuffers: GPUBuffer[] = [];
+    private _disposed = false;
 
     public get querySet(): GPUQuerySet {
         return this._querySet;
@@ -78,7 +93,33 @@ export class WebGPUQuerySet {
         return buffer;
     }
 
-    public async readValues(firstQuery = 0, queryCount = 1, encoder?: GPUCommandEncoder): Promise<BigUint64Array | null> {
+    /**
+     * Reads the query results as numbers, which may round values above Number.MAX_SAFE_INTEGER.
+     * @param firstQuery index of the first query to resolve
+     * @param queryCount number of queries to resolve
+     * @param encoder command encoder to resolve into, if one is already recording
+     * @returns copied results, or null if no buffer or sample is available
+     */
+    public async readValues(firstQuery = 0, queryCount = 1, encoder?: GPUCommandEncoder): Promise<Float64Array | null> {
+        const raw = await this.readRawValues(firstQuery, queryCount, encoder);
+        if (raw === null) {
+            return null;
+        }
+        const values = new Float64Array(raw.byteLength / 8);
+        for (let i = 0; i < values.length; i++) {
+            values[i] = ReadQueryValue(raw, i);
+        }
+        return values;
+    }
+
+    /**
+     * Reads the query results without decoding them; decode one with ReadQueryValue.
+     * @param firstQuery index of the first query to resolve
+     * @param queryCount number of queries to resolve
+     * @param encoder command encoder to resolve into, if one is already recording
+     * @returns a view over a copy of the 64-bit results, or null if no buffer or sample is available
+     */
+    public async readRawValues(firstQuery = 0, queryCount = 1, encoder?: GPUCommandEncoder): Promise<DataView | null> {
         const buffer = this._getBuffer(firstQuery, queryCount, encoder);
         if (buffer === null) {
             return null;
@@ -91,13 +132,13 @@ export class WebGPUQuerySet {
                 await this._engine._whenSubmittedAsync();
             }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
-            const arrayBuf = new BigUint64Array(buffer.getMappedRange()).slice();
+            const values = new DataView(buffer.getMappedRange().slice(0));
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
 
-            return arrayBuf;
+            return values;
         } catch (err) {
             if (this._readbackWasAborted(err, engineId)) {
                 // Engine disposed or context loss/restoration
@@ -120,12 +161,11 @@ export class WebGPUQuerySet {
                 await this._engine._whenSubmittedAsync();
             }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
-            const arrayBuf = new BigUint64Array(buffer.getMappedRange());
-            const value = Number(arrayBuf[0]);
+            const value = ReadQueryValue(new DataView(buffer.getMappedRange()), 0);
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
 
             return value;
         } catch (err) {
@@ -137,7 +177,7 @@ export class WebGPUQuerySet {
         }
     }
 
-    public async readTwoValuesAndSubtract(firstQuery = 0, encoder?: GPUCommandEncoder): Promise<number | null> {
+    public async readTwoValuesAndSubtract(firstQuery = 0, encoder?: GPUCommandEncoder, onZeroValues?: () => void): Promise<number | null> {
         const buffer = this._getBuffer(firstQuery, 2, encoder);
         if (buffer === null) {
             return null;
@@ -150,12 +190,19 @@ export class WebGPUQuerySet {
                 await this._engine._whenSubmittedAsync();
             }
             await buffer.mapAsync(WebGPUConstants.MapMode.Read);
-            const arrayBuf = new BigUint64Array(buffer.getMappedRange());
-            const value = Number(arrayBuf[1] - arrayBuf[0]);
+            const raw = new DataView(buffer.getMappedRange());
+            const firstLow = raw.getUint32(0, true);
+            const firstHigh = raw.getUint32(4, true);
+            // Subtract the words before combining them so nearby timestamps above MAX_SAFE_INTEGER retain their difference.
+            const value = (raw.getUint32(12, true) - firstHigh) * Uint32Range + (raw.getUint32(8, true) - firstLow);
 
             buffer.unmap();
 
-            this._dstBuffers[this._dstBuffers.length] = buffer;
+            this._recycleBuffer(buffer);
+
+            if (value === 0 && firstLow === 0 && firstHigh === 0) {
+                onZeroValues?.();
+            }
 
             return value;
         } catch (err) {
@@ -173,11 +220,32 @@ export class WebGPUQuerySet {
         return this._engine.isDisposed || this._engine.uniqueId !== engineId || (err as { name?: unknown } | null)?.name === "AbortError";
     }
 
-    public dispose() {
+    // A buffer whose readback is done goes back to the pool. If the query set was disposed meanwhile, however it was, the buffer is
+    // destroyed: its copy was submitted and it is unmapped, so nothing uses it, and no frame may come to destroy it later.
+    private _recycleBuffer(buffer: GPUBuffer): void {
+        if (!this._disposed) {
+            this._dstBuffers[this._dstBuffers.length] = buffer;
+        } else {
+            buffer.destroy();
+        }
+    }
+
+    /**
+     * Destroys the query set and releases its buffers
+     * @param destroyBuffersNow destroys the buffers now rather than at the end of the next frame; only when no command that is not
+     * submitted yet uses them
+     */
+    public dispose(destroyBuffersNow = false) {
+        this._disposed = true;
         this._querySet.destroy();
-        this._bufferManager.releaseBuffer(this._queryBuffer);
-        for (let i = 0; i < this._dstBuffers.length; ++i) {
-            this._bufferManager.releaseBuffer(this._dstBuffers[i]);
+        const buffers = [this._queryBuffer, ...this._dstBuffers];
+        this._dstBuffers.length = 0;
+        for (const buffer of buffers) {
+            if (destroyBuffersNow) {
+                buffer.destroy();
+            } else {
+                this._bufferManager.releaseBuffer(buffer);
+            }
         }
     }
 }

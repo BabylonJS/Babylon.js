@@ -441,6 +441,46 @@
             "excludeFromPerformance": true
         },
         {
+            "title": "SOG v3 with SH",
+            "playgroundId": "#J15936#1",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-sh.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 with SH no texture lookup",
+            "playgroundId": "#U18XQI#1",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-sh-nolookup.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 raw textures",
+            "playgroundId": "#9RIN2S#2",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-raw-textures.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 Unicorn",
+            "playgroundId": "#D81LR1#2",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-unicorn.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 LOD work buffer",
+            "playgroundId": "#APTLT7#0",
+            "referenceImage": "gsplat-sog-v3-lod-work-buffer.png",
+            "renderCount": 5,
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
             "title": "Gaussian Splatting Part Test",
             "playgroundId": "#BTS11N#0",
             "errorRatio": 5,
@@ -629,6 +669,13 @@
             "referenceImage": "iesprofile2.png",
             "excludedEngines": ["webgl1"],
             "dependsOn": ["Lights", "Loaders", "glTF"]
+        },
+        {
+            "title": "OpenPBR IES Spot Profile",
+            "playgroundId": "#BUQBKA#1",
+            "referenceImage": "openpbr-ies-spot-profile.png",
+            "excludedEngines": ["webgl1"],
+            "dependsOn": ["Lights", "PBR", "Textures"]
         },
         {
             "title": "Gaussian Splatting NME",
@@ -1787,7 +1834,7 @@
         },
         {
             "title": "GLTF Serializer KHR materials clearcoat",
-            "playgroundId": "#9N6CLU#23",
+            "playgroundId": "#9N6CLU#29",
             "referenceImage": "glTFSerializerKhrMaterialsClearcoat.png",
             "excludedEngines": ["webgl1"],
             "dependsOn": ["Loaders", "Meshes", "PBR", "PostProcesses", "Serializers", "Textures", "glTF"]
@@ -3143,6 +3190,7 @@
             "title": "GUI Images in Grid",
             "playgroundId": "#8Y0XJL#8",
             "referenceImage": "GUI-Images-in-Grid.png",
+            "replace": "return scene;, return Promise.all(gui.getDescendants().filter(function (c) { return c.getClassName() === \"Image\"; }).map(function (i) { return new Promise(function (r) { if (i.isLoaded) { r(); } else { i.onImageLoadedObservable.addOnce(r); AbortSignal.timeout(10000).onabort = r; } }).then(function () { if (!i.isLoaded) { throw new Error(\"Image did not load: \" + i.source); } }); })).then(function () { return scene; });",
             "dependsOn": ["GUI", "Textures"]
         },
         {
@@ -4872,7 +4920,7 @@
         },
         {
             "title": "OpenPBR Subsurface Color Scaling - IBL",
-            "playgroundId": "#YWXM7Z#0",
+            "playgroundId": "#YWXM7Z#1",
             "excludedEngines": ["webgl1"],
             "dependsOn": ["LibMaterials", "Lights", "Loaders", "Materials", "PBR", "Textures", "glTF"]
         },

@@ -1,0 +1,52 @@
+name: Set up Node.js and install dependencies
+description: Frees disk space on Linux runners, installs Node.js with the npm download cache, and runs npm ci.
+
+inputs:
+  node-version:
+    description: Node.js version to install.
+    default: "24.x"
+  npm-version:
+    description: Optional exact npm version to install globally before npm ci.
+    default: ""
+  skip-puppeteer-download:
+    description: Skip the Puppeteer browser download during npm ci.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # Hosted Linux runners ship toolchains a JS monorepo never uses. Removing them
+    # leaves room for npm, Nx, and the build outputs. Every removal is best-effort.
+    - name: Free up disk space
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -uo pipefail
+        df -h /
+        sudo -n rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+          /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/graalvm || true
+        sudo -n docker image prune --all --force > /dev/null || true
+        df -h /
+
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: npm
+
+    - name: Install npm ${{ inputs.npm-version }}
+      if: inputs.npm-version != ''
+      shell: bash
+      env:
+        NPM_VERSION: ${{ inputs.npm-version }}
+      run: npx --yes "npm@${NPM_VERSION}" install --global "npm@${NPM_VERSION}"
+
+    - name: npm ci
+      shell: bash
+      env:
+        SKIP_PUPPETEER_DOWNLOAD: ${{ inputs.skip-puppeteer-download }}
+      run: |
+        if [ "$SKIP_PUPPETEER_DOWNLOAD" = "true" ]; then
+          export PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+        fi
+        npm ci

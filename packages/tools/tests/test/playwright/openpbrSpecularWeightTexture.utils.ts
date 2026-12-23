@@ -9,7 +9,8 @@ const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nG
 
 /**
  * Renders an OpenPBR plane whose only visible term is the specular highlight of a directional light,
- * and checks that a specular weight texture assigned without a specular color texture scales it.
+ * and checks that a specular weight texture assigned without a specular color texture scales it, and that a weight
+ * packed in the alpha channel of the specular color texture stays with that texture when another one replaces it.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" | "webgpu") {
@@ -46,6 +47,7 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
                 const alphaZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([255, 255, 255, 0]), 1, 1, scene);
                 // A zero weight in both channels, so only the replacement's red channel can restore the highlight below.
                 const bothZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([0, 255, 255, 0]), 1, 1, scene);
+                const opaqueWhite = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([255, 255, 255, 255]), 1, 1, scene);
 
                 // The glTF loader assigns a KHR_materials_specular texture through this adapter, which selects alpha.
                 const gltf = (BABYLON as unknown as { GLTF2: { OpenPBRMaterialLoadingAdapter: typeof OpenPBRMaterialLoadingAdapter } }).GLTF2;
@@ -100,6 +102,22 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
                     return { imported, replaced };
                 };
 
+                // The loader packs a texture shared by the glTF specular weight and color into the specular color texture,
+                // and reads the weight from its alpha. Then an opaque white color texture replaces it on the same material.
+                // The weight stays in the alpha of the packed texture: reading the replacement's alpha, or the packed
+                // texture's red, restores the highlight.
+                const renderColorReplaced = async () => {
+                    const material = createMaterial(1);
+                    const adapter = new gltf.OpenPBRMaterialLoadingAdapter(material);
+                    adapter.specularColorTexture = alphaZero;
+                    adapter.specularWeightTexture = alphaZero;
+                    const packed = await render(material);
+                    material.specularColorTexture = opaqueWhite;
+                    const colorReplaced = await render(material);
+                    material.dispose();
+                    return { packed, colorReplaced };
+                };
+
                 return {
                     uniformFull: await renderCenter(1, null),
                     uniformZero: await renderCenter(0, null),
@@ -108,6 +126,7 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
                     alphaZero: await renderCenter(1, alphaZero, true),
                     alphaFull: await renderCenter(1, redZero, true),
                     ...(await renderReplaced()),
+                    ...(await renderColorReplaced()),
                 };
             });
 
@@ -124,6 +143,8 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
             expectClose(pixels.alphaFull, pixels.uniformFull, "a full weight in alpha keeps the specular highlight");
             expectClose(pixels.imported, pixels.uniformZero, "an imported texture with a zero weight removes the specular highlight");
             expectClose(pixels.replaced, pixels.uniformFull, "a texture assigned in place of an imported one is read from red");
+            expectClose(pixels.packed, pixels.uniformZero, "a weight packed in the specular color texture's alpha removes the specular highlight");
+            expectClose(pixels.colorReplaced, pixels.uniformZero, "a weight packed in a replaced specular color texture still removes the specular highlight");
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }

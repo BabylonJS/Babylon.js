@@ -230,6 +230,12 @@ export class InternalTexture extends TextureSampler {
     public _isDisabled: boolean = false;
     /** @internal */
     public _compression: Nullable<string> = null;
+    /**
+     * The compressed format of the texels last uploaded to the GPU, or null if they were uploaded uncompressed. Unlike
+     * _compression, which is kept to restore a lost context, it is recorded for every upload.
+     * @internal
+     */
+    public _uploadedCompressedFormat: Nullable<number> = null;
     /** @internal */
     public _sphericalPolynomial: Nullable<SphericalPolynomial> = null;
     /** @internal */
@@ -258,6 +264,8 @@ export class InternalTexture extends TextureSampler {
     public _lodTextureLow: Nullable<BaseTexture> = null;
     /** @internal */
     public _isRGBD: boolean = false;
+    /** @internal */
+    public _isPrefiltered: boolean = false;
 
     /** @internal */
     public _linearSpecularLOD: boolean = false;
@@ -273,8 +281,39 @@ export class InternalTexture extends TextureSampler {
     /** @internal */
     public _references: number = 1;
 
-    /** @internal */
-    public _gammaSpace: Nullable<boolean> = null;
+    private _gammaSpaceValue: Nullable<boolean> = null;
+
+    /**
+     * The gamma space of the image, null until a wrapper reads it or a loader sets it. Setting it, from a wrapper or a loader,
+     * also ends a provisional gamma space (see _gammaSpaceIsProvisional).
+     * @internal
+     */
+    public get _gammaSpace(): Nullable<boolean> {
+        return this._gammaSpaceValue;
+    }
+
+    public set _gammaSpace(value: Nullable<boolean>) {
+        this._gammaSpaceValue = value;
+        this._gammaSpaceIsProvisional = false;
+    }
+
+    /**
+     * Set while Texture.clone gives this image its source's gamma space provisionally, and cleared as soon as a wrapper reads
+     * the gamma space or anything sets it: a clone that fails takes the gamma space back only while it is still set, and a clone
+     * that succeeds while it is still set gives the image its own source's gamma space.
+     * @internal
+     */
+    public _gammaSpaceIsProvisional = false;
+
+    /**
+     * Gives the image a gamma space provisionally, for Texture.clone (see _gammaSpaceIsProvisional).
+     * @param value the gamma space
+     * @internal
+     */
+    public _setProvisionalGammaSpace(value: boolean): void {
+        this._gammaSpaceValue = value;
+        this._gammaSpaceIsProvisional = true;
+    }
 
     /** @internal */
     public _premulAlpha = false;
@@ -594,6 +633,8 @@ export class InternalTexture extends TextureSampler {
         this._hardwareTexture?.setUsage(target._source, this.generateMipMaps, this.is2DArray, this.isCube, this.is3D, this.width, this.height, this.depth);
 
         target._hardwareTexture = this._hardwareTexture;
+        // The compressed format, if any, is that of the hardware texture
+        target._uploadedCompressedFormat = this._uploadedCompressedFormat;
         // Refresh the target's uniqueId so that caches keyed by uniqueId (e.g. the
         // WebGPU global bind-group cache) see the hardware texture as a new resource
         // and rebuild GPU bind groups referencing it. Without this, callers that swap

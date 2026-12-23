@@ -106,7 +106,8 @@ fn computeProjectionTextureDiffuseLighting(projectionLightTexture: texture_2d<f3
         var roughness: f32 = max(info.roughness, geometricRoughnessFactor);
         var alphaG: f32 = convertRoughnessToAverageSlope(roughness);
         var modifiedFresnel: vec3f = fresnel;
-        #ifdef IRIDESCENCE
+        // OpenPBR passes a Fresnel that already includes its thin film, and doesn't set iridescenceIntensity.
+        #if defined(IRIDESCENCE) && !defined(OPENPBR_FRAGMENT_SHADER)
             modifiedFresnel = mix(fresnel, reflectance0, info.iridescenceIntensity);
         #endif
 

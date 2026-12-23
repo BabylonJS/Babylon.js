@@ -1,5 +1,17 @@
 ﻿#ifdef LIGHT{X}
 {
+    // The light's shadow scales its color before any lobe is evaluated, so every locally lit term is shadowed while
+    // light scattered in from the irradiance texture, which carries its own shadowing, is not.
+    // A shadow fallback can remove SHADOW{X} and with it the cascade index and debug color this reads.
+    #if defined(SHADOW{X}) && defined(SHADOWCSMDEBUG{X})
+        // Past the last cascade no debug color is written and the shadow keeps its neutral value.
+        let lightShadow: vec3f = select(vec3f(shadow{X}), shadowDebug{X}, index{X} >= 0);
+    #else
+        let lightShadow: vec3f = vec3f(shadow{X});
+    #endif
+    let shadowedLightColor: vec3f = lightColor{X}.rgb * lightShadow;
+    let shadowedLightSpecular: vec3f = light{X}.vLightSpecular.rgb * lightShadow;
+
     var slab_diffuse: vec3f = vec3f(0.f, 0.f, 0.f);
     var slab_translucent: vec3f = vec3f(0.f, 0.f, 0.f);
     var slab_glossy: vec3f = vec3f(0.f, 0.f, 0.f);
@@ -15,11 +27,11 @@
 
     // Diffuse Lobe
     #ifdef HEMILIGHT{X}
-        slab_diffuse = computeHemisphericDiffuseLighting(preInfo{X}, lightColor{X}.rgb, light{X}.vLightGround);
+        slab_diffuse = computeHemisphericDiffuseLighting(preInfo{X}, shadowedLightColor, light{X}.vLightGround);
     #elif defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_diffuse = computeAreaDiffuseLighting(preInfo{X}, lightColor{X}.rgb);
+        slab_diffuse = computeAreaDiffuseLighting(preInfo{X}, shadowedLightColor);
     #else
-        slab_diffuse = computeDiffuseLighting(preInfo{X}, lightColor{X}.rgb);
+        slab_diffuse = computeDiffuseLighting(preInfo{X}, shadowedLightColor);
     #endif
 
     #ifdef PROJECTEDLIGHTTEXTURE{X}
@@ -37,23 +49,41 @@
 
     // Specular Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_glossy = computeOpenPBRAreaSpecularLighting(
-            preInfo{X},
-            light{X}.vLightSpecular.rgb,
-            baseDielectricReflectance.coloredF0,
-            baseDielectricReflectance.coloredF90
-        );
-        specularFresnel = computeOpenPBRAreaFresnel(preInfo{X}, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
+        // The LTC specular helpers, and the preLightingInfo terms they read, only exist with SPECULARTERM.
+        #ifdef SPECULARTERM
+            slab_glossy = computeOpenPBRAreaSpecularLighting(
+                preInfo{X},
+                shadowedLightSpecular,
+                baseDielectricReflectance.coloredF0,
+                baseDielectricReflectance.coloredF90
+            );
+            specularFresnel = computeOpenPBRAreaFresnel(preInfo{X}, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF)
+                // GGX only models single scattering, so its lobes lose energy as roughness grows. Like MaterialX
+                // (mx_ggx_energy_compensation, Turquin 2019), scale each lobe by 1 + F (1 - Ess) / Ess, with Ess from the
+                // BRDF LUT, and attenuate the layer below by the same factor. Under an area light, the LTC integrates the
+                // Fresnel over the light, so the lobe's normal-incidence reflectance stands in for F.
+                let specularEnergyConservationFactor: f32 = getEnergyConservationFactor(vec3f(baseDielectricReflectance.F0), baseGeoInfo.environmentBrdf).x;
+                slab_glossy *= specularEnergyConservationFactor;
+                specularFresnel = min(specularFresnel * specularEnergyConservationFactor, 1.0f);
+            #endif
+        #endif
     #else
+        // The light's radius broadens the base lobes (openpbrDirectLightingInit), so compensate the lobe drawn rather than the
+        // material's. The anisotropic lobes square their alpha a second time, so the lookup table's Ess doesn't describe them:
+        // they stay uncompensated until their roughness is fixed.
+        #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF) && !defined(ANISOTROPIC_BASE)
+            let baseLightEnvironmentBrdf: vec3f = getBroadenedBRDFLookup(baseGeoInfo.environmentBrdf, baseGeoInfo.NdotV, specular_roughness, preInfo{X}.roughness);
+        #endif
         {
             #ifdef ANISOTROPIC_BASE
                 slab_glossy = computeAnisotropicSpecularLighting(preInfo{X}, viewDirectionW, normalW, 
                     baseGeoInfo.anisotropicTangent, baseGeoInfo.anisotropicBitangent, baseGeoInfo.anisotropy, 
-                    0.0f, lightColor{X}.rgb);
+                    0.0f, shadowedLightColor);
             #else
                 // We're passing in vec3(1.0) for both F0 and F90 here because the actual Fresnel is computed below
                 // Also computeSpecularLighting does some iridescence work using these values that we don't want.
-                slab_glossy = computeSpecularLighting(preInfo{X}, normalW, vec3(1.0), vec3(1.0), specular_roughness, lightColor{X}.rgb);
+                slab_glossy = computeSpecularLighting(preInfo{X}, normalW, vec3(1.0), vec3(1.0), specular_roughness, shadowedLightColor);
             #endif
             specularFresnel = fresnelSchlickGGX(preInfo{X}.VdotH, baseDielectricReflectance.F0, baseDielectricReflectance.F90);
             specularColoredFresnel = specularFresnel * specular_color;
@@ -70,6 +100,22 @@
                 thinFilmDielectricFresnel = mix(thinFilmDielectricFresnel, vec3f(dot(thinFilmDielectricFresnel, vec3f(0.3333f))), thin_film_desaturation_scale);
                 specularColoredFresnel = mix(specularColoredFresnel, thinFilmDielectricFresnel * specular_color, thin_film_weight * thin_film_ior_scale);
             #endif
+            // The lobe's uncolored Fresnel. With a thin film, the film's reflectance, mixed in by the film's weight like the
+            // colored Fresnel above.
+            #ifdef THIN_FILM
+                var specularLobeFresnel: vec3f = mix(vec3f(specularFresnel), min(thinFilmDielectricFresnel, vec3f(1.0)), thin_film_weight * thin_film_ior_scale);
+            #else
+                var specularLobeFresnel: vec3f = vec3f(specularFresnel);
+            #endif
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF) && !defined(ANISOTROPIC_BASE)
+                // Multiple-scattering compensation (see the area light case), with the Fresnel for this light as F, like MaterialX.
+                let specularEnergyConservationFactor: vec3f = getEnergyConservationFactor(specularLobeFresnel, baseLightEnvironmentBrdf);
+                specularColoredFresnel *= specularEnergyConservationFactor;
+                specularLobeFresnel = min(specularLobeFresnel * specularEnergyConservationFactor, vec3f(1.0f));
+            #endif
+            // The base below loses what the lobe reflects. As in the thin film IBL path, use the largest channel, so that no
+            // channel gains energy. Without a thin film or compensation, this leaves specularFresnel as it is.
+            specularFresnel = max(specularLobeFresnel.r, max(specularLobeFresnel.g, specularLobeFresnel.b));
         }
     #endif
 
@@ -139,11 +185,11 @@
                 #if defined(ANISOTROPIC_BASE)
                     computeAnisotropicSpecularLighting(preInfoTrans, viewDirectionW, refractNormalW, 
                         baseGeoInfo.anisotropicTangent, baseGeoInfo.anisotropicBitangent, baseGeoInfo.anisotropy, 
-                        transmission_roughness_alpha, lightColor{X}.rgb
+                        transmission_roughness_alpha, shadowedLightColor
                 #else
                     // We're passing in vec3(1.0) for both F0 and F90 here because the actual Fresnel is computed below
                     // Also computeSpecularLighting does some legacy iridescence work using these values that we don't want.
-                    computeSpecularLighting(preInfoTrans, -refractNormalW, vec3f(1.0f), vec3f(1.0f), transmission_roughness_alpha, lightColor{X}.rgb
+                    computeSpecularLighting(preInfoTrans, -refractNormalW, vec3f(1.0f), vec3f(1.0f), transmission_roughness_alpha, shadowedLightColor
                 #endif
                 #if defined(DISPERSION) && !defined(GEOMETRY_THIN_WALLED)
                     )[i];
@@ -156,7 +202,7 @@
                 // As roughness increases, we add a small ambient term to simulate scattering of internal reflections
                 // This only makes sense for solid materials, so we skip it for thin-walled geometry.
                 #if !defined(GEOMETRY_THIN_WALLED)
-                    forwardScatteredLight = mix(forwardScatteredLight, 0.25f * preInfoTrans.attenuation * lightColor{X}.rgb, clamp(1.0f - pow(baseGeoInfo.NdotV, transmission_roughness_alpha), 0.0f, 1.0f));
+                    forwardScatteredLight = mix(forwardScatteredLight, 0.25f * preInfoTrans.attenuation * shadowedLightColor, clamp(1.0f - pow(baseGeoInfo.NdotV, transmission_roughness_alpha), 0.0f, 1.0f));
                 #endif
 
                 #ifdef REFRACTED_BACKGROUND
@@ -178,7 +224,7 @@
                         // Compute forward-scattered light that has been completely diffused. This will be used when
                         // scattering is very strong.
                         preInfoTrans.roughness = 1.0f;
-                        let diffused_forward_scattered_light: vec3f = computeSpecularLighting(preInfoTrans, normalW, vec3f(1.0f), vec3f(1.0f), 1.0f, lightColor{X}.rgb) * volume_absorption;
+                        let diffused_forward_scattered_light: vec3f = computeSpecularLighting(preInfoTrans, normalW, vec3f(1.0f), vec3f(1.0f), 1.0f, shadowedLightColor) * volume_absorption;
                     #endif
 
                     #ifdef GEOMETRY_THIN_WALLED
@@ -197,7 +243,7 @@
                         preInfoTrans.H = normalize(viewDirectionW + preInfoTrans.L);
                         preInfoTrans.VdotH = clamp(dot(viewDirectionW, preInfoTrans.H), 0.0f, 1.0f);
                         preInfoTrans.roughness = 0.2f;
-                        let back_scattered_light: vec3f = computeSpecularLighting(preInfoTrans, viewDirectionW, vec3f(1.0f), vec3f(0.08f), 0.0f, lightColor{X}.rgb);
+                        let back_scattered_light: vec3f = computeSpecularLighting(preInfoTrans, viewDirectionW, vec3f(1.0f), vec3f(0.08f), 0.0f, shadowedLightColor);
                         // Direct Transmission (aka forward-scattered light from back side)
                         let forward_scattered_light: vec3f = (forwardScatteredLight * volume_absorption);
                         
@@ -225,29 +271,36 @@
 
     // Metal Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
-            slab_metal = computeOpenPBRAreaConductorSpecularLighting(
-                preInfo{X},
-                light{X}.vLightSpecular.rgb,
-                baseConductorReflectance.coloredF0,
-                baseConductorReflectance.coloredF90
-            );
-        #else
-            slab_metal = computeOpenPBRAreaSpecularLighting(
-                preInfo{X},
-                light{X}.vLightSpecular.rgb,
-                baseConductorReflectance.coloredF0,
-                baseConductorReflectance.coloredF90
-            );
+        #ifdef SPECULARTERM
+            #if CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR
+                slab_metal = specular_weight * computeOpenPBRAreaConductorSpecularLighting(
+                    preInfo{X},
+                    shadowedLightSpecular,
+                    baseConductorReflectance.coloredF0,
+                    baseConductorReflectance.coloredF90
+                );
+            #else
+                slab_metal = computeOpenPBRAreaSpecularLighting(
+                    preInfo{X},
+                    shadowedLightSpecular,
+                    baseConductorReflectance.coloredF0,
+                    baseConductorReflectance.coloredF90
+                );
+            #endif
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF)
+                slab_metal *= getEnergyConservationFactor(baseConductorReflectance.coloredF0, baseGeoInfo.environmentBrdf);
+            #endif
         #endif
     #else
         {
             // For OpenPBR, we use the F82 specular model for metallic materials and mix with the
             // usual Schlick lobe.
             #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
-                var coloredFresnel: vec3f = getF82Specular(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90, specular_roughness);
+                var metalLobeFresnel: vec3f = getF82Specular(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90, specular_roughness);
+                var coloredFresnel: vec3f = specular_weight * metalLobeFresnel;
             #else
-                var coloredFresnel: vec3f = fresnelSchlickGGX(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90);
+                var metalLobeFresnel: vec3f = fresnelSchlickGGX(preInfo{X}.VdotH, baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90);
+                var coloredFresnel: vec3f = metalLobeFresnel;
             #endif
 
             #ifdef THIN_FILM
@@ -262,36 +315,57 @@
                 // closer to path-tracing reference.
                 thinFilmConductorFresnel = mix(thinFilmConductorFresnel, vec3f(dot(thinFilmConductorFresnel, vec3f(0.3333f))), thin_film_desaturation_scale);
                 coloredFresnel = mix(coloredFresnel, specular_weight * thinFilmConductorFresnel, thin_film_weight * thin_film_ior_scale);
+                metalLobeFresnel = mix(metalLobeFresnel, thinFilmConductorFresnel, thin_film_weight * thin_film_ior_scale);
             #endif
 
             #ifdef ANISOTROPIC_BASE
-                slab_metal = computeAnisotropicSpecularLighting(preInfo{X}, viewDirectionW, normalW, baseGeoInfo.anisotropicTangent, baseGeoInfo.anisotropicBitangent, baseGeoInfo.anisotropy, 0.0, lightColor{X}.rgb);
+                slab_metal = computeAnisotropicSpecularLighting(preInfo{X}, viewDirectionW, normalW, baseGeoInfo.anisotropicTangent, baseGeoInfo.anisotropicBitangent, baseGeoInfo.anisotropy, 0.0, shadowedLightColor);
             #else
-                slab_metal = computeSpecularLighting(preInfo{X}, normalW, vec3f(1.0f), coloredFresnel, specular_roughness, lightColor{X}.rgb);
+                slab_metal = computeSpecularLighting(preInfo{X}, normalW, vec3f(1.0f), coloredFresnel, specular_roughness, shadowedLightColor);
+            #endif
+            // Not the anisotropic lobe (see the specular lobe). Compensate with the lobe's Fresnel before the specular weight,
+            // which coloredFresnel already applies once, so that the lobe stays linear in the weight.
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF) && !defined(ANISOTROPIC_BASE)
+                slab_metal *= getEnergyConservationFactor(metalLobeFresnel, baseLightEnvironmentBrdf);
             #endif
         }
     #endif
 
     // Coat Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        slab_coat = computeOpenPBRAreaSpecularLighting(
-            preInfoCoat{X},
-            light{X}.vLightSpecular.rgb,
-            vec3f(coatReflectance.F0),
-            vec3f(coatReflectance.F90)
-        );
+        #ifdef SPECULARTERM
+            slab_coat = computeOpenPBRAreaSpecularLighting(
+                preInfoCoat{X},
+                shadowedLightSpecular,
+                vec3f(coatReflectance.F0),
+                vec3f(coatReflectance.F90)
+            );
+            coatFresnel = computeOpenPBRAreaFresnel(preInfoCoat{X}, coatReflectance.F0, coatReflectance.F90);
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF)
+                let coatEnergyConservationFactor: f32 = getEnergyConservationFactor(vec3f(coatReflectance.F0), coatGeoInfo.environmentBrdf).x;
+                slab_coat *= coatEnergyConservationFactor;
+                coatFresnel = min(coatFresnel * coatEnergyConservationFactor, 1.0f);
+            #endif
+        #endif
     #else
         {
             #ifdef ANISOTROPIC_COAT
                 slab_coat = computeAnisotropicSpecularLighting(preInfoCoat{X}, viewDirectionW, coatNormalW, 
                     coatGeoInfo.anisotropicTangent, coatGeoInfo.anisotropicBitangent, coatGeoInfo.anisotropy, 0.0,
-                    lightColor{X}.rgb);
+                    shadowedLightColor);
             #else
-                slab_coat = computeSpecularLighting(preInfoCoat{X}, coatNormalW, vec3f(coatReflectance.F0), vec3f(1.0f), coat_roughness, lightColor{X}.rgb);
+                slab_coat = computeSpecularLighting(preInfoCoat{X}, coatNormalW, vec3f(coatReflectance.F0), vec3f(1.0f), coat_roughness, shadowedLightColor);
             #endif
 
-            let NdotH: f32 = saturateEps(dot(coatNormalW, preInfoCoat{X}.H));
-            coatFresnel = fresnelSchlickGGX(NdotH, coatReflectance.F0, coatReflectance.F90);
+            // The Fresnel of the microfacets that reflect the light, at V.H like the base lobes.
+            coatFresnel = fresnelSchlickGGX(preInfoCoat{X}.VdotH, coatReflectance.F0, coatReflectance.F90);
+            // Not the anisotropic lobe (see the specular lobe).
+            #if defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF) && !defined(ANISOTROPIC_COAT)
+                // The lobe drawn, broadened by the light's radius like the base lobes.
+                let coatLightEnvironmentBrdf: vec3f = getBroadenedBRDFLookup(coatGeoInfo.environmentBrdf, coatGeoInfo.NdotV, coat_roughness, preInfoCoat{X}.roughness);
+                // layer() weights the coat lobe and attenuates the base by the same Fresnel.
+                coatFresnel = min(coatFresnel * getEnergyConservationFactor(vec3f(coatFresnel), coatLightEnvironmentBrdf).x, 1.0f);
+            #endif
         }
     #endif
 
@@ -337,7 +411,7 @@
         let fuzzNormalW = mix(normalW, coatNormalW, coat_weight);
         let fuzzNdotV: f32 = max(dot(fuzzNormalW, viewDirectionW.xyz), 0.0f);
         let fuzzNdotL: f32 = max(dot(fuzzNormalW, preInfo{X}.L), 0.0);
-        slab_fuzz = lightColor{X}.rgb * preInfo{X}.attenuation * evalFuzz(preInfo{X}.L, fuzzNdotL, fuzzNdotV, fuzzTangent, fuzzBitangent, fuzzBrdf);
+        slab_fuzz = shadowedLightColor * preInfo{X}.attenuation * evalFuzz(preInfo{X}.L, fuzzNdotL, fuzzNdotV, fuzzTangent, fuzzBitangent, fuzzBrdf);
     #else
         let fuzz_color = vec3f(0.0);
     #endif
@@ -352,7 +426,11 @@
         let material_dielectric_gloss: vec3f = material_dielectric_base * (1.0f - specularFresnel) + slab_glossy * specularColoredFresnel;
     #endif
     let material_base_substrate: vec3f = mix(material_dielectric_gloss, slab_metal, base_metalness);
-    let material_coated_base: vec3f = layer(material_base_substrate, slab_coat, coatFresnel, coatAbsorption, vec3f(1.0f));
+    #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
+        let material_coated_base: vec3f = material_base_substrate * coatAbsorption * (1.0f - coatFresnel) + slab_coat;
+    #else
+        let material_coated_base: vec3f = layer(material_base_substrate, slab_coat, coatFresnel, coatAbsorption, vec3f(1.0f));
+    #endif
     material_surface_direct += layer(material_coated_base, slab_fuzz, fuzzFresnel * fuzz_weight, vec3f(1.0f), fuzz_color);
 }
 #endif

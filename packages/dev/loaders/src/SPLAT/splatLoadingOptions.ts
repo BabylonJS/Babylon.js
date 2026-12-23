@@ -44,6 +44,8 @@ export type SPLATLoadingOptions = {
      * Load SOG files as raw GPU textures and dequantize in the shader.
      * Skips the CPU decode pass and yields much faster load times.
      * Requires WebGL2 / WebGPU. Defaults to false (CPU decode).
+     * The CPU decode stores SOG v3 opacity in an 8-bit channel as round(b^2 / 255) for source byte b, so source bytes 0 to 11 load as fully transparent.
+     * The texture path keeps the source byte.
      */
     useSogTextures?: boolean;
 

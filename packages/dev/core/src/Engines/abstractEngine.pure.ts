@@ -23,6 +23,7 @@ import { type IWebRequest } from "../Misc/interfaces/iWebRequest";
 import { type IFileRequest } from "../Misc/fileRequest";
 import { type Texture } from "../Materials/Textures/texture.pure";
 import { type LoadFileError } from "../Misc/fileTools.pure";
+import { GetExtensionFromUrl } from "../Misc/urlTools";
 import { type _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
 import { type IPipelineContext } from "./IPipelineContext";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
@@ -404,6 +405,36 @@ export abstract class AbstractEngine {
     public abstract areAllEffectsReady(): boolean;
 
     /**
+     * Same as areAllEffectsReady, leaving some effects out. Engines that do not track readiness effect by effect keep them in.
+     * @internal
+     */
+    public _areAllEffectsReadyExcept(_ignoredEffects: ReadonlySet<Effect>): boolean {
+        return this.areAllEffectsReady();
+    }
+
+    /**
+     * Runs the action and adds the effects that it creates to the set. Engines that cannot leave effects out of their readiness only run the action.
+     * @internal
+     */
+    public _collectCreatedEffects(action: () => void, _created: Set<Effect>): void {
+        action();
+    }
+
+    /**
+     * Empties a set filled by _collectCreatedEffects and lets go of it
+     * @internal
+     */
+    public _releaseCreatedEffects(created: Set<Effect>): void {
+        created.clear();
+    }
+
+    /**
+     * Number of render targets currently checking or drawing their own content. An effect requested from there is not a request of the ordinary scene.
+     * @internal
+     */
+    public _renderTargetWorkDepth = 0;
+
+    /**
      * @internal
      */
     public abstract _executeWhenRenderingStateIsCompiled(pipelineContext: IPipelineContext, action: () => void): void;
@@ -725,6 +756,11 @@ export abstract class AbstractEngine {
                 continue;
             }
 
+            if (effect._loadError && !effect._hasUsableSources) {
+                // No sources to compile: the effect keeps the error of the shader file that failed to load
+                continue;
+            }
+
             effect._pipelineContext = null; // because _prepareEffect will try to dispose this pipeline before recreating it and that would lead to webgl errors
             effect._prepareEffect();
         }
@@ -763,32 +799,45 @@ export abstract class AbstractEngine {
         this._contextWasLost = false;
     }
 
+    protected _onContextRestoreFailed(_error: unknown): void {
+        // Hook for subclasses to clean up/settle recovery tracking when restoration throws.
+    }
+
     protected _restoreEngineAfterContextLost(initEngine: () => void | Promise<void>): void {
         // Adding a timeout to avoid race condition at browser level
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
         setTimeout(async () => {
-            this._clearEmptyResources();
-
-            const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
-            const depthFunc = this._depthCullingState.depthFunc;
-            const depthMask = this._depthCullingState.depthMask;
-            const stencilTest = this._stencilState.stencilTest;
-
-            // Rebuild context
-            try {
-                await initEngine();
-            } catch (error) {
-                Logger.Error(`${this.name}: context restoration failed: ${String(error)}`);
+            if (this._isDisposed) {
                 return;
             }
-            this._rebuildGraphicsResources();
+            try {
+                this._clearEmptyResources();
+                if (this._lazyClearPending) {
+                    this._cancelLazyClear();
+                }
 
-            this._depthCullingState.depthTest = depthTest;
-            this._depthCullingState.depthFunc = depthFunc;
-            this._depthCullingState.depthMask = depthMask;
-            this._stencilState.stencilTest = stencilTest;
+                const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
+                const depthFunc = this._depthCullingState.depthFunc;
+                const depthMask = this._depthCullingState.depthMask;
+                const stencilTest = this._stencilState.stencilTest;
 
-            this._flagContextRestored();
+                // Rebuild context
+                await initEngine();
+                if (this._isDisposed) {
+                    return;
+                }
+                this._rebuildGraphicsResources();
+
+                this._depthCullingState.depthTest = depthTest;
+                this._depthCullingState.depthFunc = depthFunc;
+                this._depthCullingState.depthMask = depthMask;
+                this._stencilState.stencilTest = stencilTest;
+
+                this._flagContextRestored();
+            } catch (error) {
+                Logger.Error(`${this.name}: context restoration failed: ${String(error)}`);
+                this._onContextRestoreFailed(error);
+            }
         }, 0);
     }
 
@@ -1377,12 +1426,69 @@ export abstract class AbstractEngine {
     public abstract generateMipmaps(texture: InternalTexture): void;
 
     /**
+     * Generates mipmaps for a single cubemap face when supported by the backend.
+     * @internal
+     * @param _texture The cubemap texture to generate mipmaps for
+     * @param _faceIndex The integer cube face index (0..5)
+     * @returns true if per-face mipmaps were generated; false if the backend only supports whole-cubemap mipmap generation
+     */
+    public _generateCubeFaceMipmaps(_texture: InternalTexture, _faceIndex: number): boolean {
+        return false;
+    }
+
+    /**
      * Force a flush (ie. a flush of all waiting commands)
      */
     public abstract flushFramebuffer(): void;
 
     /** @internal */
     public abstract _currentFrameBufferIsDefaultFrameBuffer(): boolean;
+
+    /**
+     * @internal
+     * Reports whether the underlying backend framebuffer for the currently bound render target wrapper is still active.
+     * Subclasses override this to verify backend-specific framebuffer or attachment state.
+     * @param _rtWrapper the render target wrapper expected to be bound
+     * @param _isMultiview whether multiview attachments are required
+     * @returns true if the backend framebuffer matches the wrapper
+     */
+    protected _isRenderTargetFramebufferBound(_rtWrapper: RenderTargetWrapper, _isMultiview: boolean): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     * Reports whether the given render target wrapper, subresource, and resulting viewport are already bound,
+     * allowing callers to skip a redundant physical bind (and any MSAA resolve or mipmap generation it triggers).
+     * @param rtWrapper the render target wrapper expected to be bound
+     * @param faceIndex the cube face index (0 for non-cube)
+     * @param lodLevel the mip level
+     * @param layer the array layer or 3D slice
+     * @param forceFullscreenViewport whether bindFramebuffer uses the full render target viewport
+     * @param isMultiview whether multiview attachments are required
+     * @returns true if framebuffer, subresource, and viewport already match
+     */
+    public _isRenderTargetBound(rtWrapper: RenderTargetWrapper, faceIndex = 0, lodLevel = 0, layer = 0, forceFullscreenViewport = false, isMultiview = false): boolean {
+        if (this._currentRenderTarget !== rtWrapper) {
+            return false;
+        }
+        if (this._currentSubTarget !== AbstractEngine._GetSubTarget(faceIndex, lodLevel, layer)) {
+            return false;
+        }
+        if (!this._isRenderTargetFramebufferBound(rtWrapper, isMultiview)) {
+            return false;
+        }
+        const width = lodLevel ? rtWrapper.width / Math.pow(2, lodLevel) : rtWrapper.width;
+        const height = lodLevel ? rtWrapper.height / Math.pow(2, lodLevel) : rtWrapper.height;
+        const vp = this._cachedViewport && !forceFullscreenViewport ? this._cachedViewport : null;
+        const expectedX = vp ? (vp.x || 0) * width : 0;
+        const expectedY = vp ? (vp.y || 0) * height : 0;
+        const expectedWidth = vp ? width * vp.width : width;
+        const expectedHeight = vp ? height * vp.height : height;
+        return (
+            this._viewportCached.x === expectedX && this._viewportCached.y === expectedY && this._viewportCached.z === expectedWidth && this._viewportCached.w === expectedHeight
+        );
+    }
 
     /**
      * Creates an internal texture without binding it to a framebuffer
@@ -1580,6 +1686,91 @@ export abstract class AbstractEngine {
     public abstract clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue?: number): void;
 
     /**
+     * Gets or sets a boolean indicating that the clear a scene issues when it starts rendering into the target of a camera is issued
+     * lazily (true by default). The engine then records that clear and issues it right before the first operation that reads or
+     * writes the target: the first draw into it, another clear of it, a read back, the end of the camera's rendering... When the
+     * camera renders render targets first (shadow maps, mirrors, effect layers), its target is cleared after them, in the render pass
+     * that draws the camera's meshes, instead of in a pass of its own that a tiled GPU stores and loads back. What is rendered does
+     * not change.
+     *
+     * This applies to the cameras that render into a render target (outputRenderTarget, WebXR layers, multiview). The clear of the
+     * canvas is recorded only if lazyCanvasClear is true as well. Set it to false to issue every clear at once.
+     *
+     * Engine and WebGPUEngine import the lazy clear (AbstractEngine/abstractEngine.lazyClear, thinEngine.lazyClear for WebGL): a
+     * ThinEngine without them issues every clear at once.
+     */
+    public lazyClear = true;
+
+    /**
+     * Gets or sets a boolean indicating that the clear a scene issues for a camera that renders into the canvas is issued lazily as
+     * well (false by default, see lazyClear). What reads the canvas without the engine (canvas.toDataURL, a 2D context drawing the
+     * canvas, raw WebGL calls) from a hook that runs between the camera's clear and its first draw (an observer of a render target
+     * the camera renders first, for instance) then finds the canvas as it was before the clear.
+     * What the engine reads (readPixels...) and what the browser presents are not affected. Leave it false if such a hook exists.
+     */
+    public lazyCanvasClear = false;
+
+    /** @internal Set by a scene while it clears the target of a camera: clear() may then record the clear instead of issuing it */
+    public _deferClears = false;
+    /** @internal Whether a clear is recorded and not issued yet */
+    public _lazyClearPending = false;
+    /** @internal Whether a clear is recorded for the bound target: what draws into the bound target, or reads it, issues the clear first */
+    public _lazyClearArmed = false;
+    /** @internal The render target of the recorded clear (null: the default framebuffer, or no clear is recorded) */
+    public _lazyClearTarget: Nullable<RenderTargetWrapper> = null;
+    /** @internal The face, lod and layer the current render target is bound with (see _GetSubTarget) */
+    public _currentSubTarget = 0;
+
+    /**
+     * @internal
+     * Identifies the part of a render target that bindFramebuffer binds
+     * @param faceIndex the face of a cube texture
+     * @param lodLevel the lod level
+     * @param layer the layer of a 2D array texture, or the slice of a 3D texture
+     * @returns a number that differs for two different parts
+     */
+    public static _GetSubTarget(faceIndex: number, lodLevel: number, layer: number): number {
+        return faceIndex + lodLevel * 8 + layer * 256;
+    }
+
+    /**
+     * @internal
+     * Records a clear of the bound target instead of issuing it, if the engine can issue it later with the same result (see
+     * abstractEngine.lazyClear, without which every clear is issued at once). A clear recorded for the same target, with nothing
+     * issued in between, is completed by this one.
+     * @param _color the clear color
+     * @param _backBuffer whether the color is cleared
+     * @param _depth whether the depth is cleared
+     * @param _stencil whether the stencil is cleared
+     * @param _stencilClearValue the value the stencil is cleared with
+     * @returns true if the clear is recorded: false if it must be issued now
+     */
+    public _deferClear(_color: Nullable<IColor4Like>, _backBuffer: boolean, _depth: boolean, _stencil: boolean, _stencilClearValue: number): boolean {
+        return false;
+    }
+
+    /**
+     * @internal
+     * Whether the clear a scene issues for the bound target when it starts rendering a frame can be recorded: false if it must
+     * be the first thing the frame issues
+     * @returns true if it can
+     */
+    public _canDeferFrameClear(): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     * Issues the recorded clear, if any. The engine does it before anything that reads or writes the target of the clear; a scene
+     * does it once the camera has rendered.
+     */
+    public _flushLazyClear(): void {
+        if (this._lazyClearPending) {
+            this._flushRecordedLazyClear();
+        }
+    }
+
+    /**
      * Gets a boolean indicating that only power of 2 textures are supported
      * Please note that you can still use non power of 2 textures but in this case the engine will forcefully convert them
      */
@@ -1619,6 +1810,48 @@ export abstract class AbstractEngine {
      */
     public get currentViewport(): Nullable<IViewportLike> {
         return this._cachedViewport;
+    }
+
+    private readonly _fragmentViewport = { x: 0, y: 0, width: 0, height: 0 };
+
+    /**
+     * @internal
+     * Gets the current viewport in the coordinates the shaders give their fragments (gl_FragCoord in GLSL, the position builtin in WGSL), in
+     * pixels of the bound framebuffer. A viewport that does not start at the corner of the framebuffer (the eyes of a stereo rig side by side
+     * in one framebuffer) gets fragment coordinates that start at its origin: what is indexed by the position of a fragment on the screen
+     * (a tile of lights, a noise pattern) must be indexed relative to that origin and size to be the same in each viewport.
+     * The full framebuffer is returned until a viewport is set.
+     * @returns the origin and the size of the viewport (a shared object, read it right away)
+     */
+    public _getViewportInFragmentCoordinates(): Readonly<{ x: number; y: number; width: number; height: number }> {
+        const viewport = this._viewportCached;
+        const result = this._fragmentViewport;
+        // the viewport of the graphics API is made of integers
+        const width = Math.floor(viewport.z);
+        const height = Math.floor(viewport.w);
+        if (width <= 0 || height <= 0) {
+            result.x = 0;
+            result.y = 0;
+            result.width = this.getRenderWidth();
+            result.height = this.getRenderHeight();
+            return result;
+        }
+        result.x = Math.floor(viewport.x);
+        result.y = this._getViewportFragmentY(Math.floor(viewport.y), height);
+        result.width = width;
+        result.height = height;
+        return result;
+    }
+
+    /**
+     * @internal
+     * Gets the vertical origin of a viewport in fragment coordinates, from its origin in the coordinates of setViewport (from the bottom)
+     * @param y the vertical origin of the viewport, in pixels from the bottom of the framebuffer
+     * @param _height the height of the viewport, in pixels
+     * @returns the vertical origin of the viewport in fragment coordinates (gl_FragCoord starts at the bottom of the framebuffer)
+     */
+    protected _getViewportFragmentY(y: number, _height: number): number {
+        return y;
     }
 
     /**
@@ -1757,7 +1990,18 @@ export abstract class AbstractEngine {
             extension = extension.split("?")[0];
         }
 
-        const loaderPromise = AbstractEngine.GetCompatibleTextureLoader(extension, mimeType);
+        let loaderPromise = AbstractEngine.GetCompatibleTextureLoader(extension, mimeType);
+
+        // a dot in the query string (e.g. "texture.ktx2?v=1.2") hides the extension of the path
+        if (!loaderPromise && !forcedExtension) {
+            const pathExtension = GetExtensionFromUrl(url);
+            if (pathExtension !== extension) {
+                loaderPromise = AbstractEngine.GetCompatibleTextureLoader(pathExtension, mimeType);
+                if (loaderPromise) {
+                    extension = pathExtension;
+                }
+            }
+        }
 
         if (scene) {
             scene.addPendingData(texture);
@@ -1961,31 +2205,36 @@ export abstract class AbstractEngine {
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
             // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
 
+            const effectiveFormat = (texture.format !== -1 ? texture.format : format) ?? undefined;
+            const effectiveType = texture.type !== -1 ? texture.type : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+
             if (this._isUploadableDecodedPixels(buffer)) {
                 onload(<ImageBitmap>buffer);
             } else if (!fromData || isBase64) {
                 if (buffer && (typeof (<HTMLImageElement>buffer).decoding === "string" || (<ImageBitmap>buffer).close)) {
                     onload(<HTMLImageElement>buffer);
                 } else {
-                    AbstractEngine._FileToolsLoadImage(
+                    this._loadTextureImage(
                         url || "",
                         onload,
                         onInternalError,
                         scene ? scene.offlineProvider : null,
                         mimeType,
                         texture.invertY && this._features.needsInvertingBitmap ? { imageOrientation: "flipY" } : undefined,
-                        this
+                        effectiveFormat,
+                        effectiveType
                     );
                 }
             } else if (typeof buffer === "string" || buffer instanceof ArrayBuffer || ArrayBuffer.isView(buffer) || buffer instanceof Blob) {
-                AbstractEngine._FileToolsLoadImage(
+                this._loadTextureImage(
                     buffer,
                     onload,
                     onInternalError,
                     scene ? scene.offlineProvider : null,
                     mimeType,
                     texture.invertY && this._features.needsInvertingBitmap ? { imageOrientation: "flipY" } : undefined,
-                    this
+                    effectiveFormat,
+                    effectiveType
                 );
             } else if (buffer) {
                 onload(buffer);
@@ -2008,6 +2257,32 @@ export abstract class AbstractEngine {
      * @returns inlined code
      */
     public abstract inlineShaderCode(code: string): string;
+
+    /**
+     * Loads an image source for texture creation. Subclasses may override this to decode
+     * into uploadable pixel buffers when needed, falling back to the default FileTools loader.
+     * @param input URL, ArrayBuffer, ArrayBufferView, or Blob to load
+     * @param onLoad Callback invoked with the loaded image
+     * @param onError Callback invoked on load failure
+     * @param offlineProvider Optional offline provider
+     * @param mimeType Optional MIME type
+     * @param imageBitmapOptions Optional ImageBitmap decoding options
+     * @param _format Optional destination texture format
+     * @param _type Optional destination texture type
+     * @internal
+     */
+    protected _loadTextureImage(
+        input: string | ArrayBuffer | ArrayBufferView | Blob,
+        onLoad: (img: HTMLImageElement | ImageBitmap) => void,
+        onError: (message?: string, exception?: any) => void,
+        offlineProvider: Nullable<IOfflineProvider>,
+        mimeType: string = "",
+        imageBitmapOptions?: ImageBitmapOptions,
+        _format?: Nullable<number>,
+        _type?: Nullable<number>
+    ): void {
+        AbstractEngine._FileToolsLoadImage(input, onLoad, onError, offlineProvider, mimeType, imageBitmapOptions, this);
+    }
 
     /**
      * Gets a boolean indicating that the engine supports uniform buffers
@@ -2145,14 +2420,14 @@ export abstract class AbstractEngine {
      */
     // Not mixed with Version for tooling purpose.
     public static get NpmPackage(): string {
-        return "babylonjs@9.38.1";
+        return "babylonjs@9.40.0";
     }
 
     /**
      * Returns the current version of the framework
      */
     public static get Version(): string {
-        return "9.38.1";
+        return "9.40.0";
     }
 
     /**
@@ -3002,6 +3277,16 @@ export abstract class AbstractEngine {
             }
         });
         return request;
+    }
+
+    /**
+     * Applies the shared image URL cleaning and preprocessing steps if FileTools is registered.
+     * @param url Raw image URL
+     * @returns Cleaned and preprocessed image URL
+     * @internal
+     */
+    public static _FileToolsPrepareImageUrl(url: string): string {
+        return EngineFunctionContext.prepareImageUrl ? EngineFunctionContext.prepareImageUrl(url) : url;
     }
 
     /**

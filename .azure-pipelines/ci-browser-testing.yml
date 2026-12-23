@@ -2,11 +2,12 @@
 # Browser Testing Pipeline (Definition ID: 27)
 # Converted from Azure DevOps Classic Pipeline
 #
-# Nightly: Webkit and Firefox WebGL2 visualization tests, full Chrome WebGL2
-#          and WebGPU visualization runs against the production CDN, plus
-#          Google Closure Compiler validation. Visualization jobs check out the
-#          release tag served by the CDN and load that release's versioned CDN
-#          folder, so tests always match the engine under test.
+# Nightly: Webkit and Firefox WebGL2 visualization tests, and full Chrome
+#          WebGL2 and WebGPU visualization runs against the production CDN.
+#          Visualization jobs check out the release tag served by the CDN and
+#          load that release's versioned CDN folder, so tests always match the
+#          engine under test. Google Closure Compiler validation runs in GitHub
+#          Actions (.github/workflows/closure-compiler.yml).
 # Weekly (Saturday): Full performance test suite across all visualization tests
 #          (WebGL2 and WebGPU run one after the other in separate jobs).
 #
@@ -259,62 +260,6 @@ jobs:
                 testResultsFormat: JUnit
                 testResultsFiles: "./packages/tools/tests/junit.xml"
                 testRunTitle: "Nightly Chrome WebGPU ALL"
-
-    # ============================================================================
-    # COMPILE WITH CLOSURE
-    # Builds UMD with ES2020 target and validates with Google Closure Compiler
-    # ============================================================================
-    - job: ClosureCompile
-      displayName: "Compile with closure"
-      condition: ne(variables['Build.CronSchedule.DisplayName'], 'Weekly performance tests')
-      steps:
-          - checkout: self
-            clean: true
-            fetchTags: false
-
-          - task: UseNode@1
-            displayName: "Use Node 24.x"
-            inputs:
-                version: "24.x"
-
-          - task: JavaToolInstaller@0
-            displayName: "Use Java 21"
-            inputs:
-                versionSpec: "21"
-                jdkArchitectureOption: x64
-                jdkSourceOption: PreInstalled
-
-          # Install Closure Compiler outside the workspace. Installing it into the
-          # repository re-resolves the whole tree and fails on peer conflicts.
-          - script: |
-                set -e
-                npm ci
-                npm install --prefix "$(Agent.TempDirectory)/closure-compiler" --no-save --package-lock=false google-closure-compiler
-            displayName: "npm ci and install Closure Compiler"
-            env:
-                PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
-                PUPPETEER_SKIP_DOWNLOAD: "true"
-
-          - script: |
-                sed -i 's/ES5/ES2020/g' ./packages/public/umd/babylonjs/tsconfig.build.json
-                sed -i 's/ES5/ES2020/g' ./packages/public/umd/babylonjs-loaders/tsconfig.build.json
-                sed -i 's/ES5/ES2020/g' ./packages/public/umd/babylonjs-serializers/tsconfig.build.json
-            displayName: "change to ES2020"
-
-          - task: Npm@1
-            displayName: "build"
-            inputs:
-                command: custom
-                customCommand: "run build:umd"
-
-          - script: '"$(Agent.TempDirectory)/closure-compiler/node_modules/.bin/google-closure-compiler" --js ./packages/public/umd/babylonjs/babylon.max.js --js_output_file file.out.js'
-            displayName: "Test core"
-
-          - script: '"$(Agent.TempDirectory)/closure-compiler/node_modules/.bin/google-closure-compiler" --js ./packages/public/umd/babylonjs-loaders/babylonjs.loaders.js --js_output_file loaders.out.js'
-            displayName: "Test loaders"
-
-          - script: '"$(Agent.TempDirectory)/closure-compiler/node_modules/.bin/google-closure-compiler" --js ./packages/public/umd/babylonjs-serializers/babylonjs.serializers.js --js_output_file serializers.out.js'
-            displayName: "Test serializers"
 
     # ============================================================================
     # WEEKLY PERFORMANCE TESTS (Saturday)

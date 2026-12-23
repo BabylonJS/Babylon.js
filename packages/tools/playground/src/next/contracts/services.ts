@@ -3,7 +3,15 @@ import { type ComponentType } from "react";
 import { type IReadonlyObservable } from "core/index";
 import { type IService } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 
-import { type DeepReadonly, type DocumentOrigin, type EffectiveBackend, type IDocumentMetadata, type IPlaygroundDocument, type RuntimeProfile } from "./document";
+import {
+    type DeepReadonly,
+    type DocumentOrigin,
+    type EffectiveBackend,
+    type IDocumentMetadata,
+    type IPlaygroundDocument,
+    type IResolutionSnapshot,
+    type RuntimeProfile,
+} from "./document";
 import { type ConsoleLevel, type IExecutionSnapshot, type IRunError, type RunState } from "./runner";
 
 /**
@@ -25,10 +33,15 @@ export interface ISaveResult {
     revision: string;
 }
 
+/** Resolves the exact source being saved, without starting a preview. */
+export type ResolveSaveSnapshot = (document: DeepReadonly<IPlaygroundDocument>, signal: AbortSignal) => Promise<IResolutionSnapshot | undefined>;
+
 /** Owns the current document, its origin, dirty state, local drafts, and snippet load/save. */
 export interface IDocumentService extends IService<typeof DocumentServiceIdentity> {
     /** The current document. Deeply read-only; change it through the service operations. */
     readonly document: DeepReadonly<IPlaygroundDocument>;
+    /** Increments on new, load, or other wholesale replacement, but not on file edits, metadata changes, saves, or forks. */
+    readonly documentGeneration: number;
     /** Snippet metadata. */
     readonly metadata: Readonly<IDocumentMetadata>;
     /** Where the document came from. */
@@ -38,18 +51,26 @@ export interface IDocumentService extends IService<typeof DocumentServiceIdentit
     /** Fires after any change to the document, metadata, origin, or dirty state. */
     readonly onChanged: IReadonlyObservable<void>;
 
-    /** Starts a new document from the default template for a profile. */
-    newDocument(runtime: RuntimeProfile): void;
-    /** Loads a snippet (`"ID"` or `"ID#revision"`). Never rewrites or republishes it. */
-    loadSnippetAsync(id: string): Promise<void>;
+    /** Starts a document or resumes the workspace draft. History navigation may keep the outgoing snippet draft instead of discarding it. */
+    newDocument(runtime: RuntimeProfile, options?: { discardUnsavedChanges?: boolean; keepSnippetDraft?: boolean }): void;
+    /** Synchronously writes any pending draft. Returns true only when the latest edits are in local storage. If absent, edits are not recoverable. */
+    flushDraft?(): boolean;
+    /** Loads a snippet (`"ID"` or `"ID#revision"`). Rejects if current edits cannot be kept, unless the user explicitly chose to discard them. */
+    loadSnippetAsync(id: string, options?: { discardUnsavedChanges?: boolean; signal?: AbortSignal }): Promise<void>;
     /** Replaces one file's content. */
     setFileContent(path: string, content: string): void;
+    /** Adds a new authored file. */
+    addFile(path: string, content?: string): void;
+    /** Renames an authored file and updates the entry path when needed. */
+    renameFile(path: string, nextPath: string): void;
+    /** Removes an authored file. The last file cannot be removed. */
+    removeFile(path: string): void;
     /** Updates metadata. */
     setMetadata(metadata: Partial<IDocumentMetadata>): void;
     /** Saves a new revision of the current snippet (or a new snippet when unsaved). */
-    saveAsync(): Promise<ISaveResult>;
+    saveAsync(resolveSnapshot?: ResolveSaveSnapshot): Promise<ISaveResult>;
     /** Saves the current document as a new, independent snippet. */
-    forkAsync(): Promise<ISaveResult>;
+    forkAsync(resolveSnapshot?: ResolveSaveSnapshot): Promise<ISaveResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +162,10 @@ export interface IRunService extends IService<typeof RunServiceIdentity> {
     readonly backend: EffectiveBackend | undefined;
     /** Fires when state, errors, console, fps, or backend change. */
     readonly onChanged: IReadonlyObservable<void>;
+    /** Fires when the bounded console history changes. */
+    readonly onConsoleChanged: IReadonlyObservable<void>;
+    /** Fires when the run error history changes. */
+    readonly onErrorsChanged: IReadonlyObservable<void>;
 
     /** Attaches the runner frame to a host element (the preview pane, which owns size and layout). Returns a detach function. */
     attach(container: HTMLElement): () => void;

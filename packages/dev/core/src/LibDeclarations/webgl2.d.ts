@@ -86,4 +86,8 @@ interface WebGLProgram {
 
 interface WebGLUniformLocation {
     _currentState: any;
+    /** The units of the sampler uniforms of its program, if it is the location of a sampler (see WebGLPipelineContext._samplerUnits) */
+    _samplerUnits?: number[];
+    /** The index of its sampler in _samplerUnits */
+    _samplerIndex?: number;
 }

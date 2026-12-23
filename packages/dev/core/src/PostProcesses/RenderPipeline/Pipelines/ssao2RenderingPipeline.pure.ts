@@ -336,7 +336,7 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
     private _blurHPostProcess: PostProcess;
     private _blurVPostProcess: PostProcess;
     private _ssaoCombinePostProcess: PostProcess;
-    private _currentCameraMode = -1;
+    private _isSSAOEffectPrepared = false;
 
     /**
      * Gets active scene
@@ -505,21 +505,37 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
     // pass is skipped while its effect compiles, and the SSAO effect may already be ready; without a camera,
     // ThinSSAO2PostProcess.bind returns before binding its uniforms and random texture. Not when the SSAO pass is activated:
     // an intermediate camera activates it without applying it, so cameras of different modes sharing the pipeline would
-    // switch the shader variant every frame. Set the camera before updateEffect(): the defines read its mode.
+    // switch the shader variant every frame. Set the camera before any effect update: the defines read its mode. The first draw
+    // rebuilds the effect, which the thin pipeline built under the pipeline name before the SSAO pass renamed it "ssao", so that
+    // defines customized by shader code processing registered for "ssao" apply. A normal-space sync on that draw rebuilds it for
+    // this camera already, so it is not rebuilt again. Code-only hooks that leave the defines unchanged get the engine's cached
+    // effect, as for any effect. Later draws compare the camera's mode with the mode the effect was built for, not with the last
+    // camera's: other effect updates (epsilon, samples) build the variant of whatever camera the SSAO pass holds.
     private _prepareSSAOEffect(): void {
-        this._syncNormalsInWorldSpace();
+        const ssaoPostProcess = this._thinSSAORenderingPipeline._ssaoPostProcess;
         const camera = this._scene.activeCamera;
-        this._thinSSAORenderingPipeline._ssaoPostProcess.camera = camera;
-        if (camera && this._currentCameraMode !== camera.mode) {
-            this._currentCameraMode = camera.mode;
-            this._thinSSAORenderingPipeline._ssaoPostProcess.updateEffect();
+        ssaoPostProcess.camera = camera;
+        const isEffectUpdated = this._syncNormalsInWorldSpace();
+        if (camera && !this._isSSAOEffectPrepared) {
+            this._isSSAOEffectPrepared = true;
+            if (!isEffectUpdated) {
+                ssaoPostProcess.updateEffect();
+            }
+        } else {
+            ssaoPostProcess.updateEffectForCameraMode();
         }
     }
 
-    private _syncNormalsInWorldSpace(): void {
+    // Returns true if the normal space changed, which updates the SSAO effect.
+    private _syncNormalsInWorldSpace(): boolean {
         const renderer = this._forceGeometryBuffer ? this._geometryBufferRenderer : this._prePassRenderer;
         const normalsInWorldSpace = !!renderer?.generateNormalsInWorldSpace;
-        this._thinSSAORenderingPipeline._ssaoPostProcess.normalsInWorldSpace = normalsInWorldSpace;
+        const ssaoPostProcess = this._thinSSAORenderingPipeline._ssaoPostProcess;
+        if (ssaoPostProcess.normalsInWorldSpace === normalsInWorldSpace) {
+            return false;
+        }
+        ssaoPostProcess.normalsInWorldSpace = normalsInWorldSpace;
+        return true;
     }
 
     /** @internal */

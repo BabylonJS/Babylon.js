@@ -21,6 +21,7 @@ import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type Animation } from "../Animations/animation.pure";
 import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type PrePassEffectConfiguration } from "../Rendering/prePassEffectConfiguration";
+import { type PrePassRenderTarget } from "../Materials/Textures/prePassRenderTarget";
 import { AbstractEngine } from "../Engines/abstractEngine.pure";
 import { GetExponentOfTwo } from "../Misc/tools.functions";
 import { type IAssetContainer } from "core/IAssetContainer";
@@ -271,8 +272,10 @@ export class PostProcess {
     private _options: number | { width: number; height: number };
     private _reusable = false;
     private _renderId = 0;
-    private _textureType: number;
-    private _textureFormat: number;
+    /** @internal The type of the textures of the post process */
+    public _textureType: number;
+    /** @internal The format of the textures of the post process */
+    public _textureFormat: number;
     /** @internal */
     private _shaderLanguage: ShaderLanguage;
 
@@ -324,6 +327,24 @@ export class PostProcess {
      * @internal
      */
     public _prePassEffectConfiguration: PrePassEffectConfiguration;
+
+    /**
+     * Set if this post process keeps state sized from its input (a depth map, a history): "shared" by the cameras it processes, which the
+     * prepass renderer then renders at the size of the canvas, or kept "perCamera", which a render target texture rendering it shares with
+     * its camera (that camera then renders at the size of the canvas too, like the prepass of the texture)
+     * @internal
+     */
+    public _prePassSizedState?: "shared" | "perCamera";
+
+    /**
+     * The prepass target linked as the input of this post process, and the input the prepass renderer installed (that target's, or a
+     * custom output): the renderer takes back only that input, not one the app has set since
+     * @internal
+     */
+    public _prePassLink?: Nullable<PrePassRenderTarget>;
+
+    /** @internal */
+    public _prePassInput?: Nullable<RenderTargetWrapper>;
 
     /**
      * Returns the fragment url or shader name used in the post process.
@@ -477,6 +498,12 @@ export class PostProcess {
 
     protected readonly _effectWrapper: EffectWrapper;
     protected readonly _useExistingThinPostProcess: boolean;
+    /**
+     * Whether the effect wrapper belongs to this post process and must be disposed with it.
+     * Subclasses that create their own wrapper and pass it in `options.effectWrapper` set this to true after calling super.
+     * @internal
+     */
+    protected _ownsEffectWrapper: boolean;
 
     /**
      * Creates a new instance PostProcess
@@ -583,6 +610,7 @@ export class PostProcess {
         }
 
         this._useExistingThinPostProcess = !!effectWrapper;
+        this._ownsEffectWrapper = !effectWrapper;
 
         this._effectWrapper =
             effectWrapper ??
@@ -883,8 +911,13 @@ export class PostProcess {
         const engine = scene.getEngine();
         const maxSize = engine.getCaps().maxTextureSize;
 
-        const requiredWidth = ((sourceTexture ? sourceTexture.width : this._engine.getRenderWidth(true)) * <number>this._options) | 0;
-        const requiredHeight = ((sourceTexture ? sourceTexture.height : this._engine.getRenderHeight(true)) * <number>this._options) | 0;
+        // a ratio keeps at least one pixel on each axis (a 1-pixel wide output at ratio 0.5 is 1 pixel wide, not 0); an explicit size leaves 0
+        let requiredWidth = ((sourceTexture ? sourceTexture.width : this._engine.getRenderWidth(true)) * <number>this._options) | 0;
+        let requiredHeight = ((sourceTexture ? sourceTexture.height : this._engine.getRenderHeight(true)) * <number>this._options) | 0;
+        if (typeof this._options === "number") {
+            requiredWidth = Math.max(1, requiredWidth);
+            requiredHeight = Math.max(1, requiredHeight);
+        }
 
         let desiredWidth = (<PostProcessOptions>this._options).width || requiredWidth;
         let desiredHeight = (<PostProcessOptions>this._options).height || requiredHeight;
@@ -901,8 +934,8 @@ export class PostProcess {
                 const currentViewport = engine.currentViewport;
 
                 if (currentViewport) {
-                    desiredWidth *= currentViewport.width;
-                    desiredHeight *= currentViewport.height;
+                    desiredWidth = Math.max(1, desiredWidth * currentViewport.width);
+                    desiredHeight = Math.max(1, desiredHeight * currentViewport.height);
                 }
             }
 
@@ -1073,7 +1106,7 @@ export class PostProcess {
     public dispose(camera?: Camera): void {
         camera = camera || this._camera;
 
-        if (!this._useExistingThinPostProcess) {
+        if (this._ownsEffectWrapper) {
             this._effectWrapper.dispose();
         }
 

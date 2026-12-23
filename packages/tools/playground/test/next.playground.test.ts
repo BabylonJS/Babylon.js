@@ -17,6 +17,6 @@ test("Playground preview shell loads", async ({ page }) => {
     // Set once the shell and every core service are created, whichever stream provides them.
     await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
     // The central content was registered and rendered. Replace with a workspace element when the workspace lands.
-    await expect(page.getByTestId("playground-next-welcome")).toBeVisible();
+    await expect(page.getByTestId("playground-next-workspace")).toBeVisible();
     expect(errors).toEqual([]);
 });

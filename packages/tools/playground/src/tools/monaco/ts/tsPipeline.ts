@@ -1,6 +1,8 @@
 // ts/tsPipeline.ts
 import { typescript } from "monaco-editor/esm/vs/languages/features/register.all";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api";
+import { CreateTsCompilerClient, type ITsCompilerClient } from "./tsCompilerClient";
+import { type ITsEmitOutput } from "./tsEmit";
 
 /**
  *
@@ -60,6 +62,7 @@ export class TsPipeline {
     private _extraLibUris = new Set<string>();
     private _extraLibDisposables: monaco.IDisposable[] = [];
     private _setupDone = false;
+    private _compiler: ITsCompilerClient | null = null;
 
     setup(libContent: string) {
         if (!this._setupDone) {
@@ -156,26 +159,31 @@ declare module "blob:*";`;
         return monaco.editor.createModel(code, "typescript", uri);
     }
 
-    async emitOneAsync(path: string): Promise<{
-        js: string;
-        map?: string;
-    }> {
+    private _getCompiler(): ITsCompilerClient {
+        if (!this._compiler) {
+            this._compiler = CreateTsCompilerClient();
+        }
+        return this._compiler;
+    }
+
+    async emitFilesAsync(files: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<Record<string, ITsEmitOutput>> {
+        return await this._getCompiler().emitFilesAsync(files, signal);
+    }
+
+    async emitOneAsync(path: string, source?: string, signal?: AbortSignal): Promise<ITsEmitOutput> {
         const clean = path.replace(/^\//, "");
         const uri = monaco.Uri.parse(`file:///pg/${clean}`);
-        const wf = await typescript.getTypeScriptWorker();
-        const svc = await wf(uri);
-        const out = await svc.getEmitOutput(uri.toString());
-        if (out.emitSkipped) {
-            throw new Error(`Emit skipped for ${clean}`);
+        const code = source ?? monaco.editor.getModel(uri)?.getValue();
+        if (code === undefined) {
+            throw new Error(`No source available for ${clean}`);
         }
 
-        const jsFile = out.outputFiles.find((f) => f.name.endsWith(".js"));
-        if (!jsFile) {
+        const outputs = await this.emitFilesAsync({ [clean]: code }, signal);
+        const emitted = outputs[clean];
+        if (!emitted) {
             throw new Error(`No JS output for ${clean}`);
         }
-
-        const mapFile = out.outputFiles.find((f) => f.name.endsWith(".js.map"));
-        return { js: jsFile.text, map: mapFile?.text };
+        return emitted;
     }
 
     /**
@@ -233,6 +241,8 @@ export {};
     }
 
     dispose() {
+        this._compiler?.dispose();
+        this._compiler = null;
         // Dispose all extra lib disposables
         for (const disposable of this._extraLibDisposables) {
             try {

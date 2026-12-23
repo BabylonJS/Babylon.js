@@ -61,6 +61,7 @@ export class RenderTargetWrapper {
      * @param disposeExisting True to dispose the existing depth/stencil texture (if any) before replacing it (default: true)
      */
     public setDepthStencilTexture(texture: Nullable<InternalTexture>, disposeExisting = true) {
+        this._flushLazyClear(texture);
         if (disposeExisting && this._depthStencilTexture) {
             this._depthStencilTexture.dispose();
         }
@@ -241,6 +242,7 @@ export class RenderTargetWrapper {
             return value;
         }
 
+        this._flushLazyClear();
         const result = this._isMulti
             ? this._engine.updateMultipleRenderTargetTextureSampleCount(this, value, initializeBuffers)
             : this._engine.updateRenderTargetTextureSampleCount(this, value);
@@ -264,6 +266,7 @@ export class RenderTargetWrapper {
      * Generates mipmaps for each texture of the render target
      */
     public generateMipMaps(): void {
+        this._flushLazyClear();
         if (this._engine._currentRenderTarget === this) {
             if (this.isMulti) {
                 this._engine.unBindMultiColorAttachmentFramebuffer(this, true);
@@ -296,10 +299,33 @@ export class RenderTargetWrapper {
     }
 
     /**
+     * Issues the clear the engine recorded for this render target, if any (see AbstractEngine.lazyClear): what reads or changes
+     * the attachments of the render target without binding it calls this first. The clear is issued as well if the render target
+     * is given an attachment of the target of the clear, or a texture that wraps the same GPU resource as one: what is drawn into
+     * the render target is then drawn into that target.
+     * @param texture a texture the render target is about to be given
+     */
+    protected _flushLazyClear(texture: Nullable<InternalTexture> = null): void {
+        const engine = this._engine;
+        if (engine._lazyClearPending) {
+            engine._flushLazyClearOfRenderTarget(this);
+            if (texture && engine._lazyClearTarget) {
+                engine._flushLazyClearOfTexture(texture);
+            }
+        }
+    }
+
+    /**
      * Sets the render target texture(s)
      * @param textures texture(s) to set
      */
     public setTextures(textures: Nullable<InternalTexture> | Nullable<InternalTexture[]>): void {
+        if (Array.isArray(textures)) {
+            for (let index = 0; index < textures.length; index++) {
+                this._flushLazyClear(textures[index]);
+            }
+        }
+        this._flushLazyClear(Array.isArray(textures) ? null : textures);
         if (Array.isArray(textures)) {
             this._textures = textures;
         } else if (textures) {
@@ -316,6 +342,7 @@ export class RenderTargetWrapper {
      * @param disposePrevious If this function should dispose the previous texture
      */
     public setTexture(texture: InternalTexture, index: number = 0, disposePrevious: boolean = true): void {
+        this._flushLazyClear(texture);
         if (!this._textures) {
             this._textures = [];
         }
@@ -336,6 +363,7 @@ export class RenderTargetWrapper {
      * @param faces The faces of each texture to be set
      */
     public setLayerAndFaceIndices(layers: number[], faces: number[]) {
+        this._flushLazyClear();
         this._layerIndices = layers;
         this._faceIndices = faces;
     }
@@ -347,6 +375,7 @@ export class RenderTargetWrapper {
      * @param face The face of the texture to be set
      */
     public setLayerAndFaceIndex(index: number = 0, layer?: number, face?: number): void {
+        this._flushLazyClear();
         if (!this._layerIndices) {
             this._layerIndices = [];
         }
@@ -380,6 +409,7 @@ export class RenderTargetWrapper {
         format: number = Constants.TEXTUREFORMAT_DEPTH32_FLOAT,
         label?: string
     ): InternalTexture {
+        this._flushLazyClear();
         this._depthStencilTexture?.dispose();
 
         this._depthStencilTextureWithStencil = generateStencil;
@@ -414,6 +444,8 @@ export class RenderTargetWrapper {
      * @param renderTarget Destination renderTarget
      */
     public shareDepth(renderTarget: RenderTargetWrapper): void {
+        this._flushLazyClear();
+        renderTarget._flushLazyClear();
         if (this._depthStencilTexture) {
             if (renderTarget._depthStencilTexture) {
                 renderTarget._depthStencilTexture.dispose();
@@ -429,6 +461,7 @@ export class RenderTargetWrapper {
      * @internal
      */
     public _swapAndDie(target: InternalTexture): void {
+        this._flushLazyClear();
         if (this.texture) {
             this.texture._swapAndDie(target);
         }
@@ -582,6 +615,7 @@ export class RenderTargetWrapper {
 
     /** @internal */
     public _rebuild(): void {
+        this._flushLazyClear();
         const rtw = this._cloneRenderTargetWrapper();
         if (!rtw) {
             return;
@@ -617,6 +651,7 @@ export class RenderTargetWrapper {
      * Releases the internal render textures
      */
     public releaseTextures(): void {
+        this._flushLazyClear();
         if (this._textures) {
             for (let i = 0; i < this._textures.length; ++i) {
                 this._textures[i].dispose();
@@ -630,6 +665,7 @@ export class RenderTargetWrapper {
      * @param disposeOnlyFramebuffers true if only the frame buffers should be released (used for the WebGL engine). If false, all the textures will also be released
      */
     public dispose(disposeOnlyFramebuffers = false): void {
+        this._flushLazyClear();
         if (!disposeOnlyFramebuffers) {
             this._depthStencilTexture?.dispose();
             this._depthStencilTexture = null;

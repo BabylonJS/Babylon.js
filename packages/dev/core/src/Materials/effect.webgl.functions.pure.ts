@@ -51,7 +51,8 @@ export async function generatePipelineContext(
     const fragment = shaderDef.fragment || shaderDef.fragmentSource || shaderDef;
     const globalDefines = _GetGlobalDefines()?.split("\n") || [];
     const defines = [...(options.defines || []), ...(options.addGlobalDefines ? globalDefines : [])];
-    const key = options.key?.replace(/\r/g, "").split("\n").join("|") || vertex + "+" + fragment + "@" + defines.join("|");
+    // Same name as the effect builds for its pipeline (carriage returns included), so the effect finds the precompiled pipeline
+    const key = options.key?.split("\n").join("|") || vertex + "+" + fragment + "@" + defines.join("|");
     // defaults, extended with optionally provided options
     const processorOptions: _IProcessingOptions = {
         defines,

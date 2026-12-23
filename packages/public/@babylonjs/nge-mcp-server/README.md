@@ -33,7 +33,8 @@ The aggregate [`@babylonjs/mcp-servers`](https://www.npmjs.com/package/@babylonj
 ## Local Development
 
 ```sh
+npm run build -w @babylonjs/mcp-servers
 npm run build -w @babylonjs/nge-mcp-server
 ```
 
-The build compiles `@tools/nge-mcp-server` and copies its bundled executable into this package.
+The aggregate `@babylonjs/mcp-servers` build compiles `@tools/nge-mcp-server`; this package's build copies that bundled executable. Nx builds the aggregate first (`npm run build:es6:tools`).

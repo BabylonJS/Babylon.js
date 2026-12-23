@@ -77,9 +77,18 @@ function autoRespondGetInfo(ws: WebSocket, name: string | (() => string)): void 
 describe("Inspector Bridge", () => {
     let bridge: IBridgeHandle;
 
+    // Generous timeouts keep slow CI agents from dropping live sessions; tests that need a timeout to expire restart with a short one.
+    // A sessions request can wait for registration and then for getInfo, so both together must stay below sendAndReceive's 5 s deadline.
+    const liveTimeoutMs = 2000;
+
+    async function restartBridgeAsync(timeouts: { sessionWaitTimeoutMs?: number; infoTimeoutMs?: number }) {
+        bridge.shutdown();
+        bridge = await StartBridge({ browserPort: 0, cliPort: 0, sessionWaitTimeoutMs: liveTimeoutMs, infoTimeoutMs: liveTimeoutMs, ...timeouts });
+    }
+
     beforeEach(async () => {
         vi.spyOn(console, "log").mockImplementation(() => {});
-        bridge = await StartBridge({ browserPort: 0, cliPort: 0, sessionWaitTimeoutMs: 200, infoTimeoutMs: 200 });
+        bridge = await StartBridge({ browserPort: 0, cliPort: 0, sessionWaitTimeoutMs: liveTimeoutMs, infoTimeoutMs: liveTimeoutMs });
     });
 
     afterEach(() => {
@@ -112,15 +121,10 @@ describe("Inspector Bridge", () => {
     });
 
     it("returns empty session list when no browser is connected", async () => {
+        await restartBridgeAsync({ sessionWaitTimeoutMs: 200 });
         const cli = await connect(bridge.cliPort);
 
-        // WaitForSession has a default 5s timeout. We need it to time out.
-        // Use a short timeout by sending sessions request and waiting.
-        const responsePromise = sendAndReceive<SessionsResponse>(cli, { type: "sessions" });
-
-        // Wait for the bridge's WaitForSession to time out (default 5s).
-        // This test may take up to 5s.
-        const response = await responsePromise;
+        const response = await sendAndReceive<SessionsResponse>(cli, { type: "sessions" });
 
         expect(response.type).toBe("sessionsResponse");
         expect(response.sessions).toHaveLength(0);
@@ -129,6 +133,7 @@ describe("Inspector Bridge", () => {
     });
 
     it("removes session when browser disconnects", async () => {
+        await restartBridgeAsync({ sessionWaitTimeoutMs: 200 });
         const browser = await connect(bridge.browserPort);
         autoRespondGetInfo(browser, "Temporary Scene");
         browser.send(JSON.stringify({ type: "register", name: "Temporary Scene" }));
@@ -319,6 +324,7 @@ describe("Inspector Bridge", () => {
     });
 
     it("removes session that does not respond to getInfo", async () => {
+        await restartBridgeAsync({ infoTimeoutMs: 200 });
         const browser = await connect(bridge.browserPort);
         // Register but do NOT set up autoRespondGetInfo, so getInfo will time out.
         browser.send(JSON.stringify({ type: "register", name: "Dead Session" }));

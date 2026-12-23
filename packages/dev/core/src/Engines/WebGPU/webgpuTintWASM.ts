@@ -23,7 +23,8 @@ export interface TwgslOptions {
 /** @internal */
 export class WebGPUTintWASM {
     // Default twgsl options.
-    private static readonly _TwgslDefaultOptions: TwgslOptions = {
+    /** @internal */
+    public static readonly _TwgslDefaultOptions: TwgslOptions = {
         jsPath: `${Tools._DefaultCdnUrl}/twgsl/twgsl.js`,
         wasmPath: `${Tools._DefaultCdnUrl}/twgsl/twgsl.wasm`,
     };
@@ -33,6 +34,34 @@ export class WebGPUTintWASM {
     public static DisableUniformityAnalysis = false;
 
     private static _Twgsl: any = null;
+    private static _LoadedTwgslOptions: TwgslOptions | undefined = undefined;
+
+    /** @internal */
+    public static _IsTwgslLoaded(): boolean {
+        return !!WebGPUTintWASM._Twgsl;
+    }
+
+    /** @internal */
+    public static _AreTwgslOptionsCompatibleWithLoaded(requested: TwgslOptions): boolean {
+        if (!WebGPUTintWASM._Twgsl) {
+            return true;
+        }
+        const resolvedRequested = {
+            ...WebGPUTintWASM._TwgslDefaultOptions,
+            ...requested,
+        };
+        if (resolvedRequested.twgsl) {
+            return resolvedRequested.twgsl === WebGPUTintWASM._Twgsl;
+        }
+        const loaded = WebGPUTintWASM._LoadedTwgslOptions;
+        if (loaded) {
+            if (loaded.twgsl) {
+                return false;
+            }
+            return resolvedRequested.jsPath === loaded.jsPath && resolvedRequested.wasmPath === loaded.wasmPath;
+        }
+        return false;
+    }
 
     // eslint-disable-next-line @typescript-eslint/naming-convention
     public async initTwgsl(twgslOptions?: TwgslOptions): Promise<void> {
@@ -48,6 +77,7 @@ export class WebGPUTintWASM {
 
         if (twgslOptions.twgsl) {
             WebGPUTintWASM._Twgsl = twgslOptions.twgsl;
+            WebGPUTintWASM._LoadedTwgslOptions = { ...twgslOptions };
             return;
         }
 
@@ -56,8 +86,11 @@ export class WebGPUTintWASM {
         }
 
         if ((self as any).twgsl) {
-            // eslint-disable-next-line require-atomic-updates
-            WebGPUTintWASM._Twgsl = await (self as any).twgsl(Tools.GetBabylonScriptURL(twgslOptions.wasmPath!));
+            const loadedTwgsl = await (self as any).twgsl(Tools.GetBabylonScriptURL(twgslOptions.wasmPath!));
+            if (!WebGPUTintWASM._Twgsl) {
+                WebGPUTintWASM._Twgsl = loadedTwgsl;
+                WebGPUTintWASM._LoadedTwgslOptions = { ...twgslOptions };
+            }
             return;
         }
 

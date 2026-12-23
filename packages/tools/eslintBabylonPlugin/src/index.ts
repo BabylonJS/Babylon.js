@@ -819,6 +819,29 @@ const plugin: IPlugin = {
                 };
             },
         },
+        "no-inner-html": {
+            meta: {
+                type: "problem",
+                schema: [],
+                messages: {
+                    useDomApis: "Use DOM APIs such as textContent or replaceChildren() instead of innerHTML.",
+                },
+            },
+            create(context: eslint.Rule.RuleContext) {
+                return {
+                    MemberExpression(node: ESTree.MemberExpression) {
+                        const { computed, property } = node;
+                        const matches = computed
+                            ? (property.type === "Literal" && property.value === "innerHTML") ||
+                              (property.type === "TemplateLiteral" && property.expressions.length === 0 && property.quasis[0].value.cooked === "innerHTML")
+                            : property.type === "Identifier" && property.name === "innerHTML";
+                        if (matches) {
+                            context.report({ node: property, messageId: "useDomApis" });
+                        }
+                    },
+                };
+            },
+        },
         "no-super-in-accessor": {
             meta: {
                 type: "problem",

@@ -352,14 +352,22 @@ export function PercentToRange(percent: number, min: number, max: number): numbe
 
 /**
  * Returns the highest common factor of two integers.
+ * The result is never negative, and the HCF of a number and 0 is the absolute value of that number.
  * @param a first parameter
  * @param b second parameter
- * @returns HCF of a and b
+ * @returns HCF of a and b, or NaN if a or b is not finite
  */
 export function HighestCommonFactor(a: number, b: number): number {
-    const r: number = a % b;
-    if (r === 0) {
-        return b;
+    // a % b is NaN for b = 0 or an infinite a, which never reaches 0 and used to recurse until the stack overflowed
+    if (!isFinite(a) || !isFinite(b)) {
+        return NaN;
     }
-    return HighestCommonFactor(b, r);
+    a = Math.abs(a);
+    b = Math.abs(b);
+    while (b !== 0) {
+        const r = a % b;
+        a = b;
+        b = r;
+    }
+    return a;
 }

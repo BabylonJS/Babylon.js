@@ -59,7 +59,7 @@ export class HTML3DAnnotationElement extends LitElement {
     private readonly _internals = this.attachInternals();
     private readonly _mutationObserver = new MutationObserver((mutations) => {
         if (mutations.some((mutation) => mutation.type === "childList")) {
-            this._sanitizeInnerHTML();
+            this._removeWhitespaceOnlyContent();
         }
     });
     private _viewerAttachment: Nullable<IDisposable> = null;
@@ -101,7 +101,7 @@ export class HTML3DAnnotationElement extends LitElement {
             }
 
             this._mutationObserver.observe(this, { childList: true, characterData: true });
-            this._sanitizeInnerHTML();
+            this._removeWhitespaceOnlyContent();
 
             const viewerElement = this.parentElement;
             const hotSpotResult = new ViewerHotSpotResult();
@@ -163,9 +163,12 @@ export class HTML3DAnnotationElement extends LitElement {
         }
     }
 
-    private _sanitizeInnerHTML() {
-        if (this.innerHTML.trim().length === 0) {
-            this.innerHTML = "";
+    private _removeWhitespaceOnlyContent() {
+        if (
+            this.hasChildNodes() &&
+            Array.from(this.childNodes).every((node) => node.nodeType === Node.TEXT_NODE && !node.nodeValue?.trim() && !node.nodeValue?.includes("\u00a0"))
+        ) {
+            this.replaceChildren();
         }
     }
 }

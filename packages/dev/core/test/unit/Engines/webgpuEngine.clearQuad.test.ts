@@ -10,6 +10,11 @@ import { type Effect } from "core/Materials/effect.pure";
 import { Deferred } from "core/Misc/deferred";
 import { Observable } from "core/Misc/observable.pure";
 
+// A shader module that compiles without messages
+function CreateShaderModule(): GPUShaderModule {
+    return { getCompilationInfo: async () => ({ messages: [] }) } as unknown as GPUShaderModule;
+}
+
 function MockWebGPU() {
     const device = {
         features: new Set(),
@@ -19,7 +24,7 @@ function MockWebGPU() {
         createCommandEncoder: vi.fn(),
         createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn() })),
         createSampler: vi.fn(),
-        createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => ({})),
+        createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => CreateShaderModule()),
         destroy: vi.fn(),
         queue: { writeBuffer: vi.fn() },
     };
@@ -81,8 +86,8 @@ describe("WebGPUEngine clear quad initialization", () => {
         MockWebGPU();
         const engine = CreateEngineWithoutSwapChain();
         const becameReady = vi.fn();
-        vi.spyOn(engine, "createEffect").mockImplementation((...args) => {
-            const effect = WebGPUEngine.prototype.createEffect.call(engine, ...args);
+        vi.spyOn(engine, "_createUncachedEffect").mockImplementation((...args) => {
+            const effect = WebGPUEngine.prototype._createUncachedEffect.call(engine, ...args);
             // Report the synchronously compiled WGSL effect as pending until observer setup.
             const isReady = vi.spyOn(effect, "isReady").mockReturnValue(false);
             effect.onErrorObservable = new Observable<Effect>(() => {
@@ -105,7 +110,7 @@ describe("WebGPUEngine clear quad initialization", () => {
             if (label === "vertex") {
                 throw new Error("clear quad shader failed");
             }
-            return {};
+            return CreateShaderModule();
         });
 
         await expect(WebGPUEngine.CreateAsync(document.createElement("canvas"))).rejects.toThrow("clear quad shader failed");

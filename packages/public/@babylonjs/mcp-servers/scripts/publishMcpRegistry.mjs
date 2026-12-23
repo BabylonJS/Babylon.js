@@ -49,7 +49,7 @@ export const parsePublishArguments = (argv) => {
 };
 
 /**
- * Returns a copy of the environment without the DNS signing key, for subprocesses that do not need it.
+ * Returns a copy of the environment without the registry signing key, for subprocesses that do not need it.
  */
 export const withoutPrivateKey = (env) => {
     const { [PrivateKeyVariable]: _privateKey, ...rest } = env;
@@ -161,13 +161,13 @@ export const getMcpRegistryPublicationState = async (serverJson, fetchImpl = fet
 };
 
 /**
- * Builds the publisher invocations. The DNS signing key is never placed in arguments; only the login
+ * Builds the publisher invocations. The registry signing key is never placed in arguments; only the login
  * command receives it, through its environment.
  */
 export const createMcpRegistryPublishCommands = (repositoryRoot, publisherPath, packageDirectories) => [
     {
         command: publisherPath,
-        args: ["login", "dns", "--domain", McpRegistryDomain],
+        args: ["login", "http", "--domain", McpRegistryDomain],
         cwd: repositoryRoot,
         needsPrivateKey: true,
     },

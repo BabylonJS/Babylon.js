@@ -1,24 +1,36 @@
-import { MakeModularTool } from "shared-ui-components/modularTool/modularTool";
+import "./editor/monacoWorkerSetup";
 
-import { MockDocumentServiceDefinition, MockEditorServiceDefinition, MockRunServiceDefinition } from "./mocks/mockServices";
+import { MakeModularTool } from "shared-ui-components/modularTool/modularTool";
+import { ShellContainerName } from "shared-ui-components/modularTool/services/shellService";
+
+import { DocumentServiceDefinition } from "./document/documentService";
+import { EditorServiceDefinition } from "./editor/editorService";
 import { MakeReadyServiceDefinition } from "./readyService";
 import { ResolverServiceDefinition } from "./resolve/resolverService";
-import { WelcomeServiceDefinition } from "./shell/welcomeService";
+import { RunServiceDefinition } from "./runtime/adapters/classic/runServiceDefinition";
+import { NarrowWorkspaceQuery } from "./components/workspace";
+import { MakeWorkspaceServiceDefinition } from "./shell/workspaceService";
 
 const RootElement = document.getElementById("root")!;
+RootElement.style.containerName = ShellContainerName;
+RootElement.style.containerType = "size";
 
 // Each stream replaces its mock here with the real service when it lands.
 MakeModularTool({
     namespace: "Playground",
     containerElement: RootElement,
+    fitContainer: true,
     serviceDefinitions: [
-        MockDocumentServiceDefinition,
-        MockEditorServiceDefinition,
+        DocumentServiceDefinition,
+        EditorServiceDefinition,
         ResolverServiceDefinition,
-        MockRunServiceDefinition,
-        WelcomeServiceDefinition,
+        RunServiceDefinition,
+        MakeWorkspaceServiceDefinition(RootElement, { run: true, save: true }),
         MakeReadyServiceDefinition(RootElement),
     ],
-    toolbarMode: "compact",
+    toolbarMode: "full",
+    rightPaneDefaultCollapsed: matchMedia(NarrowWorkspaceQuery).matches,
+    rightPaneDefaultWidth: 560,
+    rightPaneMinWidth: 320,
     showThemeSelector: true,
 });

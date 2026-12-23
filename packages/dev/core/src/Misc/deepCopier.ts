@@ -21,15 +21,13 @@ const CloneValue = (source: any, destinationObject: any, shallowCopyValues: bool
     return null;
 };
 
-function GetAllPropertyNames(obj: any): string[] {
-    const props: string[] = [];
+function GetAllPropertyNames(obj: any): Set<string> {
+    const props = new Set<string>();
 
     do {
         const propNames = Object.getOwnPropertyNames(obj);
         for (const prop of propNames) {
-            if (props.indexOf(prop) === -1) {
-                props.push(prop);
-            }
+            props.add(prop);
         }
     } while ((obj = Object.getPrototypeOf(obj)));
 
@@ -50,6 +48,18 @@ export class DeepCopier {
      * @remarks shallowCopyValues will not instantite the copied values which makes it only usable for "JSON objects"
      */
     public static DeepCopy(source: any, destination: any, doNotCopyList?: string[], mustCopyList?: string[], shallowCopyValues = false): void {
+        DeepCopier._DeepCopy(source, destination, doNotCopyList, mustCopyList, shallowCopyValues);
+    }
+
+    /** @internal */
+    public static _DeepCopy(
+        source: any,
+        destination: any,
+        doNotCopyList?: string[],
+        mustCopyList?: string[],
+        shallowCopyValues = false,
+        shouldSkipProperty?: (prop: string) => boolean
+    ): void {
         const properties = GetAllPropertyNames(source);
         for (const prop of properties) {
             if (prop[0] === "_" && (!mustCopyList || mustCopyList.indexOf(prop) === -1)) {
@@ -61,6 +71,10 @@ export class DeepCopier {
             }
 
             if (doNotCopyList && doNotCopyList.indexOf(prop) !== -1) {
+                continue;
+            }
+
+            if (shouldSkipProperty && shouldSkipProperty(prop)) {
                 continue;
             }
 

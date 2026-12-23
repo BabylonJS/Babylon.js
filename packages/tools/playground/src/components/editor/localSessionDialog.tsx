@@ -90,6 +90,11 @@ export const LocalSessionDialog: React.FC<ILocalSessionDialogProps> = ({ globalS
         });
 
     const restoreRevision = (manifest: V2Manifest) => {
+        if (globalState.loadingCodeInProgress || globalState.unsupportedPlaygroundDocument) {
+            globalState.resetDocument();
+        } else {
+            globalState.documentGeneration++;
+        }
         globalState.onV2HydrateRequiredObservable.notifyObservers(manifest);
         onCancel();
     };

@@ -919,12 +919,15 @@ function InternalPick(
     predicate?: MeshPredicate,
     fastCheck?: boolean,
     onlyBoundingInfo?: boolean,
-    trianglePredicate?: TrianglePickingPredicate
+    trianglePredicate?: TrianglePickingPredicate,
+    camera?: Nullable<Camera>
 ): PickingInfo {
     let pickingInfo = null;
 
-    const computeWorldMatrixForCamera = !!(scene.activeCameras && scene.activeCameras.length > 1 && scene.cameraToUseForPointers !== scene.activeCamera);
-    const currentCamera = scene.cameraToUseForPointers || scene.activeCamera;
+    const scenePickingCamera = scene.cameraToUseForPointers || scene.activeCamera;
+    const currentCamera = camera || scenePickingCamera;
+    const computeWorldMatrixForCamera =
+        currentCamera !== scenePickingCamera || !!(scene.activeCameras && scene.activeCameras.length > 1 && scene.cameraToUseForPointers !== scene.activeCamera);
     const picker = PickingCustomization.internalPickerForMesh || InternalPickForMesh;
     const useFastPath = picker === InternalPickForMesh;
 
@@ -1119,7 +1122,7 @@ export function PickWithBoundingInfo(scene: Scene, x: number, y: number, predica
  * @param y position on screen
  * @param predicate Predicate function used to determine eligible meshes. Can be set to null. In this case, a mesh must be enabled, visible and with isPickable set to true. thinInstanceIndex is -1 when the mesh is non-instanced
  * @param fastCheck defines if the first intersection will be used (and not the closest)
- * @param camera to use for computing the picking ray. Can be set to null. In this case, the scene.activeCamera will be used
+ * @param camera to use for the picking ray and camera-dependent mesh transforms. When omitted, the scene's default cameras are used
  * @param trianglePredicate defines an optional predicate used to select faces when a mesh intersection is detected
  * @param _enableDistantPicking defines if picking should handle large values for mesh position/scaling (false by default)
  * @returns a PickingInfo
@@ -1147,7 +1150,8 @@ export function Pick(
         predicate,
         fastCheck,
         false,
-        trianglePredicate
+        trianglePredicate,
+        camera
     );
     if (result) {
         result.ray = CreatePickingRay(scene, x, y, Matrix.Identity(), camera || null);

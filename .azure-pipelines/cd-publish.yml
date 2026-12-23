@@ -148,6 +148,8 @@ jobs:
                     ".snapshot/ktx2Transcoders/1/uastc_rgba8_unorm_v2.wasm"
                     ".snapshot/zstddec.wasm"
                     ".snapshot/fileSizes.json"
+                    ".snapshot/esm/babylon.esm.js"
+                    ".snapshot/esm/manifest.json"
                 )
                 for file in "${requiredFiles[@]}"; do
                     if [[ ! -s "$file" ]]; then

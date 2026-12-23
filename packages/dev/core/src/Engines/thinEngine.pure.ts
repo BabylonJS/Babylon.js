@@ -50,7 +50,7 @@ import { WebGLHardwareTexture } from "./WebGL/webGLHardwareTexture";
 import { ShaderLanguage } from "../Materials/shaderLanguage";
 import { InternalTexture, InternalTextureSource } from "../Materials/Textures/internalTexture";
 import { _ConcatenateShader, _GetGlobalDefines } from "./abstractEngine.functions";
-import { resetCachedPipeline } from "core/Materials/effect.functions";
+import { _ReleaseSharedPipeline, resetCachedPipeline } from "core/Materials/effect.functions";
 import { HasStencilAspect, IsDepthTexture, IsIntegerTextureFormat, IsUnsignedIntegerTextureType } from "core/Materials/Textures/textureHelper.functions";
 import { AlphaState } from "../States/alphaCullingState";
 
@@ -123,6 +123,8 @@ export interface EngineOptions extends AbstractEngineOptions, WebGLContextAttrib
  * The base engine class (root of all engines)
  */
 export class ThinEngine extends AbstractEngine {
+    /** @internal Whether the lazy-clear hooks have seen this engine's texture bindings since construction. */
+    public readonly _tracksLazyClearBindings = "_lazyClearBeforeDraw" in this;
     private static _TempClearColorUint32 = /*#__PURE__*/ new Uint32Array(4);
     private static _TempClearColorInt32 = /*#__PURE__*/ new Int32Array(4);
     private static _TempClearColorFloat32 = /*#__PURE__*/ new Float32Array(4);
@@ -530,6 +532,55 @@ export class ThinEngine extends AbstractEngine {
         return null;
     }
 
+    private _createdEffectCollectors: Set<Effect>[] = [];
+    private _effectCollections = new Set<Set<Effect>>();
+
+    /**
+     * @internal
+     */
+    public override _areAllEffectsReadyExcept(ignoredEffects: ReadonlySet<Effect>): boolean {
+        // An engine that replaces areAllEffectsReady has readiness rules this class does not know, so its answer is kept as it is
+        if (this.areAllEffectsReady !== ThinEngine.prototype.areAllEffectsReady) {
+            return this.areAllEffectsReady();
+        }
+
+        for (const key in this._compiledEffects) {
+            const effect = this._compiledEffects[key];
+
+            if (!ignoredEffects.has(effect) && !effect.isReady()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @internal
+     */
+    public override _collectCreatedEffects(action: () => void, created: Set<Effect>): void {
+        // Nothing to record for an engine whose readiness does not leave effects out
+        if (this.areAllEffectsReady !== ThinEngine.prototype.areAllEffectsReady && this._areAllEffectsReadyExcept === ThinEngine.prototype._areAllEffectsReadyExcept) {
+            action();
+            return;
+        }
+
+        this._createdEffectCollectors.push(created);
+        try {
+            action();
+        } finally {
+            this._createdEffectCollectors.pop();
+        }
+    }
+
+    /**
+     * @internal
+     */
+    public override _releaseCreatedEffects(created: Set<Effect>): void {
+        super._releaseCreatedEffects(created);
+        this._effectCollections.delete(created);
+    }
+
     /**
      * Gets a boolean indicating if all created effects are ready
      * @returns true if all effects are ready
@@ -570,6 +621,10 @@ export class ThinEngine extends AbstractEngine {
             maxVaryingVectors: this._gl.getParameter(this._gl.MAX_VARYING_VECTORS),
             maxFragmentUniformVectors: this._gl.getParameter(this._gl.MAX_FRAGMENT_UNIFORM_VECTORS),
             maxVertexUniformVectors: this._gl.getParameter(this._gl.MAX_VERTEX_UNIFORM_VECTORS),
+            maxUniformBuffersPerShaderStage:
+                this._webGLVersion > 1
+                    ? Math.min(this._gl.getParameter(this._gl.MAX_VERTEX_UNIFORM_BLOCKS), this._gl.getParameter(this._gl.MAX_FRAGMENT_UNIFORM_BLOCKS))
+                    : undefined,
             shaderFloatPrecision: 0,
             parallelShaderCompile: this._gl.getExtension("KHR_parallel_shader_compile") || undefined,
             standardDerivatives: this._webGLVersion > 1 || this._gl.getExtension("OES_standard_derivatives") !== null,
@@ -1158,16 +1213,27 @@ export class ThinEngine extends AbstractEngine {
         layer = 0
     ): void {
         const webglRtWrapper = rtWrapper as WebGLRenderTargetWrapper;
+        const subTarget = AbstractEngine._GetSubTarget(faceIndex, lodLevel, layer);
 
+        if (this._lazyClearPending) {
+            this._lazyClearBeforeBind(rtWrapper, subTarget);
+        }
         if (this._currentRenderTarget) {
             this._resolveAndGenerateMipMapsFramebuffer(this._currentRenderTarget);
         }
         this._currentRenderTarget = rtWrapper;
+        this._currentSubTarget = subTarget;
         this._integerMRTAttachmentsMask = !rtWrapper.isMulti && rtWrapper.texture && IsIntegerTextureFormat(rtWrapper.texture.format) ? 1 : 0;
         this._bindUnboundFramebuffer(webglRtWrapper._framebuffer);
 
         const gl = this._gl;
-        if (!rtWrapper.isMulti) {
+        // the texture arrays of a multiview target are attached by bindMultiviewFramebuffer: its textures here have no WebGL texture
+        const isMultiview = !!rtWrapper.texture?.isMultiview || !!webglRtWrapper._colorTextureArray;
+        if (!isMultiview) {
+            // what bindMultiviewFramebuffer attached may be replaced here
+            webglRtWrapper._attachedMultiviewTextures = null;
+        }
+        if (!rtWrapper.isMulti && !isMultiview) {
             if (rtWrapper.is2DArray || rtWrapper.is3D) {
                 gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, rtWrapper.texture!._hardwareTexture?.underlyingResource, lodLevel, layer);
                 webglRtWrapper._currentLOD = lodLevel;
@@ -1186,7 +1252,7 @@ export class ThinEngine extends AbstractEngine {
         }
 
         const depthStencilTexture = rtWrapper._depthStencilTexture;
-        if (depthStencilTexture) {
+        if (depthStencilTexture && !isMultiview) {
             if (rtWrapper.is3D) {
                 if (
                     rtWrapper.texture!.width !== depthStencilTexture.width ||
@@ -1306,6 +1372,28 @@ export class ThinEngine extends AbstractEngine {
         return this._currentFramebuffer === null;
     }
 
+    /** @internal */
+    protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, isMultiview: boolean): boolean {
+        const webglRtWrapper = rtWrapper as WebGLRenderTargetWrapper;
+        const expectedFramebuffer = isMultiview ? webglRtWrapper._framebuffer : webglRtWrapper._MSAAFramebuffer || webglRtWrapper._framebuffer;
+        if (this._currentFramebuffer !== expectedFramebuffer) {
+            return false;
+        }
+        if (isMultiview && webglRtWrapper._colorTextureArray && webglRtWrapper._depthStencilTextureArray) {
+            const attached = webglRtWrapper._attachedMultiviewTextures;
+            if (
+                !attached ||
+                attached.framebuffer !== webglRtWrapper._framebuffer ||
+                attached.color !== webglRtWrapper._colorTextureArray ||
+                attached.depthStencil !== webglRtWrapper._depthStencilTextureArray ||
+                attached.samples !== webglRtWrapper.samples
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Generates the mipmaps for a texture
      * @param texture texture to generate the mipmaps for
@@ -1364,9 +1452,18 @@ export class ThinEngine extends AbstractEngine {
             return;
         }
 
+        if (this._lazyClearArmed) {
+            // the framebuffers bound below are not tracked
+            this._flushLazyClear();
+        }
+
         let bufferBits = rtWrapper.resolveMSAAColors ? gl.COLOR_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateDepthBuffer && rtWrapper.resolveMSAADepth ? gl.DEPTH_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateStencilBuffer && rtWrapper.resolveMSAAStencil ? gl.STENCIL_BUFFER_BIT : 0;
+
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfResolve(rtWrapper, bufferBits);
+        }
 
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rtWrapper._MSAAFramebuffer);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, rtWrapper._framebuffer);
@@ -1531,6 +1628,7 @@ export class ThinEngine extends AbstractEngine {
         const program = (pipelineContext as WebGLPipelineContext).program!;
 
         const uniformLocation = this._gl.getUniformBlockIndex(program, blockName);
+        (pipelineContext as WebGLPipelineContext)._setUniformBlockIndex(blockName, uniformLocation);
 
         this._gl.uniformBlockBinding(program, uniformLocation, index);
     }
@@ -2079,11 +2177,13 @@ export class ThinEngine extends AbstractEngine {
      * @internal
      */
     public _releaseEffect(effect: Effect): void {
-        if (this._compiledEffects[effect._key]) {
+        // Another effect can be cached under the same key (see createEffect): only remove this one
+        if (this._compiledEffects[effect._key] === effect) {
             delete this._compiledEffects[effect._key];
         }
         const pipelineContext = effect.getPipelineContext();
-        if (pipelineContext) {
+        // A pipeline context shared through the WebGL2 pipeline cache stays alive while another effect uses it
+        if (pipelineContext && !_ReleaseSharedPipeline(pipelineContext)) {
             this._deletePipelineContext(pipelineContext);
         }
     }
@@ -2154,11 +2254,17 @@ export class ThinEngine extends AbstractEngine {
 
         const name = vertex + "+" + fragment + "@" + fullDefines;
         if (this._compiledEffects[name]) {
-            const compiledEffect = this._compiledEffects[name];
-            if (onCompiled && compiledEffect.isReady()) {
-                onCompiled(compiledEffect);
+            // The effect takes the reference of the caller and calls its callbacks with the result of the compilation
+            const compiledEffect = this._compiledEffects[name]._getFromCache(isOptions ? <IEffectCreationOptions>attributesNamesOrOptions : null, onCompiled, onError);
+            if (!this._renderTargetWorkDepth) {
+                // A request from the ordinary scene makes the effect count for every check again, whoever created it first
+                for (const collection of this._effectCollections) {
+                    collection.delete(compiledEffect);
+                    if (!collection.size) {
+                        this._effectCollections.delete(collection);
+                    }
+                }
             }
-            compiledEffect._refCount++;
             return compiledEffect;
         }
         if (this._gl) {
@@ -2179,7 +2285,18 @@ export class ThinEngine extends AbstractEngine {
             (<IEffectCreationOptions>attributesNamesOrOptions).shaderLanguage ?? shaderLanguage,
             (<IEffectCreationOptions>attributesNamesOrOptions).extraInitializationsAsync ?? extraInitializationsAsync
         );
-        this._compiledEffects[name] = effect;
+        // A shader processing hook can create an effect with the same key while this one is created: the effect it created was
+        // published first and stays the cached one, so that the next request for the key gets it
+        if (!this._compiledEffects[name]) {
+            this._compiledEffects[name] = effect;
+        }
+
+        if (this._renderTargetWorkDepth) {
+            for (const created of this._createdEffectCollectors) {
+                created.add(effect);
+                this._effectCollections.add(created);
+            }
+        }
 
         return effect;
     }
@@ -3606,6 +3723,8 @@ export class ThinEngine extends AbstractEngine {
             }
         }
 
+        texture._uploadedCompressedFormat = internalFormat;
+
         if (texture.generateMipMaps) {
             const webGLHardwareTexture = texture._hardwareTexture as WebGLHardwareTexture;
             if (!webGLHardwareTexture.memoryAllocated) {
@@ -3656,6 +3775,9 @@ export class ThinEngine extends AbstractEngine {
         const width = useTextureWidthAndHeight ? texture.width : Math.pow(2, Math.max(lodMaxWidth - lod, 0));
         const height = useTextureWidthAndHeight ? texture.height : Math.pow(2, Math.max(lodMaxHeight - lod, 0));
 
+        if (lod === 0) {
+            texture._uploadedCompressedFormat = null;
+        }
         gl.texImage2D(target, lod, internalFormat, width, height, 0, format, textureType, imageData);
     }
 
@@ -4099,6 +4221,11 @@ export class ThinEngine extends AbstractEngine {
         }
         this._gl.uniform1i(uniform, destination);
         uniform._currentState = destination;
+        // the unit the lazy clear checks the sampler on (see WebGLPipelineContext._samplerUnits)
+        const units = uniform._samplerUnits;
+        if (units) {
+            units[uniform._samplerIndex!] = destination;
+        }
     }
 
     private _getTextureWrapMode(mode: number): number {
@@ -4159,6 +4286,11 @@ export class ThinEngine extends AbstractEngine {
 
         if (!isPartOfTextureArray && internalTexture) {
             internalTexture._associatedChannel = channel;
+        }
+
+        if (this._lazyClearTarget) {
+            // the texture is about to be sampled: it may be bound already
+            this._flushLazyClearOfTexture(internalTexture);
         }
 
         let needToBind = true;

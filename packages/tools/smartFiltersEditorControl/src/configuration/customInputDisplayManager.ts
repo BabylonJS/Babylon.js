@@ -23,7 +23,7 @@ export class CustomInputDisplayManager extends InputDisplayManager {
         if (inputBlock.type === ConnectionPointType.Texture && inputBlock.name === WebCamInputBlockName) {
             const webCamInputBlock = inputBlock as WebCamInputBlock;
             value = webCamInputBlock.webcamSource?.label ?? "Default";
-            contentArea.innerHTML = value;
+            contentArea.textContent = value;
         } else {
             return super.updatePreviewContent(nodeData, contentArea);
         }
