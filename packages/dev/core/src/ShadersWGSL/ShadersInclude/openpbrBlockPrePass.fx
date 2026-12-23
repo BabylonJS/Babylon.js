@@ -40,11 +40,11 @@ var fragData: array<vec4<f32>, SCENE_MRT_COUNT>;
 #endif
 
 #ifdef PREPASS_ALBEDO
-    fragData[PREPASS_ALBEDO_INDEX] = vec4f(surfaceAlbedo, writeGeometryInfo);
+    fragData[PREPASS_ALBEDO_INDEX] = vec4f(base_color, writeGeometryInfo);
 #endif
 
 #ifdef PREPASS_ALBEDO_SQRT
-    var sqAlbedo : vec3f = sqrt(surfaceAlbedo); // for pre and post scatter
+    var sqAlbedo : vec3f = sqrt(base_color); // for pre and post scatter
 #endif
 
 #ifdef PREPASS_IRRADIANCE
@@ -62,7 +62,8 @@ var fragData: array<vec4<f32>, SCENE_MRT_COUNT>;
     #endif
 
     fragData[PREPASS_IRRADIANCE_INDEX] = vec4f(irradiance, writeGeometryInfo * scatter_mask);
-#elif defined(PREPASS_COLOR)
+#endif
+#if defined(PREPASS_COLOR)
     fragData[PREPASS_COLOR_INDEX] = vec4f(finalColor.rgb, finalColor.a);
 #endif
 
@@ -96,7 +97,22 @@ var fragData: array<vec4<f32>, SCENE_MRT_COUNT>;
 
 #ifdef PREPASS_REFLECTIVITY
     #ifndef UNLIT
-        fragData[PREPASS_REFLECTIVITY_INDEX] = vec4f(specularEnvironmentR0, microSurface) * writeGeometryInfo;
+        let prePassReflectivity: vec4f = openpbrBaseReflectivity(
+            baseDielectricReflectance
+            , baseConductorReflectance
+            , base_metalness
+            , specular_roughness
+            , specular_color
+            , specular_weight
+        #ifdef THIN_FILM
+            , thinFilmRawDielectricF0
+            , thinFilmRawConductorF0
+            , thin_film_ior
+            , thin_film_thickness
+            , thin_film_weight
+        #endif
+        );
+        fragData[PREPASS_REFLECTIVITY_INDEX] = prePassReflectivity * writeGeometryInfo;
     #else
         fragData[PREPASS_REFLECTIVITY_INDEX] = vec4f(0.0, 0.0, 0.0, 1.0) * writeGeometryInfo;
     #endif

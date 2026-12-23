@@ -2,7 +2,9 @@
 	uniform vec4 vLightData{X};
 	uniform vec4 vLightDiffuse{X};
 
-	#ifdef SPECULARTERM
+	// The PBR materials (PBRMaterial, the node PBR block and OpenPBR) read the light's radius from it whether or not SPECULARTERM
+	// is defined, as they do from the uniform buffer.
+	#if defined(SPECULARTERM) || defined(PBR) || defined(OPENPBR_FRAGMENT_SHADER)
 		uniform vec4 vLightSpecular{X};
 	#else
 		vec4 vLightSpecular{X} = vec4(0.);

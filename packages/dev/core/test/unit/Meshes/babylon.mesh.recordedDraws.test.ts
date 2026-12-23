@@ -765,6 +765,20 @@ describe("Mesh recorded draws", () => {
             expect(material._getRecordedDrawReference(drawWrapper.effect!)).toBeNull();
         });
 
+        it("is not encoded again after its light's intensity changes in the pass, which a full draw writes again when it binds the light", () => {
+            pass();
+            // the same intensity again keeps the draw
+            light.intensity = 1;
+            expect(unchanged()).toBe(true);
+            // a rendering group callback between two draws of the pass, which does not invalidate the light's data
+            light.intensity = 0.5;
+            expect(light._uniformBuffer._isFirstBufferBound()).toBe(true);
+            expect(unchanged()).toBe(false);
+            // and back before the draw: the light's data holds that intensity
+            light.intensity = 1;
+            expect(unchanged()).toBe(true);
+        });
+
         it("is not encoded again for a camera whose view moved off the first buffer when the order of two cameras of a pass changes", () => {
             // a camera of the pass: its view is written to the scene's uniform buffer, in a new buffer if another camera used it
             const cameraA = Matrix.Translation(1, 0, 0);
