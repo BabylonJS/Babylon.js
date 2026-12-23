@@ -14,7 +14,7 @@ import { type InternalTexture, InternalTextureSource } from "core/Materials/Text
 import { type Nullable } from "core/types";
 import { type Scene } from "core/scene";
 import { GetSampledTextureKey } from "../glTFUtilities";
-import { DecodeSRGBByte, StoresHardwareSRGB, StoresSRGB, TextureSourceChangedError } from "../../../exportImageUtils";
+import { DecodeSRGBByte, StoresHardwareSRGB, TextureSourceChangedError } from "../../../exportImageUtils";
 
 const NAME = "KHR_materials_specular";
 
@@ -413,13 +413,13 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         // The encoded texture takes its size and texels from the source, so wait for it to load.
         await this._whenTextureReadyAsync(texture, material, "color");
         // The image the export writes for the texture, which a check can have approved before the texture was given another
-        // one, and its sampler: the decision, the checks, the lookup of the exports of the texture and the writing of its image
-        // and texture info are all for them. A texture in an sRGB format reads back as the sRGB bytes it stores. The image this
-        // is decided for is the one baked.
+        // one, whether it stores sRGB, its sampler, and the UV set and UV transform of the texture: the decision, the checks,
+        // the lookup of the exports of the texture and the writing of its image and texture info are all for them. A texture
+        // in an sRGB format reads back as the sRGB bytes it stores. The image this is decided for is the one baked.
         const materialExporter = this._exporter._materialExporter;
         const snapshot = materialExporter._captureTextureImage(texture);
         const image = snapshot?.internalTexture ?? null;
-        const isSRGB = StoresSRGB(texture, image);
+        const isSRGB = !!snapshot?.storesSRGB;
         if (!isSRGB) {
             bakeSources.add(texture);
         }

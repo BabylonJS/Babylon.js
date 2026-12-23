@@ -133,16 +133,9 @@ function IsCompressedSRGBTexture(texture: BaseTexture): boolean | undefined {
  * Whether a texture stores sRGB-encoded color: in gamma space, in an sRGB buffer, or in an sRGB format, which the
  * texture readback classifies alike.
  * @param texture the texture
- * @param internalTexture the image of the texture to check, its current one by default. Another image, which the texture
- * had before it was given its current one, keeps the gamma space it was given, the texture's by default, and its own
- * sRGB buffer and format.
  * @returns true if the texture stores sRGB
  */
-export function StoresSRGB(texture: BaseTexture, internalTexture: Nullable<InternalTexture> = texture.getInternalTexture()): boolean {
-    if (internalTexture && internalTexture !== texture.getInternalTexture()) {
-        const format = internalTexture._uploadedCompressedFormat ?? internalTexture.format;
-        return (internalTexture._gammaSpace ?? texture.gammaSpace) || internalTexture._useSRGBBuffer || !!IsCompressedSRGBFormat(format);
-    }
+export function StoresSRGB(texture: BaseTexture): boolean {
     return texture.gammaSpace || StoresHardwareSRGB(texture);
 }
 
@@ -278,9 +271,10 @@ export function GetUnreadableTexelsReason(texture: BaseTexture): Nullable<string
 export class TextureSourceChangedError extends Error {
     /**
      * Creates the error
+     * @param message what changed
      */
-    constructor() {
-        super("its image was replaced while it was read back");
+    constructor(message = "its image was replaced while it was read back") {
+        super(message);
     }
 }
 

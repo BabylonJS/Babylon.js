@@ -816,6 +816,103 @@ describe("glTF exporter", () => {
             }
         });
 
+        it("leaves out for a second material the linear image a first material approved as its weight map, once the map gets an sRGB image", async () => {
+            // A linear map, whose image has not read the gamma space of the map, as the weight slot does not need it.
+            const weight = new Texture("weight.png", testScene.scene, { buffer: twoPixelRgbaPng, mimeType: "image/png", gammaSpace: false });
+            weight.getInternalTexture()!._buffer = twoPixelRgbaPng;
+            weight.name = "weight";
+            material._setSpecularWeightTextureFromAlpha(weight);
+            const second = new OpenPBRMaterial("second", testScene.scene);
+            second.specularWeight = 0.5;
+            second.specularColorTexture = weight;
+            CreateBox("box2", {}, testScene.scene).material = second;
+            const state = replaceOnFirstExport(weight);
+
+            try {
+                const { gltf } = await exportGltfAsync();
+
+                expect(state.replaced, "the map got another image after its first export").toBe(true);
+                // The second material checks the image the first one approved, which is linear, so it cannot export it as its
+                // specular color map, which glTF reads as sRGB.
+                const materials = gltf.materials as IMaterial[];
+                expect((materials[1].extensions!.KHR_materials_specular as IKHRMaterialsSpecular).specularColorTexture).toBeUndefined();
+                expect(warnings).toContain(
+                    "KHR_materials_specular: the specular color texture weight of second stores linear RGB, which glTF reads as sRGB; the export converts it from its texels, which a NullEngine cannot read back, so it is not exported."
+                );
+            } finally {
+                GLTFExporter.UnregisterExtension("test_replacing_hook");
+            }
+        });
+
+        it("exports with the UV transform each material sees the image two materials export of a specular color map that got it after another slot exported the map", async () => {
+            const color = createMap("color");
+            material.emissionColorTexture = color;
+            const others = ["first", "second"].map((name) => {
+                const other = new OpenPBRMaterial(name, testScene.scene);
+                other.specularWeight = 0.5;
+                other.specularColorTexture = color;
+                CreateBox(name, {}, testScene.scene).material = other;
+                return other;
+            });
+            const state = replaceOnFirstExport(color);
+            // The map is offset once the first of the two materials is exported.
+            GLTFExporter.RegisterExtension("test_offsetting_hook", () => ({
+                name: "test_offsetting_hook",
+                enabled: true,
+                required: false,
+                wasUsed: false,
+                dispose: () => {},
+                postExportMaterialAsync: async (_context, node, babylonMaterial) => {
+                    if (babylonMaterial === others[0]) {
+                        color.uOffset = 0.25;
+                    }
+                    return node;
+                },
+            }));
+
+            try {
+                const { gltf } = await exportGltfAsync();
+
+                expect(state.replaced, "the map got another image after its first export").toBe(true);
+                const materials = gltf.materials as IMaterial[];
+                const colorInfo = (index: number) => (materials[index].extensions!.KHR_materials_specular as IKHRMaterialsSpecular).specularColorTexture!;
+                // One glTF texture, which each material binds with the UV transform it had when it was exported.
+                expect(colorInfo(1).index).toBe(colorInfo(2).index);
+                expect(colorInfo(1).extensions?.KHR_texture_transform).toBeUndefined();
+                expect(colorInfo(2).extensions?.KHR_texture_transform).toEqual({ offset: [0.25, 0] });
+            } finally {
+                GLTFExporter.UnregisterExtension("test_replacing_hook");
+                GLTFExporter.UnregisterExtension("test_offsetting_hook");
+            }
+        });
+
+        it("exports a specular color map with the wrapping and UV transform it has together, when both change while its image file is requested", async () => {
+            // A map without the bytes of its image, which the export requests at its URL.
+            const color = new Texture("held.png", testScene.scene, { mimeType: "image/png" });
+            color.name = "color";
+            material.specularColorTexture = color;
+            let requested!: () => void;
+            const isRequested = new Promise<void>((resolve) => (requested = resolve));
+            let release!: () => void;
+            const isReleased = new Promise<void>((resolve) => (release = resolve));
+            vi.spyOn(Tools, "LoadFileAsync").mockImplementation((async () => {
+                requested();
+                await isReleased;
+                return twoPixelRgbaPng.slice().buffer;
+            }) as unknown as typeof Tools.LoadFileAsync);
+
+            const exported = exportGltfAsync();
+            await isRequested;
+            color.wrapU = Texture.CLAMP_ADDRESSMODE;
+            color.uOffset = 0.5;
+            release();
+            const { gltf } = await exported;
+
+            const info = specular(gltf).specularColorTexture!;
+            expect(gltf.samplers![gltf.textures![info.index].sampler!].wrapS).toBe(33071); // CLAMP_TO_EDGE
+            expect(info.extensions?.KHR_texture_transform).toEqual({ offset: [0.5, 0] });
+        });
+
         it("calls the texture hooks once for the image two materials export of a specular color map that got it after another slot exported the map", async () => {
             const color = createMap("color");
             // The emission map, exported first, with the image the map has then.
