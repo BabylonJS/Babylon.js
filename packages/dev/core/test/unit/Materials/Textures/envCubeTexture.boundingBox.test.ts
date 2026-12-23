@@ -53,13 +53,15 @@ describe.each([
         expect(type.Parse(serialized, scene, "")!.boundingBoxSize).toBeUndefined();
     });
 
-    it("keeps the bounding box and rotation when cloned", () => {
+    it("keeps the bounding box when cloned", () => {
         const texture = CreateLocalCubemap();
         const clone = texture.clone();
 
         expect(clone.boundingBoxPosition.asArray()).toEqual([1, 2, 3]);
         expect(clone.boundingBoxSize.asArray()).toEqual([10, 20, 30]);
-        expect(clone.rotationY).toBe(0.5);
+
+        // Skyboxes cloned from a rotated environment stay unrotated
+        expect(clone.rotationY).toBe(0);
 
         // The clone has its own vectors
         expect(clone.boundingBoxPosition).not.toBe(texture.boundingBoxPosition);

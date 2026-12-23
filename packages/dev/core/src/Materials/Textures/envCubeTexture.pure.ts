@@ -462,8 +462,7 @@ export abstract class EnvCubeTexture extends BaseTexture {
         newTexture.coordinatesIndex = this.coordinatesIndex;
         newTexture.coordinatesMode = this.coordinatesMode;
 
-        // Env Cube Texture
-        newTexture.rotationY = this.rotationY;
+        // Env Cube Texture (rotationY is not copied: existing scenes clone the environment for an unrotated skybox)
         newTexture.boundingBoxPosition = this.boundingBoxPosition.clone();
         if (this.boundingBoxSize) {
             newTexture.boundingBoxSize = this.boundingBoxSize.clone();
