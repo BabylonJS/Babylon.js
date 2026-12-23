@@ -42,16 +42,19 @@ describe("SpriteManager serialization", () => {
         await WaitForShadersAsync(manager, parsed);
     });
 
-    it.each(["https://assets.example.com/player.png", "data:image/png;base64,iVBORw0KGgo="])("does not add the root url to %s", async (textureUrl) => {
-        const manager = new SpriteManager("players", textureUrl, 10, 64, scene);
+    it.each(["https://assets.example.com/player.png", "data:image/png;base64,iVBORw0KGgo=", "blob:https://example.com/0b9c1f0e-5a7d-4c55-9a53-6f6f4f1d2c3b"])(
+        "does not add the root url to %s",
+        async (textureUrl) => {
+            const manager = new SpriteManager("players", textureUrl, 10, 64, scene);
 
-        const parsed = SpriteManager.Parse(manager.serialize(), scene, "https://example.com/");
+            const parsed = SpriteManager.Parse(manager.serialize(), scene, "https://example.com/");
 
-        expect(parsed.texture.name).toBe(textureUrl);
-        expect((parsed.texture as Texture).url).toBe(textureUrl);
+            expect(parsed.texture.name).toBe(textureUrl);
+            expect((parsed.texture as Texture).url).toBe(textureUrl);
 
-        await WaitForShadersAsync(manager, parsed);
-    });
+            await WaitForShadersAsync(manager, parsed);
+        }
+    );
 
     it("adds the root url to a relative url with an absolute url in its query", async () => {
         const manager = new SpriteManager("players", "textures/player.png?source=https://cdn.example.com/sheet.png", 10, 64, scene);
