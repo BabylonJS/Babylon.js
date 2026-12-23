@@ -9,52 +9,37 @@ import { type AbstractMesh } from "../Meshes/abstractMesh";
 const DefineDirectiveRegex = /^\s*#define\s+([A-Za-z_]\w*)/;
 /** Matches a #define directive after leading block comments that close on its line, which GLSL reads as whitespace. */
 const CommentedDefineDirectiveRegex = /^(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*#define\s+([A-Za-z_]\w*)/;
-/** Matches a #define directive after the end of a block comment that an earlier line opened, and block comments that close on its line. */
-const DefineDirectiveAfterCommentRegex = /^(?:[^*]|\*(?!\/))*\*\/(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*#define\s+([A-Za-z_]\w*)/;
 
 /**
- * Finds the comments of a line from a position.
+ * Finds the block comment still open at the end of a line.
  * @param line defines the line to scan
- * @param start defines the position to scan from
- * @param inBlockComment defines whether the position is inside a block comment
- * @returns the text of the comments found, and whether the line ends inside a block comment
+ * @param start defines the position to scan from, outside of a comment
+ * @returns the text of the block comment still open at the end of the line, or null if there is none
  */
-function ScanComments(line: string, start: number, inBlockComment: boolean): { comments: string[]; inBlockComment: boolean } {
-    const comments: string[] = [];
+function FindOpenBlockComment(line: string, start: number): Nullable<string> {
     let index = start;
-    // Where the block comment the scan is in starts, or -1 outside of one.
-    let blockCommentStart = inBlockComment ? start : -1;
     for (;;) {
-        if (blockCommentStart === -1) {
-            const lineComment = line.indexOf("//", index);
-            const blockComment = line.indexOf("/*", index);
-            if (blockComment === -1 || (lineComment !== -1 && lineComment < blockComment)) {
-                if (lineComment !== -1) {
-                    comments.push(line.substring(lineComment));
-                }
-                return { comments, inBlockComment: false };
-            }
-            blockCommentStart = blockComment;
-            index = blockComment + 2;
+        const lineComment = line.indexOf("//", index);
+        const blockComment = line.indexOf("/*", index);
+        if (blockComment === -1 || (lineComment !== -1 && lineComment < blockComment)) {
+            return null;
         }
-        const end = line.indexOf("*/", index);
+        const end = line.indexOf("*/", blockComment + 2);
         if (end === -1) {
-            comments.push(line.substring(blockCommentStart));
-            return { comments, inBlockComment: true };
+            return line.substring(blockComment);
         }
         index = end + 2;
-        comments.push(line.substring(blockCommentStart, index));
-        blockCommentStart = -1;
     }
 }
 
 /**
- * Removes the #define directives of some macros, values included.
- * A block comment that a removed directive's line closes keeps its end delimiter, and one still open where the line ends keeps its
- * text, so that they stay balanced; the line's other text goes, as the shader processors read every line of the defines, and would
- * read the rest of a comment that the line closes as a define.
- * A #define inside a block comment goes too, as Babylon's own preprocessor reads it as a define, and so does one after block comments
- * that leave only whitespace before it on its line, as the driver's preprocessor reads them as whitespace.
+ * Removes the #define directives of some macros, values included, and leaves the rest of their lines.
+ * A line can hold two directives. One at the start of a line that a block comment continues is inside that comment, but Babylon's own
+ * preprocessor reads it as a define: its text goes up to the end of the comment, as the shader processors read every line of the
+ * defines, and would read what is left of it as a define. After the end of a block comment, or at the start of a line outside of one,
+ * a directive that only block comments closing on its line come before is one the driver's preprocessor reads, as it reads them as
+ * whitespace: its text goes to the end of the line, but for a block comment still open there, which keeps its text so that the
+ * comments stay balanced.
  * @param defines defines the define statements
  * @param names defines the names of the macros to remove
  * @returns the define statements without the directives of these macros
@@ -63,27 +48,33 @@ function RemoveDefineDirectives(defines: string, names: string[]): string {
     const result: string[] = [];
     let inBlockComment = false;
     for (const line of defines.split("\n")) {
-        // A directive at the start of a line that a block comment continues is inside that comment.
-        const directiveInComment = inBlockComment && DefineDirectiveRegex.exec(line);
-        const directive = directiveInComment || (inBlockComment ? DefineDirectiveAfterCommentRegex : CommentedDefineDirectiveRegex).exec(line);
-        if (directive && names.indexOf(directive[1]) !== -1) {
-            const { comments, inBlockComment: endsInBlockComment } = ScanComments(line, directive[0].length, !!directiveInComment);
-            const kept: string[] = [];
-            // The block comment the line starts in ends before the directive, or after it on the line.
-            if (inBlockComment && (!directiveInComment || comments.length > 1 || !endsInBlockComment)) {
-                kept.push("*/");
+        let kept = line;
+        // Where the text outside of a block comment starts on the line.
+        let outside = 0;
+        if (inBlockComment) {
+            const commentEnd = line.indexOf("*/");
+            const directiveInComment = DefineDirectiveRegex.exec(line);
+            if (directiveInComment && names.indexOf(directiveInComment[1]) !== -1) {
+                kept = commentEnd === -1 ? "" : line.substring(commentEnd);
             }
-            if (endsInBlockComment && (comments.length > 1 || !directiveInComment)) {
-                kept.push(comments[comments.length - 1]);
+            if (commentEnd !== -1) {
+                outside = kept.indexOf("*/") + 2;
+                inBlockComment = false;
             }
-            inBlockComment = endsInBlockComment;
-            const keptText = kept.join(" ");
-            if (keptText.trim()) {
-                result.push(keptText);
+        }
+        if (!inBlockComment) {
+            const directive = CommentedDefineDirectiveRegex.exec(kept.substring(outside));
+            if (directive && names.indexOf(directive[1]) !== -1) {
+                const before = kept.substring(0, outside + directive[0].lastIndexOf("#define")).trimEnd();
+                const openComment = FindOpenBlockComment(kept, outside + directive[0].length);
+                kept = openComment === null ? before : before ? before + " " + openComment : openComment;
+                inBlockComment = openComment !== null;
+            } else {
+                inBlockComment = FindOpenBlockComment(kept, outside) !== null;
             }
-        } else {
-            inBlockComment = ScanComments(line, 0, inBlockComment).inBlockComment;
-            result.push(line);
+        }
+        if (kept === line || kept.trim()) {
+            result.push(kept);
         }
     }
     return result.join("\n");
