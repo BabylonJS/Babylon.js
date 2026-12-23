@@ -412,9 +412,14 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         // The encoded texture takes its size and texels from the source, so wait for it to load.
         await this._whenTextureReadyAsync(texture, material, "color");
-        // A texture in an sRGB format reads back as the sRGB bytes it stores. The image this is decided for is the one baked.
-        const isSRGB = StoresSRGB(texture);
-        const image = texture.getInternalTexture();
+        // The image the export writes for the texture, which a check can have approved before the texture was given another
+        // one, and its sampler: the decision, the checks, the lookup of the exports of the texture and the writing of its image
+        // and texture info are all for them. A texture in an sRGB format reads back as the sRGB bytes it stores. The image this
+        // is decided for is the one baked.
+        const materialExporter = this._exporter._materialExporter;
+        const snapshot = materialExporter._captureTextureImage(texture);
+        const image = snapshot?.internalTexture ?? null;
+        const isSRGB = StoresSRGB(texture, image);
         if (!isSRGB) {
             bakeSources.add(texture);
         }
@@ -423,7 +428,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         try {
             if (isSRGB) {
-                return { texture, info: await this._exporter._materialExporter._exportTextureOfImageAsync(texture, image!) };
+                return { texture, info: await materialExporter._exportTextureOfImageAsync(texture, snapshot!) };
             }
             const baked = await this._bakeAsync("SpecularColorTexture", texture, image, material);
             return baked && { texture: baked };

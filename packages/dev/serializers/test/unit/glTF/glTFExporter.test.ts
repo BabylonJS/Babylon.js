@@ -763,6 +763,89 @@ describe("glTF exporter", () => {
             expect(warnings).toEqual([leftOut("color", "color", linear)]);
         });
 
+        // A map that gets another image once the export has exported it for the first time, through a texture hook, which
+        // counts the calls for the map by the image the map then has. The other image has other bytes.
+        const replaceOnFirstExport = (map: Texture) => {
+            const otherPng = Uint8Array.from(twoPixelRgbaPng);
+            otherPng[otherPng.length - 1] ^= 1;
+            const replacement = new Texture("replacement.png", testScene.scene, { buffer: otherPng, mimeType: "image/png" });
+            replacement.getInternalTexture()!._buffer = otherPng;
+            const original = map.getInternalTexture()!;
+            const state = { replaced: null as boolean | null, hookCalls: { original: 0, replacement: 0 }, otherPng };
+            GLTFExporter.RegisterExtension("test_replacing_hook", () => ({
+                name: "test_replacing_hook",
+                enabled: true,
+                required: false,
+                wasUsed: false,
+                dispose: () => {},
+                postExportTexture: (_context, _info, texture) => {
+                    if (texture !== map) {
+                        return;
+                    }
+                    state.hookCalls[map.getInternalTexture() === original ? "original" : "replacement"]++;
+                    if (state.replaced === null) {
+                        state.replaced = map.replaceImage(replacement);
+                    }
+                },
+            }));
+            return state;
+        };
+
+        it("exports for a second material the image a first material checked and exported of a shared specular color map that gets another image in between", async () => {
+            const color = createMap("color");
+            material.specularColorTexture = color;
+            const second = new OpenPBRMaterial("second", testScene.scene);
+            second.specularWeight = 0.5;
+            second.specularColorTexture = color;
+            CreateBox("box2", {}, testScene.scene).material = second;
+            const state = replaceOnFirstExport(color);
+
+            try {
+                const { gltf, imageBytes } = await exportGltfAsync();
+
+                expect(state.replaced, "the map got another image after its first export").toBe(true);
+                // The image the first material checked and exported is the one the second material checks and exports.
+                const materials = gltf.materials as IMaterial[];
+                const colorIndex = (index: number) => (materials[index].extensions!.KHR_materials_specular as IKHRMaterialsSpecular).specularColorTexture?.index;
+                expect(colorIndex(0)).toBe(0);
+                expect(colorIndex(1)).toBe(0);
+                expect(gltf.textures).toHaveLength(1);
+                expect(imageBytes).toEqual([twoPixelRgbaPng]);
+            } finally {
+                GLTFExporter.UnregisterExtension("test_replacing_hook");
+            }
+        });
+
+        it("calls the texture hooks once for the image two materials export of a specular color map that got it after another slot exported the map", async () => {
+            const color = createMap("color");
+            // The emission map, exported first, with the image the map has then.
+            material.emissionColorTexture = color;
+            const others = ["first", "second"].map((name) => {
+                const other = new OpenPBRMaterial(name, testScene.scene);
+                other.specularWeight = 0.5;
+                other.specularColorTexture = color;
+                CreateBox(name, {}, testScene.scene).material = other;
+                return other;
+            });
+            const state = replaceOnFirstExport(color);
+
+            try {
+                const { gltf, imageBytes } = await exportGltfAsync();
+
+                expect(state.replaced, "the map got another image after its first export").toBe(true);
+                const materials = gltf.materials as IMaterial[];
+                const colorIndex = (index: number) => (materials[index].extensions!.KHR_materials_specular as IKHRMaterialsSpecular).specularColorTexture?.index;
+                // The emission keeps the original image, and both materials bind one export of the replacement.
+                expect(materials[0].emissiveTexture?.index).toBe(0);
+                expect(others.map((_, i) => colorIndex(i + 1))).toEqual([1, 1]);
+                expect(gltf.textures).toHaveLength(2);
+                expect(imageBytes).toEqual([twoPixelRgbaPng, state.otherPng]);
+                expect(state.hookCalls).toEqual({ original: 1, replacement: 1 });
+            } finally {
+                GLTFExporter.UnregisterExtension("test_replacing_hook");
+            }
+        });
+
         it("exports once a specular color map that stores sRGB, and calls the texture hooks once for it", async () => {
             const color = createMap("color");
             material.specularColorTexture = color;

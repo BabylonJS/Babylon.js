@@ -87,6 +87,28 @@ interface IPBRMetallicRoughness {
  * @param mimeType the MIME type requested by the user
  * @returns true if the given mime type is compatible with glTF
  */
+/**
+ * An image of a texture, and the sampler it is exported with, captured together when a slot decides how to export the texture
+ * (see GLTFMaterialExporter._captureTextureImage). The checks of the slot, the lookup of its exports, and the writing of its
+ * image and texture info all use them, whatever image or sampling the texture is given meanwhile.
+ * @internal
+ */
+export interface ITextureImageSnapshot {
+    /** The image the export writes for the texture: the one a check approved, or else its current one */
+    readonly internalTexture: InternalTexture;
+    /** The sampler of the texture, with the filtering of that image */
+    readonly sampler: Readonly<ISampler>;
+}
+
+/**
+ * Gets a key of the filtering and wrapping of a sampler.
+ * @param sampler The sampler
+ * @returns The key
+ */
+function GetSamplerKey(sampler: Readonly<ISampler>): string {
+    return `${sampler.magFilter}|${sampler.minFilter}|${sampler.wrapS}|${sampler.wrapT}`;
+}
+
 function IsSupportedMimeType(mimeType?: string): mimeType is ImageMimeType {
     switch (mimeType) {
         case ImageMimeType.JPEG:
@@ -319,6 +341,11 @@ export class GLTFMaterialExporter {
     // source, and a graph can tell the textures of an import apart even when they sample it the same way.
     private _textureInternalTextures = new Map<number, InternalTexture>();
 
+    // The texture infos of the exports of textures as stored for a slot decided for an image and sampler (see
+    // _exportTextureOfImageAsync), by texture, then by image, sampler and UV set, apart from _textureMap, which keeps the
+    // export of a texture that other slots made with an image or sampler it had before.
+    private _imageTextureInfos = new Map<BaseTexture, Map<string, ITextureInfo>>();
+
     // The texture infos of the metallic-roughness textures merged with an occlusion texture, which holds occlusion in red.
     private _occlusionMetallicRoughnessTextureInfos = new Set<ITextureInfo>();
 
@@ -405,19 +432,15 @@ export class GLTFMaterialExporter {
         }
         // The sampler is taken as the texture is sampled now, and added only once the image is written.
         const sampler = this._getTextureSampler(babylonTexture, samplingMode);
-        const internalTexture = this._getImageSource(babylonTexture)?.internalTexture;
-        let imageIndex: number;
+        let image: { index: number; internalTexture: InternalTexture };
         try {
-            imageIndex = await this._exportTextureImageAsync(babylonTexture, true, scene);
+            image = await this._exportTextureImageAsync(babylonTexture, true, scene);
         } catch (e) {
             this._leaveTextureOutOfGraph(babylonTexture);
             return e ?? new Error(`Failed to export the image of texture ${babylonTexture.name}.`);
         }
         if (!this._graphTextureMap.get(babylonTexture)) {
-            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), {
-                sampler,
-                image: { index: imageIndex, internalTexture },
-            });
+            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), { sampler, image });
         }
         return undefined;
     }
@@ -1350,31 +1373,63 @@ export class GLTFMaterialExporter {
     }
 
     /**
-     * Exports a texture as stored with the image a slot was decided for. An export of the texture with that image is reused,
-     * while one with an image the texture had before, which another slot made, is not, and stays the export of the texture.
-     * Otherwise this export becomes the export of the texture, which getTextureInfo and exportTextureAsync then give. The
-     * glTF texture is shared with any other export of the same image and sampler for the same internal texture.
+     * Captures the image the export writes for a texture, the one a check approved or else its current one, and the sampler
+     * the texture is sampled with, with the filtering of that image, for a slot to export them together.
      * @param babylonTexture The texture
-     * @param internalTexture The image the slot was decided for
-     * @returns The texture info
-     * @throws TextureSourceChangedError if the texture has another image once it is exported or read back
+     * @returns The snapshot, or null if the texture has no image
      * @internal
      */
-    public async _exportTextureOfImageAsync(babylonTexture: BaseTexture, internalTexture: InternalTexture): Promise<ITextureInfo> {
+    public _captureTextureImage(babylonTexture: BaseTexture): Nullable<ITextureImageSnapshot> {
+        const internalTexture = this._getImageSource(babylonTexture)?.internalTexture;
+        return internalTexture ? { internalTexture, sampler: this._getTextureSampler(babylonTexture, internalTexture.samplingMode) } : null;
+    }
+
+    /**
+     * Exports a texture as stored with the image and sampler a slot was decided for (see _captureTextureImage). An export of
+     * the texture with that image, sampler and UV set is reused: the export of the texture, which another slot can have made,
+     * or an earlier export for such a slot. The export of the texture with an image it had before, or another sampler, keeps
+     * its place for the slots that use it. A new export becomes the export of the texture if it has none, which
+     * getTextureInfo and exportTextureAsync then give. The glTF texture is shared with any other export of the same image
+     * and sampler for the same internal texture.
+     * @param babylonTexture The texture
+     * @param snapshot The image and sampler the slot was decided for
+     * @returns The texture info
+     * @throws TextureSourceChangedError if the export of the image finds the texture with another image
+     * @internal
+     */
+    public async _exportTextureOfImageAsync(babylonTexture: BaseTexture, snapshot: ITextureImageSnapshot): Promise<ITextureInfo> {
+        const { internalTexture, sampler } = snapshot;
+        const samplerKey = GetSamplerKey(sampler);
+        const imageKey = (texCoord: number) => `${internalTexture.uniqueId}|${samplerKey}|${texCoord}`;
         const key = babylonTexture.uniqueId ?? babylonTexture;
         const exported = this._textureMap.get(key);
-        if (exported && this._textureInternalTextures.get(exported.index) === internalTexture) {
+        if (
+            exported &&
+            this._textureInternalTextures.get(exported.index) === internalTexture &&
+            GetSamplerKey(this._exporter._samplers[this._exporter._textures[exported.index].sampler!]) === samplerKey &&
+            (exported.texCoord ?? 0) === babylonTexture.coordinatesIndex
+        ) {
             return exported;
         }
-        const index = await this._exportTextureImageAsync(babylonTexture, false, undefined, internalTexture);
+        const cached = this._imageTextureInfos.get(babylonTexture)?.get(imageKey(babylonTexture.coordinatesIndex));
+        if (cached) {
+            return cached;
+        }
+        const image = await this._exportTextureImageAsync(babylonTexture, false, undefined, internalTexture);
         return await this._exportTextureInfoAsync(
             babylonTexture,
             (textureInfo) => {
                 if (!this._textureMap.has(key)) {
                     this._textureMap.set(key, textureInfo);
                 }
+                let infos = this._imageTextureInfos.get(babylonTexture);
+                if (!infos) {
+                    infos = new Map();
+                    this._imageTextureInfos.set(babylonTexture, infos);
+                }
+                infos.set(imageKey(textureInfo.texCoord ?? 0), textureInfo);
             },
-            { image: { index, internalTexture } }
+            { sampler, image }
         );
     }
 
@@ -1391,15 +1446,11 @@ export class GLTFMaterialExporter {
     private async _exportTextureInfoAsync(
         babylonTexture: BaseTexture,
         keep: (textureInfo: ITextureInfo) => void,
-        options?: { sampler?: ISampler; image?: { index: number; internalTexture: InternalTexture | undefined } }
+        options?: { sampler?: Readonly<ISampler>; image?: { index: number; internalTexture: InternalTexture | undefined } }
     ): Promise<ITextureInfo> {
         const samplerIndex = this._exportSampler(options?.sampler ?? this._getTextureSampler(babylonTexture));
-        let image = options?.image;
-        if (!image) {
-            // The image writer exports the image of this internal texture, which it gets the same way.
-            const internalTexture = this._getImageSource(babylonTexture)?.internalTexture;
-            image = { index: await this._exportTextureImageAsync(babylonTexture), internalTexture };
-        }
+        // The image writer gives the internal texture it wrote the image of, which can be one the texture was given meanwhile.
+        const image = options?.image ?? (await this._exportTextureImageAsync(babylonTexture));
 
         const textureInfo = this._exportTextureInfo(image.index, samplerIndex, babylonTexture.coordinatesIndex, image.internalTexture);
         keep(textureInfo);
@@ -2015,14 +2066,15 @@ export class GLTFMaterialExporter {
      * @param readbackScene The scene to render a texture without one in
      * @param expectedInternalTexture The image to export, if the caller decided for one: if the texture has another image, the
      * export rejects with a TextureSourceChangedError rather than export that one
-     * @returns The image
+     * @returns The image, and the internal texture it is the image of, which is another than the one the texture had when the
+     * export started if the texture was given another image while it was read back
      */
     private async _exportTextureImageAsync(
         babylonTexture: BaseTexture,
         preserveChannels = false,
         readbackScene?: Scene,
         expectedInternalTexture?: InternalTexture
-    ): Promise<number> {
+    ): Promise<{ index: number; internalTexture: InternalTexture }> {
         // TODO: Add an official way for users to export using a different mime type
         // than the one they loaded with (which is denoted by Texture.mimeType)
         const { internalTexture, requestedMimeType } = this._getImageSource(babylonTexture)!;
@@ -2060,7 +2112,7 @@ export class GLTFMaterialExporter {
         }
         const encodedIndex = await encoded;
         if (encodedIndex !== null) {
-            return encodedIndex;
+            return { index: encodedIndex, internalTexture };
         }
 
         // Otherwise read the texture back. Texels read with their channels kept can differ from texels read as
@@ -2104,7 +2156,7 @@ export class GLTFMaterialExporter {
             ForgetOnFailure(images, readbackKey, readback);
         }
         try {
-            return (await readback)!;
+            return { index: (await readback)!, internalTexture };
         } catch (error) {
             // A readback of an image the texture no longer has drops it, and the image the texture now has is exported instead,
             // unless the caller decided for this one
