@@ -339,6 +339,8 @@ async function ReadPixelsUsingRTT(
             uniforms: ["lod", "gamma"],
             samplingMode: Texture.NEAREST_NEAREST_MIPNEAREST,
             engine,
+            // WebGL 1 has no texelFetch: it samples the base level with texture2D, and any other level with EXT_shader_texture_lod
+            defines: lod !== 0 ? "#define SAMPLE_LOD" : undefined,
             shaderLanguage: engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL,
         });
     } else {
@@ -402,8 +404,14 @@ async function ReadPixelsUsingRTT(
                 texture.updateSamplingMode(Texture.NEAREST_NEAREST);
             }
 
-            scene.postProcessManager.directRender([lodPostProcess], rtt.renderTarget, true);
-            texture.updateSamplingMode(samplingMode);
+            // The post process sets its own alpha mode, so the caller's is restored once it has drawn
+            const alphaMode = engine.getAlphaMode();
+            try {
+                scene.postProcessManager.directRender([lodPostProcess], rtt.renderTarget, true);
+            } finally {
+                engine.setAlphaMode(alphaMode, true);
+                texture.updateSamplingMode(samplingMode);
+            }
 
             //Reading datas from WebGL
             const bufferView = await engine.readPixels(0, 0, width, height);

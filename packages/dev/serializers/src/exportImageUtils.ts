@@ -235,25 +235,27 @@ export function GetUnreadableTexelsReason(texture: BaseTexture): Nullable<string
     if (IsCompressedSRGBTexture(texture) !== undefined) {
         return "its compressed texels cannot be read back without drawing";
     }
-    // WebGL reads texels back from a framebuffer, and leaves the buffer zero-filled if it cannot render to them. It renders to
-    // RGBA textures, to RGB byte ones, and on WebGL 2 also to R and RG ones, floats only with the float render capabilities:
-    // luminance and alpha formats, and RGB float ones, are not color-renderable. WebGPU and Babylon Native, which has no WebGL
-    // context, read every format back.
-    const textureType = texture.textureType;
-    const renderable = textureType === Constants.TEXTURETYPE_FLOAT ? "textureFloatRender" : textureType === Constants.TEXTURETYPE_HALF_FLOAT ? "textureHalfFloatRender" : null;
+    // WebGPU and Babylon Native, which has no WebGL context, read every format back.
     const engine = internalTexture.getEngine();
-    const format = texture.textureFormat;
-    const readsWebGLFramebuffer = !engine.isWebGPU && !!(engine as { _gl?: unknown })._gl;
-    const renderableFormat =
-        !readsWebGLFramebuffer ||
-        format === Constants.TEXTUREFORMAT_RGBA ||
-        (format === Constants.TEXTUREFORMAT_RGB && !renderable) ||
-        ((format === Constants.TEXTUREFORMAT_R || format === Constants.TEXTUREFORMAT_RG) && engine.version > 1);
-    if (renderable && (!renderableFormat || !engine.getCaps()[renderable])) {
-        return "its float texels cannot be read back on this engine";
+    if (engine.isWebGPU || !(engine as { _gl?: unknown })._gl) {
+        return null;
     }
-    if (!renderableFormat) {
-        return "its texels cannot be read back on this engine";
+    // WebGL reads texels back from a framebuffer, as RGBA bytes for a byte texture and as RGBA floats for any other type, and
+    // leaves the buffer zero-filled if it cannot. It reads back byte textures, and float ones it can render to, in the formats
+    // it renders to: RGBA, RGB for bytes, and on WebGL 2 also R and RG. Luminance and alpha formats, RGB float ones, and the
+    // packed 16-bit and integer types, which cannot be read back as floats, are not.
+    const textureType = texture.textureType;
+    const format = texture.textureFormat;
+    const caps = engine.getCaps();
+    const isFloat = textureType === Constants.TEXTURETYPE_FLOAT || textureType === Constants.TEXTURETYPE_HALF_FLOAT;
+    const readableType =
+        textureType === Constants.TEXTURETYPE_UNSIGNED_BYTE || (isFloat && (textureType === Constants.TEXTURETYPE_FLOAT ? caps.textureFloatRender : caps.textureHalfFloatRender));
+    const readableFormat =
+        format === Constants.TEXTUREFORMAT_RGBA ||
+        (format === Constants.TEXTUREFORMAT_RGB && !isFloat) ||
+        ((format === Constants.TEXTUREFORMAT_R || format === Constants.TEXTUREFORMAT_RG) && engine.version > 1);
+    if (!readableType || !readableFormat) {
+        return `its ${isFloat ? "float " : ""}texels cannot be read back on this engine`;
     }
     return null;
 }

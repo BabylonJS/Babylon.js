@@ -48,6 +48,9 @@ const ReplacementTexels = [
     [40, 90, 200, 255],
     [5, 150, 250, 255],
 ];
+// The 5-bit red of a 2x2 RGB565 weight map, and the byte each reads back as.
+const Rgb565Reds = [4, 27, 12, 20];
+const Rgb565RedBytes = Rgb565Reds.map((red) => Math.round((red * 255) / 31));
 // Linear RGB of a 2x2 float color texture, dark enough that quantizing them to bytes before encoding them as sRGB shows.
 const DarkFloatColors = [
     [0.002, 0.0005, 0.01],
@@ -1458,14 +1461,19 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
     });
 
     // Exports an OpenPBR material whose specular maps are both baked, a weight map read from red and a color map that
-    // stores linear RGB, both with the texels of the weight map, whose alpha is below one, once the given change is
-    // made to the engine, or with one of the maps changed: a weight map in an sRGB buffer, which the GPU decodes, a
-    // luminance weight map, or a dark RGB float color map (both of which WebGL cannot read back directly). Returns the
-    // texels of the exported weight and color images, the alpha mode of the engine after the export, or how the export
-    // ended otherwise.
-    const evaluateBakedSpecularExportAsync = async (change: "alphaMode" | "shaderFailure" | "srgbBufferWeight" | "luminanceWeight" | "rgbFloatColor") =>
+    // stores linear RGB, both with the texels of the weight map, whose alpha is below one, as they are or with the given
+    // change: every shader failing once the scene is ready, or one of the maps changed, to a weight map in an sRGB buffer,
+    // which the GPU decodes, or to maps WebGL cannot read back directly, which are read back by rendering them: a
+    // luminance weight map, an RGB565 weight map (whose 5-bit red is Rgb565Reds), or a dark RGB float color map. The
+    // export can start with the engine blending (alphaMode), and start without waiting for the scene to be ready, whose
+    // material then need not compile (exportWithoutWaitingForScene). Returns the texels of the exported weight and color
+    // images, the alpha mode of the engine after the export, and its WebGL version, or how the export ended otherwise.
+    const evaluateBakedSpecularExportAsync = async (
+        change: "none" | "shaderFailure" | "srgbBufferWeight" | "luminanceWeight" | "rgb565Weight" | "rgbFloatColor",
+        { alphaMode = false, exportWithoutWaitingForScene = false } = {}
+    ) =>
         await page.evaluate(
-            async ({ change, weightTexels, darkFloatColors }) => {
+            async ({ change, alphaMode, exportWithoutWaitingForScene, weightTexels, darkFloatColors, rgb565Reds }) => {
                 const scene = window.scene!;
                 const engine = scene.getEngine();
                 const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
@@ -1483,6 +1491,13 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     const luminance = new Uint8Array(weightTexels.map((texel) => texel[0]));
                     mat.specularWeightTexture = BABYLON.RawTexture.CreateLuminanceTexture(luminance, 4, 1, scene, false, false, BABYLON.Texture.NEAREST_SAMPLINGMODE);
                     mat.specularWeightTexture.name = "weight";
+                } else if (change === "rgb565Weight") {
+                    // A green and blue of their own, which the weight leaves out.
+                    const texels = new Uint16Array(rgb565Reds.map((red, i) => (red << 11) | ((10 * i + 5) << 5) | (31 - i)));
+                    const RGB = BABYLON.Constants.TEXTUREFORMAT_RGB;
+                    const RGB565 = BABYLON.Constants.TEXTURETYPE_UNSIGNED_SHORT_5_6_5;
+                    mat.specularWeightTexture = new BABYLON.RawTexture(texels, 2, 2, RGB, scene, false, false, BABYLON.Texture.NEAREST_SAMPLINGMODE, RGB565);
+                    mat.specularWeightTexture.name = "weight";
                 } else {
                     mat.specularWeightTexture = createTexture("weight", change === "srgbBufferWeight");
                     if (change === "srgbBufferWeight" && !mat.specularWeightTexture.getInternalTexture()!._useSRGBBuffer) {
@@ -1490,6 +1505,9 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     }
                 }
                 if (change === "rgbFloatColor") {
+                    if (!engine.getCaps().textureFloat) {
+                        return { outcome: { unsupported: true } };
+                    }
                     // Sampled without filtering, which float textures need on engines that cannot filter them.
                     const floats = new Float32Array(darkFloatColors.flat());
                     const RGB = BABYLON.Constants.TEXTUREFORMAT_RGB;
@@ -1511,18 +1529,21 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 mat.specularColorTexture.gammaSpace = false;
 
                 // The scene compiles the shaders of its material, before the export starts.
-                await scene.whenReadyAsync();
-                if (change === "alphaMode") {
+                if (!exportWithoutWaitingForScene) {
+                    await scene.whenReadyAsync();
+                }
+                if (alphaMode) {
                     // A draw now blends with what it draws over, as it would between the draws of a frame.
                     engine.setAlphaMode(BABYLON.Constants.ALPHA_COMBINE);
-                } else if (change === "shaderFailure") {
+                }
+                if (change === "shaderFailure") {
                     // Every shader compiled from now on fails, as one that fails to compile or link does.
                     (engine as unknown as { _preparePipelineContextAsync: () => never })._preparePipelineContextAsync = () => {
                         throw new Error("Forced shader failure");
                     };
                 }
                 const outcome = await Promise.race([
-                    BABYLON.GLTF2Export.GLTFAsync(scene, "rt").then(
+                    BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene }).then(
                         (exported) => ({ exported }),
                         (e) => ({ error: String(e) })
                     ),
@@ -1531,7 +1552,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 if (!("exported" in outcome)) {
                     return { outcome };
                 }
-                const alphaMode = engine.getAlphaMode();
+                const engineAlphaMode = engine.getAlphaMode();
                 const exported = outcome.exported;
                 const json = JSON.parse(exported.files["rt.gltf"] as string);
                 const specular = json.materials[0].extensions.KHR_materials_specular;
@@ -1553,12 +1574,13 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 };
                 return {
                     outcome: { error: null },
-                    alphaMode,
+                    alphaMode: engineAlphaMode,
+                    webGLVersion: engine.version,
                     weight: await readImageAsync(specular.specularTexture),
                     color: await readImageAsync(specular.specularColorTexture),
                 };
             },
-            { change, weightTexels: WeightTexels, darkFloatColors: DarkFloatColors }
+            { change, alphaMode, exportWithoutWaitingForScene, weightTexels: WeightTexels, darkFloatColors: DarkFloatColors, rgb565Reds: Rgb565Reds }
         );
 
     // The texels of the baked specular images: the weight map has the red of its texels in every channel, and the color
@@ -1572,16 +1594,20 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
     const repackedWeightTexels = WeightTexels.map((texel) => [texel[0], texel[0], texel[0], texel[0]]);
     const encodedColorTexels = WeightTexels.map((texel) => [...texel.slice(0, 3).map(encodeSRGB), texel[3]]);
 
-    test("bakes the specular maps the same whatever the alpha mode of the engine", async () => {
-        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
-        const result = await evaluateBakedSpecularExportAsync("alphaMode");
+    // A weight map read back directly, or a luminance one, which is read back by rendering it.
+    for (const change of ["none", "luminanceWeight"] as const) {
+        test(`bakes the specular maps the same whatever the alpha mode of the engine (${change})`, async () => {
+            await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+            const result = await evaluateBakedSpecularExportAsync(change, { alphaMode: true });
 
-        expect(result.outcome).toEqual({ error: null });
-        // The engine still blends once the export is done, so it blended through the export.
-        expect(result.alphaMode, "the alpha mode of the engine").toBe(2); // ALPHA_COMBINE
-        expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
-        expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
-    });
+            expect(result.outcome).toEqual({ error: null });
+            // The engine still blends once the export is done, so it blended through the export, and the readback that
+            // renders restored the alpha mode it set.
+            expect(result.alphaMode, "the alpha mode of the engine").toBe(2); // ALPHA_COMBINE
+            expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
+            expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
+        });
+    }
 
     test("bakes the specular maps on an engine that cannot compile shaders", async () => {
         await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
@@ -1617,6 +1643,50 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
         expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
     });
+
+    test("repacks the weight of an RGB565 weight map, which WebGL cannot read back directly", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await evaluateBakedSpecularExportAsync("rgb565Weight");
+
+        // Read back as bytes by rendering it, rather than the zeros of a read as floats, which WebGL rejects.
+        expect(result.outcome).toEqual({ error: null });
+        expectTexelsClose(
+            result.weight!,
+            Rgb565RedBytes.map((red) => Array(4).fill(red)),
+            1,
+            "the repacked weight map"
+        );
+        expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
+    });
+
+    // WebGL 1 has no texelFetch, which the readback that renders uses on WebGL 2.
+    for (const change of ["luminanceWeight", "rgbFloatColor"] as const) {
+        test(`bakes on WebGL 1 the specular maps it cannot read back directly (${change})`, async () => {
+            await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+            // A WebGL 1 engine replaces the page's, on a canvas of its own, as the page's canvas has a WebGL 2 context.
+            await page.evaluate(evaluateDisposeEngine);
+            await page.evaluate(() => {
+                const canvas = document.getElementById("babylon-canvas")!;
+                canvas.replaceWith(canvas.cloneNode());
+                window.scene = null;
+            });
+            await page.evaluate(evaluateInitEngine, { engineName: "webgl1" });
+            await page.evaluate(evaluateCreateScene);
+            // The OpenPBR shaders do not compile on WebGL 1, which the bakes do not depend on.
+            const result = await evaluateBakedSpecularExportAsync(change, { exportWithoutWaitingForScene: true });
+
+            test.skip("unsupported" in result.outcome, "float textures are not supported on WebGL 1");
+            expect(result.outcome).toEqual({ error: null });
+            expect(result.webGLVersion, "the WebGL version of the engine").toBe(1);
+            expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
+            expectTexelsClose(
+                result.color!,
+                change === "rgbFloatColor" ? DarkFloatColors.map((rgb) => [...rgb.map(encodeFloatSRGB), 255]) : encodedColorTexels,
+                1,
+                "the encoded color map"
+            );
+        });
+    }
 
     test("encodes a dark RGB float color map, which WebGL cannot read back directly, from its linear values", async () => {
         await skipOnPublishedBuildsUpToAsync(page, "9.40.0");

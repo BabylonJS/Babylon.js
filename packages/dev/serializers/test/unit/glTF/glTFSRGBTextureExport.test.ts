@@ -445,6 +445,15 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         ],
         ["compressed texture that stores sRGB", "compressed", (texture) => (texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT)],
         ["linear 3D texture", "3D", (texture) => (texture.getInternalTexture()!.is3D = true)],
+        // WebGL reads any type other than bytes back as floats, which it cannot for the packed 16-bit types.
+        [
+            "linear packed RGB565 texture on WebGL",
+            "its texels cannot be read back on this engine",
+            (texture) => {
+                makeFloat(texture, Constants.TEXTUREFORMAT_RGB, true);
+                texture.getInternalTexture()!.type = Constants.TEXTURETYPE_UNSIGNED_SHORT_5_6_5;
+            },
+        ],
     ];
 
     // A readable linear texture with nonzero RGB and alpha that the given cause makes unreadable
