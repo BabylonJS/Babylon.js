@@ -42,6 +42,17 @@ describe("SpriteManager serialization", () => {
         await WaitForShadersAsync(manager, parsed);
     });
 
+    it.each(["https://assets.example.com/player.png", "data:image/png;base64,iVBORw0KGgo="])("does not add the root url to %s", async (textureUrl) => {
+        const manager = new SpriteManager("players", textureUrl, 10, 64, scene);
+
+        const parsed = SpriteManager.Parse(manager.serialize(), scene, "https://example.com/");
+
+        expect(parsed.texture.name).toBe(textureUrl);
+        expect((parsed.texture as Texture).url).toBe(textureUrl);
+
+        await WaitForShadersAsync(manager, parsed);
+    });
+
     it("restores the texture when the texture is serialized", async () => {
         const manager = new SpriteManager("players", "textures/player.png", 10, 64, scene);
 

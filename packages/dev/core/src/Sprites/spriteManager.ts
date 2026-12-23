@@ -819,7 +819,9 @@ export class SpriteManager implements ISpriteManager {
         if (parsedManager.texture) {
             manager.texture = Texture.Parse(parsedManager.texture, scene, rootUrl) as Texture;
         } else if (parsedManager.textureUrl) {
-            manager.texture = new Texture(rootUrl + parsedManager.textureUrl, scene, false, parsedManager.invertY !== undefined ? parsedManager.invertY : true);
+            const textureUrl: string = parsedManager.textureUrl;
+            const isAbsoluteUrl = textureUrl.indexOf("://") > 0 || textureUrl.startsWith("data:");
+            manager.texture = new Texture(isAbsoluteUrl ? textureUrl : rootUrl + textureUrl, scene, false, parsedManager.invertY !== undefined ? parsedManager.invertY : true);
         }
 
         for (const parsedSprite of parsedManager.sprites) {
