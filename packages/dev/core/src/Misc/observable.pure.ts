@@ -288,6 +288,15 @@ export class Observable<T> implements IReadonlyObservable<T> {
         return this._addObserver(callback, mask, insertFirst, scope, unregisterOnFirstCall, false)!;
     }
 
+    /**
+     * @internal
+     */
+    public _replayIfTriggered(observer: Observer<T>): void {
+        if (this._hasNotified && this.notifyIfTriggered) {
+            this.notifyObserver(observer, this._lastNotifiedValue as T);
+        }
+    }
+
     private _addObserver(
         callback?: ((eventData: T, eventState: EventState) => void) | null,
         mask: number = -1,
@@ -319,8 +328,8 @@ export class Observable<T> implements IReadonlyObservable<T> {
         }
 
         // If the observable was already triggered and the observable is set to notify if triggered, notify the new observer
-        if (replayIfTriggered && this._hasNotified && this.notifyIfTriggered) {
-            this.notifyObserver(observer, this._lastNotifiedValue as T);
+        if (replayIfTriggered) {
+            this._replayIfTriggered(observer);
         }
 
         // attach the remove function to the observer

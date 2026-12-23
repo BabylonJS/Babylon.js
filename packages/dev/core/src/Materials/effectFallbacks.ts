@@ -83,6 +83,15 @@ function RemoveDefineDirectives(defines: string, names: string[]): string {
 }
 
 /**
+ * Checks whether a fallback can switch a mesh to CPU skinning.
+ * @param mesh defines the mesh the fallbacks are bound to
+ * @returns whether the mesh is skinned on the GPU
+ */
+function IsSkinnedOnGPU(mesh: Nullable<AbstractMesh>): mesh is AbstractMesh {
+    return !!mesh && mesh.computeBonesUsingShaders && mesh.numBoneInfluencers > 0;
+}
+
+/**
  * EffectFallbacks can be used to add fallbacks (properties to disable) to certain properties when desired to improve performance.
  * (Eg. Start at high quality with reflection and fog, if fps is low, remove reflection, if still low remove fog)
  */
@@ -93,6 +102,8 @@ export class EffectFallbacks implements IEffectFallbacks {
     private _maxRank = -1;
 
     private _mesh: Nullable<AbstractMesh> = null;
+    /** The ranks up to this one are reduced before switching to CPU skinning (see addFallbackBeforeCPUSkinning). */
+    private _lastRankBeforeCPUSkinning = Number.NEGATIVE_INFINITY;
 
     /**
      * Removes the fallback from the bound mesh.
@@ -123,7 +134,21 @@ export class EffectFallbacks implements IEffectFallbacks {
     }
 
     /**
+     * Adds a fallback on the specified property, to try before switching the mesh to CPU skinning.
+     * Otherwise the first fallback switches a mesh skinned on the GPU to CPU skinning, which changes the mesh and the other meshes that
+     * share the effect, before any define is removed. Once this fallback is added, the defines of its rank and of every lower rank are
+     * removed first, and the switch to CPU skinning comes after them.
+     * @param rank The rank of the fallback (Lower ranks will be fallbacked to first)
+     * @param define The name of the define in the shader
+     */
+    public addFallbackBeforeCPUSkinning(rank: number, define: string): void {
+        this.addFallback(rank, define);
+        this._lastRankBeforeCPUSkinning = Math.max(this._lastRankBeforeCPUSkinning, rank);
+    }
+
+    /**
      * Sets the mesh to use CPU skinning when needing to fallback.
+     * Whatever its rank, the switch to CPU skinning is the first fallback, unless addFallbackBeforeCPUSkinning added some before it.
      * @param rank The rank of the fallback (Lower ranks will be fallbacked to first)
      * @param mesh The mesh to use the fallbacks.
      */
@@ -142,7 +167,8 @@ export class EffectFallbacks implements IEffectFallbacks {
      * Checks to see if more fallbacks are still available.
      */
     public get hasMoreFallbacks(): boolean {
-        return this._currentRank <= this._maxRank;
+        // When every rank goes before the switch to CPU skinning, the switch is still to come once they are all reduced.
+        return this._currentRank <= this._maxRank || (this._lastRankBeforeCPUSkinning === this._maxRank && IsSkinnedOnGPU(this._mesh));
     }
 
     /**
@@ -152,8 +178,8 @@ export class EffectFallbacks implements IEffectFallbacks {
      * @returns The resulting defines with defines of the current rank removed.
      */
     public reduce(currentDefines: string, effect: Effect): string {
-        // First we try to switch to CPU skinning
-        if (this._mesh && this._mesh.computeBonesUsingShaders && this._mesh.numBoneInfluencers > 0) {
+        // First we try to switch to CPU skinning, unless the current rank goes before it
+        if (this._currentRank > this._lastRankBeforeCPUSkinning && IsSkinnedOnGPU(this._mesh)) {
             this._mesh.computeBonesUsingShaders = false;
             currentDefines = currentDefines.replace("#define NUM_BONE_INFLUENCERS " + this._mesh.numBoneInfluencers, "#define NUM_BONE_INFLUENCERS 0");
             effect._bonesComputationForcedToCPU = true;
