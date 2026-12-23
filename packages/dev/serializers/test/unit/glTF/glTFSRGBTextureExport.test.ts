@@ -397,7 +397,7 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
     function mockFloatRender(texture: Texture, renderable: boolean, engine: { isWebGPU?: boolean; version?: number; _gl?: object } = WebGL2): void {
         vi.spyOn(texture.getInternalTexture()!, "getEngine").mockReturnValue({
             ...engine,
-            getCaps: () => ({ textureFloatRender: renderable, textureHalfFloatRender: renderable }),
+            getCaps: () => ({ textureFloatRender: renderable, textureHalfFloatRender: renderable, rg11b10ufColorRenderable: renderable }),
         } as unknown as ReturnType<InternalTexture["getEngine"]>);
     }
 
@@ -767,6 +767,20 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(GetUnreadableTexelsReason(texture)).toBeNull();
         expect(Array.from((await ReadTexelsAsSRGBAsync(texture)).texels)).toEqual([188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128]);
         expect(readPixels).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads back directly a packed R11F_G11F_B10F float texture on WebGL 2, when it can render to it", async () => {
+        const texture = createFloatTexture("rg11b10", Constants.TEXTUREFORMAT_RGB, true);
+        texture.getInternalTexture()!.type = Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
+        // WebGL reads it back as RGBA floats.
+        const readPixels = vi.spyOn(texture, "readPixels").mockImplementation(async () => new Float32Array(16).fill(0.5));
+
+        expect(GetUnreadableTexelsReason(texture)).toBeNull();
+        expect(Array.from((await ReadTexelsAsSRGBAsync(texture)).texels)).toEqual([188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128]);
+        expect(readPixels).toHaveBeenCalledTimes(1);
+        // Without rg11b10ufColorRenderable, WebGL cannot render to it, so it is not read back directly.
+        mockFloatRender(texture, false);
+        expect(GetUnreadableTexelsReason(texture)).toBe("its float texels cannot be read back on this engine");
     });
 
     it("reads back a raw texture whose compressed texels WebGL replaced with uncompressed ones", () => {

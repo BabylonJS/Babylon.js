@@ -241,18 +241,23 @@ export function GetUnreadableTexelsReason(texture: BaseTexture): Nullable<string
         return null;
     }
     // WebGL reads texels back from a framebuffer, as RGBA bytes for a byte texture and as RGBA floats for any other type, and
-    // leaves the buffer zero-filled if it cannot. It reads back byte textures, and float ones it can render to, in the formats
-    // it renders to: RGBA, RGB for bytes, and on WebGL 2 also R and RG. Luminance and alpha formats, RGB float ones, and the
-    // packed 16-bit and integer types, which cannot be read back as floats, are not.
+    // leaves the buffer zero-filled if it cannot. It reads back byte textures, and float ones it can render to (packed
+    // R11F_G11F_B10F ones included), in the formats it renders to: RGBA, RGB for bytes and R11F_G11F_B10F, and on WebGL 2 also
+    // R and RG. Luminance and alpha formats, RGB float ones, and the other packed types and the integer ones, which cannot be
+    // read back as floats, are not.
     const textureType = texture.textureType;
     const format = texture.textureFormat;
     const caps = engine.getCaps();
-    const isFloat = textureType === Constants.TEXTURETYPE_FLOAT || textureType === Constants.TEXTURETYPE_HALF_FLOAT;
+    const isPackedFloat = textureType === Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
+    const isFloat = textureType === Constants.TEXTURETYPE_FLOAT || textureType === Constants.TEXTURETYPE_HALF_FLOAT || isPackedFloat;
     const readableType =
-        textureType === Constants.TEXTURETYPE_UNSIGNED_BYTE || (isFloat && (textureType === Constants.TEXTURETYPE_FLOAT ? caps.textureFloatRender : caps.textureHalfFloatRender));
+        textureType === Constants.TEXTURETYPE_UNSIGNED_BYTE ||
+        (textureType === Constants.TEXTURETYPE_FLOAT && caps.textureFloatRender) ||
+        (textureType === Constants.TEXTURETYPE_HALF_FLOAT && caps.textureHalfFloatRender) ||
+        (isPackedFloat && caps.rg11b10ufColorRenderable);
     const readableFormat =
         format === Constants.TEXTUREFORMAT_RGBA ||
-        (format === Constants.TEXTUREFORMAT_RGB && !isFloat) ||
+        (format === Constants.TEXTUREFORMAT_RGB && (!isFloat || isPackedFloat)) ||
         ((format === Constants.TEXTUREFORMAT_R || format === Constants.TEXTUREFORMAT_RG) && engine.version > 1);
     if (!readableType || !readableFormat) {
         return `its ${isFloat ? "float " : ""}texels cannot be read back on this engine`;
