@@ -413,8 +413,19 @@ async function ReadPixelsUsingRTT(
             try {
                 scene.postProcessManager.directRender([lodPostProcess], rtt.renderTarget, true);
             } finally {
-                engine.setAlphaMode(alphaMode, true);
-                Object.assign(depthCullingState, { depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset, zOffsetUnits });
+                // A state the engine has not set since its caches were reset (an alpha mode of -1, or null) is left as the
+                // draw set it, which the GPU then has: setting it back would turn blending on, or apply a null enum
+                if (alphaMode !== -1) {
+                    engine.setAlphaMode(alphaMode, true);
+                }
+                Object.assign(
+                    depthCullingState,
+                    { depthTest, depthMask, zOffset, zOffsetUnits },
+                    depthFunc === null ? {} : { depthFunc },
+                    cull === null ? {} : { cull },
+                    cullFace === null ? {} : { cullFace },
+                    frontFace === null ? {} : { frontFace }
+                );
                 engine.stencilStateComposer.stencilMaterial = stencilMaterial;
                 texture.updateSamplingMode(samplingMode);
             }

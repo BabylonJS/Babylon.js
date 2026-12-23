@@ -1466,16 +1466,17 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
     // which the GPU decodes, or to maps WebGL cannot read back directly, which are read back by rendering them: a
     // luminance weight map, an RGB565 weight map (whose 5-bit red is Rgb565Reds), or a dark RGB float color map. The
     // export can start with the engine in states other than its defaults (callerStates): blending, without depth test or
-    // depth write, culling front faces wound clockwise, with a z offset and a stencil state. It can also start without
-    // waiting for the scene to be ready, whose material then need not compile (exportWithoutWaitingForScene). Returns the
+    // depth write, culling front faces wound clockwise, with a z offset and a stencil state, or once the engine has reset the
+    // states it caches (resetStates). It can also start without waiting for the scene to be ready, whose material then need
+    // not compile (exportWithoutWaitingForScene). Returns the
     // texels of the exported weight and color images, the states of the engine before and after the export, and its WebGL
     // version, or how the export ended otherwise.
     const evaluateBakedSpecularExportAsync = async (
         change: "none" | "shaderFailure" | "srgbBufferWeight" | "luminanceWeight" | "rgb565Weight" | "rgbFloatColor",
-        { callerStates = false, exportWithoutWaitingForScene = false } = {}
+        { callerStates = false, resetStates = false, exportWithoutWaitingForScene = false } = {}
     ) =>
         await page.evaluate(
-            async ({ change, callerStates, exportWithoutWaitingForScene, weightTexels, darkFloatColors, rgb565Reds }) => {
+            async ({ change, callerStates, resetStates, exportWithoutWaitingForScene, weightTexels, darkFloatColors, rgb565Reds }) => {
                 const scene = window.scene!;
                 const engine = scene.getEngine();
                 const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
@@ -1536,6 +1537,10 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 }
                 // States other than the defaults, as the engine can have them between the draws of a frame.
                 const callerStencil = new BABYLON.StencilState();
+                if (resetStates) {
+                    // The engine forgets the states it set, until it sets them again.
+                    engine.wipeCaches(true);
+                }
                 if (callerStates) {
                     engine.setAlphaMode(BABYLON.Constants.ALPHA_COMBINE);
                     engine.setState(true, 2, false, true, false, callerStencil);
@@ -1565,6 +1570,16 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     return { outcome };
                 }
                 const statesAfter = readStates();
+                // A clear applies the states the export left to the WebGL context, which reports whether they are valid.
+                const gl = (engine as unknown as { _gl?: WebGLRenderingContext })._gl;
+                let afterClear = null;
+                if (gl) {
+                    for (let pending = 8; pending > 0 && gl.getError() !== gl.NO_ERROR; pending--) {
+                        // Drop the errors of earlier calls.
+                    }
+                    engine.clear(new BABYLON.Color4(0, 0, 0, 1), true, true);
+                    afterClear = { error: gl.getError(), blend: gl.isEnabled(gl.BLEND) };
+                }
                 const exported = outcome.exported;
                 const json = JSON.parse(exported.files["rt.gltf"] as string);
                 const specular = json.materials[0].extensions.KHR_materials_specular;
@@ -1588,12 +1603,13 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     outcome: { error: null },
                     statesBefore,
                     statesAfter,
+                    afterClear,
                     webGLVersion: engine.version,
                     weight: await readImageAsync(specular.specularTexture),
                     color: await readImageAsync(specular.specularColorTexture),
                 };
             },
-            { change, callerStates, exportWithoutWaitingForScene, weightTexels: WeightTexels, darkFloatColors: DarkFloatColors, rgb565Reds: Rgb565Reds }
+            { change, callerStates, resetStates, exportWithoutWaitingForScene, weightTexels: WeightTexels, darkFloatColors: DarkFloatColors, rgb565Reds: Rgb565Reds }
         );
 
     // The texels of the baked specular images: the weight map has the red of its texels in every channel, and the color
@@ -1629,6 +1645,19 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
         });
     }
+
+    test("leaves the states an engine has not set yet as the readback that renders sets them", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        // The export starts once the engine has reset its states, so it has no alpha mode, cull face or front face yet.
+        const result = await evaluateBakedSpecularExportAsync("luminanceWeight", { resetStates: true });
+
+        expect(result.outcome).toEqual({ error: null });
+        expect(result.statesBefore, "the states of the engine before the export").toMatchObject({ alphaMode: -1, cullFace: null, frontFace: null });
+        // A clear then applies valid states, without blending, as the readback left them.
+        expect(result.afterClear, "the WebGL error and blending after a clear").toEqual({ error: 0, blend: false });
+        expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
+        expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
+    });
 
     test("bakes the specular maps on an engine that cannot compile shaders", async () => {
         await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
