@@ -917,6 +917,8 @@ export class Animation {
         serializationObject.blendingSpeed = this.blendingSpeed;
 
         const dataType = this.dataType;
+        // Vector2 keys can also use plain { x, y } objects
+        const toArray = (data: any) => (dataType === Animation.ANIMATIONTYPE_VECTOR2 ? [data.x, data.y] : data.asArray());
         serializationObject.keys = [];
         const keys = this.getKeys();
         for (let index = 0; index < keys.length; index++) {
@@ -925,7 +927,8 @@ export class Animation {
             const key: any = {};
             key.frame = animationKey.frame;
 
-            const value = this._getKeyValue(animationKey.value);
+            // clone() of particle systems and GUI controls parses this object directly, so a Float key keeps its function
+            const value = dataType === Animation.ANIMATIONTYPE_FLOAT ? animationKey.value : this._getKeyValue(animationKey.value);
             switch (dataType) {
                 case Animation.ANIMATIONTYPE_FLOAT:
                     key.values = [value];
@@ -953,16 +956,15 @@ export class Animation {
                 case Animation.ANIMATIONTYPE_VECTOR2:
                 case Animation.ANIMATIONTYPE_COLOR3:
                 case Animation.ANIMATIONTYPE_COLOR4:
-                    // Vector2 keys can also be plain { x, y } objects
-                    key.values = dataType === Animation.ANIMATIONTYPE_VECTOR2 ? [value.x, value.y] : value.asArray();
+                    key.values = toArray(value);
                     if (animationKey.inTangent != undefined) {
-                        key.values.push(animationKey.inTangent.asArray());
+                        key.values.push(toArray(animationKey.inTangent));
                     }
                     if (animationKey.outTangent != undefined) {
                         if (animationKey.inTangent == undefined) {
                             key.values.push(undefined);
                         }
-                        key.values.push(animationKey.outTangent.asArray());
+                        key.values.push(toArray(animationKey.outTangent));
                     }
                     if (animationKey.interpolation !== undefined) {
                         if (animationKey.inTangent == undefined && animationKey.outTangent == undefined) {

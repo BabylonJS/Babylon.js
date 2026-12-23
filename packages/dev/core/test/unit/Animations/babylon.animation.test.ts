@@ -1,4 +1,4 @@
-import { vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Engine } from "core/Engines/engine";
 import { PerformanceConfigurator } from "core/Engines/performanceConfigurator";
@@ -6,7 +6,8 @@ import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
 import { Animation } from "core/Animations/animation";
 import { AnimationKeyInterpolation } from "core/Animations/animationKey";
-import { Matrix, Vector2, Vector3 } from "core/Maths/math.vector";
+import { Color3, Color4 } from "core/Maths/math.color";
+import { Matrix, Quaternion, Vector2, Vector3 } from "core/Maths/math.vector";
 import { Size } from "core/Maths/math.size";
 import "core/Animations/animatable";
 import "core/Helpers/sceneHelpers";
@@ -105,9 +106,13 @@ describe("Babylon Animation", function () {
         });
 
         it.each([
-            ["Float", Animation.ANIMATIONTYPE_FLOAT, 1],
+            ["Vector3", Animation.ANIMATIONTYPE_VECTOR3, new Vector3(1, 2, 3)],
+            ["Quaternion", Animation.ANIMATIONTYPE_QUATERNION, new Quaternion(1, 2, 3, 4)],
+            ["Matrix", Animation.ANIMATIONTYPE_MATRIX, Matrix.Translation(1, 2, 3)],
+            ["Color3", Animation.ANIMATIONTYPE_COLOR3, new Color3(1, 2, 3)],
             ["Vector2", Animation.ANIMATIONTYPE_VECTOR2, new Vector2(1, 2)],
             ["Size", Animation.ANIMATIONTYPE_SIZE, new Size(1, 2)],
+            ["Color4", Animation.ANIMATIONTYPE_COLOR4, new Color4(1, 2, 3, 4)],
         ])("saves the current value of a %s key defined by a function", (_name, dataType, value) => {
             const getValue = vi.fn(() => value);
             const animation = new Animation("anim", "property", 30, dataType);
@@ -116,16 +121,28 @@ describe("Babylon Animation", function () {
             const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
 
             expect(getValue).toHaveBeenCalledTimes(1);
-            expect(parsed.getKeys()[0].value).toEqual(value);
+            expect(parsed.getKeys()[0].value.equals(value)).toBe(true);
         });
 
-        it("saves a Vector2 key defined by a plain object", () => {
+        it("keeps the function of a Float key when the serialized object is parsed directly", () => {
+            const getValue = vi.fn(() => 1);
+            const animation = new Animation("anim", "property", 30, Animation.ANIMATIONTYPE_FLOAT);
+            animation.setKeys([{ frame: 0, value: getValue }]);
+
+            const parsed = Animation.Parse(animation.serialize());
+
+            expect(getValue).not.toHaveBeenCalled();
+            expect(parsed.getKeys()[0].value).toBe(getValue);
+        });
+
+        it("saves a Vector2 key defined by plain objects", () => {
             const animation = new Animation("anim", "property", 30, Animation.ANIMATIONTYPE_VECTOR2);
-            animation.setKeys([{ frame: 0, value: { x: 1, y: 2 } }]);
+            animation.setKeys([{ frame: 0, value: { x: 1, y: 2 }, outTangent: { x: 3, y: 4 } }]);
 
             const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
 
             expect(parsed.getKeys()[0].value).toEqual(new Vector2(1, 2));
+            expect(parsed.getKeys()[0].outTangent).toEqual(new Vector2(3, 4));
         });
 
         it.each([
