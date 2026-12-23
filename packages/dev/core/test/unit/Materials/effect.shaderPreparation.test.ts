@@ -966,6 +966,37 @@ describe("Effect shader preparation", () => {
         }
     });
 
+    it("prepares a fallback without a define that Babylon's preprocessor reads from a line a block comment continues", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        fallbacks.addFallback(0, "BROKEN");
+        const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("Optional shader feature is unsupported");
+        });
+
+        const effect = new Effect(
+            {
+                vertexSource: "void main() { gl_Position = vec4(0.0); }",
+                fragmentSource: "void main() {\n#ifdef BROKEN\n    gl_FragColor = vec4(0.25);\n#else\n    gl_FragColor = vec4(0.75);\n#endif\n}",
+            },
+            // Babylon's preprocessor reads BROKEN as the first word of the line that the comment continues, and the driver from the directive.
+            {
+                attributes: [],
+                uniformsNames: [],
+                samplers: [],
+                defines: "#define GREEN\n/* optional feature\nBROKEN */ #define BROKEN",
+                fallbacks,
+            } as unknown as IEffectCreationOptions,
+            engine
+        );
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+        expect(prepare).toHaveBeenCalledTimes(2);
+        expect(prepare.mock.calls[0][2]).toContain("vec4(0.25)");
+        expect(effect.defines).toBe("#define GREEN\n/* optional feature\n*/");
+        expect(effect.fragmentSourceCode).toContain("vec4(0.75)");
+        expect(effect.fragmentSourceCode).not.toContain("vec4(0.25)");
+    });
+
     it("settles through the fallbacks when an include a retry needs is neither recorded nor registered", async () => {
         vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
         const includes = ShaderStore.GetIncludesShadersStore();

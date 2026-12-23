@@ -1,12 +1,11 @@
 import { type Nullable } from "../types";
 import { type IEffectFallbacks } from "./iEffectFallbacks";
 import { type _IProcessingOptions } from "../Engines/Processors/shaderProcessingOptions";
+import { _ReadDefine } from "../Engines/Processors/shaderProcessor";
 
 import { type Effect } from "./effect";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 
-/** Matches a #define directive at the start of a line and captures the name of the macro it defines. */
-const DefineDirectiveRegex = /^\s*#define\s+([A-Za-z_]\w*)/;
 /** Matches a #define directive after leading block comments that close on its line, which GLSL reads as whitespace. */
 const CommentedDefineDirectiveRegex = /^(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*#define\s+([A-Za-z_]\w*)/;
 
@@ -34,12 +33,12 @@ function FindOpenBlockComment(line: string, start: number): Nullable<string> {
 
 /**
  * Removes the #define directives of some macros, values included, and leaves the rest of their lines.
- * A line can hold two directives. One at the start of a line that a block comment continues is inside that comment, but Babylon's own
- * preprocessor reads it as a define: its text goes up to the end of the comment, as the shader processors read every line of the
- * defines, and would read what is left of it as a define. After the end of a block comment, or at the start of a line outside of one,
- * a directive that only block comments closing on its line come before is one the driver's preprocessor reads, as it reads them as
- * whitespace: its text goes to the end of the line, but for a block comment still open there, which keeps its text so that the
- * comments stay balanced.
+ * After the end of a block comment, or at the start of a line outside of one, a directive that only block comments closing on its
+ * line come before is one the driver's preprocessor reads, as it reads them as whitespace: its text goes to the end of the line, but
+ * for a block comment still open there, which keeps its text so that the comments stay balanced.
+ * Babylon's own preprocessor reads the first word of every line of the defines as a define, comment text included (see _ReadDefine).
+ * On a line that a block comment continues, the text of that comment goes too, up to its end, if Babylon would read it as one of
+ * these macros, as with a #define directive inside the comment.
  * @param defines defines the define statements
  * @param names defines the names of the macros to remove
  * @returns the define statements without the directives of these macros
@@ -49,16 +48,13 @@ function RemoveDefineDirectives(defines: string, names: string[]): string {
     let inBlockComment = false;
     for (const line of defines.split("\n")) {
         let kept = line;
+        const startsInBlockComment = inBlockComment;
         // Where the text outside of a block comment starts on the line.
         let outside = 0;
         if (inBlockComment) {
             const commentEnd = line.indexOf("*/");
-            const directiveInComment = DefineDirectiveRegex.exec(line);
-            if (directiveInComment && names.indexOf(directiveInComment[1]) !== -1) {
-                kept = commentEnd === -1 ? "" : line.substring(commentEnd);
-            }
             if (commentEnd !== -1) {
-                outside = kept.indexOf("*/") + 2;
+                outside = commentEnd + 2;
                 inBlockComment = false;
             }
         }
@@ -72,6 +68,11 @@ function RemoveDefineDirectives(defines: string, names: string[]): string {
             } else {
                 inBlockComment = FindOpenBlockComment(kept, outside) !== null;
             }
+        }
+        // The text of the comment that the line continues is unchanged, so the first "*/" still ends it.
+        if (startsInBlockComment && names.indexOf(_ReadDefine(kept)[0]) !== -1) {
+            const commentEnd = kept.indexOf("*/");
+            kept = commentEnd === -1 ? "" : kept.substring(commentEnd);
         }
         if (kept === line || kept.trim()) {
             result.push(kept);

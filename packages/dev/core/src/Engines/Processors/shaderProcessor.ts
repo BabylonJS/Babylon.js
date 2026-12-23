@@ -433,14 +433,25 @@ function EvaluatePreProcessors(
     return rootNode.process(preprocessors, options, preProcessorsFromCode);
 }
 
+/**
+ * Reads the name and the value of the macro that a line of the defines gives Babylon's own preprocessor, which reads every line
+ * of the defines as a define, whatever it holds.
+ * @param define The line of the defines
+ * @returns the name of the macro and its value
+ * @internal
+ */
+export function _ReadDefine(define: string): [string, string] {
+    const split = define.replace("#define", "").replace(";", "").trim().split(" ");
+    return [split[0], split.length > 1 ? split[1] : ""];
+}
+
 function PreparePreProcessors(options: _IProcessingOptions, engine?: AbstractEngine): { [key: string]: string } {
     const defines = options.defines;
     const preprocessors: { [key: string]: string } = {};
 
     for (const define of defines) {
-        const keyValue = define.replace("#define", "").replace(";", "").trim();
-        const split = keyValue.split(" ");
-        preprocessors[split[0]] = split.length > 1 ? split[1] : "";
+        const [name, value] = _ReadDefine(define);
+        preprocessors[name] = value;
     }
 
     if (options.processor?.shaderLanguage === ShaderLanguage.GLSL) {
