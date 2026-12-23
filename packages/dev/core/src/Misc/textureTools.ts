@@ -404,12 +404,18 @@ async function ReadPixelsUsingRTT(
                 texture.updateSamplingMode(Texture.NEAREST_NEAREST);
             }
 
-            // The post process sets its own alpha mode, so the caller's is restored once it has drawn
+            // The post process sets the alpha mode, depth, culling and stencil states it draws with, and leaves depth test
+            // and write on, so the caller's states are restored once it has drawn
             const alphaMode = engine.getAlphaMode();
+            const depthCullingState = engine.depthCullingState;
+            const { depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset, zOffsetUnits } = depthCullingState;
+            const stencilMaterial = engine.stencilStateComposer.stencilMaterial;
             try {
                 scene.postProcessManager.directRender([lodPostProcess], rtt.renderTarget, true);
             } finally {
                 engine.setAlphaMode(alphaMode, true);
+                Object.assign(depthCullingState, { depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset, zOffsetUnits });
+                engine.stencilStateComposer.stencilMaterial = stencilMaterial;
                 texture.updateSamplingMode(samplingMode);
             }
 

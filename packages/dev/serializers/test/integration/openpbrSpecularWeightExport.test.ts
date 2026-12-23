@@ -1465,15 +1465,17 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
     // change: every shader failing once the scene is ready, or one of the maps changed, to a weight map in an sRGB buffer,
     // which the GPU decodes, or to maps WebGL cannot read back directly, which are read back by rendering them: a
     // luminance weight map, an RGB565 weight map (whose 5-bit red is Rgb565Reds), or a dark RGB float color map. The
-    // export can start with the engine blending (alphaMode), and start without waiting for the scene to be ready, whose
-    // material then need not compile (exportWithoutWaitingForScene). Returns the texels of the exported weight and color
-    // images, the alpha mode of the engine after the export, and its WebGL version, or how the export ended otherwise.
+    // export can start with the engine in states other than its defaults (callerStates): blending, without depth test or
+    // depth write, culling front faces wound clockwise, with a z offset and a stencil state. It can also start without
+    // waiting for the scene to be ready, whose material then need not compile (exportWithoutWaitingForScene). Returns the
+    // texels of the exported weight and color images, the states of the engine before and after the export, and its WebGL
+    // version, or how the export ended otherwise.
     const evaluateBakedSpecularExportAsync = async (
         change: "none" | "shaderFailure" | "srgbBufferWeight" | "luminanceWeight" | "rgb565Weight" | "rgbFloatColor",
-        { alphaMode = false, exportWithoutWaitingForScene = false } = {}
+        { callerStates = false, exportWithoutWaitingForScene = false } = {}
     ) =>
         await page.evaluate(
-            async ({ change, alphaMode, exportWithoutWaitingForScene, weightTexels, darkFloatColors, rgb565Reds }) => {
+            async ({ change, callerStates, exportWithoutWaitingForScene, weightTexels, darkFloatColors, rgb565Reds }) => {
                 const scene = window.scene!;
                 const engine = scene.getEngine();
                 const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
@@ -1532,10 +1534,20 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 if (!exportWithoutWaitingForScene) {
                     await scene.whenReadyAsync();
                 }
-                if (alphaMode) {
-                    // A draw now blends with what it draws over, as it would between the draws of a frame.
+                // States other than the defaults, as the engine can have them between the draws of a frame.
+                const callerStencil = new BABYLON.StencilState();
+                if (callerStates) {
                     engine.setAlphaMode(BABYLON.Constants.ALPHA_COMBINE);
+                    engine.setState(true, 2, false, true, false, callerStencil);
+                    engine.setDepthBuffer(false);
+                    engine.setDepthWrite(false);
                 }
+                const readStates = () => {
+                    const { depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset } = engine.depthCullingState;
+                    const stencil = engine.stencilStateComposer.stencilMaterial === callerStencil;
+                    return { alphaMode: engine.getAlphaMode(), depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset, stencil };
+                };
+                const statesBefore = readStates();
                 if (change === "shaderFailure") {
                     // Every shader compiled from now on fails, as one that fails to compile or link does.
                     (engine as unknown as { _preparePipelineContextAsync: () => never })._preparePipelineContextAsync = () => {
@@ -1552,7 +1564,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 if (!("exported" in outcome)) {
                     return { outcome };
                 }
-                const engineAlphaMode = engine.getAlphaMode();
+                const statesAfter = readStates();
                 const exported = outcome.exported;
                 const json = JSON.parse(exported.files["rt.gltf"] as string);
                 const specular = json.materials[0].extensions.KHR_materials_specular;
@@ -1574,13 +1586,14 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 };
                 return {
                     outcome: { error: null },
-                    alphaMode: engineAlphaMode,
+                    statesBefore,
+                    statesAfter,
                     webGLVersion: engine.version,
                     weight: await readImageAsync(specular.specularTexture),
                     color: await readImageAsync(specular.specularColorTexture),
                 };
             },
-            { change, alphaMode, exportWithoutWaitingForScene, weightTexels: WeightTexels, darkFloatColors: DarkFloatColors, rgb565Reds: Rgb565Reds }
+            { change, callerStates, exportWithoutWaitingForScene, weightTexels: WeightTexels, darkFloatColors: DarkFloatColors, rgb565Reds: Rgb565Reds }
         );
 
     // The texels of the baked specular images: the weight map has the red of its texels in every channel, and the color
@@ -1596,14 +1609,22 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
 
     // A weight map read back directly, or a luminance one, which is read back by rendering it.
     for (const change of ["none", "luminanceWeight"] as const) {
-        test(`bakes the specular maps the same whatever the alpha mode of the engine (${change})`, async () => {
+        test(`bakes the specular maps the same whatever the states of the engine, and keeps them (${change})`, async () => {
             await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
-            const result = await evaluateBakedSpecularExportAsync(change, { alphaMode: true });
+            const result = await evaluateBakedSpecularExportAsync(change, { callerStates: true });
 
             expect(result.outcome).toEqual({ error: null });
-            // The engine still blends once the export is done, so it blended through the export, and the readback that
-            // renders restored the alpha mode it set.
-            expect(result.alphaMode, "the alpha mode of the engine").toBe(2); // ALPHA_COMBINE
+            // The states differ from those the readback that renders draws with (no blending, no culling, and depth test
+            // and write on once it is done), and the export keeps them.
+            expect(result.statesBefore, "the states of the engine before the export").toMatchObject({
+                alphaMode: 2, // ALPHA_COMBINE
+                depthTest: false,
+                depthMask: false,
+                cull: true,
+                zOffset: 2,
+                stencil: true,
+            });
+            expect(result.statesAfter, "the states of the engine after the export").toEqual(result.statesBefore);
             expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
             expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
         });
