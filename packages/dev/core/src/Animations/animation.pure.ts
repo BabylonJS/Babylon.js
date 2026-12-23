@@ -918,6 +918,8 @@ export class Animation {
         serializationObject.blendingSpeed = this.blendingSpeed;
 
         const dataType = this.dataType;
+        // Vector2 keys can also use plain { x, y } objects
+        const toArray = (data: any) => (dataType === Animation.ANIMATIONTYPE_VECTOR2 ? [data.x, data.y] : data.asArray());
         serializationObject.keys = [];
         const keys = this.getKeys();
         for (let index = 0; index < keys.length; index++) {
@@ -926,9 +928,11 @@ export class Animation {
             const key: any = {};
             key.frame = animationKey.frame;
 
+            // clone() of particle systems and GUI controls parses this object directly, so a Float key keeps its function
+            const value = dataType === Animation.ANIMATIONTYPE_FLOAT ? animationKey.value : this._getKeyValue(animationKey.value);
             switch (dataType) {
                 case Animation.ANIMATIONTYPE_FLOAT:
-                    key.values = [animationKey.value];
+                    key.values = [value];
                     if (animationKey.inTangent !== undefined) {
                         key.values.push(animationKey.inTangent);
                     }
@@ -939,7 +943,7 @@ export class Animation {
                         key.values.push(animationKey.outTangent);
                     }
                     if (animationKey.interpolation !== undefined) {
-                        if (animationKey.inTangent === undefined) {
+                        if (animationKey.inTangent === undefined && animationKey.outTangent === undefined) {
                             key.values.push(undefined);
                         }
                         if (animationKey.outTangent === undefined) {
@@ -949,27 +953,40 @@ export class Animation {
                     }
                     break;
                 case Animation.ANIMATIONTYPE_QUATERNION:
-                case Animation.ANIMATIONTYPE_MATRIX:
                 case Animation.ANIMATIONTYPE_VECTOR3:
+                case Animation.ANIMATIONTYPE_VECTOR2:
                 case Animation.ANIMATIONTYPE_COLOR3:
                 case Animation.ANIMATIONTYPE_COLOR4:
-                    key.values = animationKey.value.asArray();
+                    key.values = toArray(value);
                     if (animationKey.inTangent != undefined) {
-                        key.values.push(animationKey.inTangent.asArray());
+                        key.values.push(toArray(animationKey.inTangent));
                     }
                     if (animationKey.outTangent != undefined) {
-                        if (animationKey.inTangent === undefined) {
+                        if (animationKey.inTangent == undefined) {
                             key.values.push(undefined);
                         }
-                        key.values.push(animationKey.outTangent.asArray());
+                        key.values.push(toArray(animationKey.outTangent));
                     }
                     if (animationKey.interpolation !== undefined) {
-                        if (animationKey.inTangent === undefined) {
+                        if (animationKey.inTangent == undefined && animationKey.outTangent == undefined) {
                             key.values.push(undefined);
                         }
-                        if (animationKey.outTangent === undefined) {
+                        if (animationKey.outTangent == undefined) {
                             key.values.push(undefined);
                         }
+                        key.values.push(animationKey.interpolation);
+                    }
+                    break;
+                case Animation.ANIMATIONTYPE_MATRIX:
+                    // asArray() returns the matrix's own array, so it has to be copied
+                    key.values = Array.from(value.asArray());
+                    if (animationKey.interpolation !== undefined) {
+                        key.values.push(animationKey.interpolation);
+                    }
+                    break;
+                case Animation.ANIMATIONTYPE_SIZE:
+                    key.values = [value.width, value.height];
+                    if (animationKey.interpolation !== undefined) {
                         key.values.push(animationKey.interpolation);
                     }
                     break;
@@ -1555,6 +1572,24 @@ export function AnimationParse(parsedAnimation: any): Animation {
                 }
                 if (key.values[6]) {
                     interpolation = key.values[6];
+                }
+                break;
+            case Animation.ANIMATIONTYPE_VECTOR2:
+                data = Vector2.FromArray(key.values);
+                if (key.values[2] != undefined) {
+                    inTangent = Vector2.FromArray(key.values[2]);
+                }
+                if (key.values[3] != undefined) {
+                    outTangent = Vector2.FromArray(key.values[3]);
+                }
+                if (key.values[4] != undefined) {
+                    interpolation = key.values[4];
+                }
+                break;
+            case Animation.ANIMATIONTYPE_SIZE:
+                data = new Size(key.values[0], key.values[1]);
+                if (key.values[2] != undefined) {
+                    interpolation = key.values[2];
                 }
                 break;
             case Animation.ANIMATIONTYPE_VECTOR3:
