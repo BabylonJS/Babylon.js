@@ -436,14 +436,20 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         // E_b blends the normal-incidence albedos of the base slabs with the weights the lighting composes them with. The
         // dielectric reflects specularly over the diffuse slab (base_color), the subsurface slab (subsurface_color) and
         // the transmission slab, whose albedo is the light its volume scatters back: the light that passes through leaves
-        // the base on the other side. The metal's albedo is its F0.
+        // the base on the other side. The metal's albedo is its F0 scaled by specular_weight, the Emetal of the MaterialX
+        // reference: in the OpenPBR conductor model conductorReflectance returns the unweighted F0 and each lighting path
+        // applies specular_weight to the metal Fresnel, so the weight is applied here as well.
         var baseDiffuseAlbedo: vec3f = (1.0f - surface_translucency_weight) * base_color + coat_darkening_transmission_fraction * coat_darkening_transmission_albedo;
         #ifdef SUBSURFACE_SLAB
             // The subsurface uniforms are only uploaded while SUBSURFACE_SLAB is defined.
             baseDiffuseAlbedo += (surface_translucency_weight - coat_darkening_transmission_fraction) * subsurface_color;
         #endif
         let baseDielectricAlbedo: vec3f = baseDielectricReflectance.coloredF0 + (1.0f - baseDielectricReflectance.F0) * baseDiffuseAlbedo;
-        let baseAlbedo: vec3f = clamp(mix(baseDielectricAlbedo, baseConductorReflectance.coloredF0, base_metalness), vec3f(0.0f), vec3f(1.0f));
+        var baseConductorAlbedo: vec3f = baseConductorReflectance.coloredF0;
+        #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
+            baseConductorAlbedo *= specular_weight;
+        #endif
+        let baseAlbedo: vec3f = clamp(mix(baseDielectricAlbedo, baseConductorAlbedo, base_metalness), vec3f(0.0f), vec3f(1.0f));
         coat_base_darkening = mix(vec3f(1.0f), (1.0f - K) / (1.0f - baseAlbedo * K), coat_darkening_weight);
     }
 

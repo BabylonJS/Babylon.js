@@ -463,6 +463,38 @@ export function evaluateOpenPBRCoatDarkeningTests(engineName: "webgl2" | "webgpu
         }
     });
 
+    test(`OpenPBR coat darkening takes a coated metal's albedo as its F0 scaled by the specular weight (${engineName})`, async ({ page }) => {
+        // A metal at half specular weight, seen head-on. It reflects specular_weight * F82(base_color, specular_color), so
+        // its albedo at normal incidence, the E_b of the darkening, is specular_weight * base_color: the Emetal of the
+        // MaterialX reference. The light is off the mirror direction, where the smooth coat reflects next to nothing.
+        const specularWeight = 0.5;
+        const specularRoughness = 0.5;
+        const metal: MaterialInputs = { baseColor: BaseColor, baseMetalness: 1, specularWeight, specularRoughness, coatWeight: 1, coatIor: CoatIor, coatRoughness: 0.1 };
+        const readings = await renderCoatCasesAsync(page, { ndotV: 1, light: "offset", intensity: 10 * Math.PI }, [
+            { name: "darkened", stages: [metal] },
+            { name: "undarkened", stages: [{ ...metal, coatDarkening: 0 }] },
+            // Without specular weight the metal reflects nothing, which leaves the coat's own reflection.
+            { name: "coatOnly", stages: [{ ...metal, specularWeight: 0 }] },
+        ]);
+        const [darkened, undarkened, coatOnly] = ["darkened", "undarkened", "coatOnly"].map((name) => readings[name][0]);
+        const message = JSON.stringify(readings);
+
+        // Head-on, the smooth-base K_s is the coat's F0, 0.04; the metal blends it with K_r by its roughness.
+        const smoothK = 0.04;
+        const k = smoothK + (roughBaseK(CoatIor) - smoothK) * specularRoughness;
+        const darkenings = [0, 1, 2].map((channel) => {
+            const undarkenedBase = undarkened[channel] - coatOnly[channel];
+            expect(undarkenedBase, `channel ${channel} without darkening: ${message}`).toBeGreaterThan(0.01);
+            return (darkened[channel] - coatOnly[channel]) / undarkenedBase;
+        });
+        for (let channel = 0; channel < 3; channel++) {
+            const expected = specCoatDarkening(specularWeight * BaseColor[channel], k);
+            expect(Math.abs(darkenings[channel] - expected), `darkening of channel ${channel}, expected ${expected}: ${message}`).toBeLessThan(0.005);
+        }
+        // Positive control: base_color alone as the albedo would darken the brightest channel much less.
+        expect(specCoatDarkening(BaseColor[0], k) - darkenings[0], message).toBeGreaterThan(0.1);
+    });
+
     test(`OpenPBR coat darkening vanishes for an index-matched coat at grazing incidence (${engineName})`, async ({ page }) => {
         // A gray metal seen at N.V = 0.1, lit from the mirror direction. Its own roughness keeps the highlight broad.
         const ndotV = 0.1;

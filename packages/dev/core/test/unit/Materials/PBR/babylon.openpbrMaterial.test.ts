@@ -323,6 +323,11 @@ describe("OpenPBRMaterial", () => {
             // K_s uses the coat's own F0 and F90, so an index-matched coat returns no light.
             expect(block).toMatch(/coatInterfaceReflectance(?:: ReflectanceParams)?=dielectricReflectance\(coat_ior,1\.0f?,vec3f?\(1\.0f?\),1\.0f?\)/);
             expect(block).toContain("coatInterfaceReflectance.F0,coatInterfaceReflectance.F90)");
+            // The metal's albedo is its F0 scaled by specular_weight, which the OpenPBR conductor model leaves to the lighting.
+            expect(block).toMatch(
+                /baseConductorAlbedo(?:: vec3f)?=baseConductorReflectance\.coloredF0;\n#if \(CONDUCTOR_SPECULAR_MODEL==CONDUCTOR_SPECULAR_MODEL_OPENPBR\)\nbaseConductorAlbedo\*=specular_weight;\n#endif\n/
+            );
+            expect(block).toMatch(/baseAlbedo(?:: vec3f)?=clamp\(mix\(baseDielectricAlbedo,baseConductorAlbedo,base_metalness\)/);
             for (const lighting of [direct, environment]) {
                 // The coat's absorption keeps only its tint; the darkening goes on the parts of the base that reflect.
                 expect(lighting).toContain("coatAbsorption=colored_transmission;");
