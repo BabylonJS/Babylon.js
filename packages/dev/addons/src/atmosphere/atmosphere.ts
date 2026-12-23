@@ -510,6 +510,7 @@ export class Atmosphere implements IDisposable {
     /**
      * Whether floating-origin mode interprets the world origin as the planet center.
      * When false, the world origin is treated as being on the planet surface (+Y up).
+     * A change takes effect at the next camera pass, for the sky and the surfaces together.
      */
     public get isWorldOriginAtPlanetCenterInFloatingOriginMode(): boolean {
         return this._isWorldOriginAtPlanetCenterInFloatingOriginMode;
