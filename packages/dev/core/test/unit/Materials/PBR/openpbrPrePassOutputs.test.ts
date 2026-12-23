@@ -108,6 +108,32 @@ describe("OpenPBR prepass outputs", () => {
             expect(environmentLighting.match(normalIncidence)).toBeNull();
             expect(baseReflectivity).not.toMatch(/evalIridescence/);
         });
+
+        // In the OpenPBR conductor model, conductorReflectance returns the unweighted base color as F0 and each lighting
+        // path scales the metal Fresnel by specular_weight, so the reflectivity has to weight the metal F0 itself. The glTF
+        // conductor model doesn't weight the metal Fresnel. In both, the thin film's metal term is weighted.
+        for (const [model, weighted] of [
+            ["OpenPBR", true],
+            ["glTF", false],
+        ] as const) {
+            for (const thinFilm of [false, true]) {
+                it(`in ${language}, ${weighted ? "weights" : "doesn't weight"} the metal F0 of the reflectivity in the ${model} conductor model${thinFilm ? ", with a thin film" : ""}`, () => {
+                    const defines = [
+                        "CONDUCTOR_SPECULAR_MODEL_GLTF 0",
+                        "CONDUCTOR_SPECULAR_MODEL_OPENPBR 1",
+                        `CONDUCTOR_SPECULAR_MODEL ${weighted ? 1 : 0}`,
+                        ...(thinFilm ? ["THIN_FILM"] : []),
+                    ];
+                    const code = preprocess(engine, baseReflectivity, defines, language === "GLSL" ? "WEBGL2" : "WEBGPU").replace(/\s+/g, "");
+                    const conductorWrites = Array.from(code.matchAll(/conductorF0(?::vec3f)?\*?=[^;]+/g), (match) => match[0].replace(":vec3f", ""));
+                    expect(conductorWrites).toEqual([
+                        "conductorF0=conductor.coloredF0",
+                        ...(weighted ? ["conductorF0*=specularWeight"] : []),
+                        ...(thinFilm ? ["conductorF0=mix(conductorF0,specularWeight*thinFilmConductorF0,thinFilmWeight*thinFilmIorScale)"] : []),
+                    ]);
+                });
+            }
+        }
     }
 });
 
