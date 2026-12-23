@@ -115,6 +115,20 @@ describe("Atmosphere floating origin options", () => {
         expect(Vector3.ZeroReadOnly.asArray()).toEqual([0, 0, 0]);
     });
 
+    it("uses the atmosphere's origin settings when the PBR surfaces bind before the first camera update", () => {
+        const atmosphere = CreateAtmosphere();
+        const planetRadius = atmosphere.physicalProperties.planetRadius;
+        CreateCamera(new Vector3(0, 1.7, 0));
+        expect(atmosphere.cameraAtmosphereVariables.hasUpdated).toBe(false);
+
+        // The default globe convention: the floating origin offset alone, no planet radius.
+        expect(BindPbrOriginOffset().y).toBeCloseTo(0.0017, 6);
+
+        atmosphere.isWorldOriginAtPlanetCenterInFloatingOriginMode = false;
+        atmosphere.originHeight = 2;
+        expect(BindPbrOriginOffset().y).toBeCloseTo(planetRadius + 2.0017, 6);
+    });
+
     it("applies an origin convention switched during a camera pass to the sky and the surfaces at the next pass", () => {
         const atmosphere = CreateAtmosphere();
         const planetRadius = atmosphere.physicalProperties.planetRadius;

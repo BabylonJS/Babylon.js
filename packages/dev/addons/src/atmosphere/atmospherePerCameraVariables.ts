@@ -30,6 +30,7 @@ export class AtmospherePerCameraVariables {
     private _cameraNearPlane = 0;
     private _cameraPosition = new Vector3();
     private _viewport = new Vector4();
+    private _hasUpdated = false;
     private _isWorldOriginAtPlanetCenter = false;
     private _originHeight = 0;
     private _lastViewMatrix = Matrix.Identity();
@@ -177,6 +178,14 @@ export class AtmospherePerCameraVariables {
     }
 
     /**
+     * Whether the variables have been updated for a camera at least once.
+     * Until then, the origin convention and height they hold are placeholders, not the atmosphere's settings.
+     */
+    public get hasUpdated(): boolean {
+        return this._hasUpdated;
+    }
+
+    /**
      * Whether the last update treated the world origin as the planet center.
      * This is true only in floating origin mode with the planet-center convention, and is the value the whole camera pass uses.
      */
@@ -213,6 +222,7 @@ export class AtmospherePerCameraVariables {
         isWorldOriginAtPlanetCenterInFloatingOriginMode = true
     ): void {
         const scene = camera.getScene();
+        this._hasUpdated = true;
         this._isWorldOriginAtPlanetCenter = scene.floatingOriginMode && isWorldOriginAtPlanetCenterInFloatingOriginMode;
         this._originHeight = originHeight;
 
