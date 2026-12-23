@@ -47,6 +47,40 @@ describe("EffectFallbacks.reduce", () => {
         expect(reduceOnce("/* commented out\n#define BROKEN BROKEN */ /* reopened\n*/\n#define GREEN", "BROKEN")).toBe("/* commented out\n*/ /* reopened\n*/\n#define GREEN");
         expect(reduceOnce("/*\n#define BROKEN BROKEN\n*/\n#define BROKEN", "BROKEN")).toBe("/*\n*/");
     });
+
+    it("removes a define after block comments that close on its line, which GLSL reads as whitespace, and keeps the comments", () => {
+        expect(reduceOnce("/* optional path */ #define BROKEN\n#define GREEN", "BROKEN")).toBe("/* optional path */\n#define GREEN");
+        expect(reduceOnce("\t/* a */ /* b *//**/  #define BROKEN 1 /* opens\n*/\n#define GREEN", "BROKEN")).toBe("\t/* a */ /* b *//**/ /* opens\n*/\n#define GREEN");
+        expect(reduceOnce("/* optional path */ #define BROKEN_EXTRA\n#define GREEN", "BROKEN")).toBe("/* optional path */ #define BROKEN_EXTRA\n#define GREEN");
+    });
+
+    it("removes a define after the end of a block comment that an earlier line opens, and keeps the comment", () => {
+        expect(reduceOnce("/* note\nstill a note */ #define BROKEN\n#define GREEN", "BROKEN")).toBe("/* note\nstill a note */\n#define GREEN");
+        expect(reduceOnce("/* note\n*/ /* more */ #define BROKEN /* reopened\n*/\n#define GREEN", "BROKEN")).toBe("/* note\n*/ /* more */ /* reopened\n*/\n#define GREEN");
+    });
+
+    it("removes either directive of a line that starts in a block comment, and keeps the other", () => {
+        // A define inside the comment, which Babylon's preprocessor reads, before one after the end of the comment, which the driver reads.
+        expect(reduceOnce("/* note\n#define BROKEN */ #define GREEN\n#define BLUE", "BROKEN")).toBe("/* note\n*/ #define GREEN\n#define BLUE");
+        expect(reduceOnce("/* note\n#define GREEN */ #define BROKEN\n#define BLUE", "BROKEN")).toBe("/* note\n#define GREEN */\n#define BLUE");
+        expect(reduceOnce("/* note\n#define BROKEN */ #define BROKEN 2 /* reopened\n*/\n#define BLUE", "BROKEN")).toBe("/* note\n*/ /* reopened\n*/\n#define BLUE");
+    });
+
+    it("removes the text of a comment that a line continues when Babylon's preprocessor would read it as the removed define", () => {
+        // Babylon's preprocessor reads the first word of each line as a define, so "BROKEN */" would still define BROKEN.
+        expect(reduceOnce("/* optional feature\nBROKEN */ #define BROKEN\n#define GREEN", "BROKEN")).toBe("/* optional feature\n*/\n#define GREEN");
+        expect(reduceOnce("/* note\nBROKEN is optional\n*/\n#define BROKEN\n#define GREEN", "BROKEN")).toBe("/* note\n*/\n#define GREEN");
+        expect(reduceOnce("/* note\nBROKEN_EXTRA is optional */ #define BROKEN\n#define GREEN", "BROKEN")).toBe("/* note\nBROKEN_EXTRA is optional */\n#define GREEN");
+    });
+
+    it("keeps the empty lines of the defines, in a block comment or not", () => {
+        expect(reduceOnce("#define GREEN\n\n/* note\n\n*/\n#define BROKEN", "BROKEN")).toBe("#define GREEN\n\n/* note\n\n*/");
+    });
+
+    it("leaves a define in a block comment that its line opens, and one after other text", () => {
+        expect(reduceOnce("/* #define BROKEN */\n#define GREEN", "BROKEN")).toBe("/* #define BROKEN */\n#define GREEN");
+        expect(reduceOnce("/* a */ x #define BROKEN\n#define GREEN", "BROKEN")).toBe("/* a */ x #define BROKEN\n#define GREEN");
+    });
 });
 
 describe("EffectFallbacks.reduce with a mesh skinned on the GPU", () => {
