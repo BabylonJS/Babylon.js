@@ -277,11 +277,11 @@ describe("Effect shader preparation", () => {
             );
             await vi.waitFor(() => expect(effect.isReady()).toBe(true));
 
-            // The retry prepared the sources again, from a copy of the includes store.
+            // The retry prepared the sources again.
             expect(prepare).toHaveBeenCalledTimes(2);
             expect(effect.fragmentSourceCode).toContain("0.75");
             expect(reaches(effect._preparedSources, "retained unused include")).toBe(false);
-            expect(effect._preparedSources?.includes).toEqual({ fallbackRetainedUsed: includes["fallbackRetainedUsed"] });
+            expect(effect._preparedSources?.includes).toEqual({ vertex: {}, fragment: { fallbackRetainedUsed: includes["fallbackRetainedUsed"] } });
 
             effect.clearCodeCache();
             expect(reaches(effect._preparedSources, "retained used include")).toBe(false);
@@ -326,8 +326,11 @@ describe("Effect shader preparation", () => {
             expect(withoutRanks._preparedSources?.defines).toBe("#define OPTIONAL");
             expect(withoutRanks._preparedSources?.includes).toBeUndefined();
             expect(withoutRanks._preparedSources?.indexParameters).toBeUndefined();
-            expect(withRanks._preparedSources?.includes).toEqual({ fallbackRecordedWeight: includes["fallbackRecordedWeight"] });
-            expect(withRanks._preparedSources?.indexParameters).toEqual({ vertex: {}, fragment: { "fallbackRecordedWeight:weightCount": [2] } });
+            expect(withRanks._preparedSources?.includes).toEqual({ vertex: {}, fragment: { fallbackRecordedWeight: includes["fallbackRecordedWeight"] } });
+            expect(withRanks._preparedSources?.indexParameters).toEqual({
+                vertex: [],
+                fragment: [{ include: "fallbackRecordedWeight", parameter: "weightCount", count: 2 }],
+            });
         } finally {
             delete includes["fallbackRecordedWeight"];
         }
@@ -649,29 +652,41 @@ describe("Effect shader preparation", () => {
         }
     });
 
-    it("prepares a fallback with the counts of each include when an include it loaded from a file changed the order of its expansions", async () => {
-        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
-        const includes = ShaderStore.GetIncludesShadersStore();
-        includes["fallbackOuterWeights"] = "#include<fallbackFirstWeight>[0..weightCount]";
-        includes["fallbackFirstWeight"] = "uniform float first{X};";
-        includes["fallbackSecondWeight"] = "uniform float second{X};";
-        // The include between the nested indexed include and the second one is loaded from a file, after which the first preparation
-        // expands the nested include first; a retry, with every include at hand, expands the second one first.
-        const loadFile = vi.spyOn(_FunctionContainer, "loadFile").mockImplementation((_url, onSuccess) => {
+    // The fragment shader of an effect whose fallback leaves OPTIONAL out: it expands the include that a test registers as
+    // fallbackOuterWeights, then one loaded from a file, then the given indexed include.
+    const fragmentSourceWithLoadedInclude = (indexedInclude: string) =>
+        `#include<fallbackOuterWeights>\n#include<fallbackLoadedWeights>\n${indexedInclude}\nvoid main() {\n#ifdef OPTIONAL\n    gl_FragColor = vec4(0.25);\n#else\n    gl_FragColor = vec4(0.75);\n#endif\n}`;
+
+    // Loads every include missing from the store from a file, after a tick.
+    const loadIncludesLater = () =>
+        vi.spyOn(_FunctionContainer, "loadFile").mockImplementation((_url, onSuccess) => {
             setTimeout(() => onSuccess("// loaded include"));
             return {} as ReturnType<typeof _FunctionContainer.loadFile>;
         });
+
+    it("prepares a fallback with the count each occurrence of an indexed include was first expanded with when an include loads from a file", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        // The same indexed include, under two substitutions: nested in another include, and in the shader after the loaded include.
+        includes["fallbackOuterWeights"] = "#include<fallbackWeight>(weight,first)[0..weightCount]";
+        includes["fallbackWeight"] = "uniform float weight{X};";
+        const loadFile = loadIncludesLater();
         const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
             throw new Error("Optional shader feature is unsupported");
         });
-        const indexParameters = new GrowingCounts();
+        // Gives two, then one.
+        const indexParameters = {
+            reads: 0,
+            get weightCount() {
+                return ++this.reads === 1 ? 2 : 1;
+            },
+        };
 
         try {
             const effect = new Effect(
                 {
                     vertexSource: "void main() { gl_Position = vec4(0.0); }",
-                    fragmentSource:
-                        "#include<fallbackOuterWeights>\n#include<fallbackLoadedWeights>\n#include<fallbackSecondWeight>[0..weightCount]\nvoid main() {\n#ifdef OPTIONAL\n    gl_FragColor = vec4(0.25);\n#else\n    gl_FragColor = vec4(0.75);\n#endif\n}",
+                    fragmentSource: fragmentSourceWithLoadedInclude("#include<fallbackWeight>(weight,second)[0..weightCount]"),
                 },
                 { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL", fallbacks, indexParameters } as unknown as IEffectCreationOptions,
                 engine
@@ -681,15 +696,53 @@ describe("Effect shader preparation", () => {
             expect(loadFile).toHaveBeenCalledOnce();
             expect(prepare).toHaveBeenCalledTimes(2);
             expect(effect.fragmentSourceCode).toContain("vec4(0.75)");
-            // The retry expands each indexed include as many times as the first preparation did.
-            const firstFragmentCode = prepare.mock.calls[0].filter((argument) => typeof argument === "string").join("\n");
-            expect(declaredWeights(firstFragmentCode)).toEqual(["uniform float first0", "uniform float second0", "uniform float second1"]);
-            expect(declaredWeights(effect.fragmentSourceCode)).toEqual(declaredWeights(firstFragmentCode));
+            // The shader's own occurrence expands before the nested one, whether or not an include before it loads from a file, and
+            // the retry expands each occurrence as many times as the first preparation did.
+            const expected = ["uniform float first0", "uniform float second0", "uniform float second1"];
+            expect(declaredWeights(prepare.mock.calls[0][2])).toEqual(expected);
+            expect(declaredWeights(effect.fragmentSourceCode)).toEqual(expected);
             expect(indexParameters.reads).toBe(2);
         } finally {
             delete includes["fallbackOuterWeights"];
-            delete includes["fallbackFirstWeight"];
-            delete includes["fallbackSecondWeight"];
+            delete includes["fallbackWeight"];
+            delete includes["fallbackLoadedWeights"];
+        }
+    });
+
+    it("prepares a fallback with the count of each indexed include whose include and parameter names join into the same text", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        // "fallbackPair:x" with "count", and "fallbackPair" with "x:count".
+        includes["fallbackOuterWeights"] = "#include<fallbackPair:x>[0..count]";
+        includes["fallbackPair:x"] = "uniform float named{X};";
+        includes["fallbackPair"] = "uniform float pair{X};";
+        const loadFile = loadIncludesLater();
+        const indexParameters = { count: 1, "x:count": 2 };
+        const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            // The caller's counts change before the compiler failure is reported.
+            indexParameters.count = 3;
+            indexParameters["x:count"] = 3;
+            throw new Error("Optional shader feature is unsupported");
+        });
+
+        try {
+            const effect = new Effect(
+                { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: fragmentSourceWithLoadedInclude("#include<fallbackPair>[0..x:count]") },
+                { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL", fallbacks, indexParameters } as unknown as IEffectCreationOptions,
+                engine
+            );
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            expect(loadFile).toHaveBeenCalledOnce();
+            expect(prepare).toHaveBeenCalledTimes(2);
+            expect(effect.fragmentSourceCode).toContain("vec4(0.75)");
+            const expected = ["uniform float named0", "uniform float pair0", "uniform float pair1"];
+            expect(declaredWeights(prepare.mock.calls[0][2])).toEqual(expected);
+            expect(declaredWeights(effect.fragmentSourceCode)).toEqual(expected);
+        } finally {
+            delete includes["fallbackOuterWeights"];
+            delete includes["fallbackPair:x"];
+            delete includes["fallbackPair"];
             delete includes["fallbackLoadedWeights"];
         }
     });
@@ -734,15 +787,26 @@ describe("Effect shader preparation", () => {
         }
     });
 
-    it("prepares each stage of a fallback with the counts of each indexed include when a hook changes an include between the stages", async () => {
+    it("prepares each stage of each fallback with the includes and counts it first expanded when a hook changes an include between the stages", async () => {
         vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        fallbacks.addFallback(1, "SECOND");
         const includes = ShaderStore.GetIncludesShadersStore();
         includes["fallbackSharedWeights"] = "#include<fallbackFirstWeight>[0..firstCount]\n#include<fallbackSecondWeight>[0..secondCount]";
         includes["fallbackFirstWeight"] = "uniform float first{X};";
         includes["fallbackSecondWeight"] = "uniform float second{X};";
-        const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
-            throw new Error("Optional shader feature is unsupported");
-        });
+        includes["fallbackThirdWeight"] = "uniform float third{X};";
+        const indexParameters = { firstCount: 1, secondCount: 2 };
+        const prepare = vi
+            .spyOn(engine, "_preparePipelineContextAsync")
+            .mockImplementationOnce(() => {
+                // The caller's count changes before the compiler failure is reported.
+                indexParameters.firstCount = 3;
+                throw new Error("Optional shader feature is unsupported");
+            })
+            .mockImplementationOnce(() => {
+                throw new Error("Second shader feature is unsupported");
+            });
+        let vertexExpansions = 0;
 
         try {
             const effect = new Effect(
@@ -755,13 +819,17 @@ describe("Effect shader preparation", () => {
                     attributes: [],
                     uniformsNames: [],
                     samplers: [],
-                    defines: "#define OPTIONAL",
+                    defines: "#define OPTIONAL\n#define SECOND",
                     fallbacks,
-                    indexParameters: { firstCount: 1, secondCount: 2 },
-                    // Once the vertex shader is expanded, the shared include expands its indexed includes the other way round.
+                    indexParameters,
+                    // Once the vertex shader is first expanded, the shared include replaces its first indexed include with another one,
+                    // after the second, for the fragment shader. Each later time, it replaces it with one that is not registered.
                     processCodeAfterIncludes: (shaderType: string, code: string) => {
                         if (shaderType === "vertex") {
-                            includes["fallbackSharedWeights"] = "#include<fallbackSecondWeight>[0..secondCount]\n#include<fallbackFirstWeight>[0..firstCount]";
+                            includes["fallbackSharedWeights"] =
+                                ++vertexExpansions === 1
+                                    ? "#include<fallbackSecondWeight>[0..secondCount]\n#include<fallbackThirdWeight>[0..firstCount]"
+                                    : "#include<fallbackMissingWeight>[0..firstCount]";
                         }
                         return code;
                     },
@@ -770,16 +838,67 @@ describe("Effect shader preparation", () => {
             );
             await vi.waitFor(() => expect(effect.isReady()).toBe(true));
 
-            expect(prepare).toHaveBeenCalledTimes(2);
+            expect(prepare).toHaveBeenCalledTimes(3);
+            expect(vertexExpansions).toBe(3);
+            expect(effect.defines).not.toContain("#define SECOND");
             expect(effect.fragmentSourceCode).toContain("vec4(0.75)");
-            // Each indexed include keeps its own count in both stages, whatever order a stage expands them in.
-            const expected = ["uniform float first0", "uniform float second0", "uniform float second1"];
-            expect(declaredWeights(effect.vertexSourceCode)).toEqual(expected);
-            expect(declaredWeights(effect.fragmentSourceCode)).toEqual(expected);
+            // Each fallback expands each stage from the includes that stage first expanded, with the counts it first expanded them with.
+            const expectedVertex = ["uniform float first0", "uniform float second0", "uniform float second1"];
+            const expectedFragment = ["uniform float second0", "uniform float second1", "uniform float third0"];
+            expect(declaredWeights(prepare.mock.calls[0][1])).toEqual(expectedVertex);
+            expect(declaredWeights(prepare.mock.calls[0][2])).toEqual(expectedFragment);
+            for (const [vertexCode, fragmentCode] of [
+                [prepare.mock.calls[1][1], prepare.mock.calls[1][2]],
+                [effect.vertexSourceCode, effect.fragmentSourceCode],
+            ]) {
+                expect(declaredWeights(vertexCode)).toEqual(expectedVertex);
+                expect(declaredWeights(fragmentCode)).toEqual(expectedFragment);
+            }
         } finally {
             delete includes["fallbackSharedWeights"];
             delete includes["fallbackFirstWeight"];
             delete includes["fallbackSecondWeight"];
+            delete includes["fallbackThirdWeight"];
+        }
+    });
+
+    it("expands an indexed include with the caller's count when a retry without the recorded includes expands another one in its place", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        includes["fallbackPlacedWeights"] = "#include<fallbackPlacedFirst>[0..firstCount]";
+        includes["fallbackPlacedFirst"] = "uniform float first{X};";
+        includes["fallbackPlacedSecond"] = "uniform float second{X};";
+        const effect = new Effect(
+            { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: "#include<fallbackPlacedWeights>\nvoid main() { gl_FragColor = vec4(1.0); }" },
+            {
+                attributes: [],
+                uniformsNames: [],
+                samplers: [],
+                defines: "#define OPTIONAL",
+                fallbacks,
+                indexParameters: { firstCount: 1, secondCount: 2 },
+            } as unknown as IEffectCreationOptions,
+            engine
+        );
+
+        try {
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+            // Clearing the code cache drops the recorded includes, and the registered one now expands another indexed include.
+            effect.clearCodeCache();
+            includes["fallbackPlacedWeights"] = "#include<fallbackPlacedSecond>[0..secondCount]";
+            vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+                throw new Error("Optional shader feature is unsupported");
+            });
+
+            effect._prepareEffect();
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            // The count recorded for the first include does not apply to the second one.
+            expect(declaredWeights(effect.fragmentSourceCode)).toEqual(["uniform float second0", "uniform float second1"]);
+        } finally {
+            delete includes["fallbackPlacedWeights"];
+            delete includes["fallbackPlacedFirst"];
+            delete includes["fallbackPlacedSecond"];
         }
     });
 

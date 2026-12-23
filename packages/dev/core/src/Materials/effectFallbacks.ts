@@ -4,7 +4,6 @@ import { type _IProcessingOptions } from "../Engines/Processors/shaderProcessing
 
 import { type Effect } from "./effect";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
-import { ShaderStore } from "../Engines/shaderStore";
 
 /** Matches a #define directive at the start of a line and captures the name of the macro it defines. */
 const DefineDirectiveRegex = /^\s*#define\s+([A-Za-z_]\w*)/;
@@ -12,19 +11,6 @@ const DefineDirectiveRegex = /^\s*#define\s+([A-Za-z_]\w*)/;
 const CommentedDefineDirectiveRegex = /^(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*#define\s+([A-Za-z_]\w*)/;
 /** Matches a #define directive after the end of a block comment that an earlier line opened, and block comments that close on its line. */
 const DefineDirectiveAfterCommentRegex = /^(?:[^*]|\*(?!\/))*\*\/(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*#define\s+([A-Za-z_]\w*)/;
-
-/**
- * Copies the counts some indexed includes were expanded with.
- * @param counts defines the counts, by include and index parameter
- * @returns a copy that a preparation can consume
- */
-function CopyCounts(counts: { [includeAndParameter: string]: any[] }): { [includeAndParameter: string]: any[] } {
-    const copy: { [includeAndParameter: string]: any[] } = {};
-    for (const key in counts) {
-        copy[key] = counts[key].slice();
-    }
-    return copy;
-}
 
 /**
  * Finds the comments of a line from a position.
@@ -241,17 +227,18 @@ export class EffectFallbacks implements IEffectFallbacks {
         if (processingContext && prepared.integerVertexInputs) {
             processingContext.vertexBufferKindToNumberOfComponents = { ...prepared.integerVertexInputs };
         }
-        // The includes the sources expanded take precedence over the registered ones, which may have changed or gone since.
+        // The includes each stage expanded take precedence over the registered ones, which may have changed or gone since, or which
+        // a hook changed between the stages.
         // Loading an include could not report a failure to the fallbacks, so preparing the sources again fails instead.
         // This does not cover the includes a material plugin with `resolveIncludes` expands in its `processCodeAfterIncludes`
         // hook: that hook resolves them from the includes store, and with the index parameters, as they are when it runs again.
         const options: Partial<_IProcessingOptions> = {
-            includesShadersStore: { ...ShaderStore.GetIncludesShadersStore(effect.shaderLanguage), ...prepared.includes },
+            recordedIncludes: prepared.includes,
             failOnMissingInclude: true,
-            // Likewise for the count each stage expanded each of its indexed includes with, which the caller may have changed since. A copy,
-            // as the preparation consumes them. Without recorded counts they are read from the caller's index parameters, and an effect
-            // created without any expands no copies of a range.
-            recordedIndexParameters: prepared.indexParameters && { vertex: CopyCounts(prepared.indexParameters.vertex), fragment: CopyCounts(prepared.indexParameters.fragment) },
+            // Likewise for the count each expansion of an indexed include had, which the caller may have changed since. A copy, as the
+            // preparation consumes them. Without recorded counts they are read from the caller's index parameters, and an effect created
+            // without any expands no copies of a range.
+            recordedIndexParameters: prepared.indexParameters && { vertex: prepared.indexParameters.vertex.slice(), fragment: prepared.indexParameters.fragment.slice() },
             indexParameters: effect.getIndexParameters() ?? {},
         };
         // The previous pipeline is gone: the effect is ready again once the retry compiles.

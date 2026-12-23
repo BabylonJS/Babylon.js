@@ -14,21 +14,37 @@ export interface _IShaderProcessingContext {
     vertexBufferKindToNumberOfComponents?: { [kind: string]: number };
 }
 
+/** @internal An expansion of an indexed include whose range ends at an index parameter. */
+export interface _IIndexedIncludeExpansion {
+    /** The name of the include. */
+    include: string;
+    /** The name of the index parameter. */
+    parameter: string;
+    /** The count the include was expanded with: an index parameter can give a different count each time it is read. */
+    count: any;
+}
+
 /**
- * @internal The counts the indexed includes of each stage whose range ends at an index parameter were expanded with, by stage and by
- * "include:parameter", in the order the stage expanded them: an index parameter can give a different count each time it is read.
+ * @internal The expansions of the indexed includes of each stage whose range ends at an index parameter, in the order the stage
+ * expanded them. A stage expands its includes in the same order each time it is prepared from the same includes.
  */
 export interface _IStageIndexParameters {
-    vertex: { [includeAndParameter: string]: any[] };
-    fragment: { [includeAndParameter: string]: any[] };
+    vertex: _IIndexedIncludeExpansion[];
+    fragment: _IIndexedIncludeExpansion[];
+}
+
+/** @internal The content of each include each stage expanded, by stage and include name. */
+export interface _IStageIncludes {
+    vertex: { [key: string]: string };
+    fragment: { [key: string]: string };
 }
 
 /** @internal What the prepared sources of an effect, whose conditionals Babylon evaluated, were prepared with. */
 export interface _IPreparedSources {
     /** The defines they were prepared with. */
     defines: string;
-    /** The includes they expanded, if recorded, by name. */
-    includes?: { [key: string]: string };
+    /** The includes each stage expanded, if recorded. */
+    includes?: _IStageIncludes;
     /** The counts each stage expanded its indexed includes with, if recorded. */
     indexParameters?: _IStageIndexParameters;
     /** The integer vertex inputs they were prepared for. */
@@ -53,11 +69,13 @@ export interface _IProcessingOptions {
     isNDCHalfZRange: boolean;
     useReverseDepthBuffer: boolean;
     processCodeAfterIncludes?: ShaderCustomProcessingFunction;
-    /** If set, the content of each include the sources expand is recorded here, by include name. */
-    includesUsed?: { [key: string]: string };
-    /** If set, the count the sources expand each indexed include with, when an index parameter gives it, is recorded here, by stage, include and parameter. */
+    /** If set, the content of each include the sources expand is recorded here, by stage and include name. */
+    includesUsed?: _IStageIncludes;
+    /** If set, each expansion of an indexed include whose range ends at an index parameter is recorded here, by stage, in order. */
     indexParametersUsed?: _IStageIndexParameters;
-    /** If set, the counts each stage expands its indexed includes with, ahead of `indexParameters`. Consumed as they are used, but for the last one. */
+    /** If set, the includes each stage expands, ahead of `includesShadersStore`. */
+    recordedIncludes?: _IStageIncludes;
+    /** If set, the expansions each stage takes its counts from, in order, ahead of `indexParameters`. Consumed as they are used. */
     recordedIndexParameters?: _IStageIndexParameters;
     /** If set, an include missing from the includes store throws instead of being loaded. */
     failOnMissingInclude?: boolean;

@@ -585,8 +585,8 @@ export class Effect implements IDisposable {
             prepared = { defines, integerVertexInputs: integerVertexInputs && { ...integerVertexInputs } };
             // It prepares them again for a define fallback, so record what they used only while a fallback rank remains.
             if (fallbacks.hasMoreFallbacks) {
-                prepared.includes = {};
-                prepared.indexParameters = { vertex: {}, fragment: {} };
+                prepared.includes = { vertex: {}, fragment: {} };
+                prepared.indexParameters = { vertex: [], fragment: [] };
             }
         }
 

@@ -531,13 +531,31 @@ function ApplyPreProcessing(sourceCode: string, options: _IProcessingOptions, en
 export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions, callback: (data: any) => void): void {
     ReusableMatches.length = 0;
     FindShaderIncludes(sourceCode, ReusableMatches);
+    ExpandIncludes(sourceCode, ReusableMatches, [], 0, false, options, callback);
+}
 
-    const parts: string[] = [];
-    let processedUpTo = 0;
-
-    let keepProcessing = false;
-
-    for (const match of ReusableMatches) {
+/**
+ * Expands the include directives of a pass over some shader code, then the includes they bring in, in later passes.
+ * @param sourceCode defines the shader code of the pass
+ * @param matches defines the include directives of the pass that are left to expand
+ * @param parts defines the code the pass expanded so far
+ * @param processedUpTo defines the position in the shader code that the code expanded so far ends at
+ * @param keepProcessing defines whether the includes expanded so far bring in includes
+ * @param options defines the processing options
+ * @param callback defines the function called with the code once every include is expanded
+ */
+function ExpandIncludes(
+    sourceCode: string,
+    matches: IShaderIncludeMatch[],
+    parts: string[],
+    processedUpTo: number,
+    keepProcessing: boolean,
+    options: _IProcessingOptions,
+    callback: (data: any) => void
+): void {
+    const stage = options.isFragment ? "fragment" : "vertex";
+    for (let matchIndex = 0; matchIndex < matches.length; matchIndex++) {
+        const match = matches[matchIndex];
         let includeFile = match.name;
 
         // Uniform declaration
@@ -549,11 +567,12 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
             includeFile = includeFile + "Declaration";
         }
 
-        if (options.includesShadersStore[includeFile]) {
+        // The includes recorded for this stage take precedence over the store.
+        let includeContent = options.recordedIncludes?.[stage][includeFile] ?? options.includesShadersStore[includeFile];
+        if (includeContent) {
             // Substitution
-            let includeContent = options.includesShadersStore[includeFile];
             if (options.includesUsed) {
-                options.includesUsed[includeFile] = includeContent;
+                options.includesUsed[stage][includeFile] = includeContent;
             }
             if (match.replacements !== undefined) {
                 const splits = match.replacements.split(",");
@@ -577,17 +596,13 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
                     includeContent = "";
 
                     if (isNaN(maxIndex)) {
-                        const parameterName = indexSplits[1];
-                        const stage = options.isFragment ? "fragment" : "vertex";
-                        const key = includeFile + ":" + parameterName;
-                        // The counts recorded for this include and parameter take precedence, in the order the stage expanded them, the last
-                        // one for any further expansion; any other is read from the index parameters themselves.
-                        const recorded = options.recordedIndexParameters?.[stage][key];
-                        maxIndex = recorded ? (recorded.length > 1 ? recorded.shift() : recorded[0]) : options.indexParameters[parameterName];
-                        const used = options.indexParametersUsed?.[stage];
-                        if (used) {
-                            (used[key] ??= []).push(maxIndex);
-                        }
+                        const parameter = indexSplits[1];
+                        // A stage prepared again from the includes it recorded expands them in the order it first did, so the expansion
+                        // recorded at the same position is this one, if it is of the same include and parameter. Its count takes
+                        // precedence; any other is read from the index parameters themselves.
+                        const recorded = options.recordedIndexParameters?.[stage].shift();
+                        maxIndex = recorded && recorded.include === includeFile && recorded.parameter === parameter ? recorded.count : options.indexParameters[parameter];
+                        options.indexParametersUsed?.[stage].push({ include: includeFile, parameter, count: maxIndex });
                     }
 
                     for (let i = minIndex; i < maxIndex; i++) {
@@ -619,10 +634,13 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
             throw new Error(`Shader include "${includeFile}" is not available.`);
         } else {
             const includeShaderUrl = options.shadersRepository + "ShadersInclude/" + includeFile + ".fx";
+            // The pass goes on from this include once it is loaded, so that the includes expand in the same order whether or not one
+            // is loaded from a file. A copy of the directives left, as another processing reuses the matches meanwhile.
+            const pendingMatches = matches.slice(matchIndex);
 
             _FunctionContainer.loadFile(includeShaderUrl, (fileContent) => {
                 options.includesShadersStore[includeFile] = fileContent as string;
-                ProcessIncludes(parts.join("") + sourceCode.substring(processedUpTo), options, callback);
+                ExpandIncludes(sourceCode, pendingMatches, parts, processedUpTo, keepProcessing, options, callback);
             });
             return;
         }
