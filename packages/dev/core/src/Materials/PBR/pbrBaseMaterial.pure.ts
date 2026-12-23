@@ -2289,8 +2289,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
         // Lights
         if ((mustRebind || !this.isFrozen || needToAlwaysBindUniformBuffers) && scene.lightsEnabled && !this._disableLighting) {
-            // The punctual lights read the light's radius from its specular data, with or without SPECULARTERM, as in OpenPBR.
-            BindLights(scene, mesh, this._activeEffect, true, this._maxSimultaneousLights);
+            BindLights(scene, mesh, this._activeEffect, defines, this._maxSimultaneousLights);
         }
 
         if (mustRebind || !this.isFrozen) {

@@ -8,6 +8,8 @@ import { DirectionalLight } from "core/Lights/directionalLight";
 import { HemisphericLight } from "core/Lights/hemisphericLight";
 import { Light } from "core/Lights/light";
 import { PointLight } from "core/Lights/pointLight";
+import { SpotLight } from "core/Lights/spotLight";
+import { BackgroundMaterial } from "core/Materials/Background/backgroundMaterial";
 import { type Effect } from "core/Materials/effect";
 import { type Material } from "core/Materials/material";
 import { type MaterialDefines } from "core/Materials/materialDefines";
@@ -21,9 +23,8 @@ import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Scene } from "core/scene";
 import { lightFragmentDeclaration } from "core/Shaders/ShadersInclude/lightFragmentDeclaration";
 
-// PBRMaterial and OpenPBR bind punctual lights with their specular data whatever their specular color, as they read the light's
-// radius from it, and StandardMaterial without it under a black specular light, so the binds of a light can alternate between the
-// two during a render.
+// A material binds a light with its specular color when it uses it (SPECULARTERM), and the binds of a light can switch between
+// the two during a render. The PBR materials read the light's radius from its specular data either way.
 describe("Light uniform buffer updates", () => {
     let engine: NullEngine;
     let scene: Scene;
@@ -65,7 +66,7 @@ describe("Light uniform buffer updates", () => {
     const effect = {} as Effect;
     const hemisphericLight = () => new HemisphericLight("light", new Vector3(0, 1, 0), scene);
 
-    it("updates a uniform buffer once per render while the binds keep using the specular data, or not", () => {
+    it("updates a uniform buffer once per render while the binds keep using the specular color, or not", () => {
         const { light, update } = createLight(true, hemisphericLight());
         for (let bind = 0; bind < 3; bind++) {
             light._bindLight(0, scene, effect, true);
@@ -78,10 +79,10 @@ describe("Light uniform buffer updates", () => {
         expect(update).toHaveBeenCalledTimes(2);
     });
 
-    it.each([true, false])("uploads the data of the light's own type changed during the render when the next bind uses the specular data: %s", (nextUsesSpecular) => {
+    it.each([true, false])("uploads the data of the light's own type changed during the render when the next bind uses the specular color: %s", (nextUsesSpecular) => {
         const { light, lastUploaded } = createLight(true, hemisphericLight());
         light._bindLight(0, scene, effect, !nextUsesSpecular);
-        // As a rendering group callback, between a group that binds the light with its specular data and one that doesn't, or
+        // As a rendering group callback, between a group that binds the light with its specular color and one that doesn't, or
         // the other way round: what HemisphericLight.transferToEffect uploads, and not the data of every light.
         light.direction.set(0, 0, 1);
         light.groundColor.set(0.5, 0.25, 0);
@@ -90,7 +91,7 @@ describe("Light uniform buffer updates", () => {
         expect(lastUploaded("vLightGround")).toEqual([0.5, 0.25, 0]);
     });
 
-    it.each([true, false])("uploads the light's intensity and radius changed during the render when the next bind uses the specular data: %s", (nextUsesSpecular) => {
+    it.each([true, false])("uploads the light's intensity and radius changed during the render when the next bind uses the specular color: %s", (nextUsesSpecular) => {
         const { light, lastUploaded } = createLight(true, hemisphericLight());
         light._bindLight(0, scene, effect, !nextUsesSpecular);
         light.intensity = 2;
@@ -98,9 +99,8 @@ describe("Light uniform buffer updates", () => {
         light._bindLight(0, scene, effect, nextUsesSpecular);
         expect(lastUploaded("vLightDiffuse")).toEqual([2, 2, 2, Number.MAX_VALUE]);
         expect(lastUploaded("vLightGround")).toEqual([0, 0, 0]);
-        if (nextUsesSpecular) {
-            expect(lastUploaded("vLightSpecular")).toEqual([2, 2, 2, 0.5]);
-        }
+        // The PBR materials read the radius whether or not they use the specular color.
+        expect(lastUploaded("vLightSpecular")).toEqual([2, 2, 2, 0.5]);
     });
 
     /**
@@ -130,14 +130,15 @@ describe("Light uniform buffer updates", () => {
     };
 
     it.each([
-        ["OpenPBRMaterial and PBRMaterial", () => new PBRMaterial("pbr", scene), 1],
-        // The positive control: StandardMaterial binds a black specular light without its specular data, and each of the four
-        // switches transfers the light data again, as on master.
-        ["OpenPBRMaterial and StandardMaterial", () => new StandardMaterial("standard", scene), 5],
-    ] as const)("transfers an unchanged light again only on a switch to or from a draw without its specular data, alternating %s", async (_, createOtherMaterial, transfers) => {
+        ["OpenPBRMaterial and PBRMaterial", () => new PBRMaterial("pbr", scene), [0, 0, 0], 1],
+        ["OpenPBRMaterial and StandardMaterial", () => new StandardMaterial("standard", scene), [0, 0, 0], 1],
+        // The positive control: BackgroundMaterial binds a light without its specular color whatever it is, and OpenPBR with it
+        // under a white specular light, so each of the four switches transfers the light data again, as on master.
+        ["OpenPBRMaterial and BackgroundMaterial", () => new BackgroundMaterial("background", scene), [1, 1, 1], 5],
+    ] as const)("transfers an unchanged light again only on a switch of the specular color use, alternating %s", async (_, createOtherMaterial, specular, transfers) => {
         const { light } = createLight(true, hemisphericLight());
-        // StandardMaterial drops SPECULARTERM under a black specular light, as PBRMaterial does.
-        light.specular = new Color3(0, 0, 0);
+        // The materials drop SPECULARTERM under a black specular light.
+        light.specular = Color3.FromArray(specular);
         const bindLight = vi.spyOn(light, "_bindLight");
         const transferToEffect = vi.spyOn(light, "transferToEffect");
         const draw = await createDraws([new OpenPBRMaterial("openpbr", scene), createOtherMaterial()]);
@@ -149,6 +150,53 @@ describe("Light uniform buffer updates", () => {
         expect(bindLight).toHaveBeenCalledTimes(5);
         expect(transferToEffect).toHaveBeenCalledTimes(transfers);
     });
+
+    it.each([
+        ["with a uniform buffer", true],
+        // Without one, every bind writes the light data to the effect, so each PBR draw must write the radius itself.
+        ["without a uniform buffer", false],
+    ] as const)(
+        "transfers a black specular spot light once per render for alternating StandardMaterial and PBRMaterial draws, with the radius PBR reads, %s",
+        async (_, useUbo) => {
+            const { light, lastUploaded } = createLight(useUbo, new SpotLight("spot", new Vector3(0, 2, 0), new Vector3(0, -1, 0), Math.PI / 2, 1, scene));
+            // Both materials drop SPECULARTERM. PBRMaterial still reads the radius from the specular data.
+            light.specular = new Color3(0, 0, 0);
+            light.radius = 0.5;
+            const bindLight = vi.spyOn(light, "_bindLight");
+            const transferToEffect = vi.spyOn(light, "transferToEffect");
+            const draw = await createDraws([new StandardMaterial("standard", scene), new PBRMaterial("pbr", scene)]);
+            // The radius the light's specular data holds for each PBR draw. A StandardMaterial draw starts the render.
+            const pbrRadii: (number | undefined)[] = [];
+            const drawAll = (materials: number[]) => {
+                for (const material of materials) {
+                    draw(material);
+                    if (material === 1) {
+                        pbrRadii.push(lastUploaded("vLightSpecular")?.[3]);
+                    }
+                }
+            };
+            const expectTransfers = (withUbo: number) => expect(transferToEffect).toHaveBeenCalledTimes(useUbo ? withUbo : bindLight.mock.calls.length);
+
+            drawAll([0, 1, 0, 1, 0]);
+            expect(bindLight).toHaveBeenCalledTimes(5);
+            expectTransfers(1);
+            expect(pbrRadii).toEqual([0.5, 0.5]);
+
+            // As a rendering group callback between the draws, changing the radius: the next draw, StandardMaterial's, writes it.
+            light.radius = 0.25;
+            drawAll([0, 1]);
+            expectTransfers(2);
+            expect(pbrRadii).toEqual([0.5, 0.5, 0.25]);
+
+            // The next render writes the data once, whichever material draws first.
+            scene.incrementRenderId();
+            light.radius = 1;
+            drawAll([1, 0, 1, 0]);
+            expect(bindLight).toHaveBeenCalledTimes(11);
+            expectTransfers(3);
+            expect(pbrRadii).toEqual([0.5, 0.5, 0.25, 1, 1]);
+        }
+    );
 
     it("uploads a light's intensity changed between an OpenPBRMaterial draw and a PBRMaterial draw of a render", async () => {
         const { light, lastUploaded } = createLight(true, hemisphericLight());
@@ -211,7 +259,7 @@ describe("Light uniform buffer updates", () => {
             (light) => [...Array<number>(3).fill(light.getScaledIntensity()), light.range],
         ],
     ];
-    it.each(lightChanges)("uploads a light's %s changed between two binds of a render with its specular data", (_, uniform, change, expected) => {
+    it.each(lightChanges)("uploads a light's %s changed between two binds of a render with its specular color", (_, uniform, change, expected) => {
         // Two OpenPBR rendering groups, as a rendering group callback changes the light between them.
         const { light, update, lastUploaded } = createLight(true, new DirectionalLight("light", new Vector3(0, -1, 0), scene));
         light._bindLight(0, scene, effect, true);

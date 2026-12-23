@@ -453,6 +453,8 @@ export abstract class Light extends Node implements ISortableLight {
 
         this._uniformBuffer.bindToEffect(effect, "Light" + iAsString);
 
+        // A switch of useSpecular writes the data again, although the data doesn't depend on it, which refreshes data changed in place
+        // during a render (a direction or a color, for example) where materials with and without specular color draw in turn.
         if (!this._isDataCurrent(scene.getRenderId()) || this._lastUseSpecular !== useSpecular || !this._uniformBuffer.useUbo) {
             this._renderId = scene.getRenderId();
             this._lastUseSpecular = useSpecular;
@@ -464,10 +466,9 @@ export abstract class Light extends Node implements ISortableLight {
 
             this.diffuse.scaleToRef(scaledIntensity, TmpColors.Color3[0]);
             this._uniformBuffer.updateColor4("vLightDiffuse", TmpColors.Color3[0], this.range, iAsString);
-            if (useSpecular) {
-                this.specular.scaleToRef(scaledIntensity, TmpColors.Color3[1]);
-                this._uniformBuffer.updateColor4("vLightSpecular", TmpColors.Color3[1], this.radius, iAsString);
-            }
+            // Written whatever useSpecular is: the PBR materials read the radius from it whether or not they use the specular color.
+            this.specular.scaleToRef(scaledIntensity, TmpColors.Color3[1]);
+            this._uniformBuffer.updateColor4("vLightSpecular", TmpColors.Color3[1], this.radius, iAsString);
             needUpdate = true;
         }
 
