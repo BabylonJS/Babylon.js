@@ -1857,6 +1857,83 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         });
     }
 
+    // A specular color map that stores sRGB, loaded from a URL, whose image is replaced by one that stores linear RGB while
+    // the export looks up the image file, which fails. The texels the export then reads back are those of the new image,
+    // which the export must bake as it would any linear map, rather than write as the image it decided to write as it is.
+    test("bakes the linear image that replaced a specular color map exported as it is while its image file was looked up", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await page.evaluate(
+            async ({ before, after }) => {
+                const scene = window.scene!;
+                const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                box.material = mat;
+                const createPngAsync = async (texels: number[][]) => {
+                    const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+                    canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(texels.flat()), 2, 2), 0, 0);
+                    return await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"));
+                };
+                const options = { noMipmap: true, invertY: false, samplingMode: BABYLON.Texture.NEAREST_SAMPLINGMODE };
+                // The map keeps no bytes, so the export looks its image file up at its URL.
+                const url = URL.createObjectURL(await createPngAsync(before));
+                const map = new BABYLON.Texture(url, scene, options);
+                map.name = "map";
+                const replacement = new BABYLON.Texture("data:replacement", scene, {
+                    ...options,
+                    buffer: new Uint8Array(await (await createPngAsync(after)).arrayBuffer()),
+                    mimeType: "image/png",
+                });
+                replacement.gammaSpace = false;
+                await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([map, replacement], resolve));
+                mat.specularColorTexture = map;
+                await scene.whenReadyAsync();
+                let replaced: boolean | null = null;
+                const loadFileAsync = BABYLON.Tools.LoadFileAsync;
+                BABYLON.Tools.LoadFileAsync = (async (...args: Parameters<typeof loadFileAsync>) => {
+                    if (args[0] === url && replaced === null) {
+                        replaced = map.replaceImage(replacement);
+                        throw new Error("The image file is unreachable");
+                    }
+                    return await loadFileAsync.apply(BABYLON.Tools, args);
+                }) as typeof loadFileAsync;
+                try {
+                    const outcome = await Promise.race([
+                        BABYLON.GLTF2Export.GLTFAsync(scene, "rt").then(
+                            (exported) => ({ exported }),
+                            (e) => ({ error: String(e) })
+                        ),
+                        new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+                    ]);
+                    if (!("exported" in outcome)) {
+                        return { replaced, outcome };
+                    }
+                    const json = JSON.parse(outcome.exported.files["rt.gltf"] as string);
+                    const info = json.materials[0].extensions.KHR_materials_specular.specularColorTexture;
+                    const blob = outcome.exported.files[json.images[json.textures[info.index].source].uri] as Blob;
+                    const image = new BABYLON.Texture("data:image", scene, { ...options, buffer: new Uint8Array(await blob.arrayBuffer()), mimeType: "image/png" });
+                    await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([image], resolve));
+                    const pixels = (await image.readPixels()) as Uint8Array;
+                    image.dispose();
+                    return { replaced, outcome: { error: null }, texels: [0, 1, 2, 3].map((i) => Array.from(pixels.slice(i * 4, i * 4 + 4))) };
+                } finally {
+                    BABYLON.Tools.LoadFileAsync = loadFileAsync;
+                    URL.revokeObjectURL(url);
+                }
+            },
+            { before: ColorTexels, after: ReplacementTexels }
+        );
+
+        expect(result.replaced, "the image was replaced as its file was looked up").toBe(true);
+        expect(result.outcome).toEqual({ error: null });
+        // The sRGB encoding of the linear RGB of the replacement, with its alpha.
+        expectTexelsClose(
+            result.texels!,
+            ReplacementTexels.map((texel) => [...texel.slice(0, 3).map(encodeSRGB), texel[3]]),
+            1,
+            "the exported color map"
+        );
+    });
+
     // One OpenPBR material shared by two boxes, only one of which has the UV set (TEXCOORD_1) of a specular map, exported
     // in both orders, as a material is exported for the first primitive that uses it. Its emission map is on TEXCOORD_0,
     // which both boxes have.

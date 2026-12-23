@@ -763,6 +763,35 @@ describe("glTF exporter", () => {
             expect(warnings).toEqual([leftOut("color", "color", linear)]);
         });
 
+        it("exports once a specular color map that stores sRGB, and calls the texture hooks once for it", async () => {
+            const color = createMap("color");
+            material.specularColorTexture = color;
+            let hookCalls = 0;
+            GLTFExporter.RegisterExtension("test_texture_hook", () => ({
+                name: "test_texture_hook",
+                enabled: true,
+                required: false,
+                wasUsed: false,
+                dispose: () => {},
+                postExportTexture: (_context, _info, texture) => {
+                    if (texture === color) {
+                        hookCalls++;
+                    }
+                },
+            }));
+
+            try {
+                const { gltf, imageBytes } = await exportGltfAsync();
+
+                expect(gltf.textures).toHaveLength(1);
+                expect(specular(gltf)).toEqual({ specularFactor: 0.5, specularColorTexture: { index: 0 }, extensions: edgeColor });
+                expect(imageBytes).toEqual([twoPixelRgbaPng]);
+                expect(hookCalls).toBe(1);
+            } finally {
+                GLTFExporter.UnregisterExtension("test_texture_hook");
+            }
+        });
+
         it("exports the maps it can write as they are, and leaves out a map without image bytes glTF can store", async () => {
             material.specularColorTexture = createMap("color");
             // The exporter reads back a texture loaded from an image type glTF cannot store, to encode it as PNG.

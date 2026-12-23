@@ -384,7 +384,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * the exporter writes texels as stored, so a texture that stores linear RGB is encoded into a copy that keeps its
      * alpha (which can hold the specular weight) unchanged, and the UV set, wrapping, transform and filtering of the
      * source. A texture in gamma space, in a hardware sRGB buffer or in an sRGB format already stores sRGB bytes and is
-     * exported as is, with the image it is decided for: another slot can have exported it with an image it had before.
+     * exported as is, with the image it is decided for (see GLTFMaterialExporter._exportTextureOfImageAsync).
      * @param material The OpenPBR material
      * @param texture The specular color texture of the material
      * @param bakeSources The textures found to need a bake, which this adds the texture to when it does
@@ -423,10 +423,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         try {
             if (isSRGB) {
-                if (texture.getInternalTexture() !== image) {
-                    throw new TextureSourceChangedError();
-                }
-                return { texture, info: await this._exporter._materialExporter._exportTextureWithCurrentImageAsync(texture) };
+                return { texture, info: await this._exporter._materialExporter._exportTextureOfImageAsync(texture, image!) };
             }
             const baked = await this._bakeAsync("SpecularColorTexture", texture, image, material);
             return baked && { texture: baked };

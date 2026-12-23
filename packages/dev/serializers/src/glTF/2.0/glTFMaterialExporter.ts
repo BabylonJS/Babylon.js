@@ -1350,15 +1350,32 @@ export class GLTFMaterialExporter {
     }
 
     /**
-     * Exports a texture as stored with the image it has now, for a slot that is bound to that image. Unlike exportTextureAsync,
-     * it does not reuse the export of the texture by another slot, which can be of an image the texture had before. The glTF
-     * texture is still shared with any other export of the same image and sampler for the same internal texture.
+     * Exports a texture as stored with the image a slot was decided for. An export of the texture with that image is reused,
+     * while one with an image the texture had before, which another slot made, is not, and stays the export of the texture.
+     * Otherwise this export becomes the export of the texture, which getTextureInfo and exportTextureAsync then give. The
+     * glTF texture is shared with any other export of the same image and sampler for the same internal texture.
      * @param babylonTexture The texture
+     * @param internalTexture The image the slot was decided for
      * @returns The texture info
+     * @throws TextureSourceChangedError if the texture has another image once it is exported or read back
      * @internal
      */
-    public async _exportTextureWithCurrentImageAsync(babylonTexture: BaseTexture): Promise<ITextureInfo> {
-        return await this._exportTextureInfoAsync(babylonTexture, () => {});
+    public async _exportTextureOfImageAsync(babylonTexture: BaseTexture, internalTexture: InternalTexture): Promise<ITextureInfo> {
+        const key = babylonTexture.uniqueId ?? babylonTexture;
+        const exported = this._textureMap.get(key);
+        if (exported && this._textureInternalTextures.get(exported.index) === internalTexture) {
+            return exported;
+        }
+        const index = await this._exportTextureImageAsync(babylonTexture, false, undefined, internalTexture);
+        return await this._exportTextureInfoAsync(
+            babylonTexture,
+            (textureInfo) => {
+                if (!this._textureMap.has(key)) {
+                    this._textureMap.set(key, textureInfo);
+                }
+            },
+            { image: { index, internalTexture } }
+        );
     }
 
     /**
@@ -1991,10 +2008,27 @@ export class GLTFMaterialExporter {
         return isSource ? key : `${key}|${internalTexture.url}`;
     }
 
-    private async _exportTextureImageAsync(babylonTexture: BaseTexture, preserveChannels = false, readbackScene?: Scene): Promise<number> {
+    /**
+     * Exports the image of a texture: the bytes it was loaded from, or else its texels read back.
+     * @param babylonTexture The texture
+     * @param preserveChannels Whether to read the texels with their channels as stored rather than as previewed
+     * @param readbackScene The scene to render a texture without one in
+     * @param expectedInternalTexture The image to export, if the caller decided for one: if the texture has another image, the
+     * export rejects with a TextureSourceChangedError rather than export that one
+     * @returns The image
+     */
+    private async _exportTextureImageAsync(
+        babylonTexture: BaseTexture,
+        preserveChannels = false,
+        readbackScene?: Scene,
+        expectedInternalTexture?: InternalTexture
+    ): Promise<number> {
         // TODO: Add an official way for users to export using a different mime type
         // than the one they loaded with (which is denoted by Texture.mimeType)
         const { internalTexture, requestedMimeType } = this._getImageSource(babylonTexture)!;
+        if (expectedInternalTexture && internalTexture !== expectedInternalTexture) {
+            throw new TextureSourceChangedError();
+        }
         const images = (this._internalTextureToImage[internalTexture.uniqueId] ||= {});
 
         // Try to get the image from memory first, if applicable. The bytes are written as they are, so every export of
@@ -2043,7 +2077,15 @@ export class GLTFMaterialExporter {
                 // writes that are enabled both before and after the readback were enabled for its draw.
                 const engine = internalTexture.getEngine();
                 const colorWrite = _IsCompressedTextureFormat(babylonTexture.textureFormat) && engine.getColorWrite();
+                // The texels read back are of the image the texture has, which can have been replaced, as while its bytes
+                // were looked up, so they are kept as those of this image only if it is still the texture's.
+                if (babylonTexture.getInternalTexture() !== internalTexture) {
+                    throw new TextureSourceChangedError();
+                }
                 const pixels = await this._readTextureAsync(babylonTexture, !preserveChannels, readbackScene);
+                if (babylonTexture.getInternalTexture() !== internalTexture) {
+                    throw new TextureSourceChangedError();
+                }
                 const wroteAlpha = colorWrite && engine.getColorWrite();
                 const imageData = await EncodeImageAsync(pixels, size.width, size.height, mimeType);
 
@@ -2064,8 +2106,9 @@ export class GLTFMaterialExporter {
         try {
             return (await readback)!;
         } catch (error) {
-            // The verified export of a texture whose image was replaced while it was read back drops its image, which is exported again
-            if (error instanceof TextureSourceChangedError) {
+            // A readback of an image the texture no longer has drops it, and the image the texture now has is exported instead,
+            // unless the caller decided for this one
+            if (error instanceof TextureSourceChangedError && !expectedInternalTexture && this._getImageSource(babylonTexture)?.internalTexture !== internalTexture) {
                 return await this._exportTextureImageAsync(babylonTexture, preserveChannels, readbackScene);
             }
             throw error;
