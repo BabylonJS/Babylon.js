@@ -949,7 +949,6 @@ export class Animation {
                     }
                     break;
                 case Animation.ANIMATIONTYPE_QUATERNION:
-                case Animation.ANIMATIONTYPE_MATRIX:
                 case Animation.ANIMATIONTYPE_VECTOR3:
                 case Animation.ANIMATIONTYPE_VECTOR2:
                 case Animation.ANIMATIONTYPE_COLOR3:
@@ -972,6 +971,13 @@ export class Animation {
                         if (animationKey.outTangent == undefined) {
                             key.values.push(undefined);
                         }
+                        key.values.push(animationKey.interpolation);
+                    }
+                    break;
+                case Animation.ANIMATIONTYPE_MATRIX:
+                    // asArray() returns the matrix's own array, so it has to be copied
+                    key.values = Array.from(value.asArray());
+                    if (animationKey.interpolation !== undefined) {
                         key.values.push(animationKey.interpolation);
                     }
                     break;

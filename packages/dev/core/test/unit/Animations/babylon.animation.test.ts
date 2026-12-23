@@ -1,11 +1,12 @@
 import { vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Engine } from "core/Engines/engine";
+import { PerformanceConfigurator } from "core/Engines/performanceConfigurator";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
 import { Animation } from "core/Animations/animation";
 import { AnimationKeyInterpolation } from "core/Animations/animationKey";
-import { Vector2, Vector3 } from "core/Maths/math.vector";
+import { Matrix, Vector2, Vector3 } from "core/Maths/math.vector";
 import { Size } from "core/Maths/math.size";
 import "core/Animations/animatable";
 import "core/Helpers/sceneHelpers";
@@ -34,6 +35,7 @@ describe("Babylon Animation", function () {
 
     afterEach(function () {
         subject.dispose();
+        PerformanceConfigurator.SetMatrixPrecision(false);
     });
 
     /**
@@ -152,6 +154,23 @@ describe("Babylon Animation", function () {
             const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
 
             expect(parsed.getKeys()[0].interpolation).toBe(AnimationKeyInterpolation.NONE);
+        });
+
+        it.each([
+            ["32-bit", false],
+            ["high-precision", true],
+        ])("keeps the interpolation of a %s Matrix key with a null outTangent", (_name, useHighPrecisionMatrix) => {
+            PerformanceConfigurator.SetMatrixPrecision(useHighPrecisionMatrix);
+            const value = Matrix.Translation(1, 2, 3);
+            const animation = new Animation("anim", "property", 30, Animation.ANIMATIONTYPE_MATRIX);
+            animation.setKeys([{ frame: 0, value, outTangent: null, interpolation: AnimationKeyInterpolation.STEP }]);
+
+            const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
+            const key = parsed.getKeys()[0];
+
+            expect(key.value.equals(value)).toBe(true);
+            expect(key.interpolation).toBe(AnimationKeyInterpolation.STEP);
+            expect(value.asArray()).toHaveLength(16);
         });
     });
 });
