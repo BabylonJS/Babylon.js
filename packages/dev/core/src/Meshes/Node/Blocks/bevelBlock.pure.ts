@@ -13,7 +13,21 @@ const PositionEpsilon = 1e-5;
 const OutputPositionEpsilon = 1e-4;
 const NormalEpsilon = 1e-8;
 const AngleEpsilon = 1e-7;
+/** Number of influences kept per vertex while blending, which is also the most a vertex can store */
+const MaxInfluences = 8;
 const TriangleAreaEpsilon = PositionEpsilon * PositionEpsilon * PositionEpsilon * PositionEpsilon;
+
+type BevelInfluence = {
+    joint: number;
+    weight: number;
+};
+
+type BevelVertexAttributes = {
+    /** Components that can be blended one by one */
+    values: number[];
+    /** Bone influences, with each joint at most once. They have to be blended by joint. */
+    influences: BevelInfluence[];
+};
 
 type BevelFaceEdgeSegment = {
     edgeKey: string;
@@ -25,15 +39,15 @@ type BevelFaceEdgeSegment = {
     maxPoint: Vector3;
     minNormal: Vector3;
     maxNormal: Vector3;
-    minAttributes: number[];
-    maxAttributes: number[];
+    minAttributes: BevelVertexAttributes;
+    maxAttributes: BevelVertexAttributes;
     materialIndex: number;
 };
 
 type BevelPolygonPoint = {
     position: Vector3;
     normal: Vector3;
-    attributes: number[];
+    attributes: BevelVertexAttributes;
     materialIndex: number;
 };
 
@@ -87,16 +101,20 @@ type BevelTopology = {
 type BevelAttributeName = "tangents" | "uvs" | "uvs2" | "uvs3" | "uvs4" | "uvs5" | "uvs6" | "colors";
 
 type BevelAttributeDescriptor = {
-    name: BevelAttributeName | "skinning";
+    name: BevelAttributeName;
     source: ArrayLike<number>;
     stride: number;
     offset: number;
     output: number[];
-    /** Joint of each component, for the skinning descriptor */
-    joints?: number[];
-    /** Whether the skinning descriptor uses the extra influences */
-    hasExtraInfluences?: boolean;
 };
+
+/** Bone influence channels with 4 influences per vertex: the main one, then the extra one if there is any */
+type BevelSkinningChannel = {
+    indices: ArrayLike<number>;
+    weights: ArrayLike<number>;
+};
+
+const EmptyAttributes: BevelVertexAttributes = { values: [], influences: [] };
 
 function _Quantize(value: number) {
     const quantized = Math.round(value / PositionEpsilon);
@@ -168,91 +186,93 @@ function _BuildAttributeDescriptors(vertexData: VertexData, vertexCount: number)
         addDescriptor("colors", vertexData.colors.length === vertexData.positions!.length ? 3 : 4);
     }
 
-    const skinning = _BuildSkinningDescriptor(vertexData, vertexCount, _GetAttributeLength(descriptors));
-    if (skinning) {
-        descriptors.push(skinning);
-    }
-
     return descriptors;
 }
 
-/**
- * Joint indices can't be interpolated, so the influences are laid out as one weight per joint.
- * Blending these weights then blends each joint with itself.
- * @param vertexData defines the source vertex data
- * @param vertexCount defines the number of vertices
- * @param offset defines the offset of the weights in the vertex attributes
- * @returns the descriptor, or null when the vertex data is not skinned
- */
-function _BuildSkinningDescriptor(vertexData: VertexData, vertexCount: number, offset: number): BevelAttributeDescriptor | null {
+function _GetSkinningChannels(vertexData: VertexData, vertexCount: number) {
     const { matricesIndices, matricesWeights, matricesIndicesExtra, matricesWeightsExtra } = vertexData;
     const length = vertexCount * 4;
+    const channels: BevelSkinningChannel[] = [];
 
-    if (!matricesIndices || !matricesWeights || matricesIndices.length < length || matricesWeights.length < length) {
-        return null;
-    }
+    if (matricesIndices && matricesWeights && matricesIndices.length >= length && matricesWeights.length >= length) {
+        channels.push({ indices: matricesIndices, weights: matricesWeights });
 
-    const channels = [{ indices: matricesIndices, weights: matricesWeights }];
-    const hasExtraInfluences = !!matricesIndicesExtra && !!matricesWeightsExtra && matricesIndicesExtra.length >= length && matricesWeightsExtra.length >= length;
-    if (hasExtraInfluences) {
-        channels.push({ indices: matricesIndicesExtra, weights: matricesWeightsExtra });
-    }
-
-    const joints: number[] = [];
-    const jointSlots = new Map<number, number>();
-    for (const { indices, weights } of channels) {
-        for (let index = 0; index < length; index++) {
-            if (weights[index] && !jointSlots.has(indices[index])) {
-                jointSlots.set(indices[index], joints.length);
-                joints.push(indices[index]);
-            }
+        if (matricesIndicesExtra && matricesWeightsExtra && matricesIndicesExtra.length >= length && matricesWeightsExtra.length >= length) {
+            channels.push({ indices: matricesIndicesExtra, weights: matricesWeightsExtra });
         }
     }
 
-    const source = new Float32Array(vertexCount * joints.length);
-    for (const { indices, weights } of channels) {
-        for (let index = 0; index < length; index++) {
-            if (weights[index]) {
-                source[Math.floor(index / 4) * joints.length + jointSlots.get(indices[index])!] += weights[index];
-            }
-        }
-    }
-
-    return { name: "skinning", source, stride: joints.length, offset, output: [], joints, hasExtraInfluences };
+    return channels;
 }
 
-function _AssignSkinningOutputs(result: VertexData, descriptor: BevelAttributeDescriptor, vertexCount: number) {
-    const joints = descriptor.joints!;
-    const influenceCount = descriptor.hasExtraInfluences ? 8 : 4;
-    const matricesIndices: number[] = [];
-    const matricesWeights: number[] = [];
-    const matricesIndicesExtra: number[] = [];
-    const matricesWeightsExtra: number[] = [];
+function _AddInfluence(influences: BevelInfluence[], joint: number, weight: number) {
+    if (!weight) {
+        return;
+    }
 
-    for (let vertex = 0; vertex < vertexCount; vertex++) {
-        const weights = descriptor.output.slice(vertex * descriptor.stride, (vertex + 1) * descriptor.stride);
-        const influences = weights
-            .map((weight, slot) => ({ joint: joints[slot], weight }))
-            .filter((influence) => influence.weight > 0)
-            .sort((left, right) => right.weight - left.weight);
-        const kept = influences.slice(0, influenceCount);
-        const sum = influences.reduce((total, influence) => total + influence.weight, 0);
-        const keptSum = kept.reduce((total, influence) => total + influence.weight, 0);
-        // Keep the total weight when a blended vertex has more joints than it can store
-        const scale = kept.length < influences.length ? sum / keptSum : 1;
-
-        for (let index = 0; index < influenceCount; index++) {
-            const influence = kept[index];
-            (index < 4 ? matricesIndices : matricesIndicesExtra).push(influence ? influence.joint : 0);
-            (index < 4 ? matricesWeights : matricesWeightsExtra).push(influence ? influence.weight * scale : 0);
+    for (const influence of influences) {
+        if (influence.joint === joint) {
+            influence.weight += weight;
+            return;
         }
     }
 
-    result.matricesIndices = matricesIndices;
-    result.matricesWeights = matricesWeights;
-    if (descriptor.hasExtraInfluences) {
-        result.matricesIndicesExtra = matricesIndicesExtra;
-        result.matricesWeightsExtra = matricesWeightsExtra;
+    influences.push({ joint, weight });
+}
+
+function _GetVertexInfluences(channels: BevelSkinningChannel[], vertexIndex: number) {
+    const influences: BevelInfluence[] = [];
+
+    for (const { indices, weights } of channels) {
+        for (let index = vertexIndex * 4; index < vertexIndex * 4 + 4; index++) {
+            _AddInfluence(influences, indices[index], weights[index]);
+        }
+    }
+
+    return influences;
+}
+
+/**
+ * Keeps the influences with the largest weights and preserves the total weight.
+ * @param influences defines the influences to reduce
+ * @param count defines the maximum number of influences to keep
+ * @returns the kept influences, by descending weight
+ */
+function _KeepLargestInfluences(influences: BevelInfluence[], count: number) {
+    const sorted = influences.filter((influence) => influence.weight > 0).sort((left, right) => right.weight - left.weight || left.joint - right.joint);
+
+    if (sorted.length <= count) {
+        return sorted;
+    }
+
+    const kept = sorted.slice(0, count);
+    const sum = sorted.reduce((total, influence) => total + influence.weight, 0);
+    const keptSum = kept.reduce((total, influence) => total + influence.weight, 0);
+
+    return kept.map(({ joint, weight }) => ({ joint, weight: (weight * sum) / keptSum }));
+}
+
+function _AssignSkinningOutputs(result: VertexData, channels: BevelSkinningChannel[], vertexAttributes: BevelVertexAttributes[]) {
+    const outputs = channels.map(() => ({ indices: [] as number[], weights: [] as number[] }));
+
+    for (const { influences } of vertexAttributes) {
+        const kept = _KeepLargestInfluences(influences, channels.length * 4);
+
+        for (let index = 0; index < channels.length * 4; index++) {
+            const output = outputs[Math.floor(index / 4)];
+            output.indices.push(kept[index]?.joint ?? 0);
+            output.weights.push(kept[index]?.weight ?? 0);
+        }
+    }
+
+    const [main, extra] = outputs;
+    if (main) {
+        result.matricesIndices = main.indices;
+        result.matricesWeights = main.weights;
+    }
+    if (extra) {
+        result.matricesIndicesExtra = extra.indices;
+        result.matricesWeightsExtra = extra.weights;
     }
 }
 
@@ -260,68 +280,87 @@ function _GetAttributeLength(descriptors: BevelAttributeDescriptor[]) {
     return descriptors.reduce((sum, descriptor) => sum + descriptor.stride, 0);
 }
 
-function _GetVertexAttributes(descriptors: BevelAttributeDescriptor[], vertexIndex: number) {
-    const attributes: number[] = [];
+function _GetVertexAttributes(descriptors: BevelAttributeDescriptor[], channels: BevelSkinningChannel[], vertexIndex: number): BevelVertexAttributes {
+    const values: number[] = [];
 
     for (const descriptor of descriptors) {
         const sourceOffset = vertexIndex * descriptor.stride;
         for (let index = 0; index < descriptor.stride; index++) {
-            attributes.push(descriptor.source[sourceOffset + index]);
+            values.push(descriptor.source[sourceOffset + index]);
         }
     }
 
-    return attributes;
+    return { values, influences: _GetVertexInfluences(channels, vertexIndex) };
 }
 
-function _InterpolateAttributes(start: number[], end: number[], amount: number) {
-    if (!start.length) {
-        return start;
+function _InterpolateAttributes(start: BevelVertexAttributes, end: BevelVertexAttributes, amount: number): BevelVertexAttributes {
+    const influences: BevelInfluence[] = [];
+
+    for (const { joint, weight } of start.influences) {
+        _AddInfluence(influences, joint, weight * (1 - amount));
+    }
+    for (const { joint, weight } of end.influences) {
+        _AddInfluence(influences, joint, weight * amount);
     }
 
-    return start.map((value, index) => value + (end[index] - value) * amount);
+    return {
+        values: start.values.map((value, index) => value + (end.values[index] - value) * amount),
+        influences: _KeepLargestInfluences(influences, MaxInfluences),
+    };
 }
 
-function _AverageAttributes(attributes: number[][], length: number) {
-    if (!length || !attributes.length) {
-        return [];
+function _AverageAttributes(attributes: BevelVertexAttributes[], length: number): BevelVertexAttributes {
+    if (!attributes.length) {
+        return EmptyAttributes;
     }
 
-    const result = new Array<number>(length).fill(0);
+    const values = new Array<number>(length).fill(0);
+    const influences: BevelInfluence[] = [];
 
     for (const attribute of attributes) {
         for (let index = 0; index < length; index++) {
-            result[index] += attribute[index] ?? 0;
+            values[index] += attribute.values[index] ?? 0;
+        }
+        for (const { joint, weight } of attribute.influences) {
+            _AddInfluence(influences, joint, weight / attributes.length);
         }
     }
 
     for (let index = 0; index < length; index++) {
-        result[index] /= attributes.length;
+        values[index] /= attributes.length;
     }
 
-    return result;
+    return { values, influences: _KeepLargestInfluences(influences, MaxInfluences) };
 }
 
-function _AttributesMatch(left: number[], right: number[]) {
-    if (left.length !== right.length) {
+function _InfluencesMatch(left: BevelInfluence[], right: BevelInfluence[]) {
+    const includes = (influences: BevelInfluence[], others: BevelInfluence[]) =>
+        influences.every(({ joint, weight }) => Math.abs(weight - (others.find((other) => other.joint === joint)?.weight ?? 0)) <= OutputPositionEpsilon);
+
+    return includes(left, right) && includes(right, left);
+}
+
+function _AttributesMatch(left: BevelVertexAttributes, right: BevelVertexAttributes) {
+    if (left.values.length !== right.values.length) {
         return false;
     }
 
-    for (let index = 0; index < left.length; index++) {
-        if (Math.abs(left[index] - right[index]) > OutputPositionEpsilon) {
+    for (let index = 0; index < left.values.length; index++) {
+        if (Math.abs(left.values[index] - right.values[index]) > OutputPositionEpsilon) {
             return false;
         }
     }
 
-    return true;
+    return _InfluencesMatch(left.influences, right.influences);
 }
 
-function _AssignAttributeOutputs(result: VertexData, descriptors: BevelAttributeDescriptor[], vertexAttributes: number[][]) {
+function _AssignAttributeOutputs(result: VertexData, descriptors: BevelAttributeDescriptor[], vertexAttributes: BevelVertexAttributes[]) {
     for (const descriptor of descriptors) {
         descriptor.output.length = 0;
 
-        for (const attributes of vertexAttributes) {
+        for (const { values } of vertexAttributes) {
             for (let index = 0; index < descriptor.stride; index++) {
-                descriptor.output.push(attributes[descriptor.offset + index] ?? 0);
+                descriptor.output.push(values[descriptor.offset + index] ?? 0);
             }
         }
 
@@ -349,9 +388,6 @@ function _AssignAttributeOutputs(result: VertexData, descriptors: BevelAttribute
                 break;
             case "colors":
                 result.colors = descriptor.output;
-                break;
-            case "skinning":
-                _AssignSkinningOutputs(result, descriptor, vertexAttributes.length);
                 break;
         }
     }
@@ -435,7 +471,7 @@ function _GetCapPointNormal(point: BevelCapPoint, fallback: Vector3) {
 }
 
 function _GetCapPointAttributes(point: BevelCapPoint) {
-    return _IsBevelPolygonPoint(point) ? point.attributes : [];
+    return _IsBevelPolygonPoint(point) ? point.attributes : EmptyAttributes;
 }
 
 function _GetCapPointMaterialIndex(point: BevelCapPoint) {
@@ -579,7 +615,7 @@ function _ClonePolygonPoint(point: BevelPolygonPoint): BevelPolygonPoint {
     return {
         position: point.position.clone(),
         normal: point.normal.clone(),
-        attributes: point.attributes.slice(),
+        attributes: point.attributes,
         materialIndex: point.materialIndex,
     };
 }
@@ -687,7 +723,7 @@ function _SlerpDirections(start: Vector3, end: Vector3, amount: number) {
     return result.normalize();
 }
 
-function _AddUniquePoint(points: BevelCapPoint[], point: Vector3, normal: Vector3, attributes: number[], materialIndex: number) {
+function _AddUniquePoint(points: BevelCapPoint[], point: Vector3, normal: Vector3, attributes: BevelVertexAttributes, materialIndex: number) {
     const key = _VectorKey(point);
     const normalizedNormal = _NormalizeNormalOrFallback(normal, normal);
 
@@ -695,7 +731,7 @@ function _AddUniquePoint(points: BevelCapPoint[], point: Vector3, normal: Vector
         if (_VectorKey(_GetCapPointPosition(existing)) === key) {
             if (_IsBevelPolygonPoint(existing)) {
                 existing.normal.addInPlace(normalizedNormal).normalize();
-                existing.attributes = _AverageAttributes([existing.attributes, attributes], attributes.length);
+                existing.attributes = _AverageAttributes([existing.attributes, attributes], attributes.values.length);
             }
             return;
         }
@@ -704,7 +740,7 @@ function _AddUniquePoint(points: BevelCapPoint[], point: Vector3, normal: Vector
     points.push({
         position: point.clone(),
         normal: normalizedNormal,
-        attributes: attributes.slice(),
+        attributes,
         materialIndex,
     });
 }
@@ -981,10 +1017,11 @@ function _BevelVertexData(vertexData: VertexData, amount: number, segments: numb
     const faceClipEdges = _BuildCoplanarFaceClipEdges(topology, selectedEdges);
     const attributeDescriptors = _BuildAttributeDescriptors(vertexData, vertexData.positions!.length / 3);
     const attributeLength = _GetAttributeLength(attributeDescriptors);
+    const skinningChannels = _GetSkinningChannels(vertexData, vertexData.positions!.length / 3);
     const outputPositions: number[] = [];
     const outputNormals: Vector3[] = [];
     const outputNormalContributions: Vector3[][] = [];
-    const outputVertexAttributes: number[][] = [];
+    const outputVertexAttributes: BevelVertexAttributes[] = [];
     const outputIndices: number[] = [];
     const outputTriangleMaterialIndices: number[] = [];
     const outputVertexBuckets = new Map<string, number[]>();
@@ -994,9 +1031,9 @@ function _BevelVertexData(vertexData: VertexData, amount: number, segments: numb
     const preparedFaces: BevelPreparedFace[] = [];
     const edgeIntervals = new Map<string, BevelEdgeInterval>();
 
-    const getOrCreateVertex = (position: Vector3, normal: Vector3, smoothingGroup: string, attributes: number[]) => {
+    const getOrCreateVertex = (position: Vector3, normal: Vector3, smoothingGroup: string, attributes: BevelVertexAttributes) => {
         const normalizedNormal = normal.normalizeToNew();
-        const vertexAttributes = attributeLength ? (attributes.length === attributeLength ? attributes : new Array<number>(attributeLength).fill(0)) : [];
+        const vertexAttributes = attributes.values.length === attributeLength ? attributes : { ...attributes, values: new Array<number>(attributeLength).fill(0) };
         const qx = _OutputQuantize(position.x);
         const qy = _OutputQuantize(position.y);
         const qz = _OutputQuantize(position.z);
@@ -1058,13 +1095,13 @@ function _BevelVertexData(vertexData: VertexData, amount: number, segments: numb
         outputPositions.push(outputX, outputY, outputZ);
         outputNormals.push(normalizedNormal);
         outputNormalContributions.push([normalizedNormal.clone()]);
-        outputVertexAttributes.push(vertexAttributes.slice());
+        outputVertexAttributes.push(vertexAttributes);
         outputVertexGroups.push(smoothingGroup);
 
         return index;
     };
 
-    const addCapPoint = (vertexIndex: number, point: Vector3, normal: Vector3, attributes: number[], materialIndex: number) => {
+    const addCapPoint = (vertexIndex: number, point: Vector3, normal: Vector3, attributes: BevelVertexAttributes, materialIndex: number) => {
         let points = capPoints.get(vertexIndex);
         if (!points) {
             points = [];
@@ -1082,9 +1119,9 @@ function _BevelVertexData(vertexData: VertexData, amount: number, segments: numb
         n1 = targetNormal,
         n2 = targetNormal,
         smoothingGroup = "smooth",
-        p0Attributes: number[] = [],
-        p1Attributes: number[] = [],
-        p2Attributes: number[] = [],
+        p0Attributes = EmptyAttributes,
+        p1Attributes = EmptyAttributes,
+        p2Attributes = EmptyAttributes,
         materialIndex = 0
     ) => {
         const edge0 = p1.subtract(p0);
@@ -1167,7 +1204,7 @@ function _BevelVertexData(vertexData: VertexData, amount: number, segments: numb
         let polygon = face.indices.map((index, cornerIndex) => ({
             position: topology.positions[index].clone(),
             normal: face.cornerNormals[cornerIndex].clone(),
-            attributes: _GetVertexAttributes(attributeDescriptors, face.originalIndices[cornerIndex]),
+            attributes: _GetVertexAttributes(attributeDescriptors, skinningChannels, face.originalIndices[cornerIndex]),
             materialIndex: face.materialIndex,
         }));
         const selectedFaceEdges: BevelFaceClipEdge[] = [];
@@ -1447,8 +1484,8 @@ function _BevelVertexData(vertexData: VertexData, amount: number, segments: numb
         const endProfilePoints: Vector3[] = [];
         const startProfileNormals: Vector3[] = [];
         const endProfileNormals: Vector3[] = [];
-        const startProfileAttributes: number[][] = [];
-        const endProfileAttributes: number[][] = [];
+        const startProfileAttributes: BevelVertexAttributes[] = [];
+        const endProfileAttributes: BevelVertexAttributes[] = [];
 
         for (let segmentIndex = 0; segmentIndex <= segments; segmentIndex++) {
             const profileAmount = segmentIndex / segments;
@@ -1787,6 +1824,7 @@ function _BevelVertexData(vertexData: VertexData, amount: number, segments: numb
     }
 
     _AssignAttributeOutputs(result, attributeDescriptors, outputVertexAttributes);
+    _AssignSkinningOutputs(result, skinningChannels, outputVertexAttributes);
 
     const materialResult = _BuildMaterialInfoResult(vertexData, outputIndices, outputTriangleMaterialIndices, outputPositions.length / 3);
     result.indices = materialResult.indices;

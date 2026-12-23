@@ -636,6 +636,36 @@ describe("BevelBlock", () => {
         }
     });
 
+    it("keeps at most 8 influences per vertex when every source vertex has its own joints", () => {
+        const source = buildBox();
+        const jointCount = getVertexCount(source) * 8;
+        source.matricesIndices = [];
+        source.matricesWeights = [];
+        source.matricesIndicesExtra = [];
+        source.matricesWeightsExtra = [];
+        for (let joint = 0; joint < jointCount; joint += 8) {
+            source.matricesIndices.push(joint, joint + 1, joint + 2, joint + 3);
+            source.matricesWeights.push(0.3, 0.2, 0.15, 0.1);
+            source.matricesIndicesExtra.push(joint + 4, joint + 5, joint + 6, joint + 7);
+            source.matricesWeightsExtra.push(0.1, 0.05, 0.05, 0.05);
+        }
+
+        const result = buildBeveledVertexData(source, 0.12, 3, 30);
+        const vertexCount = getVertexCount(result);
+
+        for (const data of [result.matricesIndices, result.matricesWeights, result.matricesIndicesExtra, result.matricesWeightsExtra]) {
+            expect(data!.length).toBe(vertexCount * 4);
+        }
+        for (let vertex = 0; vertex < vertexCount; vertex++) {
+            const joints = [...result.matricesIndices!.slice(vertex * 4, vertex * 4 + 4), ...result.matricesIndicesExtra!.slice(vertex * 4, vertex * 4 + 4)];
+            const weights = [...result.matricesWeights!.slice(vertex * 4, vertex * 4 + 4), ...result.matricesWeightsExtra!.slice(vertex * 4, vertex * 4 + 4)];
+
+            expect(new Set(joints).size).toBe(8);
+            expect(joints.every((joint) => Number.isInteger(joint) && joint >= 0 && joint < jointCount)).toBe(true);
+            expect(weights.reduce((total, weight) => total + weight, 0)).toBeCloseTo(1, 4);
+        }
+    });
+
     it("keeps the bone influences unchanged when nothing is beveled", () => {
         const source = buildSkinnedBox();
         const result = buildBeveledVertexData(source, 0, 3, 30);
