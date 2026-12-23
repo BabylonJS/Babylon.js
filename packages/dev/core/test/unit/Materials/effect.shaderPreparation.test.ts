@@ -938,6 +938,34 @@ describe("Effect shader preparation", () => {
         }
     });
 
+    it.each([
+        ["when an include after it loads from a file", "#include<fallbackTabOuter>\n#include<fallbackTabLoaded>", 1],
+        ["when every include is registered", "#include<fallbackTabOuter>", 0],
+    ])("expands an include that another include brings in with a tab before its name, %s", async (_, includeDirectives, loads) => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        includes["fallbackTabOuter"] = "#include\t<fallbackTabInner>";
+        includes["fallbackTabInner"] = "uniform float tabbed;";
+        const loadFile = loadIncludesLater();
+
+        try {
+            const effect = new Effect(
+                { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: `${includeDirectives}\nvoid main() { gl_FragColor = vec4(tabbed); }` },
+                { attributes: [], uniformsNames: [], samplers: [], defines: "", fallbacks: null } as unknown as IEffectCreationOptions,
+                engine
+            );
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            expect(loadFile).toHaveBeenCalledTimes(loads);
+            expect(effect.fragmentSourceCode).toContain("uniform float tabbed;");
+            expect(effect.fragmentSourceCode).not.toContain("#include");
+        } finally {
+            delete includes["fallbackTabOuter"];
+            delete includes["fallbackTabInner"];
+            delete includes["fallbackTabLoaded"];
+        }
+    });
+
     it("settles through the fallbacks when an include a retry needs is neither recorded nor registered", async () => {
         vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
         const includes = ShaderStore.GetIncludesShadersStore();

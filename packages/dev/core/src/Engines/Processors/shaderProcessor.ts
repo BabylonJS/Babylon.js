@@ -42,6 +42,34 @@ interface IShaderIncludeMatch {
 const ReusableMatches: IShaderIncludeMatch[] = [];
 
 /**
+ * Finds where the name of an include directive opens, if "#include" at a position starts one.
+ * @param sourceCode The shader code
+ * @param directiveStart The position of "#include" in the shader code
+ * @returns the position of the angle bracket that opens the name, or -1 if "#include" does not start a directive there
+ */
+function FindIncludeNameStart(sourceCode: string, directiveStart: number): number {
+    let position = directiveStart + 8;
+    if (sourceCode[position] === " " || sourceCode[position] === "\t") {
+        position++;
+    }
+    return sourceCode[position] === "<" ? position : -1;
+}
+
+/**
+ * Checks whether some shader code has an include directive, as FindShaderIncludes starts them.
+ * @param sourceCode The shader code
+ * @returns true if the code has an include directive
+ */
+function HasShaderInclude(sourceCode: string): boolean {
+    for (let directiveStart = sourceCode.indexOf("#include"); directiveStart !== -1; directiveStart = sourceCode.indexOf("#include", directiveStart + 1)) {
+        if (FindIncludeNameStart(sourceCode, directiveStart) !== -1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * Finds the "#include<name>(replacements)[indices]" directives of a shader. The replacements extend to the last ")"
  * of the line and the indices to the first "]". Implemented with forward-only scanning so it stays linear on any input.
  * @param sourceCode The shader code
@@ -62,11 +90,8 @@ function FindShaderIncludes(sourceCode: string, matches: IShaderIncludeMatch[]):
         }
         searchFrom = directiveStart + 1;
 
-        let position = directiveStart + 8;
-        if (sourceCode[position] === " " || sourceCode[position] === "\t") {
-            position++;
-        }
-        if (sourceCode[position] !== "<") {
+        let position = FindIncludeNameStart(sourceCode, directiveStart);
+        if (position === -1) {
             continue;
         }
         const nameStart = position + 1;
@@ -631,7 +656,7 @@ function ExpandIncludes(
             parts.push(sourceCode.substring(processedUpTo, match.start), includeContent);
             processedUpTo = match.end;
 
-            keepProcessing = keepProcessing || includeContent.indexOf("#include<") >= 0 || includeContent.indexOf("#include <") >= 0;
+            keepProcessing = keepProcessing || HasShaderInclude(includeContent);
         } else if (options.failOnMissingInclude) {
             throw new Error(`Shader include "${includeFile}" is not available.`);
         } else {
