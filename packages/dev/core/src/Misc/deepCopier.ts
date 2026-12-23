@@ -21,15 +21,13 @@ const CloneValue = (source: any, destinationObject: any, shallowCopyValues: bool
     return null;
 };
 
-function GetAllPropertyNames(obj: any): string[] {
-    const props: string[] = [];
+function GetAllPropertyNames(obj: any): Set<string> {
+    const props = new Set<string>();
 
     do {
         const propNames = Object.getOwnPropertyNames(obj);
         for (const prop of propNames) {
-            if (props.indexOf(prop) === -1) {
-                props.push(prop);
-            }
+            props.add(prop);
         }
     } while ((obj = Object.getPrototypeOf(obj)));
 
