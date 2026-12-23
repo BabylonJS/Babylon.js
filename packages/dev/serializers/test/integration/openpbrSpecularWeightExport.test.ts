@@ -1706,7 +1706,8 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
 
     // A specular map whose image is replaced, by one that stores sRGB, once its texels are read back for its bake: a color
     // map that stores linear RGB by one in gamma space, which is exported as it is, or a weight map read from red by one
-    // in an sRGB buffer, whose red the GPU decodes.
+    // in an sRGB buffer, whose red the GPU decodes. The map is also the emission map, which is exported with the image it
+    // had before the specular maps are.
     for (const slot of ["color", "weight"] as const) {
         test(`bakes the image that replaced the image of a specular map as it was read back (${slot})`, async () => {
             await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
@@ -1742,12 +1743,13 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     } else {
                         mat.specularWeightTexture = map;
                     }
+                    mat.emissionColorTexture = map;
                     await scene.whenReadyAsync();
                     // Replace the image once the texels of the map are read back, before the bake gets them.
                     let replaced: boolean | null = null;
-                    const readPixels = map.readPixels.bind(map);
+                    const readPixels = map.readPixels;
                     map.readPixels = (...args: Parameters<typeof map.readPixels>) => {
-                        const read = readPixels(...args);
+                        const read = readPixels.apply(map, args);
                         if (replaced !== null || !read) {
                             return read;
                         }
@@ -1770,18 +1772,27 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     const exported = outcome.exported;
                     const json = JSON.parse(exported.files["rt.gltf"] as string);
                     const specular = json.materials[0].extensions.KHR_materials_specular;
-                    const info = slot === "color" ? specular.specularColorTexture : specular.specularTexture;
-                    const blob = exported.files[json.images[json.textures[info.index].source].uri] as Blob;
-                    const image = new BABYLON.Texture("data:image", scene, {
-                        noMipmap: true,
-                        invertY: false,
-                        samplingMode: BABYLON.Texture.NEAREST_SAMPLINGMODE,
-                        buffer: new Uint8Array(await blob.arrayBuffer()),
-                        mimeType: "image/png",
-                    });
-                    await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([image], resolve));
-                    const pixels = (await image.readPixels()) as Uint8Array;
-                    return { replaced, outcome: { error: null }, texels: [0, 1, 2, 3].map((i) => Array.from(pixels.slice(i * 4, i * 4 + 4))) };
+                    const readImageAsync = async (info: { index: number }) => {
+                        const blob = exported.files[json.images[json.textures[info.index].source].uri] as Blob;
+                        const image = new BABYLON.Texture("data:image", scene, {
+                            noMipmap: true,
+                            invertY: false,
+                            samplingMode: BABYLON.Texture.NEAREST_SAMPLINGMODE,
+                            buffer: new Uint8Array(await blob.arrayBuffer()),
+                            mimeType: "image/png",
+                        });
+                        await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([image], resolve));
+                        const pixels = (await image.readPixels()) as Uint8Array;
+                        // The next image of the same URL would otherwise share its internal texture.
+                        image.dispose();
+                        return [0, 1, 2, 3].map((i) => Array.from(pixels.slice(i * 4, i * 4 + 4)));
+                    };
+                    return {
+                        replaced,
+                        outcome: { error: null },
+                        texels: await readImageAsync(slot === "color" ? specular.specularColorTexture : specular.specularTexture),
+                        emission: await readImageAsync(json.materials[0].emissiveTexture),
+                    };
                 },
                 { slot, before: ColorTexels, after: ReplacementTexels }
             );
@@ -1791,6 +1802,8 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             // The texels of the replacement: its color as it stores it, or its red decoded from sRGB in every channel.
             const expected = slot === "color" ? ReplacementTexels : ReplacementTexels.map((texel) => Array(4).fill(decodeSRGB(texel[0])));
             expectTexelsClose(result.texels!, expected, 1, `the exported ${slot} map`);
+            // The emission map keeps the image it was exported with.
+            expectTexelsClose(result.emission!, ColorTexels, 0, "the exported emission map");
         });
     }
 

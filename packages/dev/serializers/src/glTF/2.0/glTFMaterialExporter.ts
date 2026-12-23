@@ -1350,6 +1350,18 @@ export class GLTFMaterialExporter {
     }
 
     /**
+     * Exports a texture as stored with the image it has now, for a slot that is bound to that image. Unlike exportTextureAsync,
+     * it does not reuse the export of the texture by another slot, which can be of an image the texture had before. The glTF
+     * texture is still shared with any other export of the same image and sampler for the same internal texture.
+     * @param babylonTexture The texture
+     * @returns The texture info
+     * @internal
+     */
+    public async _exportTextureWithCurrentImageAsync(babylonTexture: BaseTexture): Promise<ITextureInfo> {
+        return await this._exportTextureInfoAsync(babylonTexture, () => {});
+    }
+
+    /**
      * Exports the sampler and image of a texture, and the glTF texture that refers to them, which is shared with any
      * other export of the same image and sampler for the same internal texture. The texture info is kept before the
      * extensions are told the texture was exported, so that they can look it up.

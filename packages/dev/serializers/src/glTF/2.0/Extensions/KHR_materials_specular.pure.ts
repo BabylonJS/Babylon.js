@@ -218,6 +218,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         Material,
         {
             colorTexture: Nullable<BaseTexture>;
+            /** The export of a color texture exported as stored, of the image it was exported for */
+            colorInfo?: ITextureInfo;
             specularTexture: Nullable<BaseTexture>;
             /** The names of the specular textures of the material, for warnings */
             sourceNames: { color?: string; weight?: string };
@@ -325,11 +327,14 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 (texture) => texture && { texture, observer: texture.onDisposeObservable.add(() => this._disposedSources.add(texture)) }
             );
             let colorTexture: Nullable<BaseTexture>;
+            let colorInfo: ITextureInfo | undefined;
             let specularTexture: Nullable<BaseTexture>;
             // The textures found to need a bake, whether baked or, on a NullEngine, left out, as decided then.
             const bakeSources = new Set<BaseTexture>();
             try {
-                colorTexture = await this._exportedOpenPBRSpecularColorTextureAsync(babylonMaterial, colorSource, bakeSources);
+                const color = await this._exportedOpenPBRSpecularColorTextureAsync(babylonMaterial, colorSource, bakeSources);
+                colorTexture = color?.texture ?? null;
+                colorInfo = color?.info;
                 specularTexture = await this._exportedOpenPBRSpecularTextureAsync(babylonMaterial, weightSource, colorSource, colorTexture, bakeSources);
             } finally {
                 for (const disposalObserver of disposalObservers) {
@@ -360,7 +365,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 await Promise.all(Array.from(originals, async ([source, slot]) => await this._exportOriginalForGraphAsync(babylonMaterial, source, slot)));
             }
             // Keep the textures to bind for postExportMaterialAsync, as the source sampling can change while textures export.
-            this._openPBRSpecularTextures.set(babylonMaterial, { colorTexture, specularTexture, sourceNames, hasTextures });
+            this._openPBRSpecularTextures.set(babylonMaterial, { colorTexture, colorInfo, specularTexture, sourceNames, hasTextures });
             if (colorTexture) {
                 additionalTextures.push(colorTexture);
             }
@@ -379,19 +384,19 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * the exporter writes texels as stored, so a texture that stores linear RGB is encoded into a copy that keeps its
      * alpha (which can hold the specular weight) unchanged, and the UV set, wrapping, transform and filtering of the
      * source. A texture in gamma space, in a hardware sRGB buffer or in an sRGB format already stores sRGB bytes and is
-     * exported as is.
+     * exported as is, with the image it is decided for: another slot can have exported it with an image it had before.
      * @param material The OpenPBR material
      * @param texture The specular color texture of the material
      * @param bakeSources The textures found to need a bake, which this adds the texture to when it does
-     * @param sourceChanges How many times the image of the texture was replaced while it was baked
-     * @returns The texture, or null when the material has no specular color texture
+     * @param sourceChanges How many times the image of the texture was replaced while it was baked or exported
+     * @returns The texture, with its texture info if it is exported as is, or null when the material has no specular color texture
      */
     private async _exportedOpenPBRSpecularColorTextureAsync(
         material: OpenPBRMaterial,
         texture: Nullable<BaseTexture>,
         bakeSources: Set<BaseTexture>,
         sourceChanges = 0
-    ): Promise<Nullable<BaseTexture>> {
+    ): Promise<Nullable<{ texture: BaseTexture; info?: ITextureInfo }>> {
         if (!texture) {
             return null;
         }
@@ -416,13 +421,17 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (!(await this._canExportWithoutRenderingAsync(texture, material, "color", isSRGB ? null : linear, true))) {
             return null;
         }
-        if (isSRGB) {
-            return texture;
-        }
         try {
-            return await this._bakeAsync("SpecularColorTexture", texture, image, material);
+            if (isSRGB) {
+                if (texture.getInternalTexture() !== image) {
+                    throw new TextureSourceChangedError();
+                }
+                return { texture, info: await this._exporter._materialExporter._exportTextureWithCurrentImageAsync(texture) };
+            }
+            const baked = await this._bakeAsync("SpecularColorTexture", texture, image, material);
+            return baked && { texture: baked };
         } catch (error) {
-            // Export the image that replaced the one read back, which can store sRGB.
+            // Export the image that replaced the one read back or decided for, which can store sRGB or not.
             if (error instanceof TextureSourceChangedError && sourceChanges < MaxSourceChanges) {
                 return await this._exportedOpenPBRSpecularColorTextureAsync(material, texture, bakeSources, sourceChanges + 1);
             }
@@ -905,8 +914,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 const exportedTextures = this._openPBRSpecularTextures.get(babylonMaterial);
                 // The texture info of an exported texture, unless a KHR_interactivity graph references the material and
                 // not all of its primitives can sample the texture with the UV set it was exported with.
-                const bind = (texture: Nullable<BaseTexture> | undefined, slot: "color" | "weight") => {
-                    const info = this._exporter._materialExporter.getTextureInfo(texture ?? null);
+                const materialExporter = this._exporter._materialExporter;
+                const bind = (info: Nullable<ITextureInfo>, slot: "color" | "weight") => {
                     if (
                         !info ||
                         !this._exporter._hasInteractivityGraph() ||
@@ -920,10 +929,12 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                     );
                     return undefined;
                 };
-                const specularColorTexture = bind(exportedTextures?.colorTexture, "color");
+                const specularColorTexture = bind(exportedTextures?.colorInfo ?? materialExporter.getTextureInfo(exportedTextures?.colorTexture ?? null), "color");
                 // A weight packed in the specular color texture is bound with it.
                 const specularWeightTexture =
-                    exportedTextures?.specularTexture === exportedTextures?.colorTexture ? specularColorTexture : bind(exportedTextures?.specularTexture, "weight");
+                    exportedTextures?.specularTexture === exportedTextures?.colorTexture
+                        ? specularColorTexture
+                        : bind(materialExporter.getTextureInfo(exportedTextures?.specularTexture ?? null), "weight");
                 const specularWeight = babylonMaterial.specularWeight == 1.0 ? undefined : babylonMaterial.specularWeight;
                 const specularColor = babylonMaterial.specularColor.equalsFloats(1.0, 1.0, 1.0) ? undefined : babylonMaterial.specularColor.asArray();
 
