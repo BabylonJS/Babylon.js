@@ -15,6 +15,7 @@ import { Texture } from "../Textures/texture.pure";
 import { InternalTextureSource } from "../Textures/internalTexture";
 import { Material } from "../material.pure";
 import { SerializationHelper } from "../../Misc/decorators.serialization";
+import { type AbstractEngine } from "../../Engines/abstractEngine.pure";
 import { type Engine } from "../../Engines/engine.pure";
 import { type AbstractMesh } from "../../Meshes/abstractMesh.pure";
 import { type Effect, type IEffectCreationOptions } from "../../Materials/effect.pure";
@@ -1399,13 +1400,15 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
-     * Whether scattering samples the irradiance and depth textures, which the prepass cannot.
+     * Whether scattering samples the irradiance and depth textures, which the prepass cannot. The convolution reads them
+     * with texelFetch, so WebGL 1 scatters without them.
      * @param prePass whether the effect renders into the prepass
      * @returns true when scattering is enabled and both inputs resolve
      */
     private _usesScatteringTextures(prePass: boolean): boolean {
+        const engine = this.getScene().getEngine();
         const scattering = this.subsurfaceWeight > 0 || (this.transmissionWeight > 0 && this.transmissionDepth > 0);
-        return !prePass && scattering && !!this.sssIrradianceTexture && !!this.sssDepthTexture;
+        return !prePass && scattering && (engine.version > 1 || engine.isWebGPU) && !!this.sssIrradianceTexture && !!this.sssDepthTexture;
     }
 
     // the textures of the right eye of the subsurface scattering in multiview (see _bindScatteringViewports)
@@ -2278,10 +2281,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      */
     constructor(name: string, scene?: Scene, forceGLSL = false) {
         super(name, scene, undefined, forceGLSL || OpenPBRMaterial.ForceGLSL);
-        // TODO: Check if we're running WebGL 2.0 or above
-        if (this.getScene() && !this.getScene()?.getEngine().isWebGPU && (this.getScene().getEngine() as Engine).webGLVersion < 2) {
-            Logger.Error("OpenPBRMaterial: WebGL 2.0 or above is required for this material.");
-        }
 
         if (!OpenPBRMaterial._noiseTextures[this.getScene().uniqueId]) {
             OpenPBRMaterial._noiseTextures[this.getScene().uniqueId] = new Texture(
@@ -2899,6 +2898,18 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      */
     private _bindsEmissionCoatTexturesOf(scene: Scene, effect: Effect): boolean {
         return this._emissionCoatSamplers.every((sampler) => (scene.texturesEnabled && !!sampler.value) || !EffectHasDefine(effect, sampler.textureDefine));
+    }
+
+    /**
+     * Tells whether the engine can sample a texture of the sampler: like PBRMaterial's bump textures, normal maps need
+     * standard derivatives (cotangent_frame), so they are left out without them.
+     * @param sampler the sampler
+     * @param engine the engine of the material
+     * @returns false for a normal map when the engine has no standard derivatives, true otherwise
+     */
+    private _canSample(sampler: Sampler, engine: AbstractEngine): boolean {
+        const normalMap = sampler === this._geometryNormalTexture || sampler === this._geometryCoatNormalTexture || sampler === this._emissionCoatNormalTexture;
+        return !normalMap || engine.getCaps().standardDerivatives;
     }
 
     /**
@@ -3910,7 +3921,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         let changed = false;
         for (const sampler of this._emissionCoatSamplers) {
             const texture = sampler.value;
-            const sample = !!texture && unitsLeft > 0;
+            const sample = !!texture && unitsLeft > 0 && this._canSample(sampler, scene.getEngine());
             if (!!defines[sampler.textureDefine] !== sample) {
                 changed = true;
             }
@@ -3954,6 +3965,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         // Textures
         if (defines._areTexturesDirty) {
+            // Without texture LOD, the environment (see PrepareDefinesForIBL) and the refracted background are sampled without it.
+            defines.LODBASEDMICROSFURACE = engine.getCaps().textureLOD;
             defines._needUVs = false;
             for (let i = 1; i <= Constants.MAX_SUPPORTED_UV_SETS; ++i) {
                 defines["MAINUV" + i] = false;
@@ -3965,7 +3978,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     if (this._emissionCoatSamplers.includes(sampler)) {
                         continue;
                     }
-                    if (sampler.value) {
+                    if (sampler.value && this._canSample(sampler, engine)) {
                         PrepareDefinesForMergedUV(sampler.value, defines, sampler.textureDefine);
                         defines[sampler.textureDefine + "_GAMMA"] = sampler.value.gammaSpace;
                     } else {
@@ -3974,13 +3987,15 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
 
                 const radianceTexture = this._getRadianceTexture();
+                // Real-time filtering samples the environment with texture LOD (hdrFilteringFunctions).
+                const realTimeFiltering = this.realTimeFiltering && engine.getCaps().textureLOD;
                 const useSHInFragment: boolean =
                     this._forceIrradianceInFragment ||
-                    this.realTimeFiltering ||
+                    realTimeFiltering ||
                     this._twoSidedLighting ||
                     engine.getCaps().maxVaryingVectors <= 8 ||
                     this._baseDiffuseRoughnessTexture != null;
-                PrepareDefinesForIBL(scene, radianceTexture, defines, this.realTimeFiltering, this.realTimeFilteringQuality, !useSHInFragment);
+                PrepareDefinesForIBL(scene, radianceTexture, defines, realTimeFiltering, this.realTimeFilteringQuality, !useSHInFragment);
 
                 if (this._baseMetalnessTexture) {
                     defines.AOSTOREINMETALMAPRED = this._useAmbientOcclusionFromMetallicTextureRed;
@@ -3998,7 +4013,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 defines.THIN_FILM_THICKNESS_FROM_THIN_FILM_TEXTURE = this._useThinFilmThicknessFromTextureGreen;
                 defines.GEOMETRY_THICKNESS_FROM_GREEN_CHANNEL = this._useGeometryThicknessFromGreenChannel;
 
-                if (this.geometryNormalTexture) {
+                if (defines.GEOMETRY_NORMAL) {
                     if (this._useParallax && this.baseColorTexture && MaterialFlags.DiffuseTextureEnabled) {
                         defines.PARALLAX = true;
                         defines.PARALLAX_RHS = scene.useRightHandedSystem;

@@ -162,6 +162,25 @@
         }
     #endif
 
+    #ifndef LODBASEDMICROSFURACE
+        // Without texture LOD (WebGL 1 without EXT_shader_texture_lod), blend the reflection texture with the lower and higher
+        // resolution textures kept for it, as PBRMaterial does
+        #ifdef REFLECTIONMAP_3D
+            vec4 sampleReflectionLevels(const vec3 reflectionCoords, float reflectionLOD)
+        #else
+            vec4 sampleReflectionLevels(const vec2 reflectionCoords, float reflectionLOD)
+        #endif
+        {
+            float lodReflectionNormalizedDoubled = saturate(reflectionLOD / log2(vReflectionMicrosurfaceInfos.x)) * 2.0;
+            vec4 environmentMid = sampleReflection(reflectionSampler, reflectionCoords);
+            if (lodReflectionNormalizedDoubled < 1.0) {
+                return mix(sampleReflection(reflectionSamplerHigh, reflectionCoords), environmentMid, lodReflectionNormalizedDoubled);
+            }
+            return mix(environmentMid, sampleReflection(reflectionSamplerLow, reflectionCoords), lodReflectionNormalizedDoubled - 1.0);
+        }
+        #define sampleReflectionLod(s, c, l) sampleReflectionLevels(c, l)
+    #endif
+
     #define pbr_inline
     #define inline
     vec3 sampleRadiance(
@@ -191,8 +210,10 @@
             float reflectionLOD = getLodFromAlphaG(vReflectionMicrosurfaceInfos.x, alphaG);
         #endif
 
-        // Apply environment convolution scale/offset filter tuning parameters to the mipmap LOD selection
-        reflectionLOD = reflectionLOD * vReflectionMicrosurfaceInfos.y + vReflectionMicrosurfaceInfos.z;
+        #ifdef LODBASEDMICROSFURACE
+            // Apply environment convolution scale/offset filter tuning parameters to the mipmap LOD selection
+            reflectionLOD = reflectionLOD * vReflectionMicrosurfaceInfos.y + vReflectionMicrosurfaceInfos.z;
+        #endif
 
         #ifdef REALTIME_FILTERING
             environmentRadiance = vec4(radiance(alphaG, reflectionSampler, reflectionCoords, vReflectionFilteringInfo), 1.0);
@@ -253,8 +274,10 @@
             float reflectionLOD = getLodFromAlphaG(vReflectionMicrosurfaceInfos.x, alphaG);
         #endif
 
-        // Apply environment convolution scale/offset filter tuning parameters to the mipmap LOD selection
-        reflectionLOD = reflectionLOD * vReflectionMicrosurfaceInfos.y + vReflectionMicrosurfaceInfos.z;
+        #ifdef LODBASEDMICROSFURACE
+            // Apply environment convolution scale/offset filter tuning parameters to the mipmap LOD selection
+            reflectionLOD = reflectionLOD * vReflectionMicrosurfaceInfos.y + vReflectionMicrosurfaceInfos.z;
+        #endif
 
         #ifdef REALTIME_FILTERING
             vec3 view = computeCubicCoordsFromDirection(viewDirectionW, reflectionMatrix);
@@ -275,7 +298,7 @@
             vec4 radianceSample = vec4(0.0);
             float sample_weight = 0.0;
             float total_weight = 0.0;
-            float step = 1.0 / float(max(samples-1, 1));
+            float step = 1.0 / max(float(samples - 1), 1.0);
             for (int i = 0; i < samples; ++i) {
                 // Calculate interpolation parameter
                 float t = mix(-1.0, 1.0, float(i) * step);

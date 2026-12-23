@@ -187,7 +187,8 @@ void main(void) {
             // Bend the normal towards the viewer based on the diffuse roughness
             vec3 viewDirectionW = normalize(vEyePosition.xyz - vPositionW);
 
-            #if !defined(NATIVE) && !defined(WEBGPU)
+            // Not on WebGPU or Native, and isnan needs GLSL ES 3.00
+            #ifdef WEBGL2
                 // Next two lines fixes a flickering that occurs on some specific circumstances on MacOS/iOS
                 // See https://forum.babylonjs.com/t/needdepthprepass-creates-flickering-in-8-6-2/58421/12
                 // Note that the variable passed to isnan doesn't matter...

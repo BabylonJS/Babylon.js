@@ -723,6 +723,8 @@ describe("OpenPBRMaterial", () => {
         });
 
         it("resolves the current G-buffer after cloning a prepared material", () => {
+            // The convolution of the scattering textures reads them with texelFetch, which WebGL 1 does not have.
+            engine._webGLVersion = 2;
             const material = new OpenPBRMaterial("mat", scene);
             material.subsurfaceWeight = 0.5;
             const mesh = new Mesh("mesh", scene);
@@ -757,6 +759,8 @@ describe("OpenPBRMaterial", () => {
         });
 
         it("follows the irradiance input's source for G-buffer direct lighting when only depth is assigned", () => {
+            // The convolution of the scattering textures reads them with texelFetch, which WebGL 1 does not have.
+            engine._webGLVersion = 2;
             const material = new OpenPBRMaterial("mat", scene);
             material.subsurfaceWeight = 0.5;
             const mesh = new Mesh("mesh", scene);
@@ -787,6 +791,8 @@ describe("OpenPBRMaterial", () => {
         });
 
         it("rebuilds a compiled effect when the G-buffer scattering inputs appear or disappear", async () => {
+            // The convolution of the scattering textures reads them with texelFetch, which WebGL 1 does not have.
+            engine._webGLVersion = 2;
             new FreeCamera("camera", new Vector3(0, 0, -5), scene);
             const material = new OpenPBRMaterial("mat", scene);
             material.subsurfaceWeight = 0.5;
@@ -855,6 +861,8 @@ describe("OpenPBRMaterial", () => {
         });
 
         it("rebuilds a compiled effect when the resolved irradiance gains or loses the direct light", async () => {
+            // The convolution of the scattering textures reads them with texelFetch, which WebGL 1 does not have.
+            engine._webGLVersion = 2;
             new FreeCamera("camera", new Vector3(0, 0, -5), scene);
             const material = new OpenPBRMaterial("mat", scene);
             material.subsurfaceWeight = 0.5;
@@ -1033,6 +1041,11 @@ describe("OpenPBRMaterial", () => {
         describe("textures", () => {
             const textureDefines = ["EMISSION_COAT_WEIGHT", "EMISSION_COAT_COLOR", "EMISSION_COAT_NORMAL"] as const;
 
+            beforeEach(() => {
+                // The normal texture needs standard derivatives, which NullEngine does not report.
+                engine.getCaps().standardDerivatives = true;
+            });
+
             function emissionCoatTexturesOf(material: OpenPBRMaterial): Array<BaseTexture | null> {
                 const fields = material as any;
                 return [fields._emissionCoatWeightTexture.value, fields._emissionCoatColorTexture.value, fields._emissionCoatNormalTexture.value];
@@ -1069,6 +1082,17 @@ describe("OpenPBRMaterial", () => {
             function setTextures(material: OpenPBRMaterial, textures: Array<BaseTexture | null>): void {
                 material._setEmissionCoat(0.5, new Color3(0.9, 0.8, 0.7), 1.6, textures[0], textures[1], textures[2]);
             }
+
+            it("leave the normal texture out without standard derivatives, as PBRMaterial does its bump textures", () => {
+                const material = createMaterialWithEmissionCoat();
+                const mesh = CreateBox("box", {}, scene);
+                setTextures(material, createTextures());
+                expect(texturesDefinedFor(material, mesh)).toEqual([true, true, true]);
+
+                engine.getCaps().standardDerivatives = false;
+                material.markAsDirty(Material.TextureDirtyFlag);
+                expect(texturesDefinedFor(material, mesh)).toEqual([true, true, false]);
+            });
 
             it("are sampled while set, and again after being cleared and set, and add no sampler otherwise", () => {
                 const material = createMaterialWithEmissionCoat();

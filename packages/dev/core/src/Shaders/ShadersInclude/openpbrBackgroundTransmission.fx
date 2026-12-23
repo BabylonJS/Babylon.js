@@ -3,9 +3,14 @@ vec4 slab_translucent_background = vec4(0., 0., 0., 1.);
 
 #ifdef REFRACTED_BACKGROUND
 {
-    // Select a mipmap LOD appropriate for the roughness.
-    // vBackgroundRefractionInfos.x = log2(LOD0 resolution) = number of mip levels.
-    float refractionLOD = min(transmission_roughness, 0.8) * vBackgroundRefractionInfos.x;
+    #ifdef LODBASEDMICROSFURACE
+        // Select a mipmap LOD appropriate for the roughness.
+        // vBackgroundRefractionInfos.x = log2(LOD0 resolution) = number of mip levels.
+        float refractionLOD = min(transmission_roughness, 0.8) * vBackgroundRefractionInfos.x;
+    #else
+        // Without texture LOD, the background is sampled at its base level, so it is neither blurred nor offset.
+        float refractionLOD = 0.0;
+    #endif
 
     // Size of one texel at the selected LOD, expressed in UV [0,1] space.
     // At LOD k of an N-level mip chain, one texel = 2^k / 2^N = 2^(k-N).

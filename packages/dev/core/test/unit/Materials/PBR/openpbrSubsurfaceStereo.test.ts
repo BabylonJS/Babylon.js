@@ -38,6 +38,8 @@ describe("OpenPBRMaterial subsurface scattering with stereo rigs", () => {
         // multi render targets, which NullEngine does not create
         engine.getCaps().maxDrawBuffers = 8;
         engine.getCaps().drawBuffersExtension = true;
+        // the convolution reads the geometry buffer with texelFetch, which WebGL 1 does not have
+        engine._webGLVersion = 2;
         vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
         vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
             const target = new RenderTargetWrapper(true, false, size, engine);

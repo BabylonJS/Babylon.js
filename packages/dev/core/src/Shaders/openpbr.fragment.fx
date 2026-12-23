@@ -2,7 +2,7 @@
 
 #define CUSTOM_FRAGMENT_EXTENSION
 
-#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL) || defined(EMISSION_COAT_NORMAL) || !defined(NORMAL) || defined(FORCENORMALFORWARD) || defined(SPECULARAA)
+#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL) || defined(EMISSION_COAT_NORMAL) || defined(ANISOTROPIC) || defined(FUZZ) || defined(DETAIL) || !defined(NORMAL) || defined(FORCENORMALFORWARD) || defined(SPECULARAA)
 #extension GL_OES_standard_derivatives : enable
 #endif
 
@@ -255,10 +255,10 @@ void main(void) {
                     #endif
                     surface_translucency_weight = transmission_weight;
                 #else
-                    float subsurface_fraction_of_dielectric = (1.0f - transmission_weight) * subsurface_weight;
+                    float subsurface_fraction_of_dielectric = (1.0 - transmission_weight) * subsurface_weight;
                     float subsurface_and_transmission_fraction_of_dielectric = subsurface_fraction_of_dielectric + transmission_weight;
                     float reciprocal_of_subsurface_and_transmission_fraction_of_dielectric =
-                        1.0f / maxEps(subsurface_and_transmission_fraction_of_dielectric);
+                        1.0 / maxEps(subsurface_and_transmission_fraction_of_dielectric);
                     float trans_weight = transmission_weight * reciprocal_of_subsurface_and_transmission_fraction_of_dielectric;
                     float subsurf_weight = subsurface_fraction_of_dielectric * reciprocal_of_subsurface_and_transmission_fraction_of_dielectric;
                     volumeParams.scatter_coeff = transmissionVolumeParams.scatter_coeff * trans_weight + subsurfaceVolumeParams.scatter_coeff * subsurf_weight;
@@ -353,7 +353,7 @@ void main(void) {
         #endif
         #if defined(SUBSURFACE_SLAB) && defined(GEOMETRY_THIN_WALLED)
             // When subsurface is also present, we need to blend some values between transmission and subsurface slabs.
-            float unweighted_translucency = max(mix(subsurface_weight, 1.0f, transmission_weight), 0.0001);
+            float unweighted_translucency = max(mix(subsurface_weight, 1.0, transmission_weight), 0.0001);
             transmission_tint = mix(vec3(1.0), transmission_tint, transmission_weight / unweighted_translucency);
             // Roughness for transmission is just surface roughness while, for subsurface, transmission is fully diffuse.
             transmission_roughness = mix(1.0, transmission_roughness, transmission_weight / unweighted_translucency);
