@@ -84,15 +84,18 @@ type BevelTopology = {
     vertexFaces: Map<number, number[]>;
 };
 
-type BevelAttributeName =
-    "tangents" | "uvs" | "uvs2" | "uvs3" | "uvs4" | "uvs5" | "uvs6" | "colors" | "matricesIndices" | "matricesWeights" | "matricesIndicesExtra" | "matricesWeightsExtra";
+type BevelAttributeName = "tangents" | "uvs" | "uvs2" | "uvs3" | "uvs4" | "uvs5" | "uvs6" | "colors";
 
 type BevelAttributeDescriptor = {
-    name: BevelAttributeName;
+    name: BevelAttributeName | "skinning";
     source: ArrayLike<number>;
     stride: number;
     offset: number;
     output: number[];
+    /** Joint of each component, for the skinning descriptor */
+    joints?: number[];
+    /** Whether the skinning descriptor uses the extra influences */
+    hasExtraInfluences?: boolean;
 };
 
 function _Quantize(value: number) {
@@ -164,12 +167,93 @@ function _BuildAttributeDescriptors(vertexData: VertexData, vertexCount: number)
     if (vertexData.colors) {
         addDescriptor("colors", vertexData.colors.length === vertexData.positions!.length ? 3 : 4);
     }
-    addDescriptor("matricesIndices", 4);
-    addDescriptor("matricesWeights", 4);
-    addDescriptor("matricesIndicesExtra", 4);
-    addDescriptor("matricesWeightsExtra", 4);
+
+    const skinning = _BuildSkinningDescriptor(vertexData, vertexCount, _GetAttributeLength(descriptors));
+    if (skinning) {
+        descriptors.push(skinning);
+    }
 
     return descriptors;
+}
+
+/**
+ * Joint indices can't be interpolated, so the influences are laid out as one weight per joint.
+ * Blending these weights then blends each joint with itself.
+ * @param vertexData defines the source vertex data
+ * @param vertexCount defines the number of vertices
+ * @param offset defines the offset of the weights in the vertex attributes
+ * @returns the descriptor, or null when the vertex data is not skinned
+ */
+function _BuildSkinningDescriptor(vertexData: VertexData, vertexCount: number, offset: number): BevelAttributeDescriptor | null {
+    const { matricesIndices, matricesWeights, matricesIndicesExtra, matricesWeightsExtra } = vertexData;
+    const length = vertexCount * 4;
+
+    if (!matricesIndices || !matricesWeights || matricesIndices.length < length || matricesWeights.length < length) {
+        return null;
+    }
+
+    const channels = [{ indices: matricesIndices, weights: matricesWeights }];
+    const hasExtraInfluences = !!matricesIndicesExtra && !!matricesWeightsExtra && matricesIndicesExtra.length >= length && matricesWeightsExtra.length >= length;
+    if (hasExtraInfluences) {
+        channels.push({ indices: matricesIndicesExtra, weights: matricesWeightsExtra });
+    }
+
+    const joints: number[] = [];
+    const jointSlots = new Map<number, number>();
+    for (const { indices, weights } of channels) {
+        for (let index = 0; index < length; index++) {
+            if (weights[index] && !jointSlots.has(indices[index])) {
+                jointSlots.set(indices[index], joints.length);
+                joints.push(indices[index]);
+            }
+        }
+    }
+
+    const source = new Float32Array(vertexCount * joints.length);
+    for (const { indices, weights } of channels) {
+        for (let index = 0; index < length; index++) {
+            if (weights[index]) {
+                source[Math.floor(index / 4) * joints.length + jointSlots.get(indices[index])!] += weights[index];
+            }
+        }
+    }
+
+    return { name: "skinning", source, stride: joints.length, offset, output: [], joints, hasExtraInfluences };
+}
+
+function _AssignSkinningOutputs(result: VertexData, descriptor: BevelAttributeDescriptor, vertexCount: number) {
+    const joints = descriptor.joints!;
+    const influenceCount = descriptor.hasExtraInfluences ? 8 : 4;
+    const matricesIndices: number[] = [];
+    const matricesWeights: number[] = [];
+    const matricesIndicesExtra: number[] = [];
+    const matricesWeightsExtra: number[] = [];
+
+    for (let vertex = 0; vertex < vertexCount; vertex++) {
+        const weights = descriptor.output.slice(vertex * descriptor.stride, (vertex + 1) * descriptor.stride);
+        const influences = weights
+            .map((weight, slot) => ({ joint: joints[slot], weight }))
+            .filter((influence) => influence.weight > 0)
+            .sort((left, right) => right.weight - left.weight);
+        const kept = influences.slice(0, influenceCount);
+        const sum = influences.reduce((total, influence) => total + influence.weight, 0);
+        const keptSum = kept.reduce((total, influence) => total + influence.weight, 0);
+        // Keep the total weight when a blended vertex has more joints than it can store
+        const scale = kept.length < influences.length ? sum / keptSum : 1;
+
+        for (let index = 0; index < influenceCount; index++) {
+            const influence = kept[index];
+            (index < 4 ? matricesIndices : matricesIndicesExtra).push(influence ? influence.joint : 0);
+            (index < 4 ? matricesWeights : matricesWeightsExtra).push(influence ? influence.weight * scale : 0);
+        }
+    }
+
+    result.matricesIndices = matricesIndices;
+    result.matricesWeights = matricesWeights;
+    if (descriptor.hasExtraInfluences) {
+        result.matricesIndicesExtra = matricesIndicesExtra;
+        result.matricesWeightsExtra = matricesWeightsExtra;
+    }
 }
 
 function _GetAttributeLength(descriptors: BevelAttributeDescriptor[]) {
@@ -266,17 +350,8 @@ function _AssignAttributeOutputs(result: VertexData, descriptors: BevelAttribute
             case "colors":
                 result.colors = descriptor.output;
                 break;
-            case "matricesIndices":
-                result.matricesIndices = descriptor.output;
-                break;
-            case "matricesWeights":
-                result.matricesWeights = descriptor.output;
-                break;
-            case "matricesIndicesExtra":
-                result.matricesIndicesExtra = descriptor.output;
-                break;
-            case "matricesWeightsExtra":
-                result.matricesWeightsExtra = descriptor.output;
+            case "skinning":
+                _AssignSkinningOutputs(result, descriptor, vertexAttributes.length);
                 break;
         }
     }

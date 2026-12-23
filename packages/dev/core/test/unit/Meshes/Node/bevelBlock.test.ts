@@ -557,6 +557,95 @@ describe("BevelBlock", () => {
         expect(result.materialInfos?.reduce((sum, materialInfo) => sum + materialInfo.indexCount, 0)).toBe(result.indices!.length);
     });
 
+    // The left side of the box follows one set of joints and the right side another one
+    function buildSkinnedBox() {
+        const source = buildBox();
+        source.matricesIndices = [];
+        source.matricesWeights = [];
+        source.matricesIndicesExtra = [];
+        source.matricesWeightsExtra = [];
+
+        for (let index = 0; index < source.positions!.length; index += 3) {
+            const joint = source.positions![index] < 0 ? 4 : 6;
+            source.matricesIndices.push(joint, 20, 0, 0);
+            source.matricesWeights.push(0.5, 0.25, 0, 0);
+            source.matricesIndicesExtra.push(joint + 10, 0, 0, 0);
+            source.matricesWeightsExtra.push(0.25, 0, 0, 0);
+        }
+
+        return source;
+    }
+
+    it("only weights new vertices to the joints of the source vertices", () => {
+        const result = buildBeveledVertexData(buildSkinnedBox(), 0.12, 3, 30);
+        const vertexCount = getVertexCount(result);
+        let blendedVertexCount = 0;
+        let duplicatedJointCount = 0;
+
+        expectValidTriangleGeometry(result);
+        for (const data of [result.matricesIndices, result.matricesWeights, result.matricesIndicesExtra, result.matricesWeightsExtra]) {
+            expect(data!.length).toBe(vertexCount * 4);
+        }
+
+        for (let vertex = 0; vertex < vertexCount; vertex++) {
+            const weights = new Map<number, number>();
+            for (let index = vertex * 4; index < vertex * 4 + 4; index++) {
+                for (const [joint, weight] of [
+                    [result.matricesIndices![index], result.matricesWeights![index]],
+                    [result.matricesIndicesExtra![index], result.matricesWeightsExtra![index]],
+                ]) {
+                    if (weight > 0) {
+                        duplicatedJointCount += weights.has(joint) ? 1 : 0;
+                        weights.set(joint, weight);
+                    }
+                }
+            }
+
+            const left = weights.get(4) ?? 0;
+            const right = weights.get(6) ?? 0;
+            blendedVertexCount += left && right ? 1 : 0;
+
+            expect(Array.from(weights.keys()).filter((joint) => ![4, 6, 14, 16, 20].includes(joint))).toEqual([]);
+            expect(left + right).toBeCloseTo(0.5, 4);
+            expect(weights.get(20)).toBeCloseTo(0.25, 4);
+            expect(weights.get(14) ?? 0).toBeCloseTo(left / 2, 4);
+            expect(weights.get(16) ?? 0).toBeCloseTo(right / 2, 4);
+        }
+
+        expect(blendedVertexCount).toBeGreaterThan(0);
+        expect(duplicatedJointCount).toBe(0);
+    });
+
+    it("keeps the total weight when a blended vertex has too many joints", () => {
+        const source = buildBox();
+        source.matricesIndices = [];
+        source.matricesWeights = [];
+        for (let index = 0; index < source.positions!.length; index += 3) {
+            const joint = source.positions![index] < 0 ? 0 : 4;
+            source.matricesIndices.push(joint, joint + 1, joint + 2, joint + 3);
+            source.matricesWeights.push(0.4, 0.3, 0.2, 0.1);
+        }
+
+        const result = buildBeveledVertexData(source, 0.12, 3, 30);
+
+        expect(result.matricesIndicesExtra).toBeFalsy();
+        expect(result.matricesWeights!.length).toBe(getVertexCount(result) * 4);
+        for (let index = 0; index < result.matricesWeights!.length; index += 4) {
+            const total = result.matricesWeights![index] + result.matricesWeights![index + 1] + result.matricesWeights![index + 2] + result.matricesWeights![index + 3];
+            expect(total).toBeCloseTo(1, 4);
+        }
+    });
+
+    it("keeps the bone influences unchanged when nothing is beveled", () => {
+        const source = buildSkinnedBox();
+        const result = buildBeveledVertexData(source, 0, 3, 30);
+
+        expect(result.matricesIndices).toEqual(source.matricesIndices);
+        expect(result.matricesWeights).toEqual(source.matricesWeights);
+        expect(result.matricesIndicesExtra).toEqual(source.matricesIndicesExtra);
+        expect(result.matricesWeightsExtra).toEqual(source.matricesWeightsExtra);
+    });
+
     it("supports default cylinder editor wiring", () => {
         let result: VertexData | undefined;
 
