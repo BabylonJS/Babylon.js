@@ -24,6 +24,10 @@ const loadAsync = async (page: Page, engineName: string) => {
  * Checks that an anisotropic highlight has the Fresnel of the isotropic one: at the same pixel the light, view and half
  * vectors are the same, so only the distribution and visibility terms may differ, and those scale every channel and every
  * specular weight by one factor. A highlight that ignores the specular weight, the base color or the edge tint breaks that.
+ * A multiple-scattering compensation 1 + F (1 / Ess - 1) keeps it only if both highlights share it, as in PBRMaterial, which
+ * scales all its specular by the one factor for the material roughness. OpenPBRMaterial compensates each lobe with the Ess of
+ * its own roughness, which makes the factor between them depend on each channel's Fresnel, so a finite anisotropy must be
+ * compared without its BRDF lookup table, which turns the compensation off.
  * @param anisotropic the anisotropic highlight at each specular weight
  * @param isotropic the isotropic highlight at each specular weight
  * @param message describes the setup
@@ -67,7 +71,7 @@ const EdgeTint = [0.2, 0.5, 0.9];
  * Renders a gold metal plane lit only by a light at the mirror angle of the camera, with and without anisotropy, and checks
  * that the anisotropic direct specular uses the same Fresnel as the isotropic one: the conductor Fresnel model with its edge
  * tint, the specular weight and the base color. For OpenPBRMaterial, a near-zero anisotropy must also give the isotropic
- * lobe's magnitude, with and without a thin film.
+ * lobe's magnitude, with and without a thin film, including its multiple-scattering compensation.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "webgpu") {
@@ -263,7 +267,7 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
                     target.activeCamera = camera;
                     target.renderList = [plane];
 
-                    const render = async (roughness: number, anisotropy: number, thinFilm: boolean, specularWeight: number, pixelOffset: number[]) => {
+                    const render = async (roughness: number, anisotropy: number, thinFilm: boolean, lookupTable: boolean, specularWeight: number, pixelOffset: number[]) => {
                         const material = new BABYLON.OpenPBRMaterial("material", scene);
                         material.allowShaderHotSwapping = false;
                         material.baseColor = new BABYLON.Color3(1, 0.766, 0.336);
@@ -273,6 +277,10 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
                         material.specularRoughness = roughness;
                         material.specularWeight = specularWeight;
                         material.specularRoughnessAnisotropy = anisotropy;
+                        if (!lookupTable) {
+                            // Without its BRDF lookup table, the material doesn't compensate the lobes for multiple scattering.
+                            material.environmentBRDFTexture = null;
+                        }
                         if (thinFilm) {
                             // The metal lobe's Fresnel then includes the thin film, and the IRIDESCENCE define is set too.
                             material.thinFilmWeight = 1;
@@ -302,17 +310,19 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
                         light.intensity = directionalIntensity;
                         // At normal incidence, read off the center of the highlight, where neither lobe saturates.
                         const pixelOffset = view === "normal" ? [3, 2] : [0, 0];
-                        // Anisotropy must be above 0 to take the anisotropic shader path.
-                        for (const [name, anisotropy, thinFilm] of [
-                            ["isotropic", 0, false],
-                            ["anisotropy 0.001", 0.001, false],
-                            ["anisotropy 0.5", 0.5, false],
-                            ["thin film, isotropic", 0, true],
-                            ["thin film, anisotropy 0.001", 0.001, true],
+                        // Anisotropy must be above 0 to take the anisotropic shader path. The near-zero anisotropy keeps the lookup
+                        // table, so the compensated lobe must be continuous; the finite one compares the bare lobes.
+                        for (const [name, anisotropy, thinFilm, lookupTable] of [
+                            ["isotropic", 0, false, true],
+                            ["anisotropy 0.001", 0.001, false, true],
+                            ["thin film, isotropic", 0, true, true],
+                            ["thin film, anisotropy 0.001", 0.001, true, true],
+                            ["isotropic, no lookup table", 0, false, false],
+                            ["anisotropy 0.5, no lookup table", 0.5, false, false],
                         ] as const) {
                             const sweep: { [specularWeight: string]: number[] } = {};
                             for (const specularWeight of specularWeights) {
-                                sweep[specularWeight] = await render(roughness, anisotropy, thinFilm, specularWeight, pixelOffset);
+                                sweep[specularWeight] = await render(roughness, anisotropy, thinFilm, lookupTable, specularWeight, pixelOffset);
                             }
                             results[`${view} view, ${name}`] = sweep;
                         }
@@ -322,11 +332,17 @@ export function evaluateAnisotropicSpecularFresnelTests(engineName: "webgl2" | "
                 { specularWeights: SpecularWeights, views: Views, edgeTint: EdgeTint }
             );
 
+            // The lookup table must compensate the lobe, or the checks with and without it compare the same thing. At roughness
+            // 0.5 seen head-on that adds about 4% to the red channel; the smoother grazing setup gains too little to tell.
+            const compensated = { isotropic: results["normal view, isotropic"], uncompensated: results["normal view, isotropic, no lookup table"] };
+            expect(compensated.isotropic["1"][0] - compensated.uncompensated["1"][0], JSON.stringify(compensated)).toBeGreaterThanOrEqual(3);
             for (const view of Object.keys(Views)) {
                 const isotropic = results[`${view} view, isotropic`];
-                // With almost no anisotropy, the anisotropic lobe has the isotropic lobe's roughness, so the highlights match.
+                const uncompensated = results[`${view} view, isotropic, no lookup table`];
+                // With almost no anisotropy, the anisotropic lobe has the isotropic lobe's roughness, so the compensated
+                // highlights match.
                 expectSameFresnel(results[`${view} view, anisotropy 0.001`], isotropic, `${view} view, anisotropy 0.001`, true);
-                expectSameFresnel(results[`${view} view, anisotropy 0.5`], isotropic, `${view} view, anisotropy 0.5`);
+                expectSameFresnel(results[`${view} view, anisotropy 0.5, no lookup table`], uncompensated, `${view} view, anisotropy 0.5, no lookup table`);
                 // With a thin film, both lobes must use the thin film Fresnel the metal lobe computes, unchanged.
                 expectSameFresnel(
                     results[`${view} view, thin film, anisotropy 0.001`],
