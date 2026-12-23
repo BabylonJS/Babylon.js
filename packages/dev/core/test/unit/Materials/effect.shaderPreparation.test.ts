@@ -902,6 +902,42 @@ describe("Effect shader preparation", () => {
         }
     });
 
+    it("keeps the recorded count of an indexed include when a retry without the recorded includes expands another one before it", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        includes["fallbackShiftedWeights"] = "#include<fallbackShiftedFirst>[0..firstCount]";
+        includes["fallbackShiftedFirst"] = "uniform float first{X};";
+        includes["fallbackShiftedSecond"] = "uniform float second{X};";
+        const indexParameters = { firstCount: 1, secondCount: 2 };
+        const effect = new Effect(
+            { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: "#include<fallbackShiftedWeights>\nvoid main() { gl_FragColor = vec4(1.0); }" },
+            { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL", fallbacks, indexParameters } as unknown as IEffectCreationOptions,
+            engine
+        );
+
+        try {
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+            // Clearing the code cache drops the recorded includes, the registered one now expands another indexed include before the
+            // first one, and the caller's count of the first one changes.
+            effect.clearCodeCache();
+            includes["fallbackShiftedWeights"] = "#include<fallbackShiftedSecond>[0..secondCount]\n#include<fallbackShiftedFirst>[0..firstCount]";
+            indexParameters.firstCount = 3;
+            vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+                throw new Error("Optional shader feature is unsupported");
+            });
+
+            effect._prepareEffect();
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            // The first include keeps the count it was expanded with, and the new one reads the caller's.
+            expect(declaredWeights(effect.fragmentSourceCode)).toEqual(["uniform float first0", "uniform float second0", "uniform float second1"]);
+        } finally {
+            delete includes["fallbackShiftedWeights"];
+            delete includes["fallbackShiftedFirst"];
+            delete includes["fallbackShiftedSecond"];
+        }
+    });
+
     it("settles through the fallbacks when an include a retry needs is neither recorded nor registered", async () => {
         vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
         const includes = ShaderStore.GetIncludesShadersStore();

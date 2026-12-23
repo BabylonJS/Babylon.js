@@ -597,11 +597,13 @@ function ExpandIncludes(
 
                     if (isNaN(maxIndex)) {
                         const parameter = indexSplits[1];
-                        // A stage prepared again from the includes it recorded expands them in the order it first did, so the expansion
-                        // recorded at the same position is this one, if it is of the same include and parameter. Its count takes
-                        // precedence; any other is read from the index parameters themselves.
-                        const recorded = options.recordedIndexParameters?.[stage].shift();
-                        maxIndex = recorded && recorded.include === includeFile && recorded.parameter === parameter ? recorded.count : options.indexParameters[parameter];
+                        // The first recorded expansion of this include and parameter that is left is this one: a stage prepared again
+                        // from the includes it recorded expands them in the order it first did, and one prepared from other includes
+                        // still matches the expansions of each include and parameter in order. Its count takes precedence; any other is
+                        // read from the index parameters themselves.
+                        const recorded = options.recordedIndexParameters?.[stage];
+                        const recordedIndex = recorded?.findIndex((expansion) => expansion.include === includeFile && expansion.parameter === parameter) ?? -1;
+                        maxIndex = recorded && recordedIndex !== -1 ? recorded.splice(recordedIndex, 1)[0].count : options.indexParameters[parameter];
                         options.indexParametersUsed?.[stage].push({ include: includeFile, parameter, count: maxIndex });
                     }
 

@@ -75,7 +75,7 @@ export interface _IProcessingOptions {
     indexParametersUsed?: _IStageIndexParameters;
     /** If set, the includes each stage expands, ahead of `includesShadersStore`. */
     recordedIncludes?: _IStageIncludes;
-    /** If set, the expansions each stage takes its counts from, in order, ahead of `indexParameters`. Consumed as they are used. */
+    /** If set, the expansions each stage takes its counts from, ahead of `indexParameters`: each expansion of an include and parameter takes the first one left for them, which it consumes. */
     recordedIndexParameters?: _IStageIndexParameters;
     /** If set, an include missing from the includes store throws instead of being loaded. */
     failOnMissingInclude?: boolean;
