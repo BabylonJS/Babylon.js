@@ -336,15 +336,21 @@ export function evaluateOpenPBRShaderVariantsTests(engineName: "webgl2" | "webgp
             }
 
             // A smooth metal seen at a grazing angle (N.V = 0.1 at the center), whose F82 edge tint (the specular color) is black
-            // or colored: without the table, its Fresnel must stay close to the table's, rather than going to the tint.
+            // or colored, bare or under a thin film: without the table, its Fresnel must stay close to the table's, rather than
+            // going to the tint, or losing the tint's dip under the film.
             const grazingCases: IRenderCase[] = [];
+            const grazingNames: string[] = [];
             for (const [tint, specularColor] of [
                 ["black", [0, 0, 0]],
                 ["colored", [1, 0.5, 0.2]],
             ] as const) {
-                const metal = { baseMetalness: 1, baseColor: [0.9, 0.6, 0.3], specularColor: [...specularColor], specularRoughness: 0.2 };
-                grazingCases.push({ name: `${tint} tint`, properties: metal });
-                grazingCases.push({ name: `${tint} tint without the table`, properties: { ...metal, ...withoutTable } });
+                for (const thinFilmWeight of [0, 1]) {
+                    const name = `${tint} tint${thinFilmWeight ? " under a thin film" : ""}`;
+                    const metal = { baseMetalness: 1, baseColor: [0.9, 0.6, 0.3], specularColor: [...specularColor], specularRoughness: 0.2, thinFilmWeight };
+                    grazingNames.push(name);
+                    grazingCases.push({ name, properties: metal });
+                    grazingCases.push({ name: `${name} without the table`, properties: { ...metal, ...withoutTable } });
+                }
             }
             const grazing = await renderCasesAsync(page, grazingCases, { light: false, normalDotView: 0.1 });
             const grazingDetails = JSON.stringify({
@@ -355,17 +361,16 @@ export function evaluateOpenPBRShaderVariantsTests(engineName: "webgl2" | "webgp
                 errors.filter((error) => !unitErrors.includes(error)),
                 grazingDetails
             ).toEqual([]);
-            for (const tint of ["black", "colored"]) {
-                const withTable = grazing.find((result) => result.name === `${tint} tint`)!;
-                const withoutTableResult = grazing.find((result) => result.name === `${tint} tint without the table`)!;
+            for (const tint of grazingNames) {
+                const withTable = grazing.find((result) => result.name === tint)!;
+                const withoutTableResult = grazing.find((result) => result.name === `${tint} without the table`)!;
                 expect(withTable.effectDefines.includes("#define ENVIRONMENTBRDF\n"), grazingDetails).toBe(true);
                 expect(withoutTableResult.effectDefines.includes("#define ENVIRONMENTBRDF\n"), grazingDetails).toBe(false);
-                expect(withTable.pixels[0][0], `${tint} tint is lit: ${grazingDetails}`).toBeGreaterThan(20);
+                expect(Math.max(...withTable.pixels[0].slice(0, 3)), `${tint} is lit: ${grazingDetails}`).toBeGreaterThan(20);
                 for (let channel = 0; channel < 3; channel++) {
-                    expect(
-                        Math.abs(withoutTableResult.pixels[0][channel] - withTable.pixels[0][channel]),
-                        `${tint} tint, channel ${channel}: ${grazingDetails}`
-                    ).toBeLessThanOrEqual(10);
+                    expect(Math.abs(withoutTableResult.pixels[0][channel] - withTable.pixels[0][channel]), `${tint}, channel ${channel}: ${grazingDetails}`).toBeLessThanOrEqual(
+                        10
+                    );
                 }
             }
         } finally {
