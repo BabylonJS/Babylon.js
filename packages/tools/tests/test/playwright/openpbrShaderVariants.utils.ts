@@ -366,6 +366,9 @@ export function evaluateOpenPBRShaderVariantsTests(engineName: "webgl2" | "webgp
                 const withoutTableResult = grazing.find((result) => result.name === `${tint} without the table`)!;
                 expect(withTable.effectDefines.includes("#define ENVIRONMENTBRDF\n"), grazingDetails).toBe(true);
                 expect(withoutTableResult.effectDefines.includes("#define ENVIRONMENTBRDF\n"), grazingDetails).toBe(false);
+                // Both draw the plane over the blue clear color, which the check below would accept, and the table's is lit.
+                expect(IsDrawn(withTable.pixels[0]), `${tint} draws the plane: ${grazingDetails}`).toBe(true);
+                expect(IsDrawn(withoutTableResult.pixels[0]), `${tint} without the table draws the plane: ${grazingDetails}`).toBe(true);
                 expect(Math.max(...withTable.pixels[0].slice(0, 3)), `${tint} is lit: ${grazingDetails}`).toBeGreaterThan(20);
                 for (let channel = 0; channel < 3; channel++) {
                     expect(Math.abs(withoutTableResult.pixels[0][channel] - withTable.pixels[0][channel]), `${tint}, channel ${channel}: ${grazingDetails}`).toBeLessThanOrEqual(
