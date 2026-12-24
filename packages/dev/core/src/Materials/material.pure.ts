@@ -2112,6 +2112,27 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         }
     };
 
+    /**
+     * @returns true if marking the image processing defines dirty only runs Material's own code, so that a batch can defer the marking
+     * without deferring it across code of a subclass (see ImageProcessingConfiguration._updateParameters)
+     * @internal
+     */
+    public _canDeferImageProcessingDirty(): boolean {
+        return (
+            this._markAllSubMeshesAsImageProcessingDirty === Material.prototype._markAllSubMeshesAsImageProcessingDirty &&
+            this._markAllSubMeshesAsDirty === Material.prototype._markAllSubMeshesAsDirty
+        );
+    }
+
+    /**
+     * @returns true if markAsDirty only runs Material's own code, so that a batch can defer the marking without deferring it across code of a
+     * subclass (see Scene.markAllMaterialsAsDirty)
+     * @internal
+     */
+    public _canDeferMarkAsDirty(): boolean {
+        return this.markAsDirty === Material.prototype.markAsDirty && this._markAllSubMeshesAsDirty === Material.prototype._markAllSubMeshesAsDirty;
+    }
+
     private static _CopyDirtyCallBacks(): (defines: MaterialDefines) => void {
         const callbacks = Material._DirtyCallbackArray.slice();
         return (defines: MaterialDefines) => {

@@ -4,7 +4,7 @@ import { SerializedFieldType } from "../Misc/decorators.serializationUtilities";
 import { type Nullable } from "../types";
 import { type ImageProcessingConfiguration } from "./imageProcessingConfiguration";
 import { type Observer } from "../Misc/observable";
-import { FlagMaterialDirtyObserver } from "./materialDirtyBatch.functions";
+import { FlagMaterialDirtyObserver, type IMaterialDirtyObserverOwner } from "./materialDirtyBatch.functions";
 import { type BaseTexture } from "../Materials/Textures/baseTexture";
 import { type ColorCurves } from "../Materials/colorCurves";
 
@@ -95,7 +95,7 @@ export function ImageProcessingMixin<Tbase extends ImageProcessingMixinConstruct
                     }
                 });
                 // the configuration batches the markings of consecutive material observers
-                FlagMaterialDirtyObserver(this._imageProcessingObserver);
+                FlagMaterialDirtyObserver(this._imageProcessingObserver, this as unknown as IMaterialDirtyObserverOwner);
             }
         }
 

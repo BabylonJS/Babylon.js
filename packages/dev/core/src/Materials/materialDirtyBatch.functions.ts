@@ -24,7 +24,16 @@ interface IDeferredSceneMarkings {
 
 let BatchDepth = 0;
 let DeferredScenes: Nullable<Map<Scene, IDeferredSceneMarkings>> = null;
-let MaterialDirtyObservers: Nullable<WeakSet<object>> = null;
+let MaterialDirtyObservers: Nullable<WeakMap<object, IMaterialDirtyObserverOwner>> = null;
+
+/**
+ * @internal
+ * The material that added an observer flagged with FlagMaterialDirtyObserver
+ */
+export interface IMaterialDirtyObserverOwner {
+    /** @returns true if the material marks its image processing defines dirty with Material's own code only, which a batch can defer */
+    _canDeferImageProcessingDirty(): boolean;
+}
 
 /**
  * @internal
@@ -81,19 +90,20 @@ export function DeferMaterialDirtyMarking(scene: Scene, marking: IDeferredMateri
 
 /**
  * @internal
- * Flags an observer of ImageProcessingConfiguration.onUpdateParameters whose callback only marks the submeshes of a material dirty: the
- * configuration marks consecutive flagged observers in one batch (see ImageProcessingConfiguration._updateParameters)
+ * Flags an observer of ImageProcessingConfiguration.onUpdateParameters whose callback only marks the image processing defines of a material
+ * dirty: the configuration marks consecutive flagged observers in one batch (see ImageProcessingConfiguration._updateParameters)
  * @param observer the observer
+ * @param material the material that added it
  */
-export function FlagMaterialDirtyObserver(observer: object): void {
-    (MaterialDirtyObservers ??= new WeakSet()).add(observer);
+export function FlagMaterialDirtyObserver(observer: object, material: IMaterialDirtyObserverOwner): void {
+    (MaterialDirtyObservers ??= new WeakMap()).set(observer, material);
 }
 
 /**
  * @internal
  * @param observer the observer
- * @returns true if the observer was flagged with FlagMaterialDirtyObserver
+ * @returns true if the observer was flagged with FlagMaterialDirtyObserver and its material runs no code of its own to mark itself dirty
  */
 export function IsMaterialDirtyObserver(observer: object): boolean {
-    return !!MaterialDirtyObservers?.has(observer);
+    return !!MaterialDirtyObservers?.get(observer)?._canDeferImageProcessingDirty();
 }

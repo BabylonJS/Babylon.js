@@ -6,6 +6,7 @@ import { HemisphericLight } from "core/Lights/hemisphericLight";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { Material } from "core/Materials/material";
 import { type MaterialDefines } from "core/Materials/materialDefines";
+import { BeginMaterialDirtyBatch, EndMaterialDirtyBatch } from "core/Materials/materialDirtyBatch.functions";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
@@ -16,7 +17,7 @@ import { CreateBoxVertexData } from "core/Meshes/Builders/boxBuilder";
 import { SubMesh } from "core/Meshes/subMesh";
 import { Scene } from "core/scene";
 import { type Nullable } from "core/types";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "core/Engines/AbstractEngine/abstractEngine.renderPass";
 import "core/Meshes/instancedMesh";
 import "core/Meshes/thinInstanceMesh";
@@ -390,21 +391,13 @@ describe("Material._markAllSubMeshesAsDirty", function () {
     const flagsOf = (bits: number) => flagValues.reduce((flags, value, i) => ((bits >> i) & 1 ? flags | value : flags), 0);
     const bitsOf = (defines: MaterialDefines) => flagNames.reduce((bits, name, i) => (defines[name] ? bits | (1 << i) : bits), 0);
 
-    /**
-     * The batch of material markings (Materials/materialDirtyBatch.functions), loaded where it exists: on a build without it, the markings are
-     * made one after the other, and the tests compare those with the walk
-     */
-    let batch: Nullable<{ BeginMaterialDirtyBatch: () => void; EndMaterialDirtyBatch: () => void }> = null;
-    beforeAll(async () => {
-        const path = "core/Materials/materialDirtyBatch.functions";
-        batch = await import(/* @vite-ignore */ path).catch(() => null);
-    });
+    /** Makes the markings in one batch, applied when it ends */
     const inBatch = (mark: () => void) => {
-        batch?.BeginMaterialDirtyBatch();
+        BeginMaterialDirtyBatch();
         try {
             mark();
         } finally {
-            batch?.EndMaterialDirtyBatch();
+            EndMaterialDirtyBatch();
         }
     };
 
@@ -872,7 +865,7 @@ describe("Material._markAllSubMeshesAsDirty", function () {
         const defines = liveDefines();
         defines.forEach((d) => d.markAsProcessed());
         const getMaterial = vi.spyOn(SubMesh.prototype, "getMaterial");
-        scene.markAllMaterialsAsDirty(Material.TextureDirtyFlag, (material) => material === a); // as a texture change does
+        inBatch(() => a.markAsDirty(Material.TextureDirtyFlag));
         expect(getMaterial.mock.contexts.map((subMesh) => (subMesh as SubMesh).getMesh().name)).toEqual(["withA"]);
         getMaterial.mockRestore();
         expect([...defines].filter(([, d]) => d._areTexturesDirty).map(([id]) => id)).toEqual(["withA.0"]);
@@ -946,7 +939,7 @@ describe("Material._markAllSubMeshesAsDirty", function () {
         const defines = liveDefines();
         defines.forEach((d) => d.markAsProcessed());
         reads = 0;
-        scene.markAllMaterialsAsDirty(Material.TextureDirtyFlag, (material) => material !== c);
+        inBatch(() => [a, b].forEach((material) => material.markAsDirty(Material.TextureDirtyFlag)));
         expect(reads).toBe(0);
         expect([...defines].filter(([, d]) => d._areTexturesDirty).map(([id]) => id)).toEqual(["withA.0", "withB.0"]);
     });
@@ -961,5 +954,118 @@ describe("Material._markAllSubMeshesAsDirty", function () {
         expect(slice).not.toHaveBeenCalled();
         slice.mockRestore();
         expect(liveDefines().get("mesh.0")!._areTexturesDirty).toBe(true);
+    });
+
+    describe("never defers a marking across code that is not Material's own", () => {
+        it("marks the materials of a nested notification before the observer that made it goes on", () => {
+            const a = new StandardMaterial("a", scene);
+            const mesh = box("mesh", a);
+            prepare(mesh);
+            const defines = liveDefines().get("mesh.0")!;
+            const configuration = scene.imageProcessingConfiguration;
+            let nested = false;
+            // registered before the material, with a mask that the nested notification leaves out
+            const observer = configuration.onUpdateParameters.add(
+                () => {
+                    defines.markAsProcessed();
+                    configuration.onUpdateParameters.notifyObservers(configuration, 2); // the material's observer has the default mask
+                    nested = defines._areImageProcessingDirty;
+                    scene.removeMesh(mesh);
+                },
+                1,
+                true
+            );
+            configuration.exposure = 2;
+            configuration.onUpdateParameters.remove(observer);
+            scene.addMesh(mesh);
+            expect(nested).toBe(true);
+            expect(defines._areImageProcessingDirty).toBe(true);
+        });
+
+        it("marks at once a material that overrides how it marks its image processing defines", () => {
+            let seen = false;
+            let onMarked = () => {};
+            class OverridingMaterial extends StandardMaterial {
+                protected override _markAllSubMeshesAsImageProcessingDirty() {
+                    super._markAllSubMeshesAsImageProcessingDirty();
+                    onMarked();
+                }
+            }
+            const a = new OverridingMaterial("a", scene);
+            const b = new StandardMaterial("b", scene);
+            const meshes = [box("withA", a), box("withB", b)];
+            meshes.forEach((mesh) => prepare(mesh));
+            const defines = liveDefines();
+            defines.forEach((d) => d.markAsProcessed());
+            onMarked = () => {
+                seen = defines.get("withA.0")!._areImageProcessingDirty;
+                scene.removeMesh(meshes[0]);
+            };
+            scene.imageProcessingConfiguration.exposure = 2;
+            scene.addMesh(meshes[0]);
+            expect(seen).toBe(true);
+            expect([...defines.values()].map((d) => d._areImageProcessingDirty)).toEqual([true, true]);
+        });
+
+        it("marks at once a material that overrides markAsDirty, in markAllMaterialsAsDirty", () => {
+            let seen: boolean[] = [];
+            let onMarked = () => {};
+            class OverridingMaterial extends StandardMaterial {
+                public override markAsDirty(flag: number) {
+                    super.markAsDirty(flag);
+                    onMarked();
+                }
+            }
+            const a = new StandardMaterial("a", scene);
+            const b = new OverridingMaterial("b", scene);
+            const meshes = [box("withA", a), box("withB", b)];
+            meshes.forEach((mesh) => prepare(mesh));
+            const defines = liveDefines();
+            defines.forEach((d) => d.markAsProcessed());
+            onMarked = () => {
+                // a, marked before b, is marked too
+                seen = [...defines.values()].map((d) => d._areTexturesDirty);
+                scene.removeMesh(meshes[1]);
+            };
+            scene.markAllMaterialsAsDirty(Material.TextureDirtyFlag);
+            scene.addMesh(meshes[1]);
+            expect(seen).toEqual([true, true]);
+            expect([...defines.values()].map((d) => d._areTexturesDirty)).toEqual([true, true]);
+        });
+
+        it("marks each material selected by the predicate of markAllMaterialsAsDirty before it is called for the next one", () => {
+            const a = new StandardMaterial("a", scene);
+            const b = new StandardMaterial("b", scene);
+            const meshes = [box("withA", a), box("withB", b)];
+            meshes.forEach((mesh) => prepare(mesh));
+            const defines = liveDefines();
+            defines.forEach((d) => d.markAsProcessed());
+            scene.markAllMaterialsAsDirty(Material.TextureDirtyFlag, (material) => {
+                if (material === b) {
+                    scene.removeMesh(meshes[0]);
+                }
+                return true;
+            });
+            scene.addMesh(meshes[0]);
+            expect([...defines.values()].map((d) => d._areTexturesDirty)).toEqual([true, true]);
+        });
+
+        it("marks the materials selected before a predicate of markAllMaterialsAsDirty throws", () => {
+            const a = new StandardMaterial("a", scene);
+            const b = new StandardMaterial("b", scene);
+            const meshes = [box("withA", a), box("withB", b)];
+            meshes.forEach((mesh) => prepare(mesh));
+            const defines = liveDefines();
+            defines.forEach((d) => d.markAsProcessed());
+            expect(() =>
+                scene.markAllMaterialsAsDirty(Material.TextureDirtyFlag, (material) => {
+                    if (material === b) {
+                        throw new Error("predicate");
+                    }
+                    return true;
+                })
+            ).toThrow("predicate");
+            expect([...defines.values()].map((d) => d._areTexturesDirty)).toEqual([true, false]);
+        });
     });
 });

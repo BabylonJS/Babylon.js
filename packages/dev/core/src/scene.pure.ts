@@ -8000,25 +8000,35 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
-        // The predicate is called first, so that no markings are pending while it runs
-        let materials = this.materials;
         if (predicate) {
-            materials = [];
             for (const material of this.materials) {
-                if (predicate(material)) {
-                    materials.push(material);
+                if (!predicate(material)) {
+                    continue;
                 }
+                material.markAsDirty(flag);
             }
+            return;
         }
 
-        // In a batch, the scene is walked once for all the materials instead of once per material
-        BeginMaterialDirtyBatch();
+        // Consecutive materials whose markAsDirty only runs Material's own code are marked in a batch, which walks the scene once for all of
+        // them; the batch is applied before a material that runs code of its own is marked
+        let batchOpen = false;
         try {
-            for (const material of materials) {
+            for (const material of this.materials) {
+                const deferred = material._canDeferMarkAsDirty();
+                if (deferred && !batchOpen) {
+                    batchOpen = true;
+                    BeginMaterialDirtyBatch();
+                } else if (!deferred && batchOpen) {
+                    batchOpen = false;
+                    EndMaterialDirtyBatch();
+                }
                 material.markAsDirty(flag);
             }
         } finally {
-            EndMaterialDirtyBatch();
+            if (batchOpen) {
+                EndMaterialDirtyBatch();
+            }
         }
     }
 

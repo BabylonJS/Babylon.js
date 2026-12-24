@@ -556,17 +556,19 @@ export class ImageProcessingConfiguration {
      * Method called each time the image processing information changes requires to recompile the effect.
      */
     protected _updateParameters(): void {
-        // Every material using the configuration marks its submeshes from its observer. Consecutive material observers mark them in a batch,
-        // which walks each scene once for all of them, and which is applied before any other observer runs and at the end
+        // Every material using the configuration marks its submeshes from its observer. Consecutive observers of materials that only run
+        // Material's own marking code mark them in a batch, which walks each scene once for all of them. The batch is applied before any
+        // other observer runs and when the dispatch ends (Observable calls the hook with null), so no other code, and no nested dispatch
+        // (an observer notifying the observers again), returns with markings pending
         const observable = this.onUpdateParameters;
         const previousOnBeforeObserver = observable._onBeforeObserver;
         let batchOpen = false;
         observable._onBeforeObserver = (observer) => {
-            const marksMaterial = IsMaterialDirtyObserver(observer);
-            if (marksMaterial && !batchOpen) {
+            const deferred = !!observer && IsMaterialDirtyObserver(observer);
+            if (deferred && !batchOpen) {
                 batchOpen = true;
                 BeginMaterialDirtyBatch();
-            } else if (!marksMaterial && batchOpen) {
+            } else if (!deferred && batchOpen) {
                 batchOpen = false;
                 EndMaterialDirtyBatch();
             }
@@ -575,9 +577,6 @@ export class ImageProcessingConfiguration {
             observable.notifyObservers(this);
         } finally {
             observable._onBeforeObserver = previousOnBeforeObserver;
-            if (batchOpen) {
-                EndMaterialDirtyBatch();
-            }
         }
     }
 

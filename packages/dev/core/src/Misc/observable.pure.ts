@@ -189,10 +189,11 @@ export class Observable<T> implements IReadonlyObservable<T> {
     public _onNextSyncState: Nullable<(state: EventState) => Nullable<() => void> | void> = null;
 
     /**
-     * Internal hook invoked by notifyObservers right before each observer's callback runs
+     * Internal hook invoked by notifyObservers right before each observer's callback runs, and with null when the notification ends (also
+     * when an observer throws)
      * @internal
      */
-    public _onBeforeObserver: Nullable<(observer: Observer<T>) => void> = null;
+    public _onBeforeObserver: Nullable<(observer: Nullable<Observer<T>>) => void> = null;
 
     private _syncEventStates: Nullable<EventState[]> = null;
     private _syncNotificationDepth = 0;
@@ -529,6 +530,17 @@ export class Observable<T> implements IReadonlyObservable<T> {
 
     private _dispatchObservers(eventData: T, mask: number, state: EventState): boolean {
         const onBeforeObserver = this._onBeforeObserver;
+        if (!onBeforeObserver) {
+            return this._callObservers(eventData, mask, state, null);
+        }
+        try {
+            return this._callObservers(eventData, mask, state, onBeforeObserver);
+        } finally {
+            onBeforeObserver(null);
+        }
+    }
+
+    private _callObservers(eventData: T, mask: number, state: EventState, onBeforeObserver: Nullable<(observer: Observer<T>) => void>): boolean {
         for (const obs of this._observers) {
             if (obs._willBeUnregistered) {
                 continue;
