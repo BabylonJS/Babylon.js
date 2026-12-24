@@ -1110,6 +1110,24 @@ describe("OpenPBRMaterial", () => {
             expect(valuesOf(parsed)).not.toEqual(valuesOf(new OpenPBRMaterial("default", scene)));
         });
 
+        it("keeps a custom or disabled environment BRDF, and leaves the scene's default out", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const target = new Scene(engine);
+            const targetDefault = new OpenPBRMaterial("default", target).environmentBRDFTexture;
+            expect(targetDefault).not.toBeNull();
+
+            expect(material.serialize()).not.toHaveProperty("environmentBRDFTexture");
+            expect(roundTrip(material, target).environmentBRDFTexture).toBe(targetDefault);
+
+            material.environmentBRDFTexture = new Texture("brdf.png", scene);
+            const custom = roundTrip(material, target).environmentBRDFTexture;
+            expect(custom?.name).toBe("brdf.png");
+            expect(custom).not.toBe(material.environmentBRDFTexture);
+
+            material.environmentBRDFTexture = null;
+            expect(roundTrip(material, target).environmentBRDFTexture).toBeNull();
+        });
+
         it("parses an object serialized before the inputs were, which keeps their defaults", () => {
             const source = {
                 customType: "BABYLON.OpenPBRMaterial",

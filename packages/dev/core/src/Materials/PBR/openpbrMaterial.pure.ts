@@ -2838,6 +2838,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             serializationObject[flag] = this[flag];
         }
 
+        // A custom or disabled environment BRDF, as clone keeps it. The scene's default isn't the material's to write.
+        if (this._environmentBRDFTexture !== GetOpenPBREnvironmentBRDFTexture(this.getScene())) {
+            const texture = this._environmentBRDFTexture ? _SerializeTexture(this._environmentBRDFTexture) : null;
+            if (texture !== undefined) {
+                serializationObject.environmentBRDFTexture = texture;
+            }
+        }
+
         // Written only when _setEmissionCoat has been called, so other materials serialize as before.
         if (this._hasEmissionCoat) {
             serializationObject._emissionCoat = {
@@ -2889,6 +2897,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             if (typeof source[flag] === "boolean") {
                 material[flag] = source[flag];
             }
+        }
+        if (source.environmentBRDFTexture === null) {
+            material._environmentBRDFTexture = null;
+        } else if (source.environmentBRDFTexture) {
+            material._environmentBRDFTexture = _ParseTexture(source.environmentBRDFTexture, scene, rootUrl) ?? material._environmentBRDFTexture;
         }
 
         const emissionCoat = source._emissionCoat;
