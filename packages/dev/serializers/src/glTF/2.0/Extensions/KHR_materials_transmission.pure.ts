@@ -1,7 +1,7 @@
 import { type IMaterial, type IKHRMaterialsTransmission } from "babylonjs-gltf2interface";
 import { type IGLTFExporterExtensionV2 } from "../glTFExporterExtension";
 import { GLTFExporter } from "../glTFExporter";
-import { _GetOpenPBRBaseColorAlpha } from "../glTFMaterialExporter";
+import { _GetOpenPBRBaseColorAlpha, _MergeOpenPBRBaseColorOpacityAsync } from "../glTFMaterialExporter";
 import { type Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial.pure";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
@@ -20,7 +20,6 @@ import {
     ChannelMask,
     type ITextureProcessOperand,
 } from "core/Materials/Textures/textureProcessor";
-import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput, CreateConstantInput } from "core/Materials/Textures/textureMerger";
 
 const NAME = "KHR_materials_transmission";
 
@@ -141,23 +140,11 @@ export class KHR_materials_transmission implements IGLTFExporterExtensionV2 {
                 // texture is packed into the base color texture alpha. This is done on the lerp's input
                 // rather than its output; the lerp weight's alpha is 0, so the input alpha passes through
                 // unchanged into the exported base color.
-                const geometryOpacity = _GetOpenPBRBaseColorAlpha(babylonMaterial);
+                const geometryOpacity = _GetOpenPBRBaseColorAlpha(babylonMaterial).factor;
                 let baseColorTexture = babylonMaterial.baseColorTexture;
                 if (babylonMaterial.geometryOpacityTexture) {
-                    // Pack base color RGB and the opacity texture into a single RGBA texture (mirrors GLTFMaterialExporter).
-                    baseColorTexture = await MergeTexturesAsync(
-                        `base color opacity (${babylonMaterial.name})`,
-                        {
-                            ...CreateRGBAConfiguration(
-                                babylonMaterial.baseColorTexture ? CreateTextureInput(babylonMaterial.baseColorTexture, 0) : CreateConstantInput(1.0),
-                                babylonMaterial.baseColorTexture ? CreateTextureInput(babylonMaterial.baseColorTexture, 1) : CreateConstantInput(1.0),
-                                babylonMaterial.baseColorTexture ? CreateTextureInput(babylonMaterial.baseColorTexture, 2) : CreateConstantInput(1.0),
-                                CreateTextureInput(babylonMaterial.geometryOpacityTexture, 0)
-                            ),
-                            sharedSampling: true,
-                        },
-                        babylonMaterial.getScene()
-                    );
+                    // Pack base color RGB and the opacity texture into a single RGBA texture (shared with GLTFMaterialExporter).
+                    baseColorTexture = await _MergeOpenPBRBaseColorOpacityAsync(`base color opacity (${babylonMaterial.name})`, babylonMaterial, babylonMaterial.baseColorTexture);
                 }
 
                 // The lerp combines the base color with the transmission weight (and the metalness and
