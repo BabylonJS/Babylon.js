@@ -1603,6 +1603,19 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
+     * Gets whether the material's alpha test discards every fragment of the mesh because it compares constants alone,
+     * without a texture, and they fall below the cutoff. The shadow generator, the depth renderer and the geometry buffer
+     * renderer only alpha test with a texture, so they leave such a mesh out rather than draw it whole.
+     * @param mesh defines the mesh to check
+     * @returns true if the alpha test discards the whole mesh
+     * @internal
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _alphaTestDiscardsMesh(mesh: AbstractMesh): boolean {
+        return false;
+    }
+
+    /**
      * Marks the material to indicate that it needs to be re-calculated
      * @param forceMaterialDirty - Forces the material to be marked as dirty for all components (same as this.markAsDirty(Material.AllDirtyFlag)). You should use this flag if the material is frozen and you want to force a recompilation.
      */

@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Texture } from "core/Materials/Textures/texture";
+import { Material } from "core/Materials/material";
+import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { PBRMetallicRoughnessMaterial } from "core/Materials/PBR/pbrMetallicRoughnessMaterial";
 import { Color3 } from "core/Maths/math.color";
@@ -343,6 +345,26 @@ describe("glTF Exporter - material properties", () => {
         expect(mask.alphaMode).toBe("MASK");
         expect(mask.alphaCutoff).toBeCloseTo(0.3);
         expect(opaque.alphaMode ?? "OPAQUE").toBe("OPAQUE");
+    });
+
+    it.each([
+        ["unset", null, 0.5, "BLEND"],
+        ["opaque", Material.MATERIAL_OPAQUE, 0.5, "OPAQUE"],
+        ["alpha test", Material.MATERIAL_ALPHATEST, 0.5, "MASK"],
+        // Blended for vertex alpha, say, with a geometry opacity of one.
+        ["alpha blend", Material.MATERIAL_ALPHABLEND, 1, "BLEND"],
+        ["alpha test and blend", Material.MATERIAL_ALPHATESTANDBLEND, 1, "BLEND"],
+    ])("exports the alpha mode of an OpenPBR material in the %s transparency mode", async (_name, transparencyMode, geometryOpacity, expected) => {
+        const material = new OpenPBRMaterial("openpbr", testScene.scene);
+        material.transparencyMode = transparencyMode;
+        material.geometryOpacity = geometryOpacity;
+        material.alphaCutOff = 0.3;
+        CreateBox("box", {}, testScene.scene).material = material;
+
+        const exported = (await ExportGltfAsync(testScene.scene)).materials[0];
+
+        expect(exported.alphaMode ?? "OPAQUE").toBe(expected);
+        expect(exported.alphaCutoff).toBe(expected === "MASK" ? 0.3 : undefined);
     });
 
     const extensions: Record<string, Record<string, number | number[]>> = {

@@ -2499,23 +2499,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         return "OpenPBRMaterial";
     }
 
-    protected override _transparencyMode: number = Material.MATERIAL_OPAQUE;
-
-    @serialize()
-    public override get transparencyMode(): number {
-        return this._transparencyMode;
-    }
-
-    public override set transparencyMode(value: number) {
-        if (this._transparencyMode === value) {
-            return;
-        }
-
-        this._transparencyMode = value;
-
-        this._markAllSubMeshesAsTexturesAndMiscDirty();
-    }
-
     /**
      * @returns whether or not the alpha value of the albedo texture should be used for alpha blending.
      */
@@ -2563,6 +2546,22 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * @internal
      */
+    public override _alphaTestDiscardsMesh(mesh: AbstractMesh): boolean {
+        // Without an alpha test texture, the color pass tests the geometry opacity alone. It skips the test in the alpha
+        // test debug view (88), and a custom shader may test something else.
+        return (
+            this.needAlphaTestingForMesh(mesh) &&
+            this.debugMode !== 88 &&
+            !this.customShaderNameResolve &&
+            !this._getRedChannelAlphaTestTexture() &&
+            !this.getAlphaTestTexture() &&
+            this.geometryOpacity < this._alphaCutOff
+        );
+    }
+
+    /**
+     * @internal
+     */
     public override _getAlphaTestFactor(): number {
         // The color pass alpha tests the geometry opacity times the red channel of the geometry opacity texture and that
         // texture's level, or else times the base color alpha. Report the constants that a pass sampling the texture
@@ -2583,22 +2582,28 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
-     * @returns true when the material needs alpha blending — i.e. when geometry_opacity < 1
-     * or a geometry opacity texture is present.
+     * @returns whether or not this material should be rendered in alpha blend mode: as its transparency mode says, or,
+     * when that is not set, when the geometry opacity is below 1, there is a geometry opacity texture, or the alpha of
+     * the base color texture is used.
      */
     public override needAlphaBlending(): boolean {
-        return this.geometryOpacity < 1.0 || this.geometryOpacityTexture != null;
+        if (this._hasTransparencyMode) {
+            return this._transparencyModeIsBlend;
+        }
+
+        return this.geometryOpacity < 1.0 || this.geometryOpacityTexture != null || this._shouldUseAlphaFromBaseColorTexture();
     }
 
     /**
-     * Specifies if the mesh will require alpha blending.
-     * Overridden to check geometry_opacity before the _hasTransparencyMode short-circuit in the
-     * base class, which would otherwise always return false when _transparencyMode is MATERIAL_OPAQUE.
-     * @param mesh The mesh to check
-     * @returns true if alpha blending is needed for the mesh
+     * @returns whether or not this material should be rendered in alpha test mode: as its transparency mode says, or,
+     * when that is not set, when it has an alpha channel. Unset, the material then blends, which takes precedence.
      */
-    public override needAlphaBlendingForMesh(mesh: AbstractMesh): boolean {
-        return this.geometryOpacity < 1.0 || this.geometryOpacityTexture != null || super.needAlphaBlendingForMesh(mesh);
+    public override needAlphaTesting(): boolean {
+        if (this._hasTransparencyMode) {
+            return this._transparencyModeIsTest;
+        }
+
+        return this._hasAlphaChannel();
     }
 
     /**
@@ -4073,8 +4078,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.ALPHATESTVALUE = `${this._alphaCutOff}${this._alphaCutOff % 1 === 0 ? "." : ""}`;
             defines.PREMULTIPLYALPHA = this.alphaMode === Constants.ALPHA_PREMULTIPLIED || this.alphaMode === Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
             defines.ALPHABLEND = this.needAlphaBlendingForMesh(mesh);
-            // Geometry opacity also makes opaque and alpha-tested materials blend. Alpha sources that only affect blending,
-            // such as vertex and instance color alpha, apply only when the transparency mode blends or is left unset.
+            // Alpha sources that only affect blending, such as vertex and instance color alpha, apply only when the
+            // transparency mode blends or is left unset. An override of needAlphaBlendingForMesh can blend a material
+            // whose transparency mode does not, to fade it with the mesh visibility: the shader keeps it opaque.
             defines.TRANSPARENCY_MODE_BLENDS = this._transparencyMode == null || this._transparencyModeIsBlend;
         }
 

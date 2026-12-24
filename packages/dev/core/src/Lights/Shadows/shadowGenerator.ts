@@ -1414,7 +1414,7 @@ export class ShadowGenerator implements IShadowGenerator {
 
         effectiveMesh._internalAbstractMeshDataInfo._isActiveIntermediate = false;
 
-        if (!material || subMesh.verticesCount === 0 || subMesh._renderId === scene.getRenderId()) {
+        if (!material || subMesh.verticesCount === 0 || subMesh._renderId === scene.getRenderId() || material._alphaTestDiscardsMesh(effectiveMesh)) {
             return;
         }
 
