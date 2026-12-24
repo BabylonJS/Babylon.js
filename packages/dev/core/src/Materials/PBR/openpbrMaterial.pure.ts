@@ -1634,7 +1634,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public accessor disableLighting = false;
 
     /**
-     * Force the shader to compute irradiance in the fragment shader in order to take normal mapping into account.
+     * Kept for compatibility with PBRMaterial: OpenPBRMaterial always computes the irradiance in the fragment shader, so this
+     * has no effect.
      */
     @serialize()
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
@@ -2148,7 +2149,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
-     * Force the shader to compute irradiance in the fragment shader in order to take normal mapping into account.
+     * Has no effect: see forceIrradianceInFragment.
      * @internal
      */
     public _forceIrradianceInFragment = false;
@@ -3616,10 +3617,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             fallbackRank++;
         }
 
-        if (defines.USESPHERICALINVERTEX) {
-            fallbacks.addFallback(fallbackRank++, "USESPHERICALINVERTEX");
-        }
-
         if (defines.FOG) {
             fallbacks.addFallback(fallbackRank, "FOG");
         }
@@ -3974,13 +3971,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
 
                 const radianceTexture = this._getRadianceTexture();
-                const useSHInFragment: boolean =
-                    this._forceIrradianceInFragment ||
-                    this.realTimeFiltering ||
-                    this._twoSidedLighting ||
-                    engine.getCaps().maxVaryingVectors <= 8 ||
-                    this._baseDiffuseRoughnessTexture != null;
-                PrepareDefinesForIBL(scene, radianceTexture, defines, this.realTimeFiltering, this.realTimeFilteringQuality, !useSHInFragment);
+                // OpenPBR evaluates the irradiance per pixel: it samples it along the perturbed normal, the fuzz normal and the
+                // scattering direction, with the diffuse roughness of each pixel, which a value per vertex can't follow.
+                PrepareDefinesForIBL(scene, radianceTexture, defines, this.realTimeFiltering, this.realTimeFilteringQuality, false);
 
                 if (this._baseMetalnessTexture) {
                     defines.AOSTOREINMETALMAPRED = this._useAmbientOcclusionFromMetallicTextureRed;

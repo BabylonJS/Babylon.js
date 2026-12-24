@@ -53,10 +53,7 @@
     // diffuse irradiance while a refracted vector can be used for diffuse transmission.
     vec3 baseDiffuseEnvironmentLight = sampleIrradiance(
         normalW
-        #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-            , vEnvironmentIrradiance
-        #endif
-        #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+        #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
             , reflectionMatrix
         #endif
         #ifdef USEIRRADIANCEMAP
@@ -191,10 +188,7 @@
         #if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL)
             vec3 fuzzDiffuseEnvironmentLight = sampleIrradiance(
                 fuzzNormalW
-                #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-                    , vEnvironmentIrradiance
-                #endif
-                #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+                #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
                     , reflectionMatrix
                 #endif
                 #ifdef USEIRRADIANCEMAP
@@ -437,10 +431,7 @@
             #else
                 vec3 scatteredEnvironmentLight = sampleIrradiance(
                     scatterVector
-                    #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-                        , vEnvironmentIrradiance
-                    #endif
-                    #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+                    #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
                         , reflectionMatrix
                     #endif
                     #ifdef USEIRRADIANCEMAP

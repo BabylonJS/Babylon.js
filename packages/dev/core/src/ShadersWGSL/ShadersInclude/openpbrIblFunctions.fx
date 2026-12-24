@@ -4,10 +4,7 @@
     // diffusely refracted light.
     fn sampleIrradiance(
         surfaceNormal: vec3f
-        #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-            , vEnvironmentIrradianceSH: vec3f
-        #endif
-        #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+        #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
             , iblMatrix: mat4x4f
         #endif
         #ifdef USEIRRADIANCEMAP
@@ -36,7 +33,7 @@
     ) -> vec3f {
         var environmentIrradiance = vec3f(0., 0., 0.);
 
-        #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+        #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
             var irradianceVector = (iblMatrix * vec4f(surfaceNormal, 0.0f)).xyz;
             var irradianceView = (iblMatrix * vec4f(viewDirectionW, 0.0f)).xyz;
             #if !defined(USE_IRRADIANCE_DOMINANT_DIRECTION) && !defined(REALTIME_FILTERING)
@@ -60,19 +57,15 @@
             #endif
         #endif
         #ifdef USESPHERICALFROMREFLECTIONMAP
-            #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-                environmentIrradiance = vEnvironmentIrradianceSH;
-            #else
-                #if defined(REALTIME_FILTERING)
-                    environmentIrradiance = irradiance(reflectionSampler, reflectionSamplerSampler, irradianceVector, reflectionFilteringInfo, diffuseRoughness, surfaceAlbedo, irradianceView
-                    #ifdef IBL_CDF_FILTERING
-                        , icdfSampler
-                        , icdfSamplerSampler
-                    #endif
-                    );
-                #else
-                    environmentIrradiance = computeEnvironmentIrradiance(irradianceVector);
+            #if defined(REALTIME_FILTERING)
+                environmentIrradiance = irradiance(reflectionSampler, reflectionSamplerSampler, irradianceVector, reflectionFilteringInfo, diffuseRoughness, surfaceAlbedo, irradianceView
+                #ifdef IBL_CDF_FILTERING
+                    , icdfSampler
+                    , icdfSamplerSampler
                 #endif
+                );
+            #else
+                environmentIrradiance = computeEnvironmentIrradiance(irradianceVector);
             #endif
         #elif defined(USEIRRADIANCEMAP)
             #ifdef REFLECTIONMAP_3D
@@ -380,6 +373,25 @@
             return clamp(E_F82 * ECF, vec3f(0.0), vec3f(1.0));
         #else
             return getReflectanceFromBRDFLookup(reflectance.coloredF0, reflectance.coloredF90, environmentBrdf);
+        #endif
+    }
+#else
+    // Without the lookup table, geometryInfo puts the weights of an analytic Schlick Fresnel in environmentBrdf.x, and of the
+    // metal's F82 dip in z.
+    fn computeDielectricIblFresnel(reflectance: ReflectanceParams, environmentBrdf: vec3f) -> f32
+    {
+        return mix(reflectance.F0, reflectance.F90, environmentBrdf.x);
+    }
+
+    fn computeConductorIblFresnel(reflectance: ReflectanceParams, environmentBrdf: vec3f) -> vec3f
+    {
+        #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
+            // coloredF90 is the F82 edge tint, not the grazing reflectance, which is white: as with the table, without its
+            // compensation for multiple scattering.
+            let b: vec3f = getF82B(reflectance.coloredF0, reflectance.coloredF90);
+            return clamp(getF82DirectionalAlbedo(reflectance.coloredF0, vec3f(1.0), b, environmentBrdf), vec3f(0.0), vec3f(1.0));
+        #else
+            return mix(reflectance.coloredF0, reflectance.coloredF90, vec3f(environmentBrdf.x));
         #endif
     }
 #endif

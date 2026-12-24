@@ -53,10 +53,7 @@
     // diffuse irradiance while a refracted vector can be used for diffuse transmission.
     var baseDiffuseEnvironmentLight: vec3f = sampleIrradiance(
         normalW
-        #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-            , vEnvironmentIrradiance //SH
-        #endif
-        #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+        #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
             , uniforms.reflectionMatrix
         #endif
         #ifdef USEIRRADIANCEMAP
@@ -199,10 +196,7 @@
         #if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL)
             var fuzzDiffuseEnvironmentLight: vec3f = sampleIrradiance(
                 fuzzNormalW
-                #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-                    , vEnvironmentIrradiance //SH
-                #endif
-                #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+                #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
                     , uniforms.reflectionMatrix
                 #endif
                 #ifdef USEIRRADIANCEMAP
@@ -439,10 +433,7 @@
             #else
                 var scatteredEnvironmentLight: vec3f = sampleIrradiance(
                 scatterVector
-                #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-                    , vEnvironmentIrradiance //SH
-                #endif
-                #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+                #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
                     , uniforms.reflectionMatrix
                 #endif
                 #ifdef USEIRRADIANCEMAP
