@@ -16,7 +16,12 @@ import "core/Engines/Extensions/engine.dynamicTexture";
 import { DynamicTexture } from "core/Materials/Textures/dynamicTexture";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
 import { Texture } from "core/Materials/Textures/texture";
-import { type BaseTexture } from "core/Materials/Textures/baseTexture";
+import { BaseTexture } from "core/Materials/Textures/baseTexture";
+import { CubeTexture } from "core/Materials/Textures/cubeTexture";
+import { ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
+import { Logger } from "core/Misc/logger";
+import { GetDirectStore, GetMergedStore } from "core/Misc/decorators.functions";
+import { type Nullable } from "core/types";
 import { Scene } from "core/scene";
 import { openpbrDirectLighting as openpbrDirectLightingGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLighting";
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
@@ -959,6 +964,322 @@ describe("OpenPBRMaterial", () => {
         });
     });
 
+    // The OpenPBR inputs are kept in the material's registry of properties and samplers, rather than in serializable
+    // properties, so serialize and Parse carry them over themselves. These tests go over the whole registry, so they
+    // cover inputs added later too.
+    describe("serialize and Parse", () => {
+        interface IRegistry {
+            _propertyList: Record<string, { defaultValue: any; value: any }>;
+            _samplersList: Record<string, { value: Nullable<BaseTexture> }>;
+        }
+        const registryOf = (material: OpenPBRMaterial) => material as unknown as IRegistry;
+
+        // Serializes the material to JSON text, and parses that into a scene of its own, as a .babylon file is.
+        function roundTrip(material: OpenPBRMaterial, target = new Scene(engine)): OpenPBRMaterial {
+            return OpenPBRMaterial.Parse(JSON.parse(JSON.stringify(material.serialize())), target, "");
+        }
+
+        // A value of the property's type that differs from its default, and from that of every other property.
+        function nonDefaultValue(defaultValue: any, index: number): any {
+            const offset = (index + 1) / 64;
+            if (typeof defaultValue === "number") {
+                return defaultValue + offset;
+            }
+            return defaultValue.constructor.FromArray(defaultValue.asArray().map((component: number, i: number) => component + offset + i / 8));
+        }
+
+        // Sets every property and sampler of the registry, the emission coat's included, and gives the emission its coat.
+        function createMaterialWithEveryInput(): OpenPBRMaterial {
+            const material = new OpenPBRMaterial("mat", scene);
+            const registry = registryOf(material);
+            Object.values(registry._propertyList).forEach((property, index) => {
+                property.value = nonDefaultValue(property.defaultValue, index);
+            });
+            Object.entries(registry._samplersList).forEach(([key, sampler], index) => {
+                // One cube texture, which must be parsed back as one.
+                const texture = key === "_geometryThicknessTexture" ? new CubeTexture("cube.env", scene) : new Texture(`${key}.png`, scene);
+                texture.level = 1 + index / 8;
+                texture.coordinatesIndex = index % 4;
+                sampler.value = texture;
+            });
+            const fields = material as any;
+            material._setEmissionCoat(
+                fields._emissionCoatWeight.value,
+                fields._emissionCoatColor.value,
+                fields._emissionCoatIor.value,
+                fields._emissionCoatWeightTexture.value,
+                fields._emissionCoatColorTexture.value,
+                fields._emissionCoatNormalTexture.value
+            );
+            return material;
+        }
+
+        const describeTexture = (texture: Nullable<BaseTexture>) =>
+            texture && { className: texture.getClassName(), name: texture.name, level: texture.level, coordinatesIndex: texture.coordinatesIndex };
+
+        function expectSameInputs(parsed: OpenPBRMaterial, source: OpenPBRMaterial): void {
+            const parsedRegistry = registryOf(parsed);
+            const sourceRegistry = registryOf(source);
+            for (const key in sourceRegistry._propertyList) {
+                const value = sourceRegistry._propertyList[key].value;
+                const parsedValue = parsedRegistry._propertyList[key].value;
+                // Equal, and a vector or color of its own.
+                expect({ key, value: parsedValue, shared: typeof value === "object" && parsedValue === value }).toEqual({ key, value, shared: false });
+            }
+            for (const key in sourceRegistry._samplersList) {
+                const texture = sourceRegistry._samplersList[key].value;
+                const parsedTexture = parsedRegistry._samplersList[key].value;
+                expect(texture).not.toBeNull();
+                expect({ key, texture: describeTexture(parsedTexture) }).toEqual({ key, texture: describeTexture(texture) });
+                expect(parsedTexture).not.toBe(texture);
+                expect(parsedTexture!.getScene()).toBe(parsed.getScene());
+            }
+        }
+
+        it("round-trips every input value and texture", () => {
+            const material = createMaterialWithEveryInput();
+
+            const parsed = roundTrip(material);
+
+            expectSameInputs(parsed, material);
+            expect(parsed.baseColorTexture?.name).toBe("_baseColorTexture.png");
+            expect(parsed.geometryThicknessTexture?.getClassName()).toBe("CubeTexture");
+        });
+
+        it("writes the inputs under the names of their properties, apart from the serializable properties", () => {
+            const material = createMaterialWithEveryInput();
+            const registry = registryOf(material);
+            const serialized = material.serialize();
+            const serializableNames = Object.entries(GetMergedStore(material)).map(([key, member]) => member.sourceName ?? key);
+
+            const names = [...Object.keys(registry._propertyList), ...Object.keys(registry._samplersList)].map((key) => key.substring(1));
+            expect(names.filter((name) => serializableNames.includes(name))).toEqual([]);
+            // Each input has a property of that name, and the emission coat is written on its own.
+            const inputs = names.filter((name) => !name.startsWith("emissionCoat"));
+            expect(inputs.filter((name) => !(name in material) || !(name in serialized))).toEqual([]);
+            expect(names.filter((name) => name in serialized)).toEqual(inputs);
+            expect(serialized.baseColor).toEqual(material.baseColor.asArray());
+            expect(serialized.customType).toBe("BABYLON.OpenPBRMaterial");
+        });
+
+        it("parses each serialized texture once", () => {
+            const serialized = JSON.parse(JSON.stringify(createMaterialWithEveryInput().serialize()));
+            const target = new Scene(engine);
+            const parseTexture = vi.spyOn(Texture, "Parse");
+
+            const parsed = OpenPBRMaterial.Parse(serialized, target, "");
+
+            const textures = Object.values(registryOf(parsed)._samplersList).map((sampler) => sampler.value);
+            expect(textures.every((texture) => texture && target.textures.includes(texture))).toBe(true);
+            expect(new Set(textures).size).toBe(textures.length);
+            expect(parseTexture).toHaveBeenCalledTimes(textures.length);
+            parseTexture.mockRestore();
+        });
+
+        it("round-trips how the inputs read the channels of their textures", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const fields = material as any;
+            // The flags of OpenPBRMaterial, not those of the classes it extends.
+            const baseKeys = new Set(Object.getOwnPropertyNames(new (Object.getPrototypeOf(OpenPBRMaterial))("base", scene)));
+            const flags = Object.getOwnPropertyNames(material).filter((key) => /^_use[A-Z]/.test(key) && typeof fields[key] === "boolean" && !baseKeys.has(key));
+            expect(flags).toEqual(expect.arrayContaining(["_useSpecularWeightFromAlpha", "_useRoughnessFromMetallicTextureGreen", "_useAmbientOcclusionFromMetallicTextureRed"]));
+            for (const flag of flags) {
+                fields[flag] = !fields[flag];
+            }
+
+            const parsed = roundTrip(material) as any;
+
+            for (const flag of flags) {
+                expect({ flag, value: parsed[flag] }).toEqual({ flag, value: fields[flag] });
+            }
+        });
+
+        it("round-trips the serializable properties", () => {
+            const material = new OpenPBRMaterial("mat", scene) as any;
+            // Those of OpenPBRMaterial that hold a value; the image processing configuration is serialized as it is for other materials.
+            const keys = Object.keys(GetDirectStore(OpenPBRMaterial)).filter((key) => typeof material[key] === "boolean" || typeof material[key] === "number");
+            expect(keys).toEqual(expect.arrayContaining(["sssQuality", "refractionHighQualityBlur", "realTimeFiltering", "realTimeFilteringQuality", "fuzzSampleNumber"]));
+            for (const key of keys) {
+                material[key] = typeof material[key] === "boolean" ? !material[key] : material[key] + 1;
+            }
+            const valuesOf = (target: any) => Object.fromEntries(keys.map((key) => [key, target[key]]));
+
+            const parsed = roundTrip(material);
+
+            expect(valuesOf(parsed)).toEqual(valuesOf(material));
+            expect(valuesOf(parsed)).not.toEqual(valuesOf(new OpenPBRMaterial("default", scene)));
+        });
+
+        it("parses an object serialized before the inputs were, which keeps their defaults", () => {
+            const source = {
+                customType: "BABYLON.OpenPBRMaterial",
+                name: "old",
+                id: "old",
+                directIntensity: 2,
+                useParallax: true,
+                _emissionCoat: { weight: 0.5, color: [0.9, 0.8, 0.7], ior: 1.6, colorTexture: { name: "color.png", url: "color.png" } },
+            };
+
+            const parsed = OpenPBRMaterial.Parse(source, scene, "") as any;
+
+            const defaults = new OpenPBRMaterial("defaults", scene) as any;
+            for (const key of Object.keys(defaults._propertyList).filter((key) => !key.startsWith("_emissionCoat"))) {
+                expect({ key, value: parsed._propertyList[key].value }).toEqual({ key, value: defaults._propertyList[key].value });
+            }
+            for (const key of Object.keys(defaults._samplersList).filter((key) => key !== "_emissionCoatColorTexture")) {
+                expect({ key, value: parsed._samplersList[key].value }).toEqual({ key, value: null });
+            }
+            // The flags that select texture channels, which back no serializable property.
+            const serializable = GetMergedStore(defaults);
+            for (const key of Object.getOwnPropertyNames(defaults).filter((key) => /^_use[A-Z]/.test(key) && !(key.substring(1) in serializable))) {
+                expect({ key, value: parsed[key] }).toEqual({ key, value: defaults[key] });
+            }
+            expect(parsed.directIntensity).toBe(2);
+            expect(parsed.useParallax).toBe(true);
+            expect(parsed._emissionCoatWeight.value).toBe(0.5);
+            expect(parsed._emissionCoatColor.value).toEqual(new Color3(0.9, 0.8, 0.7));
+            expect(parsed._emissionCoatIor.value).toBe(1.6);
+            expect(parsed._emissionCoatColorTexture.value?.name).toBe("color.png");
+        });
+
+        it("keeps the defaults of malformed values", () => {
+            const parsed = OpenPBRMaterial.Parse(
+                {
+                    customType: "BABYLON.OpenPBRMaterial",
+                    name: "malformed",
+                    baseColor: [1, "invalid", 0],
+                    coatColor: [1, null, 0],
+                    fuzzColor: [1, NaN, 0],
+                    geometryTangent: [1],
+                    specularRoughness: "0.5",
+                    coatWeight: Infinity,
+                    specularIor: 1.25,
+                    _emissionCoat: { weight: "0.5", color: [0.9, "invalid", 0.7], ior: 1.6 },
+                },
+                scene,
+                ""
+            ) as any;
+
+            const defaults = new OpenPBRMaterial("defaults", scene);
+            expect(parsed.baseColor).toEqual(defaults.baseColor);
+            expect(parsed.coatColor).toEqual(defaults.coatColor);
+            expect(parsed.fuzzColor).toEqual(defaults.fuzzColor);
+            expect(parsed.geometryTangent).toEqual(defaults.geometryTangent);
+            expect(parsed.specularRoughness).toBe(defaults.specularRoughness);
+            expect(parsed.coatWeight).toBe(defaults.coatWeight);
+            // A well-formed value next to them is still read.
+            expect(parsed.specularIor).toBe(1.25);
+            expect(parsed._emissionCoatWeight.value).toBe((defaults as any)._emissionCoatWeight.value);
+            expect(parsed._emissionCoatColor.value).toEqual((defaults as any)._emissionCoatColor.value);
+            expect(parsed._emissionCoatIor.value).toBe(1.6);
+        });
+
+        // The glTF loader's texture processor generates ProceduralTextures with no parser of their own. They serialize as
+        // render targets with neither their size nor their pixels, which Texture.Parse can't rebuild.
+        function createProcessedTexture(): ProceduralTexture {
+            const texture = new ProceduralTexture("processed", 4, "textureProcessor", scene, {
+                generateDepthBuffer: false,
+                generateMipMaps: false,
+                skipSceneRegistration: true,
+            });
+            texture.refreshRate = -1;
+            return texture;
+        }
+
+        it("leaves out the textures the texture processor generates", () => {
+            const processed = createProcessedTexture();
+            const shape = JSON.parse(JSON.stringify(processed.serialize()));
+            expect(shape.isRenderTarget).toBe(true);
+            expect(shape).not.toHaveProperty("renderTargetSize");
+            expect(shape).not.toHaveProperty("base64String");
+            expect(shape).not.toHaveProperty("customType");
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = processed;
+            material.specularRoughnessTexture = new Texture("roughness.png", scene);
+            material._setEmissionCoat(0.5, new Color3(0.9, 0.8, 0.7), 1.6, processed, new Texture("color.png", scene));
+
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+
+            expect(serialized).not.toHaveProperty("baseColorTexture");
+            expect(serialized._emissionCoat).not.toHaveProperty("weightTexture");
+            const target = new Scene(engine);
+            const parsed = OpenPBRMaterial.Parse(serialized, target, "") as any;
+            expect(parsed.baseColorTexture).toBeNull();
+            expect(parsed.specularRoughnessTexture?.name).toBe("roughness.png");
+            expect(parsed._emissionCoatWeightTexture.value).toBeNull();
+            expect(parsed._emissionCoatColorTexture.value?.name).toBe("color.png");
+            expect(parsed._emissionCoatWeight.value).toBe(0.5);
+        });
+
+        it("parses an object that has such a texture without throwing, and leaves out only that texture", () => {
+            const processed = JSON.parse(JSON.stringify(createProcessedTexture().serialize()));
+            const serialized = JSON.parse(JSON.stringify(new OpenPBRMaterial("mat", scene).serialize()));
+            serialized.baseColorTexture = processed;
+            serialized.specularRoughnessTexture = { name: "roughness.png", url: "roughness.png" };
+            serialized._emissionCoat = { weight: 0.5, color: [0.9, 0.8, 0.7], ior: 1.6, weightTexture: processed };
+            const target = new Scene(engine);
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+
+            const parsed = OpenPBRMaterial.Parse(serialized, target, "") as any;
+
+            expect(parsed.baseColorTexture).toBeNull();
+            expect(parsed._emissionCoatWeightTexture.value).toBeNull();
+            expect(parsed.specularRoughnessTexture?.name).toBe("roughness.png");
+            expect(warn).toHaveBeenCalledTimes(2);
+            // No render target was left half constructed in the scene.
+            expect(target.textures.filter((texture) => texture.isRenderTarget)).toEqual([]);
+            warn.mockRestore();
+        });
+
+        it("parses the other inputs when a texture fails to parse", () => {
+            const serialized = JSON.parse(JSON.stringify(new OpenPBRMaterial("mat", scene).serialize()));
+            serialized.baseColorTexture = { customType: "BABYLON.NotATexture", name: "unknown" };
+            serialized.specularRoughnessTexture = { name: "roughness.png", url: "roughness.png" };
+            serialized.specularRoughness = 0.25;
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+
+            const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
+
+            expect(parsed.baseColorTexture).toBeNull();
+            expect(parsed.specularRoughnessTexture?.name).toBe("roughness.png");
+            expect(parsed.specularRoughness).toBe(0.25);
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining('the texture "unknown" could not be parsed'));
+            warn.mockRestore();
+        });
+
+        it("is stable over a second round trip", () => {
+            const material = createMaterialWithEveryInput();
+            const withoutUniqueIds = (serialized: any) => JSON.parse(JSON.stringify(serialized, (key, value) => (key === "uniqueId" ? undefined : value)));
+
+            const once = roundTrip(material);
+            const twice = roundTrip(once);
+
+            expectSameInputs(twice, material);
+            expect(withoutUniqueIds(twice.serialize())).toEqual(withoutUniqueIds(once.serialize()));
+        });
+
+        it("prepares the same shader for the parsed material", () => {
+            const textureReadiness = vi.spyOn(BaseTexture.prototype, "isReady").mockReturnValue(true);
+            const definesOf = (material: OpenPBRMaterial) => {
+                const mesh = CreateBox("box", {}, scene);
+                mesh.material = material;
+                material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+                return mesh.subMeshes[0].materialDefines!.toString();
+            };
+            const material = createMaterialWithEveryInput();
+            // As the glTF loader reads packed textures.
+            material._useRoughnessFromMetallicTextureGreen = true;
+            material._useMetallicFromMetallicTextureBlue = true;
+            material._useSpecularWeightFromAlpha = true;
+
+            const defines = definesOf(roundTrip(material, scene));
+
+            expect(defines).toBe(definesOf(material));
+            expect(defines).not.toBe(definesOf(new OpenPBRMaterial("default", scene)));
+            textureReadiness.mockRestore();
+        });
+    });
+
     // The glTF loader gives the emission a coat of its own with _setEmissionCoat. It is not a serialized property,
     // so clone, serialize and Parse carry it over themselves.
     describe("Emission coat", () => {
@@ -1619,8 +1940,7 @@ describe("OpenPBRMaterial", () => {
                 const parsed = OpenPBRMaterial.Parse(material.serialize(), scene, "");
 
                 expect(emissionCoatTexturesOf(parsed).map((texture) => texture?.name)).toEqual(["weight.png", "color.png", "normal.png"]);
-                // The textures are only sampled for an emission, which serialization doesn't carry over.
-                parsed.emissionColor = new Color3(0.8, 0.8, 0.8);
+                // The textures are only sampled for an emission, which the material has.
                 expect(texturesDefinedFor(parsed, CreateBox("box", {}, scene))).toEqual([true, true, true]);
             });
         });
