@@ -94,8 +94,10 @@ export function ImageProcessingMixin<Tbase extends ImageProcessingMixinConstruct
                         (this as any)._markAllSubMeshesAsImageProcessingDirty();
                     }
                 });
-                // the configuration batches the markings of consecutive material observers
-                FlagMaterialDirtyObserver(this._imageProcessingObserver, this as unknown as IMaterialDirtyObserverOwner);
+                // the configuration batches the markings of consecutive material observers (the mixin can extend a class that is no Material)
+                if (typeof (this as unknown as Partial<IMaterialDirtyObserverOwner>)._canDeferImageProcessingDirty === "function") {
+                    FlagMaterialDirtyObserver(this._imageProcessingObserver, this as unknown as IMaterialDirtyObserverOwner);
+                }
             }
         }
 

@@ -4,6 +4,7 @@ import { type Engine } from "core/Engines/engine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { HemisphericLight } from "core/Lights/hemisphericLight";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
+import { ImageProcessingMixin } from "core/Materials/imageProcessing";
 import { Material } from "core/Materials/material";
 import { type MaterialDefines } from "core/Materials/materialDefines";
 import { BeginMaterialDirtyBatch, EndMaterialDirtyBatch } from "core/Materials/materialDirtyBatch.functions";
@@ -1067,5 +1068,16 @@ describe("Material._markAllSubMeshesAsDirty", function () {
             ).toThrow("predicate");
             expect([...defines.values()].map((d) => d._areTexturesDirty)).toEqual([true, false]);
         });
+    });
+
+    it("does not batch the observer of an image processing mixin over a class that is no material", () => {
+        class Plain {}
+        const owner = new (ImageProcessingMixin(Plain))();
+        owner._attachImageProcessingConfiguration(scene.imageProcessingConfiguration);
+        let later = false;
+        const observer = scene.imageProcessingConfiguration.onUpdateParameters.add(() => (later = true));
+        expect(() => (scene.imageProcessingConfiguration.exposure = 2)).not.toThrow();
+        scene.imageProcessingConfiguration.onUpdateParameters.remove(observer);
+        expect(later).toBe(true);
     });
 });
