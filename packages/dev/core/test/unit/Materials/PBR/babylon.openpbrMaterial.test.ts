@@ -1368,6 +1368,37 @@ describe("OpenPBRMaterial", () => {
             vi.restoreAllMocks();
         });
 
+        it("keeps whether a custom environment BRDF is RGBD-encoded, in another engine", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const brdf = new Texture("brdf.png", scene);
+            brdf.isRGBD = true;
+            material.environmentBRDFTexture = brdf;
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+            const otherEngine = new NullEngine();
+
+            // Parsed in another engine, so the image can't come from the source's cache.
+            const parsed = OpenPBRMaterial.Parse(serialized, new Scene(otherEngine), "");
+            expect(parsed.environmentBRDFTexture?.isRGBD).toBe(true);
+
+            // And for a texture whose loading is deferred, once it loads. In an engine of its own, whose cache has no image to reuse.
+            const deferredEngine = new NullEngine();
+            const deferredScene = new Scene(deferredEngine);
+            deferredScene.useDelayedTextureLoading = true;
+            const deferred = OpenPBRMaterial.Parse(serialized, deferredScene, "").environmentBRDFTexture!;
+            expect(deferred.getInternalTexture()).toBeNull();
+            deferred.delayLoad();
+            expect(deferred.getInternalTexture()).not.toBeNull();
+            // A NullEngine loads no image, so this reports the load as the engine does once the image is loaded.
+            (deferred as Texture).onLoadObservable.notifyObservers(deferred as Texture);
+            expect(deferred.isRGBD).toBe(true);
+            deferredEngine.dispose();
+
+            // A table that isn't RGBD stays so.
+            brdf.isRGBD = false;
+            expect(roundTrip(material, new Scene(otherEngine)).environmentBRDFTexture?.isRGBD).toBe(false);
+            otherEngine.dispose();
+        });
+
         it("parses the other inputs when a texture fails to parse", () => {
             const serialized = JSON.parse(JSON.stringify(new OpenPBRMaterial("mat", scene).serialize()));
             serialized.baseColorTexture = { customType: "BABYLON.NotATexture", name: "unknown" };

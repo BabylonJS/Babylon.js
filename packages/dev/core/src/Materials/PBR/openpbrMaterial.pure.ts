@@ -2858,6 +2858,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             if (texture !== undefined) {
                 serializationObject.environmentBRDFTexture = texture;
             }
+            if (texture) {
+                // Whether the table is RGBD-encoded is kept on its image, which Texture.serialize doesn't write.
+                serializationObject.environmentBRDFTextureIsRGBD = this._environmentBRDFTexture!.isRGBD;
+            }
         }
 
         // Written only when _setEmissionCoat has been called, so other materials serialize as before.
@@ -2915,7 +2919,16 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         if (source.environmentBRDFTexture === null) {
             material._environmentBRDFTexture = null;
         } else if (source.environmentBRDFTexture) {
-            material._environmentBRDFTexture = _ParseTexture(source.environmentBRDFTexture, scene, rootUrl) ?? material._environmentBRDFTexture;
+            const texture = _ParseTexture(source.environmentBRDFTexture, scene, rootUrl);
+            if (texture) {
+                const isRGBD = !!source.environmentBRDFTextureIsRGBD;
+                texture.isRGBD = isRGBD;
+                // A deferred texture has no image to keep the flag on until it loads.
+                if (!texture.getInternalTexture()) {
+                    (texture as Texture).onLoadObservable?.addOnce(() => (texture.isRGBD = isRGBD));
+                }
+                material._environmentBRDFTexture = texture;
+            }
         }
 
         const emissionCoat = source._emissionCoat;
