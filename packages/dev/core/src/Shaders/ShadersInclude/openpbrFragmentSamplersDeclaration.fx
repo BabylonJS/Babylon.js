@@ -58,7 +58,12 @@
         #define backgroundRefractionUVW(p) eyeLayerProjectionCoords(p)
     #else
         uniform sampler2D backgroundRefractionSampler;
-        #define sampleBackgroundRefraction(c, l) texture2DLodEXT(backgroundRefractionSampler, c, l)
+        #ifdef LODBASEDMICROSFURACE
+            #define sampleBackgroundRefraction(c, l) texture2DLodEXT(backgroundRefractionSampler, c, l)
+        #else
+            // Without texture LOD (WebGL 1 without EXT_shader_texture_lod), the background is sampled at its base level (see openpbrBackgroundTransmission)
+            #define sampleBackgroundRefraction(c, l) texture2D(backgroundRefractionSampler, c)
+        #endif
         #define backgroundRefractionUVW(p) vec3(backgroundRefractionMatrix * (view * vec4(p, 1.0)))
     #endif
 #endif

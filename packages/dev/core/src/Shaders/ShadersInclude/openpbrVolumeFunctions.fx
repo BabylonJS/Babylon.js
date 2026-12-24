@@ -89,6 +89,9 @@ OpenPBRHomogeneousVolume computeOpenPBRSubsurfaceVolume(
     return volumeParams;
 }
 
+// The screen-space convolution of the subsurface scattering reads its textures with texelFetch, so it needs WebGL 2
+#ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING
+
 // SSS profile
 vec3 sss_pdf(float r, vec3 d)
 {
@@ -225,3 +228,5 @@ vec3 sss_convolve(sampler2D sss_irradiance_texture, sampler2D depth_texture, vec
                 weight_sum.g < 1e-5f ? unconvolved_irradiance.g : irradiance_sum.g / weight_sum.g,
                 weight_sum.b < 1e-5f ? unconvolved_irradiance.b : irradiance_sum.b / weight_sum.b);
 }
+
+#endif

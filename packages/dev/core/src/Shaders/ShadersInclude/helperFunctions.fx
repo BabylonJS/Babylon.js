@@ -251,21 +251,6 @@ float avg(vec3 value) {
     return dot(value, vec3(0.333333333));
 }
 
-#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
-// Some drivers (e.g. certain Android/Adreno implementations) default fragment-shader int/uint
-// precision to mediump, which silently corrupts the 32-bit bit manipulation below.
-precision highp int;
-
-uint extractBits(uint value, int offset, int width) {
-    return (value >> offset) & ((1u << width) - 1u);
-}
-
-// Returns the position of the only set bit in the value, only works if theres exactly 1 bit set
-int onlyBitPosition(uint value) {
-    // https://graphics.stanford.edu/~seander/bithacks.html#ZerosOnRightFloatCast
-    return (floatBitsToInt(float(value)) >> 23) - 0x7f;
-}
-
 vec3 singleScatterToMultiScatterAlbedo(vec3 rho_ss) {
   vec3 s = sqrt(max(vec3(1.0) - rho_ss, vec3(0.0)));
   return (vec3(1.0) - s) * (vec3(1.0) - vec3(0.139) * s) / (vec3(1.0) + vec3(1.17) * s);
@@ -290,6 +275,21 @@ float min3(vec3 v) {
 
 float max3(vec3 v) {
     return max(v.x, max(v.y, v.z));
+}
+
+#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
+// Some drivers (e.g. certain Android/Adreno implementations) default fragment-shader int/uint
+// precision to mediump, which silently corrupts the 32-bit bit manipulation below.
+precision highp int;
+
+uint extractBits(uint value, int offset, int width) {
+    return (value >> offset) & ((1u << width) - 1u);
+}
+
+// Returns the position of the only set bit in the value, only works if theres exactly 1 bit set
+int onlyBitPosition(uint value) {
+    // https://graphics.stanford.edu/~seander/bithacks.html#ZerosOnRightFloatCast
+    return (floatBitsToInt(float(value)) >> 23) - 0x7f;
 }
 
 float uint2float(uint i) {
