@@ -162,6 +162,18 @@ export function _ConvertToGLTFPBRMetallicRoughness(babylonStandardMaterial: Stan
  * @param glTFMaterial glTF material
  * @param babylonMaterial Babylon material
  */
+/**
+ * Gets the alpha of the base color factor exported for an OpenPBR material: its geometry opacity times the level of its
+ * geometry opacity texture, as the material composes them. The exported base color texture holds that texture without
+ * its level. OpenPBR does not use the material alpha.
+ * @param material The OpenPBR material
+ * @returns the alpha of the exported base color factor
+ * @internal
+ */
+export function _GetOpenPBRBaseColorAlpha(material: OpenPBRMaterial): number {
+    return material.geometryOpacity * (material.geometryOpacityTexture?.level ?? 1);
+}
+
 function SetAlphaMode(glTFMaterial: IMaterial, babylonMaterial: Material & { alphaCutOff?: number }): void {
     if (babylonMaterial.needAlphaBlending()) {
         glTFMaterial.alphaMode = MaterialAlphaMode.BLEND;
@@ -1106,8 +1118,7 @@ export class GLTFMaterialExporter {
     ): Promise<void> {
         SetAlphaMode(glTFMaterial, babylonPBRMaterial);
 
-        // OpenPBR's opacity is its geometry opacity: it does not use the material alpha.
-        const alpha = babylonPBRMaterial instanceof OpenPBRMaterial ? babylonPBRMaterial.geometryOpacity : babylonPBRMaterial.alpha;
+        const alpha = babylonPBRMaterial instanceof OpenPBRMaterial ? _GetOpenPBRBaseColorAlpha(babylonPBRMaterial) : babylonPBRMaterial.alpha;
         if (!metallicRoughness.baseColor.equalsWithEpsilon(White, Epsilon) || !Scalar.WithinEpsilon(alpha, 1, Epsilon)) {
             glTFPbrMetallicRoughness.baseColorFactor = [metallicRoughness.baseColor.r, metallicRoughness.baseColor.g, metallicRoughness.baseColor.b, alpha];
         }
@@ -1244,7 +1255,7 @@ export class GLTFMaterialExporter {
         };
 
         const albedoColor = babylonOpenPBRMaterial.baseColor;
-        const alpha = babylonOpenPBRMaterial.geometryOpacity;
+        const alpha = _GetOpenPBRBaseColorAlpha(babylonOpenPBRMaterial);
         if (albedoColor) {
             glTFPbrMetallicRoughness.baseColorFactor = [albedoColor.r, albedoColor.g, albedoColor.b, alpha];
         }

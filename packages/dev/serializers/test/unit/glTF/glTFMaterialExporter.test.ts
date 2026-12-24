@@ -8,6 +8,7 @@ import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { PBRMetallicRoughnessMaterial } from "core/Materials/PBR/pbrMetallicRoughnessMaterial";
 import { Color3 } from "core/Maths/math.color";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { VertexBuffer } from "core/Meshes/buffer";
 import { Logger } from "core/Misc/logger";
 import { Tools } from "core/Misc/tools";
 import { Scene } from "core/scene";
@@ -391,6 +392,28 @@ describe("glTF Exporter - material properties", () => {
         expect(baseColorFactor[1]).toBeCloseTo(0.4);
         expect(baseColorFactor[2]).toBeCloseTo(0.6);
         expect(baseColorFactor[3]).toBeCloseTo(0.25);
+    });
+
+    it("exports the level of an OpenPBR material's geometry opacity texture in the base color factor alpha", async () => {
+        // The color pass tests 0.75 times the texture's red, 1, times its level, 0.5: 0.375, below the cutoff. The exported
+        // base color texture holds the red channel without the level, so the factor must carry it for a viewer to agree.
+        const material = new OpenPBRMaterial("openpbr", testScene.scene);
+        material.transparencyMode = Material.MATERIAL_ALPHATEST;
+        material.baseColor = new Color3(0.2, 0.4, 0.6);
+        material.geometryOpacity = 0.75;
+        material.geometryOpacityTexture = createCachedTexture("opacity");
+        material.geometryOpacityTexture.level = 0.5;
+        material.alphaCutOff = 0.5;
+        const box = CreateBox("box", {}, testScene.scene);
+        // Without UVs, the export writes the factor alone: merging the base color and opacity textures needs a bake, which a
+        // NullEngine cannot render. The factor is the same either way.
+        box.removeVerticesData(VertexBuffer.UVKind);
+        box.material = material;
+
+        const exported = (await ExportGltfAsync(testScene.scene)).materials[0];
+
+        expect(exported.alphaMode).toBe("MASK");
+        expect(exported.pbrMetallicRoughness?.baseColorFactor?.[3]).toBeCloseTo(0.375);
     });
 
     const extensions: Record<string, Record<string, number | number[]>> = {

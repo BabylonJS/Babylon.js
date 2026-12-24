@@ -1,6 +1,7 @@
 import { type IMaterial, type IKHRMaterialsTransmission } from "babylonjs-gltf2interface";
 import { type IGLTFExporterExtensionV2 } from "../glTFExporterExtension";
 import { GLTFExporter } from "../glTFExporter";
+import { _GetOpenPBRBaseColorAlpha } from "../glTFMaterialExporter";
 import { type Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial.pure";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
@@ -140,7 +141,7 @@ export class KHR_materials_transmission implements IGLTFExporterExtensionV2 {
                 // texture is packed into the base color texture alpha. This is done on the lerp's input
                 // rather than its output; the lerp weight's alpha is 0, so the input alpha passes through
                 // unchanged into the exported base color.
-                const geometryOpacity = babylonMaterial.geometryOpacity;
+                const geometryOpacity = _GetOpenPBRBaseColorAlpha(babylonMaterial);
                 let baseColorTexture = babylonMaterial.baseColorTexture;
                 if (babylonMaterial.geometryOpacityTexture) {
                     // Pack base color RGB and the opacity texture into a single RGBA texture (mirrors GLTFMaterialExporter).
