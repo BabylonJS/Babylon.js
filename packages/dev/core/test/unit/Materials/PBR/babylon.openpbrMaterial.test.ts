@@ -19,6 +19,7 @@ import { Texture } from "core/Materials/Textures/texture";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
 import { ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
+import { NoiseProceduralTexture } from "core/Materials/Textures/Procedurals/noiseProceduralTexture";
 import { Logger } from "core/Misc/logger";
 import { GetDirectStore, GetMergedStore } from "core/Misc/decorators.functions";
 import { type Nullable } from "core/types";
@@ -1321,6 +1322,50 @@ describe("OpenPBRMaterial", () => {
             const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
 
             expect(parsed.baseColorTexture?.getInternalTexture()).toBe(image);
+        });
+
+        it("writes the textures Texture.Parse recreates from their own fields", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            // Baked pixels, a render target with its size, and a texture with a parser of its own.
+            material.baseColorTexture = Texture.CreateFromBase64String("data:image/png;base64,iVBORw0KGgo=", "pixels", scene);
+            material.coatWeightTexture = new RenderTargetTexture("target", 4, scene);
+            material.fuzzWeightTexture = new NoiseProceduralTexture("noise", 4, scene);
+
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+
+            expect(serialized.baseColorTexture?.base64String).toBe("data:image/png;base64,iVBORw0KGgo=");
+            expect(serialized.coatWeightTexture?.renderTargetSize).toBe(4);
+            expect(serialized.fuzzWeightTexture?.customType).toBe("BABYLON.NoiseProceduralTexture");
+            const parsed = OpenPBRMaterial.Parse(serialized, new Scene(engine), "");
+            expect(parsed.baseColorTexture?.name).toBe("pixels");
+            expect(parsed.coatWeightTexture).toBeInstanceOf(RenderTargetTexture);
+            expect(parsed.fuzzWeightTexture).toBeInstanceOf(NoiseProceduralTexture);
+        });
+
+        it("writes a data URI texture, which keeps its data in its name, every time it is serialized", () => {
+            const dataUri = "data:image/png;base64,iVBORw0KGgo=";
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = new Texture(dataUri, scene);
+
+            const first = JSON.parse(JSON.stringify(material.serialize()));
+            const second = JSON.parse(JSON.stringify(material.serialize()));
+
+            // Texture.serialize clears the url of a data URI and keeps the data in its name.
+            expect(first.baseColorTexture?.name).toBe(dataUri);
+            expect(second.baseColorTexture?.name).toBe(dataUri);
+            const otherEngine = new NullEngine();
+            const parsed = OpenPBRMaterial.Parse(second, new Scene(otherEngine), "");
+            expect(parsed.baseColorTexture?.getInternalTexture()?.url).toBe(dataUri);
+            otherEngine.dispose();
+        });
+
+        it("leaves out a dynamic texture without a canvas to read, as on Babylon Native", () => {
+            vi.spyOn(engine, "createCanvas").mockReturnValue({ width: 0, height: 0, getContext: () => ({}) } as unknown as ICanvas);
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = new DynamicTexture("dynamic", 16, scene);
+
+            expect(JSON.parse(JSON.stringify(material.serialize()))).not.toHaveProperty("baseColorTexture");
+            vi.restoreAllMocks();
         });
 
         it("parses the other inputs when a texture fails to parse", () => {

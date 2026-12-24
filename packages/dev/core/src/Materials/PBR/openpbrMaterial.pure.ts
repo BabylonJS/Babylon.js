@@ -140,23 +140,37 @@ function _IsTextureParsable(serialized: any): boolean {
 }
 
 /**
- * Whether a serialized 2D texture says where its image comes from: a URL, its pixels, or, with
- * Texture._SerializeInternalTextureUniqueId, the loaded image it shares. A Texture with none of them wraps an image it
- * didn't load, such as a multi render target or geometry buffer attachment or a depth texture. Its name is then only a
- * label, which Texture.Parse would load as a URL that never becomes ready, and the material would wait for it forever.
- * Render targets, cube textures and textures with a parser of their own carry their source in their own fields.
- * @param serialized defines the serialized texture
- * @returns true if the serialized texture has a source
+ * Whether Texture.Parse recreates a texture from its serialized form. This follows the branches of Texture.Parse, in
+ * its order, and must be kept in step with it:
+ * - a customType is parsed by that class, and a cube texture by CubeTexture.Parse;
+ * - a render target, mirror or not, is recreated from its size, or loaded from its baked pixels (_IsTextureParsable);
+ * - a video texture is loaded from its source or URL, when that is a URL and not a video element;
+ * - baked pixels (base64String) are loaded as such;
+ * - otherwise it loads the image from the serialized data: URI or from the name, or reuses the image of
+ *   internalTextureUniqueId. The name is a URL only for a texture that loaded its image from it, or will (deferred):
+ *   one made around an image it didn't load, such as a multi render target or geometry buffer attachment, a depth
+ *   texture, a dynamic texture without a canvas or an element texture, only has a label there, which would load an
+ *   image that never becomes ready. This is decided from the texture rather than its serialized form, which doesn't
+ *   say where the image came from: a data: URI, for instance, keeps its data in the name and clears its url.
+ * @param texture defines the texture
+ * @param serialized defines its serialized form
+ * @returns true if Texture.Parse recreates the texture
  */
-function _HasTextureSource(serialized: any): boolean {
-    return (
-        !!serialized.isRenderTarget ||
-        !!serialized.isCube ||
-        !!serialized.customType ||
-        !!serialized.url ||
-        !!serialized.base64String ||
-        serialized.internalTextureUniqueId !== undefined
-    );
+function _IsTextureRecreatable(texture: BaseTexture, serialized: any): boolean {
+    if (serialized.customType || (serialized.isCube && !serialized.isRenderTarget)) {
+        return true;
+    }
+    if (serialized.isRenderTarget) {
+        return _IsTextureParsable(serialized);
+    }
+    if (serialized.isVideo) {
+        return typeof (serialized.src ?? serialized.url) === "string";
+    }
+    if (serialized.base64String || serialized.internalTextureUniqueId !== undefined) {
+        return true;
+    }
+    const image = texture.getInternalTexture();
+    return !!serialized.name && (image ? image.source === InternalTextureSource.Url : texture.delayLoadState === Constants.DELAYLOADSTATE_NOTLOADED);
 }
 
 /**
@@ -167,7 +181,7 @@ function _HasTextureSource(serialized: any): boolean {
  */
 function _SerializeTexture(texture: Nullable<BaseTexture>): any {
     const serialized = texture?.serialize();
-    return serialized && _IsTextureParsable(serialized) && _HasTextureSource(serialized) ? serialized : undefined;
+    return serialized && _IsTextureRecreatable(texture!, serialized) ? serialized : undefined;
 }
 
 /**
