@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Mesh } from "core/Meshes/mesh";
+import { Material } from "core/Materials/material";
+import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
 import { STLFileLoader } from "loaders/STL/stlFileLoader.pure";
 import { STLExport } from "serializers/stl/stlSerializer";
@@ -12,6 +15,16 @@ function CreateTriangleMesh(name: string, scene: Scene): Mesh {
     mesh.setVerticesData(VertexBuffer.PositionKind, [0, 0, 0, 1, 0, 0, 0, 1, 0]);
     mesh.setIndices([0, 1, 2]);
     return mesh;
+}
+
+/** Signed volume of an ASCII STL. It is positive when the facets wind counter-clockwise seen from outside, as the format requires. */
+function GetSignedVolume(stl: string): number {
+    const v = Array.from(stl.matchAll(/vertex (\S+) (\S+) (\S+)/g), (match) => new Vector3(Number(match[1]), Number(match[2]), Number(match[3])));
+    let volume = 0;
+    for (let i = 0; i < v.length; i += 3) {
+        volume += Vector3.Dot(v[i], Vector3.Cross(v[i + 1], v[i + 2])) / 6;
+    }
+    return volume;
 }
 
 describe("STLExport", () => {
@@ -151,5 +164,54 @@ describe("STLExport", () => {
         expect(stl).toContain("solid Before\r\n");
         expect(stl).toContain("endsolid Before\r\n");
         expect(stl).not.toContain("After");
+    });
+
+    describe.each([false, true])("with useRightHandedSystem %s", (useRightHandedSystem) => {
+        beforeEach(() => {
+            scene.useRightHandedSystem = useRightHandedSystem;
+        });
+
+        it.each([
+            ["baked", false, false],
+            ["not baked", true, false],
+            ["supportInstancedMeshes", false, true],
+        ])("keeps the facets of a mesh with the opposite side orientation facing outwards (%s)", (_, doNotBakeTransform, supportInstancedMeshes) => {
+            const mesh = CreateBox("mesh", { size: 1 }, scene);
+            const expected = STLExport.CreateSTL([mesh], false) as string;
+
+            // The glTF, FBX and USD loaders create their meshes like this
+            mesh.flipFaces();
+            mesh.sideOrientation = useRightHandedSystem ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
+
+            const stl = STLExport.CreateSTL([mesh], false, "out", false, true, doNotBakeTransform, supportInstancedMeshes) as string;
+
+            expect(GetSignedVolume(stl)).toBeCloseTo(1);
+            expect(stl).toBe(expected);
+        });
+
+        it.each([
+            ["positive", new Vector3(1, 2, 3)],
+            ["mirrored on one axis", new Vector3(-1, 2, 3)],
+            ["mirrored on two axes", new Vector3(-1, -2, 3)],
+            ["mirrored on three axes", new Vector3(-1, -2, -3)],
+        ])("keeps the facets of meshes and instances facing outwards with a scaling %s (supportInstancedMeshes)", (_, scaling) => {
+            const source = CreateBox("source", { size: 1 }, scene);
+            const instance = source.createInstance("instance");
+            const mesh = CreateBox("mesh", { size: 1 }, scene);
+            for (const node of [instance, mesh]) {
+                node.position.set(4, 5, 6);
+                node.rotation.set(0.1, 0.2, 0.3);
+                node.scaling.copyFrom(scaling);
+            }
+
+            const instanceStl = STLExport.CreateSTL([instance], false, "out", false, true, false, true) as string;
+            const meshStl = STLExport.CreateSTL([mesh], false, "out", false, true, false, true) as string;
+            const bakedStl = STLExport.CreateSTL([mesh], false) as string;
+
+            expect(GetSignedVolume(bakedStl)).toBeCloseTo(6);
+            expect(GetSignedVolume(instanceStl)).toBeCloseTo(6);
+            expect(meshStl).toBe(bakedStl);
+            expect(instanceStl).toBe(bakedStl);
+        });
     });
 });
