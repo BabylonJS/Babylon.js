@@ -164,22 +164,30 @@ export function _ConvertToGLTFPBRMetallicRoughness(babylonStandardMaterial: Stan
  * @param babylonMaterial Babylon material
  */
 /**
- * Splits the opacity of an OpenPBR material between the alpha of its exported base color factor and a scale for the alpha
- * of its exported base color texture. The material multiplies its geometry opacity by the red channel of its geometry
+ * Splits the opacity of an OpenPBR material between the alpha of its exported base color factor and, when the product is
+ * above 1, the export's other means. The material multiplies its geometry opacity by the red channel of its geometry
  * opacity texture and by that texture's level; OpenPBR does not use the material alpha. glTF limits the factor to [0, 1],
- * so a product above 1 leaves the factor at 1 and scales the texture's alpha instead, which the export bakes as
- * min(1, red * scale) per texel (see _MergeOpenPBRBaseColorOpacityAsync). Without a texture, a geometry opacity above 1
- * draws as 1, so the factor is clamped to 1.
+ * so a product above 1 leaves the factor at 1, and:
+ * - a material that alpha tests without blending (MASK) keeps the texture as it is, and divides its alpha cutoff by the
+ *   product instead: `sample * product >= cutoff` is `sample >= cutoff / product`, filtered or not, and with a constant
+ *   opacity alone as well;
+ * - a blended material scales the texture's alpha, which the export bakes as min(1, red * scale) per texel (see
+ *   _MergeOpenPBRBaseColorOpacityAsync). Filtering the clamped texels approximates clamping the filtered sample, which
+ *   the material does, where neighboring texels straddle the clamp. Without a texture, an opacity above 1 draws as 1.
  * @param material The OpenPBR material
- * @returns the alpha of the exported base color factor, and the scale of the exported base color texture's alpha
+ * @returns the alpha of the exported base color factor, the scale of the exported base color texture's alpha, and the
+ * divisor of the exported alpha cutoff
  * @internal
  */
-export function _GetOpenPBRBaseColorAlpha(material: OpenPBRMaterial): { factor: number; textureScale: number } {
+export function _GetOpenPBRBaseColorAlpha(material: OpenPBRMaterial): { factor: number; textureScale: number; alphaCutoffDivisor: number } {
     const opacity = Math.max(0, material.geometryOpacity * (material.geometryOpacityTexture?.level ?? 1));
     if (opacity <= 1) {
-        return { factor: opacity, textureScale: 1 };
+        return { factor: opacity, textureScale: 1, alphaCutoffDivisor: 1 };
     }
-    return { factor: 1, textureScale: material.geometryOpacityTexture ? opacity : 1 };
+    if (!material.needAlphaBlending()) {
+        return { factor: 1, textureScale: 1, alphaCutoffDivisor: opacity };
+    }
+    return { factor: 1, textureScale: material.geometryOpacityTexture ? opacity : 1, alphaCutoffDivisor: 1 };
 }
 
 /**
@@ -211,8 +219,17 @@ export async function _MergeOpenPBRBaseColorOpacityAsync(name: string, material:
         return merged;
     }
 
-    // The processor writes bytes, so each texel's alpha stops at 1. It keeps the merged texture's sampling and transform.
-    const scaled = await MultiplyTexturesAsync(`${name} (opacity scaled)`, CreateTextureOperand(merged), CreateFactorOperand(new Color4(1, 1, 1, textureScale)), scene);
+    // The processor writes bytes, so each texel's alpha stops at 1. It keeps the merged texture's UV set, wrap modes and
+    // transform, and is given its sampling mode, which the exported sampler follows.
+    const scaled = await MultiplyTexturesAsync(
+        `${name} (opacity scaled)`,
+        CreateTextureOperand(merged),
+        CreateFactorOperand(new Color4(1, 1, 1, textureScale)),
+        scene,
+        undefined,
+        undefined,
+        { samplingMode: merged.samplingMode }
+    );
     merged.dispose();
     return scaled.texture!;
 }
@@ -1151,7 +1168,14 @@ export class GLTFMaterialExporter {
     ): Promise<void> {
         SetAlphaMode(glTFMaterial, babylonPBRMaterial);
 
-        const alpha = babylonPBRMaterial instanceof OpenPBRMaterial ? _GetOpenPBRBaseColorAlpha(babylonPBRMaterial).factor : babylonPBRMaterial.alpha;
+        let alpha = babylonPBRMaterial.alpha;
+        if (babylonPBRMaterial instanceof OpenPBRMaterial) {
+            const { factor, alphaCutoffDivisor } = _GetOpenPBRBaseColorAlpha(babylonPBRMaterial);
+            alpha = factor;
+            if (glTFMaterial.alphaCutoff !== undefined) {
+                glTFMaterial.alphaCutoff /= alphaCutoffDivisor;
+            }
+        }
         if (!metallicRoughness.baseColor.equalsWithEpsilon(White, Epsilon) || !Scalar.WithinEpsilon(alpha, 1, Epsilon)) {
             glTFPbrMetallicRoughness.baseColorFactor = [metallicRoughness.baseColor.r, metallicRoughness.baseColor.g, metallicRoughness.baseColor.b, alpha];
         }

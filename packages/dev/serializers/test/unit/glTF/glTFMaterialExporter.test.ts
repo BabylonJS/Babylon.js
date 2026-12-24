@@ -442,12 +442,16 @@ describe("glTF Exporter - material properties", () => {
     });
 
     it.each([
-        ["a level of 2", 1, 2, { factor: 1, textureScale: 2 }],
-        ["an opacity of 0.75 and a level of 2", 0.75, 2, { factor: 1, textureScale: 1.5 }],
-        ["a level of 0.5", 0.75, 0.5, { factor: 0.375, textureScale: 1 }],
-        ["an opacity of 1.5 without a texture", 1.5, undefined, { factor: 1, textureScale: 1 }],
-    ])("splits the OpenPBR opacity with %s between the base color factor and texture", (_name, geometryOpacity, level, expected) => {
+        ["a level of 2, blended", Material.MATERIAL_ALPHABLEND, 1, 2, { factor: 1, textureScale: 2, alphaCutoffDivisor: 1 }],
+        ["an opacity of 0.75 and a level of 2, blended", Material.MATERIAL_ALPHABLEND, 0.75, 2, { factor: 1, textureScale: 1.5, alphaCutoffDivisor: 1 }],
+        ["a level of 2, alpha tested and blended", Material.MATERIAL_ALPHATESTANDBLEND, 1, 2, { factor: 1, textureScale: 2, alphaCutoffDivisor: 1 }],
+        ["a level of 2, alpha tested", Material.MATERIAL_ALPHATEST, 1, 2, { factor: 1, textureScale: 1, alphaCutoffDivisor: 2 }],
+        ["an opacity of 1.5 without a texture, alpha tested", Material.MATERIAL_ALPHATEST, 1.5, undefined, { factor: 1, textureScale: 1, alphaCutoffDivisor: 1.5 }],
+        ["an opacity of 1.5 without a texture, blended", Material.MATERIAL_ALPHABLEND, 1.5, undefined, { factor: 1, textureScale: 1, alphaCutoffDivisor: 1 }],
+        ["a level of 0.5, alpha tested", Material.MATERIAL_ALPHATEST, 0.75, 0.5, { factor: 0.375, textureScale: 1, alphaCutoffDivisor: 1 }],
+    ])("splits the OpenPBR opacity with %s between the base color factor, texture and alpha cutoff", (_name, transparencyMode, geometryOpacity, level, expected) => {
         const material = new OpenPBRMaterial("openpbr", testScene.scene);
+        material.transparencyMode = transparencyMode;
         material.geometryOpacity = geometryOpacity;
         if (level !== undefined) {
             material.geometryOpacityTexture = createCachedTexture("opacity");
@@ -455,6 +459,34 @@ describe("glTF Exporter - material properties", () => {
         }
 
         expect(_GetOpenPBRBaseColorAlpha(material)).toEqual(expected);
+    });
+
+    it.each([
+        // Babylon keeps a sample when sample * 2 >= 0.75: at the filtered midpoint of red texels 0 and 1, 0.5 * 2 passes.
+        // The exported MASK keeps the texture as it is and must keep a sample when sample >= 0.375.
+        ["a geometry opacity texture at level 2", 1, 2, 0.375],
+        ["a geometry opacity of 1.5 without a texture", 1.5, undefined, 0.5],
+        ["a geometry opacity texture at level 0.5", 1, 0.5, 0.75],
+    ])("divides the exported alpha cutoff of an alpha-tested OpenPBR material by an opacity above 1, with %s", async (_name, geometryOpacity, level, expected) => {
+        const material = new OpenPBRMaterial("openpbr", testScene.scene);
+        material.transparencyMode = Material.MATERIAL_ALPHATEST;
+        material.geometryOpacity = geometryOpacity;
+        material.alphaCutOff = 0.75;
+        if (level !== undefined) {
+            material.geometryOpacityTexture = createCachedTexture("opacity");
+            material.geometryOpacityTexture.level = level;
+        }
+        const box = CreateBox("box", {}, testScene.scene);
+        // Without UVs, the export writes no texture, which a NullEngine could not merge; the Playwright test
+        // openpbrExportOpacity checks the exported texture.
+        box.removeVerticesData(VertexBuffer.UVKind);
+        box.material = material;
+
+        const exported = (await ExportGltfAsync(testScene.scene)).materials[0];
+
+        expect(exported.alphaMode).toBe("MASK");
+        expect(exported.alphaCutoff).toBeCloseTo(expected);
+        expect(exported.pbrMetallicRoughness?.baseColorFactor?.[3] ?? 1).toBeCloseTo(Math.min(1, geometryOpacity * (level ?? 1)));
     });
 
     const extensions: Record<string, Record<string, number | number[]>> = {

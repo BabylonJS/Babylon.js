@@ -5,9 +5,12 @@ import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 // OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
 const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
 
+// glTF sampler filters.
+const Nearest = 9728;
+
 /**
- * Exports to glTF an OpenPBR material whose geometry opacity texture has a level above 1, and reads back the alpha of the
- * exported base color factor and of the texels of the exported base color texture.
+ * Exports to glTF OpenPBR materials whose geometry opacity texture has a level above 1, and reads back the exported base
+ * color factor alpha, alpha cutoff and sampler, and the alpha of the texels of the exported base color texture.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateOpenPBRExportOpacityTests(engineName: "webgl2" | "webgpu") {
@@ -22,55 +25,91 @@ export function evaluateOpenPBRExportOpacityTests(engineName: "webgl2" | "webgpu
         try {
             const exported = await page.evaluate(async () => {
                 const BABYLON = window.BABYLON;
-                const scene = new BABYLON.Scene(window.engine!);
-                new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -2), scene);
-                const plane = BABYLON.MeshBuilder.CreatePlane("plane", {}, scene);
-                const material = new BABYLON.OpenPBRMaterial("openpbr", scene);
-                material.transparencyMode = BABYLON.Material.MATERIAL_ALPHABLEND;
-                // Red 64 and 191, which the level of 2 makes an opacity of about 0.5 and 1.5.
-                const opacity = BABYLON.RawTexture.CreateRGBATexture(
-                    new Uint8Array([64, 0, 0, 255, 191, 0, 0, 255]),
-                    2,
-                    1,
-                    scene,
-                    false,
-                    false,
-                    BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE
-                );
-                opacity.level = 2;
-                material.geometryOpacityTexture = opacity;
-                plane.material = material;
-                await scene.whenReadyAsync();
-
                 const exporter = (BABYLON as unknown as { GLTF2Export: { GLTFAsync(scene: unknown, name: string): Promise<{ files: Record<string, string | Blob> }> } })
                     .GLTF2Export;
-                const data = await exporter.GLTFAsync(scene, "test");
-                const text = (file: string | Blob) => (typeof file === "string" ? Promise.resolve(file) : file.text());
-                const gltf = JSON.parse(await text(data.files["test.gltf"]));
-                const pbr = gltf.materials[0].pbrMetallicRoughness;
-                const image = gltf.images[gltf.textures[pbr.baseColorTexture.index].source];
-                const bitmap = await createImageBitmap(data.files[image.uri] as Blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
-                const canvas = document.createElement("canvas");
-                canvas.width = bitmap.width;
-                canvas.height = bitmap.height;
-                const context = canvas.getContext("2d")!;
-                context.drawImage(bitmap, 0, 0);
-                const pixels = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
-                scene.dispose();
+                const text = async (file: string | Blob) => (typeof file === "string" ? file : await file.text());
+
+                // Exports a plane whose geometry opacity texture holds the two reds at a level of 2, sampled as the nearest texel.
+                const exportAsync = async (transparencyMode: number, reds: [number, number]) => {
+                    const scene = new BABYLON.Scene(window.engine!);
+                    new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -2), scene);
+                    const plane = BABYLON.MeshBuilder.CreatePlane("plane", {}, scene);
+                    const material = new BABYLON.OpenPBRMaterial("openpbr", scene);
+                    material.transparencyMode = transparencyMode;
+                    material.alphaCutOff = 0.75;
+                    const opacity = BABYLON.RawTexture.CreateRGBATexture(
+                        new Uint8Array([reds[0], 0, 0, 255, reds[1], 0, 0, 255]),
+                        2,
+                        1,
+                        scene,
+                        false,
+                        false,
+                        BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE
+                    );
+                    opacity.level = 2;
+                    material.geometryOpacityTexture = opacity;
+                    plane.material = material;
+                    await scene.whenReadyAsync();
+
+                    const data = await exporter.GLTFAsync(scene, "test");
+                    const gltf = JSON.parse(await text(data.files["test.gltf"]));
+                    const gltfMaterial = gltf.materials[0];
+                    const pbr = gltfMaterial.pbrMetallicRoughness;
+                    const texture = gltf.textures[pbr.baseColorTexture.index];
+                    const sampler = gltf.samplers?.[texture.sampler] ?? {};
+                    const bitmap = await createImageBitmap(data.files[gltf.images[texture.source].uri] as Blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+                    const canvas = document.createElement("canvas");
+                    canvas.width = bitmap.width;
+                    canvas.height = bitmap.height;
+                    const context = canvas.getContext("2d")!;
+                    context.drawImage(bitmap, 0, 0);
+                    const pixels = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
+                    scene.dispose();
+                    return {
+                        alphaMode: gltfMaterial.alphaMode as string | undefined,
+                        alphaCutoff: gltfMaterial.alphaCutoff as number | undefined,
+                        factorAlpha: (pbr.baseColorFactor ?? [1, 1, 1, 1])[3] as number,
+                        magFilter: sampler.magFilter as number | undefined,
+                        minFilter: sampler.minFilter as number | undefined,
+                        width: bitmap.width,
+                        alphas: [pixels[3], pixels[(bitmap.width - 1) * 4 + 3]],
+                    };
+                };
+
                 return {
-                    factorAlpha: (pbr.baseColorFactor ?? [1, 1, 1, 1])[3] as number,
-                    width: bitmap.width,
-                    alphas: [pixels[3], pixels[(bitmap.width - 1) * 4 + 3]],
+                    // Opacities of about 0.5 and 1.5.
+                    blend: await exportAsync(BABYLON.Material.MATERIAL_ALPHABLEND, [64, 191]),
+                    // Opacities of 0 and 2, alpha tested against 0.75.
+                    mask: await exportAsync(BABYLON.Material.MATERIAL_ALPHATEST, [0, 255]),
                 };
             });
 
             const message = JSON.stringify(exported);
-            // glTF limits the factor to [0, 1]. The texture takes the rest of the opacity, at most 1 per texel.
-            expect(exported.factorAlpha, message).toBeLessThanOrEqual(1);
-            expect(exported.factorAlpha, message).toBeCloseTo(1, 5);
-            expect(exported.width, message).toBe(2);
-            expect(Math.abs(exported.alphas[0] - 128), message).toBeLessThanOrEqual(2);
-            expect(exported.alphas[1], message).toBe(255);
+            const { blend, mask } = exported;
+            for (const result of [blend, mask]) {
+                // glTF limits the factor to [0, 1], and the texture keeps the source's nearest sampling.
+                expect(result.factorAlpha, message).toBeCloseTo(1, 5);
+                expect(result.width, message).toBe(2);
+                expect(result.magFilter, message).toBe(Nearest);
+                expect(result.minFilter, message).toBe(Nearest);
+            }
+
+            // Blended, the texture takes the rest of the opacity, at most 1 per texel.
+            expect(blend.alphaMode, message).toBe("BLEND");
+            expect(Math.abs(blend.alphas[0] - 128), message).toBeLessThanOrEqual(2);
+            expect(blend.alphas[1], message).toBe(255);
+
+            // Masked, the texture keeps the source's red, and the cutoff takes the level instead.
+            expect(mask.alphaMode, message).toBe("MASK");
+            expect(mask.alphas, message).toEqual([0, 255]);
+            expect(mask.alphaCutoff, message).toBeCloseTo(0.375, 5);
+            // Filtered between the two texels, Babylon keeps a sample when red * 2 >= 0.75, and a glTF viewer when the
+            // exported alpha times the factor reaches the exported cutoff. They must agree at every point of the edge.
+            for (let t = 0; t <= 1; t += 0.05) {
+                const babylonKeeps = (0 * (1 - t) + 1 * t) * 2 >= 0.75;
+                const exportedAlpha = ((mask.alphas[0] * (1 - t) + mask.alphas[1] * t) / 255) * mask.factorAlpha;
+                expect(exportedAlpha >= mask.alphaCutoff!, `${message} at ${t.toFixed(2)}`).toBe(babylonKeeps);
+            }
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
