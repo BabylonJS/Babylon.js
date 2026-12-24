@@ -270,5 +270,20 @@ describe("STLExport", () => {
             mesh.sideOrientation = useRightHandedSystem ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
             expect(STLExport.CreateSTL([mesh], false)).toBe(expected);
         });
+
+        it.each(["cloned", "merged"])("does not reverse the facets of a mesh %s after the handedness of the scene changes", (operation) => {
+            const mesh = CreateBox("mesh", { size: 1 }, scene);
+            const imported = CreateBox("imported", { size: 1 }, scene);
+            const expected = STLExport.CreateSTL([mesh], false) as string;
+            imported.flipFaces();
+            imported.sideOrientation = useRightHandedSystem ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
+
+            scene.useRightHandedSystem = !useRightHandedSystem;
+
+            for (const source of [mesh, imported]) {
+                const copy = operation === "cloned" ? source.clone("copy") : Mesh.MergeMeshes([source], false)!;
+                expect(STLExport.CreateSTL([copy], false)).toBe(expected);
+            }
+        });
     });
 });
