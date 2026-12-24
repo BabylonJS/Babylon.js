@@ -367,6 +367,32 @@ describe("glTF Exporter - material properties", () => {
         expect(exported.alphaCutoff).toBe(expected === "MASK" ? 0.3 : undefined);
     });
 
+    it.each([
+        // The color pass discards the whole mesh, and so must a glTF viewer.
+        ["alpha test", Material.MATERIAL_ALPHATEST, "MASK"],
+        ["alpha blend", Material.MATERIAL_ALPHABLEND, "BLEND"],
+        ["unset", null, "BLEND"],
+    ])("exports the geometry opacity of an OpenPBR material with a colored base in the %s transparency mode", async (_name, transparencyMode, expected) => {
+        const material = new OpenPBRMaterial("openpbr", testScene.scene);
+        material.transparencyMode = transparencyMode;
+        material.baseColor = new Color3(0.2, 0.4, 0.6);
+        material.geometryOpacity = 0.25;
+        material.alphaCutOff = 0.5;
+        CreateBox("box", {}, testScene.scene).material = material;
+
+        const exported = (await ExportGltfAsync(testScene.scene)).materials[0];
+
+        expect(exported.alphaMode).toBe(expected);
+        const baseColorFactor = exported.pbrMetallicRoughness?.baseColorFactor;
+        if (!baseColorFactor) {
+            throw new Error("Expected a base color factor");
+        }
+        expect(baseColorFactor[0]).toBeCloseTo(0.2);
+        expect(baseColorFactor[1]).toBeCloseTo(0.4);
+        expect(baseColorFactor[2]).toBeCloseTo(0.6);
+        expect(baseColorFactor[3]).toBeCloseTo(0.25);
+    });
+
     const extensions: Record<string, Record<string, number | number[]>> = {
         KHR_materials_ior: { ior: 1.8 },
         KHR_materials_emissive_strength: { emissiveStrength: 4 },
