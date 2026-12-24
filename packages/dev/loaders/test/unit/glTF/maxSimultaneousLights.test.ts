@@ -173,6 +173,36 @@ describe("glTF loader maxSimultaneousLights", () => {
         expect(appMaterial.maxSimultaneousLights).toBe(3);
     });
 
+    it("raises the scene's materials only for the scene's lights when an asset container load also adds a light to the scene", async () => {
+        addLights(2);
+        const appMaterial = new StandardMaterial("app", scene);
+        appMaterial.maxSimultaneousLights = 1;
+        registerGLTFExtension("test_scene_light", false, (loader) => ({
+            name: "test_scene_light",
+            enabled: true,
+            loadSceneAsync: () => {
+                new PointLight("extensionLight", Vector3.Zero(), loader.babylonScene);
+                return null;
+            },
+            dispose: () => {},
+        }));
+
+        let container;
+        try {
+            container = await LoadAssetContainerAsync(`data:${buildGltf("mixed", 5)}`, scene);
+        } finally {
+            unregisterGLTFExtension("test_scene_light");
+        }
+
+        expect(scene.lights).toHaveLength(3);
+        expect(container.lights).toHaveLength(5);
+        // The container's material gets the 3 scene lights plus its own 5; the scene's materials only see the 3 scene lights.
+        expect(getMaxLights(container.materials.find((material) => material.name === "mixed"))).toBe(8);
+        expect(appMaterial.maxSimultaneousLights).toBe(3);
+
+        container.dispose();
+    });
+
     it("counts the file's punctual lights for an asset container and leaves the scene's materials alone", async () => {
         addLights(3);
         const appMaterial = new StandardMaterial("app", scene);

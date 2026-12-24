@@ -3011,41 +3011,46 @@ export class GLTFLoader implements IGLTFLoader {
     /**
      * Makes sure the materials created by this load have a light slot for every light that can reach them:
      * the scene's lights plus, for an asset container load, the lights the container will hold, which are
-     * added to the scene later. The scene's other materials are only raised when the scene has lights it
-     * did not have before the load, as those lights reach every material. Changing maxSimultaneousLights
+     * added to the scene later. The scene's other materials are only raised, to the scene's light count, when
+     * the scene has lights it did not have before the load, as those lights reach every material. Changing maxSimultaneousLights
      * dirties a material and recompiles its effect, so the value is never lowered and only assigned when it changes.
      */
     private _raiseMaxSimultaneousLights(): void {
+        const raise = (material: Material, lightCount: number) => {
+            const mat = material as Material & { maxSimultaneousLights?: number };
+            if (mat.maxSimultaneousLights !== undefined && mat.maxSimultaneousLights < lightCount) {
+                mat.maxSimultaneousLights = lightCount;
+            }
+        };
+
         const sceneLights = this._babylonScene.lights;
-        let lightCount = sceneLights.length;
-        const addedLightsToScene = sceneLights.some((light) => !this._sceneLightsBeforeLoad.has(light));
+        let loadedLightCount = sceneLights.length;
         if (this._assetContainer) {
             // The container is filled with this list after the load.
             for (const light of this._babylonLights) {
                 if (sceneLights.indexOf(light) === -1 && !light.isDisposed()) {
-                    lightCount++;
+                    loadedLightCount++;
                 }
             }
         }
 
-        const materials = new Set<Material>(addedLightsToScene ? this._babylonScene.materials : []);
         if (this._gltf.materials) {
             for (const material of this._gltf.materials) {
                 if (material._data) {
                     for (const babylonDrawMode in material._data) {
-                        materials.add(material._data[babylonDrawMode].babylonMaterial);
+                        raise(material._data[babylonDrawMode].babylonMaterial, loadedLightCount);
                     }
                 }
             }
         }
         for (const babylonDrawMode in this._defaultBabylonMaterialData) {
-            materials.add(this._defaultBabylonMaterialData[babylonDrawMode]);
+            raise(this._defaultBabylonMaterialData[babylonDrawMode], loadedLightCount);
         }
 
-        for (const material of materials) {
-            const mat = material as Material & { maxSimultaneousLights?: number };
-            if (mat.maxSimultaneousLights !== undefined && mat.maxSimultaneousLights < lightCount) {
-                mat.maxSimultaneousLights = lightCount;
+        // The container's lights are not in the scene yet, so the scene's materials only count the scene's lights.
+        if (sceneLights.some((light) => !this._sceneLightsBeforeLoad.has(light))) {
+            for (const material of this._babylonScene.materials) {
+                raise(material, sceneLights.length);
             }
         }
     }
