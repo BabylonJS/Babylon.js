@@ -4,7 +4,10 @@ import { VertexBuffer } from "core/Buffers/buffer";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Mesh } from "core/Meshes/mesh";
+import { SubMesh } from "core/Meshes/subMesh";
 import { Material } from "core/Materials/material";
+import { MultiMaterial } from "core/Materials/multiMaterial";
+import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
 import { STLFileLoader } from "loaders/STL/stlFileLoader.pure";
@@ -212,6 +215,60 @@ describe("STLExport", () => {
             expect(GetSignedVolume(instanceStl)).toBeCloseTo(6);
             expect(meshStl).toBe(bakedStl);
             expect(instanceStl).toBe(bakedStl);
+        });
+
+        it("follows the side orientation of the material of each submesh", () => {
+            const mesh = CreateBox("mesh", { size: 1 }, scene);
+            const expected = STLExport.CreateSTL([mesh], false) as string;
+
+            // Reverse the indices of the second half and compensate with the side orientation of its material
+            const indices = Array.from(mesh.getIndices()!);
+            for (let i = 18; i < 36; i += 3) {
+                [indices[i + 1], indices[i + 2]] = [indices[i + 2], indices[i + 1]];
+            }
+            mesh.setIndices(indices);
+            mesh.subMeshes = [];
+            new SubMesh(0, 0, 24, 0, 18, mesh);
+            new SubMesh(1, 0, 24, 18, 18, mesh);
+
+            const multiMaterial = new MultiMaterial("multi", scene);
+            multiMaterial.subMaterials = [new StandardMaterial("default", scene), new StandardMaterial("reversed", scene)];
+            multiMaterial.subMaterials[1]!.sideOrientation = useRightHandedSystem ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
+            // The submaterials are rendered, not the multi material
+            multiMaterial.sideOrientation = multiMaterial.subMaterials[1]!.sideOrientation;
+            mesh.material = multiMaterial;
+
+            const instance = mesh.createInstance("instance");
+            expect(STLExport.CreateSTL([instance], false, "out", false, true, false, true)).toBe(expected);
+            expect(STLExport.CreateSTL([mesh], false)).toBe(expected);
+        });
+
+        it("follows the side orientation of the default material of the scene", () => {
+            const mesh = CreateBox("mesh", { size: 1 }, scene);
+            const expected = STLExport.CreateSTL([mesh], false) as string;
+
+            mesh.flipFaces();
+            scene.defaultMaterial.sideOrientation = useRightHandedSystem ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
+
+            expect(STLExport.CreateSTL([mesh], false)).toBe(expected);
+        });
+
+        it("does not reverse the facets when the handedness of the scene changes after the creation of the mesh", () => {
+            const mesh = CreateBox("mesh", { size: 1 }, scene);
+            const imported = CreateBox("imported", { size: 1 }, scene);
+            const expected = STLExport.CreateSTL([mesh], false) as string;
+            imported.flipFaces();
+            imported.sideOrientation = useRightHandedSystem ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
+
+            scene.useRightHandedSystem = !useRightHandedSystem;
+
+            expect(GetSignedVolume(expected)).toBeCloseTo(1);
+            expect(STLExport.CreateSTL([mesh], false)).toBe(expected);
+            expect(STLExport.CreateSTL([imported], false)).toBe(expected);
+
+            // The orientation of the new handedness, to render the mesh as before
+            mesh.sideOrientation = useRightHandedSystem ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
+            expect(STLExport.CreateSTL([mesh], false)).toBe(expected);
         });
     });
 });
