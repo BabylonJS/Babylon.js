@@ -2259,8 +2259,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         return this._realTimeFiltering;
     }
     public set realTimeFiltering(b: boolean) {
-        this._realTimeFiltering = b;
-        this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        if (this._realTimeFiltering !== b) {
+            this._realTimeFiltering = b;
+            this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        }
     }
 
     private _realTimeFilteringQuality: number = Constants.TEXTURE_FILTERING_QUALITY_LOW;
@@ -2272,8 +2274,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         return this._realTimeFilteringQuality;
     }
     public set realTimeFilteringQuality(n: number) {
-        this._realTimeFilteringQuality = n;
-        this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        if (this._realTimeFilteringQuality !== n) {
+            this._realTimeFilteringQuality = n;
+            this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        }
     }
 
     private _fuzzSampleNumber: number = 4;
@@ -2286,8 +2290,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         return this._fuzzSampleNumber;
     }
     public set fuzzSampleNumber(n: number) {
-        this._fuzzSampleNumber = n;
-        this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        if (this._fuzzSampleNumber !== n) {
+            this._fuzzSampleNumber = n;
+            this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        }
     }
 
     /**

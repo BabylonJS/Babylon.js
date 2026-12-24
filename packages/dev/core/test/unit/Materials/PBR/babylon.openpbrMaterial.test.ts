@@ -1142,6 +1142,27 @@ describe("OpenPBRMaterial", () => {
             expect(parsed._emissionCoatColorTexture.value?.name).toBe("color.png");
         });
 
+        // Cloning or parsing a batch of materials, as instantiateModelsToScene does, shouldn't go over the scene's
+        // submeshes for each one: the quality settings are serializable, so both assign them through their setters.
+        it("doesn't dirty the scene's submeshes when cloning or parsing a material with default settings", () => {
+            CreateBox("box", {}, scene);
+            const material = new OpenPBRMaterial("mat", scene);
+            const markDirty = vi.spyOn(OpenPBRMaterial.prototype as any, "_markAllSubMeshesAsDirty");
+
+            material.clone("clone");
+            OpenPBRMaterial.Parse(JSON.parse(JSON.stringify(material.serialize())), scene, "");
+            const settings = ["sssQuality", "refractionHighQualityBlur", "realTimeFiltering", "realTimeFilteringQuality", "fuzzSampleNumber"] as const;
+            for (const setting of settings) {
+                (material as any)[setting] = material[setting];
+            }
+            expect(markDirty).not.toHaveBeenCalled();
+
+            // A change still marks them.
+            material.fuzzSampleNumber = 8;
+            expect(markDirty).toHaveBeenCalledTimes(1);
+            markDirty.mockRestore();
+        });
+
         it("keeps the defaults of malformed values", () => {
             const parsed = OpenPBRMaterial.Parse(
                 {
