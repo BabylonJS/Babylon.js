@@ -140,13 +140,34 @@ function _IsTextureParsable(serialized: any): boolean {
 }
 
 /**
- * Serializes a texture of an OpenPBR input.
+ * Whether a serialized 2D texture says where its image comes from: a URL, its pixels, or, with
+ * Texture._SerializeInternalTextureUniqueId, the loaded image it shares. A Texture with none of them wraps an image it
+ * didn't load, such as a multi render target or geometry buffer attachment or a depth texture. Its name is then only a
+ * label, which Texture.Parse would load as a URL that never becomes ready, and the material would wait for it forever.
+ * Render targets, cube textures and textures with a parser of their own carry their source in their own fields.
+ * @param serialized defines the serialized texture
+ * @returns true if the serialized texture has a source
+ */
+function _HasTextureSource(serialized: any): boolean {
+    return (
+        !!serialized.isRenderTarget ||
+        !!serialized.isCube ||
+        !!serialized.customType ||
+        !!serialized.url ||
+        !!serialized.base64String ||
+        serialized.internalTextureUniqueId !== undefined
+    );
+}
+
+/**
+ * Serializes a texture of an OpenPBR input, if Parse can recreate it from its serialized form. A material clone shares
+ * the textures it can't copy, but serialization can't, so it leaves them out and the parsed input has no texture.
  * @param texture defines the texture
- * @returns the serialized texture, or undefined if there is none or it could not be parsed back
+ * @returns the serialized texture, or undefined if there is none or it could not be recreated
  */
 function _SerializeTexture(texture: Nullable<BaseTexture>): any {
     const serialized = texture?.serialize();
-    return serialized && _IsTextureParsable(serialized) ? serialized : undefined;
+    return serialized && _IsTextureParsable(serialized) && _HasTextureSource(serialized) ? serialized : undefined;
 }
 
 /**

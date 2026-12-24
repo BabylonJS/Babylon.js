@@ -1252,6 +1252,59 @@ describe("OpenPBRMaterial", () => {
             warn.mockRestore();
         });
 
+        // A texture that wraps an image it didn't load serializes with only its name, which Parse would load as a URL.
+        function createWrapper(name: string, source: InternalTextureSource): Texture {
+            const texture = new Texture(null, scene);
+            texture.name = name;
+            texture._texture = new InternalTexture(engine, source);
+            return texture;
+        }
+
+        it("leaves out the textures that wrap an image they didn't load", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            // As a multi render target or geometry buffer attachment, a depth texture, and a texture made around an image.
+            material.baseColorTexture = createWrapper("gBuffer", InternalTextureSource.MultiRenderTarget);
+            material.geometryOpacityTexture = createWrapper("depth", InternalTextureSource.Depth);
+            material.coatWeightTexture = createWrapper("image", InternalTextureSource.Unknown);
+            material.specularRoughnessTexture = new Texture("roughness.png", scene);
+            material._setEmissionCoat(0.5, new Color3(0.9, 0.8, 0.7), 1.6, material.baseColorTexture);
+
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+
+            expect(serialized).not.toHaveProperty("baseColorTexture");
+            expect(serialized).not.toHaveProperty("geometryOpacityTexture");
+            expect(serialized).not.toHaveProperty("coatWeightTexture");
+            expect(serialized._emissionCoat).not.toHaveProperty("weightTexture");
+            const target = new Scene(engine);
+            const parsed = OpenPBRMaterial.Parse(serialized, target, "") as any;
+            expect(parsed.baseColorTexture).toBeNull();
+            expect(parsed.geometryOpacityTexture).toBeNull();
+            expect(parsed.coatWeightTexture).toBeNull();
+            expect(parsed._emissionCoatWeightTexture.value).toBeNull();
+            expect(parsed.specularRoughnessTexture?.name).toBe("roughness.png");
+            expect(target.textures.map((texture) => texture.name)).not.toEqual(expect.arrayContaining(["gBuffer"]));
+        });
+
+        it("writes a texture that wraps a loaded image when its image is serialized by reference", () => {
+            const image = new InternalTexture(engine, InternalTextureSource.Url);
+            engine.getLoadedTexturesCache().push(image);
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = new Texture(null, scene, { internalTexture: image });
+            material.baseColorTexture.name = "image";
+            const serializeIds = Texture._SerializeInternalTextureUniqueId;
+            Texture._SerializeInternalTextureUniqueId = true;
+            let serialized: any;
+            try {
+                serialized = JSON.parse(JSON.stringify(material.serialize()));
+            } finally {
+                Texture._SerializeInternalTextureUniqueId = serializeIds;
+            }
+
+            const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
+
+            expect(parsed.baseColorTexture?.getInternalTexture()).toBe(image);
+        });
+
         it("parses the other inputs when a texture fails to parse", () => {
             const serialized = JSON.parse(JSON.stringify(new OpenPBRMaterial("mat", scene).serialize()));
             serialized.baseColorTexture = { customType: "BABYLON.NotATexture", name: "unknown" };
