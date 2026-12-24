@@ -3158,14 +3158,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         // Request the blue noise texture once the defines sample it, so that it loads while their effect compiles; isReady also
-        // starts a delayed load. Wait for it only if the effect drawing samples it, as bindForSubMesh binds it.
-        if (scene.texturesEnabled) {
-            const effectSamplesNoise = EffectUsesBlueNoiseSampler(subMesh.effect);
-            if (effectSamplesNoise || UsesBlueNoiseSampler(defines)) {
-                const noiseReady = !!OpenPBRMaterial._GetNoiseTexture(scene)?.isReady();
-                if (effectSamplesNoise && !noiseReady) {
-                    return false;
-                }
+        // starts a delayed load. Wait for it only if the effect drawing samples it, as bindForSubMesh binds it. Anisotropy, fuzz
+        // and scattering sample it whether or not the scene's textures are enabled.
+        const effectSamplesNoise = EffectUsesBlueNoiseSampler(subMesh.effect);
+        if (effectSamplesNoise || UsesBlueNoiseSampler(defines)) {
+            const noiseReady = !!OpenPBRMaterial._GetNoiseTexture(scene)?.isReady();
+            if (effectSamplesNoise && !noiseReady) {
+                return false;
             }
         }
 
@@ -3410,10 +3409,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
                 }
 
-                if (EffectUsesBlueNoiseSampler(effect)) {
-                    ubo.setTexture("blueNoiseSampler", OpenPBRMaterial._noiseTextures[this.getScene().uniqueId]);
-                }
-
                 if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
                     const irradiance = this.sssIrradianceTexture;
                     const depth = this.sssDepthTexture;
@@ -3431,6 +3426,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             // the defines last changed.
             if (EffectHasDefine(effect, "ENVIRONMENTBRDF")) {
                 ubo.setTexture("environmentBrdfSampler", this._environmentBRDFTexture);
+            }
+            if (EffectUsesBlueNoiseSampler(effect)) {
+                ubo.setTexture("blueNoiseSampler", OpenPBRMaterial._GetNoiseTexture(scene));
             }
 
             // OIT with depth peeling

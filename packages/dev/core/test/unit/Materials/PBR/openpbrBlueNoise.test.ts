@@ -247,6 +247,26 @@ describe("OpenPBR blue noise texture", () => {
         expect(boundNoise(noisy)).toBe(generated);
     });
 
+    it.each([
+        ["fuzz", { fuzz: true }],
+        ["anisotropy", { anisotropy: true }],
+    ])("is requested, waited for and bound for a material with %s while the scene's textures are disabled", async (_name, features) => {
+        // Anisotropy and fuzz don't depend on the scene's textures, and sample the noise either way.
+        scene.texturesEnabled = false;
+        const noisy = createMaterial("noisy", features);
+
+        expect(await settleAsync(noisy)).toBe(false);
+        expect(noisy.mesh.subMeshes[0].effect!.isReady()).toBe(true);
+        expect(samplesNoise(noisy.mesh.subMeshes[0].effect)).toBe(true);
+        expect(noise.requests).toHaveLength(1);
+
+        noise.requests[0].load();
+        expect(await settleAsync(noisy)).toBe(true);
+        const bound = boundNoise(noisy);
+        expect(bound).toBe(NoiseTextures[scene.uniqueId]);
+        expect(bound!.isReady()).toBe(true);
+    });
+
     it("keeps the texture that failed until the scene is disposed, while the engine's fallback image can still load into it", async () => {
         const fuzz = createMaterial("fuzz", { fuzz: true });
         await settleAsync(fuzz);
