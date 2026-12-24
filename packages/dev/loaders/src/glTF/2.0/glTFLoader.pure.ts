@@ -225,6 +225,7 @@ export class GLTFLoader implements IGLTFLoader {
     private _babylonScene: Scene;
     private _rootBabylonMesh: Nullable<TransformNode> = null;
     private _defaultBabylonMaterialData: { [drawMode: number]: Material } = {};
+    private _sceneLightsBeforeLoad = new Set<Light>();
     private readonly _postSceneLoadActions = new Array<() => void>();
     private readonly _materialAdapterCache = new WeakMap<Material, IMaterialLoadingAdapter>();
     private readonly _materialAdapters = new Set<IMaterialLoadingAdapter>();
@@ -398,6 +399,7 @@ export class GLTFLoader implements IGLTFLoader {
         (this._babylonScene as Nullable<Scene>) = null; // TODO
         this._rootBabylonMesh = null;
         this._defaultBabylonMaterialData = {};
+        this._sceneLightsBeforeLoad.clear();
         this._postSceneLoadActions.length = 0;
 
         this._parent.dispose();
@@ -474,6 +476,7 @@ export class GLTFLoader implements IGLTFLoader {
                 this._uniqueRootUrl = !rootUrl.startsWith("file:") && fileName ? rootUrl : `${rootUrl}${RandomGUID()}/`;
                 this._fileName = fileName;
                 this._allMaterialsDirtyRequired = false;
+                this._sceneLightsBeforeLoad = new Set(this._babylonScene.lights);
 
                 await this._loadExtensionsAsync();
 
@@ -3007,21 +3010,21 @@ export class GLTFLoader implements IGLTFLoader {
 
     /**
      * Makes sure the materials created by this load have a light slot for every light that can reach them:
-     * the scene's lights plus, for an asset container load, the lights this load left in the container, which
-     * are added to the scene later. The scene's other materials are only raised when lights created by this
-     * load are in the scene, as those lights reach every material. Changing maxSimultaneousLights dirties a
-     * material and recompiles its effect, so the value is never lowered and only assigned when it changes.
+     * the scene's lights plus, for an asset container load, the lights the container will hold, which are
+     * added to the scene later. The scene's other materials are only raised when the scene has lights it
+     * did not have before the load, as those lights reach every material. Changing maxSimultaneousLights
+     * dirties a material and recompiles its effect, so the value is never lowered and only assigned when it changes.
      */
     private _raiseMaxSimultaneousLights(): void {
         const sceneLights = this._babylonScene.lights;
         let lightCount = sceneLights.length;
-        let addedLightsToScene = false;
-        for (const light of this._babylonLights) {
-            if (sceneLights.indexOf(light) !== -1) {
-                addedLightsToScene = true;
-            } else if (this._assetContainer && light._parentContainer === this._assetContainer && !light.isDisposed()) {
-                // The container is filled after the load, so its lights are the ones still pointing at it.
-                lightCount++;
+        const addedLightsToScene = sceneLights.some((light) => !this._sceneLightsBeforeLoad.has(light));
+        if (this._assetContainer) {
+            // The container is filled with this list after the load.
+            for (const light of this._babylonLights) {
+                if (sceneLights.indexOf(light) === -1 && !light.isDisposed()) {
+                    lightCount++;
+                }
             }
         }
 

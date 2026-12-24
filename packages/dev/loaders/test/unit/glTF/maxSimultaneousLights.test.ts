@@ -8,6 +8,7 @@ import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
 import "loaders/glTF/2.0/glTFLoader";
 import "loaders/glTF/2.0/Extensions/KHR_lights_punctual";
+import { registerGLTFExtension, unregisterGLTFExtension } from "loaders/glTF/2.0/glTFLoaderExtensionRegistry";
 
 /**
  * Builds a glTF with one triangle that uses a named material, plus `lightCount` KHR_lights_punctual point lights.
@@ -144,6 +145,32 @@ describe("glTF loader maxSimultaneousLights", () => {
         expect(getMaxLights(scene.getMaterialByName("partial"))).toBe(4);
         // The one imported light left in the scene still reaches the application's material.
         expect(appMaterial.maxSimultaneousLights).toBe(4);
+    });
+
+    it("raises the scene's materials for a light that a custom extension creates in the scene", async () => {
+        addLights(2);
+        const appMaterial = new StandardMaterial("app", scene);
+        appMaterial.maxSimultaneousLights = 2;
+        registerGLTFExtension("test_scene_light", false, (loader) => ({
+            name: "test_scene_light",
+            enabled: true,
+            loadSceneAsync: () => {
+                new PointLight("extensionLight", Vector3.Zero(), loader.babylonScene);
+                return null;
+            },
+            dispose: () => {},
+        }));
+
+        try {
+            await AppendSceneAsync(`data:${buildGltf("custom")}`, scene);
+        } finally {
+            unregisterGLTFExtension("test_scene_light");
+        }
+
+        expect(scene.getLightByName("extensionLight")).toBeTruthy();
+        expect(scene.lights).toHaveLength(3);
+        expect(getMaxLights(scene.getMaterialByName("custom"))).toBe(4);
+        expect(appMaterial.maxSimultaneousLights).toBe(3);
     });
 
     it("counts the file's punctual lights for an asset container and leaves the scene's materials alone", async () => {
