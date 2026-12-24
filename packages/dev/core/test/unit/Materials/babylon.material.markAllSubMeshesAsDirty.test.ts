@@ -1182,4 +1182,72 @@ describe("Material._markAllSubMeshesAsDirty", function () {
             expect(hooked._canDeferImageProcessingDirty() || hooked._canDeferMarkAsDirty()).toBe(false);
         });
     });
+
+    describe("runs no accessor to check whether a marking can be deferred", () => {
+        it("marks a material before the getScene accessor of the next one throws, in markAllMaterialsAsDirty", () => {
+            const a = new StandardMaterial("a", scene);
+            const b = new StandardMaterial("b", scene);
+            const meshes = [box("withA", a), box("withB", b)];
+            meshes.forEach((mesh) => prepare(mesh));
+            const defines = liveDefines();
+            defines.forEach((d) => d.markAsProcessed());
+            Object.defineProperty(b, "getScene", {
+                configurable: true,
+                get: () => {
+                    throw new Error("getScene");
+                },
+            });
+            try {
+                expect(() => scene.markAllMaterialsAsDirty(Material.TextureDirtyFlag)).toThrow("getScene");
+            } finally {
+                delete (b as unknown as { getScene?: unknown }).getScene;
+            }
+            expect([...defines].filter(([, d]) => d._areTexturesDirty).map(([id]) => id)).toEqual(["withA.0"]);
+        });
+
+        it("marks a material before an accessor of the next one runs, on an image processing change", () => {
+            const a = new StandardMaterial("a", scene);
+            const b = new StandardMaterial("b", scene);
+            const meshes = [box("withA", a), box("withB", b)];
+            meshes.forEach((mesh) => prepare(mesh));
+            const defines = liveDefines().get("withA.0")!;
+            defines.markAsProcessed();
+            const seen: boolean[] = [];
+            const method = Material.prototype["_markAllSubMeshesAsImageProcessingDirty" as keyof Material];
+            Object.defineProperty(b, "_markAllSubMeshesAsImageProcessingDirty", {
+                configurable: true,
+                get: () => {
+                    seen.push(defines._areImageProcessingDirty);
+                    return method;
+                },
+            });
+            scene.imageProcessingConfiguration.exposure = 2;
+            delete (b as unknown as { _markAllSubMeshesAsImageProcessingDirty?: unknown })._markAllSubMeshesAsImageProcessingDirty;
+            // read by b's own observer only, after a was marked
+            expect(seen.length).toBeGreaterThan(0);
+            expect(seen.every((dirty) => dirty)).toBe(true);
+        });
+
+        it("marks a material before a field accessor of the next one runs, in markAllMaterialsAsDirty", () => {
+            const a = new StandardMaterial("a", scene);
+            const b = new StandardMaterial("b", scene);
+            const meshes = [box("withA", a), box("withB", b)];
+            meshes.forEach((mesh) => prepare(mesh));
+            const defines = liveDefines().get("withA.0")!;
+            defines.markAsProcessed();
+            const seen: boolean[] = [];
+            Object.defineProperty(b, "_blockDirtyMechanism", {
+                configurable: true,
+                get: () => {
+                    seen.push(defines._areTexturesDirty);
+                    return false;
+                },
+            });
+            scene.markAllMaterialsAsDirty(Material.TextureDirtyFlag);
+            Object.defineProperty(b, "_blockDirtyMechanism", { configurable: true, writable: true, value: false });
+            // read by b's own marking only, after a was marked
+            expect(seen.length).toBeGreaterThan(0);
+            expect(seen.every((dirty) => dirty)).toBe(true);
+        });
+    });
 });

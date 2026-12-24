@@ -53,7 +53,7 @@ import { SerializationHelper } from "../Misc/decorators.serialization";
 import { ShaderLanguage } from "./shaderLanguage";
 import { type IAssetContainer } from "core/IAssetContainer";
 import { IsWrapper } from "./drawWrapper.functions";
-import { DeferMaterialDirtyMarking, IsMaterialDirtyBatchOpen, type IDeferredMaterialDirtyMarking } from "./materialDirtyBatch.functions";
+import { DeferMaterialDirtyMarking, GetInheritedMethod, IsMaterialDirtyBatchOpen, type IDeferredMaterialDirtyMarking } from "./materialDirtyBatch.functions";
 
 declare let BABYLON: any;
 
@@ -2118,7 +2118,10 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * @internal
      */
     public _canDeferImageProcessingDirty(): boolean {
-        return this._markAllSubMeshesAsImageProcessingDirty === Material.prototype._markAllSubMeshesAsImageProcessingDirty && this._marksWithOwnCodeOnly();
+        return (
+            GetInheritedMethod(this, "_markAllSubMeshesAsImageProcessingDirty") === Material.prototype._markAllSubMeshesAsImageProcessingDirty &&
+            Material._MarksWithOwnCodeOnly(this)
+        );
     }
 
     /**
@@ -2127,26 +2130,42 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * @internal
      */
     public _canDeferMarkAsDirty(): boolean {
-        return this.markAsDirty === Material.prototype.markAsDirty && this._marksWithOwnCodeOnly();
+        return GetInheritedMethod(this, "markAsDirty") === Material.prototype.markAsDirty && Material._MarksWithOwnCodeOnly(this);
     }
 
     /**
      * Checks the code that marking runs besides the marking methods, while the markings of other materials can be pending in a batch, and
-     * after recording this one: getScene (called before and after recording) and _markAllSubMeshesAsDirty are Material's, and the scene is
-     * a Scene whose blockMaterialDirtyMechanism and resetCachedMaterial are Scene's
+     * after recording this one: getScene (called before and after recording) and _markAllSubMeshesAsDirty are Material's, the fields the
+     * marking reads are plain fields of the material, and the scene is a Scene whose blockMaterialDirtyMechanism and resetCachedMaterial are
+     * Scene's. Nothing is read through an accessor, so that the check itself runs no other code.
+     * @param material the material
      * @returns true if all of that is Babylon's own code
      */
-    private _marksWithOwnCodeOnly(): boolean {
-        if (this.getScene !== Material.prototype.getScene || this._markAllSubMeshesAsDirty !== Material.prototype._markAllSubMeshesAsDirty) {
+    private static _MarksWithOwnCodeOnly(material: Material): boolean {
+        if (
+            GetInheritedMethod(material, "getScene") !== Material.prototype.getScene ||
+            GetInheritedMethod(material, "_markAllSubMeshesAsDirty") !== Material.prototype._markAllSubMeshesAsDirty
+        ) {
             return false;
         }
-        const scene = this._scene;
+        const fields = Material._MarkingFields;
+        for (let i = 0; i < fields.length; i++) {
+            const descriptor = Object.getOwnPropertyDescriptor(material, fields[i]);
+            if (!descriptor || !("value" in descriptor)) {
+                return false;
+            }
+        }
+        const scene = Object.getOwnPropertyDescriptor(material, "_scene")!.value;
         return (
+            !!scene &&
             Object.getPrototypeOf(scene) === Scene.prototype &&
             !Object.prototype.hasOwnProperty.call(scene, "blockMaterialDirtyMechanism") &&
             !Object.prototype.hasOwnProperty.call(scene, "resetCachedMaterial")
         );
     }
+
+    /** The fields of a material that its marking reads or writes */
+    private static readonly _MarkingFields = ["_scene", "_blockDirtyMechanism", "_drawCacheVersion"];
 
     private static _CopyDirtyCallBacks(): (defines: MaterialDefines) => void {
         const callbacks = Material._DirtyCallbackArray.slice();

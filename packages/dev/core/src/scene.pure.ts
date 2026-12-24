@@ -75,7 +75,7 @@ import { type MorphTargetManager } from "./Morph/morphTargetManager";
 import { type PostProcess } from "./PostProcesses/postProcess.pure";
 import { type TAAMaterialManager } from "./PostProcesses/RenderPipeline/Pipelines/taaMaterialManager.pure";
 import { type Material } from "./Materials/material.pure";
-import { BeginMaterialDirtyBatch, EndMaterialDirtyBatch } from "./Materials/materialDirtyBatch.functions";
+import { BeginMaterialDirtyBatch, CanDeferMarkAsDirty, EndMaterialDirtyBatch } from "./Materials/materialDirtyBatch.functions";
 import { type BaseTexture } from "./Materials/Textures/baseTexture.pure";
 import { type Geometry } from "./Meshes/geometry";
 import { type TransformNode } from "./Meshes/transformNode.pure";
@@ -8017,7 +8017,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         let index = 0;
         while (index < materials.length) {
             let end = index;
-            while (end < materials.length && materials[end]._canDeferMarkAsDirty()) {
+            while (end < materials.length && CanDeferMarkAsDirty(materials[end])) {
                 end++;
             }
             if (end === index) {

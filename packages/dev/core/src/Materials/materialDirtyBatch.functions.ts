@@ -24,15 +24,47 @@ interface IDeferredSceneMarkings {
 
 let BatchDepth = 0;
 let DeferredScenes: Nullable<Map<Scene, IDeferredSceneMarkings>> = null;
-let MaterialDirtyObservers: Nullable<WeakMap<object, IMaterialDirtyObserverOwner>> = null;
+let MaterialDirtyObservers: Nullable<WeakMap<object, object>> = null;
 
 /**
  * @internal
- * The material that added an observer flagged with FlagMaterialDirtyObserver
+ * Gets the function a property name resolves to on an object, without calling any accessor: the value of the first data property found on
+ * the prototype chain
+ * @param object the object
+ * @param name the name of the property
+ * @returns the function, or undefined if the object has the property itself, or if it resolves to an accessor or to a value that is not a
+ * function
  */
-export interface IMaterialDirtyObserverOwner {
-    /** @returns true if the material marks its image processing defines dirty with Material's own code only, which a batch can defer */
-    _canDeferImageProcessingDirty(): boolean;
+export function GetInheritedMethod(object: object, name: string): Function | undefined {
+    if (Object.prototype.hasOwnProperty.call(object, name)) {
+        return undefined;
+    }
+    for (let prototype = Object.getPrototypeOf(object); prototype; prototype = Object.getPrototypeOf(prototype)) {
+        const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+        if (descriptor) {
+            return typeof descriptor.value === "function" ? descriptor.value : undefined;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * @internal
+ * Gets the function of the first class of an object's prototype chain that defines a property name, without calling any accessor: the base
+ * implementation, whatever the subclasses or the object itself define
+ * @param object the object
+ * @param name the name of the property
+ * @returns the function, or undefined if the property is not defined as a function by the first class that defines it
+ */
+export function GetRootMethod(object: object, name: string): Function | undefined {
+    let method: Function | undefined = undefined;
+    for (let prototype = Object.getPrototypeOf(object); prototype; prototype = Object.getPrototypeOf(prototype)) {
+        const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+        if (descriptor) {
+            method = typeof descriptor.value === "function" ? descriptor.value : undefined;
+        }
+    }
+    return method;
 }
 
 /**
@@ -95,15 +127,30 @@ export function DeferMaterialDirtyMarking(scene: Scene, marking: IDeferredMateri
  * @param observer the observer
  * @param material the material that added it
  */
-export function FlagMaterialDirtyObserver(observer: object, material: IMaterialDirtyObserverOwner): void {
+export function FlagMaterialDirtyObserver(observer: object, material: object): void {
     (MaterialDirtyObservers ??= new WeakMap()).set(observer, material);
 }
 
 /**
  * @internal
  * @param observer the observer
- * @returns true if the observer was flagged with FlagMaterialDirtyObserver and its material runs no code of its own to mark itself dirty
+ * @returns true if the observer was flagged with FlagMaterialDirtyObserver and its material runs no code of its own to mark itself dirty. The
+ * check is Material's own _canDeferImageProcessingDirty, found without calling accessors, so that it runs no other code either
  */
 export function IsMaterialDirtyObserver(observer: object): boolean {
-    return !!MaterialDirtyObservers?.get(observer)?._canDeferImageProcessingDirty();
+    const material = MaterialDirtyObservers?.get(observer);
+    const canDefer = material && GetRootMethod(material, "_canDeferImageProcessingDirty");
+    return !!canDefer && canDefer.call(material) === true;
+}
+
+/**
+ * @internal
+ * @param material the material
+ * @returns true if the markAsDirty of the material runs no code of its own, so that a batch can defer its marking (see
+ * Scene.markAllMaterialsAsDirty). The check is Material's own _canDeferMarkAsDirty, found without calling accessors, so that it runs no other
+ * code either
+ */
+export function CanDeferMarkAsDirty(material: object): boolean {
+    const canDefer = GetRootMethod(material, "_canDeferMarkAsDirty");
+    return !!canDefer && canDefer.call(material) === true;
 }
