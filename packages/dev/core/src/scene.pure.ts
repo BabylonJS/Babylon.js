@@ -8010,23 +8010,26 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
-        // Consecutive materials whose markAsDirty only runs Material's own code are marked in a batch, which walks the scene once for all of
-        // them; the batch is applied before a material that runs code of its own is marked
-        let batchOpen = false;
-        try {
-            for (const material of this.materials) {
-                const deferred = material._canDeferMarkAsDirty();
-                if (deferred && !batchOpen) {
-                    batchOpen = true;
-                    BeginMaterialDirtyBatch();
-                } else if (!deferred && batchOpen) {
-                    batchOpen = false;
-                    EndMaterialDirtyBatch();
-                }
-                material.markAsDirty(flag);
+        // Consecutive materials whose marking only runs Babylon's own code are marked in a batch, which walks the scene once for all of them.
+        // The materials of a batch are all checked before it opens, so that nothing else runs while a marking is pending; a material that
+        // runs code of its own is marked on its own, with no batch open
+        const materials = this.materials;
+        let index = 0;
+        while (index < materials.length) {
+            let end = index;
+            while (end < materials.length && materials[end]._canDeferMarkAsDirty()) {
+                end++;
             }
-        } finally {
-            if (batchOpen) {
+            if (end === index) {
+                materials[index++].markAsDirty(flag);
+                continue;
+            }
+            BeginMaterialDirtyBatch();
+            try {
+                for (; index < end; index++) {
+                    materials[index].markAsDirty(flag);
+                }
+            } finally {
                 EndMaterialDirtyBatch();
             }
         }

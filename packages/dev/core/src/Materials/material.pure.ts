@@ -23,7 +23,7 @@ import { type ShadowDepthWrapper } from "./shadowDepthWrapper";
 import { type IMaterialContext } from "../Engines/IMaterialContext";
 import { DrawWrapper } from "./drawWrapper";
 import { MaterialStencilState } from "./materialStencilState";
-import { ScenePerformancePriority, type Scene } from "../scene.pure";
+import { ScenePerformancePriority, Scene } from "../scene.pure";
 import {
     type MaterialPluginDisposed,
     type MaterialPluginIsReadyForSubMesh,
@@ -2113,24 +2113,39 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     };
 
     /**
-     * @returns true if marking the image processing defines dirty only runs Material's own code, so that a batch can defer the marking
+     * @returns true if marking the image processing defines dirty only runs Babylon's own code, so that a batch can defer the marking
      * without deferring it across code of a subclass (see ImageProcessingConfiguration._updateParameters)
      * @internal
      */
     public _canDeferImageProcessingDirty(): boolean {
-        return (
-            this._markAllSubMeshesAsImageProcessingDirty === Material.prototype._markAllSubMeshesAsImageProcessingDirty &&
-            this._markAllSubMeshesAsDirty === Material.prototype._markAllSubMeshesAsDirty
-        );
+        return this._markAllSubMeshesAsImageProcessingDirty === Material.prototype._markAllSubMeshesAsImageProcessingDirty && this._marksWithOwnCodeOnly();
     }
 
     /**
-     * @returns true if markAsDirty only runs Material's own code, so that a batch can defer the marking without deferring it across code of a
+     * @returns true if markAsDirty only runs Babylon's own code, so that a batch can defer the marking without deferring it across code of a
      * subclass (see Scene.markAllMaterialsAsDirty)
      * @internal
      */
     public _canDeferMarkAsDirty(): boolean {
-        return this.markAsDirty === Material.prototype.markAsDirty && this._markAllSubMeshesAsDirty === Material.prototype._markAllSubMeshesAsDirty;
+        return this.markAsDirty === Material.prototype.markAsDirty && this._marksWithOwnCodeOnly();
+    }
+
+    /**
+     * Checks the code that marking runs besides the marking methods, while the markings of other materials can be pending in a batch, and
+     * after recording this one: getScene (called before and after recording) and _markAllSubMeshesAsDirty are Material's, and the scene is
+     * a Scene whose blockMaterialDirtyMechanism and resetCachedMaterial are Scene's
+     * @returns true if all of that is Babylon's own code
+     */
+    private _marksWithOwnCodeOnly(): boolean {
+        if (this.getScene !== Material.prototype.getScene || this._markAllSubMeshesAsDirty !== Material.prototype._markAllSubMeshesAsDirty) {
+            return false;
+        }
+        const scene = this._scene;
+        return (
+            Object.getPrototypeOf(scene) === Scene.prototype &&
+            !Object.prototype.hasOwnProperty.call(scene, "blockMaterialDirtyMechanism") &&
+            !Object.prototype.hasOwnProperty.call(scene, "resetCachedMaterial")
+        );
     }
 
     private static _CopyDirtyCallBacks(): (defines: MaterialDefines) => void {

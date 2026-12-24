@@ -1080,4 +1080,106 @@ describe("Material._markAllSubMeshesAsDirty", function () {
         scene.imageProcessingConfiguration.onUpdateParameters.remove(observer);
         expect(later).toBe(true);
     });
+
+    describe("never defers a marking across getScene or scene code that is not Babylon's own", () => {
+        /** A material whose getScene runs code of its own, armed by the test */
+        class SceneHookMaterial extends StandardMaterial {
+            public onGetScene: Nullable<() => void> = null;
+            public override getScene() {
+                this.onGetScene?.();
+                return super.getScene();
+            }
+        }
+
+        it("marks a material whose getScene removes its mesh after its marking, in markAllMaterialsAsDirty", () => {
+            const a = new SceneHookMaterial("a", scene);
+            const mesh = box("mesh", a);
+            prepare(mesh);
+            const defines = liveDefines().get("mesh.0")!;
+            defines.markAsProcessed();
+            let calls = 0;
+            // markAsDirty calls getScene three times: to check the dirty mechanism, to mark the submeshes, and to reset the cached material
+            a.onGetScene = () => {
+                if (++calls === 3) {
+                    scene.removeMesh(mesh);
+                }
+            };
+            scene.markAllMaterialsAsDirty(Material.TextureDirtyFlag);
+            a.onGetScene = null;
+            scene.addMesh(mesh);
+            expect(calls).toBe(3);
+            expect(defines._areTexturesDirty).toBe(true);
+        });
+
+        it("marks a material before the getScene of the next material removes its mesh, on an image processing change", () => {
+            const a = new StandardMaterial("a", scene);
+            const b = new SceneHookMaterial("b", scene);
+            const meshes = [box("withA", a), box("withB", b)];
+            meshes.forEach((mesh) => prepare(mesh));
+            const defines = liveDefines().get("withA.0")!;
+            defines.markAsProcessed();
+            b.onGetScene = () => {
+                b.onGetScene = null;
+                scene.removeMesh(meshes[0]);
+            };
+            scene.imageProcessingConfiguration.exposure = 2;
+            b.onGetScene = null;
+            scene.addMesh(meshes[0]);
+            expect(defines._areImageProcessingDirty).toBe(true);
+        });
+
+        it("marks a material before a resetCachedMaterial of the scene's own removes its mesh, in markAllMaterialsAsDirty", () => {
+            const a = new StandardMaterial("a", scene);
+            const b = new StandardMaterial("b", scene);
+            const meshes = [box("withA", a), box("withB", b)];
+            meshes.forEach((mesh) => prepare(mesh));
+            const defines = liveDefines().get("withA.0")!;
+            defines.markAsProcessed();
+            const resetCachedMaterial = scene.resetCachedMaterial;
+            scene.resetCachedMaterial = () => {
+                scene.resetCachedMaterial = resetCachedMaterial; // once, after a has been marked
+                scene.removeMesh(meshes[0]);
+            };
+            scene.markAllMaterialsAsDirty(Material.TextureDirtyFlag);
+            scene.addMesh(meshes[0]);
+            expect(defines._areTexturesDirty).toBe(true);
+        });
+
+        it("marks a material before a scene subclass's resetCachedMaterial removes its mesh, in markAllMaterialsAsDirty", () => {
+            let onReset: Nullable<() => void> = null;
+            class HookScene extends Scene {
+                public override resetCachedMaterial() {
+                    onReset?.();
+                    super.resetCachedMaterial();
+                }
+            }
+            const hookScene = new HookScene(engine);
+            new FreeCamera("camera", new Vector3(0, 0, -20), hookScene);
+            const a = new StandardMaterial("a", hookScene);
+            const b = new StandardMaterial("b", hookScene);
+            const meshes = [a, b].map((material, i) => {
+                const mesh = MeshBuilder.CreateBox("b" + i, {}, hookScene);
+                mesh.material = material;
+                material.isReadyForSubMesh(mesh, mesh.subMeshes[0], false);
+                return mesh;
+            });
+            const defines = meshes[0].subMeshes[0]._drawWrappers[main]!.defines as MaterialDefines;
+            defines.markAsProcessed();
+            onReset = () => {
+                onReset = null; // once, after a has been marked
+                hookScene.removeMesh(meshes[0]);
+            };
+            hookScene.markAllMaterialsAsDirty(Material.TextureDirtyFlag);
+            hookScene.addMesh(meshes[0]);
+            expect(defines._areTexturesDirty).toBe(true);
+        });
+
+        it("still walks the scene once for stock materials", () => {
+            const materials = [0, 1, 2].map((i) => new StandardMaterial("m" + i, scene));
+            materials.forEach((material, i) => prepare(box("b" + i, material)));
+            expect(materials.map((material) => material._canDeferImageProcessingDirty() && material._canDeferMarkAsDirty())).toEqual([true, true, true]);
+            const hooked = new SceneHookMaterial("hooked", scene);
+            expect(hooked._canDeferImageProcessingDirty() || hooked._canDeferMarkAsDirty()).toBe(false);
+        });
+    });
 });
