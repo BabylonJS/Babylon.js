@@ -1449,7 +1449,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * Use the SSS_QUALITY_LOW / MEDIUM / HIGH constants (8 / 16 / 32 samples).
      * Higher quality reduces noise at the cost of GPU time. Default: MEDIUM.
      */
-    @serialize()
     public get sssQuality(): number {
         return this._sssQuality;
     }
@@ -2117,6 +2116,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         "_useGeometryThicknessFromGreenChannel",
     ] as const;
 
+    /**
+     * The rendering quality settings of the material, which clone, serialize and Parse copy through their fields rather
+     * than as serializable properties: their setters mark the material dirty, which goes over every submesh of the
+     * scene, and a material being cloned or parsed isn't drawn yet.
+     */
+    private static readonly _QualitySettings = ["sssQuality", "refractionHighQualityBlur", "realTimeFiltering", "realTimeFilteringQuality", "fuzzSampleNumber"] as const;
+
     private _hasEmissionCoat = false;
 
     /**
@@ -2268,7 +2274,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * eliminating bilinear block artifacts at the cost of 3 extra texture samples.
      * When false, a single dithered sample is used. Default: true.
      */
-    @serialize()
     public get refractionHighQualityBlur(): boolean {
         return this._refractionHighQualityBlur;
     }
@@ -2289,7 +2294,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Enables realtime filtering on the texture.
      */
-    @serialize()
     public get realTimeFiltering() {
         return this._realTimeFiltering;
     }
@@ -2304,7 +2308,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Quality switch for realtime filtering
      */
-    @serialize()
     public get realTimeFilteringQuality(): number {
         return this._realTimeFilteringQuality;
     }
@@ -2320,7 +2323,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * The number of samples used to compute the fuzz IBL lighting.
      */
-    @serialize()
     public get fuzzSampleNumber(): number {
         return this._fuzzSampleNumber;
     }
@@ -2802,6 +2804,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         for (const flag of OpenPBRMaterial._TextureChannelFlags) {
             clone[flag] = this[flag];
         }
+        for (const setting of OpenPBRMaterial._QualitySettings) {
+            (clone as any)[`_${setting}`] = (this as any)[`_${setting}`];
+        }
 
         if (this._hasEmissionCoat) {
             // The loops above cloned its factors and textures.
@@ -2850,6 +2855,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
         for (const flag of OpenPBRMaterial._TextureChannelFlags) {
             serializationObject[flag] = this[flag];
+        }
+        for (const setting of OpenPBRMaterial._QualitySettings) {
+            serializationObject[setting] = this[setting];
         }
 
         // A custom or disabled environment BRDF, as clone keeps it. The scene's default isn't the material's to write.
@@ -2914,6 +2922,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         for (const flag of OpenPBRMaterial._TextureChannelFlags) {
             if (typeof source[flag] === "boolean") {
                 material[flag] = source[flag];
+            }
+        }
+        for (const setting of OpenPBRMaterial._QualitySettings) {
+            const value = source[setting];
+            if (typeof value === "boolean" ? typeof material[setting] === "boolean" : Number.isFinite(value) && typeof material[setting] === "number") {
+                (material as any)[`_${setting}`] = value;
             }
         }
         if (source.environmentBRDFTexture === null) {

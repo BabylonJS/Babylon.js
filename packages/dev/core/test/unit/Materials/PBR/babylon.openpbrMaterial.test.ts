@@ -1099,7 +1099,6 @@ describe("OpenPBRMaterial", () => {
             const material = new OpenPBRMaterial("mat", scene) as any;
             // Those of OpenPBRMaterial that hold a value; the image processing configuration is serialized as it is for other materials.
             const keys = Object.keys(GetDirectStore(OpenPBRMaterial)).filter((key) => typeof material[key] === "boolean" || typeof material[key] === "number");
-            expect(keys).toEqual(expect.arrayContaining(["sssQuality", "refractionHighQualityBlur", "realTimeFiltering", "realTimeFilteringQuality", "fuzzSampleNumber"]));
             for (const key of keys) {
                 material[key] = typeof material[key] === "boolean" ? !material[key] : material[key] + 1;
             }
@@ -1162,7 +1161,7 @@ describe("OpenPBRMaterial", () => {
         });
 
         // Cloning or parsing a batch of materials, as instantiateModelsToScene does, shouldn't go over the scene's
-        // submeshes for each one: the quality settings are serializable, so both assign them through their setters.
+        // submeshes for each one through the setters of the quality settings.
         it("doesn't dirty the scene's submeshes when cloning or parsing a material with default settings", () => {
             CreateBox("box", {}, scene);
             const material = new OpenPBRMaterial("mat", scene);
@@ -1180,6 +1179,38 @@ describe("OpenPBRMaterial", () => {
             material.fuzzSampleNumber = 8;
             expect(markDirty).toHaveBeenCalledTimes(1);
             markDirty.mockRestore();
+        });
+
+        it("keeps non-default quality settings through clone and Parse without dirtying the scene's submeshes", () => {
+            CreateBox("box", {}, scene);
+            const material = new OpenPBRMaterial("mat", scene);
+            material.sssQuality = OpenPBRMaterial.SSS_QUALITY_HIGH;
+            material.refractionHighQualityBlur = false;
+            material.realTimeFiltering = true;
+            material.realTimeFilteringQuality = Constants.TEXTURE_FILTERING_QUALITY_HIGH;
+            material.fuzzSampleNumber = 8;
+            const settingsOf = (target: OpenPBRMaterial) => ({
+                sssQuality: target.sssQuality,
+                refractionHighQualityBlur: target.refractionHighQualityBlur,
+                realTimeFiltering: target.realTimeFiltering,
+                realTimeFilteringQuality: target.realTimeFilteringQuality,
+                fuzzSampleNumber: target.fuzzSampleNumber,
+            });
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+            const markDirty = vi.spyOn(OpenPBRMaterial.prototype as any, "_markAllSubMeshesAsDirty");
+
+            const clone = material.clone("clone");
+            const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
+
+            expect(markDirty).not.toHaveBeenCalled();
+            markDirty.mockRestore();
+            expect(settingsOf(clone)).toEqual(settingsOf(material));
+            expect(settingsOf(parsed)).toEqual(settingsOf(material));
+            expect(settingsOf(parsed)).not.toEqual(settingsOf(new OpenPBRMaterial("default", scene)));
+            // A malformed setting keeps its default.
+            const malformed = OpenPBRMaterial.Parse({ ...serialized, sssQuality: "2", refractionHighQualityBlur: 0 }, scene, "");
+            expect(malformed.sssQuality).toBe(OpenPBRMaterial.SSS_QUALITY_MEDIUM);
+            expect(malformed.refractionHighQualityBlur).toBe(true);
         });
 
         it("keeps the defaults of malformed values", () => {
