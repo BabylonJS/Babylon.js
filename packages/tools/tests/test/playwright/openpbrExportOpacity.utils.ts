@@ -7,6 +7,7 @@ const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nG
 
 // glTF sampler filters.
 const Nearest = 9728;
+const Linear = 9729;
 
 /**
  * Exports to glTF OpenPBR materials whose geometry opacity texture has a level above 1, and reads back the exported base
@@ -29,23 +30,15 @@ export function evaluateOpenPBRExportOpacityTests(engineName: "webgl2" | "webgpu
                     .GLTF2Export;
                 const text = async (file: string | Blob) => (typeof file === "string" ? file : await file.text());
 
-                // Exports a plane whose geometry opacity texture holds the two reds at a level of 2, sampled as the nearest texel.
-                const exportAsync = async (transparencyMode: number, reds: [number, number]) => {
+                // Exports a plane whose geometry opacity texture holds the two reds at a level of 2, with the sampling mode.
+                const exportAsync = async (transparencyMode: number, reds: [number, number], samplingMode: number) => {
                     const scene = new BABYLON.Scene(window.engine!);
                     new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -2), scene);
                     const plane = BABYLON.MeshBuilder.CreatePlane("plane", {}, scene);
                     const material = new BABYLON.OpenPBRMaterial("openpbr", scene);
                     material.transparencyMode = transparencyMode;
                     material.alphaCutOff = 0.75;
-                    const opacity = BABYLON.RawTexture.CreateRGBATexture(
-                        new Uint8Array([reds[0], 0, 0, 255, reds[1], 0, 0, 255]),
-                        2,
-                        1,
-                        scene,
-                        false,
-                        false,
-                        BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE
-                    );
+                    const opacity = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([reds[0], 0, 0, 255, reds[1], 0, 0, 255]), 2, 1, scene, false, false, samplingMode);
                     opacity.level = 2;
                     material.geometryOpacityTexture = opacity;
                     plane.material = material;
@@ -76,23 +69,36 @@ export function evaluateOpenPBRExportOpacityTests(engineName: "webgl2" | "webgpu
                     };
                 };
 
+                const { TEXTURE_NEAREST_SAMPLINGMODE: nearest, TEXTURE_BILINEAR_SAMPLINGMODE: bilinear } = BABYLON.Constants;
                 return {
                     // Opacities of about 0.5 and 1.5.
-                    blend: await exportAsync(BABYLON.Material.MATERIAL_ALPHABLEND, [64, 191]),
+                    blend: await exportAsync(BABYLON.Material.MATERIAL_ALPHABLEND, [64, 191], nearest),
                     // Opacities of 0 and 2, alpha tested against 0.75.
-                    mask: await exportAsync(BABYLON.Material.MATERIAL_ALPHATEST, [0, 255]),
+                    mask: await exportAsync(BABYLON.Material.MATERIAL_ALPHATEST, [0, 255], nearest),
+                    // The same, filtered.
+                    filteredBlend: await exportAsync(BABYLON.Material.MATERIAL_ALPHABLEND, [64, 191], bilinear),
+                    filteredMask: await exportAsync(BABYLON.Material.MATERIAL_ALPHATEST, [0, 255], bilinear),
                 };
             });
 
             const message = JSON.stringify(exported);
-            const { blend, mask } = exported;
-            for (const result of [blend, mask]) {
-                // glTF limits the factor to [0, 1], and the texture keeps the source's nearest sampling.
+            const { blend, mask, filteredBlend, filteredMask } = exported;
+            for (const [result, filter] of [
+                [blend, Nearest],
+                [mask, Nearest],
+                [filteredBlend, Linear],
+                [filteredMask, Linear],
+            ] as const) {
+                // glTF limits the factor to [0, 1], and the texture keeps the sampling of the source.
                 expect(result.factorAlpha, message).toBeCloseTo(1, 5);
                 expect(result.width, message).toBe(2);
-                expect(result.magFilter, message).toBe(Nearest);
-                expect(result.minFilter, message).toBe(Nearest);
+                expect(result.magFilter, message).toBe(filter);
+                expect(result.minFilter, message).toBe(filter);
             }
+            // Filtering does not change the texels that the export writes.
+            expect(filteredBlend.alphas, message).toEqual(blend.alphas);
+            expect(filteredMask.alphas, message).toEqual(mask.alphas);
+            expect(filteredMask.alphaCutoff, message).toBe(mask.alphaCutoff);
 
             // Blended, the texture takes the rest of the opacity, at most 1 per texel.
             expect(blend.alphaMode, message).toBe("BLEND");

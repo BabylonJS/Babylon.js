@@ -214,13 +214,18 @@ export async function _MergeOpenPBRBaseColorOpacityAsync(name: string, material:
         },
         scene
     );
+    // The merger writes a texture sampled as the nearest texel. Export the sampling of the base color texture instead, as
+    // the merge takes its UV set, wrap modes and transform, or else that of the opacity texture, so that a viewer filters
+    // the opacity as the material does.
+    merged.updateSamplingMode((baseColorTexture ?? material.geometryOpacityTexture!).samplingMode);
     const { textureScale } = _GetOpenPBRBaseColorAlpha(material);
     if (textureScale === 1) {
         return merged;
     }
 
     // The processor writes bytes, so each texel's alpha stops at 1. It keeps the merged texture's UV set, wrap modes and
-    // transform, and is given its sampling mode, which the exported sampler follows.
+    // transform, and is given its sampling mode, which the exported sampler follows. At the merged texture's own size, the
+    // processor samples it at texel centers, where filtering changes nothing.
     const scaled = await MultiplyTexturesAsync(
         `${name} (opacity scaled)`,
         CreateTextureOperand(merged),
