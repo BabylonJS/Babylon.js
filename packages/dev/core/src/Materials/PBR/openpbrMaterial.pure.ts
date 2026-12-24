@@ -79,6 +79,7 @@ import { SmartArray } from "../../Misc/smartArray";
 import { type RenderTargetTexture } from "../Textures/renderTargetTexture.pure";
 import { type IAnimatable } from "../../Animations/animatable.interface";
 import { Tools } from "../../Misc/tools.pure";
+import { _CreateBlueNoiseTexture } from "../../PostProcesses/meshBlendingBlueNoise";
 import { type UniformBuffer } from "../../Materials/uniformBuffer";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer.pure";
 import { RegisterClass } from "../../Misc/typeStore";
@@ -566,6 +567,24 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
 function UsesBlueNoiseSampler(defines: OpenPBRMaterialDefines): boolean {
     return defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING;
 }
+
+/**
+ * Tells whether an effect samples the blue noise texture, as UsesBlueNoiseSampler tells for defines. The effect drawing can be
+ * the previous variant while the next one compiles.
+ * @param effect the effect
+ * @returns true if the effect samples the blue noise texture
+ */
+function EffectUsesBlueNoiseSampler(effect: Nullable<Effect>): boolean {
+    return (
+        EffectHasDefine(effect, "ANISOTROPIC") ||
+        EffectHasDefine(effect, "FUZZ") ||
+        EffectHasDefine(effect, "REFRACTED_BACKGROUND") ||
+        EffectHasDefine(effect, "USE_IRRADIANCE_TEXTURE_FOR_SCATTERING")
+    );
+}
+
+// The width and height of the blue noise texture: the shaders repeat it every 256 pixels.
+const BlueNoiseTextureSize = 256;
 
 class OpenPBRMaterialBase extends ImageProcessingMixin(PushMaterial) {}
 /**
@@ -2270,6 +2289,57 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     protected _cacheHasRenderTargetTextures = false;
 
     /**
+     * Gets the blue noise texture that the OpenPBR materials of a scene share, and creates it the first time a material
+     * prepares a variant that samples it, so that scenes whose materials don't sample it never request it. The scene disposes
+     * it. If it fails to load, for example offline or when a content security policy blocks the asset host, blue noise
+     * generated locally replaces it, so that the materials that sample it still become ready.
+     * @param scene the scene
+     * @returns the blue noise texture, or null once the scene is disposed
+     */
+    private static _GetNoiseTexture(scene: Scene): Nullable<BaseTexture> {
+        const sceneId = scene.uniqueId;
+        const noise = OpenPBRMaterial._noiseTextures[sceneId];
+        if (noise || scene.isDisposed) {
+            return noise ?? null;
+        }
+        let texture: Nullable<Texture> = null;
+        const useGeneratedNoise = (message?: string) => {
+            // A failure reported while the texture is constructed is handled once it is, and one reported after the scene was
+            // disposed needs nothing.
+            if (!texture || OpenPBRMaterial._noiseTextures[sceneId] !== texture) {
+                return;
+            }
+            Logger.Warn(`OpenPBRMaterial: failed to load the blue noise texture (${message ?? "unknown error"}). Using generated blue noise instead.`);
+            // The texture that failed is kept until the scene is disposed: the engine can still be loading its fallback image into it.
+            OpenPBRMaterial._noiseTextures[sceneId] = _CreateBlueNoiseTexture(scene.getEngine(), BlueNoiseTextureSize, 3, "OpenPBRGeneratedBlueNoise");
+        };
+        texture = new Texture(
+            Tools.GetAssetUrl("https://assets.babylonjs.com/core/blue_noise/blue_noise_rgb.png"),
+            scene,
+            false,
+            true,
+            Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            null,
+            useGeneratedNoise
+        );
+        OpenPBRMaterial._noiseTextures[sceneId] = texture;
+        const requested = texture;
+        scene.onDisposeObservable.addOnce(() => {
+            // The generated texture belongs to the engine, so the scene doesn't dispose it by itself.
+            const current = OpenPBRMaterial._noiseTextures[sceneId];
+            current?.dispose();
+            if (current !== requested) {
+                requested.dispose();
+            }
+            delete OpenPBRMaterial._noiseTextures[sceneId];
+        });
+        if (texture.loadingError) {
+            useGeneratedNoise(texture.errorObject?.message);
+        }
+        return OpenPBRMaterial._noiseTextures[sceneId];
+    }
+
+    /**
      * Instantiates a new OpenPBRMaterial instance.
      *
      * @param name The material name
@@ -2281,20 +2351,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         // TODO: Check if we're running WebGL 2.0 or above
         if (this.getScene() && !this.getScene()?.getEngine().isWebGPU && (this.getScene().getEngine() as Engine).webGLVersion < 2) {
             Logger.Error("OpenPBRMaterial: WebGL 2.0 or above is required for this material.");
-        }
-
-        if (!OpenPBRMaterial._noiseTextures[this.getScene().uniqueId]) {
-            OpenPBRMaterial._noiseTextures[this.getScene().uniqueId] = new Texture(
-                Tools.GetAssetUrl("https://assets.babylonjs.com/core/blue_noise/blue_noise_rgb.png"),
-                this.getScene(),
-                false,
-                true,
-                Constants.TEXTURE_NEAREST_SAMPLINGMODE
-            );
-            this.getScene().onDisposeObservable.addOnce(() => {
-                OpenPBRMaterial._noiseTextures[this.getScene().uniqueId]?.dispose();
-                delete OpenPBRMaterial._noiseTextures[this.getScene().uniqueId];
-            });
         }
 
         // Setup the default processing configuration to the scene.
@@ -3009,12 +3065,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     }
                 }
 
-                if (OpenPBRMaterial._noiseTextures[scene.uniqueId]) {
-                    if (!OpenPBRMaterial._noiseTextures[scene.uniqueId].isReady()) {
-                        return false;
-                    }
-                }
-
                 const scattering = this.subsurfaceWeight > 0 || (this.transmissionWeight > 0 && this.transmissionDepth > 0);
                 const irradiance = scattering ? this.sssIrradianceTexture : this._sssIrradianceTexture;
                 const depth = scattering ? this.sssDepthTexture : this._sssDepthTexture;
@@ -3104,6 +3154,18 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         for (const sampler of this._emissionCoatSamplers) {
             if (EffectHasDefine(subMesh.effect, sampler.textureDefine) && sampler.value && !sampler.value.isReadyOrNotBlocking()) {
                 return false;
+            }
+        }
+
+        // Request the blue noise texture once the defines sample it, so that it loads while their effect compiles; isReady also
+        // starts a delayed load. Wait for it only if the effect drawing samples it, as bindForSubMesh binds it.
+        if (scene.texturesEnabled) {
+            const effectSamplesNoise = EffectUsesBlueNoiseSampler(subMesh.effect);
+            if (effectSamplesNoise || UsesBlueNoiseSampler(defines)) {
+                const noiseReady = !!OpenPBRMaterial._GetNoiseTexture(scene)?.isReady();
+                if (effectSamplesNoise && !noiseReady) {
+                    return false;
+                }
             }
         }
 
@@ -3348,7 +3410,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
                 }
 
-                if (UsesBlueNoiseSampler(defines)) {
+                if (EffectUsesBlueNoiseSampler(effect)) {
                     ubo.setTexture("blueNoiseSampler", OpenPBRMaterial._noiseTextures[this.getScene().uniqueId]);
                 }
 
@@ -4093,11 +4155,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         defines.HORIZONOCCLUSION = this._useHorizonOcclusion;
 
-        if (
-            (this.specularRoughnessAnisotropy > 0.0 || this.coatRoughnessAnisotropy > 0.0) &&
-            OpenPBRMaterial._noiseTextures[scene.uniqueId] &&
-            MaterialFlags.ReflectionTextureEnabled
-        ) {
+        if ((this.specularRoughnessAnisotropy > 0.0 || this.coatRoughnessAnisotropy > 0.0) && MaterialFlags.ReflectionTextureEnabled) {
             // ANISOTROPIC is used to include common shader functions needed for anisotropy
             // ANISOTROPIC_BASE is used to process anisotropy for the base layer
             // ANISOTROPIC_COAT is used to process anisotropy for the coat layer
