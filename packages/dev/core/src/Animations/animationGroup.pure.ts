@@ -1477,14 +1477,28 @@ export function AnimationGroupClipInPlace(animationGroup: AnimationGroup, start:
     for (let index = 0; index < targetedAnimations.length; index++) {
         const targetedAnimation = targetedAnimations[index];
         const animation = dontCloneAnimations ? targetedAnimation.animation : targetedAnimation.animation.clone();
+        const keys = animation.getKeys();
 
         if (useFrame) {
-            // Make sure we have keys corresponding to the bounds of the frame range
-            animation.createKeyForFrame(start);
-            animation.createKeyForFrame(end);
+            // Make sure we have keys corresponding to the bounds of the frame range.
+            // Both can be in the same segment and must be evaluated on the original keys, so a new end key is taken out until the start key is created
+            let keyCount = keys.length;
+            const endIndex = animation.createKeyForFrame(end);
+            const newEndKey = keys.length > keyCount ? keys.splice(endIndex, 1)[0] : null;
+
+            keyCount = keys.length;
+            const startIndex = animation.createKeyForFrame(start);
+            if (keys.length > keyCount) {
+                // The new key splits a segment, and the part after it must keep the easing of that segment
+                keys[startIndex].easingFunction = keys[startIndex - 1].easingFunction;
+            }
+
+            if (newEndKey && start !== end) {
+                const nextIndex = keys.findIndex((key) => key.frame > end);
+                keys.splice(nextIndex, 0, newEndKey);
+            }
         }
 
-        const keys = animation.getKeys();
         const newKeys: IAnimationKey[] = [];
 
         let startFrame = Number.MAX_VALUE;
@@ -1498,6 +1512,7 @@ export function AnimationGroupClipInPlace(animationGroup: AnimationGroup, start:
                     outTangent: key.outTangent,
                     interpolation: key.interpolation,
                     lockedTangent: key.lockedTangent,
+                    easingFunction: key.easingFunction,
                 };
                 if (startFrame === Number.MAX_VALUE) {
                     startFrame = newKey.frame;
