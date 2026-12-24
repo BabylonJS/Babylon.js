@@ -14,6 +14,7 @@ import { SerializationHelper } from "../Misc/decorators.serialization";
 import { type IImageProcessingConfigurationDefines } from "./imageProcessingConfiguration.defines";
 import { PrepareSamplersForImageProcessing, PrepareUniformsForImageProcessing } from "./imageProcessingConfiguration.functions";
 import { RegisterClass } from "../Misc/typeStore";
+import { BeginMaterialDirtyBatch, EndMaterialDirtyBatch, IsMaterialDirtyObserver } from "./materialDirtyBatch.functions";
 
 /**
  * This groups together the common properties used for image processing either in direct forward pass
@@ -555,7 +556,29 @@ export class ImageProcessingConfiguration {
      * Method called each time the image processing information changes requires to recompile the effect.
      */
     protected _updateParameters(): void {
-        this.onUpdateParameters.notifyObservers(this);
+        // Every material using the configuration marks its submeshes from its observer. Consecutive material observers mark them in a batch,
+        // which walks each scene once for all of them, and which is applied before any other observer runs and at the end
+        const observable = this.onUpdateParameters;
+        const previousOnBeforeObserver = observable._onBeforeObserver;
+        let batchOpen = false;
+        observable._onBeforeObserver = (observer) => {
+            const marksMaterial = IsMaterialDirtyObserver(observer);
+            if (marksMaterial && !batchOpen) {
+                batchOpen = true;
+                BeginMaterialDirtyBatch();
+            } else if (!marksMaterial && batchOpen) {
+                batchOpen = false;
+                EndMaterialDirtyBatch();
+            }
+        };
+        try {
+            observable.notifyObservers(this);
+        } finally {
+            observable._onBeforeObserver = previousOnBeforeObserver;
+            if (batchOpen) {
+                EndMaterialDirtyBatch();
+            }
+        }
     }
 
     /**

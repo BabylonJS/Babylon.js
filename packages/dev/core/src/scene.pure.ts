@@ -75,6 +75,7 @@ import { type MorphTargetManager } from "./Morph/morphTargetManager";
 import { type PostProcess } from "./PostProcesses/postProcess.pure";
 import { type TAAMaterialManager } from "./PostProcesses/RenderPipeline/Pipelines/taaMaterialManager.pure";
 import { type Material } from "./Materials/material.pure";
+import { BeginMaterialDirtyBatch, EndMaterialDirtyBatch } from "./Materials/materialDirtyBatch.functions";
 import { type BaseTexture } from "./Materials/Textures/baseTexture.pure";
 import { type Geometry } from "./Meshes/geometry";
 import { type TransformNode } from "./Meshes/transformNode.pure";
@@ -7999,11 +8000,25 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
-        for (const material of this.materials) {
-            if (predicate && !predicate(material)) {
-                continue;
+        // The predicate is called first, so that no markings are pending while it runs
+        let materials = this.materials;
+        if (predicate) {
+            materials = [];
+            for (const material of this.materials) {
+                if (predicate(material)) {
+                    materials.push(material);
+                }
             }
-            material.markAsDirty(flag);
+        }
+
+        // In a batch, the scene is walked once for all the materials instead of once per material
+        BeginMaterialDirtyBatch();
+        try {
+            for (const material of materials) {
+                material.markAsDirty(flag);
+            }
+        } finally {
+            EndMaterialDirtyBatch();
         }
     }
 
