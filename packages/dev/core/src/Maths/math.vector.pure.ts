@@ -657,8 +657,10 @@ export class Vector2 implements Vector<Tuple<number, 2>, IVector2Like>, IVector2
     public rotateToRef<T extends IVector2Like>(angle: number, result: T): T {
         const cos = Math.cos(angle);
         const sin = Math.sin(angle);
-        result.x = cos * this.x - sin * this.y;
-        result.y = sin * this.x + cos * this.y;
+        const x = cos * this.x - sin * this.y;
+        const y = sin * this.x + cos * this.y;
+        result.x = x;
+        result.y = y;
         return result;
     }
 
