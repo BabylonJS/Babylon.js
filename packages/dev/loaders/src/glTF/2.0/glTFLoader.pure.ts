@@ -591,14 +591,7 @@ export class GLTFLoader implements IGLTFLoader {
                         this._rootBabylonMesh.setEnabled(true);
                     }
 
-                    // Making sure we enable enough lights to have all lights together
-                    for (const material of this._babylonScene.materials) {
-                        const mat = material as any;
-
-                        if (mat.maxSimultaneousLights !== undefined) {
-                            mat.maxSimultaneousLights = Math.max(mat.maxSimultaneousLights, this._babylonScene.lights.length);
-                        }
-                    }
+                    this._raiseMaxSimultaneousLights();
 
                     // Finalize all material adapters. finalizeAsync() may return a Promise for async
                     // work (e.g. GPU texture processing); any returned Promise is pushed into
@@ -3010,6 +3003,48 @@ export class GLTFLoader implements IGLTFLoader {
         }
 
         throw new Error(`${context}: Invalid mesh primitive mode (${mode})`);
+    }
+
+    /**
+     * Makes sure the materials created by this load have a light slot for every light that can reach them:
+     * the scene's lights plus, for an asset container load, the lights this load left in the container, which
+     * are added to the scene later. The scene's other materials are only raised when lights created by this
+     * load are in the scene, as those lights reach every material. Changing maxSimultaneousLights dirties a
+     * material and recompiles its effect, so the value is never lowered and only assigned when it changes.
+     */
+    private _raiseMaxSimultaneousLights(): void {
+        const sceneLights = this._babylonScene.lights;
+        let lightCount = sceneLights.length;
+        let addedLightsToScene = false;
+        for (const light of this._babylonLights) {
+            if (sceneLights.indexOf(light) !== -1) {
+                addedLightsToScene = true;
+            } else if (this._assetContainer && light._parentContainer === this._assetContainer && !light.isDisposed()) {
+                // The container is filled after the load, so its lights are the ones still pointing at it.
+                lightCount++;
+            }
+        }
+
+        const materials = new Set<Material>(addedLightsToScene ? this._babylonScene.materials : []);
+        if (this._gltf.materials) {
+            for (const material of this._gltf.materials) {
+                if (material._data) {
+                    for (const babylonDrawMode in material._data) {
+                        materials.add(material._data[babylonDrawMode].babylonMaterial);
+                    }
+                }
+            }
+        }
+        for (const babylonDrawMode in this._defaultBabylonMaterialData) {
+            materials.add(this._defaultBabylonMaterialData[babylonDrawMode]);
+        }
+
+        for (const material of materials) {
+            const mat = material as Material & { maxSimultaneousLights?: number };
+            if (mat.maxSimultaneousLights !== undefined && mat.maxSimultaneousLights < lightCount) {
+                mat.maxSimultaneousLights = lightCount;
+            }
+        }
     }
 
     private _compileMaterialsAsync(): Promise<void> {
