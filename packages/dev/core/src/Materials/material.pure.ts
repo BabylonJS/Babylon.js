@@ -1476,6 +1476,16 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         return this._transparencyMode != null;
     }
 
+    /**
+     * Gets the transparency mode as it was set, or null if none is. Unlike the transparencyMode getter, which a subclass can
+     * make report a default mode, it tells an unset mode from an explicit one.
+     * @returns the transparency mode that was set, or null
+     * @internal
+     */
+    public _getExplicitTransparencyMode(): Nullable<number> {
+        return this._transparencyMode;
+    }
+
     protected get _transparencyModeIsBlend(): boolean {
         return this._transparencyMode === Material.MATERIAL_ALPHABLEND || this._transparencyMode === Material.MATERIAL_ALPHATESTANDBLEND;
     }

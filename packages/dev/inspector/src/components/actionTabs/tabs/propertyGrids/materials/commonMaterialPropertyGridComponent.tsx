@@ -211,6 +211,8 @@ export class CommonMaterialPropertyGridComponent extends React.Component<ICommon
                             options={TransparencyModeOptions}
                             target={material}
                             propertyName="transparencyMode"
+                            // The mode that was set, or none: the getter of some materials reports a default mode instead.
+                            extractValue={(target: Material) => target._getExplicitTransparencyMode() ?? Null_Value}
                             onPropertyChangedObservable={this.props.onPropertyChangedObservable}
                             onSelect={(value) => this.setState({ transparencyMode: value })}
                         />
