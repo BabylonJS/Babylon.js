@@ -438,6 +438,10 @@ export abstract class EnvCubeTexture extends BaseTexture {
         serializationObject.noMipmap = this._noMipmap;
         serializationObject.isBlocking = this._isBlocking;
         serializationObject.rotationY = this._rotationY;
+        serializationObject.boundingBoxPosition = this.boundingBoxPosition.asArray();
+        if (this.boundingBoxSize) {
+            serializationObject.boundingBoxSize = this.boundingBoxSize.asArray();
+        }
 
         return serializationObject;
     }
@@ -457,6 +461,12 @@ export abstract class EnvCubeTexture extends BaseTexture {
         newTexture.wrapV = this.wrapV;
         newTexture.coordinatesIndex = this.coordinatesIndex;
         newTexture.coordinatesMode = this.coordinatesMode;
+
+        // Env Cube Texture (rotationY is not copied: existing scenes clone the environment for an unrotated skybox)
+        newTexture.boundingBoxPosition = this.boundingBoxPosition.clone();
+        if (this.boundingBoxSize) {
+            newTexture.boundingBoxSize = this.boundingBoxSize.clone();
+        }
 
         return newTexture;
     }

@@ -3829,7 +3829,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             for (const light of effectiveMesh.lightSources) {
                 const generator = light.getShadowGenerator(scene.activeCamera) ?? light.getShadowGenerator();
                 if (
-                    light._renderId !== renderId ||
+                    !light._isDataCurrent(renderId) ||
                     recordedLights[count++] !== (generator?.getShadowMap()?.getInternalTexture() ?? null) ||
                     recordedLights[count++] !== (generator?._getReceiversUniformBuffer?.() ?? null)
                 ) {
