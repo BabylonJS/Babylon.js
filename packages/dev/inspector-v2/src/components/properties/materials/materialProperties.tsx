@@ -158,9 +158,10 @@ export const MaterialTransparencyProperties: FunctionComponent<{ material: Mater
     const watcher = useWatcher();
     const setTransparencyMode = useCallback(
         (value: Nullable<number>) => {
-            const oldValue = material.transparencyMode;
+            // Report the modes as set, null when unset, so that override capture records and restores an unset mode.
+            const oldValue = material._getExplicitTransparencyMode();
             material.transparencyMode = value;
-            notifyPropertyChanged(material, "transparencyMode", oldValue, material.transparencyMode);
+            notifyPropertyChanged(material, "transparencyMode", oldValue, material._getExplicitTransparencyMode());
             // Show the change at once, whatever the watch mode.
             watcher.refresh();
         },
