@@ -123,9 +123,23 @@ describe("OpenPBRMaterial transparency mode", () => {
         return result;
     }
 
-    it("leaves the transparency mode unset by default, as other materials do", () => {
-        expect(new OpenPBRMaterial("openpbr", scene).transparencyMode).toBeNull();
-        expect(new PBRMaterial("pbr", scene).transparencyMode).toBeNull();
+    it("reads an unset transparency mode as opaque, while the opacity decides", () => {
+        const material = new OpenPBRMaterial("openpbr", scene);
+        material.geometryOpacity = 0.5;
+        // The getter keeps its numeric type and its value for a new material.
+        const mode: number = material.transparencyMode;
+        expect(mode).toBe(Material.MATERIAL_OPAQUE);
+        expect(material.needAlphaBlending()).toBe(true);
+
+        // Set explicitly, opaque wins over the opacity.
+        material.transparencyMode = Material.MATERIAL_OPAQUE;
+        expect(material.transparencyMode).toBe(Material.MATERIAL_OPAQUE);
+        expect(material.needAlphaBlending()).toBe(false);
+
+        // Unset again, the opacity decides.
+        material.transparencyMode = null;
+        expect(material.transparencyMode).toBe(Material.MATERIAL_OPAQUE);
+        expect(material.needAlphaBlending()).toBe(true);
     });
 
     it.each(Cases)("in the %s transparency mode with %s, answers as PBRMaterial does", (_name, _inputs, mode, inputs) => {
@@ -273,13 +287,32 @@ describe("OpenPBRMaterial transparency mode", () => {
 
     it.each(TransparencyModes)("keeps the %s transparency mode through serialization and cloning", (_name, mode) => {
         const material = createOpenPBR(mode, { opacity: 0.5, opacityTexture: false, baseColorAlpha: false });
+        const blends = material.needAlphaBlending();
 
-        // Serialization does not keep the geometry opacity, so only the mode is compared.
-        expect(OpenPBRMaterial.Parse(material.serialize(), scene, "").transparencyMode).toBe(mode);
+        // Serialization does not keep the geometry opacity: set it again on the parsed material.
+        const serialized = material.serialize();
+        expect(serialized.transparencyMode).toBe(mode ?? undefined);
+        const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
+        parsed.geometryOpacity = 0.5;
+        expect(parsed.transparencyMode).toBe(mode ?? Material.MATERIAL_OPAQUE);
+        expect(parsed.needAlphaBlending()).toBe(blends);
 
         const clone = material.clone("clone");
-        expect(clone.transparencyMode).toBe(mode);
-        expect(clone.needAlphaBlending()).toBe(material.needAlphaBlending());
+        expect(clone.transparencyMode).toBe(mode ?? Material.MATERIAL_OPAQUE);
+        expect(clone.needAlphaBlending()).toBe(blends);
+    });
+
+    it.each([
+        ["opaque, as every material without a mode was serialized", Material.MATERIAL_OPAQUE, false],
+        ["alpha blend", Material.MATERIAL_ALPHABLEND, true],
+    ])("parses an older serialized material in the %s transparency mode as that explicit mode", (_name, mode, blends) => {
+        const serialized = new OpenPBRMaterial("openpbr", scene).serialize();
+        serialized.transparencyMode = mode;
+        const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
+        parsed.geometryOpacity = 0.5;
+
+        expect(parsed.transparencyMode).toBe(mode);
+        expect(parsed.needAlphaBlending()).toBe(blends);
     });
 
     describe("_alphaTestDiscardsMesh", () => {

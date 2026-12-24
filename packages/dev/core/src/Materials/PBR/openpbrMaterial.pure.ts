@@ -2500,6 +2500,28 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
+     * Gets the transparency mode: MATERIAL_OPAQUE (0) until one is set. Until then, the material blends for a geometry
+     * opacity below 1, a geometry opacity texture, base color alpha, vertex alpha or a mesh visibility below 1, as a
+     * PBRMaterial without a transparency mode does. Once set, the mode alone decides. Set it to null to go back to that.
+     */
+    public override get transparencyMode(): number {
+        return this._transparencyMode ?? Material.MATERIAL_OPAQUE;
+    }
+
+    /**
+     * Sets the transparency mode, or null to let the opacity decide (see the getter).
+     */
+    public override set transparencyMode(value: Nullable<number>) {
+        if (this._transparencyMode === value) {
+            return;
+        }
+
+        this._transparencyMode = value;
+
+        this._markAllSubMeshesAsTexturesAndMiscDirty();
+    }
+
+    /**
      * @returns whether or not the alpha value of the albedo texture should be used for alpha blending.
      */
     protected _shouldUseAlphaFromBaseColorTexture(): boolean {
@@ -2615,6 +2637,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      */
     public override clone(name: string, cloneTexturesOnlyOnce: boolean = true, rootUrl = ""): OpenPBRMaterial {
         const clone = SerializationHelper.Clone(() => new OpenPBRMaterial(name, this.getScene()), this, { cloneTexturesOnlyOnce });
+        // The getter reads an unset transparency mode as opaque: keep it unset.
+        clone.transparencyMode = this._transparencyMode;
 
         for (const key in this._propertyList) {
             const value: PropertyType = this._propertyList[key].value;
@@ -2712,6 +2736,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public override serialize(): any {
         const serializationObject = super.serialize();
         serializationObject.customType = "BABYLON.OpenPBRMaterial";
+        // The getter reads an unset transparency mode as opaque: leave it out, so that it parses as unset.
+        if (this._transparencyMode == null) {
+            delete serializationObject.transparencyMode;
+        }
 
         // Written only when _setEmissionCoat has been called, so other materials serialize as before.
         if (this._hasEmissionCoat) {
