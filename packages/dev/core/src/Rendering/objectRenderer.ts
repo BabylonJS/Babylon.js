@@ -303,6 +303,20 @@ export class ObjectRenderer {
      */
     public _renderScheduled = false;
     protected _currentApplyByPostProcessSetting = false;
+    /**
+     * Whether the rendering in progress (from prepareRenderList to finishRender) forced the image processing of the scene to be applied by
+     * post-process (disableImageProcessing): finishRender restores the setting saved then
+     * @internal
+     */
+    public _imageProcessingDisabledForPass = false;
+    /**
+     * The setting of the scene that the rendering in progress forced (disableImageProcessing) and restores in finishRender, or null if it does not
+     * force it
+     * @internal
+     */
+    public get _applyByPostProcessOutsidePass(): Nullable<boolean> {
+        return this._imageProcessingDisabledForPass ? this._currentApplyByPostProcessSetting : null;
+    }
     protected _activeMeshes = new SmartArray<AbstractMesh>(256);
     protected _activeBoundingBoxes = new SmartArray<BoundingBox>(32);
     protected _useUBO: boolean;
@@ -701,6 +715,7 @@ export class ObjectRenderer {
         }
 
         this._currentApplyByPostProcessSetting = this._scene.imageProcessingConfiguration.applyByPostProcess;
+        this._imageProcessingDisabledForPass = this._disableImageProcessing;
         if (this._disableImageProcessing) {
             // we do not use the applyByPostProcess setter to avoid flagging all the materials as "image processing dirty"!
             this._scene.imageProcessingConfiguration._applyByPostProcess = this._disableImageProcessing;
@@ -766,7 +781,9 @@ export class ObjectRenderer {
 
         this._scene._viewPassId = this._currentViewPassId;
 
-        if (this._disableImageProcessing) {
+        // (what the rendering forced, whatever disableImageProcessing is now)
+        if (this._imageProcessingDisabledForPass) {
+            this._imageProcessingDisabledForPass = false;
             scene.imageProcessingConfiguration._applyByPostProcess = this._currentApplyByPostProcessSetting;
         }
 

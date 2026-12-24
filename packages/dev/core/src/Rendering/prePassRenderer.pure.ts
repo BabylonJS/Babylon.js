@@ -968,13 +968,13 @@ export class PrePassRenderer {
         }
         try {
             if (this._enabled) {
-                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true, this._usedPlanForUpdate);
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true, this._usedPlanForUpdate, renderTargetTexture);
             } else if (!this._isDirty) {
                 // A clean disabled prepass stays as it is, without updating the materials, if the new render target needs nothing from it and the
                 // other render targets and the materials need what they needed at the last update.
                 this._cameraRequirements.push(null);
                 if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, this._usedPlanForUpdate)) {
-                    this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true, this._usedPlanForUpdate);
+                    this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true, this._usedPlanForUpdate, renderTargetTexture);
                 }
             }
         } finally {
@@ -1484,7 +1484,7 @@ export class PrePassRenderer {
         // const previousEnabled = this._enabled && this._currentTarget.enabled;
 
         if (this._isDirty) {
-            this._update();
+            this._update(undefined, undefined, undefined, false, true, camera ? null : this._currentTarget.renderTargetTexture);
         }
 
         if (!this.enabled || !this._currentTarget.enabled) {
@@ -1682,7 +1682,7 @@ export class PrePassRenderer {
      */
     public _clear() {
         if (this._isDirty) {
-            this._update();
+            this._update(undefined, undefined, undefined, false, true, this._currentTarget.renderTargetTexture);
         }
 
         // the prepass of the eyes of a camera rendering both eyes at once is cleared when it renders (see MultiviewPostProcessing)
@@ -1911,9 +1911,12 @@ export class PrePassRenderer {
         const firstPrePassPP = prePassRenderTarget._beforeCompositionPostProcesses && prePassRenderTarget._beforeCompositionPostProcesses[0];
         let firstPP = null;
 
-        // Setting the scene-wide post process configuration
-        if (beforeSceneDraw) {
-            this._setApplyByPostProcess(this._needsCompositionForThisPass || cameraHasImageProcessing, false);
+        // Setting the scene-wide post process configuration. The object renderer of a texture drawn without image processing forces it for its pass,
+        // without the setter (the materials keep their defines per render pass), and restores the setting of the scene after it: if that setting
+        // is the one of this pass, it is left as it is.
+        const applyByPostProcess = this._needsCompositionForThisPass || cameraHasImageProcessing;
+        if (beforeSceneDraw && prePassRenderTarget.renderTargetTexture?._applyByPostProcessOutsidePass !== applyByPostProcess) {
+            this._setApplyByPostProcess(applyByPostProcess, false);
         }
 
         // Create composition effect if needed
@@ -2428,13 +2431,15 @@ export class PrePassRenderer {
      * @param cameras The active cameras that draw the render targets in their custom render targets
      * @param forCreatedRenderTarget Whether the update is that of a new render target, drawn by the scene's active camera
      * @param usePlanned Whether planned multi-camera schedules apply to camera-inheriting render targets
+     * @param texture The render target texture being rendered, if the update runs during its rendering
      */
     private _update(
         camera = this._getCameraForUpdate(),
         inheritedCamera = this._scene.activeCamera,
         cameras = this._scene.activeCameras,
         forCreatedRenderTarget = false,
-        usePlanned = true
+        usePlanned = true,
+        texture: Nullable<RenderTargetTexture> = null
     ) {
         // A render target that a registration hook or an effect creates and draws during the update, which can clear a dirty prepass, does not
         // start the update again: the update in progress, or the next check, configures it.
@@ -2470,6 +2475,12 @@ export class PrePassRenderer {
             if (this._scene.imageProcessingConfiguration.applyByPostProcess === applyByPostProcess) {
                 return;
             }
+        }
+
+        // The object renderer of a texture drawn without image processing restores the setting of the scene after its pass: if image processing is
+        // not applied by post-process and that setting already says so, the observers have nothing to hear, and the pass keeps drawing as it does.
+        if (!applyByPostProcess && this._notifiedApplyByPostProcessFromUpdate === null && texture?._applyByPostProcessOutsidePass === false) {
+            return;
         }
 
         // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and

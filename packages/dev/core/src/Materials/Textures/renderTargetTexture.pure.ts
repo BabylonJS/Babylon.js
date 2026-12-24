@@ -256,6 +256,15 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     }
 
     /**
+     * The setting of the scene that the rendering of the texture in progress forced (disableImageProcessing) and restores once it finishes, or
+     * null if it does not force it
+     * @internal
+     */
+    public get _applyByPostProcessOutsidePass(): Nullable<boolean> {
+        return this._objectRenderer._applyByPostProcessOutsidePass;
+    }
+
+    /**
      * Override the mesh isReady function with your own one.
      */
     public get customIsReadyFunction(): (mesh: AbstractMesh, refreshRate: number, preWarm?: boolean) => boolean {
