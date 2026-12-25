@@ -6,6 +6,9 @@ import { type WebGPUEngine } from "core/Engines/webgpuEngine";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
+// A browser global used inside page.evaluate. Core's webgpu.d.ts declares the WebGPU types but not this flag object.
+declare const GPUTextureUsage: { readonly COPY_SRC: number; readonly COPY_DST: number; readonly TEXTURE_BINDING: number; readonly RENDER_ATTACHMENT: number };
+
 test.beforeEach(async ({ page }) => {
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");

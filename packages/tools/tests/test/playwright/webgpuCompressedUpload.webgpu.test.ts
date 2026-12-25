@@ -3,6 +3,11 @@ import { evaluateDisposeEngine, getGlobalConfig } from "@tools/test-tools";
 import { type WebGPUEngine } from "core/Engines/webgpuEngine";
 import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
+// Browser globals used inside page.evaluate. Core's webgpu.d.ts declares the WebGPU types but not these flag objects.
+declare const GPUTextureUsage: { readonly COPY_SRC: number; readonly COPY_DST: number };
+declare const GPUBufferUsage: { readonly COPY_DST: number; readonly MAP_READ: number };
+declare const GPUMapMode: { readonly READ: number };
+
 test("WebGPU writes and reads back an aligned compressed mip through the default upload path", async ({ page }) => {
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForFunction(() => !!window.BABYLON?.WebGPUEngine);
