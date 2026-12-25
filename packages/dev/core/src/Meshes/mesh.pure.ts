@@ -998,6 +998,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         this._originalBuilderSideOrientation = source._originalBuilderSideOrientation;
         this._creationDataStorage = source._creationDataStorage;
 
+        // The sideOrientation setter computed the hint with the current handedness of the scene, which may have changed since the source was created
+        this._internalAbstractMeshDataInfo._sideOrientationHint = source._internalAbstractMeshDataInfo._sideOrientationHint;
+
         // Animation ranges
         if (source._ranges) {
             const ranges = source._ranges;
@@ -6689,6 +6692,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Setting properties
         meshSubclass.checkCollisions = source.checkCollisions;
         meshSubclass.sideOrientation = source.sideOrientation;
+        meshSubclass._internalAbstractMeshDataInfo._sideOrientationHint = source._internalAbstractMeshDataInfo._sideOrientationHint;
 
         // Cleaning
         if (disposeSource) {
