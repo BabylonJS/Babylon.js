@@ -102,6 +102,113 @@ function _GetComponentCount(value: PropertyType): number {
 }
 
 /**
+ * Reads the serialized value of an OpenPBR property: a number, or the array of a vector or color.
+ * @param defaultValue defines the default value of the property, which gives its type
+ * @param serialized defines the serialized value
+ * @returns the value, or null if the serialized value is missing or is not made of finite numbers of the property's count
+ */
+function _ParsePropertyValue(defaultValue: PropertyType, serialized: unknown): Nullable<PropertyType> {
+    if (typeof defaultValue === "number") {
+        return Number.isFinite(serialized) ? (serialized as number) : null;
+    }
+    const count = _GetComponentCount(defaultValue);
+    if (!Array.isArray(serialized) || serialized.length < count || !serialized.slice(0, count).every(Number.isFinite)) {
+        return null;
+    }
+    if (defaultValue instanceof Vector2) {
+        return Vector2.FromArray(serialized);
+    }
+    if (defaultValue instanceof Vector3) {
+        return Vector3.FromArray(serialized);
+    }
+    if (defaultValue instanceof Vector4) {
+        return Vector4.FromArray(serialized);
+    }
+    return defaultValue instanceof Color4 ? Color4.FromArray(serialized) : Color3.FromArray(serialized);
+}
+
+/**
+ * Whether Texture.Parse can rebuild a serialized texture. It rebuilds a render target from the size that
+ * RenderTargetTexture.serialize writes, or from its baked pixels. A ProceduralTexture without a parser of its own,
+ * such as those the glTF loader generates with the texture processor, serializes as a render target with neither,
+ * and parsing it would throw while constructing a render target without a size.
+ * @param serialized defines the serialized texture
+ * @returns true if the texture can be parsed
+ */
+function _IsTextureParsable(serialized: any): boolean {
+    return !serialized.isRenderTarget || !!serialized.customType || serialized.renderTargetSize !== undefined || !!serialized.base64String;
+}
+
+/**
+ * Whether Texture.Parse recreates a texture from its serialized form. This follows the branches of Texture.Parse, in
+ * its order, and must be kept in step with it:
+ * - a customType is parsed by that class, and a cube texture by CubeTexture.Parse;
+ * - a render target, mirror or not, is recreated from its size, or loaded from its baked pixels (_IsTextureParsable);
+ * - a video texture is loaded from its source or URL, when that is a URL and not a video element;
+ * - baked pixels (base64String) are loaded as such;
+ * - otherwise it loads the image from the serialized data: URI or from the name, or reuses the image of
+ *   internalTextureUniqueId. The name is a URL only for a texture that loaded its image from it, or will (deferred):
+ *   one made around an image it didn't load, such as a multi render target or geometry buffer attachment, a depth
+ *   texture, a dynamic texture without a canvas or an element texture, only has a label there, which would load an
+ *   image that never becomes ready. This is decided from the texture rather than its serialized form, which doesn't
+ *   say where the image came from: a data: URI, for instance, keeps its data in the name and clears its url.
+ * @param texture defines the texture
+ * @param serialized defines its serialized form
+ * @returns true if Texture.Parse recreates the texture
+ */
+function _IsTextureRecreatable(texture: BaseTexture, serialized: any): boolean {
+    if (serialized.customType || (serialized.isCube && !serialized.isRenderTarget)) {
+        return true;
+    }
+    if (serialized.isRenderTarget) {
+        return _IsTextureParsable(serialized);
+    }
+    if (serialized.isVideo) {
+        return typeof (serialized.src ?? serialized.url) === "string";
+    }
+    if (serialized.base64String || serialized.internalTextureUniqueId !== undefined) {
+        return true;
+    }
+    const image = texture.getInternalTexture();
+    return !!serialized.name && (image ? image.source === InternalTextureSource.Url : texture.delayLoadState === Constants.DELAYLOADSTATE_NOTLOADED);
+}
+
+/**
+ * Serializes a texture of an OpenPBR input, if Parse can recreate it from its serialized form. A material clone shares
+ * the textures it can't copy, but serialization can't, so it leaves them out and the parsed input has no texture.
+ * @param texture defines the texture
+ * @returns the serialized texture, or undefined if there is none or it could not be recreated
+ */
+function _SerializeTexture(texture: Nullable<BaseTexture>): any {
+    const serialized = texture?.serialize();
+    return serialized && _IsTextureRecreatable(texture!, serialized) ? serialized : undefined;
+}
+
+/**
+ * Parses a texture of an OpenPBR input. A texture that can't be parsed is left out with a warning, so that it doesn't
+ * prevent the material, and the scene it belongs to, from loading.
+ * @param serialized defines the serialized texture
+ * @param scene defines the scene the texture belongs to
+ * @param rootUrl defines the root URL of the texture
+ * @returns the texture, or null if there is none or it could not be parsed
+ */
+function _ParseTexture(serialized: any, scene: Scene, rootUrl: string): Nullable<BaseTexture> {
+    if (!serialized) {
+        return null;
+    }
+    if (_IsTextureParsable(serialized)) {
+        try {
+            return Texture.Parse(serialized, scene, rootUrl);
+        } catch (e) {
+            Logger.Warn(`OpenPBRMaterial: the texture "${serialized.name}" could not be parsed: ${e}`);
+            return null;
+        }
+    }
+    Logger.Warn(`OpenPBRMaterial: the texture "${serialized.name}" is a render target serialized without its size or pixels, so it can't be parsed.`);
+    return null;
+}
+
+/**
  * Whether a texture is a DynamicTexture or a subclass of one, such as the GUI's AdvancedDynamicTexture.
  * Subclasses can return their own class name, so this checks the class name each class in the chain declares.
  * Comparing names avoids importing DynamicTexture, which this module does not otherwise depend on.
@@ -1268,6 +1375,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     // the loops over the samplers leave them out, and they are bound only for an effect that samples them. In the order they
     // take the units left.
     private readonly _emissionCoatSamplers = [this._emissionCoatWeightTexture, this._emissionCoatColorTexture, this._emissionCoatNormalTexture];
+    // serialize and Parse write and read the emission coat on its own, only for a material that has one.
+    private readonly _emissionCoatProperties: Property<PropertyType>[] = [this._emissionCoatColor, this._emissionCoatWeight, this._emissionCoatIor];
 
     /**
      * Defines the weight of the thin film layer on top of the base layer for iridescent effects.
@@ -1986,6 +2095,34 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      */
     public _useGeometryThicknessFromGreenChannel = false;
 
+    /**
+     * The flags above that select which channels of their textures the inputs read, as the glTF loader sets them.
+     * They are not serializable properties, so clone, serialize and Parse carry them over themselves. Flags that back
+     * a serializable property, such as _useAmbientOcclusionFromMetallicTextureRed, are left to it.
+     */
+    private static readonly _TextureChannelFlags = [
+        "_useSpecularWeightFromAlpha",
+        "_useSpecularWeightFromSpecularColorTexture",
+        "_useSpecularRoughnessAnisotropyFromTangentTexture",
+        "_useCoatRoughnessAnisotropyFromTangentTexture",
+        "_useCoatRoughnessFromGreenChannel",
+        "_useGltfStyleAnisotropy",
+        "_useFuzzRoughnessFromTextureAlpha",
+        "_useSubsurfaceWeightFromTextureAlpha",
+        "_useAlphaFromBaseColorTexture",
+        "_useRoughnessFromMetallicTextureGreen",
+        "_useMetallicFromMetallicTextureBlue",
+        "_useThinFilmThicknessFromTextureGreen",
+        "_useGeometryThicknessFromGreenChannel",
+    ] as const;
+
+    /**
+     * The rendering quality settings of the material, which clone, serialize and Parse copy through their fields rather
+     * than as serializable properties: their setters mark the material dirty, which goes over every submesh of the
+     * scene, and a material being cloned or parsed isn't drawn yet.
+     */
+    private static readonly _QualitySettings = ["sssQuality", "refractionHighQualityBlur", "realTimeFiltering", "realTimeFilteringQuality", "fuzzSampleNumber"] as const;
+
     private _hasEmissionCoat = false;
 
     /**
@@ -2161,8 +2298,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         return this._realTimeFiltering;
     }
     public set realTimeFiltering(b: boolean) {
-        this._realTimeFiltering = b;
-        this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        if (this._realTimeFiltering !== b) {
+            this._realTimeFiltering = b;
+            this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        }
     }
 
     private _realTimeFilteringQuality: number = Constants.TEXTURE_FILTERING_QUALITY_LOW;
@@ -2173,8 +2312,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         return this._realTimeFilteringQuality;
     }
     public set realTimeFilteringQuality(n: number) {
-        this._realTimeFilteringQuality = n;
-        this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        if (this._realTimeFilteringQuality !== n) {
+            this._realTimeFilteringQuality = n;
+            this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        }
     }
 
     private _fuzzSampleNumber: number = 4;
@@ -2186,8 +2327,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         return this._fuzzSampleNumber;
     }
     public set fuzzSampleNumber(n: number) {
-        this._fuzzSampleNumber = n;
-        this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        if (this._fuzzSampleNumber !== n) {
+            this._fuzzSampleNumber = n;
+            this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        }
     }
 
     /**
@@ -2653,30 +2796,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         clone._sssIrradianceTexture = this._sssIrradianceTexture;
         clone._sssDepthTexture = this._sssDepthTexture;
 
-        clone._refractionHighQualityBlur = this._refractionHighQualityBlur;
-        clone._sssQuality = this._sssQuality;
-        clone._realTimeFiltering = this._realTimeFiltering;
-        clone._realTimeFilteringQuality = this._realTimeFilteringQuality;
-        clone._fuzzSampleNumber = this._fuzzSampleNumber;
         if (this._environmentBRDFTexture !== clone._environmentBRDFTexture) {
             clone._environmentBRDFTexture = cloneTexture(this._environmentBRDFTexture);
         }
 
         // Preserve the channel layout of textures assigned by the glTF loader.
-        clone._useSpecularWeightFromAlpha = this._useSpecularWeightFromAlpha;
-        clone._useSpecularWeightFromSpecularColorTexture = this._useSpecularWeightFromSpecularColorTexture;
-        clone._useSpecularRoughnessAnisotropyFromTangentTexture = this._useSpecularRoughnessAnisotropyFromTangentTexture;
-        clone._useCoatRoughnessAnisotropyFromTangentTexture = this._useCoatRoughnessAnisotropyFromTangentTexture;
-        clone._useCoatRoughnessFromGreenChannel = this._useCoatRoughnessFromGreenChannel;
-        clone._useGltfStyleAnisotropy = this._useGltfStyleAnisotropy;
-        clone._useFuzzRoughnessFromTextureAlpha = this._useFuzzRoughnessFromTextureAlpha;
-        clone._useSubsurfaceWeightFromTextureAlpha = this._useSubsurfaceWeightFromTextureAlpha;
-        clone._useAlphaFromBaseColorTexture = this._useAlphaFromBaseColorTexture;
-        clone._useAmbientOcclusionFromMetallicTextureRed = this._useAmbientOcclusionFromMetallicTextureRed;
-        clone._useRoughnessFromMetallicTextureGreen = this._useRoughnessFromMetallicTextureGreen;
-        clone._useMetallicFromMetallicTextureBlue = this._useMetallicFromMetallicTextureBlue;
-        clone._useThinFilmThicknessFromTextureGreen = this._useThinFilmThicknessFromTextureGreen;
-        clone._useGeometryThicknessFromGreenChannel = this._useGeometryThicknessFromGreenChannel;
+        for (const flag of OpenPBRMaterial._TextureChannelFlags) {
+            clone[flag] = this[flag];
+        }
+        for (const setting of OpenPBRMaterial._QualitySettings) {
+            (clone as any)[`_${setting}`] = (this as any)[`_${setting}`];
+        }
 
         if (this._hasEmissionCoat) {
             // The loops above cloned its factors and textures.
@@ -2708,15 +2838,49 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const serializationObject = super.serialize();
         serializationObject.customType = "BABYLON.OpenPBRMaterial";
 
+        // The inputs, under the names of their properties, and how their textures are read.
+        for (const key in this._propertyList) {
+            const property = this._propertyList[key];
+            if (!this._emissionCoatProperties.includes(property)) {
+                const value: PropertyType = property.value;
+                serializationObject[key.substring(1)] = typeof value === "number" ? value : value.asArray();
+            }
+        }
+        for (const key in this._samplersList) {
+            const sampler = this._samplersList[key];
+            const texture = this._emissionCoatSamplers.includes(sampler) ? undefined : _SerializeTexture(sampler.value);
+            if (texture) {
+                serializationObject[key.substring(1)] = texture;
+            }
+        }
+        for (const flag of OpenPBRMaterial._TextureChannelFlags) {
+            serializationObject[flag] = this[flag];
+        }
+        for (const setting of OpenPBRMaterial._QualitySettings) {
+            serializationObject[setting] = this[setting];
+        }
+
+        // A custom or disabled environment BRDF, as clone keeps it. The scene's default isn't the material's to write.
+        if (this._environmentBRDFTexture !== GetOpenPBREnvironmentBRDFTexture(this.getScene())) {
+            const texture = this._environmentBRDFTexture ? _SerializeTexture(this._environmentBRDFTexture) : null;
+            if (texture !== undefined) {
+                serializationObject.environmentBRDFTexture = texture;
+            }
+            if (texture) {
+                // Whether the table is RGBD-encoded is kept on its image, which Texture.serialize doesn't write.
+                serializationObject.environmentBRDFTextureIsRGBD = this._environmentBRDFTexture!.isRGBD;
+            }
+        }
+
         // Written only when _setEmissionCoat has been called, so other materials serialize as before.
         if (this._hasEmissionCoat) {
             serializationObject._emissionCoat = {
                 weight: this._emissionCoatWeight.value,
                 color: this._emissionCoatColor.value.asArray(),
                 ior: this._emissionCoatIor.value,
-                weightTexture: this._emissionCoatWeightTexture.value?.serialize(),
-                colorTexture: this._emissionCoatColorTexture.value?.serialize(),
-                normalTexture: this._emissionCoatNormalTexture.value?.serialize(),
+                weightTexture: _SerializeTexture(this._emissionCoatWeightTexture.value),
+                colorTexture: _SerializeTexture(this._emissionCoatColorTexture.value),
+                normalTexture: _SerializeTexture(this._emissionCoatNormalTexture.value),
             };
         }
 
@@ -2738,16 +2902,61 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             material.stencil.parse(source.stencil, scene, rootUrl);
         }
 
+        // The inputs are set directly, as clone does, since the setters of the specular textures reset the channel
+        // flags. An input missing from the source, as in one serialized before inputs were, keeps its default.
+        for (const key in material._propertyList) {
+            const property = material._propertyList[key];
+            if (!material._emissionCoatProperties.includes(property)) {
+                const value = _ParsePropertyValue(property.defaultValue, source[key.substring(1)]);
+                if (value !== null) {
+                    property.value = value;
+                }
+            }
+        }
+        for (const key in material._samplersList) {
+            const sampler = material._samplersList[key];
+            if (!material._emissionCoatSamplers.includes(sampler)) {
+                sampler.value = _ParseTexture(source[key.substring(1)], scene, rootUrl);
+            }
+        }
+        for (const flag of OpenPBRMaterial._TextureChannelFlags) {
+            if (typeof source[flag] === "boolean") {
+                material[flag] = source[flag];
+            }
+        }
+        for (const setting of OpenPBRMaterial._QualitySettings) {
+            const value = source[setting];
+            if (typeof value === "boolean" ? typeof material[setting] === "boolean" : Number.isFinite(value) && typeof material[setting] === "number") {
+                (material as any)[`_${setting}`] = value;
+            }
+        }
+        if (source.environmentBRDFTexture === null) {
+            material._environmentBRDFTexture = null;
+        } else if (source.environmentBRDFTexture) {
+            const texture = _ParseTexture(source.environmentBRDFTexture, scene, rootUrl);
+            if (texture) {
+                const isRGBD = !!source.environmentBRDFTextureIsRGBD;
+                texture.isRGBD = isRGBD;
+                // A deferred texture has no image to keep the flag on until it loads.
+                if (!texture.getInternalTexture()) {
+                    (texture as Texture).onLoadObservable?.addOnce(() => (texture.isRGBD = isRGBD));
+                }
+                material._environmentBRDFTexture = texture;
+            }
+        }
+
         const emissionCoat = source._emissionCoat;
         if (emissionCoat) {
-            const parseTexture = (texture: any) => (texture ? Texture.Parse(texture, scene, rootUrl) : null);
+            // Its factors are read as the inputs are, so a malformed one keeps its default.
+            const parseFactor = <T extends PropertyType>(property: Property<T>, value: unknown) =>
+                (_ParsePropertyValue(property.defaultValue, value) as Nullable<T>) ?? property.defaultValue;
             material._setEmissionCoat(
-                emissionCoat.weight,
-                Color3.FromArray(emissionCoat.color),
-                emissionCoat.ior,
-                parseTexture(emissionCoat.weightTexture),
-                parseTexture(emissionCoat.colorTexture),
-                parseTexture(emissionCoat.normalTexture)
+                parseFactor(material._emissionCoatWeight, emissionCoat.weight),
+                parseFactor(material._emissionCoatColor, emissionCoat.color),
+                parseFactor(material._emissionCoatIor, emissionCoat.ior),
+                _ParseTexture(emissionCoat.weightTexture, scene, rootUrl),
+                _ParseTexture(emissionCoat.colorTexture, scene, rootUrl),
+                _ParseTexture(emissionCoat.normalTexture, scene, rootUrl)
             );
         }
 
