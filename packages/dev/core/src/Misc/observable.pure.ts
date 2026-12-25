@@ -188,6 +188,13 @@ export class Observable<T> implements IReadonlyObservable<T> {
      */
     public _onNextSyncState: Nullable<(state: EventState) => Nullable<() => void> | void> = null;
 
+    /**
+     * Internal hook invoked by notifyObservers right before each observer's callback runs, and with null when the notification ends (also
+     * when an observer throws)
+     * @internal
+     */
+    public _onBeforeObserver: Nullable<(observer: Nullable<Observer<T>>) => void> = null;
+
     private _syncEventStates: Nullable<EventState[]> = null;
     private _syncNotificationDepth = 0;
 
@@ -288,6 +295,15 @@ export class Observable<T> implements IReadonlyObservable<T> {
         return this._addObserver(callback, mask, insertFirst, scope, unregisterOnFirstCall, false)!;
     }
 
+    /**
+     * @internal
+     */
+    public _replayIfTriggered(observer: Observer<T>): void {
+        if (this._hasNotified && this.notifyIfTriggered) {
+            this.notifyObserver(observer, this._lastNotifiedValue as T);
+        }
+    }
+
     private _addObserver(
         callback?: ((eventData: T, eventState: EventState) => void) | null,
         mask: number = -1,
@@ -319,8 +335,8 @@ export class Observable<T> implements IReadonlyObservable<T> {
         }
 
         // If the observable was already triggered and the observable is set to notify if triggered, notify the new observer
-        if (replayIfTriggered && this._hasNotified && this.notifyIfTriggered) {
-            this.notifyObserver(observer, this._lastNotifiedValue as T);
+        if (replayIfTriggered) {
+            this._replayIfTriggered(observer);
         }
 
         // attach the remove function to the observer
@@ -513,6 +529,18 @@ export class Observable<T> implements IReadonlyObservable<T> {
     }
 
     private _dispatchObservers(eventData: T, mask: number, state: EventState): boolean {
+        const onBeforeObserver = this._onBeforeObserver;
+        if (!onBeforeObserver) {
+            return this._callObservers(eventData, mask, state, null);
+        }
+        try {
+            return this._callObservers(eventData, mask, state, onBeforeObserver);
+        } finally {
+            onBeforeObserver(null);
+        }
+    }
+
+    private _callObservers(eventData: T, mask: number, state: EventState, onBeforeObserver: Nullable<(observer: Observer<T>) => void>): boolean {
         for (const obs of this._observers) {
             if (obs._willBeUnregistered) {
                 continue;
@@ -521,6 +549,10 @@ export class Observable<T> implements IReadonlyObservable<T> {
             if (obs.mask & mask) {
                 if (obs.unregisterOnNextCall) {
                     this._deferUnregister(obs);
+                }
+
+                if (onBeforeObserver) {
+                    onBeforeObserver(obs);
                 }
 
                 if (obs.scope) {

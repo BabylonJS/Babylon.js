@@ -241,6 +241,15 @@ export const RenderingOptionsProperties: FunctionComponent<{ entity: Atmosphere 
             <BoundProperty label="Linear Space Light" component={SwitchPropertyLine} target={atmosphere} propertyKey="isLinearSpaceLight" />
             <BoundProperty label="Use LUT for Sky (Optimization)" component={SwitchPropertyLine} target={atmosphere} propertyKey="isSkyViewLutEnabled" />
             <BoundProperty label="Use LUT for Aerial Perspective (Optimization)" component={SwitchPropertyLine} target={atmosphere} propertyKey="isAerialPerspectiveLutEnabled" />
+            {atmosphere.scene.floatingOriginMode && (
+                <BoundProperty
+                    label="World Origin at Planet Center"
+                    description="Floating origin only. On: the world origin is the planet center (globe scenes). Off: the world origin is on the planet surface, +Y up (ground-level scenes)."
+                    component={SwitchPropertyLine}
+                    target={atmosphere}
+                    propertyKey="isWorldOriginAtPlanetCenterInFloatingOriginMode"
+                />
+            )}
         </>
     );
 };

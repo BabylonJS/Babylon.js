@@ -9,6 +9,9 @@ test("OpenPBRMaterial receives every kind of shadow as PBRMaterial does", async 
     expectOpenPBRShadows(await renderOpenPBRShadowsAsync(page, "webgl2"));
 });
 
+/** The last published version whose fallbacks switch a mesh skinned on the GPU to CPU skinning before they drop OpenPBR's shadows. */
+const LastPublishedVersionWithCPUSkinningBeforeShadowFallback = "9.40.0";
+
 /** A single 1x1 pixel PNG, served in place of OpenPBR's blue noise texture so the test does not depend on the asset host. */
 const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
 
@@ -50,6 +53,12 @@ type SamplerLimitResult = ShadowCompilation & {
     litWithLight: number;
     shadowedWithoutLight: number;
     litWithoutLight: number;
+    /** For a skinned floor: the bone influencers its compiled effect skins it with on the GPU, whether the floor is still skinned on
+     * the GPU once rendered, whether its effect forced it to CPU skinning, and its brightness at the lit point with its bone at rest. */
+    boneInfluencers?: number;
+    gpuSkinning?: boolean;
+    bonesForcedToCPU?: boolean;
+    litWithBoneAtRest?: number;
 };
 
 /**
@@ -60,9 +69,10 @@ type SamplerLimitResult = ShadowCompilation & {
  * limit. As a control, the shadow is also added while the floor's textures leave exactly two units free, where it fits.
  * @param page the page whose engine renders
  * @param cascaded whether the shadow is a cascaded one from a directional light, rather than one from a spot light
+ * @param skinned whether a one-bone skeleton skins the floor on the GPU and places it: without the bone, the floor is out of view
  * @returns what the floor's effect compiled to and how the floor renders, or how far the floor's textures got if they could not reach the limit
  */
-const renderSamplerLimitAsync = async (page: Page, cascaded: boolean): Promise<SamplerLimitResult | UnreachedLimit> => {
+const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = false): Promise<SamplerLimitResult | UnreachedLimit> => {
     const envData = fs.readFileSync(path.resolve(__dirname, "../../../playground/public/textures/environment.env")).toString("base64");
     // The material's readiness waits for its blue noise texture, which the floor does not sample: serve it locally.
     await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
@@ -70,13 +80,13 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean): Promise<S
     await page.waitForSelector("#babylon-canvas");
     // Check the version first: a published build older than OpenPBRMaterial would never pass the wait below.
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
-    await skipOnPublishedBuildsUpToAsync(page, LastPublishedVersionWithoutOpenPBRShadows);
+    await skipOnPublishedBuildsUpToAsync(page, skinned ? LastPublishedVersionWithCPUSkinningBeforeShadowFallback : LastPublishedVersionWithoutOpenPBRShadows);
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
     await page.evaluate(evaluateInitEngine, { engineName: "webgl2" });
 
     try {
         return await page.evaluate(
-            async ({ envData, cascaded }) => {
+            async ({ envData, cascaded, skinned }) => {
                 const B = window.BABYLON;
                 const engine = window.engine!;
                 const maxTextureUnits = engine.getCaps().maxTexturesImageUnits;
@@ -111,6 +121,29 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean): Promise<S
                 // Keep the effect that compiles, or fails to, on the floor rather than the one it replaces.
                 material.allowShaderHotSwapping = false;
                 floor.material = material;
+                let bone: InstanceType<typeof B.Bone> | undefined;
+                if (skinned) {
+                    // The floor's vertices sit 30 units along x, out of the camera's view, and its one bone moves them back in place.
+                    floor.bakeTransformIntoVertices(B.Matrix.Translation(30, 0, 0));
+                    const vertexCount = floor.getTotalVertices();
+                    const weights = new Float32Array(vertexCount * 4);
+                    for (let i = 0; i < vertexCount; i++) {
+                        weights[i * 4] = 1;
+                    }
+                    floor.setVerticesData(B.VertexBuffer.MatricesIndicesKind, new Float32Array(vertexCount * 4));
+                    floor.setVerticesData(B.VertexBuffer.MatricesWeightsKind, weights);
+                    const skeleton = new B.Skeleton("skeleton", "skeleton", scene);
+                    // Bone matrices in uniforms rather than a vertex texture, so that every sampler of the floor's effect is a fragment one.
+                    skeleton.useTextureToStoreBoneMatrices = false;
+                    bone = new B.Bone("bone", skeleton, null, B.Matrix.Translation(-30, 0, 0), null, B.Matrix.Identity());
+                    floor.skeleton = skeleton;
+                    floor.numBoneInfluencers = 1;
+                    // Its bounding box is that of the vertices out of view.
+                    floor.alwaysSelectAsActiveMesh = true;
+                    if (!floor.computeBonesUsingShaders) {
+                        throw new Error("The floor is not skinned on the GPU");
+                    }
+                }
                 const box = B.MeshBuilder.CreateBox("box", { size: 2 }, scene);
                 box.position.y = 2;
 
@@ -282,11 +315,21 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean): Promise<S
                     // Turning the light down keeps the defines, and so the effect that compiled.
                     light.intensity = 0;
                     [result.shadowedWithoutLight, result.litWithoutLight] = await renderAndReadAsync([shadowedPoint, litPoint]);
+                    if (bone) {
+                        const compiledEffect = effect()!;
+                        result.boneInfluencers = Number(/#define NUM_BONE_INFLUENCERS (\d+)/.exec(compiledEffect.defines)?.[1] ?? 0);
+                        // Read once rendered: binding the bones switches the floor to CPU skinning when its effect forced it to.
+                        result.gpuSkinning = floor.computeBonesUsingShaders;
+                        result.bonesForcedToCPU = compiledEffect._bonesComputationForcedToCPU;
+                        // The positive control for the skinning: at rest, the bone leaves the floor out of view.
+                        bone.position = B.Vector3.Zero();
+                        [result.litWithBoneAtRest] = await renderAndReadAsync([litPoint]);
+                    }
                 }
                 scene.dispose();
                 return result;
             },
-            { envData, cascaded }
+            { envData, cascaded, skinned }
         );
     } finally {
         await page.evaluate(evaluateDisposeEngine);
@@ -298,8 +341,9 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean): Promise<S
  * retried once, without its shadow, and to still be lit by the light as well as the environment.
  * @param result what the floor's effect compiled to and how the floor renders
  * @param cascaded whether the shadow is a cascaded one
+ * @param skinned whether a bone skins the floor on the GPU, which the retry must keep
  */
-const expectSamplerLimitRecovery = (result: SamplerLimitResult | UnreachedLimit, cascaded: boolean) => {
+const expectSamplerLimitRecovery = (result: SamplerLimitResult | UnreachedLimit, cascaded: boolean, skinned = false) => {
     const summary = JSON.stringify(result);
     if (result.unreached) {
         // The floor's textures reach 15 of 16 units, the limit WebGL2 guarantees: a GPU with more is one the floor cannot fill.
@@ -327,6 +371,14 @@ const expectSamplerLimitRecovery = (result: SamplerLimitResult | UnreachedLimit,
     expect.soft(litWithLight, `floor lit by the light and the environment: ${summary}`).toBeGreaterThan(litWithoutLight + 10);
     // Without its shadow, the light reaches the floor where the box would shadow it: in the shadow, the environment alone would light it.
     expect.soft(shadowedWithLight, `floor where the dropped shadow would fall: ${summary}`).toBeGreaterThan(shadowedWithoutLight + 40);
+    if (skinned) {
+        // Dropping the shadow is enough, so the floor stays skinned on the GPU: CPU skinning would not have freed a fragment texture unit.
+        expect.soft(result.boneInfluencers, `bone influencers the compiled effect skins the floor with: ${summary}`).toBe(1);
+        expect.soft(result.gpuSkinning, `the floor is still skinned on the GPU: ${summary}`).toBe(true);
+        expect.soft(result.bonesForcedToCPU, `the floor's effect forced CPU skinning: ${summary}`).toBe(false);
+        // The bone is what draws the floor in place, where the lit point reads it; at rest, the point reads the clear color.
+        expect.soft(result.litWithBoneAtRest, `lit point with the bone at rest: ${summary}`).toBe(0);
+    }
 };
 
 test("OpenPBRMaterial drops a PCSS shadow that takes it past the texture units, and keeps its light", async ({ page }) => {
@@ -335,4 +387,8 @@ test("OpenPBRMaterial drops a PCSS shadow that takes it past the texture units, 
 
 test("OpenPBRMaterial drops a cascaded PCSS shadow that takes it past the texture units, and keeps its light", async ({ page }) => {
     expectSamplerLimitRecovery(await renderSamplerLimitAsync(page, true), true);
+});
+
+test("OpenPBRMaterial drops a PCSS shadow that takes a mesh skinned on the GPU past the texture units, and keeps it skinned on the GPU", async ({ page }) => {
+    expectSamplerLimitRecovery(await renderSamplerLimitAsync(page, false, true), false, true);
 });

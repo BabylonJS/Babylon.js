@@ -24,6 +24,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         "randTextureTiles",
         "totalStrength",
         "radius",
+        "epsilon",
         "base",
         "range",
         "projection",
@@ -97,7 +98,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
 
     public base: number = 0;
 
-    private _epsilon: number = 0.02;
+    public epsilon: number = 0.02;
 
     private _normalsInWorldSpace = false;
 
@@ -111,14 +112,6 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
 
     public get normalsInWorldSpace(): boolean {
         return this._normalsInWorldSpace;
-    }
-
-    public set epsilon(n: number) {
-        this._epsilon = n;
-        this.updateEffect();
-    }
-    public get epsilon(): number {
-        return this._epsilon;
     }
 
     private _isEffectOrthographic = false;
@@ -182,7 +175,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
             fragmentShader: ThinSSAO2PostProcess.FragmentUrl,
             uniforms: ThinSSAO2PostProcess.Uniforms,
             samplers: ThinSSAO2PostProcess.Samplers,
-            defines: `#define SSAO\n#define SAMPLES 8\n#define EPSILON 0.0001`,
+            defines: `#define SSAO\n#define SAMPLES 8`,
             shaderLanguage: scene.getEngine().isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL,
         });
 
@@ -212,6 +205,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         effect.setFloat("totalStrength", this.totalStrength);
         effect.setFloat2("texelSize", 1 / this.textureWidth, 1 / this.textureHeight);
         effect.setFloat("radius", this.radius);
+        effect.setFloat("epsilon", this.epsilon);
         effect.setFloat("maxZ", this.maxZ);
         effect.setFloat("minZAspect", this.minZAspect);
         effect.setFloat("base", this.base);
@@ -331,10 +325,9 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
     }
 
     private _getDefinesForSSAO() {
-        const epsilon = this._epsilon ?? 0.02;
         const samples = this._samples ?? 8;
 
-        let defines = `#define SSAO\n#define SAMPLES ${samples}\n#define EPSILON ${epsilon.toFixed(4)}`;
+        let defines = `#define SSAO\n#define SAMPLES ${samples}`;
 
         if (this._isCameraOrthographic()) {
             defines += `\n#define ORTHOGRAPHIC_CAMERA`;

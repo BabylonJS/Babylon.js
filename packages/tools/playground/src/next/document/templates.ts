@@ -23,10 +23,12 @@ export function createScene(engine, canvas) {
     return scene;
 }
 `,
-    "esm-module": `export default function ({ canvas }) {
-    const context = canvas.getContext("2d");
-    context.fillStyle = "#4269cc";
-    context.fillRect(0, 0, canvas.width, canvas.height);
+    "esm-module": `import { clearEngine, createGLEngine, disposeGLEngine } from "@babylonjs/lite-gl";
+
+export default function ({ canvas }) {
+    const engine = createGLEngine(canvas);
+    clearEngine(engine, { color: { r: 0.25, g: 0.5, b: 0.75 } });
+    return () => disposeGLEngine(engine);
 }
 `,
 };

@@ -77,11 +77,6 @@ varying vPositionW: vec3f;
 #endif
 #ifdef NORMAL
     varying vNormalW: vec3f;
-    #if defined(USESPHERICALFROMREFLECTIONMAP) && defined(USESPHERICALINVERTEX)
-        varying vEnvironmentIrradiance: vec3f;
-
-        #include<harmonicsFunctions>
-    #endif
 #endif
 
 #if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
@@ -204,23 +199,6 @@ fn main(input : VertexInputs) -> FragmentInputs {
         #endif
 
         vertexOutputs.vNormalW = normalize(normalWorld * normalUpdated);
-    #endif
-
-    #if defined(USESPHERICALFROMREFLECTIONMAP) && defined(USESPHERICALINVERTEX)
-        #if BASE_DIFFUSE_MODEL != BRDF_DIFFUSE_MODEL_LAMBERT && BASE_DIFFUSE_MODEL != BRDF_DIFFUSE_MODEL_LEGACY
-            // Bend the normal towards the viewer based on the diffuse roughness
-            var viewDirectionW: vec3f = normalize(scene.vEyePosition.xyz - vertexOutputs.vPositionW);
-            var NdotV: f32 = max(dot(vertexOutputs.vNormalW, viewDirectionW), 0.0);
-            var roughNormal: vec3f = mix(vertexOutputs.vNormalW, viewDirectionW, (0.5 * (1.0 - NdotV)) * uniforms.vBaseDiffuseRoughness);
-            var reflectionVector: vec3f =  (uniforms.reflectionMatrix *  vec4f(roughNormal, 0)).xyz;
-        #else
-            var reflectionVector: vec3f =  (uniforms.reflectionMatrix *  vec4f(vertexOutputs.vNormalW, 0)).xyz;
-        #endif
-        #ifdef REFLECTIONMAP_OPPOSITEZ
-            reflectionVector.z *= -1.0;
-        #endif
-        
-        vertexOutputs.vEnvironmentIrradiance = computeEnvironmentIrradiance(reflectionVector);
     #endif
 #endif
 

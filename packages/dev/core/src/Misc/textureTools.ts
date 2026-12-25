@@ -339,6 +339,8 @@ async function ReadPixelsUsingRTT(
             uniforms: ["lod", "gamma"],
             samplingMode: Texture.NEAREST_NEAREST_MIPNEAREST,
             engine,
+            // WebGL 1 has no texelFetch: it samples the base level with texture2D, and any other level with EXT_shader_texture_lod
+            defines: lod !== 0 ? "#define SAMPLE_LOD" : undefined,
             shaderLanguage: engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL,
         });
     } else {
@@ -402,8 +404,31 @@ async function ReadPixelsUsingRTT(
                 texture.updateSamplingMode(Texture.NEAREST_NEAREST);
             }
 
-            scene.postProcessManager.directRender([lodPostProcess], rtt.renderTarget, true);
-            texture.updateSamplingMode(samplingMode);
+            // The post process sets the alpha mode, depth, culling and stencil states it draws with, and leaves depth test
+            // and write on, so the caller's states are restored once it has drawn
+            const alphaMode = engine.getAlphaMode();
+            const depthCullingState = engine.depthCullingState;
+            const { depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset, zOffsetUnits } = depthCullingState;
+            const stencilMaterial = engine.stencilStateComposer.stencilMaterial;
+            try {
+                scene.postProcessManager.directRender([lodPostProcess], rtt.renderTarget, true);
+            } finally {
+                // A state the engine has not set since its caches were reset (an alpha mode of -1, or null) is left as the
+                // draw set it, which the GPU then has: setting it back would turn blending on, or apply a null enum
+                if (alphaMode !== -1) {
+                    engine.setAlphaMode(alphaMode, true);
+                }
+                Object.assign(
+                    depthCullingState,
+                    { depthTest, depthMask, zOffset, zOffsetUnits },
+                    depthFunc === null ? {} : { depthFunc },
+                    cull === null ? {} : { cull },
+                    cullFace === null ? {} : { cullFace },
+                    frontFace === null ? {} : { frontFace }
+                );
+                engine.stencilStateComposer.stencilMaterial = stencilMaterial;
+                texture.updateSamplingMode(samplingMode);
+            }
 
             //Reading datas from WebGL
             const bufferView = await engine.readPixels(0, 0, width, height);

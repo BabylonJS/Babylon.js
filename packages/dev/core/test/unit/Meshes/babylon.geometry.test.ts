@@ -57,6 +57,32 @@ describe("Babylon Geometry", () => {
         });
     });
 
+    describe("#Geometry parse", () => {
+        it.each([
+            { name: "packed", matricesIndicesExtra: [0x0b0a0908, 0xff0e0d0c | 0], matricesIndicesExtraExpanded: undefined },
+            { name: "expanded", matricesIndicesExtra: [8, 9, 10, 11, 12, 13, 14, 255], matricesIndicesExtraExpanded: true },
+        ])("should import four extra bone indices per vertex from $name data", ({ matricesIndicesExtra, matricesIndicesExtraExpanded }) => {
+            const scene = new Scene(subject);
+            const geometry = Geometry.Parse(
+                {
+                    id: "geometry",
+                    positions: [0, 0, 0, 1, 0, 0],
+                    indices: [0, 1, 0],
+                    matricesIndices: [0, 1, 2, 3, 4, 5, 6, 7],
+                    matricesIndicesExpanded: true,
+                    matricesWeights: [0.2, 0.2, 0.1, 0.1, 0.2, 0.2, 0.1, 0.1],
+                    matricesIndicesExtra,
+                    matricesIndicesExtraExpanded,
+                    matricesWeightsExtra: [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+                },
+                scene,
+                ""
+            )!;
+
+            expect(Array.from(geometry.getVerticesData(VertexBuffer.MatricesIndicesExtraKind)!)).toStrictEqual([8, 9, 10, 11, 12, 13, 14, 255]);
+        });
+    });
+
     describe("#Geometry copy", () => {
         it("vec3 float position interleaved with vec2 float uv", () => {
             const scene = new Scene(subject);

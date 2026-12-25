@@ -331,14 +331,21 @@ export class AtmospherePBRMaterialPlugin extends MaterialPluginBase {
         }
 
         // Need the offset to apply which will take a world space position and convert it to a global space position in the atmosphere.
-        // If floating origin mode is enabled, that offset is the floating origin offset.
-        // If not, it's an offset up the Y-axis by the planet radius.
-        uniformBuffer.updateVector3(
-            OriginOffsetUniformName,
-            scene.floatingOriginMode
-                ? Vector3ScaleToRef(scene.floatingOriginOffset, 0.001, OriginOffsetKm) // Convert to kilometers
-                : Vector3FromFloatsToRef(0, atmosphere.physicalProperties.planetRadius, 0, OriginOffsetKm) // planetRadius is already in kilometers
-        );
+        // If floating origin mode is enabled, that offset is the floating origin offset, plus planetRadius + originHeight on Y when
+        // the world origin is on the planet surface. If not, it's an offset up the Y-axis by the planet radius.
+        // The origin convention comes from the camera variables so the whole camera pass uses the same one.
+        // A render target can bind before the first camera update: the atmosphere's own settings apply until then.
+        const cameraVariables = atmosphere.cameraAtmosphereVariables;
+        const hasCameraPass = cameraVariables.hasUpdated;
+        const isWorldOriginAtPlanetCenter = hasCameraPass ? cameraVariables.isWorldOriginAtPlanetCenter : atmosphere.isWorldOriginAtPlanetCenterInFloatingOriginMode;
+        const originHeight = hasCameraPass ? cameraVariables.originHeight : atmosphere.originHeight;
+        const originOffset = scene.floatingOriginMode
+            ? Vector3ScaleToRef(scene.floatingOriginOffset, 0.001, OriginOffsetKm) // Convert to kilometers
+            : Vector3FromFloatsToRef(0, atmosphere.physicalProperties.planetRadius, 0, OriginOffsetKm); // planetRadius is already in kilometers
+        if (scene.floatingOriginMode && !isWorldOriginAtPlanetCenter) {
+            originOffset.y += atmosphere.physicalProperties.planetRadius + originHeight;
+        }
+        uniformBuffer.updateVector3(OriginOffsetUniformName, originOffset);
 
         const width = engine.getRenderWidth();
         const height = engine.getRenderHeight();
