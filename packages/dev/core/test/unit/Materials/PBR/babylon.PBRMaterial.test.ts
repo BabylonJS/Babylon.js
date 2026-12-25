@@ -10,7 +10,9 @@ import { Material } from "core/Materials/material";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import { SpotLight } from "core/Lights/spotLight";
+import { LoadAssetContainerFromSerializedScene } from "core/Loading/Plugins/babylonFileLoader";
 import { Vector3 } from "core/Maths/math.vector";
+import { SceneSerializer } from "core/Misc/sceneSerializer";
 import { PrePassRenderer } from "core/Rendering";
 import "core/Rendering/prePassRendererSceneComponent";
 import "core/Rendering/subSurfaceSceneComponent";
@@ -93,6 +95,19 @@ describe("PBRMaterial", () => {
             expect(defines.REFLECTION).toBe(withEnvironment);
             expect(defines.LIGHTCOUNT).toBe(withEnvironment ? 0 : 1);
         });
+    });
+
+    it.each([
+        ["metallic-roughness", PBRMetallicRoughnessMaterial],
+        ["specular-glossiness", PBRSpecularGlossinessMaterial],
+    ] as const)("keeps a %s material on its mesh when the scene is serialized and loaded", (_name, MaterialType) => {
+        const mesh = CreatePlane("plane", {}, scene);
+        mesh.material = new MaterialType("pbr", scene);
+
+        const container = LoadAssetContainerFromSerializedScene(new Scene(subject), SceneSerializer.Serialize(scene), "");
+
+        expect(container.meshes[0].material).toBeInstanceOf(MaterialType);
+        expect(container.meshes[0].material!.name).toBe("pbr");
     });
 
     describe("bent normal texture", () => {
