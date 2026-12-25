@@ -100,8 +100,8 @@ test("The production editor runs a scene through the separately served runner", 
     const editorUrl = new URL("next/index.html", playgroundBaseUrl).href;
     await page.goto(editorUrl, { waitUntil: "load" });
     await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30_000 });
-    await page.getByRole("button", { name: "Run" }).click();
-    await expect(page.getByText("Running", { exact: true })).toBeVisible({ timeout: 60_000 });
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.getByTestId("playground-next-scene-pane").getByText("Running", { exact: true })).toBeVisible({ timeout: 60_000 });
     const frame = page.locator("[data-testid='playground-next-preview-host'] iframe");
     await expect(frame).toHaveAttribute("sandbox", "allow-scripts allow-pointer-lock");
     expect(new URL((await frame.getAttribute("src"))!).origin).toBe(new URL(runnerUrl!).origin);

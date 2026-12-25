@@ -16,6 +16,13 @@ import "core/Engines/Extensions/engine.dynamicTexture";
 import { DynamicTexture } from "core/Materials/Textures/dynamicTexture";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
 import { Texture } from "core/Materials/Textures/texture";
+import { BaseTexture } from "core/Materials/Textures/baseTexture";
+import { CubeTexture } from "core/Materials/Textures/cubeTexture";
+import { ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
+import { NoiseProceduralTexture } from "core/Materials/Textures/Procedurals/noiseProceduralTexture";
+import { Logger } from "core/Misc/logger";
+import { GetDirectStore, GetMergedStore } from "core/Misc/decorators.functions";
+import { type Nullable } from "core/types";
 import { Scene } from "core/scene";
 import { openpbrDirectLighting as openpbrDirectLightingGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLighting";
 import { openpbrDirectLightingWGSL } from "core/ShadersWGSL/ShadersInclude/openpbrDirectLighting";
@@ -32,7 +39,10 @@ import { lightFragmentWGSL } from "core/ShadersWGSL/ShadersInclude/lightFragment
 import { openpbrPixelShader as openpbrPixelShaderGLSL } from "core/Shaders/openpbr.fragment";
 import { openpbrPixelShaderWGSL } from "core/ShadersWGSL/openpbr.fragment";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
-import { type Effect } from "core/Materials/effect";
+import { VertexBuffer } from "core/Buffers/buffer";
+import { Skeleton } from "core/Bones/skeleton";
+import { Bone } from "core/Bones/bone";
+import { Effect } from "core/Materials/effect";
 import { PointLight } from "core/Lights/pointLight";
 import { SpotLight } from "core/Lights/spotLight";
 import { DirectionalLight } from "core/Lights/directionalLight";
@@ -40,6 +50,7 @@ import { CascadedShadowGenerator } from "core/Lights/Shadows/cascadedShadowGener
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
+import { _GetFragmentSamplerUnitsUsed } from "core/Materials/materialHelper.functions";
 // Serializing a material serializes its image processing configuration, which needs the color curves.
 import "core/Materials/colorCurves";
 import "core/Shaders/openpbr.vertex";
@@ -233,7 +244,7 @@ describe("OpenPBRMaterial", () => {
             ["WGSL", openpbrDirectLightingWGSL.shader],
         ])("applies OpenPBR area-light Fresnel once in %s", (_language, shader) => {
             expect(shader).toContain("slab_glossy=computeOpenPBRAreaSpecularLighting(");
-            expect(shader).toContain("slab_metal=computeOpenPBRAreaConductorSpecularLighting(");
+            expect(shader).toContain("slab_metal=specular_weight*computeOpenPBRAreaConductorSpecularLighting(");
             expect(shader).toContain("slab_coat=computeOpenPBRAreaSpecularLighting(");
             expect(shader).toContain("baseDielectricReflectance.coloredF0");
             expect(shader).toContain("baseConductorReflectance.coloredF0");
@@ -432,6 +443,53 @@ describe("OpenPBRMaterial", () => {
             expect(rankOf("SHADOWCSM1")).toEqual([shadowRank]);
             expect(rankOf("SHADOW0")).toEqual([]);
             expect(rankOf("SHADOWCSM0")).toEqual([]);
+        });
+
+        it("falls back to dropping the shadow before switching a receiver skinned on the GPU to CPU skinning", () => {
+            const caster = CreateBox("caster", {}, scene);
+            new FreeCamera("camera", new Vector3(0, 5, -10), scene);
+            new ShadowGenerator(64, new PointLight("light", new Vector3(0, 2, 0), scene)).addShadowCaster(caster);
+
+            const mesh = CreateBox("receiver", {}, scene);
+            const vertexCount = mesh.getTotalVertices();
+            const weights = new Float32Array(vertexCount * 4);
+            for (let i = 0; i < vertexCount; i++) {
+                weights[i * 4] = 1;
+            }
+            mesh.setVerticesData(VertexBuffer.MatricesIndicesKind, new Float32Array(vertexCount * 4));
+            mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, weights);
+            mesh.skeleton = new Skeleton("skeleton", "skeleton", scene);
+            new Bone("bone", mesh.skeleton);
+            mesh.numBoneInfluencers = 1;
+            mesh.receiveShadows = true;
+            mesh.material = new OpenPBRMaterial("mat", scene);
+
+            const addCPUSkinningFallback = vi.spyOn(EffectFallbacks.prototype, "addCPUSkinningFallback");
+            // The effect can compile on the null engine before the test reduces its fallbacks, which unbinds the mesh from them:
+            // keep it bound, as it is while a compilation fails.
+            const unBindMesh = vi.spyOn(EffectFallbacks.prototype, "unBindMesh").mockImplementation(() => {});
+            mesh.material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            const fallbacks = addCPUSkinningFallback.mock.contexts[0] as EffectFallbacks;
+            addCPUSkinningFallback.mockRestore();
+            unBindMesh.mockRestore();
+            const effect = mesh.subMeshes[0].effect!;
+            expect(fallbacks).toBeInstanceOf(EffectFallbacks);
+            expect(effect.defines).toContain("#define NUM_BONE_INFLUENCERS 1\n");
+            expect(effect.defines).toContain("#define SHADOW0\n");
+
+            // The first retry drops the shadow and keeps the mesh skinned on the GPU.
+            const withoutShadow = fallbacks.reduce(effect.defines, effect);
+            expect(withoutShadow).not.toContain("#define SHADOW0\n");
+            expect(withoutShadow).toContain("#define NUM_BONE_INFLUENCERS 1\n");
+            expect(mesh.computeBonesUsingShaders).toBe(true);
+            expect(effect._bonesComputationForcedToCPU).toBe(false);
+
+            // CPU skinning stays a fallback for when dropping the shadow is not enough.
+            expect(fallbacks.hasMoreFallbacks).toBe(true);
+            const withCPUSkinning = fallbacks.reduce(withoutShadow, effect);
+            expect(withCPUSkinning).toContain("#define NUM_BONE_INFLUENCERS 0\n");
+            expect(mesh.computeBonesUsingShaders).toBe(false);
+            expect(effect._bonesComputationForcedToCPU).toBe(true);
         });
     });
 
@@ -907,6 +965,520 @@ describe("OpenPBRMaterial", () => {
         });
     });
 
+    // The OpenPBR inputs are kept in the material's registry of properties and samplers, rather than in serializable
+    // properties, so serialize and Parse carry them over themselves. These tests go over the whole registry, so they
+    // cover inputs added later too.
+    describe("serialize and Parse", () => {
+        interface IRegistry {
+            _propertyList: Record<string, { defaultValue: any; value: any }>;
+            _samplersList: Record<string, { value: Nullable<BaseTexture> }>;
+        }
+        const registryOf = (material: OpenPBRMaterial) => material as unknown as IRegistry;
+
+        // Serializes the material to JSON text, and parses that into a scene of its own, as a .babylon file is.
+        function roundTrip(material: OpenPBRMaterial, target = new Scene(engine)): OpenPBRMaterial {
+            return OpenPBRMaterial.Parse(JSON.parse(JSON.stringify(material.serialize())), target, "");
+        }
+
+        // A value of the property's type that differs from its default, and from that of every other property.
+        function nonDefaultValue(defaultValue: any, index: number): any {
+            const offset = (index + 1) / 64;
+            if (typeof defaultValue === "number") {
+                return defaultValue + offset;
+            }
+            return defaultValue.constructor.FromArray(defaultValue.asArray().map((component: number, i: number) => component + offset + i / 8));
+        }
+
+        // Sets every property and sampler of the registry, the emission coat's included, and gives the emission its coat.
+        function createMaterialWithEveryInput(): OpenPBRMaterial {
+            const material = new OpenPBRMaterial("mat", scene);
+            const registry = registryOf(material);
+            Object.values(registry._propertyList).forEach((property, index) => {
+                property.value = nonDefaultValue(property.defaultValue, index);
+            });
+            Object.entries(registry._samplersList).forEach(([key, sampler], index) => {
+                // One cube texture, which must be parsed back as one.
+                const texture = key === "_geometryThicknessTexture" ? new CubeTexture("cube.env", scene) : new Texture(`${key}.png`, scene);
+                texture.level = 1 + index / 8;
+                texture.coordinatesIndex = index % 4;
+                sampler.value = texture;
+            });
+            const fields = material as any;
+            material._setEmissionCoat(
+                fields._emissionCoatWeight.value,
+                fields._emissionCoatColor.value,
+                fields._emissionCoatIor.value,
+                fields._emissionCoatWeightTexture.value,
+                fields._emissionCoatColorTexture.value,
+                fields._emissionCoatNormalTexture.value
+            );
+            return material;
+        }
+
+        const describeTexture = (texture: Nullable<BaseTexture>) =>
+            texture && { className: texture.getClassName(), name: texture.name, level: texture.level, coordinatesIndex: texture.coordinatesIndex };
+
+        function expectSameInputs(parsed: OpenPBRMaterial, source: OpenPBRMaterial): void {
+            const parsedRegistry = registryOf(parsed);
+            const sourceRegistry = registryOf(source);
+            for (const key in sourceRegistry._propertyList) {
+                const value = sourceRegistry._propertyList[key].value;
+                const parsedValue = parsedRegistry._propertyList[key].value;
+                // Equal, and a vector or color of its own.
+                expect({ key, value: parsedValue, shared: typeof value === "object" && parsedValue === value }).toEqual({ key, value, shared: false });
+            }
+            for (const key in sourceRegistry._samplersList) {
+                const texture = sourceRegistry._samplersList[key].value;
+                const parsedTexture = parsedRegistry._samplersList[key].value;
+                expect(texture).not.toBeNull();
+                expect({ key, texture: describeTexture(parsedTexture) }).toEqual({ key, texture: describeTexture(texture) });
+                expect(parsedTexture).not.toBe(texture);
+                expect(parsedTexture!.getScene()).toBe(parsed.getScene());
+            }
+        }
+
+        it("round-trips every input value and texture", () => {
+            const material = createMaterialWithEveryInput();
+
+            const parsed = roundTrip(material);
+
+            expectSameInputs(parsed, material);
+            expect(parsed.baseColorTexture?.name).toBe("_baseColorTexture.png");
+            expect(parsed.geometryThicknessTexture?.getClassName()).toBe("CubeTexture");
+        });
+
+        it("writes the inputs under the names of their properties, apart from the serializable properties", () => {
+            const material = createMaterialWithEveryInput();
+            const registry = registryOf(material);
+            const serialized = material.serialize();
+            const serializableNames = Object.entries(GetMergedStore(material)).map(([key, member]) => member.sourceName ?? key);
+
+            const names = [...Object.keys(registry._propertyList), ...Object.keys(registry._samplersList)].map((key) => key.substring(1));
+            expect(names.filter((name) => serializableNames.includes(name))).toEqual([]);
+            // Each input has a property of that name, and the emission coat is written on its own.
+            const inputs = names.filter((name) => !name.startsWith("emissionCoat"));
+            expect(inputs.filter((name) => !(name in material) || !(name in serialized))).toEqual([]);
+            expect(names.filter((name) => name in serialized)).toEqual(inputs);
+            expect(serialized.baseColor).toEqual(material.baseColor.asArray());
+            expect(serialized.customType).toBe("BABYLON.OpenPBRMaterial");
+        });
+
+        it("parses each serialized texture once", () => {
+            const serialized = JSON.parse(JSON.stringify(createMaterialWithEveryInput().serialize()));
+            const target = new Scene(engine);
+            const parseTexture = vi.spyOn(Texture, "Parse");
+
+            const parsed = OpenPBRMaterial.Parse(serialized, target, "");
+
+            const textures = Object.values(registryOf(parsed)._samplersList).map((sampler) => sampler.value);
+            expect(textures.every((texture) => texture && target.textures.includes(texture))).toBe(true);
+            expect(new Set(textures).size).toBe(textures.length);
+            expect(parseTexture).toHaveBeenCalledTimes(textures.length);
+            parseTexture.mockRestore();
+        });
+
+        it("round-trips how the inputs read the channels of their textures", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const fields = material as any;
+            // The flags of OpenPBRMaterial, not those of the classes it extends.
+            const baseKeys = new Set(Object.getOwnPropertyNames(new (Object.getPrototypeOf(OpenPBRMaterial))("base", scene)));
+            const flags = Object.getOwnPropertyNames(material).filter((key) => /^_use[A-Z]/.test(key) && typeof fields[key] === "boolean" && !baseKeys.has(key));
+            expect(flags).toEqual(expect.arrayContaining(["_useSpecularWeightFromAlpha", "_useRoughnessFromMetallicTextureGreen", "_useAmbientOcclusionFromMetallicTextureRed"]));
+            for (const flag of flags) {
+                fields[flag] = !fields[flag];
+            }
+
+            const parsed = roundTrip(material) as any;
+
+            for (const flag of flags) {
+                expect({ flag, value: parsed[flag] }).toEqual({ flag, value: fields[flag] });
+            }
+        });
+
+        it("round-trips the serializable properties", () => {
+            const material = new OpenPBRMaterial("mat", scene) as any;
+            // Those of OpenPBRMaterial that hold a value; the image processing configuration is serialized as it is for other materials.
+            const keys = Object.keys(GetDirectStore(OpenPBRMaterial)).filter((key) => typeof material[key] === "boolean" || typeof material[key] === "number");
+            for (const key of keys) {
+                material[key] = typeof material[key] === "boolean" ? !material[key] : material[key] + 1;
+            }
+            const valuesOf = (target: any) => Object.fromEntries(keys.map((key) => [key, target[key]]));
+
+            const parsed = roundTrip(material);
+
+            expect(valuesOf(parsed)).toEqual(valuesOf(material));
+            expect(valuesOf(parsed)).not.toEqual(valuesOf(new OpenPBRMaterial("default", scene)));
+        });
+
+        it("keeps a custom or disabled environment BRDF, and leaves the scene's default out", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const target = new Scene(engine);
+            const targetDefault = new OpenPBRMaterial("default", target).environmentBRDFTexture;
+            expect(targetDefault).not.toBeNull();
+
+            expect(material.serialize()).not.toHaveProperty("environmentBRDFTexture");
+            expect(roundTrip(material, target).environmentBRDFTexture).toBe(targetDefault);
+
+            material.environmentBRDFTexture = new Texture("brdf.png", scene);
+            const custom = roundTrip(material, target).environmentBRDFTexture;
+            expect(custom?.name).toBe("brdf.png");
+            expect(custom).not.toBe(material.environmentBRDFTexture);
+
+            material.environmentBRDFTexture = null;
+            expect(roundTrip(material, target).environmentBRDFTexture).toBeNull();
+        });
+
+        it("parses an object serialized before the inputs were, which keeps their defaults", () => {
+            const source = {
+                customType: "BABYLON.OpenPBRMaterial",
+                name: "old",
+                id: "old",
+                directIntensity: 2,
+                useParallax: true,
+                _emissionCoat: { weight: 0.5, color: [0.9, 0.8, 0.7], ior: 1.6, colorTexture: { name: "color.png", url: "color.png" } },
+            };
+
+            const parsed = OpenPBRMaterial.Parse(source, scene, "") as any;
+
+            const defaults = new OpenPBRMaterial("defaults", scene) as any;
+            for (const key of Object.keys(defaults._propertyList).filter((key) => !key.startsWith("_emissionCoat"))) {
+                expect({ key, value: parsed._propertyList[key].value }).toEqual({ key, value: defaults._propertyList[key].value });
+            }
+            for (const key of Object.keys(defaults._samplersList).filter((key) => key !== "_emissionCoatColorTexture")) {
+                expect({ key, value: parsed._samplersList[key].value }).toEqual({ key, value: null });
+            }
+            // The flags that select texture channels, which back no serializable property.
+            const serializable = GetMergedStore(defaults);
+            for (const key of Object.getOwnPropertyNames(defaults).filter((key) => /^_use[A-Z]/.test(key) && !(key.substring(1) in serializable))) {
+                expect({ key, value: parsed[key] }).toEqual({ key, value: defaults[key] });
+            }
+            expect(parsed.directIntensity).toBe(2);
+            expect(parsed.useParallax).toBe(true);
+            expect(parsed._emissionCoatWeight.value).toBe(0.5);
+            expect(parsed._emissionCoatColor.value).toEqual(new Color3(0.9, 0.8, 0.7));
+            expect(parsed._emissionCoatIor.value).toBe(1.6);
+            expect(parsed._emissionCoatColorTexture.value?.name).toBe("color.png");
+        });
+
+        // Cloning or parsing a batch of materials, as instantiateModelsToScene does, shouldn't go over the scene's
+        // submeshes for each one through the setters of the quality settings.
+        it("doesn't dirty the scene's submeshes when cloning or parsing a material with default settings", () => {
+            CreateBox("box", {}, scene);
+            const material = new OpenPBRMaterial("mat", scene);
+            const markDirty = vi.spyOn(OpenPBRMaterial.prototype as any, "_markAllSubMeshesAsDirty");
+
+            material.clone("clone");
+            OpenPBRMaterial.Parse(JSON.parse(JSON.stringify(material.serialize())), scene, "");
+            const settings = ["sssQuality", "refractionHighQualityBlur", "realTimeFiltering", "realTimeFilteringQuality", "fuzzSampleNumber"] as const;
+            for (const setting of settings) {
+                (material as any)[setting] = material[setting];
+            }
+            expect(markDirty).not.toHaveBeenCalled();
+
+            // A change still marks them.
+            material.fuzzSampleNumber = 8;
+            expect(markDirty).toHaveBeenCalledTimes(1);
+            markDirty.mockRestore();
+        });
+
+        it("keeps non-default quality settings through clone and Parse without dirtying the scene's submeshes", () => {
+            CreateBox("box", {}, scene);
+            const material = new OpenPBRMaterial("mat", scene);
+            material.sssQuality = OpenPBRMaterial.SSS_QUALITY_HIGH;
+            material.refractionHighQualityBlur = false;
+            material.realTimeFiltering = true;
+            material.realTimeFilteringQuality = Constants.TEXTURE_FILTERING_QUALITY_HIGH;
+            material.fuzzSampleNumber = 8;
+            const settingsOf = (target: OpenPBRMaterial) => ({
+                sssQuality: target.sssQuality,
+                refractionHighQualityBlur: target.refractionHighQualityBlur,
+                realTimeFiltering: target.realTimeFiltering,
+                realTimeFilteringQuality: target.realTimeFilteringQuality,
+                fuzzSampleNumber: target.fuzzSampleNumber,
+            });
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+            const markDirty = vi.spyOn(OpenPBRMaterial.prototype as any, "_markAllSubMeshesAsDirty");
+
+            const clone = material.clone("clone");
+            const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
+
+            expect(markDirty).not.toHaveBeenCalled();
+            markDirty.mockRestore();
+            expect(settingsOf(clone)).toEqual(settingsOf(material));
+            expect(settingsOf(parsed)).toEqual(settingsOf(material));
+            expect(settingsOf(parsed)).not.toEqual(settingsOf(new OpenPBRMaterial("default", scene)));
+            // A malformed setting keeps its default.
+            const malformed = OpenPBRMaterial.Parse({ ...serialized, sssQuality: "2", refractionHighQualityBlur: 0 }, scene, "");
+            expect(malformed.sssQuality).toBe(OpenPBRMaterial.SSS_QUALITY_MEDIUM);
+            expect(malformed.refractionHighQualityBlur).toBe(true);
+        });
+
+        it("keeps the defaults of malformed values", () => {
+            const parsed = OpenPBRMaterial.Parse(
+                {
+                    customType: "BABYLON.OpenPBRMaterial",
+                    name: "malformed",
+                    baseColor: [1, "invalid", 0],
+                    coatColor: [1, null, 0],
+                    fuzzColor: [1, NaN, 0],
+                    geometryTangent: [1],
+                    specularRoughness: "0.5",
+                    coatWeight: Infinity,
+                    specularIor: 1.25,
+                    _emissionCoat: { weight: "0.5", color: [0.9, "invalid", 0.7], ior: 1.6 },
+                },
+                scene,
+                ""
+            ) as any;
+
+            const defaults = new OpenPBRMaterial("defaults", scene);
+            expect(parsed.baseColor).toEqual(defaults.baseColor);
+            expect(parsed.coatColor).toEqual(defaults.coatColor);
+            expect(parsed.fuzzColor).toEqual(defaults.fuzzColor);
+            expect(parsed.geometryTangent).toEqual(defaults.geometryTangent);
+            expect(parsed.specularRoughness).toBe(defaults.specularRoughness);
+            expect(parsed.coatWeight).toBe(defaults.coatWeight);
+            // A well-formed value next to them is still read.
+            expect(parsed.specularIor).toBe(1.25);
+            expect(parsed._emissionCoatWeight.value).toBe((defaults as any)._emissionCoatWeight.value);
+            expect(parsed._emissionCoatColor.value).toEqual((defaults as any)._emissionCoatColor.value);
+            expect(parsed._emissionCoatIor.value).toBe(1.6);
+        });
+
+        // The glTF loader's texture processor generates ProceduralTextures with no parser of their own. They serialize as
+        // render targets with neither their size nor their pixels, which Texture.Parse can't rebuild.
+        function createProcessedTexture(): ProceduralTexture {
+            const texture = new ProceduralTexture("processed", 4, "textureProcessor", scene, {
+                generateDepthBuffer: false,
+                generateMipMaps: false,
+                skipSceneRegistration: true,
+            });
+            texture.refreshRate = -1;
+            return texture;
+        }
+
+        it("leaves out the textures the texture processor generates", () => {
+            const processed = createProcessedTexture();
+            const shape = JSON.parse(JSON.stringify(processed.serialize()));
+            expect(shape.isRenderTarget).toBe(true);
+            expect(shape).not.toHaveProperty("renderTargetSize");
+            expect(shape).not.toHaveProperty("base64String");
+            expect(shape).not.toHaveProperty("customType");
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = processed;
+            material.specularRoughnessTexture = new Texture("roughness.png", scene);
+            material._setEmissionCoat(0.5, new Color3(0.9, 0.8, 0.7), 1.6, processed, new Texture("color.png", scene));
+
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+
+            expect(serialized).not.toHaveProperty("baseColorTexture");
+            expect(serialized._emissionCoat).not.toHaveProperty("weightTexture");
+            const target = new Scene(engine);
+            const parsed = OpenPBRMaterial.Parse(serialized, target, "") as any;
+            expect(parsed.baseColorTexture).toBeNull();
+            expect(parsed.specularRoughnessTexture?.name).toBe("roughness.png");
+            expect(parsed._emissionCoatWeightTexture.value).toBeNull();
+            expect(parsed._emissionCoatColorTexture.value?.name).toBe("color.png");
+            expect(parsed._emissionCoatWeight.value).toBe(0.5);
+        });
+
+        it("parses an object that has such a texture without throwing, and leaves out only that texture", () => {
+            const processed = JSON.parse(JSON.stringify(createProcessedTexture().serialize()));
+            const serialized = JSON.parse(JSON.stringify(new OpenPBRMaterial("mat", scene).serialize()));
+            serialized.baseColorTexture = processed;
+            serialized.specularRoughnessTexture = { name: "roughness.png", url: "roughness.png" };
+            serialized._emissionCoat = { weight: 0.5, color: [0.9, 0.8, 0.7], ior: 1.6, weightTexture: processed };
+            const target = new Scene(engine);
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+
+            const parsed = OpenPBRMaterial.Parse(serialized, target, "") as any;
+
+            expect(parsed.baseColorTexture).toBeNull();
+            expect(parsed._emissionCoatWeightTexture.value).toBeNull();
+            expect(parsed.specularRoughnessTexture?.name).toBe("roughness.png");
+            expect(warn).toHaveBeenCalledTimes(2);
+            // No render target was left half constructed in the scene.
+            expect(target.textures.filter((texture) => texture.isRenderTarget)).toEqual([]);
+            warn.mockRestore();
+        });
+
+        // A texture that wraps an image it didn't load serializes with only its name, which Parse would load as a URL.
+        function createWrapper(name: string, source: InternalTextureSource): Texture {
+            const texture = new Texture(null, scene);
+            texture.name = name;
+            texture._texture = new InternalTexture(engine, source);
+            return texture;
+        }
+
+        it("leaves out the textures that wrap an image they didn't load", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            // As a multi render target or geometry buffer attachment, a depth texture, and a texture made around an image.
+            material.baseColorTexture = createWrapper("gBuffer", InternalTextureSource.MultiRenderTarget);
+            material.geometryOpacityTexture = createWrapper("depth", InternalTextureSource.Depth);
+            material.coatWeightTexture = createWrapper("image", InternalTextureSource.Unknown);
+            material.specularRoughnessTexture = new Texture("roughness.png", scene);
+            material._setEmissionCoat(0.5, new Color3(0.9, 0.8, 0.7), 1.6, material.baseColorTexture);
+
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+
+            expect(serialized).not.toHaveProperty("baseColorTexture");
+            expect(serialized).not.toHaveProperty("geometryOpacityTexture");
+            expect(serialized).not.toHaveProperty("coatWeightTexture");
+            expect(serialized._emissionCoat).not.toHaveProperty("weightTexture");
+            const target = new Scene(engine);
+            const parsed = OpenPBRMaterial.Parse(serialized, target, "") as any;
+            expect(parsed.baseColorTexture).toBeNull();
+            expect(parsed.geometryOpacityTexture).toBeNull();
+            expect(parsed.coatWeightTexture).toBeNull();
+            expect(parsed._emissionCoatWeightTexture.value).toBeNull();
+            expect(parsed.specularRoughnessTexture?.name).toBe("roughness.png");
+            expect(target.textures.map((texture) => texture.name)).not.toEqual(expect.arrayContaining(["gBuffer"]));
+        });
+
+        it("writes a texture that wraps a loaded image when its image is serialized by reference", () => {
+            const image = new InternalTexture(engine, InternalTextureSource.Url);
+            engine.getLoadedTexturesCache().push(image);
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = new Texture(null, scene, { internalTexture: image });
+            material.baseColorTexture.name = "image";
+            const serializeIds = Texture._SerializeInternalTextureUniqueId;
+            Texture._SerializeInternalTextureUniqueId = true;
+            let serialized: any;
+            try {
+                serialized = JSON.parse(JSON.stringify(material.serialize()));
+            } finally {
+                Texture._SerializeInternalTextureUniqueId = serializeIds;
+            }
+
+            const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
+
+            expect(parsed.baseColorTexture?.getInternalTexture()).toBe(image);
+        });
+
+        it("writes the textures Texture.Parse recreates from their own fields", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            // Baked pixels, a render target with its size, and a texture with a parser of its own.
+            material.baseColorTexture = Texture.CreateFromBase64String("data:image/png;base64,iVBORw0KGgo=", "pixels", scene);
+            material.coatWeightTexture = new RenderTargetTexture("target", 4, scene);
+            material.fuzzWeightTexture = new NoiseProceduralTexture("noise", 4, scene);
+
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+
+            expect(serialized.baseColorTexture?.base64String).toBe("data:image/png;base64,iVBORw0KGgo=");
+            expect(serialized.coatWeightTexture?.renderTargetSize).toBe(4);
+            expect(serialized.fuzzWeightTexture?.customType).toBe("BABYLON.NoiseProceduralTexture");
+            const parsed = OpenPBRMaterial.Parse(serialized, new Scene(engine), "");
+            expect(parsed.baseColorTexture?.name).toBe("pixels");
+            expect(parsed.coatWeightTexture).toBeInstanceOf(RenderTargetTexture);
+            expect(parsed.fuzzWeightTexture).toBeInstanceOf(NoiseProceduralTexture);
+        });
+
+        it("writes a data URI texture, which keeps its data in its name, every time it is serialized", () => {
+            const dataUri = "data:image/png;base64,iVBORw0KGgo=";
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = new Texture(dataUri, scene);
+
+            const first = JSON.parse(JSON.stringify(material.serialize()));
+            const second = JSON.parse(JSON.stringify(material.serialize()));
+
+            // Texture.serialize clears the url of a data URI and keeps the data in its name.
+            expect(first.baseColorTexture?.name).toBe(dataUri);
+            expect(second.baseColorTexture?.name).toBe(dataUri);
+            const otherEngine = new NullEngine();
+            const parsed = OpenPBRMaterial.Parse(second, new Scene(otherEngine), "");
+            expect(parsed.baseColorTexture?.getInternalTexture()?.url).toBe(dataUri);
+            otherEngine.dispose();
+        });
+
+        it("leaves out a dynamic texture without a canvas to read, as on Babylon Native", () => {
+            vi.spyOn(engine, "createCanvas").mockReturnValue({ width: 0, height: 0, getContext: () => ({}) } as unknown as ICanvas);
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = new DynamicTexture("dynamic", 16, scene);
+
+            expect(JSON.parse(JSON.stringify(material.serialize()))).not.toHaveProperty("baseColorTexture");
+            vi.restoreAllMocks();
+        });
+
+        it("keeps whether a custom environment BRDF is RGBD-encoded, in another engine", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const brdf = new Texture("brdf.png", scene);
+            brdf.isRGBD = true;
+            material.environmentBRDFTexture = brdf;
+            const serialized = JSON.parse(JSON.stringify(material.serialize()));
+            const otherEngine = new NullEngine();
+
+            // Parsed in another engine, so the image can't come from the source's cache.
+            const parsed = OpenPBRMaterial.Parse(serialized, new Scene(otherEngine), "");
+            expect(parsed.environmentBRDFTexture?.isRGBD).toBe(true);
+
+            // And for a texture whose loading is deferred, once it loads. In an engine of its own, whose cache has no image to reuse.
+            const deferredEngine = new NullEngine();
+            const deferredScene = new Scene(deferredEngine);
+            deferredScene.useDelayedTextureLoading = true;
+            const deferred = OpenPBRMaterial.Parse(serialized, deferredScene, "").environmentBRDFTexture!;
+            expect(deferred.getInternalTexture()).toBeNull();
+            deferred.delayLoad();
+            expect(deferred.getInternalTexture()).not.toBeNull();
+            // A NullEngine loads no image, so this reports the load as the engine does once the image is loaded.
+            (deferred as Texture).onLoadObservable.notifyObservers(deferred as Texture);
+            expect(deferred.isRGBD).toBe(true);
+            deferredEngine.dispose();
+
+            // A table that isn't RGBD stays so.
+            brdf.isRGBD = false;
+            expect(roundTrip(material, new Scene(otherEngine)).environmentBRDFTexture?.isRGBD).toBe(false);
+            otherEngine.dispose();
+        });
+
+        it("parses the other inputs when a texture fails to parse", () => {
+            const serialized = JSON.parse(JSON.stringify(new OpenPBRMaterial("mat", scene).serialize()));
+            serialized.baseColorTexture = { customType: "BABYLON.NotATexture", name: "unknown" };
+            serialized.specularRoughnessTexture = { name: "roughness.png", url: "roughness.png" };
+            serialized.specularRoughness = 0.25;
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+
+            const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
+
+            expect(parsed.baseColorTexture).toBeNull();
+            expect(parsed.specularRoughnessTexture?.name).toBe("roughness.png");
+            expect(parsed.specularRoughness).toBe(0.25);
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining('the texture "unknown" could not be parsed'));
+            warn.mockRestore();
+        });
+
+        it("is stable over a second round trip", () => {
+            const material = createMaterialWithEveryInput();
+            const withoutUniqueIds = (serialized: any) => JSON.parse(JSON.stringify(serialized, (key, value) => (key === "uniqueId" ? undefined : value)));
+
+            const once = roundTrip(material);
+            const twice = roundTrip(once);
+
+            expectSameInputs(twice, material);
+            expect(withoutUniqueIds(twice.serialize())).toEqual(withoutUniqueIds(once.serialize()));
+        });
+
+        it("prepares the same shader for the parsed material", () => {
+            const textureReadiness = vi.spyOn(BaseTexture.prototype, "isReady").mockReturnValue(true);
+            const definesOf = (material: OpenPBRMaterial) => {
+                const mesh = CreateBox("box", {}, scene);
+                mesh.material = material;
+                material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+                return mesh.subMeshes[0].materialDefines!.toString();
+            };
+            const material = createMaterialWithEveryInput();
+            // As the glTF loader reads packed textures.
+            material._useRoughnessFromMetallicTextureGreen = true;
+            material._useMetallicFromMetallicTextureBlue = true;
+            material._useSpecularWeightFromAlpha = true;
+
+            const defines = definesOf(roundTrip(material, scene));
+
+            expect(defines).toBe(definesOf(material));
+            expect(defines).not.toBe(definesOf(new OpenPBRMaterial("default", scene)));
+            textureReadiness.mockRestore();
+        });
+    });
+
     // The glTF loader gives the emission a coat of its own with _setEmissionCoat. It is not a serialized property,
     // so clone, serialize and Parse carry it over themselves.
     describe("Emission coat", () => {
@@ -976,6 +1548,600 @@ describe("OpenPBRMaterial", () => {
             expect(isEmissionCoatDefined(material)).toBe(false);
             expect(isEmissionCoatDefined(material.clone("clone"))).toBe(false);
             expect(isEmissionCoatDefined(OpenPBRMaterial.Parse(serialized, scene, ""))).toBe(false);
+        });
+
+        describe("textures", () => {
+            const textureDefines = ["EMISSION_COAT_WEIGHT", "EMISSION_COAT_COLOR", "EMISSION_COAT_NORMAL"] as const;
+
+            function emissionCoatTexturesOf(material: OpenPBRMaterial): Array<BaseTexture | null> {
+                const fields = material as any;
+                return [fields._emissionCoatWeightTexture.value, fields._emissionCoatColorTexture.value, fields._emissionCoatNormalTexture.value];
+            }
+
+            // Prepares the material for the mesh and returns which emission coat texture defines it set.
+            function texturesDefinedFor(material: OpenPBRMaterial, mesh: Mesh): boolean[] {
+                mesh.material = material;
+                scene.incrementRenderId();
+                material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+                const defines = mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
+                return textureDefines.map((define) => (defines as any)[define] === true);
+            }
+
+            // The fragment texture units the effect prepared uses: those of the material, its lights and their shadows, which
+            // leave the emission coat textures out, and the emission coat textures it samples.
+            function unitsUsedBy(material: OpenPBRMaterial, defines: OpenPBRMaterialDefines): number {
+                return _GetFragmentSamplerUnitsUsed(scene, material, defines) + textureDefines.filter((define) => (defines as any)[define]).length;
+            }
+
+            // Holds the compilation of every effect but the one drawing the submesh, so that shader hot swapping keeps it.
+            function holdOtherEffects(subMesh: SubMesh) {
+                const drawing = subMesh.effect;
+                const effectIsReady = Effect.prototype.isReady;
+                return vi.spyOn(Effect.prototype, "isReady").mockImplementation(function (this: Effect) {
+                    return this === drawing && effectIsReady.call(this);
+                });
+            }
+
+            function createTextures(): Texture[] {
+                return ["weight.png", "color.png", "normal.png"].map((name) => new Texture(name, scene));
+            }
+
+            function setTextures(material: OpenPBRMaterial, textures: Array<BaseTexture | null>): void {
+                material._setEmissionCoat(0.5, new Color3(0.9, 0.8, 0.7), 1.6, textures[0], textures[1], textures[2]);
+            }
+
+            it("are sampled while set, and again after being cleared and set, and add no sampler otherwise", () => {
+                const material = createMaterialWithEmissionCoat();
+                const mesh = CreateBox("box", {}, scene);
+                const defines = () => mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
+                const textures = createTextures();
+
+                // Without textures the emission coat adds no sampler: it uses as many as a material without one.
+                expect(texturesDefinedFor(material, mesh)).toEqual([false, false, false]);
+                const plain = new OpenPBRMaterial("plain", scene);
+                const plainMesh = CreateBox("plainBox", {}, scene);
+                texturesDefinedFor(plain, plainMesh);
+                const plainDefines = plainMesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
+                const withoutTextures = unitsUsedBy(material, defines());
+                expect(withoutTextures).toBe(unitsUsedBy(plain, plainDefines));
+
+                setTextures(material, textures);
+                expect(texturesDefinedFor(material, mesh)).toEqual([true, true, true]);
+                expect(unitsUsedBy(material, defines())).toBe(withoutTextures + 3);
+                // The light budget leaves them out: they take only the units the lights leave.
+                expect(material._getMaterialSamplerCountForLightBudget(defines())).toBe(plain._getMaterialSamplerCountForLightBudget(plainDefines));
+                for (const texture of textures) {
+                    expect(material.hasTexture(texture)).toBe(true);
+                    expect(material.getActiveTextures()).toContain(texture);
+                }
+
+                setTextures(material, [null, null, null]);
+                expect(texturesDefinedFor(material, mesh)).toEqual([false, false, false]);
+                expect(unitsUsedBy(material, defines())).toBe(withoutTextures);
+                expect(textures.some((texture) => material.hasTexture(texture))).toBe(false);
+
+                setTextures(material, [null, textures[1], null]);
+                expect(texturesDefinedFor(material, mesh)).toEqual([false, true, false]);
+                expect(unitsUsedBy(material, defines())).toBe(withoutTextures + 1);
+            });
+
+            it("give way when the fragment texture units run out, the normal texture first, and come back", () => {
+                // The material's own textures, such as its BRDF lookup, load from data in a browser.
+                const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+                try {
+                    engine.getCaps().textureLOD = true;
+                    const material = createMaterialWithEmissionCoat();
+                    const mesh = CreateBox("box", {}, scene);
+                    const defines = () => mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
+                    setTextures(material, createTextures());
+                    const setUnits = (units: number) => {
+                        engine.getCaps().maxTexturesImageUnits = units;
+                        material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+                    };
+                    const expectWithinUnits = () => expect(unitsUsedBy(material, defines())).toBeLessThanOrEqual(engine.getCaps().maxTexturesImageUnits);
+
+                    // The control: with as many units as the material uses with all three, it samples all three.
+                    setUnits(64);
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, true, true]);
+                    const units = unitsUsedBy(material, defines());
+                    setUnits(units);
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, true, true]);
+
+                    // An environment takes a unit more, so the normal texture gives way.
+                    const environment = new RenderTargetTexture("environment", 16, scene);
+                    vi.spyOn(environment, "isReadyOrNotBlocking").mockReturnValue(true);
+                    scene.environmentTexture = environment;
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, true, false]);
+                    expect(defines().REFLECTION).toBe(true);
+                    expectWithinUnits();
+
+                    // With a unit less, the color texture goes too.
+                    setUnits(units - 1);
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, false, false]);
+                    expectWithinUnits();
+
+                    // Without the environment, the color texture comes back, and with the units back, the normal texture.
+                    scene.environmentTexture = null;
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, true, false]);
+                    expectWithinUnits();
+                    setUnits(units);
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, true, true]);
+
+                    // WGSL declares a sampler with each texture, and a WebGPU device can allow fewer samplers than textures.
+                    setUnits(64);
+                    Object.defineProperty(engine, "currentLimits", { value: { maxSamplersPerShaderStage: units - 1 }, configurable: true });
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, true, false]);
+                    expect(unitsUsedBy(material, defines())).toBe(units - 1);
+                } finally {
+                    textureReadiness.mockRestore();
+                }
+            });
+
+            it("are not sampled while textures are disabled, and are again once they are enabled", () => {
+                const material = createMaterialWithEmissionCoat();
+                const mesh = CreateBox("box", {}, scene);
+                setTextures(material, createTextures());
+                expect(texturesDefinedFor(material, mesh)).toEqual([true, true, true]);
+
+                // The sampler loop leaves the defines alone while textures are disabled, when the UV sets they read are off.
+                scene.texturesEnabled = false;
+                expect(texturesDefinedFor(material, mesh)).toEqual([false, false, false]);
+
+                scene.texturesEnabled = true;
+                expect(texturesDefinedFor(material, mesh)).toEqual([true, true, true]);
+            });
+
+            it("take only the units the lights and shadows leave, so the emission never changes the lighting", () => {
+                // The material's own textures, such as its BRDF lookup, load from data in a browser.
+                const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+                try {
+                    const material = createMaterialWithEmissionCoat();
+                    const mesh = CreateBox("box", {}, scene);
+                    mesh.receiveShadows = true;
+                    const defines = () => mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
+                    setTextures(material, createTextures());
+                    // A light that samples a texture, a light whose shadow samples one, and a light that samples none.
+                    const iesLight = new SpotLight("IES spotlight", Vector3.Zero(), new Vector3(0, -1, 0), Math.PI / 4, 2, scene);
+                    iesLight.iesProfileTexture = new Texture(null, scene);
+                    const shadowLight = new PointLight("shadow light", new Vector3(0, 2, 0), scene);
+                    new ShadowGenerator(64, shadowLight).addShadowCaster(CreateBox("caster", {}, scene));
+                    new PointLight("plain light", new Vector3(2, 2, 0), scene);
+                    const lighting = () => {
+                        const prepared = defines() as any;
+                        return { lights: prepared.LIGHTCOUNT, ies: prepared.IESLIGHTTEXTURE0, shadow: prepared.SHADOW1, plain: prepared.LIGHT2 };
+                    };
+                    const lit = { lights: 3, ies: true, shadow: true, plain: true };
+                    const setLimits = (textures: number, samplers?: number) => {
+                        engine.getCaps().maxTexturesImageUnits = textures;
+                        Object.defineProperty(engine, "currentLimits", { value: { maxSamplersPerShaderStage: samplers }, configurable: true });
+                        material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+                    };
+
+                    // The control: with units to spare, the material samples all three textures and keeps every light and shadow.
+                    setLimits(64);
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, true, true]);
+                    expect(lighting()).toEqual(lit);
+                    const units = unitsUsedBy(material, defines()) - 3;
+
+                    // With only the units the material, its lights and the shadow take, the textures take none, whatever the
+                    // emission, including one changed in place, and the lighting stays as it is.
+                    setLimits(units);
+                    const changes = [
+                        () => (material.emissionColor = Color3.Black()),
+                        () => (material.emissionColor = new Color3(0.8, 0.8, 0.8)),
+                        () => material.emissionColor.set(0, 0, 0),
+                        () => material.emissionColor.set(0.8, 0.8, 0.8),
+                        () => (material.emissionLuminance = 0),
+                        () => (material.emissionLuminance = 1),
+                    ];
+                    for (const change of [() => {}, ...changes]) {
+                        change();
+                        expect(texturesDefinedFor(material, mesh)).toEqual([false, false, false]);
+                        expect(lighting()).toEqual(lit);
+                    }
+
+                    // Each unit more goes to a texture, the weight texture first, and the lighting stays.
+                    setLimits(units + 1);
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, false, false]);
+                    expect(lighting()).toEqual(lit);
+                    setLimits(units + 2);
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, true, false]);
+                    expect(lighting()).toEqual(lit);
+                    material.emissionColor.set(0, 0, 0);
+                    expect(texturesDefinedFor(material, mesh)).toEqual([false, false, false]);
+                    expect(lighting()).toEqual(lit);
+                    material.emissionColor.set(0.8, 0.8, 0.8);
+
+                    // WGSL declares a sampler with each texture, and a WebGPU device can allow fewer samplers than textures: the
+                    // textures also take only the samplers left, and the lighting stays.
+                    setLimits(64, units + 1);
+                    expect(texturesDefinedFor(material, mesh)).toEqual([true, false, false]);
+                    expect(lighting()).toEqual(lit);
+                } finally {
+                    textureReadiness.mockRestore();
+                }
+            });
+
+            it("enable the UV set of a texture only while they sample it", () => {
+                // The material's own textures, such as its BRDF lookup, load from data in a browser.
+                const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+                try {
+                    const material = createMaterialWithEmissionCoat();
+                    const mesh = CreateBox("box", {}, scene);
+                    const defines = () => mesh.subMeshes[0].materialDefines as OpenPBRMaterialDefines;
+                    const normal = new Texture("normal.png", scene);
+                    normal.coordinatesIndex = 1;
+                    setTextures(material, [null, null, normal]);
+                    // Whether the normal texture is sampled, and whether the second UV set is.
+                    const sampled = () => [texturesDefinedFor(material, mesh)[2], defines().MAINUV2];
+                    engine.getCaps().maxTexturesImageUnits = 64;
+                    expect(sampled()).toEqual([true, true]);
+                    const units = unitsUsedBy(material, defines());
+
+                    // Without an emission.
+                    material.emissionColor.set(0, 0, 0);
+                    expect(sampled()).toEqual([false, false]);
+                    material.emissionColor.set(0.8, 0.8, 0.8);
+                    expect(sampled()).toEqual([true, true]);
+
+                    // Given up for the texture units, and taken back, when only the lights are prepared again.
+                    engine.getCaps().maxTexturesImageUnits = units - 1;
+                    material.markAsDirty(Constants.MATERIAL_LightDirtyFlag);
+                    expect(sampled()).toEqual([false, false]);
+                    engine.getCaps().maxTexturesImageUnits = units;
+                    material.markAsDirty(Constants.MATERIAL_LightDirtyFlag);
+                    expect(sampled()).toEqual([true, true]);
+                } finally {
+                    textureReadiness.mockRestore();
+                }
+            });
+
+            it("aren't probed for readiness while the effect drawing doesn't sample them", async () => {
+                const material = createMaterialWithEmissionCoat();
+                material.emissionColor = Color3.Black();
+                const mesh = CreateBox("box", {}, scene);
+                mesh.material = material;
+                const subMesh = mesh.subMeshes[0];
+                // A material checks again only in a new frame.
+                const isReady = () => {
+                    scene.incrementRenderId();
+                    return material.isReadyForSubMesh(mesh, subMesh);
+                };
+                engine.getCaps().maxTexturesImageUnits = 64;
+                const textures = createTextures();
+                // Readiness, which starts a delayed load
+                const readiness = textures.map((texture) => vi.spyOn(texture, "isReady").mockReturnValue(true));
+                const delayLoads = textures.map((texture) => vi.spyOn(texture, "delayLoad"));
+                const probed = () => [...readiness, ...delayLoads].some((spy) => spy.mock.calls.length > 0);
+                try {
+                    setTextures(material, textures);
+
+                    // Without an emission, the textures aren't sampled, and aren't probed.
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(probed()).toBe(false);
+
+                    // Nor while textures are disabled, with the emission back.
+                    scene.texturesEnabled = false;
+                    material.emissionColor.set(0.8, 0.8, 0.8);
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(probed()).toBe(false);
+
+                    // Nor while shader hot swapping keeps the previous effect, which doesn't sample them, drawing.
+                    const held = holdOtherEffects(subMesh);
+                    scene.texturesEnabled = true;
+                    expect(isReady()).toBe(true);
+                    expect((subMesh.materialDefines as OpenPBRMaterialDefines).EMISSION_COAT_WEIGHT).toBe(true);
+                    expect(probed()).toBe(false);
+                    held.mockRestore();
+
+                    // The control: once the effect drawing samples them, they are.
+                    await vi.waitFor(() => {
+                        expect(isReady()).toBe(true);
+                        expect(subMesh.effect?.defines).toContain("#define EMISSION_COAT_WEIGHT");
+                    });
+                    expect(readiness.every((spy) => spy.mock.calls.length > 0)).toBe(true);
+                } finally {
+                    // Also the hold on the effects, if an expectation failed while it was on.
+                    vi.restoreAllMocks();
+                }
+            });
+
+            it("are waited for only while they are sampled", async () => {
+                // The material's own textures, such as its BRDF lookup, load from data in a browser.
+                const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+                try {
+                    const material = createMaterialWithEmissionCoat();
+                    material.emissionColor = Color3.Black();
+                    const mesh = CreateBox("box", {}, scene);
+                    mesh.material = material;
+                    const subMesh = mesh.subMeshes[0];
+                    const defines = () => subMesh.materialDefines as OpenPBRMaterialDefines;
+                    // A material checks again only in a new frame.
+                    const isReady = () => {
+                        scene.incrementRenderId();
+                        return material.isReadyForSubMesh(mesh, subMesh);
+                    };
+                    engine.getCaps().maxTexturesImageUnits = 64;
+                    // The control: the material becomes ready once its shader compiles.
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+
+                    // Without an emission, a pending texture isn't sampled, and the material stays ready.
+                    const pending = new Texture("pending.png", scene);
+                    const readiness = vi.spyOn(pending, "isReadyOrNotBlocking").mockReturnValue(false);
+                    setTextures(material, [null, null, pending]);
+                    expect(isReady()).toBe(true);
+                    expect(defines().EMISSION_COAT_NORMAL).toBe(false);
+
+                    // With one, the material waits for it, also once its shader has compiled.
+                    material.emissionColor.set(0.8, 0.8, 0.8);
+                    await vi.waitFor(() => {
+                        isReady();
+                        expect(subMesh.effect?.isReady()).toBe(true);
+                        expect(subMesh.effect?.defines).toContain("#define EMISSION_COAT_NORMAL");
+                    });
+                    expect(isReady()).toBe(false);
+
+                    // Given up for the texture units, it isn't waited for.
+                    engine.getCaps().maxTexturesImageUnits = unitsUsedBy(material, defines()) - 1;
+                    material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(defines().EMISSION_COAT_NORMAL).toBe(false);
+
+                    // Taken back, it is again, until it loads.
+                    engine.getCaps().maxTexturesImageUnits = 64;
+                    material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+                    expect(isReady()).toBe(false);
+                    readiness.mockReturnValue(true);
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(defines().EMISSION_COAT_NORMAL).toBe(true);
+                } finally {
+                    textureReadiness.mockRestore();
+                }
+            });
+
+            it("are waited for while the effect that shader hot swapping keeps drawing samples them, and not kept once cleared", async () => {
+                // The material's own textures, such as its BRDF lookup, load from data in a browser.
+                vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+                try {
+                    const material = createMaterialWithEmissionCoat();
+                    const mesh = CreateBox("box", {}, scene);
+                    mesh.material = material;
+                    const subMesh = mesh.subMeshes[0];
+                    const defines = () => subMesh.materialDefines as OpenPBRMaterialDefines;
+                    // A material checks again only in a new frame.
+                    const isReady = () => {
+                        scene.incrementRenderId();
+                        return material.isReadyForSubMesh(mesh, subMesh);
+                    };
+                    const drawsNormal = () => subMesh.effect?.defines.includes("#define EMISSION_COAT_NORMAL\n");
+                    const textures = createTextures();
+                    const normalReadiness = vi.spyOn(textures[2], "isReadyOrNotBlocking").mockReturnValue(true);
+                    setTextures(material, textures);
+                    engine.getCaps().maxTexturesImageUnits = 64;
+                    isReady();
+                    const units = unitsUsedBy(material, defines());
+                    const setUnits = (value: number) => {
+                        engine.getCaps().maxTexturesImageUnits = value;
+                        material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+                    };
+
+                    // The control: without the normal texture, the material becomes ready once its shader compiles.
+                    setUnits(units - 1);
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(drawsNormal()).toBe(false);
+
+                    // The pending normal texture is taken back, but the shader that samples it hasn't compiled, and the
+                    // previous one, which doesn't, keeps drawing.
+                    let held = holdOtherEffects(subMesh);
+                    normalReadiness.mockReturnValue(false);
+                    setUnits(units);
+                    expect(isReady()).toBe(true);
+                    expect(defines().EMISSION_COAT_NORMAL).toBe(true);
+                    expect(drawsNormal()).toBe(false);
+
+                    // Once compiled and loaded, it is drawn.
+                    held.mockRestore();
+                    normalReadiness.mockReturnValue(true);
+                    await vi.waitFor(() => {
+                        expect(isReady()).toBe(true);
+                        expect(drawsNormal()).toBe(true);
+                    });
+
+                    // Cleared while the shader that leaves it out compiles: the previous shader samples it, but bindForSubMesh
+                    // no longer binds it, so that shader isn't kept, and the material waits for the new one.
+                    held = holdOtherEffects(subMesh);
+                    setTextures(material, [textures[0], textures[1], null]);
+                    expect(isReady()).toBe(false);
+                    expect(drawsNormal()).toBe(false);
+                    held.mockRestore();
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(drawsNormal()).toBe(false);
+                    // Set again, it is drawn once its shader compiles.
+                    setTextures(material, textures);
+                    await vi.waitFor(() => {
+                        expect(isReady()).toBe(true);
+                        expect(drawsNormal()).toBe(true);
+                    });
+
+                    // Pending again and given up: while the shader that leaves it out compiles, the previous one, which
+                    // samples it, keeps drawing, and waits for it.
+                    held = holdOtherEffects(subMesh);
+                    normalReadiness.mockReturnValue(false);
+                    setUnits(units - 1);
+                    expect(isReady()).toBe(false);
+                    expect(defines().EMISSION_COAT_NORMAL).toBe(false);
+                    expect(drawsNormal()).toBe(true);
+                    // Once the shader that leaves it out compiles, it draws.
+                    held.mockRestore();
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(drawsNormal()).toBe(false);
+                } finally {
+                    // Also the hold on the effects, if an expectation failed while it was on.
+                    vi.restoreAllMocks();
+                }
+            });
+
+            it("are bound only for an effect that samples them, also while shader hot swapping keeps the previous one", async () => {
+                // The material's own textures, such as its BRDF lookup, load from data in a browser.
+                vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+                try {
+                    const material = createMaterialWithEmissionCoat();
+                    const mesh = CreateBox("box", {}, scene);
+                    mesh.material = material;
+                    const subMesh = mesh.subMeshes[0];
+                    const defines = () => subMesh.materialDefines as OpenPBRMaterialDefines;
+                    // A material checks again only in a new frame.
+                    const isReady = () => {
+                        scene.incrementRenderId();
+                        return material.isReadyForSubMesh(mesh, subMesh);
+                    };
+                    // Which emission coat textures bindForSubMesh binds, with their texture infos and matrices, for the effect drawing.
+                    const bound = () => {
+                        const ubo = (material as any)._uniformBuffer;
+                        const setTexture = vi.spyOn(ubo, "setTexture");
+                        const updateFloat2 = vi.spyOn(ubo, "updateFloat2");
+                        const updateMatrix = vi.spyOn(ubo, "updateMatrix");
+                        // A new bind, rather than one the scene skips for the material bound last.
+                        scene.resetCachedMaterial();
+                        material.bindForSubMesh(mesh.getWorldMatrix(), mesh, subMesh);
+                        const names = [setTexture, updateFloat2, updateMatrix].flatMap((spy) => spy.mock.calls.map((call) => call[0]));
+                        setTexture.mockRestore();
+                        updateFloat2.mockRestore();
+                        updateMatrix.mockRestore();
+                        return ["emissionCoatWeight", "emissionCoatColor", "emissionCoatNormal"].map((prefix) => {
+                            const parts = [`${prefix}Sampler`, `v${prefix[0].toUpperCase()}${prefix.slice(1)}Infos`, `${prefix}Matrix`].map((name) => names.includes(name));
+                            // All or nothing for each texture
+                            expect(new Set(parts).size, prefix).toBe(1);
+                            return parts[0];
+                        });
+                    };
+                    setTextures(material, createTextures());
+                    engine.getCaps().maxTexturesImageUnits = 64;
+                    new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+                    scene.updateTransformMatrix(true);
+
+                    // The control: an effect that samples the textures has them bound.
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(bound()).toEqual([true, true, true]);
+
+                    // Not sampled without an emission, they aren't bound, though they are set.
+                    material.emissionColor.set(0, 0, 0);
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+                    expect(bound()).toEqual([false, false, false]);
+
+                    // With the emission back, while the shader that samples them compiles, the previous one, which doesn't,
+                    // keeps drawing, and they still aren't bound.
+                    let held = holdOtherEffects(subMesh);
+                    material.emissionColor.set(0.8, 0.8, 0.8);
+                    expect(isReady()).toBe(true);
+                    expect(defines().EMISSION_COAT_WEIGHT).toBe(true);
+                    expect(bound()).toEqual([false, false, false]);
+                    held.mockRestore();
+                    await vi.waitFor(() => {
+                        expect(isReady()).toBe(true);
+                        expect(bound()).toEqual([true, true, true]);
+                    });
+
+                    // Without the emission again, while the shader that leaves them out compiles, the previous one, which
+                    // samples them, keeps drawing, and they stay bound.
+                    held = holdOtherEffects(subMesh);
+                    material.emissionColor.set(0, 0, 0);
+                    expect(isReady()).toBe(true);
+                    expect(defines().EMISSION_COAT_WEIGHT).toBe(false);
+                    expect(bound()).toEqual([true, true, true]);
+                    held.mockRestore();
+                    await vi.waitFor(() => {
+                        expect(isReady()).toBe(true);
+                        expect(bound()).toEqual([false, false, false]);
+                    });
+                } finally {
+                    // Also the hold on the effects, if an expectation failed while it was on.
+                    vi.restoreAllMocks();
+                }
+            });
+
+            it("are waited for", async () => {
+                // The material's own textures, such as its BRDF lookup, load from data in a browser.
+                const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
+                try {
+                    const material = createMaterialWithEmissionCoat();
+                    const mesh = CreateBox("box", {}, scene);
+                    mesh.material = material;
+                    // A material checks again only in a new frame.
+                    const isReady = () => {
+                        scene.incrementRenderId();
+                        return material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+                    };
+                    // The control: the material becomes ready once its shader compiles.
+                    await vi.waitFor(() => expect(isReady()).toBe(true));
+
+                    for (let slot = 0; slot < 3; slot++) {
+                        const pending = new Texture(`pending${slot}.png`, scene);
+                        const readiness = vi.spyOn(pending, "isReadyOrNotBlocking").mockReturnValue(false);
+                        const textures: Array<BaseTexture | null> = [null, null, null];
+                        textures[slot] = pending;
+                        setTextures(material, textures);
+
+                        expect(isReady(), textureDefines[slot]).toBe(false);
+                        readiness.mockReturnValue(true);
+                        await vi.waitFor(() => expect(isReady(), textureDefines[slot]).toBe(true));
+                    }
+                } finally {
+                    textureReadiness.mockRestore();
+                }
+            });
+
+            it("are disposed with the material's textures", () => {
+                const material = createMaterialWithEmissionCoat();
+                const textures = createTextures();
+                setTextures(material, textures);
+
+                material.dispose(false, true);
+
+                for (const texture of textures) {
+                    expect(scene.textures).not.toContain(texture);
+                }
+            });
+
+            it("are cloned with the material, once each", () => {
+                const material = createMaterialWithEmissionCoat();
+                const textures = createTextures();
+                // One texture in two of its slots and in one of the material's, which the clone shares as the source does.
+                setTextures(material, [textures[0], textures[0], textures[2]]);
+                material.coatWeightTexture = textures[0];
+                const textureCount = scene.textures.length;
+
+                const clone = material.clone("clone");
+
+                const cloned = emissionCoatTexturesOf(clone);
+                expect(cloned[0]).not.toBe(textures[0]);
+                expect(cloned[0]?.name).toBe("weight.png");
+                expect(cloned[1]).toBe(cloned[0]);
+                expect(clone.coatWeightTexture).toBe(cloned[0]);
+                expect(cloned[2]).not.toBe(textures[2]);
+                expect(cloned[2]?.name).toBe("normal.png");
+                // Each texture is cloned once, and no clone is left unused.
+                expect(scene.textures.length).toBe(textureCount + 2);
+                expect(texturesDefinedFor(clone, CreateBox("box", {}, scene))).toEqual([true, true, true]);
+
+                // Disposing the clone with its textures leaves the source's.
+                clone.dispose(false, true);
+                expect(scene.textures.length).toBe(textureCount);
+                expect(scene.textures).toContain(textures[0]);
+                expect(scene.textures).toContain(textures[2]);
+                expect(emissionCoatTexturesOf(material)).toEqual([textures[0], textures[0], textures[2]]);
+            });
+
+            it("round-trip through serialize and Parse", () => {
+                const material = createMaterialWithEmissionCoat();
+                setTextures(material, createTextures());
+
+                const parsed = OpenPBRMaterial.Parse(material.serialize(), scene, "");
+
+                expect(emissionCoatTexturesOf(parsed).map((texture) => texture?.name)).toEqual(["weight.png", "color.png", "normal.png"]);
+                // The textures are only sampled for an emission, which the material has.
+                expect(texturesDefinedFor(parsed, CreateBox("box", {}, scene))).toEqual([true, true, true]);
+            });
         });
     });
 });

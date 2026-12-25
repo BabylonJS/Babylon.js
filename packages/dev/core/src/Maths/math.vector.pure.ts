@@ -1552,24 +1552,16 @@ export class Vector3 implements Vector<Tuple<number, 3>, IVector3LikeInternal>, 
      * @returns the result
      */
     public getNormalToRef(result: Vector3): Vector3 {
-        /**
-         * Calculates the spherical coordinates of the current vector
-         * so saves on memory rather than importing whole Spherical Class
-         */
-        const radius: number = this.length();
-        let theta: number = Math.acos(this._y / radius);
-        const phi = Math.atan2(this._z, this._x);
-        //makes angle 90 degs to current vector
-        if (theta > Math.PI / 2) {
-            theta -= Math.PI / 2;
-        } else {
-            theta += Math.PI / 2;
+        const vx = this._x;
+        const vy = this._y;
+        const vz = this._z;
+        const xz = Math.hypot(vx, vz);
+        if (xz === 0) {
+            result.set(Math.abs(vy), 0, 0);
+            return result;
         }
-        //Calculates resutant normal vector from spherical coordinate of perpendicular vector
-        const x = radius * Math.sin(theta) * Math.cos(phi);
-        const y = radius * Math.cos(theta);
-        const z = radius * Math.sin(theta) * Math.sin(phi);
-        result.set(x, y, z);
+        const absY = Math.abs(vy);
+        result.set((vx / xz) * absY, vy < 0 ? xz : -xz, (vz / xz) * absY);
         return result;
     }
 
@@ -7821,18 +7813,27 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
         const m = result._m;
         if (c < -1 + Epsilon) {
             // from and to are colinear and opposite direction.
-            // compute a PI rotation on Y axis
-            m[0] = -1;
-            m[1] = 0;
-            m[2] = 0;
+            // compute a PI rotation on the axis perpendicular to from that is the closest to the Y or Z axis
+            const d = useYAxisForCoplanar ? from._y : from._z;
+            const axis = MathTmp.Vector3[0];
+            axis.copyFromFloats(-d * from._x, (useYAxisForCoplanar ? 1 : 0) - d * from._y, (useYAxisForCoplanar ? 0 : 1) - d * from._z);
+            if (axis.lengthSquared() < Epsilon) {
+                // from is along that axis, use the X axis instead
+                axis.copyFromFloats(1 - from._x * from._x, -from._x * from._y, -from._x * from._z);
+            }
+            axis.normalize();
+
+            m[0] = 2 * axis._x * axis._x - 1;
+            m[1] = 2 * axis._x * axis._y;
+            m[2] = 2 * axis._x * axis._z;
             m[3] = 0;
-            m[4] = 0;
-            m[5] = useYAxisForCoplanar ? 1 : -1;
-            m[6] = 0;
+            m[4] = m[1];
+            m[5] = 2 * axis._y * axis._y - 1;
+            m[6] = 2 * axis._y * axis._z;
             m[7] = 0;
-            m[8] = 0;
-            m[9] = 0;
-            m[10] = useYAxisForCoplanar ? -1 : 1;
+            m[8] = m[2];
+            m[9] = m[6];
+            m[10] = 2 * axis._z * axis._z - 1;
             m[11] = 0;
         } else {
             const v = Vector3.Cross(to, from);

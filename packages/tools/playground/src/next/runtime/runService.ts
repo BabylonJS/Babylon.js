@@ -29,6 +29,8 @@ interface IRun {
 /** Host-side owner of the preview frame and its run lifecycle. */
 export class RunService implements IRunService, IDisposable {
     private readonly _onChanged = new Observable<void>();
+    private readonly _onConsoleChanged = new Observable<void>();
+    private readonly _onErrorsChanged = new Observable<void>();
     private _attachment?: { container: HTMLElement };
     private _run?: IRun;
     // A replacement may prepare immediately, but never mounts until the previous frame is removed.
@@ -40,6 +42,7 @@ export class RunService implements IRunService, IDisposable {
     private _console: readonly IConsoleEntry[] = [];
     private _fps?: number;
     private _backend?: EffectiveBackend;
+    private _consoleNotificationQueued = false;
 
     /**
      * Creates a run service without mounting a frame.
@@ -77,6 +80,16 @@ export class RunService implements IRunService, IDisposable {
         return this._onChanged;
     }
 
+    /** {@inheritDoc IRunService.onConsoleChanged} */
+    public get onConsoleChanged(): IRunService["onConsoleChanged"] {
+        return this._onConsoleChanged;
+    }
+
+    /** {@inheritDoc IRunService.onErrorsChanged} */
+    public get onErrorsChanged(): IRunService["onErrorsChanged"] {
+        return this._onErrorsChanged;
+    }
+
     /**
      * Attaches the preview pane and retires any previous attachment's run.
      * @param container Element that will own the frame.
@@ -105,6 +118,8 @@ export class RunService implements IRunService, IDisposable {
         this._retire(previous);
         this._errors = [];
         this._console = [];
+        this._onErrorsChanged.notifyObservers();
+        this._queueConsoleChanged();
         const attachment = this._attachment;
         this._setState("preparing");
         void this._mountAsync(run, attachment?.container);
@@ -120,7 +135,7 @@ export class RunService implements IRunService, IDisposable {
     /** {@inheritDoc IRunService.clearConsole} */
     public clearConsole(): void {
         this._console = [];
-        this._onChanged.notifyObservers();
+        this._queueConsoleChanged();
     }
 
     /**
@@ -137,6 +152,8 @@ export class RunService implements IRunService, IDisposable {
     public dispose(): void {
         this._attachment = undefined;
         this._onChanged.clear();
+        this._onConsoleChanged.clear();
+        this._onErrorsChanged.clear();
         this._stopCurrentRun();
     }
 
@@ -252,7 +269,7 @@ export class RunService implements IRunService, IDisposable {
                 break;
             case "console":
                 this._console = [...this._console.slice(1 - ConsoleHistoryLimit), { id: ++this._nextConsoleId, level: message.level, text: message.text, timestamp: Date.now() }];
-                this._onChanged.notifyObservers();
+                this._queueConsoleChanged();
                 break;
             case "stats":
                 if (this._state === "running" && this._fps !== message.fps) {
@@ -321,6 +338,18 @@ export class RunService implements IRunService, IDisposable {
 
     private _appendError(error: IRunError): void {
         this._errors = [...this._errors.slice(1 - ErrorHistoryLimit), error];
+        this._onErrorsChanged.notifyObservers();
+    }
+
+    private _queueConsoleChanged(): void {
+        if (this._consoleNotificationQueued) {
+            return;
+        }
+        this._consoleNotificationQueued = true;
+        queueMicrotask(() => {
+            this._consoleNotificationQueued = false;
+            this._onConsoleChanged.notifyObservers();
+        });
     }
 
     private _setState(state: RunState): void {

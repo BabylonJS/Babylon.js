@@ -2,7 +2,7 @@
 
 #define CUSTOM_FRAGMENT_EXTENSION
 
-#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL) || !defined(NORMAL) || defined(FORCENORMALFORWARD) || defined(SPECULARAA)
+#if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL) || defined(EMISSION_COAT_NORMAL) || !defined(NORMAL) || defined(FORCENORMALFORWARD) || defined(SPECULARAA)
 #extension GL_OES_standard_derivatives : enable
 #endif
 
@@ -52,6 +52,7 @@ precision highp float;
 #include<pbrBRDFFunctions>
 #include<hdrFilteringFunctions>
 #include<pbrDirectLightingFunctions>
+#include<openpbrDirectLightingFunctions>
 #include<pbrIBLFunctions>
 #include<openpbrNormalMapFragmentMainFunctions>
 #include<openpbrNormalMapFragmentFunctions>
@@ -64,6 +65,9 @@ precision highp float;
 
 #include<openpbrDielectricReflectance>
 #include<openpbrConductorReflectance>
+#ifdef PREPASS_REFLECTIVITY
+    #include<openpbrBaseReflectivity>
+#endif
 
 #include<openpbrAmbientOcclusionFunctions>
 #include<openpbrGeometryInfo>
@@ -90,6 +94,10 @@ void main(void) {
     // _____________________________ Geometry Information ____________________________
     #include<pbrBlockNormalGeometric>
     vec3 coatNormalW = normalW;
+    #ifdef EMISSION_COAT
+        // The normal of the emission's own coat: the geometric normal, unless openpbrNormalMapFragment perturbs it.
+        vec3 emissionCoatNormalW = normalW;
+    #endif
 
     #include<openpbrNormalMapFragment>
 
@@ -189,7 +197,14 @@ void main(void) {
 
     // Base Metallic
     ReflectanceParams baseConductorReflectance;
-    baseConductorReflectance = conductorReflectance(base_color, specular_color, specular_weight);
+    baseConductorReflectance = conductorReflectance(base_color, specular_color);
+
+#if defined(THIN_FILM) && (defined(REFLECTION) || (defined(PREPASS) && defined(PREPASS_REFLECTIVITY) && !defined(UNLIT)))
+    // The thin film's F0 at normal incidence over the base dielectric and conductor, which the environment lighting and the prepass
+    // reflectivity both use, each desaturating and blending it in its own way.
+    vec3 thinFilmRawDielectricF0 = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, vec3(baseDielectricReflectance.F0));
+    vec3 thinFilmRawConductorF0 = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, baseConductorReflectance.coloredF0);
+#endif
 
     // Absorption for entire volume thickness
     vec3 volume_absorption = vec3(1.0);
@@ -391,16 +406,34 @@ void main(void) {
     // The reflectance has coat_weight folded into F0 and F90, so its Schlick value is coat_weight * F_coat.
     #ifdef EMISSION_COAT
         // The emission has a coat of its own (OpenPBRMaterial._setEmissionCoat): its color and weight are in
-        // vEmissionCoat, its IOR in vEmissionCoatIor, and it takes the coat's normal.
+        // vEmissionCoat, its IOR in vEmissionCoatIor, and its textures apply as the coat's own do.
         vec3 emission_coat_color = vEmissionCoat.rgb;
         float emission_coat_weight = vEmissionCoat.a;
+        // Its textures read the shared varying of their UV set, so their texture matrix applies here.
+        #ifdef EMISSION_COAT_WEIGHT
+            vec2 emissionCoatWeightUV = (emissionCoatWeightMatrix * vec4(vEmissionCoatWeightUV, 1.0, 0.0)).xy;
+            emission_coat_weight *= TEXRD(emissionCoatWeightSampler, emissionCoatWeightUV + uvOffset).r;
+        #endif
+        #ifdef EMISSION_COAT_COLOR
+            vec2 emissionCoatColorUV = (emissionCoatColorMatrix * vec4(vEmissionCoatColorUV, 1.0, 0.0)).xy;
+            vec3 emissionCoatColorFromTexture = TEXRD(emissionCoatColorSampler, emissionCoatColorUV + uvOffset).rgb;
+            #ifdef EMISSION_COAT_COLOR_GAMMA
+                emission_coat_color *= toLinearSpace(emissionCoatColorFromTexture);
+            #else
+                emission_coat_color *= emissionCoatColorFromTexture;
+            #endif
+            emission_coat_color *= vEmissionCoatColorInfos.y;
+        #endif
         ReflectanceParams emissionCoatReflectance = dielectricReflectance(vEmissionCoatIor, 1.0, vec3(1.0), emission_coat_weight);
+        // As geometryInfo takes NdotV for the coat.
+        float emissionCoatNdotV = absEps(dot(emissionCoatNormalW, viewDirectionW));
     #else
         vec3 emission_coat_color = coat_color;
         float emission_coat_weight = coat_weight;
         ReflectanceParams emissionCoatReflectance = coatReflectance;
+        float emissionCoatNdotV = coatGeoInfo.NdotV;
     #endif
-    float coatEmissionFresnel = fresnelSchlickGGX(min(coatGeoInfo.NdotV, 1.0), emissionCoatReflectance.F0, emissionCoatReflectance.F90);
+    float coatEmissionFresnel = fresnelSchlickGGX(min(emissionCoatNdotV, 1.0), emissionCoatReflectance.F0, emissionCoatReflectance.F90);
     material_surface_emission *= mix(vec3(1.0), emission_coat_color, emission_coat_weight) - emission_coat_color * coatEmissionFresnel;
 
     // _____________________________ Final Color Composition ________________________

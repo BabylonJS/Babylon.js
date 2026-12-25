@@ -141,6 +141,13 @@ export interface IAtmosphereOptions {
     originHeight?: number;
 
     /**
+     * Controls how floating-origin scenes interpret the world origin for atmosphere math.
+     * - `true` (default): world origin is assumed to be the planet center (geospatial/globe style).
+     * - `false`: world origin is assumed to lie on the planet surface, so `planetRadius` is added on +Y.
+     */
+    isWorldOriginAtPlanetCenterInFloatingOriginMode?: boolean;
+
+    /**
      * The rendering group ID for the sky compositor.
      * When specified, the sky will only be rendered for this group.
      * If not specified, defaults to group 0.

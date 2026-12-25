@@ -205,6 +205,11 @@ export function CreateCapsuleVertexData(
             vertices[i] = v.x;
             vertices[i + 1] = v.y;
             vertices[i + 2] = v.z;
+
+            Vector3.TransformNormalFromFloatsToRef(normals[i], normals[i + 1], normals[i + 2], m, v);
+            normals[i] = v.x;
+            normals[i + 1] = v.y;
+            normals[i + 2] = v.z;
         }
     }
 

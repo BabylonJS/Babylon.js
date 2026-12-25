@@ -1588,13 +1588,20 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
         const origCoatNormalTexture = this._material.geometryCoatNormalTexture;
 
         // glTF puts emission under its clearcoat but not under the tint this coat is about to carry, so the emission keeps
-        // the glTF coat alone. Only the first call sees that coat; a second one sees the tint coat of the first.
-        // The emission coat has factors only. Below, a textured coat color is baked into one texture with the tint and the
-        // coat weight texture is dropped, so neither can be recovered for the emission: it follows the glTF coat's weight
-        // and color factors. That is exact without a glTF coat or with an untextured one.
+        // the glTF coat alone, with its own textures and normal: below, the coat's are merged with the tint and the base
+        // normal. Only the first call sees that coat; a second one sees the tint coat of the first. Without a coat
+        // weight, the textures can't change the emission, so they aren't kept for it.
         if (!this._hasSurfaceTintCoat) {
             this._hasSurfaceTintCoat = true;
-            this._material._setEmissionCoat(origCoatWeight, origCoatColor, this._material.coatIor);
+            const hasCoat = origCoatWeight > 0;
+            this._material._setEmissionCoat(
+                origCoatWeight,
+                origCoatColor,
+                this._material.coatIor,
+                hasCoat ? origCoatWeightTexture : null,
+                hasCoat ? origCoatColorTexture : null,
+                hasCoat ? origCoatNormalTexture : null
+            );
         }
 
         const origCoatWeightCol4 = new Color4(origCoatWeight, origCoatWeight, origCoatWeight, origCoatWeight);

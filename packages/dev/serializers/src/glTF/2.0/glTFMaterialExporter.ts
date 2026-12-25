@@ -40,12 +40,15 @@ import { SpecularPowerToRoughness } from "core/Helpers/materialConversionHelper"
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput, CreateConstantInput } from "core/Materials/Textures/textureMerger";
 import {
+    EncodeDisplayGammaRGBAsSRGB,
     GetCachedImageAsync,
     GetFileExtensionFromMimeType,
     GetUnreadableTexelsReason,
+    type ITexelsReadBack,
     ReadTexelsAsSRGBAsync,
     ReadTexelsAsStoredAsync,
     StoresSRGB,
+    SwapReadBackBGRA,
     TextureSourceChangedError,
 } from "../../exportImageUtils";
 import { CopyTextureSampling, GetSampledTextureKey, GetTextureImageSource } from "./glTFUtilities";
@@ -84,6 +87,55 @@ interface IPBRMetallicRoughness {
  * @param mimeType the MIME type requested by the user
  * @returns true if the given mime type is compatible with glTF
  */
+/**
+ * An image of a texture, and the sampler it is exported with, captured together when a slot decides how to export the texture
+ * (see GLTFMaterialExporter._captureTextureImage). The checks of the slot, the lookup of its exports, and the writing of its
+ * image and texture info all use them, whatever image or sampling the texture is given meanwhile.
+ * @internal
+ */
+export interface ITextureImageSnapshot {
+    /** The image the export writes for the texture: the one a check approved, or else its current one */
+    readonly internalTexture: InternalTexture;
+    /** Whether that image stores sRGB, as the texture stored it when the image was approved or captured */
+    readonly storesSRGB: boolean;
+    /** The sampler of the texture, with the filtering of that image */
+    readonly sampler: Readonly<ISampler>;
+    /** The key of the texture info written from the snapshot: the image, the sampler, the UV set and the UV transform */
+    readonly key: string;
+}
+
+/**
+ * Gets the key of a texture info written for an image of a texture with a sampler: the image, the filtering and wrapping of
+ * the sampler, and the UV set and UV transform of the texture, which the texture info and KHR_texture_transform take from it.
+ * @param internalTexture The image
+ * @param sampler The sampler
+ * @param babylonTexture The texture
+ * @returns The key
+ */
+function GetTextureInfoKey(internalTexture: InternalTexture | undefined, sampler: Readonly<ISampler>, babylonTexture: BaseTexture): string {
+    const { coordinatesIndex, uOffset, vOffset, uScale, vScale, uAng, vAng, wAng, uRotationCenter, vRotationCenter, wRotationCenter, homogeneousRotationInUVTransform } =
+        babylonTexture as BaseTexture & Partial<Texture>;
+    return [
+        internalTexture?.uniqueId,
+        sampler.magFilter,
+        sampler.minFilter,
+        sampler.wrapS,
+        sampler.wrapT,
+        coordinatesIndex,
+        uOffset,
+        vOffset,
+        uScale,
+        vScale,
+        uAng,
+        vAng,
+        wAng,
+        uRotationCenter,
+        vRotationCenter,
+        wRotationCenter,
+        homogeneousRotationInUVTransform,
+    ].join("|");
+}
+
 function IsSupportedMimeType(mimeType?: string): mimeType is ImageMimeType {
     switch (mimeType) {
         case ImageMimeType.JPEG:
@@ -294,8 +346,10 @@ export class GLTFMaterialExporter {
 
     // The image a check approved for each texture (see _canWriteImageWithoutReadbackAsync): its internal texture and
     // requested MIME type, which later checks and the image writer use, so that the writer writes the image the check
-    // approved even when the texture is given another image meanwhile, as with updateURL or replaceImage.
-    private _checkedImageSources = new Map<BaseTexture, { internalTexture: InternalTexture; requestedMimeType: string }>();
+    // approved even when the texture is given another image meanwhile, as with updateURL or replaceImage. Whether the
+    // image stores sRGB is kept as the texture stored it when the check started, as another image can change the
+    // texture's gamma space, and an image the texture no longer has need not have read its own.
+    private _checkedImageSources = new Map<BaseTexture, { internalTexture: InternalTexture; requestedMimeType: string; storesSRGB: boolean }>();
 
     // The texture info of each texture exported for a KHR_interactivity graph (see _exportTextureForGraphAsync), by the
     // texture itself, as a texture created without a scene has no uniqueId, or null for a texture left out of the graph,
@@ -315,6 +369,15 @@ export class GLTFMaterialExporter {
     // internal texture share a glTF texture, as two internal textures share an image only when loaded from one image
     // source, and a graph can tell the textures of an import apart even when they sample it the same way.
     private _textureInternalTextures = new Map<number, InternalTexture>();
+
+    // The texture infos of the exports of textures as stored for a snapshot (see _exportTextureOfImageAsync), by texture,
+    // then by the key of the snapshot (see GetTextureInfoKey), apart from _textureMap, which keeps the export of a texture
+    // that other slots made with an image or sampling it had before.
+    private _imageTextureInfos = new Map<BaseTexture, Map<string, ITextureInfo>>();
+
+    // The key each texture info written for a texture was written from (see GetTextureInfoKey), so that it is reused only
+    // for the same image, sampler, UV set and UV transform.
+    private _textureInfoKeys = new WeakMap<ITextureInfo, string>();
 
     // The texture infos of the metallic-roughness textures merged with an occlusion texture, which holds occlusion in red.
     private _occlusionMetallicRoughnessTextureInfos = new Set<ITextureInfo>();
@@ -402,21 +465,72 @@ export class GLTFMaterialExporter {
         }
         // The sampler is taken as the texture is sampled now, and added only once the image is written.
         const sampler = this._getTextureSampler(babylonTexture, samplingMode);
-        const internalTexture = this._getImageSource(babylonTexture)?.internalTexture;
-        let imageIndex: number;
+        let image: { index: number; internalTexture: InternalTexture };
         try {
-            imageIndex = await this._exportTextureImageAsync(babylonTexture, true, scene);
+            image = await this._exportTextureImageAsync(babylonTexture, true, scene);
         } catch (e) {
             this._leaveTextureOutOfGraph(babylonTexture);
             return e ?? new Error(`Failed to export the image of texture ${babylonTexture.name}.`);
         }
         if (!this._graphTextureMap.get(babylonTexture)) {
-            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), {
-                sampler,
-                image: { index: imageIndex, internalTexture },
-            });
+            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), { sampler, image });
         }
         return undefined;
+    }
+
+    /**
+     * Reads back the texels of a loaded texture's first level, in RGBA order, for the export to convert them on the CPU.
+     * Texels the engine can read back directly are read so, and any other texels, such as compressed ones or ones the
+     * engine cannot render to, are read by rendering them, as the export as stored reads them (see _readTextureAsync).
+     * @param babylonTexture The texture
+     * @param internalTexture The image to read: if the texture has another one before its texels are read, or once they
+     * are, the readback rejects with a TextureSourceChangedError
+     * @param asSRGB Whether to encode the RGB of the texels as sRGB, keeping the alpha, for a texture that stores linear
+     * RGB, rather than read them as stored
+     * @param scene The scene to render a texture without one in
+     * @returns RGBA bytes, with the size they were read at
+     * @internal
+     */
+    public async _readTexelsAsync(babylonTexture: BaseTexture, internalTexture: InternalTexture, asSRGB: boolean, scene: Scene): Promise<ITexelsReadBack> {
+        if (babylonTexture.getInternalTexture() !== internalTexture) {
+            throw new TextureSourceChangedError();
+        }
+        if (!GetUnreadableTexelsReason(babylonTexture)) {
+            if (asSRGB) {
+                return await ReadTexelsAsSRGBAsync(babylonTexture, internalTexture);
+            }
+            const read = await ReadTexelsAsStoredAsync(babylonTexture, internalTexture);
+            SwapReadBackBGRA(babylonTexture, read.texels);
+            return read;
+        }
+        const { width, height } = babylonTexture.getSize();
+        // Rendered texels are quantized to bytes. Linear ones are read with the display gamma, which keeps the precision
+        // of dark values, and encoded as sRGB from it.
+        const texels = await this._readTextureAsync(babylonTexture, asSRGB, scene, true);
+        if (babylonTexture.getInternalTexture() !== internalTexture) {
+            throw new TextureSourceChangedError();
+        }
+        if (asSRGB) {
+            EncodeDisplayGammaRGBAsSRGB(texels);
+        }
+        return { texels, width, height };
+    }
+
+    /**
+     * Exports texels the export made on the CPU as the image of a texture made to carry the sampling, UV set and
+     * transform to export them with, which has no image of its own: as a PNG image, and a glTF texture of their own,
+     * which getTextureInfo then gets for the texture.
+     * @param babylonTexture The texture, which has no internal texture
+     * @param texels RGBA bytes
+     * @param width The width of the texels
+     * @param height The height of the texels
+     * @internal
+     */
+    public async _exportTexelsAsync(babylonTexture: Texture, texels: Uint8Array, width: number, height: number): Promise<void> {
+        const index = await this._exportImageAsync(babylonTexture.name, await EncodeImageAsync(texels, width, height, ImageMimeType.PNG));
+        await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._textureMap.set(babylonTexture.uniqueId ?? babylonTexture, textureInfo), {
+            image: { index, internalTexture: undefined },
+        });
     }
 
     public async exportStandardMaterialAsync(babylonStandardMaterial: StandardMaterial, hasUVs: boolean): Promise<number> {
@@ -1292,6 +1406,77 @@ export class GLTFMaterialExporter {
     }
 
     /**
+     * Captures, at one moment, everything a texture info written as stored for a slot depends on: the image the export writes
+     * for the texture, the one a check approved or else its current one, whether that image stores sRGB, the sampler, with
+     * the filtering of that image, and the UV set and UV transform of the texture.
+     * @param babylonTexture The texture
+     * @returns The snapshot, or null if the texture has no image
+     * @internal
+     */
+    public _captureTextureImage(babylonTexture: BaseTexture): Nullable<ITextureImageSnapshot> {
+        const approved = this._checkedImageSources.get(babylonTexture);
+        const internalTexture = approved?.internalTexture ?? babylonTexture.getInternalTexture();
+        if (!internalTexture) {
+            return null;
+        }
+        const sampler = this._getTextureSampler(babylonTexture, internalTexture.samplingMode);
+        return {
+            internalTexture,
+            storesSRGB: approved?.storesSRGB ?? StoresSRGB(babylonTexture),
+            sampler,
+            key: GetTextureInfoKey(internalTexture, sampler, babylonTexture),
+        };
+    }
+
+    /**
+     * Exports a texture as stored as a snapshot says (see _captureTextureImage). An export with the same image, sampler, UV
+     * set and UV transform is reused: the export of the texture, which another slot can have made, or an earlier export
+     * for a snapshot like this one. The export of the texture with an image it had before, or other sampling, keeps its
+     * place for the slots that use it. A new export becomes the export of the texture if it has none, which getTextureInfo
+     * and exportTextureAsync then give. The glTF texture is shared with any other export of the same image and sampler for
+     * the same internal texture.
+     * @param babylonTexture The texture
+     * @param snapshot The snapshot the slot was decided for
+     * @returns The texture info
+     * @throws TextureSourceChangedError if the texture has another image when its image is written, or another UV set or UV
+     * transform once it is, which the texture info and its extensions take from the texture
+     * @internal
+     */
+    public async _exportTextureOfImageAsync(babylonTexture: BaseTexture, snapshot: ITextureImageSnapshot): Promise<ITextureInfo> {
+        const { internalTexture, sampler, key } = snapshot;
+        const textureKey = babylonTexture.uniqueId ?? babylonTexture;
+        const exported = this._textureMap.get(textureKey);
+        if (exported && this._textureInfoKeys.get(exported) === key) {
+            return exported;
+        }
+        const cached = this._imageTextureInfos.get(babylonTexture)?.get(key);
+        if (cached) {
+            return cached;
+        }
+        const image = await this._exportTextureImageAsync(babylonTexture, false, undefined, internalTexture);
+        // The texture info is written now, without waiting, from the sampler of the snapshot and the UV set and UV transform
+        // the texture has, which must still be those of the snapshot.
+        if (GetTextureInfoKey(image.internalTexture, sampler, babylonTexture) !== key) {
+            throw new TextureSourceChangedError("its UV set or UV transform changed while it was exported");
+        }
+        return await this._exportTextureInfoAsync(
+            babylonTexture,
+            (textureInfo) => {
+                if (!this._textureMap.has(textureKey)) {
+                    this._textureMap.set(textureKey, textureInfo);
+                }
+                let infos = this._imageTextureInfos.get(babylonTexture);
+                if (!infos) {
+                    infos = new Map();
+                    this._imageTextureInfos.set(babylonTexture, infos);
+                }
+                infos.set(key, textureInfo);
+            },
+            { sampler, image }
+        );
+    }
+
+    /**
      * Exports the sampler and image of a texture, and the glTF texture that refers to them, which is shared with any
      * other export of the same image and sampler for the same internal texture. The texture info is kept before the
      * extensions are told the texture was exported, so that they can look it up.
@@ -1304,17 +1489,16 @@ export class GLTFMaterialExporter {
     private async _exportTextureInfoAsync(
         babylonTexture: BaseTexture,
         keep: (textureInfo: ITextureInfo) => void,
-        options?: { sampler?: ISampler; image?: { index: number; internalTexture: InternalTexture | undefined } }
+        options?: { sampler?: Readonly<ISampler>; image?: { index: number; internalTexture: InternalTexture | undefined } }
     ): Promise<ITextureInfo> {
-        const samplerIndex = this._exportSampler(options?.sampler ?? this._getTextureSampler(babylonTexture));
-        let image = options?.image;
-        if (!image) {
-            // The image writer exports the image of this internal texture, which it gets the same way.
-            const internalTexture = this._getImageSource(babylonTexture)?.internalTexture;
-            image = { index: await this._exportTextureImageAsync(babylonTexture), internalTexture };
-        }
+        const sampler = options?.sampler ?? this._getTextureSampler(babylonTexture);
+        const samplerIndex = this._exportSampler(sampler);
+        // The image writer gives the internal texture it wrote the image of, which can be one the texture was given meanwhile.
+        const image = options?.image ?? (await this._exportTextureImageAsync(babylonTexture));
 
         const textureInfo = this._exportTextureInfo(image.index, samplerIndex, babylonTexture.coordinatesIndex, image.internalTexture);
+        // What the texture info and its extensions are written from, which they are without waiting
+        this._textureInfoKeys.set(textureInfo, GetTextureInfoKey(image.internalTexture, sampler, babylonTexture));
         keep(textureInfo);
         this._exporter._extensionsPostExportTextures("exporter", textureInfo, babylonTexture);
         return textureInfo;
@@ -1752,6 +1936,8 @@ export class GLTFMaterialExporter {
         if (!source) {
             return false;
         }
+        // An image that is not approved yet is the texture's current one, which stores sRGB as the texture does now
+        const storesSRGB = this._checkedImageSources.get(babylonTexture)?.storesSRGB ?? StoresSRGB(babylonTexture);
         const { internalTexture, requestedMimeType } = source;
         const image = this._getEncodedImage(internalTexture, requestedMimeType);
         const key = this._getLookupKey(internalTexture, requestedMimeType);
@@ -1781,7 +1967,7 @@ export class GLTFMaterialExporter {
             signal.removeEventListener("abort", onAbort);
         }
         if (result && !this._checkedImageSources.has(babylonTexture)) {
-            this._checkedImageSources.set(babylonTexture, source);
+            this._checkedImageSources.set(babylonTexture, { internalTexture, requestedMimeType, storesSRGB });
         }
         return result;
     }
@@ -1921,10 +2107,28 @@ export class GLTFMaterialExporter {
         return isSource ? key : `${key}|${internalTexture.url}`;
     }
 
-    private async _exportTextureImageAsync(babylonTexture: BaseTexture, preserveChannels = false, readbackScene?: Scene): Promise<number> {
+    /**
+     * Exports the image of a texture: the bytes it was loaded from, or else its texels read back.
+     * @param babylonTexture The texture
+     * @param preserveChannels Whether to read the texels with their channels as stored rather than as previewed
+     * @param readbackScene The scene to render a texture without one in
+     * @param expectedInternalTexture The image to export, if the caller decided for one: if the texture has another image, the
+     * export rejects with a TextureSourceChangedError rather than export that one
+     * @returns The image, and the internal texture it is the image of, which is another than the one the texture had when the
+     * export started if the texture was given another image while it was read back
+     */
+    private async _exportTextureImageAsync(
+        babylonTexture: BaseTexture,
+        preserveChannels = false,
+        readbackScene?: Scene,
+        expectedInternalTexture?: InternalTexture
+    ): Promise<{ index: number; internalTexture: InternalTexture }> {
         // TODO: Add an official way for users to export using a different mime type
         // than the one they loaded with (which is denoted by Texture.mimeType)
         const { internalTexture, requestedMimeType } = this._getImageSource(babylonTexture)!;
+        if (expectedInternalTexture && internalTexture !== expectedInternalTexture) {
+            throw new TextureSourceChangedError();
+        }
         const images = (this._internalTextureToImage[internalTexture.uniqueId] ||= {});
 
         // Try to get the image from memory first, if applicable. The bytes are written as they are, so every export of
@@ -1956,7 +2160,7 @@ export class GLTFMaterialExporter {
         }
         const encodedIndex = await encoded;
         if (encodedIndex !== null) {
-            return encodedIndex;
+            return { index: encodedIndex, internalTexture };
         }
 
         // Otherwise read the texture back. Texels read with their channels kept can differ from texels read as
@@ -1973,7 +2177,15 @@ export class GLTFMaterialExporter {
                 // writes that are enabled both before and after the readback were enabled for its draw.
                 const engine = internalTexture.getEngine();
                 const colorWrite = _IsCompressedTextureFormat(babylonTexture.textureFormat) && engine.getColorWrite();
+                // The texels read back are of the image the texture has, which can have been replaced, as while its bytes
+                // were looked up, so they are kept as those of this image only if it is still the texture's.
+                if (babylonTexture.getInternalTexture() !== internalTexture) {
+                    throw new TextureSourceChangedError();
+                }
                 const pixels = await this._readTextureAsync(babylonTexture, !preserveChannels, readbackScene);
+                if (babylonTexture.getInternalTexture() !== internalTexture) {
+                    throw new TextureSourceChangedError();
+                }
                 const wroteAlpha = colorWrite && engine.getColorWrite();
                 const imageData = await EncodeImageAsync(pixels, size.width, size.height, mimeType);
 
@@ -1992,10 +2204,11 @@ export class GLTFMaterialExporter {
             ForgetOnFailure(images, readbackKey, readback);
         }
         try {
-            return (await readback)!;
+            return { index: (await readback)!, internalTexture };
         } catch (error) {
-            // The verified export of a texture whose image was replaced while it was read back drops its image, which is exported again
-            if (error instanceof TextureSourceChangedError) {
+            // A readback of an image the texture no longer has drops it, and the image the texture now has is exported instead,
+            // unless the caller decided for this one
+            if (error instanceof TextureSourceChangedError && !expectedInternalTexture && this._getImageSource(babylonTexture)?.internalTexture !== internalTexture) {
                 return await this._exportTextureImageAsync(babylonTexture, preserveChannels, readbackScene);
             }
             throw error;
@@ -2005,16 +2218,18 @@ export class GLTFMaterialExporter {
     /**
      * Reads the texels of a texture back. A texture that must be rendered to be read, such as a compressed one, is
      * rendered in its scene, so a texture without one, as a texture created with an engine has, is read through a
-     * texture of the given scene that shares its internal texture. Any other texture is read directly, as it is.
+     * texture of the given scene that shares its internal texture. Any other texture is read directly, as it is,
+     * unless it is to be rendered whatever its format.
      * @param babylonTexture The texture
      * @param applyGammaCorrection Whether to read the texels as previewed rather than with their channels as stored
      * @param scene The scene to render a texture without one in
+     * @param forceRTT Whether to render the texture to read it, as for float texels the engine cannot read back directly
      * @returns The texels, as RGBA bytes
      */
-    private async _readTextureAsync(babylonTexture: BaseTexture, applyGammaCorrection: boolean, scene?: Scene): Promise<Uint8Array> {
+    private async _readTextureAsync(babylonTexture: BaseTexture, applyGammaCorrection: boolean, scene?: Scene, forceRTT = false): Promise<Uint8Array> {
         const internalTexture = babylonTexture.getInternalTexture();
         if (babylonTexture.getScene() || !scene || !internalTexture) {
-            return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
+            return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, forceRTT, 0, applyGammaCorrection);
         }
         // Its format is known once it is loaded. Disposing it while it loads ends the wait, but it can also be disposed,
         // or given another internal texture, after it loads and before the read resumes.
@@ -2026,7 +2241,7 @@ export class GLTFMaterialExporter {
         }
         // Decided, and the internal texture held, before anything yields, so that the read does not wait on, or read
         // through, a texture disposed meanwhile.
-        if (!this._mustRenderToRead(babylonTexture)) {
+        if (!forceRTT && !this._mustRenderToRead(babylonTexture)) {
             return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
         }
         // The texture reading it holds a reference of its own, so that disposing it, here or with the scene while it
@@ -2035,7 +2250,7 @@ export class GLTFMaterialExporter {
         const readable = new BaseTexture(scene, internalTexture);
         readable.name = babylonTexture.name;
         try {
-            return await GetTextureDataAsync(readable, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
+            return await GetTextureDataAsync(readable, undefined, undefined, 0, 0, forceRTT, 0, applyGammaCorrection);
         } finally {
             readable.dispose();
         }

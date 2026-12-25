@@ -36,6 +36,7 @@
 #include<pbrBRDFFunctions>
 #include<hdrFilteringFunctions>
 #include<pbrDirectLightingFunctions>
+#include<openpbrDirectLightingFunctions>
 #include<pbrIBLFunctions>
 #include<openpbrNormalMapFragmentMainFunctions>
 #include<openpbrNormalMapFragmentFunctions>
@@ -48,6 +49,9 @@
 
 #include<openpbrDielectricReflectance>
 #include<openpbrConductorReflectance>
+#ifdef PREPASS_REFLECTIVITY
+    #include<openpbrBaseReflectivity>
+#endif
 
 #include<openpbrAmbientOcclusionFunctions>
 #include<openpbrGeometryInfo>
@@ -79,6 +83,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // _____________________________ Geometry Information ____________________________
     #include<pbrBlockNormalGeometric>
     var coatNormalW: vec3f = normalW;
+    #ifdef EMISSION_COAT
+        // The normal of the emission's own coat: the geometric normal, unless openpbrNormalMapFragment perturbs it.
+        var emissionCoatNormalW: vec3f = normalW;
+    #endif
 
     #include<openpbrNormalMapFragment>
 
@@ -176,7 +184,14 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     );
 
     // Base Metallic
-    let baseConductorReflectance: ReflectanceParams = conductorReflectance(base_color, specular_color, specular_weight);
+    let baseConductorReflectance: ReflectanceParams = conductorReflectance(base_color, specular_color);
+
+#if defined(THIN_FILM) && (defined(REFLECTION) || (defined(PREPASS) && defined(PREPASS_REFLECTIVITY) && !defined(UNLIT)))
+    // The thin film's F0 at normal incidence over the base dielectric and conductor, which the environment lighting and the prepass
+    // reflectivity both use, each desaturating and blending it in its own way.
+    let thinFilmRawDielectricF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, vec3f(baseDielectricReflectance.F0));
+    let thinFilmRawConductorF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, baseConductorReflectance.coloredF0);
+#endif
 
     // Absorption for entire volume thickness
     var volume_absorption: vec3f = vec3f(1.0f);
@@ -366,16 +381,34 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // The reflectance has coat_weight folded into F0 and F90, so its Schlick value is coat_weight * F_coat.
     #ifdef EMISSION_COAT
         // The emission has a coat of its own (OpenPBRMaterial._setEmissionCoat): its color and weight are in
-        // vEmissionCoat, its IOR in vEmissionCoatIor, and it takes the coat's normal.
-        let emission_coat_color: vec3f = uniforms.vEmissionCoat.rgb;
-        let emission_coat_weight: f32 = uniforms.vEmissionCoat.a;
+        // vEmissionCoat, its IOR in vEmissionCoatIor, and its textures apply as the coat's own do.
+        var emission_coat_color: vec3f = uniforms.vEmissionCoat.rgb;
+        var emission_coat_weight: f32 = uniforms.vEmissionCoat.a;
+        // Its textures read the shared varying of their UV set, so their texture matrix applies here.
+        #ifdef EMISSION_COAT_WEIGHT
+            let emissionCoatWeightUV: vec2f = (uniforms.emissionCoatWeightMatrix * vec4f(fragmentInputs.vEmissionCoatWeightUV, 1.0, 0.0)).xy;
+            emission_coat_weight *= TEXRD(emissionCoatWeightSampler, emissionCoatWeightSamplerSampler, emissionCoatWeightUV + uvOffset).r;
+        #endif
+        #ifdef EMISSION_COAT_COLOR
+            let emissionCoatColorUV: vec2f = (uniforms.emissionCoatColorMatrix * vec4f(fragmentInputs.vEmissionCoatColorUV, 1.0, 0.0)).xy;
+            let emissionCoatColorFromTexture: vec3f = TEXRD(emissionCoatColorSampler, emissionCoatColorSamplerSampler, emissionCoatColorUV + uvOffset).rgb;
+            #ifdef EMISSION_COAT_COLOR_GAMMA
+                emission_coat_color *= toLinearSpaceVec3(emissionCoatColorFromTexture);
+            #else
+                emission_coat_color *= emissionCoatColorFromTexture;
+            #endif
+            emission_coat_color *= uniforms.vEmissionCoatColorInfos.y;
+        #endif
         let emissionCoatReflectance: ReflectanceParams = dielectricReflectance(uniforms.vEmissionCoatIor, 1.0f, vec3f(1.0f), emission_coat_weight);
+        // As geometryInfo takes NdotV for the coat.
+        let emissionCoatNdotV: f32 = absEps(dot(emissionCoatNormalW, viewDirectionW));
     #else
         let emission_coat_color: vec3f = coat_color;
         let emission_coat_weight: f32 = coat_weight;
         let emissionCoatReflectance: ReflectanceParams = coatReflectance;
+        let emissionCoatNdotV: f32 = coatGeoInfo.NdotV;
     #endif
-    let coatEmissionFresnel: f32 = fresnelSchlickGGX(min(coatGeoInfo.NdotV, 1.0f), emissionCoatReflectance.F0, emissionCoatReflectance.F90);
+    let coatEmissionFresnel: f32 = fresnelSchlickGGX(min(emissionCoatNdotV, 1.0f), emissionCoatReflectance.F0, emissionCoatReflectance.F90);
     material_surface_emission *= mix(vec3f(1.0f), emission_coat_color, emission_coat_weight) - emission_coat_color * coatEmissionFresnel;
 
     // _____________________________ Final Color Composition ________________________

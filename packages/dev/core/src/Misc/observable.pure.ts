@@ -288,6 +288,15 @@ export class Observable<T> implements IReadonlyObservable<T> {
         return this._addObserver(callback, mask, insertFirst, scope, unregisterOnFirstCall, false)!;
     }
 
+    /**
+     * @internal
+     */
+    public _replayIfTriggered(observer: Observer<T>): void {
+        if (this._hasNotified && this.notifyIfTriggered) {
+            this.notifyObserver(observer, this._lastNotifiedValue as T);
+        }
+    }
+
     private _addObserver(
         callback?: ((eventData: T, eventState: EventState) => void) | null,
         mask: number = -1,
@@ -319,8 +328,8 @@ export class Observable<T> implements IReadonlyObservable<T> {
         }
 
         // If the observable was already triggered and the observable is set to notify if triggered, notify the new observer
-        if (replayIfTriggered && this._hasNotified && this.notifyIfTriggered) {
-            this.notifyObserver(observer, this._lastNotifiedValue as T);
+        if (replayIfTriggered) {
+            this._replayIfTriggered(observer);
         }
 
         // attach the remove function to the observer
@@ -414,7 +423,8 @@ export class Observable<T> implements IReadonlyObservable<T> {
         const index = this._observers.indexOf(observer);
 
         if (index !== -1) {
-            if (updateCounter) {
+            // Only observers marked by _deferUnregister are counted: removing a live observer immediately must not touch the counter
+            if (updateCounter && observer._willBeUnregistered) {
                 this._numObserversMarkedAsDeleted--;
             }
             this._observers.splice(index, 1);
