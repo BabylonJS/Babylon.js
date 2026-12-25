@@ -260,6 +260,12 @@ describe("Babylon Vector tests", () => {
                 expect(result.y).toBeCloseTo(1);
                 shouldNotChange = true;
             });
+
+            it("should rotate the vector correctly when the output vector is the vector itself", () => {
+                vector1.rotateToRef(Math.PI / 2, vector1);
+                expect(vector1.x).toBeCloseTo(-2);
+                expect(vector1.y).toBeCloseTo(1);
+            });
         });
 
         describe("scale", () => {
