@@ -142,7 +142,7 @@ describe("OpenPBR blue noise texture", () => {
     };
 
     const samplesNoise = (effect: Effect | undefined | null) =>
-        ["ANISOTROPIC", "FUZZ", "REFRACTED_BACKGROUND", "USE_IRRADIANCE_TEXTURE_FOR_SCATTERING"].some((define) => effect?.defines.split("\n").includes(`#define ${define}`));
+        ["ANISOTROPIC", "REFRACTED_BACKGROUND", "USE_IRRADIANCE_TEXTURE_FOR_SCATTERING"].some((define) => effect?.defines.split("\n").includes(`#define ${define}`));
 
     // Binds the material for the mesh and returns the texture it binds to the blue noise sampler, if any.
     const boundNoise = ({ material, mesh }: { material: OpenPBRMaterial; mesh: Mesh }) => {
@@ -174,8 +174,16 @@ describe("OpenPBR blue noise texture", () => {
         expect(noise.requests).toHaveLength(0);
         expect(NoiseTextures[scene.uniqueId]).toBeUndefined();
 
-        // Positive control: a material with fuzz requests it.
-        await settleAsync(createMaterial("fuzz", { fuzz: true }));
+        // The fuzz layer evaluates analytic fits, so a material with fuzz doesn't sample it either.
+        const fuzz = createMaterial("fuzz", { fuzz: true });
+        expect(await settleAsync(fuzz)).toBe(true);
+        expect(fuzz.mesh.subMeshes[0].effect!.defines.split("\n")).toContain("#define FUZZ");
+        expect(samplesNoise(fuzz.mesh.subMeshes[0].effect)).toBe(false);
+        expect(boundNoise(fuzz)).toBeUndefined();
+        expect(noise.requests).toHaveLength(0);
+
+        // Positive control: a material with anisotropy requests it.
+        await settleAsync(createMaterial("anisotropic", { anisotropy: true }));
         expect(noise.requests).toHaveLength(1);
         expect(noise.requests[0].scene).toBe(scene);
     });
@@ -187,7 +195,7 @@ describe("OpenPBR blue noise texture", () => {
         expect(noise.requests).toHaveLength(0);
         expect(NoiseTextures[scene.uniqueId]).toBeUndefined();
 
-        plain.material.fuzzWeight = 1;
+        plain.material.specularRoughnessAnisotropy = 0.8;
         expect(await settleAsync(plain)).toBe(false);
         expect(noise.requests).toHaveLength(1);
         expect(noise.generated).toBe(0);
@@ -200,15 +208,15 @@ describe("OpenPBR blue noise texture", () => {
     it("is requested through the scene, so that the scene's offline provider can load it", async () => {
         const offlineProvider = { enableSceneOffline: false, enableTexturesOffline: true, open: vi.fn(), loadImage: vi.fn(), loadFile: vi.fn() };
         scene.offlineProvider = offlineProvider;
-        await settleAsync(createMaterial("fuzz", { fuzz: true }));
+        await settleAsync(createMaterial("anisotropic", { anisotropy: true }));
         expect(noise.requests).toHaveLength(1);
         expect(noise.requests[0].scene).toBe(scene);
         expect((noise.requests[0].scene as Scene).offlineProvider).toBe(offlineProvider);
     });
 
     it("isn't waited for by a material that doesn't sample it, while it loads or after it fails", async () => {
-        const fuzz = createMaterial("fuzz", { fuzz: true });
-        expect(await settleAsync(fuzz)).toBe(false);
+        const anisotropic = createMaterial("anisotropic", { anisotropy: true });
+        expect(await settleAsync(anisotropic)).toBe(false);
         expect(noise.requests).toHaveLength(1);
 
         const plain = createMaterial("plain");
@@ -217,13 +225,10 @@ describe("OpenPBR blue noise texture", () => {
 
         noise.requests[0].fail("404");
         expect(await settleAsync(plain)).toBe(true);
-        expect(await settleAsync(fuzz)).toBe(true);
+        expect(await settleAsync(anisotropic)).toBe(true);
     });
 
-    it.each([
-        ["fuzz", { fuzz: true }],
-        ["anisotropy", { anisotropy: true }],
-    ])("is waited for by a material with %s, which uses generated blue noise once it fails to load", async (_name, features) => {
+    it.each([["anisotropy", { anisotropy: true }]])("is waited for by a material with %s, which uses generated blue noise once it fails to load", async (_name, features) => {
         const noisy = createMaterial("noisy", features);
 
         expect(await settleAsync(noisy)).toBe(false);
@@ -247,29 +252,29 @@ describe("OpenPBR blue noise texture", () => {
         expect(boundNoise(noisy)).toBe(generated);
     });
 
-    it.each([
-        ["fuzz", { fuzz: true }],
-        ["anisotropy", { anisotropy: true }],
-    ])("is requested, waited for and bound for a material with %s while the scene's textures are disabled", async (_name, features) => {
-        // Anisotropy and fuzz don't depend on the scene's textures, and sample the noise either way.
-        scene.texturesEnabled = false;
-        const noisy = createMaterial("noisy", features);
+    it.each([["anisotropy", { anisotropy: true }]])(
+        "is requested, waited for and bound for a material with %s while the scene's textures are disabled",
+        async (_name, features) => {
+            // Anisotropy doesn't depend on the scene's textures, and samples the noise either way.
+            scene.texturesEnabled = false;
+            const noisy = createMaterial("noisy", features);
 
-        expect(await settleAsync(noisy)).toBe(false);
-        expect(noisy.mesh.subMeshes[0].effect!.isReady()).toBe(true);
-        expect(samplesNoise(noisy.mesh.subMeshes[0].effect)).toBe(true);
-        expect(noise.requests).toHaveLength(1);
+            expect(await settleAsync(noisy)).toBe(false);
+            expect(noisy.mesh.subMeshes[0].effect!.isReady()).toBe(true);
+            expect(samplesNoise(noisy.mesh.subMeshes[0].effect)).toBe(true);
+            expect(noise.requests).toHaveLength(1);
 
-        noise.requests[0].load();
-        expect(await settleAsync(noisy)).toBe(true);
-        const bound = boundNoise(noisy);
-        expect(bound).toBe(NoiseTextures[scene.uniqueId]);
-        expect(bound!.isReady()).toBe(true);
-    });
+            noise.requests[0].load();
+            expect(await settleAsync(noisy)).toBe(true);
+            const bound = boundNoise(noisy);
+            expect(bound).toBe(NoiseTextures[scene.uniqueId]);
+            expect(bound!.isReady()).toBe(true);
+        }
+    );
 
     it("keeps the texture that failed until the scene is disposed, while the engine's fallback image can still load into it", async () => {
-        const fuzz = createMaterial("fuzz", { fuzz: true });
-        await settleAsync(fuzz);
+        const anisotropic = createMaterial("anisotropic", { anisotropy: true });
+        await settleAsync(anisotropic);
         const failed = NoiseTextures[scene.uniqueId]!;
         const request = noise.requests[0];
         const releaseTexture = vi.spyOn(engine, "_releaseTexture");
@@ -285,8 +290,8 @@ describe("OpenPBR blue noise texture", () => {
         expect(releaseTexture).not.toHaveBeenCalledWith(request.texture);
         expect(request.texture._references).toBe(1);
         expect(NoiseTextures[scene.uniqueId]).toBe(generated);
-        expect(await settleAsync(fuzz)).toBe(true);
-        expect(boundNoise(fuzz)).toBe(generated);
+        expect(await settleAsync(anisotropic)).toBe(true);
+        expect(boundNoise(anisotropic)).toBe(generated);
 
         scene.dispose();
         expect(releaseTexture).toHaveBeenCalledWith(request.texture);
@@ -294,26 +299,26 @@ describe("OpenPBR blue noise texture", () => {
         expect(generated!.getInternalTexture()).toBeNull();
     });
 
-    it("binds the loaded texture to a material with fuzz once it loads", async () => {
-        const fuzz = createMaterial("fuzz", { fuzz: true });
-        expect(await settleAsync(fuzz)).toBe(false);
+    it("binds the loaded texture to a material with anisotropy once it loads", async () => {
+        const anisotropic = createMaterial("anisotropic", { anisotropy: true });
+        expect(await settleAsync(anisotropic)).toBe(false);
         const loaded = NoiseTextures[scene.uniqueId]!;
 
         noise.requests[0].load();
         expect(NoiseTextures[scene.uniqueId]).toBe(loaded);
-        expect(await settleAsync(fuzz)).toBe(true);
-        expect(boundNoise(fuzz)).toBe(loaded);
+        expect(await settleAsync(anisotropic)).toBe(true);
+        expect(boundNoise(anisotropic)).toBe(loaded);
         expect(warn).not.toHaveBeenCalled();
         expect(noise.generated).toBe(0);
     });
 
-    it("is requested and waited for once a ready material turns fuzz on, and the generated noise is used after a failure", async () => {
+    it("is requested and waited for once a ready material turns anisotropy on, and the generated noise is used after a failure", async () => {
         const material = createMaterial("plain");
         material.material.allowShaderHotSwapping = false;
         expect(await settleAsync(material)).toBe(true);
         expect(noise.requests).toHaveLength(0);
 
-        material.material.fuzzWeight = 1;
+        material.material.specularRoughnessAnisotropy = 0.8;
         expect(await settleAsync(material)).toBe(false);
         expect(noise.requests).toHaveLength(1);
         expect(samplesNoise(material.mesh.subMeshes[0].effect)).toBe(true);
@@ -322,19 +327,19 @@ describe("OpenPBR blue noise texture", () => {
         expect(await settleAsync(material)).toBe(true);
         expect(boundNoise(material)).toBe(NoiseTextures[scene.uniqueId]);
 
-        material.material.fuzzWeight = 0;
+        material.material.specularRoughnessAnisotropy = 0;
         expect(await settleAsync(material)).toBe(true);
         expect(boundNoise(material)).toBeUndefined();
     });
 
     it("shares the generated noise with the materials that sample it after the failure", async () => {
-        await settleAsync(createMaterial("first", { fuzz: true }));
+        await settleAsync(createMaterial("first", { anisotropy: true }));
         noise.requests[0].fail("404");
         const generated = NoiseTextures[scene.uniqueId];
 
-        const fuzz = createMaterial("fuzz", { fuzz: true });
-        expect(await settleAsync(fuzz)).toBe(true);
-        expect(boundNoise(fuzz)).toBe(generated);
+        const anisotropic = createMaterial("anisotropic", { anisotropy: true });
+        expect(await settleAsync(anisotropic)).toBe(true);
+        expect(boundNoise(anisotropic)).toBe(generated);
         expect(noise.requests).toHaveLength(1);
         expect(noise.generated).toBe(1);
     });
@@ -344,16 +349,16 @@ describe("OpenPBR blue noise texture", () => {
         vi.restoreAllMocks();
         createEngine(true);
 
-        const fuzz = createMaterial("fuzz", { fuzz: true });
-        expect(await settleAsync(fuzz)).toBe(true);
+        const anisotropic = createMaterial("anisotropic", { anisotropy: true });
+        expect(await settleAsync(anisotropic)).toBe(true);
         expectGeneratedNoise(NoiseTextures[scene.uniqueId]);
         expect(warn).toHaveBeenCalledOnce();
     });
 
     it("gives each scene its own generated noise, disposed with the scene", async () => {
-        await settleAsync(createMaterial("first", { fuzz: true }));
+        await settleAsync(createMaterial("first", { anisotropy: true }));
         const second = createScene();
-        await settleAsync(createMaterial("second", { fuzz: true }, second));
+        await settleAsync(createMaterial("second", { anisotropy: true }, second));
         // The scenes share the engine's request while it is pending.
         expect(noise.requests).toHaveLength(1);
         const secondNoise = NoiseTextures[second.uniqueId]!;
@@ -369,7 +374,7 @@ describe("OpenPBR blue noise texture", () => {
 
         // A scene that samples the texture after the failure requests it again.
         const third = createScene();
-        await settleAsync(createMaterial("third", { fuzz: true }, third));
+        await settleAsync(createMaterial("third", { anisotropy: true }, third));
         expect(noise.requests).toHaveLength(2);
         expect(NoiseTextures[third.uniqueId]!.isReady()).toBe(false);
 
@@ -390,7 +395,7 @@ describe("OpenPBR blue noise texture", () => {
     });
 
     it("ignores a failure reported after the scene was disposed", async () => {
-        await settleAsync(createMaterial("fuzz", { fuzz: true }));
+        await settleAsync(createMaterial("anisotropic", { anisotropy: true }));
         const sceneId = scene.uniqueId;
         scene.dispose();
 

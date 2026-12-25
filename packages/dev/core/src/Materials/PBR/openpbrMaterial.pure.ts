@@ -685,12 +685,7 @@ function UsesBlueNoiseSampler(defines: OpenPBRMaterialDefines): boolean {
  * @returns true if the effect samples the blue noise texture
  */
 function EffectUsesBlueNoiseSampler(effect: Nullable<Effect>): boolean {
-    return (
-        EffectHasDefine(effect, "ANISOTROPIC") ||
-        EffectHasDefine(effect, "FUZZ") ||
-        EffectHasDefine(effect, "REFRACTED_BACKGROUND") ||
-        EffectHasDefine(effect, "USE_IRRADIANCE_TEXTURE_FOR_SCATTERING")
-    );
+    return EffectHasDefine(effect, "ANISOTROPIC") || EffectHasDefine(effect, "REFRACTED_BACKGROUND") || EffectHasDefine(effect, "USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
 }
 
 // The width and height of the blue noise texture: the shaders repeat it every 256 pixels.

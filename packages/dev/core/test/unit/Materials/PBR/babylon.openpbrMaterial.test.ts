@@ -1386,8 +1386,11 @@ describe("OpenPBRMaterial", () => {
             }
             expect(markDirty).not.toHaveBeenCalled();
 
-            // A change still marks them.
+            // fuzzSampleNumber no longer changes the shader, so it marks nothing.
             material.fuzzSampleNumber = 8;
+            expect(markDirty).not.toHaveBeenCalled();
+            // A change to a setting the shader uses still marks them.
+            material.sssQuality = OpenPBRMaterial.SSS_QUALITY_HIGH;
             expect(markDirty).toHaveBeenCalledTimes(1);
             markDirty.mockRestore();
         });
