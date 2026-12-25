@@ -111,7 +111,7 @@ export function CreateCylinderVertexData(options: {
             if (hasRings) {
                 s += r;
             }
-            if (enclose) {
+            if (arc !== 1 && enclose) {
                 s += 2 * r;
             }
             for (j = 0; j <= tessellation; j++) {

@@ -125,6 +125,10 @@ export interface IResolverService extends IService<typeof ResolverServiceIdentit
      * Rejects with an {@link IRunError} in the `compile` or `resolve` phase.
      */
     createSnapshotAsync(document: DeepReadonly<IPlaygroundDocument>, signal?: AbortSignal): Promise<IExecutionSnapshot>;
+    /** Resolves package pins for authored generic ESM imports without compiling the document. */
+    resolveTypingPinsAsync?(document: DeepReadonly<IPlaygroundDocument>, signal?: AbortSignal): Promise<IResolutionSnapshot>;
+    /** Collects relative imports and file references from a package declaration without compiling it. */
+    readDeclarationReferencesAsync?(source: string, signal?: AbortSignal): Promise<readonly string[]>;
 }
 
 // ---------------------------------------------------------------------------

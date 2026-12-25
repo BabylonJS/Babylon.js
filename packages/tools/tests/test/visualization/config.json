@@ -4341,6 +4341,14 @@
             "excludeFromPerformance": true
         },
         {
+            "title": "Atmosphere Day (Floating Origin at Surface)",
+            "playgroundId": "#VO1Z0C#49",
+            "referenceImage": "atmosphere-day.png",
+            "excludedEngines": ["webgl1"],
+            "dependsOn": ["Atmosphere", "Lights", "PBR", "PostProcesses"],
+            "excludeFromPerformance": true
+        },
+        {
             "title": "Atmosphere Day (Ray Marching)",
             "playgroundId": "#VO1Z0C#41",
             "referenceImage": "atmosphere-day-ray-marching.png",

@@ -75,6 +75,7 @@ import { type MorphTargetManager } from "./Morph/morphTargetManager";
 import { type PostProcess } from "./PostProcesses/postProcess.pure";
 import { type TAAMaterialManager } from "./PostProcesses/RenderPipeline/Pipelines/taaMaterialManager.pure";
 import { type Material } from "./Materials/material.pure";
+import { BeginMaterialDirtyBatch, CanDeferMarkAsDirty, EndMaterialDirtyBatch } from "./Materials/materialDirtyBatch.functions";
 import { type BaseTexture } from "./Materials/Textures/baseTexture.pure";
 import { type Geometry } from "./Meshes/geometry";
 import { type TransformNode } from "./Meshes/transformNode.pure";
@@ -2055,6 +2056,16 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      */
     public requireLightSorting = false;
 
+    /**
+     * Gets or sets a boolean indicating if isReady() leaves out the meshes that are not enabled (off by default).
+     * The scene draws no disabled mesh, neither for its cameras nor in its render targets and shadow maps, but by default isReady() still
+     * waits for their materials, so that they are ready to draw when they are enabled. Set it to true so that the readiness checks,
+     * executeWhenReady and whenReadyAsync only wait for the meshes that can be drawn. A disabled mesh that has enabled instances still counts,
+     * because it draws them. Enabling a mesh makes them wait for it again.
+     * Leave it off while a loader keeps the meshes it loads disabled until it has compiled their materials (the glTF loader does).
+     */
+    public skipDisabledMeshesInIsReady = false;
+
     /** @internal */
     public readonly useMaterialMeshMap: boolean;
     /** @internal */
@@ -2688,6 +2699,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         for (index = 0; index < this.meshes.length; index++) {
             const mesh = this.meshes[index];
 
+            // A disabled mesh still draws its enabled instances, so it is only left out when they are all disabled too
+            if (this.skipDisabledMeshesInIsReady && !mesh.isEnabled() && !this._hasEnabledInstance(mesh)) {
+                continue;
+            }
+
             if (!mesh.subMeshes || mesh.subMeshes.length === 0) {
                 continue;
             }
@@ -2823,6 +2839,18 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         engine.currentRenderPassId = currentRenderPassId;
 
         return isReady;
+    }
+
+    private _hasEnabledInstance(mesh: AbstractMesh): boolean {
+        const instances = (<Mesh>mesh).instances;
+        if (instances) {
+            for (let index = 0; index < instances.length; ++index) {
+                if (instances[index].isEnabled()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** Resets all cached information relative to material (including effect and visibility) */
@@ -7999,11 +8027,38 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
-        for (const material of this.materials) {
-            if (predicate && !predicate(material)) {
+        if (predicate) {
+            for (const material of this.materials) {
+                if (!predicate(material)) {
+                    continue;
+                }
+                material.markAsDirty(flag);
+            }
+            return;
+        }
+
+        // Consecutive materials whose marking only runs Babylon's own code are marked in a batch, which walks the scene once for all of them.
+        // The materials of a batch are all checked before it opens, so that nothing else runs while a marking is pending; a material that
+        // runs code of its own is marked on its own, with no batch open
+        const materials = this.materials;
+        let index = 0;
+        while (index < materials.length) {
+            let end = index;
+            while (end < materials.length && CanDeferMarkAsDirty(materials[end])) {
+                end++;
+            }
+            if (end === index) {
+                materials[index++].markAsDirty(flag);
                 continue;
             }
-            material.markAsDirty(flag);
+            BeginMaterialDirtyBatch();
+            try {
+                for (; index < end; index++) {
+                    materials[index].markAsDirty(flag);
+                }
+            } finally {
+                EndMaterialDirtyBatch();
+            }
         }
     }
 

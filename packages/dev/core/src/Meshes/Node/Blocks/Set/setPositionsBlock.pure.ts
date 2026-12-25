@@ -219,6 +219,20 @@ export class SetPositionsBlock extends NodeGeometryBlock implements INodeGeometr
                 if (this._vertexData.uvs6) {
                     this._vertexData.uvs6 = this._remapVector2Data(this._vertexData.uvs6, remap);
                 }
+
+                // Skinning remap
+                if (this._vertexData.matricesIndices) {
+                    this._vertexData.matricesIndices = this._remapVector4Data(this._vertexData.matricesIndices, remap);
+                }
+                if (this._vertexData.matricesWeights) {
+                    this._vertexData.matricesWeights = this._remapVector4Data(this._vertexData.matricesWeights, remap);
+                }
+                if (this._vertexData.matricesIndicesExtra) {
+                    this._vertexData.matricesIndicesExtra = this._remapVector4Data(this._vertexData.matricesIndicesExtra, remap);
+                }
+                if (this._vertexData.matricesWeightsExtra) {
+                    this._vertexData.matricesWeightsExtra = this._remapVector4Data(this._vertexData.matricesWeightsExtra, remap);
+                }
             }
 
             // Update positions
