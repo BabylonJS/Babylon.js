@@ -95,6 +95,7 @@
         "Shaders/ShadersInclude/openpbrBlockPrePass.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/openpbrCoatLayerData.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/openpbrConductorReflectance.ts": ["shader-store-write"],
+        "Shaders/ShadersInclude/openpbrDebug.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/openpbrDielectricReflectance.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/openpbrDirectLighting.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/openpbrDirectLightingFunctions.ts": ["shader-store-write"],

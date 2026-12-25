@@ -416,7 +416,7 @@
         vec3 fuzz_color = vec3(0.0);
     #endif
 
-    #ifdef PREPASS_IRRADIANCE
+    #if defined(PREPASS_IRRADIANCE) || DEBUGMODE == 50
         total_direct_diffuse += slab_diffuse;
     #endif
     vec3 material_dielectric_base = mix(slab_diffuse * base_color.rgb, slab_translucent, surface_translucency_weight);
@@ -426,6 +426,10 @@
         vec3 material_dielectric_gloss = material_dielectric_base * (1.0 - specularFresnel) + slab_glossy * specularColoredFresnel;
     #endif
     vec3 material_base_substrate = mix(material_dielectric_gloss, slab_metal, base_metalness);
+    #if DEBUGMODE == 51
+        // The base's specular lobes alone: its substrate without the diffuse and translucent light.
+        total_direct_specular += material_base_substrate - material_dielectric_base * (1.0 - specularFresnel) * (1.0 - base_metalness);
+    #endif
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
         vec3 material_coated_base = material_base_substrate * coatAbsorption * (1.0 - coatFresnel) + slab_coat;
     #else

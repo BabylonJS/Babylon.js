@@ -2144,4 +2144,37 @@ describe("OpenPBRMaterial", () => {
             });
         });
     });
+
+    describe("Irradiance", () => {
+        it("is never evaluated per vertex, even with nothing that needs it per pixel", () => {
+            try {
+                // A cube environment without an irradiance texture, whose harmonics the material evaluates.
+                const environment = new RenderTargetTexture("environment", 16, scene);
+                vi.spyOn(environment, "isCube", "get").mockReturnValue(true);
+                vi.spyOn(environment, "isReadyOrNotBlocking").mockReturnValue(true);
+                scene.environmentTexture = environment;
+                // Varyings to spare, no texture, no real-time filtering, two-sided lighting or forceIrradianceInFragment:
+                // PBRMaterial would evaluate the harmonics per vertex.
+                engine.getCaps().maxVaryingVectors = 32;
+                const material = new OpenPBRMaterial("material", scene);
+                const mesh = CreateBox("box", {}, scene);
+                mesh.material = material;
+                const subMesh = mesh.subMeshes[0];
+                material.isReadyForSubMesh(mesh, subMesh);
+                const defines = subMesh.materialDefines as OpenPBRMaterialDefines;
+                expect(defines.USESPHERICALFROMREFLECTIONMAP).toBe(true);
+                expect(defines.USESPHERICALINVERTEX).toBe(false);
+
+                // forceIrradianceInFragment is kept for compatibility, and changes nothing.
+                material.forceIrradianceInFragment = true;
+                scene.incrementRenderId();
+                material.isReadyForSubMesh(mesh, subMesh);
+                expect(defines.USESPHERICALFROMREFLECTIONMAP).toBe(true);
+                expect(defines.USESPHERICALINVERTEX).toBe(false);
+            } finally {
+                scene.dispose();
+                engine.dispose();
+            }
+        });
+    });
 });
