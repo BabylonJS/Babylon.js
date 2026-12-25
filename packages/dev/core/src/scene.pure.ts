@@ -75,6 +75,7 @@ import { type MorphTargetManager } from "./Morph/morphTargetManager";
 import { type PostProcess } from "./PostProcesses/postProcess.pure";
 import { type TAAMaterialManager } from "./PostProcesses/RenderPipeline/Pipelines/taaMaterialManager.pure";
 import { type Material } from "./Materials/material.pure";
+import { BeginMaterialDirtyBatch, CanDeferMarkAsDirty, EndMaterialDirtyBatch } from "./Materials/materialDirtyBatch.functions";
 import { type BaseTexture } from "./Materials/Textures/baseTexture.pure";
 import { type Geometry } from "./Meshes/geometry";
 import { type TransformNode } from "./Meshes/transformNode.pure";
@@ -8026,11 +8027,38 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
-        for (const material of this.materials) {
-            if (predicate && !predicate(material)) {
+        if (predicate) {
+            for (const material of this.materials) {
+                if (!predicate(material)) {
+                    continue;
+                }
+                material.markAsDirty(flag);
+            }
+            return;
+        }
+
+        // Consecutive materials whose marking only runs Babylon's own code are marked in a batch, which walks the scene once for all of them.
+        // The materials of a batch are all checked before it opens, so that nothing else runs while a marking is pending; a material that
+        // runs code of its own is marked on its own, with no batch open
+        const materials = this.materials;
+        let index = 0;
+        while (index < materials.length) {
+            let end = index;
+            while (end < materials.length && CanDeferMarkAsDirty(materials[end])) {
+                end++;
+            }
+            if (end === index) {
+                materials[index++].markAsDirty(flag);
                 continue;
             }
-            material.markAsDirty(flag);
+            BeginMaterialDirtyBatch();
+            try {
+                for (; index < end; index++) {
+                    materials[index].markAsDirty(flag);
+                }
+            } finally {
+                EndMaterialDirtyBatch();
+            }
         }
     }
 

@@ -918,16 +918,17 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * customizes getMaterialForRenderPass is always a candidate.
      * @param material defines the material to check
      * @param drawWrappers defines the draw wrappers of the submesh, indexed by render pass id
+     * @param materials if defined, the materials to check instead (the keys of the map): any of them will do
      * @returns false when no render pass with a draw wrapper can resolve to the material
      * @internal
      */
-    public _mayRenderWithMaterial(material: Material, drawWrappers: Array<DrawWrapper>): boolean {
+    public _mayRenderWithMaterial(material: Nullable<Material>, drawWrappers: Array<DrawWrapper>, materials?: ReadonlyMap<Material, unknown>): boolean {
         if (this.getMaterialForRenderPass !== AbstractMesh.prototype.getMaterialForRenderPass) {
             return true;
         }
 
         const meshMaterial = this.material;
-        if (meshMaterial === material || !meshMaterial || (meshMaterial as MultiMaterial).getSubMaterial !== undefined) {
+        if ((materials ? materials.has(meshMaterial!) : meshMaterial === material) || !meshMaterial || (meshMaterial as MultiMaterial).getSubMaterial !== undefined) {
             return true;
         }
 
@@ -940,7 +941,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             if (materialForRenderPass.length < drawWrappers.length) {
                 for (let passId = 0; passId < materialForRenderPass.length; passId++) {
                     const passMaterial = materialForRenderPass[passId];
-                    if (!passMaterial || (passMaterial !== material && (passMaterial as MultiMaterial).getSubMaterial === undefined)) {
+                    if (!passMaterial || (!(materials ? materials.has(passMaterial) : passMaterial === material) && (passMaterial as MultiMaterial).getSubMaterial === undefined)) {
                         continue;
                     }
                     if (drawWrappers[passId]) {
@@ -963,7 +964,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
                             passMaterial = materialForRenderPass[basePassId];
                         }
                     }
-                    if (passMaterial && (passMaterial === material || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
+                    if (passMaterial && ((materials ? materials.has(passMaterial) : passMaterial === material) || (passMaterial as MultiMaterial).getSubMaterial !== undefined)) {
                         return true;
                     }
                 }
