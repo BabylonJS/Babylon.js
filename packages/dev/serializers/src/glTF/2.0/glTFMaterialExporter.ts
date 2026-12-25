@@ -191,6 +191,22 @@ export function _GetOpenPBRBaseColorAlpha(material: OpenPBRMaterial): { factor: 
 }
 
 /**
+ * Gets the sampling mode of the texture that merges the base color of an OpenPBR material with its geometry opacity
+ * texture. glTF gives that texture one sampler, so it takes the sampling of one of its sources. A material that alpha
+ * tests without blending (MASK) shows the opacity only through its cutout: take the opacity texture's, so that a viewer
+ * cuts out the edges the material does. Otherwise the base color shows over the whole surface, and the opacity only at
+ * its edges: take the base color texture's, as the merge takes its UV set, wrap modes and transform, or else the opacity
+ * texture's.
+ * @param material The OpenPBR material, which has a geometry opacity texture
+ * @param baseColorTexture The base color texture to merge, if any
+ * @returns the sampling mode of the merged texture
+ */
+function GetOpenPBRBaseColorOpacitySamplingMode(material: OpenPBRMaterial, baseColorTexture: Nullable<BaseTexture>): number {
+    const isMasked = !material.needAlphaBlending() && material.needAlphaTesting();
+    return (isMasked ? material.geometryOpacityTexture! : (baseColorTexture ?? material.geometryOpacityTexture!)).samplingMode;
+}
+
+/**
  * Merges the base color of an OpenPBR material with its geometry opacity texture into one texture: the base color in rgb,
  * and in alpha the opacity texture's red channel times the texture scale of _GetOpenPBRBaseColorAlpha, at most 1.
  * @param name The name of the merged texture
@@ -214,10 +230,8 @@ export async function _MergeOpenPBRBaseColorOpacityAsync(name: string, material:
         },
         scene
     );
-    // The merger writes a texture sampled as the nearest texel. Export the sampling of the base color texture instead, as
-    // the merge takes its UV set, wrap modes and transform, or else that of the opacity texture, so that a viewer filters
-    // the opacity as the material does.
-    merged.updateSamplingMode((baseColorTexture ?? material.geometryOpacityTexture!).samplingMode);
+    // The merger writes a texture sampled as the nearest texel.
+    merged.updateSamplingMode(GetOpenPBRBaseColorOpacitySamplingMode(material, baseColorTexture));
     const { textureScale } = _GetOpenPBRBaseColorAlpha(material);
     if (textureScale === 1) {
         return merged;
@@ -884,10 +898,11 @@ export class GLTFMaterialExporter {
                 if (!skipBaseColorTexture) {
                     if (babylonPBRMaterial.geometryOpacityTexture) {
                         // Merge baseColor and opacity
-                        // The merge bakes input transforms, so the cache key must include each input's sampling state, and the
-                        // scale of the opacity
+                        // The merge bakes input transforms, so the cache key must include each input's sampling state, the
+                        // scale of the opacity and the sampling mode of the result
                         const textureScale = _GetOpenPBRBaseColorAlpha(babylonPBRMaterial).textureScale;
-                        const mergedId = `baseColorOpacity|${GetSampledTextureKey(albedoTexture, "none")}|${GetSampledTextureKey(babylonPBRMaterial.geometryOpacityTexture, "none")}|${textureScale}`;
+                        const samplingMode = GetOpenPBRBaseColorOpacitySamplingMode(babylonPBRMaterial, albedoTexture);
+                        const mergedId = `baseColorOpacity|${GetSampledTextureKey(albedoTexture, "none")}|${GetSampledTextureKey(babylonPBRMaterial.geometryOpacityTexture, "none")}|${textureScale}|${samplingMode}`;
                         const glTFTexture = this._textureMap.get(mergedId);
                         if (glTFTexture) {
                             glTFPbrMetallicRoughness.baseColorTexture = glTFTexture;

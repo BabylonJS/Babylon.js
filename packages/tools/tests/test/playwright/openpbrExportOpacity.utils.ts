@@ -30,8 +30,14 @@ export function evaluateOpenPBRExportOpacityTests(engineName: "webgl2" | "webgpu
                     .GLTF2Export;
                 const text = async (file: string | Blob) => (typeof file === "string" ? file : await file.text());
 
-                // Exports a plane whose geometry opacity texture holds the two reds at a level of 2, with the sampling mode.
-                const exportAsync = async (transparencyMode: number, reds: [number, number], samplingMode: number) => {
+                // Exports a plane whose geometry opacity texture holds the two reds at a level of 2, with the sampling mode, under
+                // a white base color texture with its own sampling mode, and with surface transmission, if given.
+                const exportAsync = async (
+                    transparencyMode: number,
+                    reds: [number, number],
+                    samplingMode: number,
+                    options: { baseColorSamplingMode?: number; transmission?: boolean } = {}
+                ) => {
                     const scene = new BABYLON.Scene(window.engine!);
                     new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -2), scene);
                     const plane = BABYLON.MeshBuilder.CreatePlane("plane", {}, scene);
@@ -41,6 +47,12 @@ export function evaluateOpenPBRExportOpacityTests(engineName: "webgl2" | "webgpu
                     const opacity = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([reds[0], 0, 0, 255, reds[1], 0, 0, 255]), 2, 1, scene, false, false, samplingMode);
                     opacity.level = 2;
                     material.geometryOpacityTexture = opacity;
+                    if (options.baseColorSamplingMode !== undefined) {
+                        material.baseColorTexture = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array(8).fill(255), 2, 1, scene, false, false, options.baseColorSamplingMode);
+                    }
+                    if (options.transmission) {
+                        material.transmissionWeight = 0.5;
+                    }
                     plane.material = material;
                     await scene.whenReadyAsync();
 
@@ -60,6 +72,7 @@ export function evaluateOpenPBRExportOpacityTests(engineName: "webgl2" | "webgpu
                     scene.dispose();
                     return {
                         alphaMode: gltfMaterial.alphaMode as string | undefined,
+                        transmission: !!gltfMaterial.extensions?.KHR_materials_transmission,
                         alphaCutoff: gltfMaterial.alphaCutoff as number | undefined,
                         factorAlpha: (pbr.baseColorFactor ?? [1, 1, 1, 1])[3] as number,
                         magFilter: sampler.magFilter as number | undefined,
@@ -78,11 +91,16 @@ export function evaluateOpenPBRExportOpacityTests(engineName: "webgl2" | "webgpu
                     // The same, filtered.
                     filteredBlend: await exportAsync(BABYLON.Material.MATERIAL_ALPHABLEND, [64, 191], bilinear),
                     filteredMask: await exportAsync(BABYLON.Material.MATERIAL_ALPHATEST, [0, 255], bilinear),
+                    // A filtered base color over a sharp opacity.
+                    mixedBlend: await exportAsync(BABYLON.Material.MATERIAL_ALPHABLEND, [64, 191], nearest, { baseColorSamplingMode: bilinear }),
+                    mixedMask: await exportAsync(BABYLON.Material.MATERIAL_ALPHATEST, [0, 255], nearest, { baseColorSamplingMode: bilinear }),
+                    // KHR_materials_transmission bakes the base color again.
+                    transmittingMask: await exportAsync(BABYLON.Material.MATERIAL_ALPHATEST, [0, 255], nearest, { transmission: true }),
                 };
             });
 
             const message = JSON.stringify(exported);
-            const { blend, mask, filteredBlend, filteredMask } = exported;
+            const { blend, mask, filteredBlend, filteredMask, mixedBlend, mixedMask, transmittingMask } = exported;
             for (const [result, filter] of [
                 [blend, Nearest],
                 [mask, Nearest],
@@ -95,6 +113,21 @@ export function evaluateOpenPBRExportOpacityTests(engineName: "webgl2" | "webgpu
                 expect(result.magFilter, message).toBe(filter);
                 expect(result.minFilter, message).toBe(filter);
             }
+            // glTF gives the merged texture one sampler. A masked material shows the opacity through its cutout, so it takes the
+            // opacity's sharp sampling; a blended one shows the base color over the whole surface, so it takes the base color's.
+            expect(mixedMask.magFilter, message).toBe(Nearest);
+            expect(mixedMask.minFilter, message).toBe(Nearest);
+            expect(mixedMask.alphas, message).toEqual([0, 255]);
+            expect(mixedMask.alphaCutoff, message).toBeCloseTo(0.375, 5);
+            expect(mixedBlend.magFilter, message).toBe(Linear);
+            expect(mixedBlend.minFilter, message).toBe(Linear);
+            // Transmission bakes the base color again, keeping the opacity's sharp sampling that the divided cutoff relies on.
+            expect(transmittingMask.transmission, message).toBe(true);
+            expect(transmittingMask.alphaMode, message).toBe("MASK");
+            expect(transmittingMask.magFilter, message).toBe(Nearest);
+            expect(transmittingMask.minFilter, message).toBe(Nearest);
+            expect(transmittingMask.alphas, message).toEqual([0, 255]);
+            expect(transmittingMask.alphaCutoff, message).toBeCloseTo(0.375, 5);
             // Filtering does not change the texels that the export writes.
             expect(filteredBlend.alphas, message).toEqual(blend.alphas);
             expect(filteredMask.alphas, message).toEqual(mask.alphas);

@@ -223,13 +223,17 @@ export class KHR_materials_transmission implements IGLTFExporterExtensionV2 {
                           TextureChannel.RGBA,
                           babylonMaterial.transmissionColorTexture?.gammaSpace ? TextureColorSpace.SRGB : TextureColorSpace.Linear
                       );
+                // Keep the sampling of the base color, which holds the opacity, rather than the processor's bilinear default: for
+                // a masked material, the merged base color follows the opacity texture's, which the alpha cutoff relies on.
                 const baseColorResult = await LerpTexturesAsync(
                     `base color (${babylonMaterial.name})`,
                     colorOp,
                     tintTargetOp,
                     transOp,
                     babylonMaterial.getScene(),
-                    TextureColorSpace.SRGB
+                    TextureColorSpace.SRGB,
+                    undefined,
+                    baseColorTexture ? { samplingMode: baseColorTexture.samplingMode } : undefined
                 );
 
                 // Dispose the intermediate merged texture; LerpTexturesAsync does not own raw operand textures.
