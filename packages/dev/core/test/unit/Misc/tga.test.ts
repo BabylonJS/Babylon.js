@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
+import { Logger } from "core/Misc/logger";
 import { UploadContent } from "core/Misc/tga";
 
 const TypeRleIndexed = 9;
@@ -10,6 +11,7 @@ const Red = [255, 0, 0, 255];
 const Green = [0, 255, 0, 255];
 const Blue = [0, 0, 255, 255];
 const White = [255, 255, 255, 255];
+const Black = [0, 0, 0, 255];
 
 /**
  * Builds a 2x2 TGA file with a top left origin.
@@ -40,6 +42,14 @@ function decode(data: Uint8Array): number[] {
 }
 
 describe("TGA run-length encoded images", () => {
+    beforeEach(() => {
+        vi.spyOn(Logger, "Error").mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
     it("reads every packet of a color image", () => {
         // One raw packet of 4 BGR pixels
         const data = createTga(TypeRleRgb, 24, [3, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255]);
@@ -66,5 +76,32 @@ describe("TGA run-length encoded images", () => {
         const data = createTga(TypeRleGrey, 8, [0x81, 10]);
 
         expect(decode(data)).toEqual([10, 10, 10, 255, 10, 10, 10, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+    });
+
+    it("stops at a run that is longer than the image", () => {
+        // A run of 2 pixels, then a run of 5 pixels
+        const data = createTga(TypeRleGrey, 8, [0x81, 10, 0x84, 20]);
+
+        expect(decode(data)).toEqual([10, 10, 10, 255, 10, 10, 10, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+        expect(Logger.Error).toHaveBeenCalledOnce();
+    });
+
+    it("stops at a raw packet that is longer than the image", () => {
+        // A run of 2 pixels, then a raw packet of 3 pixels
+        const data = createTga(TypeRleGrey, 8, [0x81, 10, 2, 20, 30, 40]);
+
+        expect(decode(data)).toEqual([10, 10, 10, 255, 10, 10, 10, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+        expect(Logger.Error).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+        ["run", [0x80, 0, 0, 255, 0x82, 0, 255]],
+        ["raw packet", [0x80, 0, 0, 255, 2, 0, 255, 0, 0, 255]],
+    ])("stops at a %s with missing data", (_name, packets) => {
+        // A red pixel, then an incomplete packet of 3 pixels
+        const data = createTga(TypeRleRgb, 24, packets);
+
+        expect(decode(data)).toEqual([...Red, ...Black, ...Black, ...Black]);
+        expect(Logger.Error).toHaveBeenCalledOnce();
     });
 });
