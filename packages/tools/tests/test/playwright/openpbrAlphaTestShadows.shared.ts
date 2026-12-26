@@ -17,8 +17,8 @@ type AlphaTestCase = {
     name: string;
     /** Whether the material alpha tests: an opaque material draws, and casts a shadow, over the whole plane. */
     alphaTested: boolean;
-    /** Whether the half of the plane that the material keeps blends with the floor in the color pass. */
-    translucent: boolean;
+    /** Whether the alpha test discards the whole plane, which then draws, and casts a shadow, nowhere. */
+    cutsOutWholePlane?: boolean;
     /** The green channel of the color pass: the plane is red, and the white floor shows through where it is cut out. */
     color: HalfSamples;
     /** The brightness of the floor in the plane's shadow, and at a point the plane never shadows. */
@@ -39,7 +39,7 @@ export type OpenPBRAlphaTestResults = {
 
 /**
  * Render a red OpenPBR plane, alpha tested so that only one half of it is drawn, between a directional light and a
- * white PBR floor, for each way OpenPBR can take its alpha test from a texture. Read back the color pass at both
+ * white PBR floor, for each way OpenPBR can take its alpha test from a texture, and from its geometry opacity alone. Read back the color pass at both
  * halves of the plane, the floor in the shadow of both halves, and the depth that a depth renderer and a geometry
  * buffer renderer store at both halves.
  * @param page the page whose engine renders
@@ -51,7 +51,7 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
-    await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
+    await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
     await page.evaluate(evaluateInitEngine, { engineName });
 
     try {
@@ -173,8 +173,8 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 return texture;
             };
             // The alpha that the material tests is a constant times the texture: 0.5 at the opaque half and 0.4 at the
-            // cut-out half, with a cutoff of 0.45. A pass that tested the texture alone would keep both halves. The opaque
-            // half blends at an alpha of 0.5.
+            // cut-out half, with a cutoff of 0.45. A pass that tested the texture alone would keep both halves. The material
+            // only alpha tests, so the half it keeps is opaque.
             const halfTexels = [255, 204];
             const halfCutOff = 0.45;
             // A second UV set that mirrors the first one.
@@ -189,7 +189,7 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
             type Configuration = {
                 name: string;
                 alphaTested: boolean;
-                translucent?: boolean;
+                cutsOutWholePlane?: boolean;
                 /** The side of the plane that the material keeps: -1 for x < 0, 1 for x > 0. */
                 opaqueSide: number;
                 configure: (material: OpenPBRMaterial, scene: Scene, plane: Mesh) => void;
@@ -286,7 +286,6 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 {
                     name: "base color alpha, under a geometry opacity of 0.5",
                     alphaTested: true,
-                    translucent: true,
                     opaqueSide: -1,
                     configure: (material, scene) => {
                         fromBaseColor(material, scene, [255, 0, 0, halfTexels[0], 255, 0, 0, halfTexels[1]]);
@@ -297,7 +296,6 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 {
                     name: "base color alpha, under a geometry opacity of 0.5, with parallax",
                     alphaTested: true,
-                    translucent: true,
                     opaqueSide: -1,
                     configure: (material, scene) => {
                         // OpenPBR does not apply the parallax offset, so the color pass still tests the geometry opacity
@@ -323,7 +321,6 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 {
                     name: "geometry opacity texture, at a level of 0.5",
                     alphaTested: true,
-                    translucent: true,
                     opaqueSide: -1,
                     configure: (material, scene) => {
                         const texture = rawTexture(scene, [halfTexels[0], 0, 0, 0, halfTexels[1], 0, 0, 255]);
@@ -373,6 +370,30 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                     },
                 },
                 {
+                    // Without a texture, the color pass tests the geometry opacity alone, and discards the whole plane.
+                    // The other passes only alpha test with a texture, so they must leave the plane out.
+                    name: "geometry opacity below the cutoff, without a texture",
+                    alphaTested: true,
+                    cutsOutWholePlane: true,
+                    opaqueSide: -1,
+                    configure: (material) => {
+                        material.baseColor = new B.Color3(1, 0, 0);
+                        material.geometryOpacity = 0.25;
+                        alphaTested(material);
+                    },
+                },
+                {
+                    // Above the cutoff, the whole plane is drawn, as an opaque one.
+                    name: "geometry opacity above the cutoff, without a texture",
+                    alphaTested: false,
+                    opaqueSide: -1,
+                    configure: (material) => {
+                        material.baseColor = new B.Color3(1, 0, 0);
+                        material.geometryOpacity = 0.75;
+                        alphaTested(material);
+                    },
+                },
+                {
                     name: "opaque, with a base color alpha",
                     alphaTested: false,
                     opaqueSide: -1,
@@ -383,7 +404,7 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 },
             ];
 
-            const renderCaseAsync = async ({ name, alphaTested: isAlphaTested, translucent = false, configure, configureShadows }: Configuration): Promise<AlphaTestCase> => {
+            const renderCaseAsync = async ({ name, alphaTested: isAlphaTested, cutsOutWholePlane, configure, configureShadows }: Configuration): Promise<AlphaTestCase> => {
                 const scene = new B.Scene(engine);
                 scene.clearColor = new B.Color4(0, 0, 0, 1);
                 const camera = new B.FreeCamera("camera", new B.Vector3(0, 10, 0), scene);
@@ -453,7 +474,7 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 return {
                     name,
                     alphaTested: isAlphaTested,
-                    translucent,
+                    cutsOutWholePlane,
                     color: { opaque: left, cutOut: right },
                     shadow: { opaque: shadowLeft, cutOut: shadowRight, lit },
                     depth: { opaque: depthLeft, cutOut: depthRight, floor: depthFloor },
@@ -494,18 +515,26 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
 export const expectOpenPBRAlphaTest = ({ cases, gpuErrors }: OpenPBRAlphaTestResults) => {
     expect.soft(gpuErrors).toEqual([]);
     // Soft expectations report every case that fails, not just the first.
-    for (const { name, alphaTested, translucent, color, shadow, depth, geometryBufferDepth } of cases) {
+    for (const { name, alphaTested, cutsOutWholePlane, color, shadow, depth, geometryBufferDepth } of cases) {
         // The camera is 10 units above the plane and 12 units above the floor.
         const planeDepth = 10;
         const floorDepth = 12;
 
-        if (translucent) {
-            // About half as green as the floor seen through the cut-out half: neither the red plane alone nor the floor alone.
-            expect.soft(color.opaque, `${name}: color pass, translucent opaque half of the plane, not the floor alone`).toBeLessThan(0.75 * color.cutOut);
-            expect.soft(color.opaque, `${name}: color pass, translucent opaque half of the plane, not the plane alone`).toBeGreaterThan(0.25 * color.cutOut);
-        } else {
-            expect.soft(color.opaque, `${name}: color pass, opaque half of the plane`).toBeLessThan(40);
+        if (cutsOutWholePlane) {
+            // Every pass sees the floor at both halves of the plane.
+            expect.soft(shadow.lit, `${name}: lit floor`).toBeGreaterThan(40);
+            expect.soft(depth.floor, `${name}: depth renderer, floor`).toBeCloseTo(floorDepth, 1);
+            expect.soft(geometryBufferDepth.floor, `${name}: geometry buffer, floor`).toBeCloseTo(floorDepth, 1);
+            for (const half of ["opaque", "cutOut"] as const) {
+                expect.soft(color[half], `${name}: color pass, ${half} half of the plane, cut out`).toBeGreaterThan(40);
+                expect.soft(shadow[half] / shadow.lit, `${name}: floor under the ${half} half, unshadowed`).toBeGreaterThan(0.9);
+                expect.soft(depth[half], `${name}: depth renderer, ${half} half, cut out`).toBeCloseTo(floorDepth, 1);
+                expect.soft(geometryBufferDepth[half], `${name}: geometry buffer, ${half} half, cut out`).toBeCloseTo(floorDepth, 1);
+            }
+            continue;
         }
+
+        expect.soft(color.opaque, `${name}: color pass, opaque half of the plane`).toBeLessThan(40);
         expect.soft(shadow.lit, `${name}: lit floor`).toBeGreaterThan(40);
         expect.soft(shadow.opaque / shadow.lit, `${name}: floor in the shadow of the opaque half`).toBeLessThan(0.5);
         expect.soft(depth.floor, `${name}: depth renderer, floor`).toBeCloseTo(floorDepth, 1);

@@ -426,7 +426,13 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
     #include<logDepthFragment>
     #include<fogFragment>(color, finalColor)
-    #include<pbrBlockImageProcessing>
+    // The mesh visibility fades only a surface that blends: one that doesn't is opaque.
+    #ifdef ALPHABLEND
+        let blendedVisibility: f32 = mesh.visibility;
+    #else
+        let blendedVisibility: f32 = 1.0;
+    #endif
+    #include<pbrBlockImageProcessing>(mesh\.visibility,blendedVisibility)
 
     #define CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR
 

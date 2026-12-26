@@ -1455,6 +1455,12 @@ export class ShadowGenerator implements IShadowGenerator {
             }
         }
 
+        // A caster that the stock shadow map would draw whole, though the material's alpha test discards all of it. A custom
+        // shadow shader, or the material's own shadow depth wrapper, may draw it otherwise.
+        if (!this.customShaderOptions && !material.shadowDepthWrapper && material._alphaTestDiscardsMesh(effectiveMesh)) {
+            return;
+        }
+
         // While a snapshot records again, a draw whose mesh, material and per-draw values did not change is encoded from the commands
         // it was recorded with. Compare the culling override, the alpha-test texture selection, and the normal-bias shader variant.
         const domainState = (this.forceBackFacesOnly ? 1 : 0) + (this.useOpacityTextureForTransparentShadow ? 2 : 0) + (this.useLightFacingNormalBias ? 4 : 0);

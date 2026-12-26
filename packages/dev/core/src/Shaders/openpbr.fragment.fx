@@ -453,7 +453,13 @@ void main(void) {
 
     #include<logDepthFragment>
     #include<fogFragment>(color, finalColor)
-    #include<pbrBlockImageProcessing>
+    // The mesh visibility fades only a surface that blends: one that doesn't is opaque.
+    #ifdef ALPHABLEND
+        float blendedVisibility = visibility;
+    #else
+        float blendedVisibility = 1.0;
+    #endif
+    #include<pbrBlockImageProcessing>(visibility,blendedVisibility)
 
     #define CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR
 

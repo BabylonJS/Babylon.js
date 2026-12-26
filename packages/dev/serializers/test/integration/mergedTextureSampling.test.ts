@@ -41,7 +41,7 @@ test.describe("Merged texture sampling", () => {
         await page.close();
     });
 
-    const exportAsync = async (variant: "uvSet" | "transform") =>
+    const exportAsync = async (variant: "uvSet" | "uvSetMask" | "transform") =>
         await page.evaluate(async (variant) => {
             const scene = window.scene!;
             const RGBA = BABYLON.Constants.TEXTUREFORMAT_RGBA;
@@ -60,11 +60,13 @@ test.describe("Merged texture sampling", () => {
                     data.set([...columns[x], 255], (y * 4 + x) * 4);
                 }
             }
-            const baseColorTexture = new BABYLON.RawTexture(data, 4, 4, RGBA, scene, false, false, NEAREST);
+            // For a masked material, a filtered base color over a sharp opacity, which the merge leaves out.
+            const baseColorSampling = variant === "uvSetMask" ? BABYLON.Texture.BILINEAR_SAMPLINGMODE : NEAREST;
+            const baseColorTexture = new BABYLON.RawTexture(data, 4, 4, RGBA, scene, false, false, baseColorSampling);
             baseColorTexture.name = "baseColor";
             const opacityTexture = new BABYLON.RawTexture(new Uint8Array(16).fill(255), 2, 2, RGBA, scene, false, false, NEAREST);
             opacityTexture.name = "opacity";
-            if (variant === "uvSet") {
+            if (variant === "uvSet" || variant === "uvSetMask") {
                 opacityTexture.coordinatesIndex = 1;
             } else {
                 baseColorTexture.wrapU = BABYLON.Texture.WRAP_ADDRESSMODE;
@@ -83,6 +85,9 @@ test.describe("Merged texture sampling", () => {
             mat.geometryOpacityTexture = opacityTexture;
             mat.transmissionWeight = 0;
             mat.subsurfaceWeight = 0;
+            if (variant === "uvSetMask") {
+                mat.transparencyMode = BABYLON.Material.MATERIAL_ALPHATEST;
+            }
             box.material = mat;
 
             const warnings: string[] = [];
@@ -94,7 +99,9 @@ test.describe("Merged texture sampling", () => {
                 const gltf = await BABYLON.GLTF2Export.GLTFAsync(scene, "merged");
                 const json = JSON.parse(gltf.files["merged.gltf"] as string);
                 const baseColorInfo = json.materials[0].pbrMetallicRoughness.baseColorTexture;
-                const uri = json.images[json.textures[baseColorInfo.index].source].uri as string;
+                const texture = json.textures[baseColorInfo.index];
+                const sampler = json.samplers?.[texture.sampler] ?? {};
+                const uri = json.images[texture.source].uri as string;
                 const bitmap = await createImageBitmap(gltf.files[uri] as Blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
                 const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
                 const context = canvas.getContext("2d")!;
@@ -109,6 +116,9 @@ test.describe("Merged texture sampling", () => {
                     hasTextureTransform: !!baseColorInfo.extensions?.KHR_texture_transform,
                     texels,
                     uvWarning: warnings.some((w) => w.includes("different UV coordinates")),
+                    alphaMode: json.materials[0].alphaMode as string | undefined,
+                    magFilter: sampler.magFilter as number | undefined,
+                    minFilter: sampler.minFilter as number | undefined,
                 };
             } finally {
                 BABYLON.Logger.OnNewCacheEntry = previousOnNewCacheEntry;
@@ -134,6 +144,18 @@ test.describe("Merged texture sampling", () => {
             expect(expected.some((color) => sameColor(texel, color))).toBe(true);
         }
         expect(new Set(result.texels.map((t) => t.join(","))).size).toBe(4);
+    });
+
+    test("a masked material keeps the base color's sampling when the merge leaves out an opacity texture on another UV set", async () => {
+        const result = await exportAsync("uvSetMask");
+
+        expect(result.alphaMode).toBe("MASK");
+        expect(result.texCoord).toBe(0);
+        expect(result.uvWarning).toBe(true);
+        // The merged texture holds the base color alone, so it is filtered as the base color is (LINEAR), not as the
+        // opacity texture it left out (NEAREST).
+        expect(result.magFilter).toBe(9729);
+        expect(result.minFilter).toBe(9729);
     });
 
     test("differing base color and opacity transforms are baked into the merged texture", async () => {
