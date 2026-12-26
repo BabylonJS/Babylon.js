@@ -251,9 +251,16 @@ export class ColorCurves {
         this._dirty = true;
     }
 
+    @serialize()
     private _shadowsHue = 30;
+
+    @serialize()
     private _shadowsDensity = 0;
+
+    @serialize()
     private _shadowsSaturation = 0;
+
+    @serialize()
     private _shadowsExposure = 0;
 
     /**
