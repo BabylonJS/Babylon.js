@@ -756,6 +756,9 @@ export class SpriteManager implements ISpriteManager {
         serializationObject.disableDepthWrite = this.disableDepthWrite;
         serializationObject.pixelPerfect = this.pixelPerfect;
         serializationObject.useLogarithmicDepth = this.useLogarithmicDepth;
+        serializationObject.renderingGroupId = this.renderingGroupId;
+        serializationObject.layerMask = this.layerMask;
+        serializationObject.isPickable = this.isPickable;
 
         if (this.texture) {
             if (serializeTexture) {
@@ -810,6 +813,15 @@ export class SpriteManager implements ISpriteManager {
         }
         if (parsedManager.useLogarithmicDepth !== undefined) {
             manager.useLogarithmicDepth = parsedManager.useLogarithmicDepth;
+        }
+        if (parsedManager.renderingGroupId !== undefined) {
+            manager.renderingGroupId = parsedManager.renderingGroupId;
+        }
+        if (parsedManager.layerMask !== undefined) {
+            manager.layerMask = parsedManager.layerMask;
+        }
+        if (parsedManager.isPickable !== undefined) {
+            manager.isPickable = parsedManager.isPickable;
         }
 
         if (parsedManager.metadata !== undefined) {
