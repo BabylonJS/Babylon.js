@@ -3,8 +3,8 @@
 import { serializeAsColor3, serializeAsVector3 } from "../Misc/decorators";
 import { type Nullable } from "../types";
 import { type Scene } from "../scene.pure";
-import { Matrix, Vector3 } from "../Maths/math.vector.pure";
-import { Color3 } from "../Maths/math.color.pure";
+import { Matrix, TmpVectors, Vector3 } from "../Maths/math.vector.pure";
+import { Color3, TmpColors } from "../Maths/math.color.pure";
 import { type Effect } from "../Materials/effect.pure";
 import { Light } from "./light";
 import { type IShadowGenerator } from "./Shadows/shadowGenerator";
@@ -88,9 +88,9 @@ export class HemisphericLight extends Light {
      * @returns The hemispheric light
      */
     public transferToEffect(_effect: Effect, lightIndex: string): HemisphericLight {
-        const normalizeDirection = Vector3.Normalize(this.direction);
+        const normalizeDirection = this.direction.normalizeToRef(TmpVectors.Vector3[0]);
         this._uniformBuffer.updateFloat4("vLightData", normalizeDirection.x, normalizeDirection.y, normalizeDirection.z, 0.0, lightIndex);
-        this._uniformBuffer.updateColor3("vLightGround", this.groundColor.scale(this.intensity), lightIndex);
+        this._uniformBuffer.updateColor3("vLightGround", this.groundColor.scaleToRef(this.intensity, TmpColors.Color3[0]), lightIndex);
         return this;
     }
 

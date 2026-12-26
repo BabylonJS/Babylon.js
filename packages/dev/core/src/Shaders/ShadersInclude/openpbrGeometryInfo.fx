@@ -32,7 +32,13 @@ geometryInfoOutParams geometryInfo(
         // BRDF Lookup
         outParams.environmentBrdf = getBRDFLookup(outParams.NdotV, roughness);
     #else
-        outParams.environmentBrdf = vec3(0.0);
+        // Without the lookup table (environmentBRDFTexture set to null, or removed by the ENVIRONMENTBRDF fallback), the analytic
+        // Fresnel that PBRMaterial uses then (getReflectanceFromAnalyticalBRDFLookup_Jones), in the table's layout: x weighs
+        // F90 - F0 and y, the directional albedo, is 1, so that nothing compensates for multiple scattering. z weighs the F82 dip
+        // of the metal, N.V (1 - N.V)^6, as the table's z does before its BRDF_Z_SCALE, with the same roughness weight as x.
+        float schlickWeight = mix(FRESNEL_MAXIMUM_ON_ROUGH, 1.0, sqrt(saturate(1.0 - roughness)));
+        float oneMinusNdotV = saturate(1.0 - outParams.NdotV);
+        outParams.environmentBrdf = vec3(schlickWeight * pow5(oneMinusNdotV), 1.0, schlickWeight * outParams.NdotV * pow5(oneMinusNdotV) * oneMinusNdotV);
     #endif
 
     outParams.horizonOcclusion = 1.0;

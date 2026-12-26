@@ -179,6 +179,7 @@ class _WebAudioStreamingSoundInstance extends _StreamingSoundInstance implements
         this._rejectIsReadyPromise = reject;
     });
     private _mediaElement: HTMLMediaElement;
+    private _playPromise: Nullable<Promise<void>> = null;
     private _sourceNode: Nullable<MediaElementAudioSourceNode>;
     private _volumeNode: GainNode;
 
@@ -314,8 +315,13 @@ class _WebAudioStreamingSoundInstance extends _StreamingSoundInstance implements
             return;
         }
 
+        const wasStarted = this._state === SoundState.Started;
+
         this._setState(SoundState.Paused);
-        this._enginePauseTime += this.engine.currentTime - this._enginePlayTime;
+
+        if (wasStarted) {
+            this._enginePauseTime += this.engine.currentTime - this._enginePlayTime;
+        }
 
         this._mediaElement.pause();
     }
@@ -464,7 +470,8 @@ class _WebAudioStreamingSoundInstance extends _StreamingSoundInstance implements
         }
 
         if (this.engine.state === "running") {
-            const result = this._mediaElement.play();
+            const playPromise = this._mediaElement.play();
+            this._playPromise = playPromise;
 
             this._enginePlayTime = this.engine.currentTime;
             this._setState(SoundState.Started);
@@ -473,7 +480,12 @@ class _WebAudioStreamingSoundInstance extends _StreamingSoundInstance implements
             // This occurs when the audio context is paused by the system and resumed automatically by the audio engine
             // without a user interaction (e.g. when the Vision Pro exits and reenters immersive mode).
             // eslint-disable-next-line github/no-then
-            result.catch(() => {
+            playPromise.catch(() => {
+                // Pausing or seeking also rejects a pending `play` promise. That is not a failure to start.
+                if (this._playPromise !== playPromise || this._state !== SoundState.Started) {
+                    return;
+                }
+
                 this._setState(SoundState.FailedToStart);
 
                 if (this._options.loop) {
@@ -492,7 +504,9 @@ class _WebAudioStreamingSoundInstance extends _StreamingSoundInstance implements
         this._isReadyPromise
             // eslint-disable-next-line github/no-then
             .then(() => {
-                this._play();
+                if (this._state === SoundState.Starting) {
+                    this._play();
+                }
             })
             // eslint-disable-next-line github/no-then
             .catch(() => {

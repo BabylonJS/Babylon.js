@@ -25,6 +25,7 @@ var textureSampler: texture_2d<f32>;
 
 	uniform near: f32;
 	uniform radius: f32;
+	uniform epsilon: f32;
 
 	var depthSamplerSampler: sampler;
 	var depthSampler: texture_2d<f32>;
@@ -121,7 +122,7 @@ var textureSampler: texture_2d<f32>;
 			// Epsilon due to accuracy issues, otherwise we will get a ton of
 			// incorrect occlusions with low sample counts.
 		    var rangeCheck: f32 = 1.0 - smoothstep(correctedRadius*0.5, correctedRadius, difference);
-		    occlusion += step(EPSILON, difference) * rangeCheck;
+		    occlusion += step(uniforms.epsilon, difference) * rangeCheck;
 		}
 		occlusion = occlusion*(1.0 - smoothstep(uniforms.maxZ * 0.75, uniforms.maxZ, depth));
 		var ao: f32 = 1.0 - uniforms.totalStrength * occlusion * uniforms.samplesFactor;

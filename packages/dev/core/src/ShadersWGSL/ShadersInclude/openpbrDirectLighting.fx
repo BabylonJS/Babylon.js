@@ -51,7 +51,7 @@
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
         // The LTC specular helpers, and the preLightingInfo terms they read, only exist with SPECULARTERM.
         #ifdef SPECULARTERM
-            slab_glossy = computeOpenPBRAreaSpecularLighting(
+            slab_glossy = computeAreaSpecularLighting(
                 preInfo{X},
                 shadowedLightSpecular,
                 baseDielectricReflectance.coloredF0,
@@ -284,7 +284,7 @@
                     baseConductorReflectance.coloredF90
                 );
             #else
-                slab_metal = computeOpenPBRAreaSpecularLighting(
+                slab_metal = computeAreaSpecularLighting(
                     preInfo{X},
                     shadowedLightSpecular,
                     baseConductorReflectance.coloredF0,
@@ -338,7 +338,7 @@
     // Coat Lobe
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
         #ifdef SPECULARTERM
-            slab_coat = computeOpenPBRAreaSpecularLighting(
+            slab_coat = computeAreaSpecularLighting(
                 preInfoCoat{X},
                 shadowedLightSpecular,
                 vec3f(coatReflectance.F0),
@@ -424,7 +424,7 @@
         let fuzz_color = vec3f(0.0);
     #endif
 
-    #ifdef PREPASS_IRRADIANCE
+    #if defined(PREPASS_IRRADIANCE) || DEBUGMODE == 50
         total_direct_diffuse += slab_diffuse;
     #endif
     let material_dielectric_base: vec3f = mix(slab_diffuse * base_color.rgb, slab_translucent, surface_translucency_weight);
@@ -434,6 +434,10 @@
         let material_dielectric_gloss: vec3f = material_dielectric_base * (1.0f - specularFresnel) + slab_glossy * specularColoredFresnel;
     #endif
     let material_base_substrate: vec3f = mix(material_dielectric_gloss, slab_metal, base_metalness);
+    #if DEBUGMODE == 51
+        // The base's specular lobes alone: its substrate without the diffuse and translucent light.
+        total_direct_specular += material_base_substrate - material_dielectric_base * (1.0 - specularFresnel) * (1.0 - base_metalness);
+    #endif
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
         let material_coated_base: vec3f = material_base_substrate * coatAbsorption * (1.0f - coatFresnel) + slab_coat;
     #else

@@ -53,10 +53,7 @@
     // diffuse irradiance while a refracted vector can be used for diffuse transmission.
     var baseDiffuseEnvironmentLight: vec3f = sampleIrradiance(
         normalW
-        #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-            , vEnvironmentIrradiance //SH
-        #endif
-        #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+        #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
             , uniforms.reflectionMatrix
         #endif
         #ifdef USEIRRADIANCEMAP
@@ -199,10 +196,7 @@
         #if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL)
             var fuzzDiffuseEnvironmentLight: vec3f = sampleIrradiance(
                 fuzzNormalW
-                #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-                    , vEnvironmentIrradiance //SH
-                #endif
-                #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+                #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
                     , uniforms.reflectionMatrix
                 #endif
                 #ifdef USEIRRADIANCEMAP
@@ -262,7 +256,7 @@
         // guard inside evalIridescence suppresses spurious colour when film IOR matches
         // the substrate IOR (e.g. specular_ior == thin_film_ior at weight=1).
         // Normal-incidence F0 for energy-correct split-sum magnitude.
-        var thinFilmDielectricF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, vec3f(baseDielectricReflectance.F0));
+        var thinFilmDielectricF0: vec3f = thinFilmRawDielectricF0;
         thinFilmDielectricF0 = mix(thinFilmDielectricF0, vec3(dot(thinFilmDielectricF0, vec3f(0.3333f))), thin_film_desaturation_scale);
         // Angle-dependent evaluation for NdotV-varying colour.
         var thinFilmDielectricDir: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, thin_film_cos_theta, thin_film_thickness, vec3f(baseDielectricReflectance.F0));
@@ -289,7 +283,7 @@
     #ifdef THIN_FILM
         // Conductor thin film — keep using coloredF0 (no scalar IOR available for metals).
         // Normal-incidence F0 for energy-correct split-sum magnitude.
-        var thinFilmConductorF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, baseConductorReflectance.coloredF0);
+        var thinFilmConductorF0: vec3f = thinFilmRawConductorF0;
         thinFilmConductorF0 = mix(thinFilmConductorF0, vec3(dot(thinFilmConductorF0, vec3f(0.3333f))), thin_film_desaturation_scale);
         // Angle-dependent evaluation for NdotV-varying colour.
         var thinFilmConductorDir: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, thin_film_cos_theta, thin_film_thickness, baseConductorReflectance.coloredF0);
@@ -298,13 +292,19 @@
         let tf_f0c_avg: f32  = dot(thinFilmConductorF0,  vec3f(0.3333f));
         let tf_dirc_avg: f32 = dot(thinFilmConductorDir, vec3f(0.3333f));
         var thinFilmConductorRaw: vec3f = thinFilmConductorDir * (tf_f0c_avg / max(tf_dirc_avg, 1e-5));
-        #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR) && defined(ENVIRONMENTBRDF)
+        #if (CONDUCTOR_SPECULAR_MODEL == CONDUCTOR_SPECULAR_MODEL_OPENPBR)
             // computeConductorIblFresnel uses getF82DirectionalAlbedo which includes -b*brdf.z (the
             // F82 dip term). The plain Schlick split-sum has no such term, so when specular_color !=
             // white (b > 0), the thin film integral is higher than the conductor baseline — causing the
-            // "stronger F90" seen in IBL. Apply the same b-correction to stay energy-consistent.
+            // "stronger F90" seen in IBL. Apply the same b-correction to stay energy-consistent, with or
+            // without the lookup table.
             let tf_b: vec3f = getF82B(baseConductorReflectance.coloredF0, baseConductorReflectance.coloredF90);
-            let tf_brdf_z: f32 = baseGeoInfo.environmentBrdf.z / BRDF_Z_SCALE;
+            #ifdef ENVIRONMENTBRDF
+                let tf_brdf_z: f32 = baseGeoInfo.environmentBrdf.z / BRDF_Z_SCALE;
+            #else
+                // geometryInfo's analytic z isn't scaled.
+                let tf_brdf_z: f32 = baseGeoInfo.environmentBrdf.z;
+            #endif
             let tf_E_conductor: vec3f = (vec3f(1.0) - thinFilmConductorRaw) * vec3f(tf_brdf_x) + thinFilmConductorRaw * vec3f(tf_E_ss) - tf_b * vec3f(tf_brdf_z);
             let tf_F_avg_conductor: vec3f = thinFilmConductorRaw + (vec3f(1.0) - thinFilmConductorRaw) / 21.0 - tf_b / 126.0;
         #else
@@ -439,10 +439,7 @@
             #else
                 var scatteredEnvironmentLight: vec3f = sampleIrradiance(
                 scatterVector
-                #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
-                    , vEnvironmentIrradiance //SH
-                #endif
-                #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+                #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
                     , uniforms.reflectionMatrix
                 #endif
                 #ifdef USEIRRADIANCEMAP

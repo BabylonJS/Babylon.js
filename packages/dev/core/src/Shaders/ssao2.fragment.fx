@@ -25,6 +25,7 @@ varying vec2 vUV;
 
 	uniform float near;
 	uniform float radius;
+	uniform float epsilon;
 
 	uniform sampler2D depthSampler;
 	uniform sampler2D randomSampler;
@@ -117,7 +118,7 @@ varying vec2 vUV;
 			// Epsilon due to accuracy issues, otherwise we will get a ton of
 			// incorrect occlusions with low sample counts.
 		    float rangeCheck = 1.0 - smoothstep(correctedRadius*0.5, correctedRadius, difference);
-		    occlusion += step(EPSILON, difference) * rangeCheck;
+		    occlusion += step(epsilon, difference) * rangeCheck;
 		}
 		occlusion = occlusion*(1.0 - smoothstep(maxZ * 0.75, maxZ, depth));
 		float ao = 1.0 - totalStrength * occlusion * samplesFactor;

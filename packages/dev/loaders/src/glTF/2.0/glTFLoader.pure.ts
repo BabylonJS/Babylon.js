@@ -225,6 +225,7 @@ export class GLTFLoader implements IGLTFLoader {
     private _babylonScene: Scene;
     private _rootBabylonMesh: Nullable<TransformNode> = null;
     private _defaultBabylonMaterialData: { [drawMode: number]: Material } = {};
+    private _sceneLightsBeforeLoad = new Set<Light>();
     private readonly _postSceneLoadActions = new Array<() => void>();
     private readonly _materialAdapterCache = new WeakMap<Material, IMaterialLoadingAdapter>();
     private readonly _materialAdapters = new Set<IMaterialLoadingAdapter>();
@@ -398,6 +399,7 @@ export class GLTFLoader implements IGLTFLoader {
         (this._babylonScene as Nullable<Scene>) = null; // TODO
         this._rootBabylonMesh = null;
         this._defaultBabylonMaterialData = {};
+        this._sceneLightsBeforeLoad.clear();
         this._postSceneLoadActions.length = 0;
 
         this._parent.dispose();
@@ -474,6 +476,7 @@ export class GLTFLoader implements IGLTFLoader {
                 this._uniqueRootUrl = !rootUrl.startsWith("file:") && fileName ? rootUrl : `${rootUrl}${RandomGUID()}/`;
                 this._fileName = fileName;
                 this._allMaterialsDirtyRequired = false;
+                this._sceneLightsBeforeLoad = new Set(this._babylonScene.lights);
 
                 await this._loadExtensionsAsync();
 
@@ -591,14 +594,7 @@ export class GLTFLoader implements IGLTFLoader {
                         this._rootBabylonMesh.setEnabled(true);
                     }
 
-                    // Making sure we enable enough lights to have all lights together
-                    for (const material of this._babylonScene.materials) {
-                        const mat = material as any;
-
-                        if (mat.maxSimultaneousLights !== undefined) {
-                            mat.maxSimultaneousLights = Math.max(mat.maxSimultaneousLights, this._babylonScene.lights.length);
-                        }
-                    }
+                    this._raiseMaxSimultaneousLights();
 
                     // Finalize all material adapters. finalizeAsync() may return a Promise for async
                     // work (e.g. GPU texture processing); any returned Promise is pushed into
@@ -3010,6 +3006,53 @@ export class GLTFLoader implements IGLTFLoader {
         }
 
         throw new Error(`${context}: Invalid mesh primitive mode (${mode})`);
+    }
+
+    /**
+     * Makes sure the materials created by this load have a light slot for every light that can reach them:
+     * the scene's lights plus, for an asset container load, the lights the container will hold, which are
+     * added to the scene later. The scene's other materials are only raised, to the scene's light count, when
+     * the scene has lights it did not have before the load, as those lights reach every material. Changing maxSimultaneousLights
+     * dirties a material and recompiles its effect, so the value is never lowered and only assigned when it changes.
+     */
+    private _raiseMaxSimultaneousLights(): void {
+        const raise = (material: Material, lightCount: number) => {
+            const mat = material as Material & { maxSimultaneousLights?: number };
+            if (mat.maxSimultaneousLights !== undefined && mat.maxSimultaneousLights < lightCount) {
+                mat.maxSimultaneousLights = lightCount;
+            }
+        };
+
+        const sceneLights = this._babylonScene.lights;
+        let loadedLightCount = sceneLights.length;
+        if (this._assetContainer) {
+            // The container is filled with this list after the load.
+            for (const light of this._babylonLights) {
+                if (sceneLights.indexOf(light) === -1 && !light.isDisposed()) {
+                    loadedLightCount++;
+                }
+            }
+        }
+
+        if (this._gltf.materials) {
+            for (const material of this._gltf.materials) {
+                if (material._data) {
+                    for (const babylonDrawMode in material._data) {
+                        raise(material._data[babylonDrawMode].babylonMaterial, loadedLightCount);
+                    }
+                }
+            }
+        }
+        for (const babylonDrawMode in this._defaultBabylonMaterialData) {
+            raise(this._defaultBabylonMaterialData[babylonDrawMode], loadedLightCount);
+        }
+
+        // The container's lights are not in the scene yet, so the scene's materials only count the scene's lights.
+        if (sceneLights.some((light) => !this._sceneLightsBeforeLoad.has(light))) {
+            for (const material of this._babylonScene.materials) {
+                raise(material, sceneLights.length);
+            }
+        }
     }
 
     private _compileMaterialsAsync(): Promise<void> {

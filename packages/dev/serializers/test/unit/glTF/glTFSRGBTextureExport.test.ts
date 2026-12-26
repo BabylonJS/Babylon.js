@@ -397,7 +397,7 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
     function mockFloatRender(texture: Texture, renderable: boolean, engine: { isWebGPU?: boolean; version?: number; _gl?: object } = WebGL2): void {
         vi.spyOn(texture.getInternalTexture()!, "getEngine").mockReturnValue({
             ...engine,
-            getCaps: () => ({ textureFloatRender: renderable, textureHalfFloatRender: renderable }),
+            getCaps: () => ({ textureFloatRender: renderable, textureHalfFloatRender: renderable, rg11b10ufColorRenderable: renderable }),
         } as unknown as ReturnType<InternalTexture["getEngine"]>);
     }
 
@@ -445,6 +445,15 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         ],
         ["compressed texture that stores sRGB", "compressed", (texture) => (texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT)],
         ["linear 3D texture", "3D", (texture) => (texture.getInternalTexture()!.is3D = true)],
+        // WebGL reads any type other than bytes back as floats, which it cannot for the packed 16-bit types.
+        [
+            "linear packed RGB565 texture on WebGL",
+            "its texels cannot be read back on this engine",
+            (texture) => {
+                makeFloat(texture, Constants.TEXTUREFORMAT_RGB, true);
+                texture.getInternalTexture()!.type = Constants.TEXTURETYPE_UNSIGNED_SHORT_5_6_5;
+            },
+        ],
     ];
 
     // A readable linear texture with nonzero RGB and alpha that the given cause makes unreadable
@@ -760,6 +769,20 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(readPixels).toHaveBeenCalledTimes(1);
     });
 
+    it("reads back directly a packed R11F_G11F_B10F float texture on WebGL 2, when it can render to it", async () => {
+        const texture = createFloatTexture("rg11b10", Constants.TEXTUREFORMAT_RGB, true);
+        texture.getInternalTexture()!.type = Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
+        // WebGL reads it back as RGBA floats.
+        const readPixels = vi.spyOn(texture, "readPixels").mockImplementation(async () => new Float32Array(16).fill(0.5));
+
+        expect(GetUnreadableTexelsReason(texture)).toBeNull();
+        expect(Array.from((await ReadTexelsAsSRGBAsync(texture)).texels)).toEqual([188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128]);
+        expect(readPixels).toHaveBeenCalledTimes(1);
+        // Without rg11b10ufColorRenderable, WebGL cannot render to it, so it is not read back directly.
+        mockFloatRender(texture, false);
+        expect(GetUnreadableTexelsReason(texture)).toBe("its float texels cannot be read back on this engine");
+    });
+
     it("reads back a raw texture whose compressed texels WebGL replaced with uncompressed ones", () => {
         const texture = createTexture("decompressed", linearTexels, true);
         uploadOnWebGL(texture, (webGLEngine, internal) => {
@@ -876,6 +899,24 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         // Other engines read BGRA textures back as RGBA.
         engine.mockReturnValue({ isWebGPU: false } as ReturnType<InternalTexture["getEngine"]>);
         expect(Array.from((await ReadTexelsAsSRGBAsync(texture)).texels)).toEqual(Array.from(EncodeLinearRGBAsSRGB(new Uint8Array(swapped))));
+    });
+
+    it("reads a BGRA texture that WebGPU reads back in storage order in RGBA order for a bake, as stored", async () => {
+        // A weight map read from red, whose bake copies its red into every channel.
+        const texture = createTexture("bgra", linearTexels, false);
+        const internal = texture.getInternalTexture()!;
+        internal.format = Constants.TEXTUREFORMAT_BGRA;
+        vi.spyOn(internal, "getEngine").mockReturnValue({ isWebGPU: true } as ReturnType<InternalTexture["getEngine"]>);
+        // Each texel read back as blue, green, red, alpha
+        const swapped = linearTexels.map((_, i) => linearTexels[i % 4 === 3 || i % 4 === 1 ? i : i ^ 2]);
+        vi.spyOn(texture, "readPixels").mockImplementation(async () => new Uint8Array(swapped));
+        const exporter = new GLTFExporter(scene);
+        try {
+            const { texels } = await exporter._materialExporter._readTexelsAsync(texture, internal, false, scene);
+            expect(Array.from(texels)).toEqual(linearTexels);
+        } finally {
+            exporter.dispose();
+        }
     });
 
     it("decides the encoding once the texture has loaded, and finds the export it recorded", async () => {

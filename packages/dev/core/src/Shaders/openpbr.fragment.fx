@@ -65,6 +65,9 @@ precision highp float;
 
 #include<openpbrDielectricReflectance>
 #include<openpbrConductorReflectance>
+#if defined(PREPASS_REFLECTIVITY) || DEBUGMODE == 61 || DEBUGMODE == 82
+    #include<openpbrBaseReflectivity>
+#endif
 
 #include<openpbrAmbientOcclusionFunctions>
 #include<openpbrGeometryInfo>
@@ -80,8 +83,11 @@ vec3 layer(vec3 slab_bottom, vec3 slab_top, float lerp_factor, vec3 bottom_multi
 // _____________________________ MAIN FUNCTION ____________________________
 void main(void) {
 
-    #ifdef PREPASS_IRRADIANCE
+    #if defined(PREPASS_IRRADIANCE) || DEBUGMODE == 50
         vec3 total_direct_diffuse = vec3(0.0);
+    #endif
+    #if DEBUGMODE == 51
+        vec3 total_direct_specular = vec3(0.0);
     #endif
 
     #define CUSTOM_FRAGMENT_MAIN_BEGIN
@@ -195,6 +201,13 @@ void main(void) {
     // Base Metallic
     ReflectanceParams baseConductorReflectance;
     baseConductorReflectance = conductorReflectance(base_color, specular_color);
+
+#if defined(THIN_FILM) && (defined(REFLECTION) || (defined(PREPASS) && defined(PREPASS_REFLECTIVITY) && !defined(UNLIT)) || DEBUGMODE == 61 || DEBUGMODE == 82)
+    // The thin film's F0 at normal incidence over the base dielectric and conductor, which the environment lighting and the prepass
+    // reflectivity (and debug modes 61 and 82) use, each desaturating and blending it in its own way.
+    vec3 thinFilmRawDielectricF0 = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, vec3(baseDielectricReflectance.F0));
+    vec3 thinFilmRawConductorF0 = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, baseConductorReflectance.coloredF0);
+#endif
 
     // Absorption for entire volume thickness
     vec3 volume_absorption = vec3(1.0);
@@ -464,7 +477,7 @@ void main(void) {
 	}
 #endif
 
-    #include<pbrDebug>
+    #include<openpbrDebug>
 
     #define CUSTOM_FRAGMENT_MAIN_END
 

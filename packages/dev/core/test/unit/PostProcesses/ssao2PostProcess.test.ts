@@ -145,6 +145,47 @@ describe("ThinSSAO2PostProcess", () => {
         camera.dispose();
     });
 
+    it("should bind epsilon as a uniform instead of compiling a new effect for each value", async () => {
+        // A scene-scaled epsilon (one value per scene size) must not compile a program per value
+        const postProcess = new ThinSSAO2PostProcess("ssao", scene);
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        postProcess.camera = camera;
+        postProcess.textureWidth = 4;
+        postProcess.textureHeight = 4;
+        postProcess.updateEffectForCameraMode();
+        const effect = postProcess.drawWrapper.effect!;
+        await effect.whenCompiledAsync();
+        const createEffect = vi.spyOn(engine, "createEffect");
+        const updateEffect = vi.spyOn(postProcess, "updateEffect");
+        const setFloat = vi.spyOn(effect, "setFloat");
+        const boundEpsilon = () => setFloat.mock.calls.filter(([name]) => name === "epsilon").map(([, value]) => value);
+
+        expect(postProcess.epsilon).toBe(0.02);
+
+        // set, change, set back: values that would have compiled distinct defines, including one below the old 4-decimal rounding
+        for (const epsilon of [0.0005, 0.0123, 0.00001, 0.02]) {
+            setFloat.mockClear();
+            postProcess.epsilon = epsilon;
+            postProcess.updateEffectForCameraMode();
+            postProcess.bind(true);
+            expect(postProcess.drawWrapper.effect).toBe(effect);
+            expect(boundEpsilon()).toEqual([epsilon]);
+        }
+        expect(updateEffect).not.toHaveBeenCalled();
+        expect(createEffect).not.toHaveBeenCalled();
+        expect(ThinSSAO2PostProcess.Uniforms).toContain("epsilon");
+        expect(effect.defines).not.toContain("EPSILON");
+
+        // positive control: a compile-time setting still builds a new effect
+        postProcess.samples = 16;
+        expect(updateEffect).toHaveBeenCalledTimes(1);
+        expect(createEffect).toHaveBeenCalled();
+        expect(postProcess.drawWrapper.effect).not.toBe(effect);
+
+        postProcess.dispose();
+        camera.dispose();
+    });
+
     describe("view position reconstruction", () => {
         // the view position reconstruction of the shader with the uniforms bound for the camera: the view position of the pixel at ndc, at the
         // view depth (signed, as the depth texture stores it)
@@ -325,6 +366,35 @@ describe("ThinSSAO2PostProcess", () => {
         pipeline.dispose();
     });
 
+    it("should keep the SSAO effect of the pipeline when epsilon changes between draws", () => {
+        engine._features.supportSSAO2 = true;
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = camera;
+        const pipeline = new SSAO2RenderingPipeline("ssao", scene, 1, [camera]);
+        const thinPostProcess = getSSAO2PostProcess(pipeline);
+        const ssaoPostProcess = getSSAOPostProcess(pipeline);
+        const { effect, updateEffect, definesAtUpdate } = mockReadySSAOEffect(scene, thinPostProcess);
+
+        ssaoPostProcess.activate(camera);
+        expect(ssaoPostProcess.apply()).toBe(effect);
+        expect(updateEffect).toHaveBeenCalledTimes(1);
+        expect(definesAtUpdate).toHaveLength(1);
+
+        for (const epsilon of [0.0005, 0.0123, 0.02]) {
+            effect.setFloat.mockClear();
+            pipeline.epsilon = epsilon;
+            expect(pipeline.epsilon).toBe(epsilon);
+            ssaoPostProcess.activate(camera);
+            expect(ssaoPostProcess.apply()).toBe(effect);
+            expect(updateEffect).toHaveBeenCalledTimes(1);
+            expect(effect.setFloat).toHaveBeenCalledWith("epsilon", epsilon);
+        }
+        expect(definesAtUpdate).toHaveLength(1);
+        expect(definesAtUpdate[0]).not.toContain("EPSILON");
+
+        pipeline.dispose();
+    });
+
     it("should select the orthographic SSAO variant before checking that the SSAO effect is ready", () => {
         // updateEffect() replaces the effect, so the variant must be selected before apply() checks readiness: otherwise the
         // pass would draw once with the previous (perspective) effect.
@@ -391,7 +461,7 @@ describe("ThinSSAO2PostProcess", () => {
     });
 
     it("should rebuild the SSAO effect for the drawing camera after another camera changes mode and the effect is rebuilt", () => {
-        // Camera A draws with the perspective variant, then switches to orthographic. An epsilon change rebuilds the effect while
+        // Camera A draws with the perspective variant, then switches to orthographic. A samples change rebuilds the effect while
         // the SSAO pass still holds camera A, so the new effect is the orthographic variant. Perspective camera B, drawing next,
         // must not bind its perspective uniforms to that variant.
         engine._features.supportSSAO2 = true;
@@ -409,7 +479,7 @@ describe("ThinSSAO2PostProcess", () => {
         expect(isOrthographicVariant()).toBe(false);
 
         cameraA.mode = Camera.ORTHOGRAPHIC_CAMERA;
-        pipeline.epsilon = 0.05;
+        pipeline.samples = 16;
         expect(isOrthographicVariant()).toBe(true);
 
         effect.setFloat.mockClear();
@@ -433,7 +503,7 @@ describe("ThinSSAO2PostProcess", () => {
     });
 
     it("should rebuild the effect for the camera mode when another update built the other variant", () => {
-        // The camera turns orthographic, an epsilon change rebuilds the effect as the orthographic variant, and the camera turns
+        // The camera turns orthographic, a samples change rebuilds the effect as the orthographic variant, and the camera turns
         // perspective again before the next draw: the effect must go back to the perspective variant.
         const postProcess = new ThinSSAO2PostProcess("ssao", scene);
         const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
@@ -444,7 +514,7 @@ describe("ThinSSAO2PostProcess", () => {
         expect(isOrthographicVariant()).toBe(false);
 
         camera.mode = Camera.ORTHOGRAPHIC_CAMERA;
-        postProcess.epsilon = 0.05;
+        postProcess.samples = 16;
         expect(isOrthographicVariant()).toBe(true);
 
         camera.mode = Camera.PERSPECTIVE_CAMERA;

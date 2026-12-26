@@ -49,6 +49,9 @@
 
 #include<openpbrDielectricReflectance>
 #include<openpbrConductorReflectance>
+#if defined(PREPASS_REFLECTIVITY) || DEBUGMODE == 61 || DEBUGMODE == 82
+    #include<openpbrBaseReflectivity>
+#endif
 
 #include<openpbrAmbientOcclusionFunctions>
 #include<openpbrGeometryInfo>
@@ -69,8 +72,11 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;
 #endif
 
-    #ifdef PREPASS_IRRADIANCE
+    #if defined(PREPASS_IRRADIANCE) || DEBUGMODE == 50
         var total_direct_diffuse: vec3f = vec3f(0.0f);
+    #endif
+    #if DEBUGMODE == 51
+        var total_direct_specular: vec3f = vec3f(0.0f);
     #endif
 
     #define CUSTOM_FRAGMENT_MAIN_BEGIN
@@ -182,6 +188,13 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
     // Base Metallic
     let baseConductorReflectance: ReflectanceParams = conductorReflectance(base_color, specular_color);
+
+#if defined(THIN_FILM) && (defined(REFLECTION) || (defined(PREPASS) && defined(PREPASS_REFLECTIVITY) && !defined(UNLIT)) || DEBUGMODE == 61 || DEBUGMODE == 82)
+    // The thin film's F0 at normal incidence over the base dielectric and conductor, which the environment lighting and the prepass
+    // reflectivity (and debug modes 61 and 82) use, each desaturating and blending it in its own way.
+    let thinFilmRawDielectricF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, vec3f(baseDielectricReflectance.F0));
+    let thinFilmRawConductorF0: vec3f = evalIridescence(thin_film_outside_ior, thin_film_ior, 1.0, thin_film_thickness, baseConductorReflectance.coloredF0);
+#endif
 
     // Absorption for entire volume thickness
     var volume_absorption: vec3f = vec3f(1.0f);
@@ -435,7 +448,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 	}
 #endif
 
-    #include<pbrDebug>
+    #include<openpbrDebug>
 
     #define CUSTOM_FRAGMENT_MAIN_END
 
