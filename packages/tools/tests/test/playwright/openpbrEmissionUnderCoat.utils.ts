@@ -756,8 +756,9 @@ export function evaluateOpenPBREmissionUnderCoatTests(engineName: "webgl2" | "we
         ]);
         const [plain, turned, withEmissionCoatNormal] = results;
         const message = `renders ${JSON.stringify(results.map((result) => result.color))}`;
-        // The control: turning the tangent changes the result, so the read pixel shows the frame of the lobe.
-        expect(Math.abs(plain.color[0] - turned.color[0]), message).toBeGreaterThan(0.1);
+        // The control: turning the tangent changes the result well beyond the tolerance of the comparison below, so the read
+        // pixel shows the frame of the lobe.
+        expect(Math.abs(plain.color[0] - turned.color[0]), message).toBeGreaterThan(10 * Tolerance);
         for (const result of results) {
             expect(result.checkedDefines, message).toContain("#define ANISOTROPIC");
             expect(result.checkedDefines, message).not.toContain("#define TANGENT");

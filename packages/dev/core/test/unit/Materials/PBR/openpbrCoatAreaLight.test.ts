@@ -101,9 +101,7 @@ describe("OpenPBR coat under area lights", () => {
             const withSpecular = definedFunctions(functionsSource, [...AreaLightDefines, "SPECULARTERM"], platformName);
             const withoutSpecular = definedFunctions(functionsSource, AreaLightDefines, platformName);
             const specularOnly = Array.from(withSpecular).filter((name) => !withoutSpecular.has(name));
-            expect(specularOnly).toEqual(
-                expect.arrayContaining(["computeOpenPBRAreaSpecularLighting", "computeOpenPBRAreaConductorSpecularLighting", "computeOpenPBRAreaFresnel"])
-            );
+            expect(specularOnly).toEqual(expect.arrayContaining(["computeAreaSpecularLighting", "computeOpenPBRAreaConductorSpecularLighting", "computeOpenPBRAreaFresnel"]));
 
             // A rect light with a black specular color keeps the area-light defines but drops SPECULARTERM: the
             // diffuse lobe must remain and no helper that only exists with SPECULARTERM may be called.
@@ -113,11 +111,7 @@ describe("OpenPBR coat under area lights", () => {
 
             // With SPECULARTERM the base, metal and coat lobes all use the LTC specular helpers.
             const specular = preprocess(source, [...AreaLightDefines, "SPECULARTERM"], platformName);
-            expect(calledFunctions(specular, specularOnly)).toEqual([
-                "computeOpenPBRAreaConductorSpecularLighting",
-                "computeOpenPBRAreaFresnel",
-                "computeOpenPBRAreaSpecularLighting",
-            ]);
+            expect(calledFunctions(specular, specularOnly)).toEqual(["computeAreaSpecularLighting", "computeOpenPBRAreaConductorSpecularLighting", "computeOpenPBRAreaFresnel"]);
             expect(specular.match(/\bcomputeOpenPBRAreaFresnel\s*\(\s*preInfoCoat0\b/g)).toHaveLength(1);
         });
 

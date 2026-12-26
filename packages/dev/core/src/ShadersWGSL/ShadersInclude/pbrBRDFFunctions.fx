@@ -37,7 +37,8 @@
         let white_minus_F0: vec3f = vec3f(1.0f) - F0;
         let b_numerator: vec3f = (F0 + white_minus_F0 * F82_ONE_MINUS_CTM_POW5) * (vec3f(1.0) - edgeTint);
         let b: vec3f = b_numerator * F82_B_DENOMINATOR_RECIP;
-        let cos_theta: f32 = max(roughness, NdotV);
+        // NdotV and VdotH can exceed 1 slightly (absEps adds an epsilon), which would give pow a negative base below.
+        let cos_theta: f32 = clamp(max(roughness, NdotV), 0.0f, 1.0f);
         let one_minus_cos_theta: f32 = 1.0 - cos_theta;
         let offset_from_F0: vec3f = (white_minus_F0 - b * cos_theta * one_minus_cos_theta) * pow(one_minus_cos_theta, 5.0f);
         return clamp(F0 + offset_from_F0, vec3f(0.0f), vec3f(1.0f));

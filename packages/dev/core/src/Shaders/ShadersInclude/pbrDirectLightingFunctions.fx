@@ -125,12 +125,10 @@ vec3 computeProjectionTextureDiffuseLighting(sampler2D projectionLightSampler, m
 
 #ifdef SPECULARTERM
     #if defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        vec3 computeAreaSpecularLighting(preLightingInfo info, vec3 specularColor, vec3 reflectance0, vec3 reflectance90) {
-            vec3 fresnel = specularColor * info.areaLightFresnel.x * reflectance0 + ( vec3( 1.0 ) - specularColor ) * info.areaLightFresnel.y * reflectance90;
-	        return specularColor * fresnel * info.areaLightSpecular;
-        }
-
-        vec3 computeOpenPBRAreaSpecularLighting(preLightingInfo info, vec3 lightColor, vec3 reflectance0, vec3 reflectance90) {
+        // The LTC Fresnel moments are the norm of the specular lobe (x) and its Schlick moment (y), so the Fresnel
+        // averaged over the lobe is F0 * x + (F90 - F0) * y. The light's specular color scales the reflection once.
+        // Not for an F82 metal, whose F90 holds the edge tint: use computeOpenPBRAreaConductorSpecularLighting for it.
+        vec3 computeAreaSpecularLighting(preLightingInfo info, vec3 lightColor, vec3 reflectance0, vec3 reflectance90) {
             vec3 fresnel = reflectance0 * info.areaLightFresnel.x + (reflectance90 - reflectance0) * info.areaLightFresnel.y;
             return lightColor * fresnel * info.areaLightSpecular;
         }
@@ -175,7 +173,7 @@ float evalFuzz(vec3 L, vec3 N, vec3 X, vec3 Y, vec2 ltcInverse)
 
 #if defined(ANISOTROPIC) && defined(ANISOTROPIC_OPENPBR)
     // Version used in OpenPBR differs only in that it does not include the Fresnel term.
-    vec3 computeAnisotropicSpecularLighting(preLightingInfo info, vec3 V, vec3 N, vec3 T, vec3 B, float anisotropy, float geometricRoughnessFactor, vec3 lightColor) {
+    vec3 computeAnisotropicSpecularLighting(preLightingInfo info, vec3 V, vec3 N, vec3 T, vec3 B, float anisotropy, vec3 lightColor) {
         float NdotH = saturateEps(dot(N, info.H));
         float TdotH = dot(T, info.H);
         float BdotH = dot(B, info.H);
@@ -193,7 +191,7 @@ float evalFuzz(vec3 L, vec3 N, vec3 X, vec3 Y, vec2 ltcInverse)
         return specTerm * info.attenuation * info.NdotL * lightColor;
     }
 #elif defined(ANISOTROPIC)
-    vec3 computeAnisotropicSpecularLighting(preLightingInfo info, vec3 V, vec3 N, vec3 T, vec3 B, float anisotropy, vec3 reflectance0, vec3 reflectance90, float geometricRoughnessFactor, vec3 lightColor) {
+    vec3 computeAnisotropicSpecularLighting(preLightingInfo info, vec3 V, vec3 N, vec3 T, vec3 B, float anisotropy, vec3 reflectance0, vec3 fresnel, float geometricRoughnessFactor, vec3 lightColor) {
         float NdotH = saturateEps(dot(N, info.H));
         float TdotH = dot(T, info.H);
         float BdotH = dot(B, info.H);
@@ -204,8 +202,6 @@ float evalFuzz(vec3 L, vec3 N, vec3 X, vec3 Y, vec2 ltcInverse)
         float alphaG = convertRoughnessToAverageSlope(info.roughness);
         vec2 alphaTB = getAnisotropicRoughness(alphaG, anisotropy);
         alphaTB = max(alphaTB, square(geometricRoughnessFactor));
-
-        vec3 fresnel = fresnelSchlickGGX(info.VdotH, reflectance0, reflectance90);
 
         #ifdef IRIDESCENCE
             fresnel = mix(fresnel, reflectance0, info.iridescenceIntensity);
