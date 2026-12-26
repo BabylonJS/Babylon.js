@@ -33,7 +33,7 @@ describe("MTL texture map options", () => {
     }
 
     it("loads the file named after the -o and -s options", () => {
-        // This is how Blender's OBJ exporter writes a texture whose mapping has an offset and a scale.
+        // Blender's OBJ exporter writes -o and -s before the file name when a texture's mapping has an offset or a scale.
         const material = parseMaterial("newmtl m\nmap_Kd -o 0.500000 0.250000 0.000000 -s 2.000000 2.000000 1.000000 color.png\n");
 
         expect(urlOf(material.diffuseTexture)).toBe("/assets/color.png");
@@ -57,10 +57,11 @@ describe("MTL texture map options", () => {
     });
 
     it("keeps the bump multiplier and skips the other bump map options", () => {
-        const material = parseMaterial("newmtl m\nmap_Bump -bm 0.500000 -s 2.000000 2.000000 1.000000 normal.png\n");
+        const material = parseMaterial("newmtl m\nmap_Bump -s 2.000000 2.000000 1.000000 -bm 0.500000 normal.png\nmap_Ka -bm 2 -o 1 1 ambient.png\n");
 
         expect(urlOf(material.bumpTexture)).toBe("/assets/normal.png");
         expect(material.bumpTexture!.level).toBe(0.5);
+        expect(urlOf(material.ambientTexture)).toBe("/assets/ambient.png");
     });
 
     it("reads only numbers as the optional arguments of -o, -s and -t", () => {

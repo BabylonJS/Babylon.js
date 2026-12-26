@@ -22,26 +22,6 @@ export class MTLFileLoader {
     public materials: StandardMaterial[] = [];
 
     /**
-     * Minimum and maximum argument counts of the texture map options of the MTL format.
-     * The optional arguments are only read when they are numbers.
-     */
-    private static readonly _TextureOptionArgumentCounts = new Map<string, [number, number]>([
-        ["-blendu", [1, 1]],
-        ["-blendv", [1, 1]],
-        ["-bm", [1, 1]],
-        ["-boost", [1, 1]],
-        ["-cc", [1, 1]],
-        ["-clamp", [1, 1]],
-        ["-imfchan", [1, 1]],
-        ["-mm", [2, 2]],
-        ["-o", [1, 3]],
-        ["-s", [1, 3]],
-        ["-t", [1, 3]],
-        ["-texres", [1, 1]],
-        ["-type", [1, 1]],
-    ]);
-
-    /**
      * This function will read the mtl file and create each material described inside
      * This function could be improve by adding :
      * -some component missing (Ni, Tf...)
@@ -231,6 +211,35 @@ export class MTLFileLoader {
     }
 
     /**
+     * Gets the minimum and maximum argument counts of a texture map option of the MTL format.
+     * The optional arguments are only read when they are numbers.
+     * @param token The token to check, such as `-s`
+     * @returns The minimum and maximum argument counts, or null if the token is not an option
+     */
+    private static _GetTextureOptionArgumentCounts(token: string): Nullable<[number, number]> {
+        switch (token.toLowerCase()) {
+            case "-blendu":
+            case "-blendv":
+            case "-bm":
+            case "-boost":
+            case "-cc":
+            case "-clamp":
+            case "-imfchan":
+            case "-texres":
+            case "-type":
+                return [1, 1];
+            case "-mm":
+                return [2, 2];
+            case "-o":
+            case "-s":
+            case "-t":
+                return [1, 3];
+            default:
+                return null;
+        }
+    }
+
+    /**
      * Removes the options (such as `-s 2 2 1` or `-blendu off`) that can precede the file name of a texture map.
      * @param value The value of the texture map statement
      * @returns The file name of the texture
@@ -239,7 +248,7 @@ export class MTLFileLoader {
         const tokens = value.split(/\s+/);
         let index = 0;
         while (index < tokens.length) {
-            const argumentCounts = MTLFileLoader._TextureOptionArgumentCounts.get(tokens[index].toLowerCase());
+            const argumentCounts = MTLFileLoader._GetTextureOptionArgumentCounts(tokens[index]);
             // Stop at the first token that is not an option, and always leave at least one token for the file name.
             if (!argumentCounts || index + argumentCounts[0] >= tokens.length - 1) {
                 break;
