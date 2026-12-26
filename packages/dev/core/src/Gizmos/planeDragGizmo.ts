@@ -178,7 +178,8 @@ export class PlaneDragGizmo extends Gizmo implements IPlaneDragGizmo {
                     currentSnapDragDistance.fromArray(currentSnapDragDistanceArray);
                     this.attachedNode.getWorldMatrix().getTranslationToRef(TmpVectors.Vector3[0]);
                     TmpVectors.Vector3[0].addToRef(tmpVector2, TmpVectors.Vector3[0]);
-                    if (this.dragBehavior.validateDrag(TmpVectors.Vector3[0])) {
+                    // Only a move that crossed a snap step on some axis is a snap
+                    if (!tmpVector2.equalsToFloats(0, 0, 0) && this.dragBehavior.validateDrag(TmpVectors.Vector3[0])) {
                         this.attachedNode.getWorldMatrix().addTranslationFromFloats(tmpVector2.x, tmpVector2.y, tmpVector2.z);
                         tmpSnapEvent.snapDistance = tmpVector2.length();
                         this.onSnapObservable.notifyObservers(tmpSnapEvent);
