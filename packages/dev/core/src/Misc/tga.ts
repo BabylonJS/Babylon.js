@@ -114,7 +114,7 @@ export function UploadContent(texture: InternalTexture, data: Uint8Array): void 
         let localOffset = 0;
         const pixels = new Uint8Array(pixel_size);
 
-        while (offset < pixel_total && localOffset < pixel_total) {
+        while (offset < data.length && localOffset < pixel_total) {
             c = data[offset++];
             count = (c & 0x7f) + 1;
 
