@@ -1424,7 +1424,7 @@ export class ShadowGenerator implements IShadowGenerator {
         // However, when generating a shadow map, we render from the point of view of the light, whose view/projection matrices are always in lhs mode.
         // We therefore need to "undo" the sideOrientation inversion that was previously performed when constructing the material.
         const useRHS = scene.useRightHandedSystem;
-        const detNeg = effectiveMesh._getWorldMatrixDeterminant() < 0;
+        const detNeg = effectiveMesh._getWorldMatrixDeterminantForOrientation() < 0;
         let sideOrientation = material._getEffectiveOrientation(renderingMesh);
 
         if ((detNeg && !useRHS) || (!detNeg && useRHS)) {

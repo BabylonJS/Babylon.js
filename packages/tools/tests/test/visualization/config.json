@@ -2,6 +2,13 @@
     "root": "https://cdn.babylonjs.com",
     "tests": [
         {
+            "title": "glTF Skinned Winding and Mixed Primitives",
+            "playgroundId": "#AICZIU#0",
+            "referenceImage": "gltf-skinned-winding-mixed-primitives.png",
+            "renderCount": 1,
+            "dependsOn": ["glTF", "Loaders", "Bones", "Meshes", "Materials"]
+        },
+        {
             "title": "PBR Bent Normal Reflection Occlusion",
             "playgroundId": "#ZH5HB3#3",
             "referenceImage": "pbr-bent-normal-reflection-occlusion.png",
