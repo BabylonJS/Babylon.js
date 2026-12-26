@@ -600,7 +600,7 @@ function inferLayerElementStride(
     const indexData = indexNode ? toInt32Array(getNodeArrayValue(indexNode)) : null;
     const directCount =
         reference === "IndexToDirect" && indexData
-            ? Math.max(...Array.from(indexData), 0) + 1
+            ? maxIndex(indexData) + 1
             : mapping === "ByControlPoint" || mapping === "ByVertice"
               ? controlPointCount
               : mapping === "AllSame"
@@ -620,6 +620,20 @@ function inferLayerElementStride(
         layerName: layerNode.name,
     });
     return 3;
+}
+
+/**
+ * Largest entry of `indices`, or 0 when it is empty or all negative. A loop rather than
+ * `Math.max(...indices)`, which throws a RangeError past about 125k arguments.
+ */
+function maxIndex(indices: Int32Array): number {
+    let max = 0;
+    for (let i = 0; i < indices.length; i++) {
+        if (indices[i] > max) {
+            max = indices[i];
+        }
+    }
+    return max;
 }
 
 function computeTangentHandedness(vertexIndex: number, tangents: Float64Array, normals: Float64Array | null, binormals: Float64Array | null): number {

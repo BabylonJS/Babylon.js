@@ -44,6 +44,24 @@ describe("FBX geometry fidelity", () => {
         expect(Array.from(geometry.tangents ?? [])).toEqual([1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1]);
         expect(Array.from(geometry.binormals ?? [])).toEqual([0, 1, 0, 0, 1, 0, 0, 1, 0]);
     });
+
+    it("expands indexed tangent layers on meshes with more polygon vertices than a call can take as arguments", () => {
+        const triangleCount = 70_000;
+        const polygonVertexIndex: number[] = [];
+        const tangentIndex: number[] = [];
+        for (let i = 0; i < triangleCount; i++) {
+            polygonVertexIndex.push(0, 1, -3);
+            tangentIndex.push(0, 1, 2);
+        }
+        const tangentLayer = createLayerElement("LayerElementTangent", "Tangents", "TangentsIndex", [1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 1, -1], "IndexToDirect", tangentIndex);
+
+        const geometry = extractGeometry(createGeometryNode([0, 0, 0, 1, 0, 0, 0, 1, 0], polygonVertexIndex, [tangentLayer]), 1);
+
+        // Every triangle is the same, so the corners weld into three vertices.
+        expect(geometry.indices.length).toBe(triangleCount * 3);
+        expect(Array.from(geometry.tangents ?? [])).toEqual([1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 1, -1]);
+        expect(geometry.diagnostics).toEqual([]);
+    });
 });
 
 function createGeometryNode(vertices: number[], polygonVertexIndex: number[], children: FBXNode[] = []): FBXNode {
@@ -74,15 +92,15 @@ function createLayerElementMaterial(materials: number[], mapping = "ByPolygon"):
     };
 }
 
-function createLayerElement(name: string, dataName: string, indexName: string, data: number[]): FBXNode {
+function createLayerElement(name: string, dataName: string, indexName: string, data: number[], reference = "Direct", index: number[] = []): FBXNode {
     return {
         name,
         properties: [{ type: "int32", value: 0 }],
         children: [
             child("MappingInformationType", "ByPolygonVertex"),
-            child("ReferenceInformationType", "Direct"),
+            child("ReferenceInformationType", reference),
             { name: dataName, properties: [{ type: "float64[]", value: new Float64Array(data) }], children: [] },
-            { name: indexName, properties: [{ type: "int32[]", value: new Int32Array([]) }], children: [] },
+            { name: indexName, properties: [{ type: "int32[]", value: new Int32Array(index) }], children: [] },
         ],
     };
 }
