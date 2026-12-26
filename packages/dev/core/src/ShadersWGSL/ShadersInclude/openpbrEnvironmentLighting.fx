@@ -9,22 +9,6 @@
     var coatIblFresnel: f32 = 0.0;
     if (coat_weight > 0.0) {
         coatIblFresnel = computeDielectricIblFresnel(coatReflectance, coatGeoInfo.environmentBrdf);
-    
-        // __________ Coat Darkening _____________
-        // Hemisphere-averaged Fresnel (empirical approximation)
-        let hemisphere_avg_fresnel: f32 = coatReflectance.F0 + 0.5f * (1.0f - coatReflectance.F0);
-        var averageReflectance: f32 = (coatIblFresnel + hemisphere_avg_fresnel) * 0.5f;
-        
-        // Account for roughness - rougher surfaces have more diffuse internal reflections
-        // This reduces the darkening effect as roughness increases
-        let roughnessFactor = 1.0f - coat_roughness * 0.5f;
-        averageReflectance *= roughnessFactor;
-
-        // Calculate transmission through multiple internal reflections
-        // This uses the geometric series for infinite reflections:
-        // T = (1-R) / (1 + R + R² + R³ + ...) = (1-R) / (1/(1-R)) = (1-R)²
-        var darkened_transmission: f32 = (1.0f - averageReflectance) * (1.0f - averageReflectance);
-        darkened_transmission = mix(1.0, darkened_transmission, coat_darkening);
 
         // View-dependent coat absorption.
         // At normal incidence, coat absorption is simply the coat_color.
@@ -39,15 +23,11 @@
         // a strongly-absorbing coat_color retains significant color at reduced weight.
         let effectivePathLength = coatPathLength * coat_weight;
         let colored_transmission: vec3f = pow(coat_color, vec3f(effectivePathLength));
-        coatAbsorption = colored_transmission * mix(1.0f, darkened_transmission, coat_weight);
+        coatAbsorption = colored_transmission;
     }
 #endif
 // _____________________________ Base Diffuse Layer IBL _______________________________________
 #ifdef REFLECTION
-
-    #if defined(FUZZ) && defined(FUZZENVIRONMENTBRDF)
-        let environmentFuzzBrdf: vec3f = getFuzzBRDFLookup(fuzzGeoInfo.NdotV, sqrt(fuzz_roughness));
-    #endif
 
     // Pass in a vector to sample the irradiance with. A normal can be used for
     // diffuse irradiance while a refracted vector can be used for diffuse transmission.
@@ -158,73 +138,36 @@
         #endif
     }
 
-    #if defined(FUZZ) && defined(FUZZENVIRONMENTBRDF)
+    #ifdef FUZZ
         // _____________________________ Fuzz Layer IBL _______________________________________
-
-        // From the LUT, the y component represents a slight skewing of the lobe. I'm using this to
-        // bump the roughness up slightly.
-        let modifiedFuzzRoughness: f32 = clamp(fuzz_roughness * fuzz_roughness * (1.0f + 0.5f * environmentFuzzBrdf.y), 0.0f, 1.0f);
-
-        // The x component of the LUT, represents the anisotropy of the lobe (0 being anisotropic, 1 being isotropic)
-        // We'll do a simple approximation by sampling the environment multiple times around an imaginary fiber.
-        // This will be scaled by the anisotropy value from the LUT so that, for isotropic fuzz, we just use the surface normal.
-        var fuzzEnvironmentLight = vec3f(0.0f, 0.0f, 0.0f);
-        let fuzzIblFresnel: f32 = min(environmentFuzzBrdf.z * 2.0f, 1.0f);
-        // Generate a normal on the fiber cylinder evenly spaced around the side of the cylinder that we can see.
-        let viewTangent: vec2f = vec2f(dot(viewDirectionW, fuzzTangent), dot(viewDirectionW, fuzzBitangent));
-        let centerAngle: f32 = atan2(viewTangent.y, viewTangent.x);
-        for (var i: i32 = 0; i < i32(FUZZ_IBL_SAMPLES); i++) {
-            // Sample only the visible ±90° of cylinder normals
-            let angle: f32 = centerAngle + (f32(i) / f32(FUZZ_IBL_SAMPLES) - 0.5f + noise.x / f32(FUZZ_IBL_SAMPLES)) * 3.141592f;
-            let fiberCylinderNormal: vec3f = normalize(cos(angle) * fuzzTangent + sin(angle) * fuzzBitangent);
-            let fuzzReflectionCoords: vec3f = (uniforms.reflectionMatrix * vec4f(fiberCylinderNormal, 0.0f)).xyz;
-
-            let radianceSample: vec3f = sampleRadiance(modifiedFuzzRoughness, uniforms.vReflectionMicrosurfaceInfos.rgb, uniforms.vReflectionInfos
-                , fuzzGeoInfo
-                , reflectionSampler
-                , reflectionSamplerSampler
-                , fuzzReflectionCoords
-                #ifdef REALTIME_FILTERING
-                    , uniforms.vReflectionFilteringInfo
+        // Like the reference (MaterialX sheen_bsdf), the fuzz reflects the irradiance at its normal, weighted by the lobe's
+        // directional albedo at the view, which also attenuates the layers below. The irradiance is sampled without the base's
+        // diffuse roughness, which bends the base's own sample toward the view.
+        let fuzzIblFresnel: f32 = fuzzAlbedo;
+        let fuzzEnvironmentLight: vec3f = sampleIrradiance(
+            fuzzNormalW
+            #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+                , uniforms.reflectionMatrix
+            #endif
+            #ifdef USEIRRADIANCEMAP
+                , irradianceSampler
+                , irradianceSamplerSampler
+                #ifdef USE_IRRADIANCE_DOMINANT_DIRECTION
+                    , uniforms.vReflectionDominantDirection
                 #endif
-            );
-            fuzzEnvironmentLight += radianceSample;
-        }
-        fuzzEnvironmentLight /= f32(FUZZ_IBL_SAMPLES);
-
-        // If coat is present and either coat or base normal maps are present, we will sample the irradiance for the diffuse component of the fuzz layer.
-        #if defined(GEOMETRY_NORMAL) || defined(GEOMETRY_COAT_NORMAL)
-            var fuzzDiffuseEnvironmentLight: vec3f = sampleIrradiance(
-                fuzzNormalW
-                #if defined(USESPHERICALFROMREFLECTIONMAP) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
-                    , uniforms.reflectionMatrix
+            #endif
+            #ifdef REALTIME_FILTERING
+                , uniforms.vReflectionFilteringInfo
+                #ifdef IBL_CDF_FILTERING
+                    , icdfSampler
+                    , icdfSamplerSampler
                 #endif
-                #ifdef USEIRRADIANCEMAP
-                    , irradianceSampler
-                    , irradianceSamplerSampler
-                    #ifdef USE_IRRADIANCE_DOMINANT_DIRECTION
-                        , uniforms.vReflectionDominantDirection
-                    #endif
-                #endif
-                #ifdef REALTIME_FILTERING
-                    , uniforms.vReflectionFilteringInfo
-                    #ifdef IBL_CDF_FILTERING
-                        , icdfSampler
-                        , icdfSamplerSampler
-                    #endif
-                #endif
-                , uniforms.vReflectionInfos
-                , viewDirectionW
-                , 0.0f
-                , vec3f(1.0f)
-            );
-        #else
-            // Otherwise, the base diffuse environment light will be used for the diffuse component of the fuzz layer.
-            var fuzzDiffuseEnvironmentLight: vec3f = baseDiffuseEnvironmentLight;
-        #endif
-        // The fibers are modeled as cylinders at fuzz_roughness = 0. At fuzz_roughness = 1, the fibers are modeled as spheres.
-        // Therefore, we'll blend fuzz toward the diffuse environment light based on the modified roughness.
-        fuzzEnvironmentLight = mix(min(fuzzEnvironmentLight, fuzzDiffuseEnvironmentLight), fuzzDiffuseEnvironmentLight, modifiedFuzzRoughness);
+            #endif
+            , uniforms.vReflectionInfos
+            , viewDirectionW
+            , 0.0f
+            , vec3f(1.0f)
+        );
     #endif
     
     // ______________________________ IBL Fresnel Reflectance ____________________________
@@ -341,11 +284,13 @@
         #endif
     }
 
-    #if defined(FUZZ) && defined(FUZZENVIRONMENTBRDF)
+    #ifdef FUZZ
         var slab_fuzz_ibl = fuzzEnvironmentLight * uniforms.vLightingIntensity.z;
     #endif
 
     var slab_translucent_base_ibl: vec3f = vec3f(0.0f, 0.0f, 0.0f);
+    // The part of slab_translucent_base_ibl that passes straight through the base, which coat darkening leaves alone.
+    var slab_translucent_forward_ibl: vec3f = vec3f(0.0f, 0.0f, 0.0f);
     #ifdef REFRACTED_ENVIRONMENT
         
         #ifdef ANISOTROPIC_BASE
@@ -475,6 +420,7 @@
                 let back_scattered_light: vec3f = scatteredEnvironmentLight * volumeParams.multi_scatter_color;
                 // Lerp between the back and forward scattering.
                 slab_translucent_base_ibl = mix(back_scattered_light, forward_scattered_light, 0.5f + 0.5f * volumeParams.anisotropy);
+                slab_translucent_forward_ibl = forward_scattered_light * (0.5f + 0.5f * volumeParams.anisotropy);
             #else
                 // Direct Transmission (aka forward-scattered light from back side)
                 let forward_scattered_light: vec3f = forwardScatteredEnvironmentLight * volume_absorption;
@@ -486,9 +432,12 @@
                 // Lerp between the three based on the anisotropy
                 slab_translucent_base_ibl = mix(back_scattered_light, iso_scattered_light, back_to_iso_scattering_blend);
                 slab_translucent_base_ibl = mix(slab_translucent_base_ibl, forward_scattered_light, iso_to_forward_scattering_blend) * transmission_tint;
+                // The same blend without the scattered light leaves the part that passed straight through.
+                slab_translucent_forward_ibl = mix((1.0f - iso_scatter_density) * forward_scattered_light, forward_scattered_light, iso_to_forward_scattering_blend) * transmission_tint;
             #endif
         #else
             slab_translucent_base_ibl += forwardScatteredEnvironmentLight * transmission_tint * volume_absorption;
+            slab_translucent_forward_ibl += forwardScatteredEnvironmentLight * transmission_tint * volume_absorption;
         #endif
     #endif
     
@@ -499,11 +448,13 @@
     slab_glossy_ibl *= specular_ambient_occlusion;
     slab_coat_ibl *= coat_specular_ambient_occlusion;
 
-    let material_dielectric_base_ibl: vec3f = mix(slab_diffuse_ibl * base_color.rgb, slab_translucent_base_ibl, surface_translucency_weight);
-    let material_dielectric_gloss_ibl: vec3f = material_dielectric_base_ibl * (1.0 - dielectricIblFresnel) + slab_glossy_ibl * dielectricIblColoredFresnel;
-    let material_base_substrate_ibl: vec3f = mix(material_dielectric_gloss_ibl, slab_metal_ibl, base_metalness);
+    // Coat darkening scales the light the base reflects or scatters back, but not the light that passes straight through
+    // its transmission slab.
+    let material_dielectric_base_ibl: vec3f = mix(slab_diffuse_ibl * base_color.rgb * coat_base_darkening, mix(slab_translucent_forward_ibl * coat_darkening_transmission_share_ibl, slab_translucent_base_ibl, coat_base_darkening), surface_translucency_weight);
+    let material_dielectric_gloss_ibl: vec3f = material_dielectric_base_ibl * (1.0 - dielectricIblFresnel) + slab_glossy_ibl * dielectricIblColoredFresnel * coat_base_darkening;
+    let material_base_substrate_ibl: vec3f = mix(material_dielectric_gloss_ibl, slab_metal_ibl * coat_base_darkening, base_metalness);
     let material_coated_base_ibl: vec3f = layer(material_base_substrate_ibl, slab_coat_ibl, coatIblFresnel, coatAbsorption, vec3f(1.0f));
-    #if defined(FUZZ) && defined(FUZZENVIRONMENTBRDF)
+    #ifdef FUZZ
         slab_fuzz_ibl *= min(vec3(specular_ambient_occlusion), ambient_occlusion);
         material_surface_ibl = layer(material_coated_base_ibl, slab_fuzz_ibl, fuzzIblFresnel * fuzz_weight, vec3f(1.0f), fuzz_color);
     #else
@@ -535,8 +486,10 @@
             slab_translucent_base_ibl = slab_translucent_background.rgb * volume_absorption * transmission_tint;
         #endif
     #endif
-    
-    let material_dielectric_base_ibl: vec3f = mix(black, slab_translucent_base_ibl.rgb, surface_translucency_weight);
+
+    // Without the environment, all of this light came straight through the base, so coat darkening only scales the
+    // subsurface slab's share of it.
+    let material_dielectric_base_ibl: vec3f = mix(black, mix(slab_translucent_base_ibl.rgb * coat_darkening_transmission_share_background, slab_translucent_base_ibl.rgb, coat_base_darkening), surface_translucency_weight);
     let material_dielectric_gloss_ibl: vec3f = material_dielectric_base_ibl * (baseGeoInfo.NdotV);
     let material_base_substrate_ibl: vec3f = mix(material_dielectric_gloss_ibl, black, base_metalness);
     let material_coated_base_ibl: vec3f = layer(material_base_substrate_ibl, black, coatIblFresnel, coatAbsorption, vec3f(1.0f));

@@ -42,10 +42,6 @@
     uniform sampler2D environmentBrdfSampler;
 #endif
 
-#ifdef FUZZENVIRONMENTBRDF
-    uniform sampler2D environmentFuzzBrdfSampler;
-#endif
-
 #ifdef REFRACTED_BACKGROUND
     #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
         // a half float or 8-bit background is exact in mediump, cheaper on mobile GPUs; a full float one keeps its range in highp
@@ -73,7 +69,7 @@
     #endif
 #endif
 
-#if defined(ANISOTROPIC) || defined(FUZZ) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
+#if defined(ANISOTROPIC) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
     uniform sampler2D blueNoiseSampler;
 #endif
 

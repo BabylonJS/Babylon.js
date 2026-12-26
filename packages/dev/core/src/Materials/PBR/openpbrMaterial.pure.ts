@@ -2,7 +2,7 @@
 
 /* eslint-disable @typescript-eslint/naming-convention */
 import { serialize, expandToProperty, addAccessorsForMaterialProperty } from "../../Misc/decorators";
-import { GetEnvironmentFuzzBRDFTexture, GetOpenPBREnvironmentBRDFTexture } from "../../Misc/brdfTextureTools";
+import { GetOpenPBREnvironmentBRDFTexture } from "../../Misc/brdfTextureTools";
 import { type Nullable } from "../../types";
 import { type Scene } from "../../scene.pure";
 import { Color3, Color4 } from "../../Maths/math.color.pure";
@@ -432,6 +432,9 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
 
     public ENVIRONMENTBRDF = false;
     public ENVIRONMENTBRDF_RGBD = false;
+    /**
+     * @deprecated The fuzz layer evaluates analytic fits and no longer reads a lookup table, so this is never set.
+     */
     public FUZZENVIRONMENTBRDF = false;
 
     public NORMAL = false;
@@ -459,7 +462,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public ANISOTROPIC_COAT = false;
 
     /**
-     * Number of samples to use for the fuzz IBL lighting calculations
+     * @deprecated The fuzz layer reflects the environment's irradiance and no longer samples its radiance, so this is unused.
      */
     public FUZZ_IBL_SAMPLES = 6;
 
@@ -672,7 +675,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
 }
 
 function UsesBlueNoiseSampler(defines: OpenPBRMaterialDefines): boolean {
-    return defines.ANISOTROPIC || defines.FUZZ || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING;
+    return defines.ANISOTROPIC || defines.REFRACTED_BACKGROUND || defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING;
 }
 
 /**
@@ -682,12 +685,7 @@ function UsesBlueNoiseSampler(defines: OpenPBRMaterialDefines): boolean {
  * @returns true if the effect samples the blue noise texture
  */
 function EffectUsesBlueNoiseSampler(effect: Nullable<Effect>): boolean {
-    return (
-        EffectHasDefine(effect, "ANISOTROPIC") ||
-        EffectHasDefine(effect, "FUZZ") ||
-        EffectHasDefine(effect, "REFRACTED_BACKGROUND") ||
-        EffectHasDefine(effect, "USE_IRRADIANCE_TEXTURE_FOR_SCATTERING")
-    );
+    return EffectHasDefine(effect, "ANISOTROPIC") || EffectHasDefine(effect, "REFRACTED_BACKGROUND") || EffectHasDefine(effect, "USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
 }
 
 // The width and height of the blue noise texture: the shaders repeat it every 256 pixels.
@@ -2265,14 +2263,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      */
     public _environmentBRDFTexture: Nullable<BaseTexture> = null;
 
-    /**
-     * Specifies the environment BRDF texture used to compute the scale and offset roughness values
-     * from cos theta and roughness for the fuzz layer:
-     * https://github.com/tizian/ltc-sheen?tab=readme-ov-file
-     * @internal
-     */
-    public _environmentFuzzBRDFTexture: Nullable<BaseTexture> = null;
-
     private _backgroundRefractionTexture: Nullable<BaseTexture> = null;
     private _ownedBackgroundRefractionTexture: Nullable<BaseTexture> = null;
     private _borrowedCloneTextures?: WeakSet<BaseTexture>;
@@ -2342,15 +2332,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
     /**
      * The number of samples used to compute the fuzz IBL lighting.
+     * @deprecated The fuzz layer reflects the environment's irradiance, like the OpenPBR reference, and no longer samples
+     * its radiance, so this has no effect.
      */
     public get fuzzSampleNumber(): number {
         return this._fuzzSampleNumber;
     }
     public set fuzzSampleNumber(n: number) {
-        if (this._fuzzSampleNumber !== n) {
-            this._fuzzSampleNumber = n;
-            this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
-        }
+        this._fuzzSampleNumber = n;
     }
 
     /**
@@ -2518,7 +2507,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         };
 
         this._environmentBRDFTexture = GetOpenPBREnvironmentBRDFTexture(this.getScene());
-        this._environmentFuzzBRDFTexture = GetEnvironmentFuzzBRDFTexture(this.getScene());
         this.prePassConfiguration = new PrePassConfiguration();
 
         // Build the internal property list that can be used to generate and update the uniform buffer
@@ -3262,13 +3250,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     }
                 }
 
-                if (this._environmentFuzzBRDFTexture && MaterialFlags.ReflectionTextureEnabled) {
-                    // This is blocking.
-                    if (!this._environmentFuzzBRDFTexture.isReady()) {
-                        return false;
-                    }
-                }
-
                 if (this._backgroundRefractionTexture && MaterialFlags.RefractionTextureEnabled) {
                     if (!this._backgroundRefractionTexture.isReadyOrNotBlocking()) {
                         return false;
@@ -3602,10 +3583,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
                 BindIBLSamplers(scene, defines, ubo, radianceTexture, this.realTimeFiltering);
 
-                if (defines.FUZZENVIRONMENTBRDF) {
-                    ubo.setTexture("environmentFuzzBrdfSampler", this._environmentFuzzBRDFTexture);
-                }
-
                 if (defines.REFRACTED_BACKGROUND) {
                     // the sampler of the effect drawing, which can be the previous variant while the next one compiles
                     ubo.setTexture(
@@ -3802,9 +3779,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             const textures = new Set([this._radianceTexture, this._ownedBackgroundRefractionTexture]);
             if (this._environmentBRDFTexture !== (scene as any).openPBREnvironmentBRDFTexture) {
                 textures.add(this._environmentBRDFTexture);
-            }
-            if (this._environmentFuzzBRDFTexture !== scene.environmentFuzzBRDFTexture) {
-                textures.add(this._environmentFuzzBRDFTexture);
             }
             this._backgroundRefractionTexture = null;
             this._ownedBackgroundRefractionTexture = null;
@@ -4013,10 +3987,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         const samplers = ["environmentBrdfSampler", "boneSampler", "morphTargets", "oitDepthSampler", "oitFrontColorSampler", "areaLightsLTC1Sampler", "areaLightsLTC2Sampler"];
-
-        if (defines.FUZZENVIRONMENTBRDF) {
-            samplers.push("environmentFuzzBrdfSampler");
-        }
 
         if (defines.REFRACTED_BACKGROUND) {
             samplers.push("backgroundRefractionSampler");
@@ -4403,20 +4373,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS = scatteringEyeTargets;
             defines.markAsUnprocessed();
         }
-        defines.FUZZ = this.fuzzWeight > 0 && MaterialFlags.ReflectionTextureEnabled;
-
-        if (defines.FUZZ) {
-            if (!mesh.isVerticesDataPresent(VertexBuffer.TangentKind)) {
-                defines._needUVs = true;
-                defines.MAINUV1 = true;
-            }
-            this._environmentFuzzBRDFTexture = GetEnvironmentFuzzBRDFTexture(this.getScene());
-            defines.FUZZ_IBL_SAMPLES = this.fuzzSampleNumber;
-        } else {
-            this._environmentFuzzBRDFTexture = null;
-            defines.FUZZ_IBL_SAMPLES = 0;
-        }
-        defines.FUZZENVIRONMENTBRDF = scene.texturesEnabled && !!this._environmentFuzzBRDFTexture;
+        // The fuzz layer evaluates analytic fits in a frame built from the normal and the view, so it needs no texture, texture
+        // coordinates or tangents.
+        defines.FUZZ = this.fuzzWeight > 0;
 
         // Misc.
         if (defines._areMiscDirty) {
@@ -4450,7 +4409,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         const extraSamplers =
-            Number(defines.FUZZENVIRONMENTBRDF) +
             Number(UsesBlueNoiseSampler(defines)) +
             Number(defines.REFRACTED_BACKGROUND) +
             (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING ? (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS ? 4 : 2) : 0);

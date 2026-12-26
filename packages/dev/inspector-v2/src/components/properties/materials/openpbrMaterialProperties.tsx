@@ -954,16 +954,6 @@ export const OpenPBRMaterialQualityProperties: FunctionComponent<{ material: Ope
                 options={RealTimeFilteringQualityOptions}
                 description="Controls the number of samples used for IBL (image-based lighting) filtering. Higher quality reduces noise in reflections at the cost of performance."
             />
-            <BoundProperty
-                component={SyncedSliderPropertyLine}
-                label="Fuzz Sample Count"
-                target={material}
-                propertyKey="fuzzSampleNumber"
-                min={4}
-                max={64}
-                step={1}
-                description="Controls the number of samples used for fuzz/sheen rendering. Higher values reduce noise at the cost of performance."
-            />
         </>
     );
 };

@@ -12,7 +12,7 @@ const ReadyTimeoutMs = 20000;
 const TargetSize = 32;
 
 /** What a scene rendered, and with which blue noise texture. */
-type RenderResult = { pixel: number[]; noiseName: string; samplesFuzz: boolean; warningLogged: boolean };
+type RenderResult = { pixel: number[]; noiseName: string; samplesAnisotropy: boolean; warningLogged: boolean };
 
 /**
  * Loads Babylon.js in the page and creates the engine.
@@ -30,13 +30,13 @@ async function preparePageAsync(page: Page, engineName: "webgl2" | "webgpu"): Pr
 }
 
 /**
- * Renders a light grey sphere with an OpenPBR material with fuzz, lit head-on by a directional light, in a new scene, and
+ * Renders a light grey sphere with an anisotropic OpenPBR material, lit head-on by a directional light, in a new scene, and
  * reads the center pixel of the first ready frame.
  * @param page the page, with the engine created
  * @param useFallbackImage whether the engine loads its fallback image in place of a texture that fails to load
  * @returns what the scene rendered
  */
-async function renderFuzzSphereAsync(page: Page, useFallbackImage: boolean): Promise<RenderResult> {
+async function renderAnisotropicSphereAsync(page: Page, useFallbackImage: boolean): Promise<RenderResult> {
     return await page.evaluate(
         async ({ useFallbackImage, timeoutMs, size }) => {
             const BABYLON = window.BABYLON;
@@ -49,11 +49,10 @@ async function renderFuzzSphereAsync(page: Page, useFallbackImage: boolean): Pro
             const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
             light.intensity = 2;
             const sphere = BABYLON.MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
-            const material = new BABYLON.OpenPBRMaterial("fuzz", scene);
+            const material = new BABYLON.OpenPBRMaterial("anisotropic", scene);
             material.baseColor = new BABYLON.Color3(0.8, 0.8, 0.8);
             material.specularRoughness = 0.5;
-            material.fuzzWeight = 1;
-            material.fuzzColor = new BABYLON.Color3(1, 1, 1);
+            material.specularRoughnessAnisotropy = 0.8;
             sphere.material = material;
 
             const target = new BABYLON.RenderTargetTexture("target", size, scene);
@@ -69,7 +68,7 @@ async function renderFuzzSphereAsync(page: Page, useFallbackImage: boolean): Pro
                 if (performance.now() > deadline) {
                     const name = noiseName();
                     scene.dispose();
-                    throw new Error(`The OpenPBR material with fuzz was not ready within ${timeoutMs} ms (blue noise texture: ${name})`);
+                    throw new Error(`The anisotropic OpenPBR material was not ready within ${timeoutMs} ms (blue noise texture: ${name})`);
                 }
                 await new Promise((resolve) => setTimeout(resolve, 16));
             }
@@ -81,7 +80,7 @@ async function renderFuzzSphereAsync(page: Page, useFallbackImage: boolean): Pro
             const result = {
                 pixel: Array.from(pixel),
                 noiseName: noiseName(),
-                samplesFuzz: !!effect?.defines.split("\n").includes("#define FUZZ"),
+                samplesAnisotropy: !!effect?.defines.split("\n").includes("#define ANISOTROPIC"),
                 warningLogged: BABYLON.Logger.LogCache.includes("blue noise"),
             };
             // Disposing the scene releases its blue noise texture, so the next scene requests it again.
@@ -93,7 +92,7 @@ async function renderFuzzSphereAsync(page: Page, useFallbackImage: boolean): Pro
 }
 
 /**
- * Registers the tests of an OpenPBR material with fuzz whose blue noise texture fails to load.
+ * Registers the tests of an anisotropic OpenPBR material whose blue noise texture fails to load.
  * @param engineName the engine to run the tests with ("webgl2" or "webgpu")
  */
 export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "webgpu") {
@@ -104,7 +103,7 @@ export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "we
     // What the engine loads in place of a texture that fails to load: its fallback image by default, or nothing, as after a
     // content security policy blocked an image (Babylon then turns the fallback image off) or when an application turns it off.
     for (const engineFallback of ["no fallback image", "fallback image"] as const) {
-        test(`OpenPBR with fuzz renders with generated blue noise when the blue noise texture fails to load, with the engine's ${engineFallback} (${engineName})`, async ({
+        test(`OpenPBR with anisotropy renders with generated blue noise when the blue noise texture fails to load, with the engine's ${engineFallback} (${engineName})`, async ({
             page,
         }) => {
             test.setTimeout(2 * ReadyTimeoutMs + 30000);
@@ -120,14 +119,14 @@ export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "we
             });
             await preparePageAsync(page, engineName);
 
-            const failed = await renderFuzzSphereAsync(page, engineFallback === "fallback image");
-            expect(failed.samplesFuzz, "the effect samples the blue noise for fuzz").toBe(true);
+            const failed = await renderAnisotropicSphereAsync(page, engineFallback === "fallback image");
+            expect(failed.samplesAnisotropy, "the effect samples the blue noise for anisotropy").toBe(true);
             expect(failed.noiseName, "the first scene's blue noise texture is the generated one").toBe("OpenPBRGeneratedBlueNoise");
             expect(failed.warningLogged, "the failed blue noise load is logged").toBe(true);
 
             failNoise = false;
-            const loaded = await renderFuzzSphereAsync(page, engineFallback === "fallback image");
-            expect(loaded.samplesFuzz, "the effect samples the blue noise for fuzz").toBe(true);
+            const loaded = await renderAnisotropicSphereAsync(page, engineFallback === "fallback image");
+            expect(loaded.samplesAnisotropy, "the effect samples the blue noise for anisotropy").toBe(true);
             expect(loaded.noiseName, "the second scene's blue noise texture is the one served").toContain("blue_noise_rgb.png");
             expect(loaded.warningLogged, "the second scene logs no failure").toBe(false);
 
@@ -147,7 +146,7 @@ export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "we
         });
     }
 
-    test(`OpenPBR without fuzz renders without requesting the blue noise texture, and with fuzz once it fails to load (${engineName})`, async ({ page }) => {
+    test(`OpenPBR with fuzz but no anisotropy renders without requesting the blue noise texture, and with anisotropy once it fails to load (${engineName})`, async ({ page }) => {
         test.setTimeout(3 * ReadyTimeoutMs + 30000);
         let noiseRequests = 0;
         let releaseNoise!: () => void;
@@ -159,7 +158,7 @@ export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "we
         });
         try {
             await preparePageAsync(page, engineName);
-            const plainPixel = await page.evaluate(
+            const plain = await page.evaluate(
                 async ({ timeoutMs, size }) => {
                     const BABYLON = window.BABYLON;
                     const scene = new BABYLON.Scene(window.engine!);
@@ -167,12 +166,14 @@ export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "we
                     camera.setTarget(BABYLON.Vector3.Zero());
                     const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
                     light.intensity = 2;
-                    const createSphere = (name: string, fuzz: boolean) => {
+                    const createSphere = (name: string, anisotropic: boolean) => {
                         const sphere = BABYLON.MeshBuilder.CreateSphere(name, { diameter: 2, segments: 32 }, scene);
                         const material = new BABYLON.OpenPBRMaterial(name, scene);
                         material.baseColor = new BABYLON.Color3(0.8, 0.8, 0.8);
                         material.specularRoughness = 0.5;
-                        material.fuzzWeight = fuzz ? 1 : 0;
+                        // The fuzz layer evaluates analytic fits and doesn't sample the noise; anisotropy does.
+                        material.fuzzWeight = 1;
+                        material.specularRoughnessAnisotropy = anisotropic ? 0.8 : 0;
                         sphere.material = material;
                         const target = new BABYLON.RenderTargetTexture(name, size, scene);
                         target.activeCamera = camera;
@@ -193,74 +194,81 @@ export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "we
                     const deadline = performance.now() + timeoutMs;
                     while (!scene.isReady() || !plain.target.isReadyForRendering()) {
                         if (performance.now() > deadline) {
-                            throw new Error(`The scene with an OpenPBR material without fuzz was not ready within ${timeoutMs} ms`);
+                            throw new Error(`The scene with an OpenPBR material without anisotropy was not ready within ${timeoutMs} ms`);
                         }
                         await new Promise((resolve) => setTimeout(resolve, 16));
                     }
-                    return await renderCenterAsync(plain.target);
+                    const effect = plain.sphere.subMeshes[0]._getDrawWrapper(plain.target.renderPassId)?.effect;
+                    return { pixel: await renderCenterAsync(plain.target), samplesFuzz: !!effect?.defines.split("\n").includes("#define FUZZ") };
                 },
                 { timeoutMs: ReadyTimeoutMs, size: TargetSize }
             );
+            const plainPixel = plain.pixel;
+            expect(plain.samplesFuzz, "the sphere without anisotropy renders its fuzz").toBe(true);
             for (let channel = 0; channel < 3; channel++) {
-                expect(plainPixel[channel], `the sphere without fuzz is lit: ${JSON.stringify(plainPixel)}`).toBeGreaterThan(64);
+                expect(plainPixel[channel], `the sphere without anisotropy is lit: ${JSON.stringify(plainPixel)}`).toBeGreaterThan(64);
             }
-            expect(plainPixel[2] - plainPixel[0], `the sphere without fuzz is drawn: ${JSON.stringify(plainPixel)}`).toBeLessThan(32);
-            expect(noiseRequests, "a scene without fuzz doesn't request the blue noise texture").toBe(0);
+            expect(plainPixel[2] - plainPixel[0], `the sphere without anisotropy is drawn: ${JSON.stringify(plainPixel)}`).toBeLessThan(32);
+            expect(noiseRequests, "a scene with fuzz but no anisotropy doesn't request the blue noise texture").toBe(0);
 
-            // A material with fuzz requests the noise and waits for it: check it until its effect is ready.
-            const fuzzReady = await page.evaluate(async (timeoutMs) => {
+            // An anisotropic material requests the noise and waits for it: check it until its effect is ready.
+            const anisotropicReady = await page.evaluate(async (timeoutMs) => {
                 type Case = {
                     createSphere: (
                         name: string,
-                        fuzz: boolean
+                        anisotropic: boolean
                     ) => { sphere: InstanceType<typeof window.BABYLON.Mesh>; target: InstanceType<typeof window.BABYLON.RenderTargetTexture> };
                 };
-                const blueNoiseCase = (window as unknown as { blueNoiseCase: Case & { fuzz: unknown } }).blueNoiseCase;
-                const fuzz = blueNoiseCase.createSphere("fuzz", true);
-                blueNoiseCase.fuzz = fuzz;
+                const blueNoiseCase = (window as unknown as { blueNoiseCase: Case & { anisotropic: unknown } }).blueNoiseCase;
+                const anisotropic = blueNoiseCase.createSphere("anisotropic", true);
+                blueNoiseCase.anisotropic = anisotropic;
                 const deadline = performance.now() + timeoutMs;
                 for (;;) {
-                    const ready = fuzz.target.isReadyForRendering();
-                    if (ready || fuzz.sphere.subMeshes[0]._getDrawWrapper(fuzz.target.renderPassId)?.effect?.isReady()) {
+                    const ready = anisotropic.target.isReadyForRendering();
+                    if (ready || anisotropic.sphere.subMeshes[0]._getDrawWrapper(anisotropic.target.renderPassId)?.effect?.isReady()) {
                         return ready;
                     }
                     if (performance.now() > deadline) {
-                        throw new Error(`The effect of the OpenPBR material with fuzz was not ready within ${timeoutMs} ms`);
+                        throw new Error(`The effect of the anisotropic OpenPBR material was not ready within ${timeoutMs} ms`);
                     }
                     await new Promise((resolve) => setTimeout(resolve, 16));
                 }
             }, ReadyTimeoutMs);
-            expect(fuzzReady, "the material with fuzz is not ready while the blue noise texture is held back").toBe(false);
-            await expect.poll(() => noiseRequests, { message: "the material with fuzz requests the blue noise texture" }).toBe(1);
+            expect(anisotropicReady, "the anisotropic material is not ready while the blue noise texture is held back").toBe(false);
+            await expect.poll(() => noiseRequests, { message: "the anisotropic material requests the blue noise texture" }).toBe(1);
 
             releaseNoise();
-            const fuzzPixel = await page.evaluate(async (timeoutMs) => {
+            const anisotropicPixel = await page.evaluate(async (timeoutMs) => {
                 type Target = InstanceType<typeof window.BABYLON.RenderTargetTexture>;
-                const { scene, fuzz, renderCenterAsync } = (
+                const { scene, anisotropic, renderCenterAsync } = (
                     window as unknown as {
-                        blueNoiseCase: { scene: InstanceType<typeof window.BABYLON.Scene>; fuzz: { target: Target }; renderCenterAsync: (target: Target) => Promise<number[]> };
+                        blueNoiseCase: {
+                            scene: InstanceType<typeof window.BABYLON.Scene>;
+                            anisotropic: { target: Target };
+                            renderCenterAsync: (target: Target) => Promise<number[]>;
+                        };
                     }
                 ).blueNoiseCase;
                 const deadline = performance.now() + timeoutMs;
-                while (!fuzz.target.isReadyForRendering()) {
+                while (!anisotropic.target.isReadyForRendering()) {
                     if (performance.now() > deadline) {
-                        throw new Error(`The OpenPBR material with fuzz was not ready within ${timeoutMs} ms of the failed blue noise load`);
+                        throw new Error(`The anisotropic OpenPBR material was not ready within ${timeoutMs} ms of the failed blue noise load`);
                     }
                     await new Promise((resolve) => setTimeout(resolve, 16));
                 }
-                const pixel = await renderCenterAsync(fuzz.target);
+                const pixel = await renderCenterAsync(anisotropic.target);
                 scene.dispose();
                 return pixel;
             }, ReadyTimeoutMs);
             for (let channel = 0; channel < 3; channel++) {
-                expect(fuzzPixel[channel], `the sphere with fuzz is lit: ${JSON.stringify(fuzzPixel)}`).toBeGreaterThan(64);
+                expect(anisotropicPixel[channel], `the anisotropic sphere is lit: ${JSON.stringify(anisotropicPixel)}`).toBeGreaterThan(64);
             }
         } finally {
             releaseNoise();
         }
     });
 
-    test(`OpenPBR with fuzz loads the blue noise texture through the scene's offline provider (${engineName})`, async ({ page }) => {
+    test(`OpenPBR with anisotropy loads the blue noise texture through the scene's offline provider (${engineName})`, async ({ page }) => {
         test.setTimeout(ReadyTimeoutMs + 30000);
         let noiseRequests = 0;
         await page.route("**/blue_noise_rgb.png", async (route) => {
@@ -294,9 +302,9 @@ export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "we
                 const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
                 light.intensity = 2;
                 const sphere = BABYLON.MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
-                const material = new BABYLON.OpenPBRMaterial("fuzz", scene);
+                const material = new BABYLON.OpenPBRMaterial("anisotropic", scene);
                 material.baseColor = new BABYLON.Color3(0.8, 0.8, 0.8);
-                material.fuzzWeight = 1;
+                material.specularRoughnessAnisotropy = 0.8;
                 sphere.material = material;
                 const target = new BABYLON.RenderTargetTexture("target", size, scene);
                 target.activeCamera = camera;
@@ -305,7 +313,7 @@ export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "we
                 const deadline = performance.now() + timeoutMs;
                 while (!target.isReadyForRendering()) {
                     if (performance.now() > deadline) {
-                        throw new Error(`The OpenPBR material with fuzz was not ready within ${timeoutMs} ms`);
+                        throw new Error(`The anisotropic OpenPBR material was not ready within ${timeoutMs} ms`);
                     }
                     await new Promise((resolve) => setTimeout(resolve, 16));
                 }
