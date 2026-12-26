@@ -2391,6 +2391,18 @@ export class VertexData implements IVertexDataLike {
             vertexData.set(matricesWeights, VertexBuffer.MatricesWeightsKind);
         }
 
+        // matricesIndicesExtra
+        const matricesIndicesExtra = parsedVertexData.matricesIndicesExtra;
+        if (matricesIndicesExtra) {
+            vertexData.set(matricesIndicesExtra, VertexBuffer.MatricesIndicesExtraKind);
+        }
+
+        // matricesWeightsExtra
+        const matricesWeightsExtra = parsedVertexData.matricesWeightsExtra;
+        if (matricesWeightsExtra) {
+            vertexData.set(matricesWeightsExtra, VertexBuffer.MatricesWeightsExtraKind);
+        }
+
         // indices
         const indices = parsedVertexData.indices;
         if (indices) {
@@ -2422,6 +2434,16 @@ export class VertexData implements IVertexDataLike {
      */
     public static ImportVertexData(parsedVertexData: any, geometry: Geometry) {
         const vertexData = VertexData.Parse(parsedVertexData);
+
+        // Files can store the four extra bone indices of a vertex packed in one integer
+        const extraIndices = parsedVertexData.matricesIndicesExtra;
+        if (extraIndices && !parsedVertexData.matricesIndicesExtraExpanded && !extraIndices._isExpanded) {
+            const expandedIndices: number[] = [];
+            for (const packedIndices of extraIndices) {
+                expandedIndices.push(packedIndices & 0xff, (packedIndices >> 8) & 0xff, (packedIndices >> 16) & 0xff, (packedIndices >> 24) & 0xff);
+            }
+            vertexData.matricesIndicesExtra = expandedIndices;
+        }
 
         geometry.setAllVerticesData(vertexData, parsedVertexData.updatable);
     }

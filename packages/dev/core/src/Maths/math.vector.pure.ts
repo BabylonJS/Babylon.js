@@ -657,8 +657,10 @@ export class Vector2 implements Vector<Tuple<number, 2>, IVector2Like>, IVector2
     public rotateToRef<T extends IVector2Like>(angle: number, result: T): T {
         const cos = Math.cos(angle);
         const sin = Math.sin(angle);
-        result.x = cos * this.x - sin * this.y;
-        result.y = sin * this.x + cos * this.y;
+        const x = cos * this.x - sin * this.y;
+        const y = sin * this.x + cos * this.y;
+        result.x = x;
+        result.y = y;
         return result;
     }
 
@@ -7813,18 +7815,27 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
         const m = result._m;
         if (c < -1 + Epsilon) {
             // from and to are colinear and opposite direction.
-            // compute a PI rotation on Y axis
-            m[0] = -1;
-            m[1] = 0;
-            m[2] = 0;
+            // compute a PI rotation on the axis perpendicular to from that is the closest to the Y or Z axis
+            const d = useYAxisForCoplanar ? from._y : from._z;
+            const axis = MathTmp.Vector3[0];
+            axis.copyFromFloats(-d * from._x, (useYAxisForCoplanar ? 1 : 0) - d * from._y, (useYAxisForCoplanar ? 0 : 1) - d * from._z);
+            if (axis.lengthSquared() < Epsilon) {
+                // from is along that axis, use the X axis instead
+                axis.copyFromFloats(1 - from._x * from._x, -from._x * from._y, -from._x * from._z);
+            }
+            axis.normalize();
+
+            m[0] = 2 * axis._x * axis._x - 1;
+            m[1] = 2 * axis._x * axis._y;
+            m[2] = 2 * axis._x * axis._z;
             m[3] = 0;
-            m[4] = 0;
-            m[5] = useYAxisForCoplanar ? 1 : -1;
-            m[6] = 0;
+            m[4] = m[1];
+            m[5] = 2 * axis._y * axis._y - 1;
+            m[6] = 2 * axis._y * axis._z;
             m[7] = 0;
-            m[8] = 0;
-            m[9] = 0;
-            m[10] = useYAxisForCoplanar ? -1 : 1;
+            m[8] = m[2];
+            m[9] = m[6];
+            m[10] = 2 * axis._z * axis._z - 1;
             m[11] = 0;
         } else {
             const v = Vector3.Cross(to, from);

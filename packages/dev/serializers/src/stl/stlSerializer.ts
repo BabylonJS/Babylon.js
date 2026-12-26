@@ -2,6 +2,8 @@ import { Mesh } from "core/Meshes/mesh";
 import { InstancedMesh } from "core/Meshes/instancedMesh";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Vector3 } from "core/Maths/math.vector";
+import { type Material } from "core/Materials/material";
+import { type Nullable } from "core/types";
 
 const FacetNormalPattern =
     /normal[\s]+([-+]?[0-9]+(?:\.[0-9]*)?(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)/;
@@ -70,8 +72,9 @@ export class STLExport {
     ): any {
         //Binary support adapted from https://gist.github.com/paulkaplan/6d5f0ab2c7e8fdc68a61
 
-        const getFaceData = function (indices: any, vertices: any, i: number) {
-            const id = [indices[i] * 3, indices[i + 1] * 3, indices[i + 2] * 3];
+        const getFaceData = function (indices: any, vertices: any, i: number, isReversed: boolean) {
+            const [offset1, offset2] = isReversed ? [2, 1] : [1, 2];
+            const id = [indices[i] * 3, indices[i + offset1] * 3, indices[i + offset2] * 3];
             const v = [
                 new Vector3(vertices[id[0]], vertices[id[0] + 2], vertices[id[0] + 1]),
                 new Vector3(vertices[id[1]], vertices[id[1] + 2], vertices[id[1] + 1]),
@@ -116,6 +119,26 @@ export class STLExport {
             }
         };
 
+        const isWindingReversed = function (sourceMesh: Mesh, material: Nullable<Material>) {
+            // The glTF, FBX and USD loaders keep the winding of the file and set the side orientation of the mesh instead.
+            // The hint compares that orientation with the handedness of the scene when it was set, which may have changed since.
+            const isMeshReversed = sourceMesh._internalAbstractMeshDataInfo._sideOrientationHint;
+            const isMaterialReversed = !!material && material._getEffectiveOrientation(sourceMesh) !== sourceMesh.sideOrientation;
+            return isMeshReversed !== isMaterialReversed;
+        };
+
+        const getReversedFacets = function (mesh: InstancedMesh | Mesh, facetCount: number) {
+            const sourceMesh = mesh instanceof InstancedMesh ? mesh.sourceMesh : mesh;
+            // getVerticesData applies the world matrix without flipping the faces, unlike the baking
+            const isMirrored = supportInstancedMeshes && mesh.getWorldMatrix().determinant() < 0;
+            const reversedFacets: boolean[] = new Array(Math.ceil(facetCount)).fill(isWindingReversed(sourceMesh, null) !== isMirrored);
+            for (const subMesh of sourceMesh.subMeshes ?? []) {
+                const isReversed = isWindingReversed(sourceMesh, subMesh.getMaterial()) !== isMirrored;
+                reversedFacets.fill(isReversed, subMesh.indexStart / 3, (subMesh.indexStart + subMesh.indexCount) / 3);
+            }
+            return reversedFacets;
+        };
+
         if (supportInstancedMeshes) {
             doNotBakeTransform = true;
         }
@@ -157,9 +180,10 @@ export class STLExport {
             }
             const vertices = getVerticesData(mesh);
             const indices = mesh.getIndices() || [];
+            const reversedFacets = getReversedFacets(mesh, indices.length / 3);
 
             for (let i = 0; i < indices.length; i += 3) {
-                const fd = getFaceData(indices, vertices, i);
+                const fd = getFaceData(indices, vertices, i, reversedFacets[i / 3]);
 
                 if (binary) {
                     offset = writeVector(data, offset, fd.n, isLittleEndian);

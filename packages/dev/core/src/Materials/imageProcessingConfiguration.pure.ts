@@ -14,6 +14,7 @@ import { SerializationHelper } from "../Misc/decorators.serialization";
 import { type IImageProcessingConfigurationDefines } from "./imageProcessingConfiguration.defines";
 import { PrepareSamplersForImageProcessing, PrepareUniformsForImageProcessing } from "./imageProcessingConfiguration.functions";
 import { RegisterClass } from "../Misc/typeStore";
+import { BeginMaterialDirtyBatch, EndMaterialDirtyBatch, IsMaterialDirtyObserver } from "./materialDirtyBatch.functions";
 
 /**
  * This groups together the common properties used for image processing either in direct forward pass
@@ -555,7 +556,28 @@ export class ImageProcessingConfiguration {
      * Method called each time the image processing information changes requires to recompile the effect.
      */
     protected _updateParameters(): void {
-        this.onUpdateParameters.notifyObservers(this);
+        // Every material using the configuration marks its submeshes from its observer. Consecutive observers of materials that only run
+        // Material's own marking code mark them in a batch, which walks each scene once for all of them. The batch is applied before any
+        // other observer runs and when the dispatch ends (Observable calls the hook with null), so no other code, and no nested dispatch
+        // (an observer notifying the observers again), returns with markings pending
+        const observable = this.onUpdateParameters;
+        const previousOnBeforeObserver = observable._onBeforeObserver;
+        let batchOpen = false;
+        observable._onBeforeObserver = (observer) => {
+            const deferred = !!observer && IsMaterialDirtyObserver(observer);
+            if (deferred && !batchOpen) {
+                batchOpen = true;
+                BeginMaterialDirtyBatch();
+            } else if (!deferred && batchOpen) {
+                batchOpen = false;
+                EndMaterialDirtyBatch();
+            }
+        };
+        try {
+            observable.notifyObservers(this);
+        } finally {
+            observable._onBeforeObserver = previousOnBeforeObserver;
+        }
     }
 
     /**

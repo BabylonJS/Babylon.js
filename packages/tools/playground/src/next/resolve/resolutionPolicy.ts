@@ -1,3 +1,4 @@
+import { Logger } from "core/Misc/logger";
 import { init, parse } from "es-module-lexer";
 
 import { type DeepReadonly, type IFrameworkPin, type IPlaygroundDocument, type IResolutionSnapshot, type IResolvedDependency } from "../contracts";
@@ -8,6 +9,7 @@ import { IsRelativeImport, ResolveLocalSpecifier } from "./localModules";
 export const ResolutionPolicyVersion = 3;
 
 const EsmCdnBase = "https://esm.sh/";
+const PackageSpecifier = /^(?:@[\w.-]+\/)?[\w.-]+(?:\/[\w.-]+)*$/;
 const ExactVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/;
 const FrameworkBundleNames = new Map<string, string>([
     ["@babylonjs/addons", "babylonjs.addons.esm.js"],
@@ -77,7 +79,20 @@ export interface IResolutionOptions {
 
 export type PackageVersionResolver = (packageName: string, signal?: AbortSignal) => Promise<string>;
 
-function PackageNameFromSpecifier(specifier: string): string {
+/**
+ * @param specifier The authored import.
+ * @returns Whether it names an npm package or package subpath for IntelliSense.
+ */
+export function IsBarePackageSpecifier(specifier: string): boolean {
+    return PackageSpecifier.test(specifier) && !specifier.split("/").some((part) => part === "." || part === "..");
+}
+
+/**
+ * @internal
+ * @param specifier The bare package import, optionally with a subpath.
+ * @returns The package name including its scope, if any.
+ */
+export function PackageNameFromSpecifier(specifier: string): string {
     if (specifier.startsWith("@")) {
         return specifier.split("/").slice(0, 2).join("/");
     }
@@ -137,7 +152,13 @@ function FrameworkBaseUrl(framework: Readonly<IFrameworkPin>, options: Readonly<
     }
 }
 
-function CreateThirdPartyCdnUrl(specifier: string, version: string): string {
+/**
+ * @internal
+ * @param specifier The bare package import.
+ * @param version The exact package version.
+ * @returns The package or subpath URL on the ESM CDN.
+ */
+export function CreateThirdPartyCdnUrl(specifier: string, version: string): string {
     const packageName = PackageNameFromSpecifier(specifier);
     const subpath = PackageSubpath(specifier, packageName);
     return `${EsmCdnBase}${packageName}@${version}${subpath}`;
@@ -184,6 +205,84 @@ function SavedPackageVersions(document: DeepReadonly<IPlaygroundDocument>, speci
         versions.set(packageName, saved);
     }
     return { active, unused };
+}
+
+async function ResolvePackagePinAsync(
+    specifier: string,
+    saved: ReturnType<typeof SavedPackageVersions>,
+    resolvePackageVersion: PackageVersionResolver,
+    signal?: AbortSignal
+): Promise<IResolvedDependency> {
+    const packageName = PackageNameFromSpecifier(specifier);
+    const versions = saved.active.get(packageName);
+    if (versions && versions.size > 1) {
+        throw new Error(`Conflicting saved versions for '${packageName}': ${[...versions].sort().join(", ")}.`);
+    }
+    const fallback = saved.unused.get(packageName);
+    const version = versions ? [...versions][0] : fallback?.size === 1 ? [...fallback][0] : await resolvePackageVersion(packageName, signal);
+    if (!ExactVersion.test(version)) {
+        throw new Error(`Unable to resolve '${packageName}' to an exact npm version.`);
+    }
+    if (!versions) {
+        saved.active.set(packageName, new Set([version]));
+    }
+    return { specifier, version, url: CreateThirdPartyCdnUrl(specifier, version), immutable: true };
+}
+
+/**
+ * Resolves authored package imports independently of local compilation and runtime validation.
+ * @param document Document whose saved pins and overrides apply.
+ * @param imports Specifiers collected from authored files.
+ * @param resolvePackageVersion Resolves an npm package to an exact version.
+ * @param readRuntimeImportsAsync Reads imports that survive TypeScript emit if saved pins disagree.
+ * @param signal Optional cancellation signal.
+ * @returns Canonical package pins for the editor.
+ */
+export async function ResolveTypingPinsAsync(
+    document: DeepReadonly<IPlaygroundDocument>,
+    imports: readonly string[],
+    resolvePackageVersion: PackageVersionResolver,
+    readRuntimeImportsAsync: () => Promise<readonly string[]>,
+    signal?: AbortSignal
+): Promise<IResolutionSnapshot> {
+    const specifiers = new Set(
+        imports.filter(
+            (specifier) =>
+                IsBarePackageSpecifier(specifier) && !NodeBuiltins.has(PackageNameFromSpecifier(specifier)) && !Object.prototype.hasOwnProperty.call(document.imports, specifier)
+        )
+    );
+    const saved = SavedPackageVersions(document, specifiers);
+    let runtimePackages: Set<string> | undefined;
+    let runtimeSaved: ReturnType<typeof SavedPackageVersions> | undefined;
+    if ([...saved.active].some(([name, versions]) => new Set([...versions, ...(saved.unused.get(name) ?? [])]).size > 1)) {
+        const runtimeImports = new Set((await readRuntimeImportsAsync()).filter((specifier) => !Object.prototype.hasOwnProperty.call(document.imports, specifier)));
+        runtimePackages = new Set([...runtimeImports].map(PackageNameFromSpecifier));
+        runtimeSaved = SavedPackageVersions(document, runtimeImports);
+    }
+    const dependencies: Record<string, IResolvedDependency> = Object.create(null);
+    const failed = new Set<string>();
+    for (const specifier of specifiers) {
+        signal?.throwIfAborted();
+        const packageName = PackageNameFromSpecifier(specifier);
+        if (failed.has(packageName)) {
+            continue;
+        }
+        try {
+            // Match the runtime resolver's sequential registry lookup.
+            // eslint-disable-next-line no-await-in-loop
+            dependencies[specifier] = await ResolvePackagePinAsync(
+                specifier,
+                runtimeSaved && runtimePackages?.has(packageName) ? runtimeSaved : saved,
+                resolvePackageVersion,
+                signal
+            );
+        } catch (error) {
+            signal?.throwIfAborted();
+            failed.add(packageName);
+            Logger.Warn(`Playground IntelliSense could not resolve '${packageName}': ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
+    return { policyVersion: ResolutionPolicyVersion, dependencies };
 }
 
 async function CollectImports(modules: Readonly<Record<string, string>>): Promise<Set<string>> {
@@ -239,7 +338,7 @@ export async function ResolveDependenciesAsync(
         specifiers.add("@babylonjs/core");
         specifiers.add("@babylonjs/inspector");
     }
-    const { active, unused } = SavedPackageVersions(document, specifiers);
+    const saved = SavedPackageVersions(document, specifiers);
     let manifest: Awaited<ReturnType<typeof LoadFrameworkManifestAsync>> | undefined;
 
     for (const specifier of specifiers) {
@@ -287,24 +386,11 @@ export async function ResolveDependenciesAsync(
             continue;
         }
 
-        const versions = active.get(packageName);
-        if (versions && versions.size > 1) {
-            throw new Error(`Conflicting saved versions for '${packageName}': ${[...versions].sort().join(", ")}.`);
-        }
-
-        const fallback = unused.get(packageName);
         // Package resolutions are independent, but sequential lookup avoids bursting the registry for small snippets.
         // eslint-disable-next-line no-await-in-loop
-        const version = versions ? [...versions][0] : fallback?.size === 1 ? [...fallback][0] : await resolvePackageVersion(packageName, signal);
-        if (!ExactVersion.test(version)) {
-            throw new Error(`Unable to resolve '${packageName}' to an exact npm version.`);
-        }
-        if (!versions) {
-            active.set(packageName, new Set([version]));
-        }
-        const url = CreateThirdPartyCdnUrl(specifier, version);
-        importMap[specifier] = url;
-        dependencies[specifier] = { specifier, version, url, immutable: true };
+        const pin = await ResolvePackagePinAsync(specifier, saved, resolvePackageVersion, signal);
+        importMap[specifier] = pin.url;
+        dependencies[specifier] = pin;
     }
 
     return {

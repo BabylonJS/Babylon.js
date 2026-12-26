@@ -41,6 +41,24 @@ const ColorTexels = [
     [250, 250, 20, 255],
 ];
 
+// RGBA texels of a 2x2 image that replaces another, whose red differs from that of the color texels.
+const ReplacementTexels = [
+    [10, 240, 130, 255],
+    [130, 20, 60, 255],
+    [40, 90, 200, 255],
+    [5, 150, 250, 255],
+];
+// The 5-bit red of a 2x2 RGB565 weight map, and the byte each reads back as.
+const Rgb565Reds = [4, 27, 12, 20];
+const Rgb565RedBytes = Rgb565Reds.map((red) => Math.round((red * 255) / 31));
+// Linear RGB of a 2x2 float color texture, dark enough that quantizing them to bytes before encoding them as sRGB shows.
+const DarkFloatColors = [
+    [0.002, 0.0005, 0.01],
+    [0.05, 0.2, 0.5],
+    [0.0001, 0.003, 0.04],
+    [0.7, 0.9, 1],
+];
+
 const channel = (texels: number[][], index: number) => texels.map((texel) => texel[index]);
 // The linear RGB of texels as the renderer reads them, from sRGB or linear bytes.
 const linearRgb = (texels: number[][], srgb: boolean) =>
@@ -1073,65 +1091,76 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         });
     }
 
-    // Which bake fails once it has made its texture: the sRGB copy of a color that stores linear RGB, or the repacked
-    // weight read from red.
+    // Which bake fails, and how, once it has made its texture: the sRGB copy of a color that stores linear RGB, or the
+    // repacked weight read from red, whose texels cannot be read back, or whose image cannot be encoded.
     for (const bake of ["SpecularColorTexture", "SpecularWeightTexture"] as const) {
-        test(`releases a specular texture whose bake fails (${bake})`, async () => {
-            const result = await page.evaluate(
-                async ({ bake, weightTexels, colorTexels }) => {
-                    const scene = window.scene!;
-                    const engine = scene.getEngine();
-                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
-                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
-                    box.material = mat;
-                    const createTexture = (name: string, texels: number[][]) => {
-                        const texture = new BABYLON.RawTexture(new Uint8Array(texels.flat()), 2, 2, BABYLON.Constants.TEXTUREFORMAT_RGBA, scene, false);
-                        texture.name = name;
-                        return texture;
-                    };
-                    if (bake === "SpecularColorTexture") {
-                        mat.specularColorTexture = createTexture("color", colorTexels);
-                        mat.specularColorTexture.gammaSpace = false;
-                    } else {
-                        mat.specularWeightTexture = createTexture("weight", weightTexels);
-                    }
-
-                    // The scene makes textures of its own once its materials are ready, before the export starts.
-                    await scene.whenReadyAsync();
-                    // Make the bake fail when it renders the texture it has made.
-                    const render = BABYLON.ProceduralTexture.prototype.render;
-                    let baked = false;
-                    BABYLON.ProceduralTexture.prototype.render = function (this: InstanceType<typeof BABYLON.ProceduralTexture>, ...args: Parameters<typeof render>) {
-                        if (this.name === bake) {
-                            baked = true;
-                            throw new Error("Forced bake failure");
+        for (const failure of ["readback", "encoding"] as const) {
+            test(`fails the export and releases its texture when a specular bake fails (${bake}, ${failure})`, async () => {
+                await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+                const result = await page.evaluate(
+                    async ({ bake, failure, weightTexels, colorTexels }) => {
+                        const scene = window.scene!;
+                        const engine = scene.getEngine();
+                        const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                        const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                        box.material = mat;
+                        const createTexture = (name: string, texels: number[][]) => {
+                            const texture = new BABYLON.RawTexture(new Uint8Array(texels.flat()), 2, 2, BABYLON.Constants.TEXTUREFORMAT_RGBA, scene, false);
+                            texture.name = name;
+                            return texture;
+                        };
+                        const source = bake === "SpecularColorTexture" ? createTexture("color", colorTexels) : createTexture("weight", weightTexels);
+                        if (bake === "SpecularColorTexture") {
+                            source.gammaSpace = false;
+                            mat.specularColorTexture = source;
+                        } else {
+                            mat.specularWeightTexture = source;
                         }
-                        return render.apply(this, args);
-                    };
-                    const textureCount = engine.getLoadedTexturesCache().length;
-                    let error: string | null = null;
-                    try {
-                        await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
-                    } catch (e) {
-                        error = String(e);
-                    }
-                    BABYLON.ProceduralTexture.prototype.render = render;
-                    return {
-                        error,
-                        baked,
-                        bakesLeft: scene.textures.filter((texture) => texture.name === bake).length,
-                        textureCount,
-                        textureCountAfter: engine.getLoadedTexturesCache().length,
-                    };
-                },
-                { bake, weightTexels: WeightTexels, colorTexels: ColorTexels }
-            );
 
-            expect(result.baked, "the bake made its texture").toBe(true);
-            expect(result.error, "the export fails as forced").toContain("Forced bake failure");
-            expect(result.bakesLeft, "the texture of the failed bake is not left in the scene").toBe(0);
-            expect(result.textureCountAfter, "no texture made for the export is left behind").toBe(result.textureCount);
-        });
+                        // The scene makes textures of its own once its materials are ready, before the export starts.
+                        await scene.whenReadyAsync();
+                        // Note the bake as it makes its texture, which is named after it.
+                        let baked = false;
+                        scene.onNewTextureAddedObservable.add((texture) => {
+                            queueMicrotask(() => {
+                                baked ||= texture.name === bake;
+                            });
+                        });
+                        const toBlob = BABYLON.Tools.ToBlob;
+                        if (failure === "readback") {
+                            source.readPixels = () => Promise.reject(new Error("Forced readback failure"));
+                        } else {
+                            BABYLON.Tools.ToBlob = (_canvas, successCallback) => successCallback(null);
+                        }
+                        const textureCount = engine.getLoadedTexturesCache().length;
+                        const outcome = await Promise.race([
+                            BABYLON.GLTF2Export.GLTFAsync(scene, "rt").then(
+                                () => ({ error: null }),
+                                (e) => ({ error: String(e) })
+                            ),
+                            new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+                        ]);
+                        BABYLON.Tools.ToBlob = toBlob;
+                        return {
+                            outcome,
+                            baked,
+                            bakesLeft: scene.textures.filter((texture) => texture.name === bake).length,
+                            textureCount,
+                            textureCountAfter: engine.getLoadedTexturesCache().length,
+                        };
+                    },
+                    { bake, failure, weightTexels: WeightTexels, colorTexels: ColorTexels }
+                );
+
+                expect(result.baked, "the bake made its texture").toBe(true);
+                // The export rejects with the failure rather than waiting for the bake.
+                expect(result.outcome, "the export fails as forced").toEqual({
+                    error: expect.stringContaining(failure === "readback" ? "Forced readback failure" : "Failed to convert canvas to blob"),
+                });
+                expect(result.bakesLeft, "the texture of the failed bake is not left in the scene").toBe(0);
+                expect(result.textureCountAfter, "no texture made for the export is left behind").toBe(result.textureCount);
+            });
+        }
     }
 
     // How the material changes while its specular color is baked: the color slot is cleared, with the weight packed
@@ -1431,54 +1460,597 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         expect(result.disposeObserversAfter).toBe(0);
     });
 
-    test("repacks a red weight map into bytes on an engine that cannot render to half floats", async () => {
-        const result = await page.evaluate(
-            async ({ weightTexels }) => {
+    // Exports an OpenPBR material whose specular maps are both baked, a weight map read from red and a color map that
+    // stores linear RGB, both with the texels of the weight map, whose alpha is below one, as they are or with the given
+    // change: every shader failing once the scene is ready, or one of the maps changed, to a weight map in an sRGB buffer,
+    // which the GPU decodes, or to maps WebGL cannot read back directly, which are read back by rendering them: a
+    // luminance weight map, an RGB565 weight map (whose 5-bit red is Rgb565Reds), or a dark RGB float color map. The
+    // export can start with the engine in states other than its defaults (callerStates): blending, without depth test or
+    // depth write, culling front faces wound clockwise, with a z offset and a stencil state, or once the engine has reset the
+    // states it caches (resetStates). It can also start without waiting for the scene to be ready, whose material then need
+    // not compile (exportWithoutWaitingForScene). Returns the
+    // texels of the exported weight and color images, the states of the engine before and after the export, and its WebGL
+    // version, or how the export ended otherwise.
+    const evaluateBakedSpecularExportAsync = async (
+        change: "none" | "shaderFailure" | "srgbBufferWeight" | "luminanceWeight" | "rgb565Weight" | "rgbFloatColor",
+        { callerStates = false, resetStates = false, exportWithoutWaitingForScene = false } = {}
+    ) =>
+        await page.evaluate(
+            async ({ change, callerStates, resetStates, exportWithoutWaitingForScene, weightTexels, darkFloatColors, rgb565Reds }) => {
                 const scene = window.scene!;
-                // An engine that can sample the weight map but cannot render to a half-float texture.
-                scene.getEngine().getCaps().textureHalfFloatRender = false;
+                const engine = scene.getEngine();
                 const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
                 const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
                 box.material = mat;
-                mat.specularWeightTexture = new BABYLON.RawTexture(
-                    new Uint8Array(weightTexels.flat()),
-                    2,
-                    2,
-                    BABYLON.Constants.TEXTUREFORMAT_RGBA,
-                    scene,
-                    false,
-                    false,
-                    BABYLON.Texture.BILINEAR_SAMPLINGMODE
-                );
-                // The type of the texture the weight is repacked into.
-                const repackedTypes: number[] = [];
-                const render = BABYLON.ProceduralTexture.prototype.render;
-                BABYLON.ProceduralTexture.prototype.render = function (this: InstanceType<typeof BABYLON.ProceduralTexture>, ...args: Parameters<typeof render>) {
-                    if (this.name === "SpecularWeightTexture") {
-                        repackedTypes.push(this.getInternalTexture()!.type);
-                    }
-                    return render.apply(this, args);
+                const createTexture = (name: string, srgbBuffer = false) => {
+                    const RGBA = BABYLON.Constants.TEXTUREFORMAT_RGBA;
+                    const texels = new Uint8Array(weightTexels.flat());
+                    const texture = new BABYLON.RawTexture(texels, 2, 2, RGBA, scene, false, false, undefined, undefined, undefined, srgbBuffer);
+                    texture.name = name;
+                    return texture;
                 };
+                if (change === "luminanceWeight") {
+                    // One row, so that the rows of single bytes need no alignment.
+                    const luminance = new Uint8Array(weightTexels.map((texel) => texel[0]));
+                    mat.specularWeightTexture = BABYLON.RawTexture.CreateLuminanceTexture(luminance, 4, 1, scene, false, false, BABYLON.Texture.NEAREST_SAMPLINGMODE);
+                    mat.specularWeightTexture.name = "weight";
+                } else if (change === "rgb565Weight") {
+                    // A green and blue of their own, which the weight leaves out.
+                    const texels = new Uint16Array(rgb565Reds.map((red, i) => (red << 11) | ((10 * i + 5) << 5) | (31 - i)));
+                    const RGB = BABYLON.Constants.TEXTUREFORMAT_RGB;
+                    const RGB565 = BABYLON.Constants.TEXTURETYPE_UNSIGNED_SHORT_5_6_5;
+                    mat.specularWeightTexture = new BABYLON.RawTexture(texels, 2, 2, RGB, scene, false, false, BABYLON.Texture.NEAREST_SAMPLINGMODE, RGB565);
+                    mat.specularWeightTexture.name = "weight";
+                } else {
+                    mat.specularWeightTexture = createTexture("weight", change === "srgbBufferWeight");
+                    if (change === "srgbBufferWeight" && !mat.specularWeightTexture.getInternalTexture()!._useSRGBBuffer) {
+                        return { outcome: { unsupported: true } };
+                    }
+                }
+                if (change === "rgbFloatColor") {
+                    if (!engine.getCaps().textureFloat) {
+                        return { outcome: { unsupported: true } };
+                    }
+                    // Sampled without filtering, which float textures need on engines that cannot filter them.
+                    const floats = new Float32Array(darkFloatColors.flat());
+                    const RGB = BABYLON.Constants.TEXTUREFORMAT_RGB;
+                    mat.specularColorTexture = new BABYLON.RawTexture(
+                        floats,
+                        2,
+                        2,
+                        RGB,
+                        scene,
+                        false,
+                        false,
+                        BABYLON.Texture.NEAREST_SAMPLINGMODE,
+                        BABYLON.Constants.TEXTURETYPE_FLOAT
+                    );
+                    mat.specularColorTexture.name = "color";
+                } else {
+                    mat.specularColorTexture = createTexture("color");
+                }
+                mat.specularColorTexture.gammaSpace = false;
 
-                const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                // The scene compiles the shaders of its material, before the export starts.
+                if (!exportWithoutWaitingForScene) {
+                    await scene.whenReadyAsync();
+                }
+                // States other than the defaults, as the engine can have them between the draws of a frame.
+                const callerStencil = new BABYLON.StencilState();
+                if (resetStates) {
+                    // The engine forgets the states it set, until it sets them again.
+                    engine.wipeCaches(true);
+                }
+                if (callerStates) {
+                    engine.setAlphaMode(BABYLON.Constants.ALPHA_COMBINE);
+                    engine.setState(true, 2, false, true, false, callerStencil);
+                    engine.setDepthBuffer(false);
+                    engine.setDepthWrite(false);
+                }
+                const readStates = () => {
+                    const { depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset } = engine.depthCullingState;
+                    const stencil = engine.stencilStateComposer.stencilMaterial === callerStencil;
+                    return { alphaMode: engine.getAlphaMode(), depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset, stencil };
+                };
+                const statesBefore = readStates();
+                if (change === "shaderFailure") {
+                    // Every shader compiled from now on fails, as one that fails to compile or link does.
+                    (engine as unknown as { _preparePipelineContextAsync: () => never })._preparePipelineContextAsync = () => {
+                        throw new Error("Forced shader failure");
+                    };
+                }
+                const outcome = await Promise.race([
+                    BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene }).then(
+                        (exported) => ({ exported }),
+                        (e) => ({ error: String(e) })
+                    ),
+                    new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+                ]);
+                if (!("exported" in outcome)) {
+                    return { outcome };
+                }
+                const statesAfter = readStates();
+                // A clear applies the states the export left to the WebGL context, which reports whether they are valid.
+                const gl = (engine as unknown as { _gl?: WebGLRenderingContext })._gl;
+                let afterClear = null;
+                if (gl) {
+                    for (let pending = 8; pending > 0 && gl.getError() !== gl.NO_ERROR; pending--) {
+                        // Drop the errors of earlier calls.
+                    }
+                    engine.clear(new BABYLON.Color4(0, 0, 0, 1), true, true);
+                    afterClear = { error: gl.getError(), blend: gl.isEnabled(gl.BLEND) };
+                }
+                const exported = outcome.exported;
                 const json = JSON.parse(exported.files["rt.gltf"] as string);
-                const info = json.materials[0].extensions.KHR_materials_specular.specularTexture;
-                const image = exported.files[json.images[json.textures[info.index].source].uri] as Blob;
-                // The canvas premultiplies the color by alpha, but keeps alpha as it is.
-                const bitmap = await createImageBitmap(image, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
-                const canvas = document.createElement("canvas");
-                canvas.width = bitmap.width;
-                canvas.height = bitmap.height;
-                const context = canvas.getContext("2d")!;
-                context.drawImage(bitmap, 0, 0);
-                const pixels = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
-                return { repackedTypes, alpha: [0, 1, 2, 3].map((i) => pixels[i * 4 + 3]) };
+                const specular = json.materials[0].extensions.KHR_materials_specular;
+                // The texels of an exported image, read back as the glTF loader loads it, which keeps the color of texels
+                // with a low alpha, unlike a 2D canvas.
+                const readImageAsync = async (info: { index: number }) => {
+                    const blob = exported.files[json.images[json.textures[info.index].source].uri] as Blob;
+                    const texture = new BABYLON.Texture("data:image", scene, {
+                        noMipmap: true,
+                        invertY: false,
+                        samplingMode: BABYLON.Texture.NEAREST_SAMPLINGMODE,
+                        buffer: new Uint8Array(await blob.arrayBuffer()),
+                        mimeType: "image/png",
+                    });
+                    await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([texture], resolve));
+                    const pixels = (await texture.readPixels()) as Uint8Array;
+                    texture.dispose();
+                    return [0, 1, 2, 3].map((i) => Array.from(pixels.slice(i * 4, i * 4 + 4)));
+                };
+                return {
+                    outcome: { error: null },
+                    statesBefore,
+                    statesAfter,
+                    afterClear,
+                    webGLVersion: engine.version,
+                    weight: await readImageAsync(specular.specularTexture),
+                    color: await readImageAsync(specular.specularColorTexture),
+                };
             },
-            { weightTexels: WeightTexels }
+            { change, callerStates, resetStates, exportWithoutWaitingForScene, weightTexels: WeightTexels, darkFloatColors: DarkFloatColors, rgb565Reds: Rgb565Reds }
         );
 
-        expect(result.repackedTypes, "the weight is repacked into an unsigned byte texture").toEqual([0]); // TEXTURETYPE_UNSIGNED_BYTE
-        expectTexelsClose(result.alpha, channel(WeightTexels, 0), 1, "the exported alpha holds the weight read from red");
+    // The texels of the baked specular images: the weight map has the red of its texels in every channel, and the color
+    // map the sRGB encoding of their RGB, which it stores linear, with their alpha.
+    const encodeFloatSRGB = (value: number) => Math.round((value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055) * 255);
+    const encodeSRGB = (byte: number) => encodeFloatSRGB(byte / 255);
+    const decodeSRGB = (byte: number) => {
+        const value = byte / 255;
+        return Math.round((value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4) * 255);
+    };
+    const repackedWeightTexels = WeightTexels.map((texel) => [texel[0], texel[0], texel[0], texel[0]]);
+    const encodedColorTexels = WeightTexels.map((texel) => [...texel.slice(0, 3).map(encodeSRGB), texel[3]]);
+
+    // A weight map read back directly, or a luminance one, which is read back by rendering it.
+    for (const change of ["none", "luminanceWeight"] as const) {
+        test(`bakes the specular maps the same whatever the states of the engine, and keeps them (${change})`, async () => {
+            await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+            const result = await evaluateBakedSpecularExportAsync(change, { callerStates: true });
+
+            expect(result.outcome).toEqual({ error: null });
+            // The states differ from those the readback that renders draws with (no blending, no culling, and depth test
+            // and write on once it is done), and the export keeps them.
+            expect(result.statesBefore, "the states of the engine before the export").toMatchObject({
+                alphaMode: 2, // ALPHA_COMBINE
+                depthTest: false,
+                depthMask: false,
+                cull: true,
+                zOffset: 2,
+                stencil: true,
+            });
+            expect(result.statesAfter, "the states of the engine after the export").toEqual(result.statesBefore);
+            expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
+            expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
+        });
+    }
+
+    test("leaves the states an engine has not set yet as the readback that renders sets them", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        // The export starts once the engine has reset its states, so it has no alpha mode, cull face or front face yet.
+        const result = await evaluateBakedSpecularExportAsync("luminanceWeight", { resetStates: true });
+
+        expect(result.outcome).toEqual({ error: null });
+        expect(result.statesBefore, "the states of the engine before the export").toMatchObject({ alphaMode: -1, cullFace: null, frontFace: null });
+        // A clear then applies valid states, without blending, as the readback left them.
+        expect(result.afterClear, "the WebGL error and blending after a clear").toEqual({ error: 0, blend: false });
+        expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
+        expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
+    });
+
+    test("bakes the specular maps on an engine that cannot compile shaders", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await evaluateBakedSpecularExportAsync("shaderFailure");
+
+        // The bakes compile no shader, so the export neither waits for one nor fails.
+        expect(result.outcome).toEqual({ error: null });
+        expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
+        expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
+    });
+
+    test("repacks the weight the GPU decodes from a weight map in an sRGB buffer", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await evaluateBakedSpecularExportAsync("srgbBufferWeight");
+
+        test.skip("unsupported" in result.outcome, "sRGB buffers are not supported");
+        expect(result.outcome).toEqual({ error: null });
+        // The renderer samples the weight decoded from sRGB, which the exported alpha must hold as glTF reads it.
+        expectTexelsClose(
+            result.weight!,
+            WeightTexels.map((texel) => Array(4).fill(decodeSRGB(texel[0]))),
+            1,
+            "the repacked weight map"
+        );
+    });
+
+    test("repacks the weight of a luminance weight map, which WebGL cannot read back directly", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await evaluateBakedSpecularExportAsync("luminanceWeight");
+
+        // Read back as luminance in red, green and blue, rather than the zeros of a framebuffer WebGL cannot render to.
+        expect(result.outcome).toEqual({ error: null });
+        expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
+        expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
+    });
+
+    test("repacks the weight of an RGB565 weight map, which WebGL cannot read back directly", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await evaluateBakedSpecularExportAsync("rgb565Weight");
+
+        // Read back as bytes by rendering it, rather than the zeros of a read as floats, which WebGL rejects.
+        expect(result.outcome).toEqual({ error: null });
+        expectTexelsClose(
+            result.weight!,
+            Rgb565RedBytes.map((red) => Array(4).fill(red)),
+            1,
+            "the repacked weight map"
+        );
+        expectTexelsClose(result.color!, encodedColorTexels, 1, "the encoded color map");
+    });
+
+    // WebGL 1 has no texelFetch, which the readback that renders uses on WebGL 2.
+    for (const change of ["luminanceWeight", "rgbFloatColor"] as const) {
+        test(`bakes on WebGL 1 the specular maps it cannot read back directly (${change})`, async () => {
+            await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+            // A WebGL 1 engine replaces the page's, on a canvas of its own, as the page's canvas has a WebGL 2 context.
+            await page.evaluate(evaluateDisposeEngine);
+            await page.evaluate(() => {
+                const canvas = document.getElementById("babylon-canvas")!;
+                canvas.replaceWith(canvas.cloneNode());
+                window.scene = null;
+            });
+            await page.evaluate(evaluateInitEngine, { engineName: "webgl1" });
+            await page.evaluate(evaluateCreateScene);
+            // The OpenPBR shaders do not compile on WebGL 1, which the bakes do not depend on.
+            const result = await evaluateBakedSpecularExportAsync(change, { exportWithoutWaitingForScene: true });
+
+            test.skip("unsupported" in result.outcome, "float textures are not supported on WebGL 1");
+            expect(result.outcome).toEqual({ error: null });
+            expect(result.webGLVersion, "the WebGL version of the engine").toBe(1);
+            expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
+            expectTexelsClose(
+                result.color!,
+                change === "rgbFloatColor" ? DarkFloatColors.map((rgb) => [...rgb.map(encodeFloatSRGB), 255]) : encodedColorTexels,
+                1,
+                "the encoded color map"
+            );
+        });
+    }
+
+    test("encodes a dark RGB float color map, which WebGL cannot read back directly, from its linear values", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await evaluateBakedSpecularExportAsync("rgbFloatColor");
+
+        // Each channel is the sRGB encoding of the linear value, within a level, not of the value quantized to a byte first
+        // (a linear 0.002 is level 7 in sRGB, and level 13 once quantized to the linear level 1).
+        expect(result.outcome).toEqual({ error: null });
+        expectTexelsClose(
+            result.color!,
+            DarkFloatColors.map((rgb) => [...rgb.map(encodeFloatSRGB), 255]),
+            1,
+            "the encoded color map"
+        );
+        expectTexelsClose(result.weight!, repackedWeightTexels, 1, "the repacked weight map");
+    });
+
+    // A specular map whose image is replaced, by one that stores sRGB, once its texels are read back for its bake: a color
+    // map that stores linear RGB by one in gamma space, which is exported as it is, or a weight map read from red by one
+    // in an sRGB buffer, whose red the GPU decodes. The map is also the emission map, which is exported with the image it
+    // had before the specular maps are.
+    for (const slot of ["color", "weight"] as const) {
+        test(`bakes the image that replaced the image of a specular map as it was read back (${slot})`, async () => {
+            await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+            const result = await page.evaluate(
+                async ({ slot, before, after }) => {
+                    const scene = window.scene!;
+                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                    box.material = mat;
+                    // A texture loaded from a PNG image of the texels, as the glTF loader loads one. The texels are opaque,
+                    // so the canvas keeps their color.
+                    const loadTextureAsync = async (name: string, texels: number[][], useSRGBBuffer: boolean) => {
+                        const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+                        canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(texels.flat()), 2, 2), 0, 0);
+                        const png = await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"));
+                        const texture = new BABYLON.Texture(`data:${name}`, scene, {
+                            noMipmap: true,
+                            invertY: false,
+                            samplingMode: BABYLON.Texture.NEAREST_SAMPLINGMODE,
+                            buffer: new Uint8Array(await png.arrayBuffer()),
+                            mimeType: "image/png",
+                            useSRGBBuffer,
+                        });
+                        texture.name = name;
+                        await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([texture], resolve));
+                        return texture;
+                    };
+                    const map = await loadTextureAsync("map", before, false);
+                    const replacement = await loadTextureAsync("replacement", after, slot === "weight");
+                    if (slot === "color") {
+                        map.gammaSpace = false;
+                        mat.specularColorTexture = map;
+                    } else {
+                        mat.specularWeightTexture = map;
+                    }
+                    mat.emissionColorTexture = map;
+                    await scene.whenReadyAsync();
+                    // Replace the image once the texels of the map are read back, before the bake gets them.
+                    let replaced: boolean | null = null;
+                    const readPixels = map.readPixels;
+                    map.readPixels = (...args: Parameters<typeof map.readPixels>) => {
+                        const read = readPixels.apply(map, args);
+                        if (replaced !== null || !read) {
+                            return read;
+                        }
+                        replaced = false;
+                        return read.then((data) => {
+                            replaced = map.replaceImage(replacement);
+                            return data;
+                        });
+                    };
+                    const outcome = await Promise.race([
+                        BABYLON.GLTF2Export.GLTFAsync(scene, "rt").then(
+                            (exported) => ({ exported }),
+                            (e) => ({ error: String(e) })
+                        ),
+                        new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+                    ]);
+                    if (!("exported" in outcome)) {
+                        return { replaced, outcome };
+                    }
+                    const exported = outcome.exported;
+                    const json = JSON.parse(exported.files["rt.gltf"] as string);
+                    const specular = json.materials[0].extensions.KHR_materials_specular;
+                    const readImageAsync = async (info: { index: number }) => {
+                        const blob = exported.files[json.images[json.textures[info.index].source].uri] as Blob;
+                        const image = new BABYLON.Texture("data:image", scene, {
+                            noMipmap: true,
+                            invertY: false,
+                            samplingMode: BABYLON.Texture.NEAREST_SAMPLINGMODE,
+                            buffer: new Uint8Array(await blob.arrayBuffer()),
+                            mimeType: "image/png",
+                        });
+                        await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([image], resolve));
+                        const pixels = (await image.readPixels()) as Uint8Array;
+                        // The next image of the same URL would otherwise share its internal texture.
+                        image.dispose();
+                        return [0, 1, 2, 3].map((i) => Array.from(pixels.slice(i * 4, i * 4 + 4)));
+                    };
+                    return {
+                        replaced,
+                        outcome: { error: null },
+                        texels: await readImageAsync(slot === "color" ? specular.specularColorTexture : specular.specularTexture),
+                        emission: await readImageAsync(json.materials[0].emissiveTexture),
+                    };
+                },
+                { slot, before: ColorTexels, after: ReplacementTexels }
+            );
+
+            expect(result.replaced, "the image was replaced as the texels were read back").toBe(true);
+            expect(result.outcome).toEqual({ error: null });
+            // The texels of the replacement: its color as it stores it, or its red decoded from sRGB in every channel.
+            const expected = slot === "color" ? ReplacementTexels : ReplacementTexels.map((texel) => Array(4).fill(decodeSRGB(texel[0])));
+            expectTexelsClose(result.texels!, expected, 1, `the exported ${slot} map`);
+            // The emission map keeps the image it was exported with.
+            expectTexelsClose(result.emission!, ColorTexels, 0, "the exported emission map");
+        });
+    }
+
+    // A specular color map that stores sRGB, loaded from a URL, whose image is replaced by one that stores linear RGB while
+    // the export looks up the image file, which fails. The texels the export then reads back are those of the new image,
+    // which the export must bake as it would any linear map, rather than write as the image it decided to write as it is.
+    test("bakes the linear image that replaced a specular color map exported as it is while its image file was looked up", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await page.evaluate(
+            async ({ before, after }) => {
+                const scene = window.scene!;
+                const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                box.material = mat;
+                const createPngAsync = async (texels: number[][]) => {
+                    const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+                    canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(texels.flat()), 2, 2), 0, 0);
+                    return await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"));
+                };
+                const options = { noMipmap: true, invertY: false, samplingMode: BABYLON.Texture.NEAREST_SAMPLINGMODE };
+                // The map keeps no bytes, so the export looks its image file up at its URL.
+                const url = URL.createObjectURL(await createPngAsync(before));
+                const map = new BABYLON.Texture(url, scene, options);
+                map.name = "map";
+                const replacement = new BABYLON.Texture("data:replacement", scene, {
+                    ...options,
+                    buffer: new Uint8Array(await (await createPngAsync(after)).arrayBuffer()),
+                    mimeType: "image/png",
+                });
+                replacement.gammaSpace = false;
+                await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([map, replacement], resolve));
+                mat.specularColorTexture = map;
+                await scene.whenReadyAsync();
+                let replaced: boolean | null = null;
+                const loadFileAsync = BABYLON.Tools.LoadFileAsync;
+                BABYLON.Tools.LoadFileAsync = (async (...args: Parameters<typeof loadFileAsync>) => {
+                    if (args[0] === url && replaced === null) {
+                        replaced = map.replaceImage(replacement);
+                        throw new Error("The image file is unreachable");
+                    }
+                    return await loadFileAsync.apply(BABYLON.Tools, args);
+                }) as typeof loadFileAsync;
+                try {
+                    const outcome = await Promise.race([
+                        BABYLON.GLTF2Export.GLTFAsync(scene, "rt").then(
+                            (exported) => ({ exported }),
+                            (e) => ({ error: String(e) })
+                        ),
+                        new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+                    ]);
+                    if (!("exported" in outcome)) {
+                        return { replaced, outcome };
+                    }
+                    const json = JSON.parse(outcome.exported.files["rt.gltf"] as string);
+                    const info = json.materials[0].extensions.KHR_materials_specular.specularColorTexture;
+                    const blob = outcome.exported.files[json.images[json.textures[info.index].source].uri] as Blob;
+                    const image = new BABYLON.Texture("data:image", scene, { ...options, buffer: new Uint8Array(await blob.arrayBuffer()), mimeType: "image/png" });
+                    await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([image], resolve));
+                    const pixels = (await image.readPixels()) as Uint8Array;
+                    image.dispose();
+                    return { replaced, outcome: { error: null }, texels: [0, 1, 2, 3].map((i) => Array.from(pixels.slice(i * 4, i * 4 + 4))) };
+                } finally {
+                    BABYLON.Tools.LoadFileAsync = loadFileAsync;
+                    URL.revokeObjectURL(url);
+                }
+            },
+            { before: ColorTexels, after: ReplacementTexels }
+        );
+
+        expect(result.replaced, "the image was replaced as its file was looked up").toBe(true);
+        expect(result.outcome).toEqual({ error: null });
+        // The sRGB encoding of the linear RGB of the replacement, with its alpha.
+        expectTexelsClose(
+            result.texels!,
+            ReplacementTexels.map((texel) => [...texel.slice(0, 3).map(encodeSRGB), texel[3]]),
+            1,
+            "the exported color map"
+        );
+    });
+
+    // A specular color map that stores sRGB, loaded from a URL without its bytes, whose image is replaced by another one that
+    // stores sRGB: while the export looks up its image file, which succeeds, by an image sampled with other filtering; or, as
+    // the map is also the emission map, while the export reads it back for the emission, as its file cannot be fetched, by an
+    // image sampled the same way. Returns the exported specular color and emission texture infos, their samplers' filtering,
+    // the number of glTF textures, and the texels of the specular color image.
+    const evaluateReplacedAsStoredColorMapAsync = async (when: "successfulLookup" | "emissionReadback") =>
+        await page.evaluate(
+            async ({ when, before, after }) => {
+                const scene = window.scene!;
+                const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                box.material = mat;
+                const createPngAsync = async (texels: number[][]) => {
+                    const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+                    canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(texels.flat()), 2, 2), 0, 0);
+                    return await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"));
+                };
+                const options = { noMipmap: true, invertY: false, samplingMode: BABYLON.Texture.NEAREST_SAMPLINGMODE };
+                // A PNG image, which the file looked up at its URL, which has no extension, is known to be.
+                const url = URL.createObjectURL(await createPngAsync(before));
+                const map = new BABYLON.Texture(url, scene, { ...options, mimeType: "image/png" });
+                map.name = "map";
+                const replacement = new BABYLON.Texture("data:replacement", scene, {
+                    ...options,
+                    samplingMode: when === "successfulLookup" ? BABYLON.Texture.BILINEAR_SAMPLINGMODE : BABYLON.Texture.NEAREST_SAMPLINGMODE,
+                    buffer: new Uint8Array(await (await createPngAsync(after)).arrayBuffer()),
+                    mimeType: "image/png",
+                });
+                await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([map, replacement], resolve));
+                mat.specularColorTexture = map;
+                if (when === "emissionReadback") {
+                    mat.emissionColorTexture = map;
+                }
+                await scene.whenReadyAsync();
+                let replaced: boolean | null = null;
+                const loadFileAsync = BABYLON.Tools.LoadFileAsync;
+                BABYLON.Tools.LoadFileAsync = (async (...args: Parameters<typeof loadFileAsync>) => {
+                    if (args[0] === url) {
+                        if (when === "emissionReadback") {
+                            throw new Error("The image file is unreachable");
+                        }
+                        if (replaced === null) {
+                            replaced = map.replaceImage(replacement);
+                        }
+                    }
+                    return await loadFileAsync.apply(BABYLON.Tools, args);
+                }) as typeof loadFileAsync;
+                const readPixels = map.readPixels;
+                map.readPixels = (...args: Parameters<typeof map.readPixels>) => {
+                    const read = readPixels.apply(map, args);
+                    if (when !== "emissionReadback" || replaced !== null || !read) {
+                        return read;
+                    }
+                    replaced = false;
+                    return read.then((data) => {
+                        replaced = map.replaceImage(replacement);
+                        return data;
+                    });
+                };
+                try {
+                    const outcome = await Promise.race([
+                        BABYLON.GLTF2Export.GLTFAsync(scene, "rt").then(
+                            (exported) => ({ exported }),
+                            (e) => ({ error: String(e) })
+                        ),
+                        new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+                    ]);
+                    if (!("exported" in outcome)) {
+                        return { replaced, outcome };
+                    }
+                    const json = JSON.parse(outcome.exported.files["rt.gltf"] as string);
+                    const color = json.materials[0].extensions.KHR_materials_specular.specularColorTexture;
+                    const emission = json.materials[0].emissiveTexture ?? null;
+                    const magFilter = (info: { index: number }) => (json.samplers?.[json.textures[info.index].sampler] ?? {}).magFilter ?? null;
+                    const blob = outcome.exported.files[json.images[json.textures[color.index].source].uri] as Blob;
+                    const image = new BABYLON.Texture("data:image", scene, { ...options, buffer: new Uint8Array(await blob.arrayBuffer()), mimeType: "image/png" });
+                    await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([image], resolve));
+                    const pixels = (await image.readPixels()) as Uint8Array;
+                    image.dispose();
+                    return {
+                        replaced,
+                        outcome: { error: null },
+                        colorIndex: color.index as number,
+                        colorMagFilter: magFilter(color) as number | null,
+                        emissionIndex: (emission?.index ?? null) as number | null,
+                        textureCount: json.textures.length as number,
+                        texels: [0, 1, 2, 3].map((i) => Array.from(pixels.slice(i * 4, i * 4 + 4))),
+                    };
+                } finally {
+                    BABYLON.Tools.LoadFileAsync = loadFileAsync;
+                    URL.revokeObjectURL(url);
+                }
+            },
+            { when, before: ColorTexels, after: ReplacementTexels }
+        );
+
+    test("exports a specular color map as it is with the sampler of the image it was decided for, when it gets another image while its file is looked up", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await evaluateReplacedAsStoredColorMapAsync("successfulLookup");
+
+        expect(result.replaced, "the image was replaced as its file was looked up").toBe(true);
+        expect(result.outcome).toEqual({ error: null });
+        // The image looked up, the original one, with its nearest filtering, rather than the bilinear filtering of the replacement.
+        expect(result.colorMagFilter, "the magnification filter of the specular color texture").toBe(9728); // NEAREST
+        expectTexelsClose(result.texels!, ColorTexels, 0, "the exported color map");
+    });
+
+    test("binds as the specular color map the export of the image an emission map read back of the map got while it was read back", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await evaluateReplacedAsStoredColorMapAsync("emissionReadback");
+
+        expect(result.replaced, "the image was replaced as the emission map was read back").toBe(true);
+        expect(result.outcome).toEqual({ error: null });
+        // The emission export wrote the replacement, which is the image the specular color slot decides for, so both share it.
+        expect(result.emissionIndex, "the emission texture").toBe(result.colorIndex);
+        expect(result.textureCount, "the number of glTF textures").toBe(1);
+        expectTexelsClose(result.texels!, ReplacementTexels, 0, "the exported color map");
     });
 
     // One OpenPBR material shared by two boxes, only one of which has the UV set (TEXCOORD_1) of a specular map, exported
@@ -1520,14 +2092,15 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                             BABYLON.Texture.BILINEAR_SAMPLINGMODE
                         );
                         // The specular textures baked for the export: the weight map, read from red, is repacked.
+                        // Each bake makes a texture named after it, which carries its sampling.
                         let bakes = 0;
-                        const render = BABYLON.ProceduralTexture.prototype.render;
-                        BABYLON.ProceduralTexture.prototype.render = function (this: InstanceType<typeof BABYLON.ProceduralTexture>, ...args: Parameters<typeof render>) {
-                            if (this.name.startsWith("Specular")) {
-                                bakes++;
-                            }
-                            return render.apply(this, args);
-                        };
+                        scene.onNewTextureAddedObservable.add((texture) => {
+                            queueMicrotask(() => {
+                                if (texture.name.startsWith("Specular")) {
+                                    bakes++;
+                                }
+                            });
+                        });
                         const createBox = (name: string, uv2: boolean) => {
                             const box = BABYLON.MeshBuilder.CreateBox(name, { size: 1 }, scene);
                             if (uv2) {
@@ -1647,14 +2220,15 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                         }
                         warn(message, limit);
                     };
+                    // Each bake makes a texture named after it, which carries its sampling.
                     let bakes = 0;
-                    const render = BABYLON.ProceduralTexture.prototype.render;
-                    BABYLON.ProceduralTexture.prototype.render = function (this: InstanceType<typeof BABYLON.ProceduralTexture>, ...args: Parameters<typeof render>) {
-                        if (this.name.startsWith("Specular")) {
-                            bakes++;
-                        }
-                        return render.apply(this, args);
-                    };
+                    scene.onNewTextureAddedObservable.add((texture) => {
+                        queueMicrotask(() => {
+                            if (texture.name.startsWith("Specular")) {
+                                bakes++;
+                            }
+                        });
+                    });
                     // The export would wait ten seconds for a texture without an image.
                     const outcome = await Promise.race([
                         BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
@@ -1779,14 +2353,15 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     }
                     warn(message, limit);
                 };
+                // Each bake makes a texture named after it, which carries its sampling.
                 let bakes = 0;
-                const render = BABYLON.ProceduralTexture.prototype.render;
-                BABYLON.ProceduralTexture.prototype.render = function (this: InstanceType<typeof BABYLON.ProceduralTexture>, ...args: Parameters<typeof render>) {
-                    if (this.name.startsWith("Specular")) {
-                        bakes++;
-                    }
-                    return render.apply(this, args);
-                };
+                scene.onNewTextureAddedObservable.add((texture) => {
+                    queueMicrotask(() => {
+                        if (texture.name.startsWith("Specular")) {
+                            bakes++;
+                        }
+                    });
+                });
                 let json;
                 try {
                     const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { khrInteractivity: plan });
@@ -2523,10 +3098,11 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         expect(result.imageCount).toBe(3);
     });
 
-    // A weight map read from red that two materials share, which the export reads back for the graph, and whose first
-    // readback fails. The second material reads it back again, and the graph resolves the map.
+    // A weight map read from red that two materials share, which the export reads back for the bake both materials
+    // share, then for the graph, and whose first readback for the graph fails. The second material reads it back
+    // again, and the graph resolves the map.
     test("exports a specular map for KHR_interactivity when a later material reads it back after a readback failed", async () => {
-        await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
         const result = await page.evaluate(
             async ({ weightTexels }) => {
                 const scene = window.scene!;
@@ -2548,11 +3124,11 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     BABYLON.MeshBuilder.CreateBox(name, { size: 1 }, scene).material = material;
                     return material;
                 });
-                // The first readback of the map itself fails.
-                let failures = 0;
+                // The first readback of the map for the graph, which follows the one for the bake, fails.
+                let readbacks = 0;
                 const readPixels = texture.readPixels.bind(texture);
                 texture.readPixels = (...args: Parameters<typeof texture.readPixels>) => {
-                    if (failures++ === 0) {
+                    if (readbacks++ === 1) {
                         return null;
                     }
                     return readPixels(...args);
@@ -2585,7 +3161,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 }
                 return {
                     resolved,
-                    readbacks: failures,
+                    readbacks,
                     warnings: warnings.filter((message) => message.includes("is not exported for the graph")),
                 };
             },
@@ -2594,7 +3170,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
 
         expect(result.error).toBeUndefined();
         // The second material read the map back again rather than reuse the failed readback.
-        expect(result.readbacks).toBe(2);
+        expect(result.readbacks).toBe(3);
         expect(result.warnings).toHaveLength(1);
         expect(result.resolved).toBeDefined();
     });

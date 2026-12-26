@@ -260,6 +260,12 @@ describe("Babylon Vector tests", () => {
                 expect(result.y).toBeCloseTo(1);
                 shouldNotChange = true;
             });
+
+            it("should rotate the vector correctly when the output vector is the vector itself", () => {
+                vector1.rotateToRef(Math.PI / 2, vector1);
+                expect(vector1.x).toBeCloseTo(-2);
+                expect(vector1.y).toBeCloseTo(1);
+            });
         });
 
         describe("scale", () => {
@@ -2600,6 +2606,40 @@ describe("Babylon Vector tests", () => {
     });
 
     describe("Matrix", () => {
+        describe("RotationAlignToRef", () => {
+            const directions = [
+                new Vector3(1, 0, 0),
+                new Vector3(0, 1, 0),
+                new Vector3(0, 0, 1),
+                new Vector3(0, 0, -1),
+                new Vector3(1, 1, 0),
+                new Vector3(0, 3, 4),
+                new Vector3(1, -2, 3),
+                new Vector3(0.001, 0.001, 1),
+                new Vector3(0.001, 1, 0.001),
+            ].map((direction) => direction.normalize());
+
+            it.each([false, true])("rotates a vector onto its opposite (useYAxisForCoplanar=%s)", (useYAxisForCoplanar) => {
+                for (const from of directions) {
+                    const to = from.negate();
+                    const result = Matrix.RotationAlignToRef(from, to, new Matrix(), useYAxisForCoplanar);
+
+                    expect(result.determinant()).toBeCloseTo(1);
+                    expect(Vector3.Distance(Vector3.TransformNormal(from, result), to)).toBeCloseTo(0);
+                    // A rotation of PI is its own inverse
+                    expect(result.multiply(result).equalsWithEpsilon(Matrix.Identity(), 1e-6)).toBe(true);
+                }
+            });
+
+            it("keeps turning around the Z axis, or Y with useYAxisForCoplanar, when it is perpendicular to the vectors", () => {
+                const from = new Vector3(1, 0, 0);
+                const to = new Vector3(-1, 0, 0);
+
+                expect(Matrix.RotationAlignToRef(from, to, new Matrix()).equalsWithEpsilon(Matrix.RotationZ(Math.PI), 1e-6)).toBe(true);
+                expect(Matrix.RotationAlignToRef(from, to, new Matrix(), true).equalsWithEpsilon(Matrix.RotationY(Math.PI), 1e-6)).toBe(true);
+            });
+        });
+
         describe("LookDirectionLHToRef / LookDirectionRHToRef", () => {
             it.each([false, true])("preserves the legacy orientation for Matrix and Quaternion (RH=%s)", (isRightHanded) => {
                 const frames = [

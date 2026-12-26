@@ -3,8 +3,15 @@ import * as ts from "typescript";
 import { IsRelativeImport, ResolveLocalSpecifier } from "./localModules";
 
 interface ICompileRequest {
+    kind?: "compile" | "imports" | "runtime-imports";
     id: number;
     files: Record<string, string>;
+}
+
+interface IDeclarationRequest {
+    kind: "declaration";
+    id: number;
+    source: string;
 }
 
 interface ICompileResponse {
@@ -12,6 +19,34 @@ interface ICompileResponse {
     modules?: Record<string, string>;
     sourceMaps?: Record<string, string>;
     error?: { message: string; file?: string; line?: number; column?: number };
+}
+
+const CompilerOptions: ts.CompilerOptions = {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    jsx: ts.JsxEmit.ReactJSX,
+};
+const ExecutableExtension = /\.(?:[jt]sx?|m[jt]s)$/;
+const AssetExtension = /\.(?:css|scss|sass|less|styl|svg|png|jpe?g|gif|webp|woff2?|json)$/i;
+
+function ReadDeclarationReferences(source: string): string[] {
+    const { importedFiles, referencedFiles } = ts.preProcessFile(source, true, true);
+    const sideEffectAssets = new Set<number>();
+    if (importedFiles.some(({ fileName }) => IsRelativeImport(fileName) && AssetExtension.test(fileName))) {
+        const file = ts.createSourceFile("package.d.ts", source, ts.ScriptTarget.Latest);
+        for (const statement of file.statements) {
+            if (
+                ts.isImportDeclaration(statement) &&
+                !statement.importClause &&
+                ts.isStringLiteral(statement.moduleSpecifier) &&
+                AssetExtension.test(statement.moduleSpecifier.text)
+            ) {
+                sideEffectAssets.add(statement.moduleSpecifier.getStart(file));
+            }
+        }
+    }
+    return [...importedFiles.filter(({ fileName, pos }) => IsRelativeImport(fileName) && !sideEffectAssets.has(pos)), ...referencedFiles].map(({ fileName }) => fileName);
 }
 
 function IsDeclaration(file: string): boolean {
@@ -53,12 +88,33 @@ function ResolveModuleSpecifiers(file: string, hasModule: (path: string) => bool
     };
 }
 
-self.onmessage = (event: MessageEvent<ICompileRequest>) => {
+self.onmessage = (event: MessageEvent<ICompileRequest | IDeclarationRequest>) => {
     // Dedicated worker messages can have an empty origin.
     if (event.origin !== "" && event.origin !== self.location.origin) {
         return;
     }
+    if (event.data.kind === "declaration") {
+        const { id, source } = event.data;
+        self.postMessage({ id, references: ReadDeclarationReferences(source) });
+        return;
+    }
     const { id, files } = event.data;
+    if (event.data.kind === "imports" || event.data.kind === "runtime-imports") {
+        const runtimeOnly = event.data.kind === "runtime-imports";
+        const references = new Set<string>();
+        for (const [file, source] of Object.entries(files)) {
+            if (runtimeOnly ? !ExecutableExtension.test(file) || IsDeclaration(file) : !/\.(?:[jt]sx?|[mc][jt]s)$/.test(file)) {
+                continue;
+            }
+            // Only needed for conflicting saved pins. Emit with the Run options, but leave diagnostics to Run.
+            const text = runtimeOnly ? ts.transpileModule(source, { fileName: file, compilerOptions: CompilerOptions }).outputText : source;
+            for (const { fileName } of ts.preProcessFile(text, true).importedFiles) {
+                references.add(fileName);
+            }
+        }
+        self.postMessage({ id, references: [...references] });
+        return;
+    }
     const modules = new Map<string, string>();
     const sourceMaps = new Map<string, string>();
     const hasModule = (path: string) => Object.prototype.hasOwnProperty.call(files, path) && !IsDeclaration(path);
@@ -71,7 +127,7 @@ self.onmessage = (event: MessageEvent<ICompileRequest>) => {
             if (/\.c[jt]s$/.test(file)) {
                 throw { message: "CommonJS files are not supported in browser Playground modules.", file };
             }
-            if (!/\.(?:[jt]sx?|m[jt]s)$/.test(file)) {
+            if (!ExecutableExtension.test(file)) {
                 throw { message: "Unsupported Playground module type. Use a JavaScript or TypeScript source file.", file };
             }
             const result = ts.transpileModule(source, {
@@ -79,10 +135,7 @@ self.onmessage = (event: MessageEvent<ICompileRequest>) => {
                 reportDiagnostics: true,
                 transformers: { before: [ResolveModuleSpecifiers(file, hasModule)] },
                 compilerOptions: {
-                    target: ts.ScriptTarget.ES2022,
-                    module: ts.ModuleKind.ESNext,
-                    moduleResolution: ts.ModuleResolutionKind.Bundler,
-                    jsx: ts.JsxEmit.ReactJSX,
+                    ...CompilerOptions,
                     sourceMap: true,
                     inlineSources: true,
                 },

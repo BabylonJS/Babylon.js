@@ -23,7 +23,7 @@ import { type ShadowDepthWrapper } from "./shadowDepthWrapper";
 import { type IMaterialContext } from "../Engines/IMaterialContext";
 import { DrawWrapper } from "./drawWrapper";
 import { MaterialStencilState } from "./materialStencilState";
-import { ScenePerformancePriority, type Scene } from "../scene.pure";
+import { ScenePerformancePriority, Scene } from "../scene.pure";
 import {
     type MaterialPluginDisposed,
     type MaterialPluginIsReadyForSubMesh,
@@ -53,6 +53,7 @@ import { SerializationHelper } from "../Misc/decorators.serialization";
 import { ShaderLanguage } from "./shaderLanguage";
 import { type IAssetContainer } from "core/IAssetContainer";
 import { IsWrapper } from "./drawWrapper.functions";
+import { DeferMaterialDirtyMarking, GetInheritedMethod, IsMaterialDirtyBatchOpen, type IDeferredMaterialDirtyMarking } from "./materialDirtyBatch.functions";
 
 declare let BABYLON: any;
 
@@ -2135,6 +2136,128 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     };
 
     /**
+     * @returns true if marking the image processing defines dirty only runs Babylon's own code, so that a batch can defer the marking
+     * without deferring it across code of a subclass (see ImageProcessingConfiguration._updateParameters)
+     * @internal
+     */
+    public _canDeferImageProcessingDirty(): boolean {
+        return (
+            GetInheritedMethod(this, "_markAllSubMeshesAsImageProcessingDirty") === Material.prototype._markAllSubMeshesAsImageProcessingDirty &&
+            Material._MarksWithOwnCodeOnly(this)
+        );
+    }
+
+    /**
+     * @returns true if markAsDirty only runs Babylon's own code, so that a batch can defer the marking without deferring it across code of a
+     * subclass (see Scene.markAllMaterialsAsDirty)
+     * @internal
+     */
+    public _canDeferMarkAsDirty(): boolean {
+        return GetInheritedMethod(this, "markAsDirty") === Material.prototype.markAsDirty && Material._MarksWithOwnCodeOnly(this);
+    }
+
+    /**
+     * Checks the code that marking runs besides the marking methods, while the markings of other materials can be pending in a batch, and
+     * after recording this one: getScene (called before and after recording) and _markAllSubMeshesAsDirty are Material's, the fields the
+     * marking reads are plain fields of the material, and the scene is a Scene whose blockMaterialDirtyMechanism and resetCachedMaterial are
+     * Scene's. Nothing is read through an accessor, so that the check itself runs no other code.
+     * @param material the material
+     * @returns true if all of that is Babylon's own code
+     */
+    private static _MarksWithOwnCodeOnly(material: Material): boolean {
+        if (
+            GetInheritedMethod(material, "getScene") !== Material.prototype.getScene ||
+            GetInheritedMethod(material, "_markAllSubMeshesAsDirty") !== Material.prototype._markAllSubMeshesAsDirty
+        ) {
+            return false;
+        }
+        const fields = Material._MarkingFields;
+        for (let i = 0; i < fields.length; i++) {
+            const descriptor = Object.getOwnPropertyDescriptor(material, fields[i]);
+            if (!descriptor || !("value" in descriptor)) {
+                return false;
+            }
+        }
+        const scene = Object.getOwnPropertyDescriptor(material, "_scene")!.value;
+        return (
+            !!scene &&
+            Object.getPrototypeOf(scene) === Scene.prototype &&
+            !Object.prototype.hasOwnProperty.call(scene, "blockMaterialDirtyMechanism") &&
+            !Object.prototype.hasOwnProperty.call(scene, "resetCachedMaterial")
+        );
+    }
+
+    /** The fields of a material that its marking reads or writes */
+    private static readonly _MarkingFields = ["_scene", "_blockDirtyMechanism", "_drawCacheVersion"];
+
+    private static _CopyDirtyCallBacks(): (defines: MaterialDefines) => void {
+        const callbacks = Material._DirtyCallbackArray.slice();
+        return (defines: MaterialDefines) => {
+            for (const cb of callbacks) {
+                cb(defines);
+            }
+        };
+    }
+
+    /**
+     * Applies the markings deferred by a batch for a scene (see BeginMaterialDirtyBatch) and marks the same draw wrappers, in the same state,
+     * as the walks of the scene the markings would have done one after the other
+     * @param scene the scene
+     * @param markings the markings, in the order they were made
+     */
+    private static _FlushDirtyMarkings(scene: Scene, markings: IDeferredMaterialDirtyMarking[]): void {
+        const funcsByMaterial = new Map<Material, Array<(defines: MaterialDefines) => void>>();
+        for (const { material, func } of markings) {
+            const funcs = funcsByMaterial.get(material);
+            if (funcs) {
+                funcs.push(func);
+            } else {
+                funcsByMaterial.set(material, [func]);
+            }
+        }
+
+        // One walk resolving each render pass once, instead of one walk per marking. It skips the submeshes that cannot
+        // resolve to any of the materials, as each walk skips those that cannot resolve to its material, and marks a pass with each marking of
+        // the material it resolves to
+        const first = markings[0];
+        for (const mesh of scene.meshes) {
+            if (!mesh.subMeshes) {
+                continue;
+            }
+            for (const subMesh of mesh.subMeshes) {
+                const drawWrappers = subMesh._drawWrappers;
+                if (!drawWrappers.length || !subMesh._mayRenderWithMaterial(null, funcsByMaterial)) {
+                    continue;
+                }
+
+                for (let passId = 0; passId < drawWrappers.length; passId++) {
+                    const drawWrapper = drawWrappers[passId];
+                    if (!drawWrapper) {
+                        continue;
+                    }
+
+                    const material = subMesh.getMaterial(true, passId);
+                    const funcs = material && funcsByMaterial.get(material);
+                    if (!funcs || !drawWrapper.defines || !(drawWrapper.defines as MaterialDefines).markAllAsDirty || material._materialContext !== drawWrapper.materialContext) {
+                        continue;
+                    }
+
+                    if (drawWrappers[passId] === drawWrapper) {
+                        for (const func of funcs) {
+                            func(drawWrapper.defines as MaterialDefines);
+                        }
+                    } else if (first.material === material) {
+                        // Resolving the pass reset its draw wrapper (a multi-material whose sub-material changed, see SubMesh.getMaterial). One after
+                        // the other, the first walk resolves the pass (_mayRenderWithMaterial lets any material through such submeshes) and marks
+                        // the wrapper if it resolved to its material; the later walks no longer find it
+                        first.func(drawWrapper.defines as MaterialDefines);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Marks a define in the material to indicate that it needs to be re-computed
      * @param flag defines a flag used to determine which parts of the material have to be marked as dirty
      */
@@ -2214,6 +2337,13 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         this._drawCacheVersion++;
         const scene = this.getScene();
         if (scene.blockMaterialDirtyMechanism || this._blockDirtyMechanism) {
+            return;
+        }
+
+        // In a batch (every material marked in a row), the batch marks the submeshes of all its materials in one walk of the scene when it ends.
+        // The callbacks of markAsDirty are copied: the next markAsDirty replaces them
+        if (IsMaterialDirtyBatchOpen()) {
+            DeferMaterialDirtyMarking(scene, { material: this, func: func === Material._RunDirtyCallBacks ? Material._CopyDirtyCallBacks() : func }, Material._FlushDirtyMarkings);
             return;
         }
 
