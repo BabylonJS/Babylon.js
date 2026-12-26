@@ -2836,9 +2836,19 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * @returns cloned material instance
      */
     public override clone(name: string, cloneTexturesOnlyOnce: boolean = true, rootUrl = ""): OpenPBRMaterial {
-        const clone = SerializationHelper.Clone(() => new OpenPBRMaterial(name, this.getScene()), this, { cloneTexturesOnlyOnce });
-        // The getter reads an unset transparency mode as opaque: keep it unset.
-        clone.transparencyMode = this._transparencyMode;
+        // SerializationHelper.Clone copies the transparency mode through the getter, which reads an unset mode as opaque. Start
+        // the clone at that value, so that copying it doesn't mark the scene's submeshes dirty, then keep an unset mode
+        // unset: no submesh has the clone's defines yet.
+        const clone = SerializationHelper.Clone(
+            () => {
+                const material = new OpenPBRMaterial(name, this.getScene());
+                material._transparencyMode = this.transparencyMode;
+                return material;
+            },
+            this,
+            { cloneTexturesOnlyOnce }
+        );
+        clone._transparencyMode = this._transparencyMode;
 
         for (const key in this._propertyList) {
             const value: PropertyType = this._propertyList[key].value;

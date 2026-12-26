@@ -289,11 +289,10 @@ describe("OpenPBRMaterial transparency mode", () => {
         const material = createOpenPBR(mode, { opacity: 0.5, opacityTexture: false, baseColorAlpha: false });
         const blends = material.needAlphaBlending();
 
-        // Serialization does not keep the geometry opacity: set it again on the parsed material.
         const serialized = material.serialize();
         expect(serialized.transparencyMode).toBe(mode ?? undefined);
         const parsed = OpenPBRMaterial.Parse(serialized, scene, "");
-        parsed.geometryOpacity = 0.5;
+        expect(parsed.geometryOpacity).toBe(0.5);
         expect(parsed.transparencyMode).toBe(mode ?? Material.MATERIAL_OPAQUE);
         expect(parsed.needAlphaBlending()).toBe(blends);
 
