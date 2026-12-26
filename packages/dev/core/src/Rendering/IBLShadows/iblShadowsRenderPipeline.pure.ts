@@ -7,7 +7,7 @@ import { type Mesh } from "../../Meshes/mesh.pure";
 import { type GaussianSplattingMesh } from "../../Meshes/GaussianSplatting/gaussianSplattingMesh.pure";
 import { _IsGaussianSplattingMesh } from "../../Meshes/GaussianSplatting/gaussianSplatting.functions";
 import { type Scene } from "../../scene.pure";
-import { Texture } from "../../Materials/Textures/texture.pure";
+import { type Texture } from "../../Materials/Textures/texture.pure";
 import { Logger } from "../../Misc/logger";
 import { _IblShadowsVoxelRenderer } from "./iblShadowsVoxelRenderer.pure";
 import { _IblShadowsVoxelTracingPass } from "./iblShadowsVoxelTracingPass";
@@ -29,7 +29,7 @@ import { IBLShadowsPluginMaterial } from "./iblShadowsPluginMaterial.pure";
 import { IsIBLShadowsReceiverCompatible } from "./iblShadowsMaterialCompatibility.pure";
 import { type Material } from "core/Materials/material.pure";
 import { Observable } from "core/Misc/observable.pure";
-import { Tools } from "../../Misc/tools.pure";
+import { _GetSceneBlueNoiseTexture } from "../../Misc/blueNoiseTextureTools";
 
 interface IIblShadowsSettings {
     /**
@@ -141,7 +141,6 @@ export class IblShadowsRenderPipeline extends PostProcessRenderPipeline {
     private _voxelTracingPass: _IblShadowsVoxelTracingPass;
     private _spatialBlurPass: _IblShadowsSpatialBlurPass;
     private _accumulationPass: _IblShadowsAccumulationPass;
-    private _noiseTexture: Texture;
     /**
      * Raw texture to be used before final data is available.
      * @internal
@@ -343,12 +342,13 @@ export class IblShadowsRenderPipeline extends PostProcessRenderPipeline {
     }
 
     /**
-     * Returns the noise texture.
-     * @returns The noise texture.
+     * Returns the blue noise texture of the scene, which the voxel tracing pass samples. The pass first binds it as the pipeline
+     * is created, which requests it, so that the scene waits for it as it did when the pipeline loaded its own.
+     * @returns The noise texture, or a placeholder while it loads.
      * @internal
      */
     public _getNoiseTexture(): Texture {
-        const tex = this._noiseTexture;
+        const tex = _GetSceneBlueNoiseTexture(this.scene);
         if (tex && tex.isReady()) {
             return tex;
         }
@@ -854,14 +854,6 @@ export class IblShadowsRenderPipeline extends PostProcessRenderPipeline {
         this.ssShadowThicknessScale = options.ssShadowThicknessScale || 1.0;
         this.shadowRemanence = options.shadowRemanence ?? 0.75;
         this.maxVoxelRouletteTests = options.maxVoxelRouletteTests ?? 16;
-        this._noiseTexture = new Texture(
-            Tools.GetAssetUrl("https://assets.babylonjs.com/core/blue_noise/blue_noise_rgb.png"),
-            this.scene,
-            false,
-            true,
-            Constants.TEXTURE_NEAREST_SAMPLINGMODE
-        );
-
         scene.postProcessRenderPipelineManager.addPipeline(this);
 
         this.scene.onActiveCameraChanged.add(this._listenForCameraChanges.bind(this));
@@ -1180,7 +1172,7 @@ export class IblShadowsRenderPipeline extends PostProcessRenderPipeline {
      */
     public isReady() {
         return (
-            this._noiseTexture.isReady() &&
+            !!_GetSceneBlueNoiseTexture(this.scene)?.isReady() &&
             this._voxelRenderer.isReady() &&
             this.scene.iblCdfGenerator &&
             this.scene.iblCdfGenerator.isReady() &&
@@ -1207,7 +1199,6 @@ export class IblShadowsRenderPipeline extends PostProcessRenderPipeline {
             this.removeShadowReceivingMaterial(mat);
         }
         this._disposeEffectPasses();
-        this._noiseTexture.dispose();
         this._voxelRenderer.dispose();
         this._voxelTracingPass.dispose();
         this._spatialBlurPass.dispose();

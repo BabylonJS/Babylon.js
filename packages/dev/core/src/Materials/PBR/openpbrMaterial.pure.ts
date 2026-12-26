@@ -78,8 +78,7 @@ import { PushMaterial } from "../pushMaterial";
 import { SmartArray } from "../../Misc/smartArray";
 import { type RenderTargetTexture } from "../Textures/renderTargetTexture.pure";
 import { type IAnimatable } from "../../Animations/animatable.interface";
-import { Tools } from "../../Misc/tools.pure";
-import { _CreateBlueNoiseTexture } from "../../PostProcesses/meshBlendingBlueNoise";
+import { _GetSceneBlueNoiseTexture, _SceneBlueNoiseTextures } from "../../Misc/blueNoiseTextureTools";
 import { type UniformBuffer } from "../../Materials/uniformBuffer";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer.pure";
 import { RegisterClass } from "../../Misc/typeStore";
@@ -689,9 +688,6 @@ function EffectUsesBlueNoiseSampler(effect: Nullable<Effect>): boolean {
         EffectHasDefine(effect, "USE_IRRADIANCE_TEXTURE_FOR_SCATTERING")
     );
 }
-
-// The width and height of the blue noise texture: the shaders repeat it every 256 pixels.
-const BlueNoiseTextureSize = 256;
 
 class OpenPBRMaterialBase extends ImageProcessingMixin(PushMaterial) {}
 /**
@@ -1607,7 +1603,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _samplersList: { [name: string]: Sampler } = {};
     private _samplerDefines: { [name: string]: { type: string; default: any } } = {};
 
-    private static _noiseTextures: { [id: number]: BaseTexture } = {};
+    /**
+     * The blue noise textures of the scenes, which IBL shadows share (see _GetSceneBlueNoiseTexture).
+     * @internal
+     */
+    public static get _noiseTextures(): { [id: number]: BaseTexture } {
+        return _SceneBlueNoiseTextures;
+    }
 
     /**
      * Intensity of the direct lights e.g. the four lights available in your scene.
@@ -2431,57 +2433,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public readonly prePassConfiguration: PrePassConfiguration;
 
     protected _cacheHasRenderTargetTextures = false;
-
-    /**
-     * Gets the blue noise texture that the OpenPBR materials of a scene share, and creates it the first time a material
-     * prepares a variant that samples it, so that scenes whose materials don't sample it never request it. The scene disposes
-     * it. If it fails to load, for example offline or when a content security policy blocks the asset host, blue noise
-     * generated locally replaces it, so that the materials that sample it still become ready.
-     * @param scene the scene
-     * @returns the blue noise texture, or null once the scene is disposed
-     */
-    private static _GetNoiseTexture(scene: Scene): Nullable<BaseTexture> {
-        const sceneId = scene.uniqueId;
-        const noise = OpenPBRMaterial._noiseTextures[sceneId];
-        if (noise || scene.isDisposed) {
-            return noise ?? null;
-        }
-        let texture: Nullable<Texture> = null;
-        const useGeneratedNoise = (message?: string) => {
-            // A failure reported while the texture is constructed is handled once it is, and one reported after the scene was
-            // disposed needs nothing.
-            if (!texture || OpenPBRMaterial._noiseTextures[sceneId] !== texture) {
-                return;
-            }
-            Logger.Warn(`OpenPBRMaterial: failed to load the blue noise texture (${message ?? "unknown error"}). Using generated blue noise instead.`);
-            // The texture that failed is kept until the scene is disposed: the engine can still be loading its fallback image into it.
-            OpenPBRMaterial._noiseTextures[sceneId] = _CreateBlueNoiseTexture(scene.getEngine(), BlueNoiseTextureSize, 3, "OpenPBRGeneratedBlueNoise");
-        };
-        texture = new Texture(
-            Tools.GetAssetUrl("https://assets.babylonjs.com/core/blue_noise/blue_noise_rgb.png"),
-            scene,
-            false,
-            true,
-            Constants.TEXTURE_NEAREST_SAMPLINGMODE,
-            null,
-            useGeneratedNoise
-        );
-        OpenPBRMaterial._noiseTextures[sceneId] = texture;
-        const requested = texture;
-        scene.onDisposeObservable.addOnce(() => {
-            // The generated texture belongs to the engine, so the scene doesn't dispose it by itself.
-            const current = OpenPBRMaterial._noiseTextures[sceneId];
-            current?.dispose();
-            if (current !== requested) {
-                requested.dispose();
-            }
-            delete OpenPBRMaterial._noiseTextures[sceneId];
-        });
-        if (texture.loadingError) {
-            useGeneratedNoise(texture.errorObject?.message);
-        }
-        return OpenPBRMaterial._noiseTextures[sceneId];
-    }
 
     /**
      * Instantiates a new OpenPBRMaterial instance.
@@ -3372,7 +3323,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         // and scattering sample it whether or not the scene's textures are enabled.
         const effectSamplesNoise = EffectUsesBlueNoiseSampler(subMesh.effect);
         if (effectSamplesNoise || UsesBlueNoiseSampler(defines)) {
-            const noiseReady = !!OpenPBRMaterial._GetNoiseTexture(scene)?.isReady();
+            const noiseReady = !!_GetSceneBlueNoiseTexture(scene)?.isReady();
             if (effectSamplesNoise && !noiseReady) {
                 return false;
             }
@@ -3638,7 +3589,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 ubo.setTexture("environmentBrdfSampler", this._environmentBRDFTexture);
             }
             if (EffectUsesBlueNoiseSampler(effect)) {
-                ubo.setTexture("blueNoiseSampler", OpenPBRMaterial._GetNoiseTexture(scene));
+                ubo.setTexture("blueNoiseSampler", _GetSceneBlueNoiseTexture(scene));
             }
 
             // OIT with depth peeling

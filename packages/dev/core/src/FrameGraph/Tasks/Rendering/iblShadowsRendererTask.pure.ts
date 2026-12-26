@@ -1,7 +1,6 @@
 /** This file must only contain pure code and pure imports */
 
 import { type Camera, type FrameGraph, type FrameGraphObjectList, type FrameGraphTextureHandle, type InternalTexture, type Mesh, type Nullable, type Observer } from "core/index";
-import { Constants } from "core/Engines/constants";
 import { type Material } from "core/Materials/material.pure";
 import { IBLShadowsPluginMaterial } from "core/Rendering/IBLShadows/iblShadowsPluginMaterial.pure";
 import { IsIBLShadowsReceiverCompatible } from "core/Rendering/IBLShadows/iblShadowsMaterialCompatibility.pure";
@@ -11,7 +10,7 @@ import { FrameGraphIblShadowsTracingTask } from "./iblShadows/iblShadowsTracingT
 import { FrameGraphIblShadowsVoxelizationTask } from "./iblShadows/iblShadowsVoxelizationTask";
 import { Texture } from "core/Materials/Textures/texture.pure";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture.pure";
-import { Tools } from "core/Misc/tools.pure";
+import { _GetSceneBlueNoiseTexture, _OnSceneBlueNoiseTextureReadyObservable } from "core/Misc/blueNoiseTextureTools";
 import { Observable } from "core/Misc/observable.pure";
 import { IblCdfGenerator } from "core/Rendering/iblCdfGenerator";
 import { RegisterIblCdfGeneratorSceneComponent } from "core/Rendering/iblCdfGeneratorSceneComponent.pure";
@@ -40,14 +39,15 @@ export class FrameGraphIblShadowsRendererTask extends FrameGraphTask {
     private _lastImportedIcdfTexture: Nullable<InternalTexture> = null;
     private _lastImportedEnvironmentTexture: Nullable<InternalTexture> = null;
     private _lastImportedBlueNoiseTexture: Nullable<InternalTexture> = null;
-    private readonly _blueNoiseTexture: Texture;
+    // set once the task records its passes, which sample the blue noise texture of the scene
+    private _recorded = false;
     private _cameraViewChangedObserver: Nullable<Observer<any>> = null;
     private _cdfTextureChangedObserver: Nullable<Observer<any>> = null;
     private _cdfGeneratedObserver: Nullable<Observer<any>> = null;
     private _environmentTextureChangedObserver: Nullable<Observer<any>> = null;
     private _beforeRenderDependencyObserver: Nullable<Observer<any>> = null;
+    private _blueNoiseReadyObserver: Nullable<Observer<any>> = null;
     private _beforeRenderOutputReadyObserver: Nullable<Observer<any>> = null;
-    private _blueNoiseLoadObserver: Nullable<Observer<any>> = null;
     private _texturesAllocatedObserver: Nullable<Observer<any>> = null;
     private _voxelizationCompleteObserver: Nullable<Observer<any>> = null;
 
@@ -488,6 +488,7 @@ export class FrameGraphIblShadowsRendererTask extends FrameGraphTask {
         this._lastImportedIcdfTexture = null;
         this._lastImportedEnvironmentTexture = null;
         this._lastImportedBlueNoiseTexture = null;
+        this._recorded = true;
 
         this._tryEnableShadowsTasks();
 
@@ -548,13 +549,6 @@ export class FrameGraphIblShadowsRendererTask extends FrameGraphTask {
         this._accumulationTask.voxelizationTask = this._voxelizationTask;
 
         this.outputTexture = this._accumulationTask.outputTexture;
-        this._blueNoiseTexture = new Texture(
-            Tools.GetAssetUrl("https://assets.babylonjs.com/core/blue_noise/blue_noise_rgb.png"),
-            frameGraph.scene,
-            false,
-            true,
-            Constants.TEXTURE_NEAREST_SAMPLINGMODE
-        );
 
         this._initialize();
     }
@@ -572,8 +566,8 @@ export class FrameGraphIblShadowsRendererTask extends FrameGraphTask {
         this._frameGraph.scene.iblCdfGenerator?.onGeneratedObservable.remove(this._cdfGeneratedObserver);
         this._frameGraph.scene.onEnvironmentTextureChangedObservable.remove(this._environmentTextureChangedObserver);
         this._frameGraph.scene.onBeforeRenderObservable.remove(this._beforeRenderDependencyObserver);
+        _OnSceneBlueNoiseTextureReadyObservable.remove(this._blueNoiseReadyObserver);
         this._frameGraph.scene.onBeforeRenderObservable.remove(this._beforeRenderOutputReadyObserver);
-        this._blueNoiseTexture.onLoadObservable.remove(this._blueNoiseLoadObserver);
         this.onTexturesAllocatedObservable.remove(this._texturesAllocatedObserver);
         this._voxelizationTask.onVoxelizationCompleteObservable.remove(this._voxelizationCompleteObserver);
 
@@ -582,11 +576,10 @@ export class FrameGraphIblShadowsRendererTask extends FrameGraphTask {
         this._cdfGeneratedObserver = null;
         this._environmentTextureChangedObserver = null;
         this._beforeRenderDependencyObserver = null;
+        this._blueNoiseReadyObserver = null;
         this._beforeRenderOutputReadyObserver = null;
-        this._blueNoiseLoadObserver = null;
         this._texturesAllocatedObserver = null;
         this._voxelizationCompleteObserver = null;
-        this._blueNoiseTexture.dispose();
     }
 
     private _setCamera(camera: Camera): void {
@@ -700,7 +693,11 @@ export class FrameGraphIblShadowsRendererTask extends FrameGraphTask {
         const scene = this._frameGraph.scene;
         const icdfTexture = scene.iblCdfGenerator?.getIcdfTexture().getInternalTexture();
         const environmentTexture = this._getEnvironmentTextureInternal();
-        const blueNoiseInternalTexture = this._blueNoiseTexture.getInternalTexture();
+        // The blue noise texture is requested once the task records the passes that sample it, and imported only once it is ready:
+        // the passes would bind it as it is. isReady also starts a delayed load. The scene owns it, and replaces it with generated
+        // blue noise if it fails to load.
+        const blueNoise = this._recorded ? _GetSceneBlueNoiseTexture(scene) : null;
+        const blueNoiseInternalTexture = blueNoise?.isReady() ? blueNoise.getInternalTexture() : null;
 
         // Always import whatever textures are currently available so that their handles
         // remain valid in the texture manager across rebuilds.  After a frameGraph.clear()
@@ -823,8 +820,12 @@ export class FrameGraphIblShadowsRendererTask extends FrameGraphTask {
             this._tryEnableShadowsTasks();
         }
 
-        this._blueNoiseLoadObserver = this._blueNoiseTexture.onLoadObservable.add(() => {
-            this._tryEnableShadowsTasks();
+        // A frame graph executed on its own doesn't notify onBeforeRenderObservable, so the blue noise texture notifies the task
+        // itself once it loads or is replaced with generated blue noise.
+        this._blueNoiseReadyObserver = _OnSceneBlueNoiseTextureReadyObservable.add((readyScene) => {
+            if (readyScene === scene) {
+                this._tryEnableShadowsTasks();
+            }
         });
 
         this._beforeRenderDependencyObserver = scene.onBeforeRenderObservable.add(() => {
