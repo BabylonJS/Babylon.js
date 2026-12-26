@@ -16,7 +16,7 @@ import { NullEngine } from "core/Engines/nullEngine.pure";
 import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type Nullable } from "core/types";
 import { type Scene } from "core/scene";
-import { GetSampledTextureKey } from "../glTFUtilities";
+import { GetEffectiveSamplingMode, GetSampledTextureKey } from "../glTFUtilities";
 
 const NAME = "KHR_materials_specular";
 
@@ -46,29 +46,6 @@ function GetOpenPBRSpecularWeightSource(material: OpenPBRMaterial): Nullable<{ t
         return { texture: material.specularWeightTexture, inAlpha: material._useSpecularWeightFromAlpha };
     }
     return null;
-}
-
-/** The sampling modes with a mipmap filter, and the mode a texture without mipmaps is sampled with instead. */
-const SamplingModesWithoutMipmaps: { [samplingMode: number]: number } = {
-    [Constants.TEXTURE_NEAREST_NEAREST_MIPNEAREST]: Constants.TEXTURE_NEAREST_NEAREST,
-    [Constants.TEXTURE_NEAREST_NEAREST_MIPLINEAR]: Constants.TEXTURE_NEAREST_NEAREST,
-    [Constants.TEXTURE_NEAREST_LINEAR_MIPNEAREST]: Constants.TEXTURE_NEAREST_LINEAR,
-    [Constants.TEXTURE_NEAREST_LINEAR_MIPLINEAR]: Constants.TEXTURE_NEAREST_LINEAR,
-    [Constants.TEXTURE_LINEAR_NEAREST_MIPNEAREST]: Constants.TEXTURE_LINEAR_NEAREST,
-    [Constants.TEXTURE_LINEAR_NEAREST_MIPLINEAR]: Constants.TEXTURE_LINEAR_NEAREST,
-    [Constants.TEXTURE_LINEAR_LINEAR_MIPNEAREST]: Constants.TEXTURE_LINEAR_LINEAR,
-    [Constants.TEXTURE_LINEAR_LINEAR_MIPLINEAR]: Constants.TEXTURE_LINEAR_LINEAR,
-};
-
-/**
- * Gets the sampling mode a texture is sampled with, which a texture baked from it is exported with: the engine
- * ignores the mipmap filter of the sampling mode of a texture without mipmaps.
- * @param texture The texture
- * @returns The sampling mode
- */
-function GetEffectiveSamplingMode(texture: BaseTexture): number {
-    const samplingMode = texture.samplingMode;
-    return texture.getInternalTexture()?.useMipMaps ? samplingMode : (SamplingModesWithoutMipmaps[samplingMode] ?? samplingMode);
 }
 
 /**
