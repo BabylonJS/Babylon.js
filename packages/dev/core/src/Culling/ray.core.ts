@@ -770,8 +770,12 @@ export function CreatePickingRayToRef(
     }
 
     const cameraViewport = camera.viewport;
+    const renderWidth = engine.getRenderWidth();
     const renderHeight = engine.getRenderHeight();
-    const { x: vx, y: vy, width, height } = cameraViewport.toGlobal(engine.getRenderWidth(), renderHeight);
+    const vx = cameraViewport.x * renderWidth;
+    const vy = cameraViewport.y * renderHeight;
+    const width = cameraViewport.width * renderWidth;
+    const height = cameraViewport.height * renderHeight;
 
     // Moving coordinates to local viewport world
     const levelInv = 1 / engine.getHardwareScalingLevel();
@@ -829,9 +833,13 @@ export function CreatePickingRayInCameraSpaceToRef(scene: Scene, x: number, y: n
     }
 
     const cameraViewport = camera.viewport;
+    const renderWidth = engine.getRenderWidth();
     const renderHeight = engine.getRenderHeight();
-    const { x: vx, y: vy, width, height } = cameraViewport.toGlobal(engine.getRenderWidth(), renderHeight);
-    const identity = Matrix.Identity();
+    const vx = cameraViewport.x * renderWidth;
+    const vy = cameraViewport.y * renderHeight;
+    const width = cameraViewport.width * renderWidth;
+    const height = cameraViewport.height * renderHeight;
+    const identity = Matrix.IdentityReadOnly;
 
     // Moving coordinates to local viewport world
     const levelInv = 1 / engine.getHardwareScalingLevel();
@@ -867,7 +875,9 @@ function InternalPickForMeshWithRay(
     trianglePredicate?: TrianglePickingPredicate,
     skipBoundingInfo?: boolean
 ) {
-    const result = mesh.intersects(ray, fastCheck, trianglePredicate, onlyBoundingInfo, world, skipBoundingInfo);
+    const result = mesh._intersectsLocalRay
+        ? mesh._intersectsLocalRay(ray, fastCheck, trianglePredicate, onlyBoundingInfo, world, skipBoundingInfo)
+        : mesh.intersects(ray, fastCheck, trianglePredicate, onlyBoundingInfo, world, skipBoundingInfo);
     if (!result || !result.hit) {
         return null;
     }
@@ -1111,7 +1121,7 @@ export function PickWithBoundingInfo(scene: Scene, x: number, y: number, predica
         true
     );
     if (result) {
-        result.ray = CreatePickingRay(scene, x, y, Matrix.Identity(), camera || null);
+        result.ray = CreatePickingRay(scene, x, y, null, camera || null);
     }
     return result;
 }
@@ -1154,7 +1164,7 @@ export function Pick(
         camera
     );
     if (result) {
-        result.ray = CreatePickingRay(scene, x, y, Matrix.Identity(), camera || null);
+        result.ray = CreatePickingRay(scene, x, y, null, camera || null);
     }
     return result;
 }
