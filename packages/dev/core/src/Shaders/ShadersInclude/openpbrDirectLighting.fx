@@ -14,6 +14,8 @@
 
     vec3 slab_diffuse = vec3(0., 0., 0.);
     vec3 slab_translucent = vec3(0., 0., 0.);
+    // The part of slab_translucent that passes straight through the base, which coat darkening leaves alone.
+    vec3 slab_translucent_forward = vec3(0., 0., 0.);
     vec3 slab_glossy = vec3(0., 0., 0.);
     float specularFresnel = 0.0;
     vec3 specularColoredFresnel = vec3(0., 0., 0.);
@@ -231,6 +233,7 @@
                         vec3 back_scattered_light = slab_diffuse * volumeParams.multi_scatter_color;
                         // Lerp between the back and forward scattering.
                         slab_translucent = mix(back_scattered_light, forward_scattered_light, 0.5 + 0.5 * volumeParams.anisotropy);
+                        slab_translucent_forward = forward_scattered_light * (0.5 + 0.5 * volumeParams.anisotropy);
                     #else
                         
                         // Compute back-scattered light
@@ -257,10 +260,13 @@
                         // Lerp between the three based on the anisotropy
                         slab_translucent = mix(back_scattering, iso_scattering, back_to_iso_scattering_blend);
                         slab_translucent = mix(slab_translucent, forward_scattered_light, iso_to_forward_scattering_blend) * transmission_tint;
+                        // The same blend without the scattered light leaves the part that passed straight through.
+                        slab_translucent_forward = mix(mix(forward_scattered_light, (1.0 - iso_scatter_density) * forward_scattered_light, back_to_iso_scattering_blend), forward_scattered_light, iso_to_forward_scattering_blend) * transmission_tint;
                     #endif
                 #else
                     // Simple transmission without scattering
                     slab_translucent = forwardScatteredLight * transmission_tint * volume_absorption;
+                    slab_translucent_forward = slab_translucent;
                 #endif
             }
         #endif
@@ -368,24 +374,7 @@
 
     vec3 coatAbsorption = vec3(1.0);
     if (coat_weight > 0.0) {
-        // __________ Coat Darkening _____________
         float cosTheta_view = max(preInfoCoat{X}.NdotV, 0.001);
-        float cosTheta_light = max(preInfoCoat{X}.NdotL, 0.001);
-        
-        // Fresnel reflectance for view direction
-        float fresnel_view = coatReflectance.F0 + (1.0 - coatReflectance.F0) * pow(1.0 - cosTheta_view, 5.0);
-
-        // Fresnel reflectance for light direction
-        float fresnel_light = coatReflectance.F0 + (1.0 - coatReflectance.F0) * pow(1.0 - cosTheta_light, 5.0);
-
-        // Average reflectance for the round trip (light in, view out)
-        float averageReflectance = (fresnel_view + fresnel_light) * 0.5;
-
-        // Calculate transmission through multiple internal reflections
-        // This uses the geometric series for infinite reflections:
-        // T = (1-R) / (1 + R + R² + R³ + ...) = (1-R) / (1/(1-R)) = (1-R)²
-        float darkened_transmission = (1.0 - averageReflectance) / (1.0 + averageReflectance);
-        darkened_transmission = mix(1.0, darkened_transmission, coat_darkening);
 
         // View-dependent coat absorption.
         // At normal incidence, coat absorption is simply the coat_color.
@@ -403,7 +392,7 @@
         // half-weight for any strongly absorbing coat_color.
         float effectivePathLength = coatPathLength * coat_weight;
         vec3 colored_transmission = pow(coat_color, vec3(effectivePathLength));
-        coatAbsorption = colored_transmission * mix(1.0, darkened_transmission, coat_weight);
+        coatAbsorption = colored_transmission;
     }
 
     #ifdef FUZZ
@@ -419,13 +408,15 @@
     #if defined(PREPASS_IRRADIANCE) || DEBUGMODE == 50
         total_direct_diffuse += slab_diffuse;
     #endif
-    vec3 material_dielectric_base = mix(slab_diffuse * base_color.rgb, slab_translucent, surface_translucency_weight);
+    // Coat darkening scales the light the base reflects or scatters back, but not the light that passes straight through
+    // its transmission slab.
+    vec3 material_dielectric_base = mix(slab_diffuse * base_color.rgb * coat_base_darkening, mix(slab_translucent_forward * coat_darkening_transmission_share, slab_translucent, coat_base_darkening), surface_translucency_weight);
     #if defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)
-        vec3 material_dielectric_gloss = material_dielectric_base * (1.0 - specularFresnel) + slab_glossy;
+        vec3 material_dielectric_gloss = material_dielectric_base * (1.0 - specularFresnel) + slab_glossy * coat_base_darkening;
     #else
-        vec3 material_dielectric_gloss = material_dielectric_base * (1.0 - specularFresnel) + slab_glossy * specularColoredFresnel;
+        vec3 material_dielectric_gloss = material_dielectric_base * (1.0 - specularFresnel) + slab_glossy * specularColoredFresnel * coat_base_darkening;
     #endif
-    vec3 material_base_substrate = mix(material_dielectric_gloss, slab_metal, base_metalness);
+    vec3 material_base_substrate = mix(material_dielectric_gloss, slab_metal * coat_base_darkening, base_metalness);
     #if DEBUGMODE == 51
         // The base's specular lobes alone: its substrate without the diffuse and translucent light.
         total_direct_specular += material_base_substrate - material_dielectric_base * (1.0 - specularFresnel) * (1.0 - base_metalness);
