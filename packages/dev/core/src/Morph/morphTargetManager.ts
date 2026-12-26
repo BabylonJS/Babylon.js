@@ -470,6 +470,13 @@ export class MorphTargetManager implements IDisposable {
             serializationObject.targets.push(target.serialize());
         }
 
+        serializationObject.enablePositionMorphing = this.enablePositionMorphing;
+        serializationObject.enableNormalMorphing = this.enableNormalMorphing;
+        serializationObject.enableTangentMorphing = this.enableTangentMorphing;
+        serializationObject.enableUVMorphing = this.enableUVMorphing;
+        serializationObject.enableUV2Morphing = this.enableUV2Morphing;
+        serializationObject.enableColorMorphing = this.enableColorMorphing;
+
         if (this.metadata) {
             serializationObject.metadata = this.metadata;
         }
@@ -729,6 +736,25 @@ export class MorphTargetManager implements IDisposable {
 
         for (const targetData of serializationObject.targets) {
             result.addTarget(MorphTarget.Parse(targetData, scene, result));
+        }
+
+        if (serializationObject.enablePositionMorphing !== undefined) {
+            result.enablePositionMorphing = serializationObject.enablePositionMorphing;
+        }
+        if (serializationObject.enableNormalMorphing !== undefined) {
+            result.enableNormalMorphing = serializationObject.enableNormalMorphing;
+        }
+        if (serializationObject.enableTangentMorphing !== undefined) {
+            result.enableTangentMorphing = serializationObject.enableTangentMorphing;
+        }
+        if (serializationObject.enableUVMorphing !== undefined) {
+            result.enableUVMorphing = serializationObject.enableUVMorphing;
+        }
+        if (serializationObject.enableUV2Morphing !== undefined) {
+            result.enableUV2Morphing = serializationObject.enableUV2Morphing;
+        }
+        if (serializationObject.enableColorMorphing !== undefined) {
+            result.enableColorMorphing = serializationObject.enableColorMorphing;
         }
 
         if (serializationObject.metadata) {
