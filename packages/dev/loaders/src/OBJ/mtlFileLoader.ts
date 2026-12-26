@@ -211,6 +211,59 @@ export class MTLFileLoader {
     }
 
     /**
+     * Gets the minimum and maximum argument counts of a texture map option of the MTL format.
+     * The optional arguments are only read when they are numbers.
+     * @param token The token to check, such as `-s`
+     * @returns The minimum and maximum argument counts, or null if the token is not an option
+     */
+    private static _GetTextureOptionArgumentCounts(token: string): Nullable<[number, number]> {
+        switch (token.toLowerCase()) {
+            case "-blendu":
+            case "-blendv":
+            case "-bm":
+            case "-boost":
+            case "-cc":
+            case "-clamp":
+            case "-imfchan":
+            case "-texres":
+            case "-type":
+                return [1, 1];
+            case "-mm":
+                return [2, 2];
+            case "-o":
+            case "-s":
+            case "-t":
+                return [1, 3];
+            default:
+                return null;
+        }
+    }
+
+    /**
+     * Removes the options (such as `-s 2 2 1` or `-blendu off`) that can precede the file name of a texture map.
+     * @param value The value of the texture map statement
+     * @returns The file name of the texture
+     */
+    private static _RemoveTextureOptions(value: string): string {
+        const tokens = value.split(/\s+/);
+        let index = 0;
+        while (index < tokens.length) {
+            const argumentCounts = MTLFileLoader._GetTextureOptionArgumentCounts(tokens[index]);
+            // Stop at the first token that is not an option, and always leave at least one token for the file name.
+            if (!argumentCounts || index + argumentCounts[0] >= tokens.length - 1) {
+                break;
+            }
+            const [minimum, maximum] = argumentCounts;
+            let next = index + 1 + minimum;
+            while (next < index + 1 + maximum && next < tokens.length - 1 && !isNaN(Number(tokens[next]))) {
+                next++;
+            }
+            index = next;
+        }
+        return index === 0 ? value : tokens.slice(index).join(" ");
+    }
+
+    /**
      * Gets the texture for the material.
      *
      * If the material is imported from input file,
@@ -232,6 +285,7 @@ export class MTLFileLoader {
         invertTextureY: boolean,
         textureLoadPromises?: Nullable<Promise<void>[]>
     ): Nullable<Texture> {
+        value = MTLFileLoader._RemoveTextureOptions(value);
         if (!value) {
             return null;
         }
