@@ -384,6 +384,72 @@ describe("Babylon Animation Group", function () {
             expect(animationGroup.getCurrentFrame()).toBe(0);
         });
 
+        describe("when an observer of the end event starts the group again", () => {
+            const createGroup = (scene: Scene) => {
+                const animationGroup = new AnimationGroup("animationGroup", scene);
+                for (let i = 0; i < 2; i++) {
+                    const animation = new Animation(`animation${i}`, "position.x", 10, Animation.ANIMATIONTYPE_FLOAT);
+                    animation.setKeys([
+                        { frame: 0, value: 0 },
+                        { frame: 10, value: 10 },
+                    ]);
+                    animationGroup.addTargetedAnimation(animation, new TransformNode(`node${i}`, scene));
+                }
+                return animationGroup;
+            };
+
+            it("keeps one set of animatables and notifies one end per run", () => {
+                const scene = new Scene(subject);
+                const animationGroup = createGroup(scene);
+                let endCount = 0;
+                animationGroup.onAnimationGroupEndObservable.add(() => {
+                    endCount++;
+                    animationGroup.start();
+                });
+
+                animationGroup.start();
+                for (let i = 0; i < 45; i++) {
+                    scene._animate(100);
+                }
+
+                expect(endCount).toBe(4);
+                expect(animationGroup.animatables.length).toBe(2);
+                expect(scene._activeAnimatables.length).toBe(2);
+
+                animationGroup.stop(true);
+                expect(scene._activeAnimatables.length).toBe(0);
+            });
+
+            it("stays started after a call to stop", () => {
+                const scene = new Scene(subject);
+                const animationGroup = createGroup(scene);
+                animationGroup.onAnimationGroupEndObservable.addOnce(() => animationGroup.start(true));
+
+                animationGroup.start();
+                scene._animate(100);
+                animationGroup.stop();
+
+                expect(animationGroup.isStarted).toBe(true);
+                expect(animationGroup.animatables.length).toBe(2);
+
+                animationGroup.stop();
+                expect(animationGroup.isStarted).toBe(false);
+                expect(scene._activeAnimatables.length).toBe(0);
+            });
+
+            it("leaves no animatable in the scene when the group is disposed", () => {
+                const scene = new Scene(subject);
+                const animationGroup = createGroup(scene);
+                animationGroup.onAnimationGroupEndObservable.add(() => animationGroup.start());
+
+                animationGroup.start();
+                scene._animate(100);
+                animationGroup.dispose();
+
+                expect(scene._activeAnimatables.length).toBe(0);
+            });
+        });
+
         it("preserves out-of-range frames for the public legacy start contract", () => {
             const scene = new Scene(subject);
             const node = new TransformNode("node0", scene);

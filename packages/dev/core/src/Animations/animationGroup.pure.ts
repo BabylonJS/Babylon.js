@@ -729,6 +729,7 @@ export class AnimationGroup implements IDisposable {
 
         this._isStarted = true;
         this._isPaused = false;
+        this._isStopping = false;
 
         if (this._usesVirtualSampling) {
             this._virtualSamplingObserver = this._scene.onAfterAnimationsObservable.add(() => {
@@ -872,9 +873,12 @@ export class AnimationGroup implements IDisposable {
         }
         this._scene._activeAnimatables.length = curIndex;
 
-        this._isStarted = false;
-        this._isStopping = false;
-        this._usesVirtualSampling = false;
+        // The flag is already cleared when an observer of the end event has started the group again
+        if (this._isStopping) {
+            this._isStarted = false;
+            this._isStopping = false;
+            this._usesVirtualSampling = false;
+        }
 
         return this;
     }
@@ -1058,9 +1062,9 @@ export class AnimationGroup implements IDisposable {
      * Dispose all associated resources
      */
     public dispose(): void {
-        if (this.isStarted) {
-            this.stop();
-        }
+        this.stop();
+        // An observer of the end event can have started the group again
+        this.stop(true);
         this._targetedAnimations.length = 0;
         this._animatables.length = 0;
 
@@ -1101,10 +1105,11 @@ export class AnimationGroup implements IDisposable {
                 this._retainedCurrentFrame = this._mapVirtualFrame(this._virtualFrameEnd);
             }
             this._isStarted = false;
+            // Before the notification: an observer that starts the group again adds the new animatables to this list
+            this._animatables.length = 0;
             if (!skipOnAnimationEnd) {
                 this.onAnimationGroupEndObservable.notifyObservers(this);
             }
-            this._animatables.length = 0;
         }
     }
 
