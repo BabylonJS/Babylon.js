@@ -308,6 +308,108 @@ class _FacetDataStorage {
 
 /**
  * @internal
+ * Inline 2-camera cache for per-camera `[meshToRender, frameId]` selections so single-camera,
+ * multiview XR, and 2-eye stereo XR avoid allocating or probing a per-mesh `Map` on every frame,
+ * while remaining drop-in compatible with `get`/`set` callers and spilling to a `Map` only when
+ * 3+ distinct cameras evaluate the same mesh.
+ */
+class _MeshLODCache {
+    private _camera0: Nullable<Camera> = null;
+    private _entry0: Nullable<[Nullable<AbstractMesh>, number]> = null;
+    private _camera1: Nullable<Camera> = null;
+    private _entry1: Nullable<[Nullable<AbstractMesh>, number]> = null;
+    private _extra: Nullable<Map<Camera, [Nullable<AbstractMesh>, number]>> = null;
+
+    public get(camera: Camera): [Nullable<AbstractMesh>, number] | undefined {
+        if (this._camera0 === camera) {
+            return this._entry0!;
+        }
+        if (this._camera1 === camera) {
+            return this._entry1!;
+        }
+        return this._extra ? this._extra.get(camera) : undefined;
+    }
+
+    public set(camera: Camera, entry: [Nullable<AbstractMesh>, number]): this {
+        if (this._camera0 === camera || this._camera0 === null) {
+            this._camera0 = camera;
+            this._entry0 = entry;
+            return this;
+        }
+        if (this._camera1 === camera || this._camera1 === null) {
+            this._camera1 = camera;
+            this._entry1 = entry;
+            return this;
+        }
+        if (!this._extra) {
+            this._extra = new Map();
+        }
+        this._extra.set(camera, entry);
+        return this;
+    }
+
+    public resetOrCreate(camera: Camera, defaultMesh: AbstractMesh): [Nullable<AbstractMesh>, number] {
+        if (this._camera0 === camera) {
+            const entry = this._entry0!;
+            entry[1] = -1;
+            return entry;
+        }
+        if (this._camera0 === null) {
+            const entry: [Nullable<AbstractMesh>, number] = [defaultMesh, -1];
+            this._camera0 = camera;
+            this._entry0 = entry;
+            return entry;
+        }
+        if (this._camera1 === camera) {
+            const entry = this._entry1!;
+            entry[1] = -1;
+            return entry;
+        }
+        if (this._camera1 === null) {
+            const entry: [Nullable<AbstractMesh>, number] = [defaultMesh, -1];
+            this._camera1 = camera;
+            this._entry1 = entry;
+            return entry;
+        }
+        let extra = this._extra;
+        if (!extra) {
+            extra = this._extra = new Map();
+        }
+        let entry = extra.get(camera);
+        if (entry) {
+            entry[1] = -1;
+        } else {
+            entry = [defaultMesh, -1];
+            extra.set(camera, entry);
+        }
+        return entry;
+    }
+
+    public delete(camera: Camera): boolean {
+        if (this._camera0 === camera) {
+            this._camera0 = null;
+            this._entry0 = null;
+            return true;
+        }
+        if (this._camera1 === camera) {
+            this._camera1 = null;
+            this._entry1 = null;
+            return true;
+        }
+        return this._extra ? this._extra.delete(camera) : false;
+    }
+
+    public clear(): void {
+        this._camera0 = null;
+        this._entry0 = null;
+        this._camera1 = null;
+        this._entry1 = null;
+        this._extra?.clear();
+    }
+}
+
+/**
+ * @internal
  **/
 class _InternalAbstractMeshDataInfo {
     public _hasVertexAlpha = false;
@@ -325,7 +427,7 @@ class _InternalAbstractMeshDataInfo {
     public _isActiveIntermediate = false;
     public _onlyForInstancesIntermediate = false;
     public _actAsRegularMesh = false;
-    public _currentLOD: Map<Camera, [Nullable<AbstractMesh>, number]> = new Map();
+    public _currentLOD = new _MeshLODCache();
     public _collisionRetryCount: number = 3;
     public _morphTargetManager: Nullable<MorphTargetManager> = null;
     public _renderingGroupId = 0;

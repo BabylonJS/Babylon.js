@@ -1727,15 +1727,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             return false;
         }
 
-        if (!super.isReady(completeCheck)) {
+        if (!completeCheck) {
+            return this._nodeDataStorage._isReady;
+        }
+
+        if (!super.isReady(true)) {
             return false;
         }
 
         if (!this.subMeshes || this.subMeshes.length === 0) {
-            return true;
-        }
-
-        if (!completeCheck) {
             return true;
         }
 

@@ -5583,7 +5583,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // The eyes of a rig select the level of detail from the rig's camera (its position is that of the head, refreshed with the camera at
         // the start of the frame): both eyes see the same level, also near the distance of a level. The selection is kept per eye. A custom
         // selector is given the camera rendering the mesh, as before.
-        const lodCamera = this.activeCamera.rigParent ?? this.activeCamera;
+        const activeCamera = this.activeCamera;
+        const lodCamera = activeCamera.rigParent ?? activeCamera;
         const recordsEvaluation = this._renderingManager._recordsEvaluation;
         const capturedFrozenSubMeshes = recordsEvaluation ? new Set<SubMesh>() : null;
         this._frozenSubMeshCaptureTarget = capturedFrozenSubMeshes;
@@ -5591,20 +5592,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             for (let i = 0; i < len; i++) {
                 const mesh = meshes.data[i];
                 const internalAbstractMeshDataInfo = mesh._internalAbstractMeshDataInfo;
-                let currentLOD = internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
-                if (currentLOD) {
-                    currentLOD[1] = -1;
-                } else {
-                    currentLOD = [mesh, -1];
-                    internalAbstractMeshDataInfo._currentLOD.set(this.activeCamera, currentLOD);
-                }
+                const currentLOD = internalAbstractMeshDataInfo._currentLOD.resetOrCreate(activeCamera, mesh);
                 if (mesh.isBlocked) {
                     continue;
                 }
 
                 this._totalVertices.addCount(mesh.getTotalVertices(), false);
 
-                if (!mesh.isReady() || !mesh.isEnabled() || mesh.scaling.hasAZeroComponent) {
+                if (!mesh.isEnabled() || !mesh.isReady() || mesh.scaling.hasAZeroComponent) {
                     continue;
                 }
 
@@ -5616,7 +5611,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
 
                 // Switch to current LOD
-                let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(lodCamera);
+                let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, activeCamera) : mesh.getLOD(lodCamera);
                 currentLOD[0] = meshToRender;
                 currentLOD[1] = this._frameId;
                 if (meshToRender === undefined || meshToRender === null) {
