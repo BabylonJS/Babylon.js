@@ -4938,9 +4938,18 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return normals;
     }
 
+    private _getDrawnIndices(forceCopy = false): IndicesArray {
+        const indices = this.getIndices(false, forceCopy) ?? [];
+        if (indices.length === 0 && this.isUnIndexed) {
+            // The mesh has no index buffer (a glTF primitive without indices, for example): its vertices are drawn in the order of the buffers
+            return Array.from({ length: this.getTotalVertices() }, (_, index) => index);
+        }
+        return indices;
+    }
+
     private _convertToUnIndexedMesh(flattenNormals: boolean = false): Mesh {
         const kinds = this.getVerticesDataKinds().filter((kind) => !this.getVertexBuffer(kind)?.getIsInstanced());
-        const indices = this.getIndices(false, true)!;
+        const indices = this._getDrawnIndices(true);
         const data: { [kind: string]: FloatArray } = {};
 
         const separateVertices = (data: FloatArray, size: number): Float32Array => {
@@ -6629,7 +6638,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                         }
                     }
                 } else {
-                    indiceArray.push({ start: indexOffset, count: mesh.getTotalIndices() });
+                    indiceArray.push({ start: indexOffset, count: mesh.getTotalIndices() || (mesh.isUnIndexed ? mesh.getTotalVertices() : 0) });
                 }
             }
         }
@@ -6659,6 +6668,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const getVertexDataFromMesh = (mesh: Mesh) => {
             const wm = mesh.computeWorldMatrix(true);
             const vertexData = VertexData.ExtractFromMesh(mesh, false, false);
+            vertexData.indices = mesh._getDrawnIndices();
             return { vertexData, transform: wm };
         };
 
