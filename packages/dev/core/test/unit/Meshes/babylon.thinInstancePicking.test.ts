@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { Constants } from "core/Engines/constants";
 import { Matrix, Quaternion, Vector3 } from "core/Maths/math.vector";
 import { Mesh } from "core/Meshes/mesh";
@@ -529,6 +530,92 @@ describe("ThinInstance picking", () => {
             expect(lineHit?.hit).toBe(true);
             expect(lineHit?.pickedMesh).toBe(line);
             expect(lineHit?.thinInstanceIndex).toBe(1);
+        });
+
+        it("skips distant 16-instance blocks and predicate calls and stays synchronized across partial and direct buffer updates", () => {
+            const count = 512;
+            const buf = new Float32Array(count * 16);
+            // Arrange 32 spatially separated 16-instance clusters along X (cluster c centered near x = c * 30)
+            for (let i = 0; i < count; i++) {
+                const cluster = i >> 4;
+                const local = i & 15;
+                const x = cluster * 30 + (local % 4) * 2;
+                const z = Math.floor(local / 4) * 2;
+                Matrix.Translation(x, 0, z).copyToArray(buf, i * 16);
+            }
+            // Stack instance 291 behind instance 290 along -Y at (18 * 30 + 4, -3, 0) so predicate rejection can fall through
+            const cluster18X = 18 * 30 + 4;
+            Matrix.Translation(cluster18X, 0, 0).copyToArray(buf, 290 * 16);
+            Matrix.Translation(cluster18X, -3, 0).copyToArray(buf, 291 * 16);
+
+            box.thinInstanceSetBuffer("matrix", buf, 16, false);
+            box.thinInstanceEnablePicking = true;
+
+            const ray = new Ray(new Vector3(cluster18X, 10, 0), new Vector3(0, -1, 0), 100);
+            let predicateCalls = 0;
+            const hit = scene.pickWithRay(ray, (_m, idx) => {
+                predicateCalls++;
+                return idx !== 290;
+            });
+            expect(hit?.hit).toBe(true);
+            expect(hit?.thinInstanceIndex).toBe(291);
+            // Mesh-level (-1) + only the hit candidate spheres in cluster 18, not all 512 instances
+            expect(predicateCalls).toBeLessThan(20);
+
+            // 1) thinInstanceSetMatrixAt(..., false) without GPU upload must still update CPU picking spheres
+            box.thinInstanceSetMatrixAt(290, Matrix.Translation(cluster18X + 9, 0, 0), false);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 9, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            // 2) In-place Float32Array slice mutation uploaded directly via engine.updateDynamicVertexBuffer
+            Matrix.Translation(cluster18X + 12, 0, 0).copyToArray(buf, 290 * 16);
+            const gpuBuffer = box.getVertexBuffer("world0")!.getBuffer()!;
+            engine.updateDynamicVertexBuffer(gpuBuffer, buf.subarray(290 * 16, 291 * 16), 290 * 64);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 9, 10, 0), new Vector3(0, -1, 0), 100))?.hit).toBe(false);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 12, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            // 3) thinInstancePartialBufferUpdate on a single slot
+            const singlePatch = new Float32Array(16);
+            Matrix.Translation(cluster18X + 15, 0, 0).copyToArray(singlePatch, 0);
+            buf.set(singlePatch, 290 * 16);
+            box.thinInstancePartialBufferUpdate("matrix", singlePatch, 290 * 16);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 12, 10, 0), new Vector3(0, -1, 0), 100))?.hit).toBe(false);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 15, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            // 4) Non-affine instance inside a >= 64 block falls back cleanly without false rejection
+            const nonAffine = Matrix.Translation(cluster18X + 9, 0, 0);
+            nonAffine.setRowFromFloats(3, cluster18X + 9, 0, 0, 0.5);
+            box.thinInstanceSetMatrixAt(99, nonAffine, true);
+            expect(scene.pickWithRay(new Ray(new Vector3((cluster18X + 9) * 2, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(99);
+
+            // 5) Shrinking and regrowing thinInstanceCount respects active bounds
+            box.thinInstanceCount = 80;
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 15, 10, 0), new Vector3(0, -1, 0), 100))?.hit).toBe(false);
+            box.thinInstanceCount = count;
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 15, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            // 6) Consecutive rendered-frame bulk updates bypass redundant cache writes during active streaming, then re-sync on the first steady frame
+            new FreeCamera("cam", Vector3.Zero(), scene);
+            const advanceFrame = () => {
+                box.setEnabled(false);
+                scene.render();
+                box.setEnabled(true);
+            };
+            advanceFrame();
+            Matrix.Translation(cluster18X + 18, 0, 0).copyToArray(buf, 290 * 16);
+            box.thinInstanceBufferUpdated("matrix");
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 18, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            advanceFrame();
+            Matrix.Translation(cluster18X + 21, 0, 0).copyToArray(buf, 290 * 16);
+            box.thinInstanceBufferUpdated("matrix");
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 21, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+            // Cache stayed bypassed during consecutive bulk-churn frames
+            expect(box._thinInstanceDataStorage.pickingMatrixVersion).not.toBe(box._thinInstanceDataStorage.matrixDataVersion);
+
+            // Next steady rendered frame with no matrix write re-synchronizes the 2-level cache
+            advanceFrame();
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 21, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+            expect(box._thinInstanceDataStorage.pickingMatrixVersion).toBe(box._thinInstanceDataStorage.matrixDataVersion);
         });
     });
 });

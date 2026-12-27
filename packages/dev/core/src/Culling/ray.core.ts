@@ -988,49 +988,522 @@ function AcquireThinInstanceSpherePrefilter(
     return state;
 }
 
-// Conservative mesh-local bounding-sphere rejection for an affine thin instance.
-// Using ||L||_2^2 <= ||L||_F^2 bounds the image of rawBoundingInfo.boundingSphere under any
-// 3x3 linear transform (rotation, non-uniform or negative scale, and shear) without a 4x4 multiply or matrix inverse.
-function ThinInstanceSpherePrefilterRejects(thinMatrixData: Float32Array, offset: number, prefilter: IThinInstanceSpherePrefilter): boolean {
-    if (thinMatrixData[offset + 3] !== 0 || thinMatrixData[offset + 7] !== 0 || thinMatrixData[offset + 11] !== 0 || thinMatrixData[offset + 15] !== 1) {
-        return false;
-    }
+const _ThinInstanceBlockShift = 4;
+const _ThinInstanceBlockSize = 1 << _ThinInstanceBlockShift;
+const _ThinInstanceBlockCacheMinCount = 64;
 
-    const m0 = thinMatrixData[offset];
-    const m1 = thinMatrixData[offset + 1];
-    const m2 = thinMatrixData[offset + 2];
-    const m4 = thinMatrixData[offset + 4];
-    const m5 = thinMatrixData[offset + 5];
-    const m6 = thinMatrixData[offset + 6];
-    const m8 = thinMatrixData[offset + 8];
-    const m9 = thinMatrixData[offset + 9];
-    const m10 = thinMatrixData[offset + 10];
-
+// Conservative mesh-local bounding-sphere rejection uses ||L||_2^2 <= ||L||_F^2 to bound the image of rawBoundingInfo.boundingSphere
+// under any 3x3 linear transform (rotation, non-uniform or negative scale, and shear) without a 4x4 multiply or matrix inverse.
+// Synchronizes compact 16-byte/instance spheres `(cx, cy, cz, radiusSq)` and 16-instance block spheres `(bcx, bcy, bcz, blockRadiusSq)`
+// in a single fused pass over dirty blocks with zero per-instance Math.sqrt calls. Returns false when consecutive rendered frames are
+// bulk-streaming >50% of the instance buffer so callers bypass cache writes until the stream settles.
+function SyncThinInstancePickingSpheres(
+    storage: Mesh["_thinInstanceDataStorage"],
+    thinMatrixData: Float32Array,
+    instancesCount: number,
+    prefilter: IThinInstanceSpherePrefilter,
+    frameId: number
+): boolean {
+    const dataBuffer = storage.matrixBuffer?.getBuffer() ?? null;
+    const bufferVersion = dataBuffer ? dataBuffer._updateVersion : -1;
     const rawCx = prefilter.rawCx;
     const rawCy = prefilter.rawCy;
     const rawCz = prefilter.rawCz;
-    const cx = rawCx * m0 + rawCy * m4 + rawCz * m8 + thinMatrixData[offset + 12];
-    const cy = rawCx * m1 + rawCy * m5 + rawCz * m9 + thinMatrixData[offset + 13];
-    const cz = rawCx * m2 + rawCy * m6 + rawCz * m10 + thinMatrixData[offset + 14];
+    const rawRadiusSq = prefilter.rawRadiusSq;
+    const numBlocks = (instancesCount + (_ThinInstanceBlockSize - 1)) >> _ThinInstanceBlockShift;
+    const neededSphereFloats = instancesCount << 2;
+    const neededBlockFloats = numBlocks << 2;
 
-    const frobSq = m0 * m0 + m1 * m1 + m2 * m2 + m4 * m4 + m5 * m5 + m6 * m6 + m8 * m8 + m9 * m9 + m10 * m10;
-    const rrBound = frobSq * prefilter.rawRadiusSq * 1.0001 + 1e-6;
+    let sphereData = storage.pickingSphereData;
+    let blockData = storage.pickingBlockData;
+    const fullRebuild =
+        !sphereData ||
+        sphereData.length < neededSphereFloats ||
+        !blockData ||
+        blockData.length < neededBlockFloats ||
+        storage.pickingMatrixRef !== thinMatrixData ||
+        storage.pickingDataBufferRef !== dataBuffer ||
+        storage.pickingRawCx !== rawCx ||
+        storage.pickingRawCy !== rawCy ||
+        storage.pickingRawCz !== rawCz ||
+        storage.pickingRawRadiusSq !== rawRadiusSq;
 
-    const vx = cx - prefilter.rox;
-    const vy = cy - prefilter.roy;
-    const vz = cz - prefilter.roz;
-    const rdx = prefilter.rdx;
-    const rdy = prefilter.rdy;
-    const rdz = prefilter.rdz;
-    const dot = vx * rdx + vy * rdy + vz * rdz;
-    if (dot <= 0) {
-        return vx * vx + vy * vy + vz * vz > rrBound;
+    if (
+        !fullRebuild &&
+        storage.pickingMatrixVersion === storage.matrixDataVersion &&
+        storage.pickingBufferVersion === bufferVersion &&
+        storage.pickingCacheCount === instancesCount
+    ) {
+        return true;
     }
 
-    const px = vx - dot * rdx;
-    const py = vy - dot * rdy;
-    const pz = vz - dot * rdz;
-    return px * px + py * py + pz * pz > rrBound;
+    if (
+        frameId === storage.pickingLastFullDirtyFrameId &&
+        storage.matrixDataVersion === storage.pickingBypassMatrixVersion &&
+        bufferVersion === storage.pickingBypassBufferVersion
+    ) {
+        return false;
+    }
+
+    let dirtyStart = instancesCount;
+    let dirtyEnd = 0;
+    let dirtyBlockStart = numBlocks;
+    let dirtyBlockEnd = 0;
+
+    if (fullRebuild) {
+        dirtyBlockStart = 0;
+        dirtyBlockEnd = numBlocks;
+    } else {
+        if (storage.pickingMatrixVersion !== storage.matrixDataVersion) {
+            if (storage.pickingDirtyStart < dirtyStart) {
+                dirtyStart = storage.pickingDirtyStart;
+            }
+            if (storage.pickingDirtyEnd > dirtyEnd) {
+                dirtyEnd = storage.pickingDirtyEnd;
+            }
+        }
+        if (dataBuffer && storage.pickingBufferVersion !== bufferVersion) {
+            if (dataBuffer._dirtyOwnerId === storage.pickingOwnerId && storage.pickingBufferVersion === dataBuffer._dirtyBaseVersion) {
+                if (dataBuffer._dirtyByteEnd > dataBuffer._dirtyByteStart) {
+                    const bufStart = dataBuffer._dirtyByteStart >> 6;
+                    const bufEnd = (dataBuffer._dirtyByteEnd + 63) >> 6;
+                    if (bufStart < dirtyStart) {
+                        dirtyStart = bufStart;
+                    }
+                    if (bufEnd > dirtyEnd) {
+                        dirtyEnd = bufEnd;
+                    }
+                }
+            } else {
+                dirtyBlockStart = 0;
+                dirtyBlockEnd = numBlocks;
+            }
+        }
+        const prevCount = storage.pickingCacheCount;
+        if (instancesCount > prevCount) {
+            if (prevCount < dirtyStart) {
+                dirtyStart = prevCount;
+            }
+            if (instancesCount > dirtyEnd) {
+                dirtyEnd = instancesCount;
+            }
+        } else if (instancesCount < prevCount && instancesCount > 0) {
+            const tailBlock = (instancesCount - 1) >> _ThinInstanceBlockShift;
+            dirtyBlockStart = tailBlock;
+            dirtyBlockEnd = tailBlock + 1;
+        }
+        if (dirtyStart < 0) {
+            dirtyStart = 0;
+        }
+        if (dirtyEnd > instancesCount) {
+            dirtyEnd = instancesCount;
+        }
+        if (dirtyStart < dirtyEnd) {
+            const b0 = dirtyStart >> _ThinInstanceBlockShift;
+            const b1 = ((dirtyEnd - 1) >> _ThinInstanceBlockShift) + 1;
+            if (b0 < dirtyBlockStart) {
+                dirtyBlockStart = b0;
+            }
+            if (b1 > dirtyBlockEnd) {
+                dirtyBlockEnd = b1;
+            }
+        }
+    }
+
+    if (dirtyBlockEnd > numBlocks) {
+        dirtyBlockEnd = numBlocks;
+    }
+
+    const dirtyBlocks = dirtyBlockEnd > dirtyBlockStart ? dirtyBlockEnd - dirtyBlockStart : 0;
+    const isBulkDirty = dirtyBlocks > numBlocks >> 1;
+    const hasNewUpdate = storage.matrixDataVersion !== storage.pickingBypassMatrixVersion || bufferVersion !== storage.pickingBypassBufferVersion;
+    if (
+        isBulkDirty &&
+        hasNewUpdate &&
+        storage.pickingLastFullDirtyFrameId >= 0 &&
+        frameId > storage.pickingLastFullDirtyFrameId &&
+        frameId - storage.pickingLastFullDirtyFrameId <= 2
+    ) {
+        storage.pickingLastFullDirtyFrameId = frameId;
+        storage.pickingBypassMatrixVersion = storage.matrixDataVersion;
+        storage.pickingBypassBufferVersion = bufferVersion;
+        return false;
+    }
+
+    if (!sphereData || sphereData.length < neededSphereFloats) {
+        const capInstances = Math.max(instancesCount, sphereData ? sphereData.length >> 1 : instancesCount);
+        sphereData = storage.pickingSphereData = new Float32Array(capInstances << 2);
+    }
+    if (!blockData || blockData.length < neededBlockFloats) {
+        const capBlocks = Math.max(numBlocks, blockData ? blockData.length >> 1 : numBlocks);
+        blockData = storage.pickingBlockData = new Float32Array(capBlocks << 2);
+    }
+
+    const rawRadiusSqScaled = rawRadiusSq * 1.0001;
+    for (let b = dirtyBlockStart; b < dirtyBlockEnd; b++) {
+        const blockStart = b << _ThinInstanceBlockShift;
+        let blockEnd = blockStart + _ThinInstanceBlockSize;
+        if (blockEnd > instancesCount) {
+            blockEnd = instancesCount;
+        }
+        const bOff = b << 2;
+        let minX = Number.POSITIVE_INFINITY;
+        let minY = Number.POSITIVE_INFINITY;
+        let minZ = Number.POSITIVE_INFINITY;
+        let maxX = Number.NEGATIVE_INFINITY;
+        let maxY = Number.NEGATIVE_INFINITY;
+        let maxZ = Number.NEGATIVE_INFINITY;
+        let maxRr = 0;
+        let hasFallback = false;
+        for (let i = blockStart; i < blockEnd; i++) {
+            const mOff = i << 4;
+            const sOff = i << 2;
+            if (thinMatrixData[mOff + 3] !== 0 || thinMatrixData[mOff + 7] !== 0 || thinMatrixData[mOff + 11] !== 0 || thinMatrixData[mOff + 15] !== 1) {
+                sphereData[sOff] = 0;
+                sphereData[sOff + 1] = 0;
+                sphereData[sOff + 2] = 0;
+                sphereData[sOff + 3] = -1;
+                hasFallback = true;
+                continue;
+            }
+            const m0 = thinMatrixData[mOff];
+            const m1 = thinMatrixData[mOff + 1];
+            const m2 = thinMatrixData[mOff + 2];
+            const m4 = thinMatrixData[mOff + 4];
+            const m5 = thinMatrixData[mOff + 5];
+            const m6 = thinMatrixData[mOff + 6];
+            const m8 = thinMatrixData[mOff + 8];
+            const m9 = thinMatrixData[mOff + 9];
+            const m10 = thinMatrixData[mOff + 10];
+            const cx = rawCx * m0 + rawCy * m4 + rawCz * m8 + thinMatrixData[mOff + 12];
+            const cy = rawCx * m1 + rawCy * m5 + rawCz * m9 + thinMatrixData[mOff + 13];
+            const cz = rawCx * m2 + rawCy * m6 + rawCz * m10 + thinMatrixData[mOff + 14];
+            const frobSq = m0 * m0 + m1 * m1 + m2 * m2 + m4 * m4 + m5 * m5 + m6 * m6 + m8 * m8 + m9 * m9 + m10 * m10;
+            const delta = (Math.abs(cx) + Math.abs(cy) + Math.abs(cz)) * 1e-6 + 1e-4;
+            const rrBound = (frobSq * rawRadiusSqScaled + 1e-6) * 1.0003 + 5001 * delta * delta;
+            if (rrBound - rrBound === 0) {
+                sphereData[sOff] = cx;
+                sphereData[sOff + 1] = cy;
+                sphereData[sOff + 2] = cz;
+                sphereData[sOff + 3] = rrBound;
+                if (cx < minX) {
+                    minX = cx;
+                }
+                if (cx > maxX) {
+                    maxX = cx;
+                }
+                if (cy < minY) {
+                    minY = cy;
+                }
+                if (cy > maxY) {
+                    maxY = cy;
+                }
+                if (cz < minZ) {
+                    minZ = cz;
+                }
+                if (cz > maxZ) {
+                    maxZ = cz;
+                }
+                if (rrBound > maxRr) {
+                    maxRr = rrBound;
+                }
+            } else {
+                sphereData[sOff] = 0;
+                sphereData[sOff + 1] = 0;
+                sphereData[sOff + 2] = 0;
+                sphereData[sOff + 3] = -1;
+                hasFallback = true;
+            }
+        }
+        if (hasFallback) {
+            blockData[bOff] = 0;
+            blockData[bOff + 1] = 0;
+            blockData[bOff + 2] = 0;
+            blockData[bOff + 3] = -1;
+            continue;
+        }
+        const bcx = Math.fround(0.5 * (minX + maxX));
+        const bcy = Math.fround(0.5 * (minY + maxY));
+        const bcz = Math.fround(0.5 * (minZ + maxZ));
+        const hx = Math.max(bcx - minX, maxX - bcx);
+        const hy = Math.max(bcy - minY, maxY - bcy);
+        const hz = Math.max(bcz - minZ, maxZ - bcz);
+        const blockR = (Math.sqrt(hx * hx + hy * hy + hz * hz) + Math.sqrt(maxRr)) * 1.0002 + (Math.abs(bcx) + Math.abs(bcy) + Math.abs(bcz)) * 1e-6 + 1e-3;
+        const blockRr = blockR * blockR;
+        if (blockRr - blockRr === 0) {
+            blockData[bOff] = bcx;
+            blockData[bOff + 1] = bcy;
+            blockData[bOff + 2] = bcz;
+            blockData[bOff + 3] = blockRr;
+        } else {
+            blockData[bOff] = 0;
+            blockData[bOff + 1] = 0;
+            blockData[bOff + 2] = 0;
+            blockData[bOff + 3] = -1;
+        }
+    }
+
+    storage.pickingMatrixRef = thinMatrixData;
+    storage.pickingDataBufferRef = dataBuffer;
+    storage.pickingMatrixVersion = storage.matrixDataVersion;
+    storage.pickingBufferVersion = bufferVersion;
+    storage.pickingCacheCount = instancesCount;
+    storage.pickingDirtyStart = 0x7fffffff;
+    storage.pickingDirtyEnd = 0;
+    storage.pickingRawCx = rawCx;
+    storage.pickingRawCy = rawCy;
+    storage.pickingRawCz = rawCz;
+    storage.pickingRawRadiusSq = rawRadiusSq;
+    storage.pickingLastFullDirtyFrameId = isBulkDirty ? frameId : -1;
+    storage.pickingBypassMatrixVersion = -1;
+    storage.pickingBypassBufferVersion = -1;
+    if (dataBuffer && (dataBuffer._dirtyOwnerId === 0 || dataBuffer._dirtyOwnerId === storage.pickingOwnerId)) {
+        dataBuffer._dirtyOwnerId = storage.pickingOwnerId;
+        dataBuffer._dirtyBaseVersion = bufferVersion;
+        dataBuffer._dirtyByteStart = 0x7fffffff;
+        dataBuffer._dirtyByteEnd = 0;
+    }
+    return true;
+}
+
+function PickThinInstances(
+    scene: Scene,
+    mesh: AbstractMesh,
+    world: Matrix,
+    rayFunction: (world: Matrix, enableDistantPicking: boolean) => Ray,
+    picker: typeof InternalPickForMesh,
+    useFastPath: boolean,
+    pickingInfo: Nullable<PickingInfo>,
+    pickingInfos: Nullable<PickingInfo[]>,
+    predicate?: MeshPredicate,
+    fastCheck?: boolean,
+    onlyBoundingInfo?: boolean,
+    trianglePredicate?: TrianglePickingPredicate
+): Nullable<PickingInfo> {
+    const { rawBoundingInfo: thinInstanceRawBoundingInfo, intersectionThreshold: thinInstanceIntersectionThreshold } = GetThinInstanceRawBoundingInfo(mesh);
+    const thinStorage = (mesh as Mesh)._thinInstanceDataStorage;
+    const thinMatrixData = thinStorage.matrixData;
+    if (!thinMatrixData) {
+        return pickingInfo;
+    }
+
+    const spherePrefilter = AcquireThinInstanceSpherePrefilter(useFastPath, mesh, world, rayFunction, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold);
+    try {
+        const thinMatrix = TmpVectors.Matrix[0];
+        const combinedWorld = TmpVectors.Matrix[1];
+        const instancesCount = Math.min((mesh as Mesh).thinInstanceCount, thinMatrixData.length >> 4);
+        if (
+            spherePrefilter &&
+            instancesCount >= _ThinInstanceBlockCacheMinCount &&
+            SyncThinInstancePickingSpheres(thinStorage, thinMatrixData, instancesCount, spherePrefilter, scene.getFrameId())
+        ) {
+            const sphereData = thinStorage.pickingSphereData!;
+            const blockData = thinStorage.pickingBlockData!;
+            const numBlocks = (instancesCount + (_ThinInstanceBlockSize - 1)) >> _ThinInstanceBlockShift;
+            const rox = spherePrefilter.rox;
+            const roy = spherePrefilter.roy;
+            const roz = spherePrefilter.roz;
+            const rdx = spherePrefilter.rdx;
+            const rdy = spherePrefilter.rdy;
+            const rdz = spherePrefilter.rdz;
+            for (let b = 0; b < numBlocks; b++) {
+                const bOff = b << 2;
+                const brSq = blockData[bOff + 3];
+                if (brSq >= 0) {
+                    const bvx = blockData[bOff] - rox;
+                    const bvy = blockData[bOff + 1] - roy;
+                    const bvz = blockData[bOff + 2] - roz;
+                    const bDot = bvx * rdx + bvy * rdy + bvz * rdz;
+                    let bDistSq: number;
+                    if (bDot <= 0) {
+                        bDistSq = bvx * bvx + bvy * bvy + bvz * bvz;
+                    } else {
+                        const bpx = bvx - bDot * rdx;
+                        const bpy = bvy - bDot * rdy;
+                        const bpz = bvz - bDot * rdz;
+                        bDistSq = bpx * bpx + bpy * bpy + bpz * bpz;
+                    }
+                    if (bDistSq > brSq) {
+                        continue;
+                    }
+                }
+                const blockStart = b << _ThinInstanceBlockShift;
+                let blockEnd = blockStart + _ThinInstanceBlockSize;
+                if (blockEnd > instancesCount) {
+                    blockEnd = instancesCount;
+                }
+                for (let index = blockStart; index < blockEnd; index++) {
+                    const sOff = index << 2;
+                    const srSq = sphereData[sOff + 3];
+                    if (srSq >= 0) {
+                        const vx = sphereData[sOff] - rox;
+                        const vy = sphereData[sOff + 1] - roy;
+                        const vz = sphereData[sOff + 2] - roz;
+                        const dot = vx * rdx + vy * rdy + vz * rdz;
+                        let distSq: number;
+                        if (dot <= 0) {
+                            distSq = vx * vx + vy * vy + vz * vz;
+                        } else {
+                            const px = vx - dot * rdx;
+                            const py = vy - dot * rdy;
+                            const pz = vz - dot * rdz;
+                            distSq = px * px + py * py + pz * pz;
+                        }
+                        if (distSq > srSq) {
+                            continue;
+                        }
+                    }
+                    if (predicate && !predicate(mesh, index)) {
+                        continue;
+                    }
+                    Matrix.FromArrayToRef(thinMatrixData, index << 4, thinMatrix);
+                    thinMatrix.multiplyToRef(world, combinedWorld);
+                    const thinInstanceRay =
+                        useFastPath && thinInstanceRawBoundingInfo
+                            ? ThinInstanceIntersectsRawBoundingInfo(rayFunction, mesh, combinedWorld, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold)
+                            : null;
+
+                    if (useFastPath && thinInstanceRawBoundingInfo && !thinInstanceRay) {
+                        continue;
+                    }
+
+                    const candidateResult: Nullable<PickingInfo> =
+                        useFastPath && thinInstanceRay
+                            ? InternalPickForMeshWithRay(pickingInfo, mesh, combinedWorld, thinInstanceRay, fastCheck, onlyBoundingInfo, trianglePredicate, true)
+                            : picker(pickingInfo, rayFunction, mesh, combinedWorld, fastCheck, onlyBoundingInfo, trianglePredicate, true);
+
+                    if (candidateResult) {
+                        candidateResult.thinInstanceIndex = index;
+                        if (pickingInfos) {
+                            pickingInfos.push(candidateResult);
+                        } else {
+                            pickingInfo = candidateResult;
+                            if (fastCheck) {
+                                return pickingInfo;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (spherePrefilter) {
+            const rox = spherePrefilter.rox;
+            const roy = spherePrefilter.roy;
+            const roz = spherePrefilter.roz;
+            const rdx = spherePrefilter.rdx;
+            const rdy = spherePrefilter.rdy;
+            const rdz = spherePrefilter.rdz;
+            const rawCx = spherePrefilter.rawCx;
+            const rawCy = spherePrefilter.rawCy;
+            const rawCz = spherePrefilter.rawCz;
+            const rawRadiusSqScaled = spherePrefilter.rawRadiusSq * 1.0001;
+            for (let index = 0; index < instancesCount; index++) {
+                const matrixOffset = index << 4;
+                if (
+                    thinMatrixData[matrixOffset + 3] === 0 &&
+                    thinMatrixData[matrixOffset + 7] === 0 &&
+                    thinMatrixData[matrixOffset + 11] === 0 &&
+                    thinMatrixData[matrixOffset + 15] === 1
+                ) {
+                    const m0 = thinMatrixData[matrixOffset];
+                    const m1 = thinMatrixData[matrixOffset + 1];
+                    const m2 = thinMatrixData[matrixOffset + 2];
+                    const m4 = thinMatrixData[matrixOffset + 4];
+                    const m5 = thinMatrixData[matrixOffset + 5];
+                    const m6 = thinMatrixData[matrixOffset + 6];
+                    const m8 = thinMatrixData[matrixOffset + 8];
+                    const m9 = thinMatrixData[matrixOffset + 9];
+                    const m10 = thinMatrixData[matrixOffset + 10];
+                    const vx = rawCx * m0 + rawCy * m4 + rawCz * m8 + thinMatrixData[matrixOffset + 12] - rox;
+                    const vy = rawCx * m1 + rawCy * m5 + rawCz * m9 + thinMatrixData[matrixOffset + 13] - roy;
+                    const vz = rawCx * m2 + rawCy * m6 + rawCz * m10 + thinMatrixData[matrixOffset + 14] - roz;
+                    const frobSq = m0 * m0 + m1 * m1 + m2 * m2 + m4 * m4 + m5 * m5 + m6 * m6 + m8 * m8 + m9 * m9 + m10 * m10;
+                    const rrBound = frobSq * rawRadiusSqScaled + 1e-6;
+                    const dot = vx * rdx + vy * rdy + vz * rdz;
+                    let distSq: number;
+                    if (dot <= 0) {
+                        distSq = vx * vx + vy * vy + vz * vz;
+                    } else {
+                        const px = vx - dot * rdx;
+                        const py = vy - dot * rdy;
+                        const pz = vz - dot * rdz;
+                        distSq = px * px + py * py + pz * pz;
+                    }
+                    if (distSq > rrBound) {
+                        continue;
+                    }
+                }
+                if (predicate && !predicate(mesh, index)) {
+                    continue;
+                }
+                Matrix.FromArrayToRef(thinMatrixData, matrixOffset, thinMatrix);
+                thinMatrix.multiplyToRef(world, combinedWorld);
+                const thinInstanceRay =
+                    useFastPath && thinInstanceRawBoundingInfo
+                        ? ThinInstanceIntersectsRawBoundingInfo(rayFunction, mesh, combinedWorld, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold)
+                        : null;
+
+                if (useFastPath && thinInstanceRawBoundingInfo && !thinInstanceRay) {
+                    continue;
+                }
+
+                const candidateResult: Nullable<PickingInfo> =
+                    useFastPath && thinInstanceRay
+                        ? InternalPickForMeshWithRay(pickingInfo, mesh, combinedWorld, thinInstanceRay, fastCheck, onlyBoundingInfo, trianglePredicate, true)
+                        : picker(pickingInfo, rayFunction, mesh, combinedWorld, fastCheck, onlyBoundingInfo, trianglePredicate, true);
+
+                if (candidateResult) {
+                    candidateResult.thinInstanceIndex = index;
+                    if (pickingInfos) {
+                        pickingInfos.push(candidateResult);
+                    } else {
+                        pickingInfo = candidateResult;
+                        if (fastCheck) {
+                            return pickingInfo;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (let index = 0; index < instancesCount; index++) {
+                if (predicate && !predicate(mesh, index)) {
+                    continue;
+                }
+                Matrix.FromArrayToRef(thinMatrixData, index << 4, thinMatrix);
+                thinMatrix.multiplyToRef(world, combinedWorld);
+                const thinInstanceRay =
+                    useFastPath && thinInstanceRawBoundingInfo
+                        ? ThinInstanceIntersectsRawBoundingInfo(rayFunction, mesh, combinedWorld, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold)
+                        : null;
+
+                if (useFastPath && thinInstanceRawBoundingInfo && !thinInstanceRay) {
+                    continue;
+                }
+
+                const candidateResult: Nullable<PickingInfo> =
+                    useFastPath && thinInstanceRay
+                        ? InternalPickForMeshWithRay(pickingInfo, mesh, combinedWorld, thinInstanceRay, fastCheck, onlyBoundingInfo, trianglePredicate, true)
+                        : picker(pickingInfo, rayFunction, mesh, combinedWorld, fastCheck, onlyBoundingInfo, trianglePredicate, true);
+
+                if (candidateResult) {
+                    candidateResult.thinInstanceIndex = index;
+                    if (pickingInfos) {
+                        pickingInfos.push(candidateResult);
+                    } else {
+                        pickingInfo = candidateResult;
+                        if (fastCheck) {
+                            return pickingInfo;
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        if (spherePrefilter) {
+            _ThinInstanceSpherePrefilterPool.push(spherePrefilter);
+        }
+    }
+
+    return pickingInfo;
 }
 
 function InternalPick(
@@ -1042,7 +1515,7 @@ function InternalPick(
     trianglePredicate?: TrianglePickingPredicate,
     camera?: Nullable<Camera>
 ): PickingInfo {
-    let pickingInfo = null;
+    let pickingInfo: Nullable<PickingInfo> = null;
 
     const scenePickingCamera = scene.cameraToUseForPointers || scene.activeCamera;
     const currentCamera = camera || scenePickingCamera;
@@ -1073,59 +1546,9 @@ function InternalPick(
                     // the user only asked for a bounding info check so we can return
                     return result;
                 }
-                const { rawBoundingInfo: thinInstanceRawBoundingInfo, intersectionThreshold: thinInstanceIntersectionThreshold } = GetThinInstanceRawBoundingInfo(mesh);
-                const thinMatrixData = (mesh as Mesh)._thinInstanceDataStorage.matrixData;
-                if (thinMatrixData) {
-                    const spherePrefilter = AcquireThinInstanceSpherePrefilter(
-                        useFastPath,
-                        mesh,
-                        world,
-                        rayFunction,
-                        thinInstanceRawBoundingInfo,
-                        thinInstanceIntersectionThreshold
-                    );
-                    try {
-                        const thinMatrix = TmpVectors.Matrix[0];
-                        const combinedWorld = TmpVectors.Matrix[1];
-                        const instancesCount = Math.min((mesh as Mesh).thinInstanceCount, thinMatrixData.length >> 4);
-                        for (let index = 0; index < instancesCount; index++) {
-                            if (predicate && !predicate(mesh, index)) {
-                                continue;
-                            }
-                            const matrixOffset = index << 4;
-                            if (spherePrefilter && ThinInstanceSpherePrefilterRejects(thinMatrixData, matrixOffset, spherePrefilter)) {
-                                continue;
-                            }
-                            Matrix.FromArrayToRef(thinMatrixData, matrixOffset, thinMatrix);
-                            thinMatrix.multiplyToRef(world, combinedWorld);
-                            const thinInstanceRay =
-                                useFastPath && thinInstanceRawBoundingInfo
-                                    ? ThinInstanceIntersectsRawBoundingInfo(rayFunction, mesh, combinedWorld, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold)
-                                    : null;
-
-                            if (useFastPath && thinInstanceRawBoundingInfo && !thinInstanceRay) {
-                                continue;
-                            }
-
-                            const result: Nullable<PickingInfo> =
-                                useFastPath && thinInstanceRay
-                                    ? InternalPickForMeshWithRay(pickingInfo, mesh, combinedWorld, thinInstanceRay, fastCheck, onlyBoundingInfo, trianglePredicate, true)
-                                    : picker(pickingInfo, rayFunction, mesh, combinedWorld, fastCheck, onlyBoundingInfo, trianglePredicate, true);
-
-                            if (result) {
-                                pickingInfo = result;
-                                pickingInfo.thinInstanceIndex = index;
-
-                                if (fastCheck) {
-                                    return pickingInfo;
-                                }
-                            }
-                        }
-                    } finally {
-                        if (spherePrefilter) {
-                            _ThinInstanceSpherePrefilterPool.push(spherePrefilter);
-                        }
-                    }
+                pickingInfo = PickThinInstances(scene, mesh, world, rayFunction, picker, useFastPath, pickingInfo, null, predicate, fastCheck, onlyBoundingInfo, trianglePredicate);
+                if (fastCheck && pickingInfo) {
+                    return pickingInfo;
                 }
             }
         } else {
@@ -1176,56 +1599,7 @@ function InternalMultiPick(
         if (mesh.hasThinInstances && (mesh as Mesh).thinInstanceEnablePicking) {
             const result = picker(null, rayFunction, mesh, world, true, true, trianglePredicate);
             if (result) {
-                const { rawBoundingInfo: thinInstanceRawBoundingInfo, intersectionThreshold: thinInstanceIntersectionThreshold } = GetThinInstanceRawBoundingInfo(mesh);
-                const thinMatrixData = (mesh as Mesh)._thinInstanceDataStorage.matrixData;
-                if (thinMatrixData) {
-                    const spherePrefilter = AcquireThinInstanceSpherePrefilter(
-                        useFastPath,
-                        mesh,
-                        world,
-                        rayFunction,
-                        thinInstanceRawBoundingInfo,
-                        thinInstanceIntersectionThreshold
-                    );
-                    try {
-                        const thinMatrix = TmpVectors.Matrix[0];
-                        const combinedWorld = TmpVectors.Matrix[1];
-                        const instancesCount = Math.min((mesh as Mesh).thinInstanceCount, thinMatrixData.length >> 4);
-                        for (let index = 0; index < instancesCount; index++) {
-                            if (predicate && !predicate(mesh, index)) {
-                                continue;
-                            }
-                            const matrixOffset = index << 4;
-                            if (spherePrefilter && ThinInstanceSpherePrefilterRejects(thinMatrixData, matrixOffset, spherePrefilter)) {
-                                continue;
-                            }
-                            Matrix.FromArrayToRef(thinMatrixData, matrixOffset, thinMatrix);
-                            thinMatrix.multiplyToRef(world, combinedWorld);
-                            const thinInstanceRay =
-                                useFastPath && thinInstanceRawBoundingInfo
-                                    ? ThinInstanceIntersectsRawBoundingInfo(rayFunction, mesh, combinedWorld, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold)
-                                    : null;
-
-                            if (useFastPath && thinInstanceRawBoundingInfo && !thinInstanceRay) {
-                                continue;
-                            }
-
-                            const result: Nullable<PickingInfo> =
-                                useFastPath && thinInstanceRay
-                                    ? InternalPickForMeshWithRay(null, mesh, combinedWorld, thinInstanceRay, false, false, trianglePredicate, true)
-                                    : picker(null, rayFunction, mesh, combinedWorld, false, false, trianglePredicate, true);
-
-                            if (result) {
-                                result.thinInstanceIndex = index;
-                                pickingInfos.push(result);
-                            }
-                        }
-                    } finally {
-                        if (spherePrefilter) {
-                            _ThinInstanceSpherePrefilterPool.push(spherePrefilter);
-                        }
-                    }
-                }
+                PickThinInstances(scene, mesh, world, rayFunction, picker, useFastPath, null, pickingInfos, predicate, false, false, trianglePredicate);
             }
         } else {
             const result = picker(null, rayFunction, mesh, world, false, false, trianglePredicate);

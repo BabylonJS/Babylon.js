@@ -16,7 +16,7 @@ import { GetBlobBufferSource } from "../Buffers/bufferUtils";
 import { type IOfflineProvider } from "../Offline/IOfflineProvider";
 import { type IWebGPURenderPipelineStageDescriptor, WebGPUPipelineContext } from "./WebGPU/webgpuPipelineContext";
 import { type IPipelineContext } from "./IPipelineContext";
-import { type DataBuffer } from "../Buffers/dataBuffer";
+import { RecordDataBufferDynamicUpdate, type DataBuffer } from "../Buffers/dataBuffer";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { type IShaderProcessor } from "./Processors/iShaderProcessor";
 import { WebGPUShaderProcessorGLSL } from "./WebGPU/webgpuShaderProcessorsGLSL";
@@ -3799,6 +3799,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @param byteLength the byte length of the data
      */
     public override updateDynamicVertexBuffer(vertexBuffer: DataBuffer, data: DataArray, byteOffset?: number, byteLength?: number): void {
+        RecordDataBufferDynamicUpdate(vertexBuffer, data, byteOffset, byteLength);
         const dataBuffer = vertexBuffer as WebGPUDataBuffer;
         if (byteOffset === undefined) {
             byteOffset = 0;
