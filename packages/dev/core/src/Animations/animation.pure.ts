@@ -1236,6 +1236,9 @@ export function AnimationMakeAnimationAdditive(
                 }
                 key.frame -= startFrame;
                 clippedKeys.push(key);
+            } else {
+                // The key array belongs to the cloned animation, but its keys are still the ones of the original animation
+                updatedKeys[index] = key;
             }
         }
 
