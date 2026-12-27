@@ -271,24 +271,23 @@ export class BVHExporter {
     }
 
     private static _QuaternionToEuler(quaternion: Quaternion): Vector3 {
-        // Convert quaternion to Euler angles in ZXY order for BVH
+        // Convert quaternion to Euler angles in ZXY order for BVH: the matrix is RotationY(y) * RotationX(x) * RotationZ(z)
         const matrix = new Matrix();
         quaternion.toRotationMatrix(matrix);
 
         const m = matrix.m;
-        let x, y, z;
+        let y, z;
 
-        // ZXY rotation order extraction
-        const sy = Math.sqrt(m[0] * m[0] + m[1] * m[1]);
+        const cosX = Math.sqrt(m[4] * m[4] + m[5] * m[5]);
+        const x = Math.atan2(m[6], cosX);
 
-        if (sy > Epsilon) {
-            x = Math.atan2(m[6], m[10]);
-            y = Math.atan2(-m[2], sy);
-            z = Math.atan2(m[1], m[0]);
+        if (cosX > Epsilon) {
+            y = Math.atan2(-m[2], m[10]);
+            z = Math.atan2(-m[4], m[5]);
         } else {
-            x = Math.atan2(-m[9], m[5]);
-            y = Math.atan2(-m[2], sy);
-            z = 0;
+            // Gimbal lock: Y and Z turn around the same axis
+            y = 0;
+            z = Math.atan2(m[1], m[0]);
         }
 
         return new Vector3(Tools.ToDegrees(x), Tools.ToDegrees(y), Tools.ToDegrees(z));
