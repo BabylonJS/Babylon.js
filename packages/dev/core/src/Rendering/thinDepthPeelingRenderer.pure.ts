@@ -160,7 +160,13 @@ export class ThinDepthPeelingRenderer {
             this._shaderLanguage = ShaderLanguage.WGSL;
         }
 
-        this._createEffects("oitFinalSimpleBlend", ["uFrontColor"]);
+        this._createEffects("oitFinalSimpleBlend", ["uFrontColor"], async () => {
+            if (this._shaderLanguage === ShaderLanguage.WGSL) {
+                await import("../ShadersWGSL/oitFinalSimpleBlend.fragment");
+            } else {
+                await import("../Shaders/oitFinalSimpleBlend.fragment");
+            }
+        });
     }
 
     private _createRenderPassIds(): void {
@@ -282,7 +288,7 @@ export class ThinDepthPeelingRenderer {
         this._depthMrts = [];
     }
 
-    protected _createEffects(finalEffectFragmentShaderName: string, finalEffectSamplerNames: string[]) {
+    protected _createEffects(finalEffectFragmentShaderName: string, finalEffectSamplerNames: string[], importFinalEffectShaderAsync: () => Promise<void>) {
         this._blendBackEffectWrapper = new EffectWrapper({
             fragmentShader: "oitBackBlend",
             useShaderStore: true,
@@ -321,13 +327,7 @@ export class ThinDepthPeelingRenderer {
             samplerNames: finalEffectSamplerNames,
             uniformNames: [],
             shaderLanguage: this._shaderLanguage,
-            extraInitializationsAsync: async () => {
-                if (this._shaderLanguage === ShaderLanguage.WGSL) {
-                    await import("../ShadersWGSL/oitFinalSimpleBlend.fragment");
-                } else {
-                    await import("../Shaders/oitFinalSimpleBlend.fragment");
-                }
-            },
+            extraInitializationsAsync: importFinalEffectShaderAsync,
         });
 
         this._effectRenderer = new EffectRenderer(this._engine);
