@@ -13,8 +13,8 @@ import { CubeTexture, CubeTextureCreateFromPrefilteredData } from "../Materials/
 import { BackgroundMaterial } from "../Materials/Background/backgroundMaterial.pure";
 import { Constants } from "../Engines/constants";
 
-import { CreatePlane } from "../Meshes/Builders/planeBuilder.pure";
-import { CreateBox } from "../Meshes/Builders/boxBuilder.pure";
+import { CreatePlane, CreatePlaneVertexData } from "../Meshes/Builders/planeBuilder.pure";
+import { CreateBox, CreateBoxVertexData } from "../Meshes/Builders/boxBuilder.pure";
 import { Plane } from "../Maths/math.plane";
 import { Tools } from "core/Misc/tools.pure";
 
@@ -257,6 +257,7 @@ export class EnvironmentHelper {
     }
 
     private _skybox: Nullable<Mesh>;
+    private _skyboxSize: number;
     /**
      * Gets the skybox created by the helper.
      */
@@ -281,6 +282,7 @@ export class EnvironmentHelper {
     }
 
     private _ground: Nullable<Mesh>;
+    private _groundSize: number;
     /**
      * Gets the ground mesh created by the helper.
      */
@@ -504,14 +506,14 @@ export class EnvironmentHelper {
         let groundSize = this._options.groundSize;
         let skyboxSize = this._options.skyboxSize;
         let rootPosition = this._options.rootPosition;
-        if (!this._scene.meshes || this._scene.meshes.length === 1) {
-            // 1 only means the root of the helper.
+        // The meshes that give the scene its extents: not the helper's, and, as in getWorldExtends, not the ones without submeshes or
+        // at infinite distance
+        const isSceneMesh = (mesh: AbstractMesh) => mesh !== this._ground && mesh !== this._rootMesh && mesh !== this._skybox && !!mesh.subMeshes?.length && !mesh.infiniteDistance;
+        if (!this._scene.meshes || !this._scene.meshes.some(isSceneMesh)) {
             return { groundSize, skyboxSize, rootPosition };
         }
 
-        const sceneExtends = this._scene.getWorldExtends((mesh) => {
-            return mesh !== this._ground && mesh !== this._rootMesh && mesh !== this._skybox;
-        });
+        const sceneExtends = this._scene.getWorldExtends(isSceneMesh);
         const sceneDiagonal = sceneExtends.max.subtract(sceneExtends.min);
 
         if (this._options.sizeAuto) {
@@ -541,15 +543,21 @@ export class EnvironmentHelper {
      * @param sceneSize
      */
     private _setupGround(sceneSize: ISceneSize): void {
+        const options = { size: sceneSize.groundSize };
         if (!this._ground || this._ground.isDisposed()) {
-            this._ground = CreatePlane("BackgroundPlane", { size: sceneSize.groundSize }, this._scene);
+            this._ground = CreatePlane("BackgroundPlane", options, this._scene);
             this._ground.rotation.x = Math.PI / 2; // Face up by default.
             this._ground.isPickable = false;
             this._ground.parent = this._rootMesh;
             this._ground.onDisposeObservable.add(() => {
                 this._ground = null;
             });
+        } else if (this._groundSize !== options.size) {
+            // Resize in place: the ground keeps its material, its settings and the references to it. Its clones share its geometry
+            // until it is made unique, and keep their size
+            CreatePlaneVertexData(options).applyToMesh(this._ground.makeGeometryUnique());
         }
+        this._groundSize = options.size;
 
         this._ground.receiveShadows = this._options.enableGroundShadow;
     }
@@ -612,7 +620,6 @@ export class EnvironmentHelper {
                 Texture.BILINEAR_SAMPLINGMODE,
                 true
             );
-            this._groundMirror.mirrorPlane = new Plane(0, -1, 0, sceneSize.rootPosition.y);
             this._groundMirror.anisotropicFilteringLevel = 1;
             this._groundMirror.wrapU = wrapping;
             this._groundMirror.wrapV = wrapping;
@@ -631,6 +638,8 @@ export class EnvironmentHelper {
             }
         }
 
+        // The ground follows the scene, and so does its reflection plane
+        this._groundMirror.mirrorPlane = new Plane(0, -1, 0, sceneSize.rootPosition.y);
         const gammaGround = this._options.groundColor.toGammaSpace(this._scene.getEngine().useExactSrgbConversions);
         this._groundMirror.clearColor = new Color4(gammaGround.r, gammaGround.g, gammaGround.b, 1);
         this._groundMirror.adaptiveBlurKernel = this._options.groundMirrorBlurKernel;
@@ -654,13 +663,17 @@ export class EnvironmentHelper {
      * @param sceneSize
      */
     private _setupSkybox(sceneSize: ISceneSize): void {
+        const options = { size: sceneSize.skyboxSize, sideOrientation: Mesh.BACKSIDE };
         if (!this._skybox || this._skybox.isDisposed()) {
-            this._skybox = CreateBox("BackgroundSkybox", { size: sceneSize.skyboxSize, sideOrientation: Mesh.BACKSIDE }, this._scene);
+            this._skybox = CreateBox("BackgroundSkybox", options, this._scene);
             this._skybox.isPickable = false;
             this._skybox.onDisposeObservable.add(() => {
                 this._skybox = null;
             });
+        } else if (this._skyboxSize !== options.size) {
+            CreateBoxVertexData(options).applyToMesh(this._skybox.makeGeometryUnique());
         }
+        this._skyboxSize = options.size;
         this._skybox.parent = this._rootMesh;
     }
 
