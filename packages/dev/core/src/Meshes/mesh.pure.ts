@@ -266,6 +266,72 @@ class _ThinInstanceDataStorage {
     public previousMatrixHistoryBuffer: Nullable<Buffer> = null;
     /** @internal */
     public userBuffersStorage: any = undefined;
+    /** @internal */
+    private static _NextPickingOwnerId = 1;
+    /** @internal */
+    public readonly pickingOwnerId = _ThinInstanceDataStorage._NextPickingOwnerId++;
+    /** @internal compact 16-byte/instance (cx, cy, cz, radiusSq) picking spheres; radiusSq < 0 marks non-affine fallback */
+    public pickingSphereData: Nullable<Float32Array> = null;
+    /** @internal compact 16-byte/16-instance-block (bcx, bcy, bcz, blockRadiusSq) picking spheres; blockRadiusSq < 0 marks non-affine fallback */
+    public pickingBlockData: Nullable<Float32Array> = null;
+    /** @internal */
+    public pickingMatrixRef: Nullable<Float32Array> = null;
+    /** @internal */
+    public pickingDataBufferRef: Nullable<DataBuffer> = null;
+    /** @internal */
+    public pickingMatrixVersion = -1;
+    /** @internal */
+    public pickingBufferVersion = -1;
+    /** @internal */
+    public pickingCacheCount = 0;
+    /** @internal */
+    public pickingDirtyStart = 0;
+    /** @internal */
+    public pickingDirtyEnd = 0x7fffffff;
+    /** @internal */
+    public pickingRawCx = Number.NaN;
+    /** @internal */
+    public pickingRawCy = Number.NaN;
+    /** @internal */
+    public pickingRawCz = Number.NaN;
+    /** @internal */
+    public pickingRawRadiusSq = -1;
+    /** @internal */
+    public pickingLastFullDirtyFrameId = -1;
+    /** @internal */
+    public pickingBypassMatrixVersion = -1;
+    /** @internal */
+    public pickingBypassBufferVersion = -1;
+
+    /** @internal marks an instance range dirty for the picking sphere index */
+    public markPickingMatrixRangeDirty(startSlot: number, endSlotExclusive: number): void {
+        if (startSlot < this.pickingDirtyStart) {
+            this.pickingDirtyStart = startSlot;
+        }
+        if (endSlotExclusive > this.pickingDirtyEnd) {
+            this.pickingDirtyEnd = endSlotExclusive;
+        }
+    }
+
+    /** @internal clears cached thin-instance picking spheres */
+    public resetPickingCache(): void {
+        this.pickingSphereData = null;
+        this.pickingBlockData = null;
+        this.pickingMatrixRef = null;
+        this.pickingDataBufferRef = null;
+        this.pickingMatrixVersion = -1;
+        this.pickingBufferVersion = -1;
+        this.pickingCacheCount = 0;
+        this.pickingDirtyStart = 0;
+        this.pickingDirtyEnd = 0x7fffffff;
+        this.pickingRawCx = Number.NaN;
+        this.pickingRawCy = Number.NaN;
+        this.pickingRawCz = Number.NaN;
+        this.pickingRawRadiusSq = -1;
+        this.pickingLastFullDirtyFrameId = -1;
+        this.pickingBypassMatrixVersion = -1;
+        this.pickingBypassBufferVersion = -1;
+    }
 
     /** @internal resets automatic previous-matrix snapshot and upload bookkeeping */
     public resetPreviousMatrixHistory(): void {
@@ -275,6 +341,7 @@ class _ThinInstanceDataStorage {
         this.previousMatrixBufferUploadedCount = 0;
         this.previousMatrixFrameId = -1;
         this.previousMatrixHistoryBuffer = null;
+        this.resetPickingCache();
     }
 }
 
