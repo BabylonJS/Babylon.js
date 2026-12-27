@@ -64,7 +64,7 @@ export function CreateTube(
     const invertUV = options.invertUV || false;
     const updatable = options.updatable;
     const sideOrientation = Mesh._GetDefaultSideOrientation(options.sideOrientation);
-    options.arc = options.arc && (options.arc <= 0.0 || options.arc > 1.0) ? 1.0 : options.arc || 1.0;
+    options.arc = options.arc && (options.arc <= 0.0 || options.arc > 1.0) ? 1.0 : options.arc || instance?._creationDataStorage?.arc || 1.0;
 
     // tube geometry
     const tubePathArray = (
