@@ -2609,7 +2609,7 @@ export class Vector3 implements Vector<Tuple<number, 3>, IVector3LikeInternal>, 
         const m11 = m[11];
         const m15 = m[15];
 
-        if (m3 === 0 && m7 === 0 && m11 === 0 && m15 === 1) {
+        if (m3 === 0 && m7 === 0 && m11 === 0 && m15 === 1 && x - x + (y - y) + (z - z) === 0) {
             result._x = rx;
             result._y = ry;
             result._z = rz;
@@ -6618,7 +6618,7 @@ export class Matrix implements Tensor<Tuple<Tuple<number, 4>, 4>, Matrix>, IMatr
             return other;
         }
 
-        if (InvertMatrixToArray(this, other.asArray())) {
+        if (InvertMatrixToArray(this, (other as Matrix)._m ?? other.asArray())) {
             other.markAsUpdated();
         } else {
             other.copyFrom(this);
