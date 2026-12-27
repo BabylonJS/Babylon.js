@@ -765,7 +765,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
             // Before clear
             if (!this._disableEngineStages) {
-                for (const step of scene._beforeRenderTargetClearStage) {
+                for (let stepIndex = 0; stepIndex < scene._beforeRenderTargetClearStage.length; stepIndex++) {
+                    const step = scene._beforeRenderTargetClearStage[stepIndex];
                     step.action(this, this._currentFaceIndex, this._currentLayer);
                 }
             }
@@ -791,7 +792,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
             // Before Camera Draw
             if (!this._disableEngineStages) {
-                for (const step of scene._beforeRenderTargetDrawStage) {
+                for (let stepIndex = 0; stepIndex < scene._beforeRenderTargetDrawStage.length; stepIndex++) {
+                    const step = scene._beforeRenderTargetDrawStage[stepIndex];
                     step.action(this, this._currentFaceIndex, this._currentLayer);
                 }
             }
@@ -808,7 +810,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
             // After Camera Draw
             if (!this._disableEngineStages) {
-                for (const step of this._scene!._afterRenderTargetDrawStage) {
+                for (let stepIndex = 0; stepIndex < this._scene!._afterRenderTargetDrawStage.length; stepIndex++) {
+                    const step = this._scene!._afterRenderTargetDrawStage[stepIndex];
                     step.action(this, this._currentFaceIndex, this._currentLayer);
                 }
             }
@@ -835,7 +838,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             }
 
             if (!this._disableEngineStages) {
-                for (const step of this._scene!._afterRenderTargetPostProcessStage) {
+                for (let stepIndex = 0; stepIndex < this._scene!._afterRenderTargetPostProcessStage.length; stepIndex++) {
+                    const step = this._scene!._afterRenderTargetPostProcessStage[stepIndex];
                     step.action(this, this._currentFaceIndex, this._currentLayer);
                 }
             }

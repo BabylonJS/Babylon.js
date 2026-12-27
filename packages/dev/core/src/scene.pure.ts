@@ -2721,7 +2721,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 mesh.getClassName() === "InstancedLinesMesh" ||
                 (engine.getCaps().instancedArrays && (<Mesh>mesh).instances.length > 0);
             // Is Ready For Mesh
-            for (const step of this._isReadyForMeshStage) {
+            for (let stepIndex = 0; stepIndex < this._isReadyForMeshStage.length; stepIndex++) {
+                const step = this._isReadyForMeshStage[stepIndex];
                 if (!step.action(mesh, hardwareInstancedRendering)) {
                     isReady = false;
                 }
@@ -5048,7 +5049,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
 
             if (!skipEvaluateSubMeshStage) {
-                for (const step of this._evaluateSubMeshStage) {
+                for (let stepIndex = 0; stepIndex < this._evaluateSubMeshStage.length; stepIndex++) {
+                    const step = this._evaluateSubMeshStage[stepIndex];
                     step.action(mesh, subMesh);
                 }
             }
@@ -5571,7 +5573,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._softwareSkinnedMeshes.reset();
         this._materialsRenderTargets.reset();
 
-        for (const step of this._beforeEvaluateActiveMeshStage) {
+        for (let stepIndex = 0; stepIndex < this._beforeEvaluateActiveMeshStage.length; stepIndex++) {
+            const step = this._beforeEvaluateActiveMeshStage[stepIndex];
             step.action();
         }
 
@@ -5650,7 +5653,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                         meshToRender._activate(this._renderId, false);
                     }
 
-                    for (const step of this._preActiveMeshStage) {
+                    for (let stepIndex = 0; stepIndex < this._preActiveMeshStage.length; stepIndex++) {
+                        const step = this._preActiveMeshStage[stepIndex];
                         step.action(mesh);
                     }
 
@@ -5852,11 +5856,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const manager = this._renderingManager;
         // The lists the evaluation derives from what it queues are built again from the queues, in the order of the evaluation.
         const activeMeshes = this._activeMeshes;
-        for (const step of this._beforeEvaluateActiveMeshStage) {
+        for (let stepIndex = 0; stepIndex < this._beforeEvaluateActiveMeshStage.length; stepIndex++) {
+            const step = this._beforeEvaluateActiveMeshStage[stepIndex];
             step.action();
         }
         for (let i = 0; i < activeMeshes.length; i++) {
-            for (const step of this._preActiveMeshStage) {
+            for (let stepIndex = 0; stepIndex < this._preActiveMeshStage.length; stepIndex++) {
+                const step = this._preActiveMeshStage[stepIndex];
                 step.action(activeMeshes.data[i]);
             }
         }
@@ -5865,7 +5871,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const order = manager._dispatchOrder;
         for (let i = 0; i < order.length; i++) {
             const subMesh = order[i];
-            for (const step of this._evaluateSubMeshStage) {
+            for (let stepIndex = 0; stepIndex < this._evaluateSubMeshStage.length; stepIndex++) {
+                const step = this._evaluateSubMeshStage[stepIndex];
                 step.action(subMesh.getMesh(), subMesh);
             }
             const material = subMesh.getMaterial();
@@ -6240,7 +6247,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
 
             // Collects render targets from external components.
-            for (const step of this._gatherActiveCameraRenderTargetsStage) {
+            for (let stepIndex = 0; stepIndex < this._gatherActiveCameraRenderTargetsStage.length; stepIndex++) {
+                const step = this._gatherActiveCameraRenderTargetsStage[stepIndex];
                 step.action(this._renderTargets);
             }
 
@@ -6290,7 +6298,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                         currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
                     }
 
-                    for (const step of this._cameraDrawRenderTargetStage) {
+                    for (let stepIndex = 0; stepIndex < this._cameraDrawRenderTargetStage.length; stepIndex++) {
+                        const step = this._cameraDrawRenderTargetStage[stepIndex];
                         // effect layer call object renderer in this step so bounding box render list must be restored
                         needRebind = step.action(this.activeCamera) || needRebind;
                     }
@@ -6337,7 +6346,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._engine.currentRenderPassId = colorRenderPassId;
 
                 // Before Camera Draw
-                for (const step of this._beforeCameraDrawStage) {
+                for (let stepIndex = 0; stepIndex < this._beforeCameraDrawStage.length; stepIndex++) {
+                    const step = this._beforeCameraDrawStage[stepIndex];
                     if (!settledOutputDisposed()) {
                         step.action(this.activeCamera);
                     }
@@ -6366,7 +6376,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
                 // After Camera Draw (if the settled output target was disposed mid-frame, skip drawing steps so they
                 // cannot fall back to the default framebuffer while still running stencil-state cleanup)
-                for (const step of this._afterCameraDrawStage) {
+                for (let stepIndex = 0; stepIndex < this._afterCameraDrawStage.length; stepIndex++) {
+                    const step = this._afterCameraDrawStage[stepIndex];
                     if (
                         !settledOutputDisposed() ||
                         (step.component.name === SceneComponentConstants.NAME_EFFECTLAYER && step.index === SceneComponentConstants.STEP_AFTERCAMERADRAW_EFFECTLAYER)
@@ -6394,7 +6405,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
 
                 // After post process
-                for (const step of this._afterCameraPostProcessStage) {
+                for (let stepIndex = 0; stepIndex < this._afterCameraPostProcessStage.length; stepIndex++) {
+                    const step = this._afterCameraPostProcessStage[stepIndex];
                     if (!settledOutputDisposed()) {
                         step.action(this.activeCamera);
                     }
@@ -6779,7 +6791,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
         // We must keep these steps because the procedural texture component relies on them.
-        for (const step of this._beforeClearStage) {
+        for (let stepIndex = 0; stepIndex < this._beforeClearStage.length; stepIndex++) {
+            const step = this._beforeClearStage[stepIndex];
             step.action();
         }
 
@@ -6964,7 +6977,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Before camera update steps
-        for (const step of this._beforeCameraUpdateStage) {
+        for (let stepIndex = 0; stepIndex < this._beforeCameraUpdateStage.length; stepIndex++) {
+            const step = this._beforeCameraUpdateStage[stepIndex];
             step.action();
         }
 
@@ -7237,7 +7251,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
 
             if (drawsCameras) {
-                for (const step of this._beforeClearStage) {
+                for (let stepIndex = 0; stepIndex < this._beforeClearStage.length; stepIndex++) {
+                    const step = this._beforeClearStage[stepIndex];
                     step.action();
                 }
 
@@ -7253,7 +7268,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
 
                 // Collects render targets from external components.
-                for (const step of this._gatherRenderTargetsStage) {
+                for (let stepIndex = 0; stepIndex < this._gatherRenderTargetsStage.length; stepIndex++) {
+                    const step = this._gatherRenderTargetsStage[stepIndex];
                     step.action(this._renderTargets);
                 }
 
@@ -7289,7 +7305,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._checkIntersections();
 
         // Executes the after render stage actions.
-        for (const step of this._afterRenderStage) {
+        for (let stepIndex = 0; stepIndex < this._afterRenderStage.length; stepIndex++) {
+            const step = this._afterRenderStage[stepIndex];
             step.action();
         }
 

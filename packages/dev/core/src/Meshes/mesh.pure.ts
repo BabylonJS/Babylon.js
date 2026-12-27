@@ -4082,7 +4082,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     this._setAlphaModes(engine, subMesh.getMaterial()!);
                 }
                 const recordedEffect = recordedDrawWrapper.effect;
-                for (const step of scene._beforeRenderingMeshStage) {
+                for (let stepIndex = 0; stepIndex < scene._beforeRenderingMeshStage.length; stepIndex++) {
+                    const step = scene._beforeRenderingMeshStage[stepIndex];
                     step.action(this, subMesh, batch, recordedEffect);
                 }
                 // the states its material sets before it binds, as in its full draw: the stencil an earlier draw set would stay in the
@@ -4091,7 +4092,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 engine._replayRecordedDraw(recordedDrawWrapper, pipelineWaitOwner);
                 this._uniformBuffer._markBufferUsed();
                 subMesh.getMaterial()!._uniformBuffer._markBufferUsed();
-                for (const step of scene._afterRenderingMeshStage) {
+                for (let stepIndex = 0; stepIndex < scene._afterRenderingMeshStage.length; stepIndex++) {
+                    const step = scene._afterRenderingMeshStage[stepIndex];
                     step.action(this, subMesh, batch, recordedEffect);
                 }
                 return this;
@@ -4172,7 +4174,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         const effect = drawWrapper?.effect ?? null;
 
-        for (const step of scene._beforeRenderingMeshStage) {
+        for (let stepIndex = 0; stepIndex < scene._beforeRenderingMeshStage.length; stepIndex++) {
+            const step = scene._beforeRenderingMeshStage[stepIndex];
             step.action(this, subMesh, batch, effect);
         }
 
@@ -4243,7 +4246,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this._keepRecordedDraw(drawWrapper, subMesh, effectiveMaterial, effectiveMesh, true);
         }
 
-        for (const step of scene._afterRenderingMeshStage) {
+        for (let stepIndex = 0; stepIndex < scene._afterRenderingMeshStage.length; stepIndex++) {
+            const step = scene._afterRenderingMeshStage[stepIndex];
             step.action(this, subMesh, batch, effect);
         }
 
