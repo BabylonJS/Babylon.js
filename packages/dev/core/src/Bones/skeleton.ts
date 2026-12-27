@@ -720,6 +720,10 @@ export class Skeleton implements IAnimatable {
         result.needInitialSkinMatrix = this.needInitialSkinMatrix;
         result.metadata = this.metadata;
 
+        if (this.dimensionsAtRest) {
+            result.dimensionsAtRest = this.dimensionsAtRest.clone();
+        }
+
         for (let index = 0; index < this.bones.length; index++) {
             const source = this.bones[index];
             let parentBone = null;
@@ -732,6 +736,8 @@ export class Skeleton implements IAnimatable {
 
             const bone = new Bone(source.name, result, parentBone, source.getBindMatrix().clone(), source.getRestMatrix().clone());
             bone._index = source._index;
+            bone.length = source.length;
+            bone.metadata = source.metadata;
 
             if (source._linkedTransformNode) {
                 bone.linkTransformNode(source._linkedTransformNode);
