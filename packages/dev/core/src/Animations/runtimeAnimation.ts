@@ -630,6 +630,14 @@ export class RuntimeAnimation {
     }
 
     /**
+     * @internal
+     * Gets the frame the animation starts from: the start of the requested range, or the first key if it is out of the keys (see animate).
+     */
+    public _getStartFrame(from: number): number {
+        return from < this._minFrame || from > this._maxFrame ? this._minFrame : from;
+    }
+
+    /**
      * @internal Internal use only
      */
     public _prepareForSpeedRatioChange(newSpeedRatio: number): void {
