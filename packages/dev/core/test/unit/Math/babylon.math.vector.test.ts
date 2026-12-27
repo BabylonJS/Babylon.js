@@ -2688,5 +2688,117 @@ describe("Babylon Vector tests", () => {
                 }
             });
         });
+
+        describe("Affine and direct-buffer fast paths", () => {
+            it("matches full 4x4 multiplication across affine, projective, aliased, and non-finite matrices without calling asArray on Matrix operands", () => {
+                const a = Matrix.Compose(new Vector3(1.25, -2.5, 0.75), Quaternion.RotationYawPitchRoll(0.7, -0.4, 1.1), new Vector3(12, -5, 33));
+                const b = Matrix.Compose(new Vector3(0.5, 3.0, -1.5), Quaternion.RotationYawPitchRoll(-1.2, 0.3, 0.5), new Vector3(-8, 19, 4));
+
+                const referenceGeneral = (lhs: ReadonlyArray<number> | Float32Array, rhs: ReadonlyArray<number> | Float32Array): Float32Array => {
+                    const out = new Float32Array(16);
+                    for (let r = 0; r < 4; r++) {
+                        const r4 = r * 4;
+                        for (let c = 0; c < 4; c++) {
+                            out[r4 + c] = lhs[r4] * rhs[c] + lhs[r4 + 1] * rhs[4 + c] + lhs[r4 + 2] * rhs[8 + c] + lhs[r4 + 3] * rhs[12 + c];
+                        }
+                    }
+                    return out;
+                };
+
+                const expectedAffine = referenceGeneral(a.m, b.m);
+                let asArrayCalls = 0;
+                const origAAsArray = a.asArray;
+                const origBAsArray = b.asArray;
+                a.asArray = function () {
+                    asArrayCalls++;
+                    return origAAsArray.call(this);
+                };
+                b.asArray = function () {
+                    asArrayCalls++;
+                    return origBAsArray.call(this);
+                };
+
+                const res = new Matrix();
+                a.multiplyToRef(b, res);
+                const copyTarget = new Matrix();
+                copyTarget.copyFrom(res);
+                const rawOut = new Float32Array(20);
+                a.multiplyToArray(b, rawOut, 4);
+
+                expect(asArrayCalls).toBe(0);
+                for (let i = 0; i < 16; i++) {
+                    expect(res.m[i]).toBe(expectedAffine[i]);
+                    expect(copyTarget.m[i]).toBe(expectedAffine[i]);
+                    expect(rawOut[4 + i]).toBe(expectedAffine[i]);
+                }
+
+                // In-place aliasing: a * b -> a, a * b -> b, and a * a -> a
+                const aliasLeft = a.clone();
+                aliasLeft.multiplyToRef(b, aliasLeft);
+                const aliasRight = b.clone();
+                a.multiplyToRef(aliasRight, aliasRight);
+                const expectedSquare = referenceGeneral(a.m, a.m);
+                const aliasSelf = a.clone();
+                aliasSelf.multiplyToRef(aliasSelf, aliasSelf);
+                for (let i = 0; i < 16; i++) {
+                    expect(aliasLeft.m[i]).toBe(expectedAffine[i]);
+                    expect(aliasRight.m[i]).toBe(expectedAffine[i]);
+                    expect(aliasSelf.m[i]).toBe(expectedSquare[i]);
+                }
+
+                // Projective matrix (non-affine column 3)
+                const proj = Matrix.PerspectiveFovLH(Math.PI / 3, 1.5, 0.1, 100);
+                const expectedProj = referenceGeneral(a.m, proj.m);
+                const projOut = new Matrix();
+                a.multiplyToRef(proj, projOut);
+                for (let i = 0; i < 16; i++) {
+                    expect(projOut.m[i]).toBe(expectedProj[i]);
+                }
+
+                // Non-finite entry inside an otherwise affine matrix propagates IEEE-754 Infinity * 0 = NaN into column 3
+                const nonFinite = a.clone();
+                nonFinite.setRowFromFloats(0, Number.POSITIVE_INFINITY, 0, 0, 0);
+                const expectedNonFinite = referenceGeneral(nonFinite.m, b.m);
+                const nonFiniteOut = new Matrix();
+                nonFinite.multiplyToRef(b, nonFiniteOut);
+                expect(Number.isNaN(expectedNonFinite[3])).toBe(true);
+                expect(Number.isNaN(nonFiniteOut.m[3])).toBe(true);
+            });
+
+            it("computes RotationYawPitchRollToRef identically to Quaternion.RotationYawPitchRoll without clobbering intermediate quaternions", () => {
+                const angles: Array<[number, number, number]> = [
+                    [0, 0, 0],
+                    [0.85, -0.42, 1.37],
+                    [-Math.PI / 2, Math.PI / 3, -Math.PI / 4],
+                    [2.7, 1.5707963267948966, -0.9],
+                ];
+                for (const [yaw, pitch, roll] of angles) {
+                    const q = Quaternion.RotationYawPitchRoll(yaw, pitch, roll);
+                    const expected = Matrix.FromQuaternionToRef(q, new Matrix());
+                    const actual = Matrix.RotationYawPitchRollToRef(yaw, pitch, roll, new Matrix());
+                    for (let i = 0; i < 16; i++) {
+                        expect(actual.m[i]).toBe(expected.m[i]);
+                    }
+                }
+            });
+
+            it("preserves exact affine and projective TransformCoordinatesFromFloatsToRef results including non-finite inputs", () => {
+                const affine = Matrix.Compose(new Vector3(2, -0.5, 1.5), Quaternion.RotationYawPitchRoll(0.4, -0.8, 0.2), new Vector3(7, -3, 11));
+                const proj = Matrix.PerspectiveFovLH(Math.PI / 4, 1.2, 0.5, 200);
+                const vAffine = Vector3.TransformCoordinatesFromFloatsToRef(3, -4, 5, affine, new Vector3());
+                expect(vAffine.x).toBeCloseTo(3 * affine.m[0] + -4 * affine.m[4] + 5 * affine.m[8] + affine.m[12], 6);
+                expect(vAffine.y).toBeCloseTo(3 * affine.m[1] + -4 * affine.m[5] + 5 * affine.m[9] + affine.m[13], 6);
+                expect(vAffine.z).toBeCloseTo(3 * affine.m[2] + -4 * affine.m[6] + 5 * affine.m[10] + affine.m[14], 6);
+
+                const vNan = Vector3.TransformCoordinatesFromFloatsToRef(Number.NaN, 1, 2, affine, new Vector3());
+                expect(Number.isNaN(vNan.x)).toBe(true);
+
+                const vProj = Vector3.TransformCoordinatesFromFloatsToRef(1, 2, 10, proj, new Vector3());
+                const rw = 1 / (1 * proj.m[3] + 2 * proj.m[7] + 10 * proj.m[11] + proj.m[15]);
+                expect(vProj.x).toBe((1 * proj.m[0] + 2 * proj.m[4] + 10 * proj.m[8] + proj.m[12]) * rw);
+                expect(vProj.y).toBe((1 * proj.m[1] + 2 * proj.m[5] + 10 * proj.m[9] + proj.m[13]) * rw);
+                expect(vProj.z).toBe((1 * proj.m[2] + 2 * proj.m[6] + 10 * proj.m[10] + proj.m[14]) * rw);
+            });
+        });
     });
 });
