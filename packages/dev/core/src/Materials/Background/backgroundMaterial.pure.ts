@@ -454,6 +454,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
      * Best used when trying to implement visual zoom effects like fish-eye or binoculars while not adjusting camera fov.
      * Recommended to be keep at 1.0 except for special cases.
      */
+    @serialize()
     public get fovMultiplier(): number {
         return this._fovMultiplier;
     }
@@ -468,6 +469,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
     /**
      * Enable the FOV adjustment feature controlled by fovMultiplier.
      */
+    @serialize()
     public useEquirectangularFOV: boolean = false;
 
     @serialize()
@@ -490,6 +492,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
      * Due to a bug in iOS10, video tags (which are using the background material) are in BGR and not RGB.
      * Setting this flag to true (not done automatically!) will convert it back to RGB.
      */
+    @serialize()
     public switchToBGR: boolean = false;
 
     private _enableGroundProjection: boolean = false;
