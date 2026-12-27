@@ -2112,7 +2112,8 @@ export abstract class AbstractEngine {
                                     done();
                                     return false;
                                 },
-                                samplingMode
+                                // the loader can change it to one the device supports for the format of the data
+                                texture.samplingMode
                             );
                         }
                     },
