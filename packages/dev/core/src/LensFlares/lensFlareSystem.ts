@@ -445,6 +445,15 @@ export class LensFlareSystem {
 
         lensFlareSystem.id = parsedLensFlareSystem.id || name;
         lensFlareSystem.borderLimit = parsedLensFlareSystem.borderLimit;
+        if (parsedLensFlareSystem.viewportBorder !== undefined) {
+            lensFlareSystem.viewportBorder = parsedLensFlareSystem.viewportBorder;
+        }
+        if (parsedLensFlareSystem.layerMask !== undefined) {
+            lensFlareSystem.layerMask = parsedLensFlareSystem.layerMask;
+        }
+        if (parsedLensFlareSystem.isEnabled !== undefined) {
+            lensFlareSystem.isEnabled = parsedLensFlareSystem.isEnabled;
+        }
 
         for (let index = 0; index < parsedLensFlareSystem.flares.length; index++) {
             const parsedFlare = parsedLensFlareSystem.flares[index];
@@ -472,6 +481,9 @@ export class LensFlareSystem {
 
         serializationObject.emitterId = this.getEmitter().id;
         serializationObject.borderLimit = this.borderLimit;
+        serializationObject.viewportBorder = this.viewportBorder;
+        serializationObject.layerMask = this.layerMask;
+        serializationObject.isEnabled = this.isEnabled;
 
         serializationObject.flares = [];
         for (let index = 0; index < this.lensFlares.length; index++) {
