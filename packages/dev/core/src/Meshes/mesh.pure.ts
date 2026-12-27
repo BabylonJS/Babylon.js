@@ -5579,7 +5579,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (impostor) {
                 serializationObject.physicsMass = impostor.getParam("mass");
                 serializationObject.physicsFriction = impostor.getParam("friction");
-                serializationObject.physicsRestitution = impostor.getParam("mass");
+                serializationObject.physicsRestitution = impostor.getParam("restitution");
                 serializationObject.physicsImpostor = impostor.type;
             }
         }
@@ -5628,7 +5628,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 if (impostor) {
                     serializationInstance.physicsMass = impostor.getParam("mass");
                     serializationInstance.physicsFriction = impostor.getParam("friction");
-                    serializationInstance.physicsRestitution = impostor.getParam("mass");
+                    serializationInstance.physicsRestitution = impostor.getParam("restitution");
                     serializationInstance.physicsImpostor = impostor.type;
                 }
             }
