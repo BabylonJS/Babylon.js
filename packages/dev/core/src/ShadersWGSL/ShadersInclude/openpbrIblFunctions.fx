@@ -153,6 +153,24 @@
             #endif
             return reflectionCoords;
         }
+    #else
+        // Maps a world-space direction, such as a refracted one, to the coordinates that sample a 2D map. A 2D map is
+        // sampled with the reflected view direction, so this reflects the view about the normal halfway between the view
+        // and the direction, which reflects it into the direction, and maps that normal as createReflectionCoords does.
+        fn createReflectionCoordsFromDirection(vPositionW: vec3f, directionW: vec3f) -> vec2f
+        {
+            let originalViewDirectionW: vec3f = normalize(scene.vEyePosition.xyz - vPositionW);
+            let mappingNormalCandidate: vec3f = originalViewDirectionW + directionW;
+            var mappingNormal: vec3f;
+            if (dot(mappingNormalCandidate, mappingNormalCandidate) > Epsilon) {
+                mappingNormal = normalize(mappingNormalCandidate);
+            } else {
+                // The direction is opposite the view: any normal perpendicular to the view reflects the view into it.
+                let perpendicularAxis: vec3f = select(vec3f(0.0f, 1.0f, 0.0f), vec3f(1.0f, 0.0f, 0.0f), abs(originalViewDirectionW.x) < 0.9f);
+                mappingNormal = normalize(cross(originalViewDirectionW, perpendicularAxis));
+            }
+            return createReflectionCoords(vPositionW, mappingNormal);
+        }
     #endif
 
     fn sampleRadiance(
@@ -320,16 +338,7 @@
                     } else {
                         sampleDirection = reflect(-viewDirectionW, bentNormal);
                     }
-                    let originalViewDirectionW: vec3f = normalize(scene.vEyePosition.xyz - positionW);
-                    let mappingNormalCandidate: vec3f = originalViewDirectionW + sampleDirection;
-                    var mappingNormal: vec3f;
-                    if (dot(mappingNormalCandidate, mappingNormalCandidate) > Epsilon) {
-                        mappingNormal = normalize(mappingNormalCandidate);
-                    } else {
-                        let perpendicularAxis: vec3f = select(vec3f(0.0f, 1.0f, 0.0f), vec3f(1.0f, 0.0f, 0.0f), abs(originalViewDirectionW.x) < 0.9f);
-                        mappingNormal = normalize(cross(originalViewDirectionW, perpendicularAxis));
-                    }
-                    let reflectionCoords: vec2f = createReflectionCoords(positionW, mappingNormal);
+                    let reflectionCoords: vec2f = createReflectionCoordsFromDirection(positionW, sampleDirection);
                 #endif
                 radianceSample = textureSampleLevel(reflectionSampler, reflectionSamplerSampler, reflectionCoords, reflectionLOD);
                 #ifdef RGBDREFLECTION

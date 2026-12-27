@@ -153,6 +153,25 @@
             #endif
             return reflectionCoords;
         }
+    #else
+        // Maps a world-space direction, such as a refracted one, to the coordinates that sample a 2D map. A 2D map is
+        // sampled with the reflected view direction, so this reflects the view about the normal halfway between the view
+        // and the direction, which reflects it into the direction, and maps that normal as createReflectionCoords does.
+        #define pbr_inline
+        vec2 createReflectionCoordsFromDirection(in vec3 vPositionW, in vec3 directionW)
+        {
+            vec3 originalViewDirectionW = normalize(vEyePosition.xyz - vPositionW);
+            vec3 mappingNormalCandidate = originalViewDirectionW + directionW;
+            vec3 mappingNormal;
+            if (dot(mappingNormalCandidate, mappingNormalCandidate) > Epsilon) {
+                mappingNormal = normalize(mappingNormalCandidate);
+            } else {
+                // The direction is opposite the view: any normal perpendicular to the view reflects the view into it.
+                vec3 perpendicularAxis = abs(originalViewDirectionW.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+                mappingNormal = normalize(cross(originalViewDirectionW, perpendicularAxis));
+            }
+            return createReflectionCoords(vPositionW, mappingNormal);
+        }
     #endif
 
     #define pbr_inline
@@ -313,16 +332,7 @@
                     } else {
                         sampleDirection = reflect(-viewDirectionW, bentNormal);
                     }
-                    vec3 originalViewDirectionW = normalize(vEyePosition.xyz - positionW);
-                    vec3 mappingNormalCandidate = originalViewDirectionW + sampleDirection;
-                    vec3 mappingNormal;
-                    if (dot(mappingNormalCandidate, mappingNormalCandidate) > Epsilon) {
-                        mappingNormal = normalize(mappingNormalCandidate);
-                    } else {
-                        vec3 perpendicularAxis = abs(originalViewDirectionW.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
-                        mappingNormal = normalize(cross(originalViewDirectionW, perpendicularAxis));
-                    }
-                    vec2 reflectionCoords = createReflectionCoords(positionW, mappingNormal);
+                    vec2 reflectionCoords = createReflectionCoordsFromDirection(positionW, sampleDirection);
                 #endif
                 radianceSample = sampleReflectionLod(reflectionSampler, reflectionCoords, reflectionLOD);
                 #ifdef RGBDREFLECTION

@@ -170,7 +170,11 @@
             // Sample only the visible ±90° of cylinder normals
             float angle = centerAngle + (float(i) / float(FUZZ_IBL_SAMPLES) - 0.5 + noise.x / float(FUZZ_IBL_SAMPLES)) * 3.141592;
             vec3 fiberCylinderNormal = normalize(cos(angle) * fuzzTangent + sin(angle) * fuzzBitangent);
-            vec3 fuzzReflectionCoords = vec3(reflectionMatrix * vec4(fiberCylinderNormal, 0));
+            #ifdef REFLECTIONMAP_3D
+                vec3 fuzzReflectionCoords = vec3(reflectionMatrix * vec4(fiberCylinderNormal, 0));
+            #else
+                vec2 fuzzReflectionCoords = createReflectionCoordsFromDirection(vPositionW, fiberCylinderNormal);
+            #endif
 
             vec3 radianceSample = sampleRadiance(modifiedFuzzRoughness, vReflectionMicrosurfaceInfos.rgb, vReflectionInfos
                 , fuzzGeoInfo
@@ -377,9 +381,14 @@
             // The refraction samples the reflection texture, so it maps the refracted direction as the reflection maps its own.
             #ifdef DISPERSION
                 for (int i = 0; i < 3; i++) {
-                    vec3 iblRefractionCoords = createReflectionCoordsFromDirection(vPositionW, refractedViewVectors[i]);
+                    vec3 iblRefractionDirection = refractedViewVectors[i];
             #else
-                vec3 iblRefractionCoords = createReflectionCoordsFromDirection(vPositionW, refractedViewVector);
+                vec3 iblRefractionDirection = refractedViewVector;
+            #endif
+            #ifdef REFLECTIONMAP_3D
+                vec3 iblRefractionCoords = createReflectionCoordsFromDirection(vPositionW, iblRefractionDirection);
+            #else
+                vec2 iblRefractionCoords = createReflectionCoordsFromDirection(vPositionW, iblRefractionDirection);
             #endif
             #ifdef DISPERSION
                 forwardScatteredEnvironmentLight[i] = sampleRadiance(transmission_roughness_alpha, vReflectionMicrosurfaceInfos.rgb, vReflectionInfos

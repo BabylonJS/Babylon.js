@@ -177,7 +177,11 @@
             // Sample only the visible ±90° of cylinder normals
             let angle: f32 = centerAngle + (f32(i) / f32(FUZZ_IBL_SAMPLES) - 0.5f + noise.x / f32(FUZZ_IBL_SAMPLES)) * 3.141592f;
             let fiberCylinderNormal: vec3f = normalize(cos(angle) * fuzzTangent + sin(angle) * fuzzBitangent);
-            let fuzzReflectionCoords: vec3f = (uniforms.reflectionMatrix * vec4f(fiberCylinderNormal, 0.0f)).xyz;
+            #ifdef REFLECTIONMAP_3D
+                let fuzzReflectionCoords: vec3f = (uniforms.reflectionMatrix * vec4f(fiberCylinderNormal, 0.0f)).xyz;
+            #else
+                let fuzzReflectionCoords: vec2f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, fiberCylinderNormal);
+            #endif
 
             let radianceSample: vec3f = sampleRadiance(modifiedFuzzRoughness, uniforms.vReflectionMicrosurfaceInfos.rgb, uniforms.vReflectionInfos
                 , fuzzGeoInfo
@@ -376,9 +380,14 @@
             // The refraction samples the reflection texture, so it maps the refracted direction as the reflection maps its own.
             #ifdef DISPERSION
                 for (var i: i32 = 0; i < 3; i++) {
-                    let iblRefractionCoords: vec3f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, refractedViewVectors[i]);
+                    let iblRefractionDirection: vec3f = refractedViewVectors[i];
             #else
-                let iblRefractionCoords: vec3f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, refractedViewVector);
+                let iblRefractionDirection: vec3f = refractedViewVector;
+            #endif
+            #ifdef REFLECTIONMAP_3D
+                let iblRefractionCoords: vec3f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, iblRefractionDirection);
+            #else
+                let iblRefractionCoords: vec2f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, iblRefractionDirection);
             #endif
             #ifdef DISPERSION
                 forwardScatteredEnvironmentLight[i] = sampleRadiance(transmission_roughness_alpha, uniforms.vReflectionMicrosurfaceInfos.rgb, uniforms.vReflectionInfos
