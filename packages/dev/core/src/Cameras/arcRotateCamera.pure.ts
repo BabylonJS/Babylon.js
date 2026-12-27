@@ -760,6 +760,7 @@ export class ArcRotateCamera extends TargetCamera {
     /**
      * Defines the allowed panning axis.
      */
+    @serializeAsVector3()
     public panningAxis: Vector3 = new Vector3(1, 1, 0);
     protected _transformedDirection: Vector3 = new Vector3();
 
@@ -889,6 +890,7 @@ export class ArcRotateCamera extends TargetCamera {
      * Defines whether the camera should check collision with the objects oh the scene.
      * @see https://doc.babylonjs.com/features/featuresDeepDive/cameras/camera_collisions#how-can-i-do-this-
      */
+    @serialize()
     public checkCollisions = false;
 
     /**
@@ -896,6 +898,7 @@ export class ArcRotateCamera extends TargetCamera {
      * This simulates a sphere around the camera.
      * @see https://doc.babylonjs.com/features/featuresDeepDive/cameras/camera_collisions#arcrotatecamera
      */
+    @serializeAsVector3()
     public collisionRadius = new Vector3(0.5, 0.5, 0.5);
 
     protected _collider: Collider;
