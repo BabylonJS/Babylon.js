@@ -923,6 +923,116 @@ function ThinInstanceIntersectsRawBoundingInfo(
     return ray;
 }
 
+interface IThinInstanceSpherePrefilter {
+    rox: number;
+    roy: number;
+    roz: number;
+    rdx: number;
+    rdy: number;
+    rdz: number;
+    rawCx: number;
+    rawCy: number;
+    rawCz: number;
+    rawRadiusSq: number;
+}
+
+const _ThinInstanceSpherePrefilterPool: IThinInstanceSpherePrefilter[] = [];
+
+function AcquireThinInstanceSpherePrefilter(
+    useFastPath: boolean,
+    mesh: AbstractMesh,
+    world: Matrix,
+    rayFunction: (world: Matrix, enableDistantPicking: boolean) => Ray,
+    rawBoundingInfo: Nullable<BoundingInfo>,
+    intersectionThreshold: number
+): Nullable<IThinInstanceSpherePrefilter> {
+    if (!useFastPath || !rawBoundingInfo || mesh.enableDistantPicking) {
+        return null;
+    }
+    const worldM = world.m;
+    if (worldM[3] !== 0 || worldM[7] !== 0 || worldM[11] !== 0 || worldM[15] !== 1 || Math.abs(world.determinant()) <= 1e-12) {
+        return null;
+    }
+    const meshLocalRay = rayFunction(world, false);
+    const dir = meshLocalRay.direction;
+    const dirLenSq = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z;
+    if (dirLenSq <= 1e-12) {
+        return null;
+    }
+
+    const invDirLen = 1 / Math.sqrt(dirLenSq);
+    const rawSphere = rawBoundingInfo.boundingSphere;
+    const rawRadius = rawSphere.radius + intersectionThreshold;
+    const state = _ThinInstanceSpherePrefilterPool.pop() || {
+        rox: 0,
+        roy: 0,
+        roz: 0,
+        rdx: 0,
+        rdy: 0,
+        rdz: 0,
+        rawCx: 0,
+        rawCy: 0,
+        rawCz: 0,
+        rawRadiusSq: 0,
+    };
+    state.rox = meshLocalRay.origin.x;
+    state.roy = meshLocalRay.origin.y;
+    state.roz = meshLocalRay.origin.z;
+    state.rdx = dir.x * invDirLen;
+    state.rdy = dir.y * invDirLen;
+    state.rdz = dir.z * invDirLen;
+    state.rawCx = rawSphere.center.x;
+    state.rawCy = rawSphere.center.y;
+    state.rawCz = rawSphere.center.z;
+    state.rawRadiusSq = rawRadius * rawRadius;
+    return state;
+}
+
+// Conservative mesh-local bounding-sphere rejection for an affine thin instance.
+// Using ||L||_2^2 <= ||L||_F^2 bounds the image of rawBoundingInfo.boundingSphere under any
+// 3x3 linear transform (rotation, non-uniform or negative scale, and shear) without a 4x4 multiply or matrix inverse.
+function ThinInstanceSpherePrefilterRejects(thinMatrixData: Float32Array, offset: number, prefilter: IThinInstanceSpherePrefilter): boolean {
+    if (thinMatrixData[offset + 3] !== 0 || thinMatrixData[offset + 7] !== 0 || thinMatrixData[offset + 11] !== 0 || thinMatrixData[offset + 15] !== 1) {
+        return false;
+    }
+
+    const m0 = thinMatrixData[offset];
+    const m1 = thinMatrixData[offset + 1];
+    const m2 = thinMatrixData[offset + 2];
+    const m4 = thinMatrixData[offset + 4];
+    const m5 = thinMatrixData[offset + 5];
+    const m6 = thinMatrixData[offset + 6];
+    const m8 = thinMatrixData[offset + 8];
+    const m9 = thinMatrixData[offset + 9];
+    const m10 = thinMatrixData[offset + 10];
+
+    const rawCx = prefilter.rawCx;
+    const rawCy = prefilter.rawCy;
+    const rawCz = prefilter.rawCz;
+    const cx = rawCx * m0 + rawCy * m4 + rawCz * m8 + thinMatrixData[offset + 12];
+    const cy = rawCx * m1 + rawCy * m5 + rawCz * m9 + thinMatrixData[offset + 13];
+    const cz = rawCx * m2 + rawCy * m6 + rawCz * m10 + thinMatrixData[offset + 14];
+
+    const frobSq = m0 * m0 + m1 * m1 + m2 * m2 + m4 * m4 + m5 * m5 + m6 * m6 + m8 * m8 + m9 * m9 + m10 * m10;
+    const rrBound = frobSq * prefilter.rawRadiusSq * 1.0001 + 1e-6;
+
+    const vx = cx - prefilter.rox;
+    const vy = cy - prefilter.roy;
+    const vz = cz - prefilter.roz;
+    const rdx = prefilter.rdx;
+    const rdy = prefilter.rdy;
+    const rdz = prefilter.rdz;
+    const dot = vx * rdx + vy * rdy + vz * rdz;
+    if (dot <= 0) {
+        return vx * vx + vy * vy + vz * vz > rrBound;
+    }
+
+    const px = vx - dot * rdx;
+    const py = vy - dot * rdy;
+    const pz = vz - dot * rdz;
+    return px * px + py * py + pz * pz > rrBound;
+}
+
 function InternalPick(
     scene: Scene,
     rayFunction: (world: Matrix, enableDistantPicking: boolean) => Ray,
@@ -966,36 +1076,54 @@ function InternalPick(
                 const { rawBoundingInfo: thinInstanceRawBoundingInfo, intersectionThreshold: thinInstanceIntersectionThreshold } = GetThinInstanceRawBoundingInfo(mesh);
                 const thinMatrixData = (mesh as Mesh)._thinInstanceDataStorage.matrixData;
                 if (thinMatrixData) {
-                    const thinMatrix = TmpVectors.Matrix[0];
-                    const combinedWorld = TmpVectors.Matrix[1];
-                    const instancesCount = Math.min((mesh as Mesh).thinInstanceCount, thinMatrixData.length >> 4);
-                    for (let index = 0; index < instancesCount; index++) {
-                        if (predicate && !predicate(mesh, index)) {
-                            continue;
-                        }
-                        Matrix.FromArrayToRef(thinMatrixData, index << 4, thinMatrix);
-                        thinMatrix.multiplyToRef(world, combinedWorld);
-                        const thinInstanceRay =
-                            useFastPath && thinInstanceRawBoundingInfo
-                                ? ThinInstanceIntersectsRawBoundingInfo(rayFunction, mesh, combinedWorld, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold)
-                                : null;
-
-                        if (useFastPath && thinInstanceRawBoundingInfo && !thinInstanceRay) {
-                            continue;
-                        }
-
-                        const result: Nullable<PickingInfo> =
-                            useFastPath && thinInstanceRay
-                                ? InternalPickForMeshWithRay(pickingInfo, mesh, combinedWorld, thinInstanceRay, fastCheck, onlyBoundingInfo, trianglePredicate, true)
-                                : picker(pickingInfo, rayFunction, mesh, combinedWorld, fastCheck, onlyBoundingInfo, trianglePredicate, true);
-
-                        if (result) {
-                            pickingInfo = result;
-                            pickingInfo.thinInstanceIndex = index;
-
-                            if (fastCheck) {
-                                return pickingInfo;
+                    const spherePrefilter = AcquireThinInstanceSpherePrefilter(
+                        useFastPath,
+                        mesh,
+                        world,
+                        rayFunction,
+                        thinInstanceRawBoundingInfo,
+                        thinInstanceIntersectionThreshold
+                    );
+                    try {
+                        const thinMatrix = TmpVectors.Matrix[0];
+                        const combinedWorld = TmpVectors.Matrix[1];
+                        const instancesCount = Math.min((mesh as Mesh).thinInstanceCount, thinMatrixData.length >> 4);
+                        for (let index = 0; index < instancesCount; index++) {
+                            if (predicate && !predicate(mesh, index)) {
+                                continue;
                             }
+                            const matrixOffset = index << 4;
+                            if (spherePrefilter && ThinInstanceSpherePrefilterRejects(thinMatrixData, matrixOffset, spherePrefilter)) {
+                                continue;
+                            }
+                            Matrix.FromArrayToRef(thinMatrixData, matrixOffset, thinMatrix);
+                            thinMatrix.multiplyToRef(world, combinedWorld);
+                            const thinInstanceRay =
+                                useFastPath && thinInstanceRawBoundingInfo
+                                    ? ThinInstanceIntersectsRawBoundingInfo(rayFunction, mesh, combinedWorld, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold)
+                                    : null;
+
+                            if (useFastPath && thinInstanceRawBoundingInfo && !thinInstanceRay) {
+                                continue;
+                            }
+
+                            const result: Nullable<PickingInfo> =
+                                useFastPath && thinInstanceRay
+                                    ? InternalPickForMeshWithRay(pickingInfo, mesh, combinedWorld, thinInstanceRay, fastCheck, onlyBoundingInfo, trianglePredicate, true)
+                                    : picker(pickingInfo, rayFunction, mesh, combinedWorld, fastCheck, onlyBoundingInfo, trianglePredicate, true);
+
+                            if (result) {
+                                pickingInfo = result;
+                                pickingInfo.thinInstanceIndex = index;
+
+                                if (fastCheck) {
+                                    return pickingInfo;
+                                }
+                            }
+                        }
+                    } finally {
+                        if (spherePrefilter) {
+                            _ThinInstanceSpherePrefilterPool.push(spherePrefilter);
                         }
                     }
                 }
@@ -1051,32 +1179,50 @@ function InternalMultiPick(
                 const { rawBoundingInfo: thinInstanceRawBoundingInfo, intersectionThreshold: thinInstanceIntersectionThreshold } = GetThinInstanceRawBoundingInfo(mesh);
                 const thinMatrixData = (mesh as Mesh)._thinInstanceDataStorage.matrixData;
                 if (thinMatrixData) {
-                    const thinMatrix = TmpVectors.Matrix[0];
-                    const combinedWorld = TmpVectors.Matrix[1];
-                    const instancesCount = Math.min((mesh as Mesh).thinInstanceCount, thinMatrixData.length >> 4);
-                    for (let index = 0; index < instancesCount; index++) {
-                        if (predicate && !predicate(mesh, index)) {
-                            continue;
+                    const spherePrefilter = AcquireThinInstanceSpherePrefilter(
+                        useFastPath,
+                        mesh,
+                        world,
+                        rayFunction,
+                        thinInstanceRawBoundingInfo,
+                        thinInstanceIntersectionThreshold
+                    );
+                    try {
+                        const thinMatrix = TmpVectors.Matrix[0];
+                        const combinedWorld = TmpVectors.Matrix[1];
+                        const instancesCount = Math.min((mesh as Mesh).thinInstanceCount, thinMatrixData.length >> 4);
+                        for (let index = 0; index < instancesCount; index++) {
+                            if (predicate && !predicate(mesh, index)) {
+                                continue;
+                            }
+                            const matrixOffset = index << 4;
+                            if (spherePrefilter && ThinInstanceSpherePrefilterRejects(thinMatrixData, matrixOffset, spherePrefilter)) {
+                                continue;
+                            }
+                            Matrix.FromArrayToRef(thinMatrixData, matrixOffset, thinMatrix);
+                            thinMatrix.multiplyToRef(world, combinedWorld);
+                            const thinInstanceRay =
+                                useFastPath && thinInstanceRawBoundingInfo
+                                    ? ThinInstanceIntersectsRawBoundingInfo(rayFunction, mesh, combinedWorld, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold)
+                                    : null;
+
+                            if (useFastPath && thinInstanceRawBoundingInfo && !thinInstanceRay) {
+                                continue;
+                            }
+
+                            const result: Nullable<PickingInfo> =
+                                useFastPath && thinInstanceRay
+                                    ? InternalPickForMeshWithRay(null, mesh, combinedWorld, thinInstanceRay, false, false, trianglePredicate, true)
+                                    : picker(null, rayFunction, mesh, combinedWorld, false, false, trianglePredicate, true);
+
+                            if (result) {
+                                result.thinInstanceIndex = index;
+                                pickingInfos.push(result);
+                            }
                         }
-                        Matrix.FromArrayToRef(thinMatrixData, index << 4, thinMatrix);
-                        thinMatrix.multiplyToRef(world, combinedWorld);
-                        const thinInstanceRay =
-                            useFastPath && thinInstanceRawBoundingInfo
-                                ? ThinInstanceIntersectsRawBoundingInfo(rayFunction, mesh, combinedWorld, thinInstanceRawBoundingInfo, thinInstanceIntersectionThreshold)
-                                : null;
-
-                        if (useFastPath && thinInstanceRawBoundingInfo && !thinInstanceRay) {
-                            continue;
-                        }
-
-                        const result: Nullable<PickingInfo> =
-                            useFastPath && thinInstanceRay
-                                ? InternalPickForMeshWithRay(null, mesh, combinedWorld, thinInstanceRay, false, false, trianglePredicate, true)
-                                : picker(null, rayFunction, mesh, combinedWorld, false, false, trianglePredicate, true);
-
-                        if (result) {
-                            result.thinInstanceIndex = index;
-                            pickingInfos.push(result);
+                    } finally {
+                        if (spherePrefilter) {
+                            _ThinInstanceSpherePrefilterPool.push(spherePrefilter);
                         }
                     }
                 }
