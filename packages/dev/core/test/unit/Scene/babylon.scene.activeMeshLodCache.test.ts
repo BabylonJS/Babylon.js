@@ -67,6 +67,54 @@ describe("Scene active-mesh LOD cache and readiness fast paths", () => {
         expect(root._internalAbstractMeshDataInfo._currentLOD.get(cam1)?.[0]).toBe(lodNear);
     });
 
+    it("never retains duplicate camera entries across inline slot deletions and overflow promotions", () => {
+        const camA = new FreeCamera("camA", new Vector3(0, 0, 0), scene);
+        const camB = new FreeCamera("camB", new Vector3(0, 0, -50), scene);
+        const camC = new FreeCamera("camC", new Vector3(0, 0, -200), scene);
+
+        const root = MeshBuilder.CreateBox("root", { size: 1 }, scene);
+        const lodNear = MeshBuilder.CreateBox("lodNear", { size: 1 }, scene);
+        const lodFar = MeshBuilder.CreateBox("lodFar", { size: 1 }, scene);
+        const cache = root._internalAbstractMeshDataInfo._currentLOD;
+
+        // 2-camera slot0 deletion followed by updating camB must not duplicate camB across inline slots
+        cache.set(camA, [root, 1]);
+        cache.set(camB, [lodNear, 1]);
+        expect(cache.delete(camA)).toBe(true);
+        cache.set(camB, [lodFar, 2]);
+        expect(cache.delete(camB)).toBe(true);
+        expect(cache.get(camB)).toBeUndefined();
+        expect(cache.delete(camB)).toBe(false);
+
+        // 3-camera overflow spill followed by inline deletion and set(camC) promotion
+        cache.set(camA, [root, 1]);
+        cache.set(camB, [lodNear, 1]);
+        cache.set(camC, [lodFar, 1]);
+        expect(cache.delete(camA)).toBe(true);
+        expect(cache.get(camA)).toBeUndefined();
+
+        cache.set(camC, [lodNear, 2]);
+        expect(cache.get(camC)?.[0]).toBe(lodNear);
+        expect(cache.delete(camC)).toBe(true);
+        expect(cache.get(camC)).toBeUndefined();
+        expect(cache.delete(camC)).toBe(false);
+
+        // 3-camera overflow spill followed by inline deletion and resetOrCreate(camC) promotion
+        cache.clear();
+        cache.set(camA, [root, 10]);
+        cache.set(camB, [lodNear, 10]);
+        cache.set(camC, [lodFar, 10]);
+        expect(cache.delete(camA)).toBe(true);
+
+        const promotedEntry = cache.resetOrCreate(camC, root);
+        expect(promotedEntry[0]).toBe(lodFar);
+        expect(promotedEntry[1]).toBe(-1);
+        expect(cache.delete(camC)).toBe(true);
+        expect(cache.get(camC)).toBeUndefined();
+        expect(cache.delete(camC)).toBe(false);
+        expect(cache.get(camB)?.[0]).toBe(lodNear);
+    });
+
     it("skips mesh.isReady dispatch on disabled meshes during active-mesh evaluation while preserving Mesh.isReady contracts", () => {
         new FreeCamera("cam", new Vector3(0, 0, -10), scene);
         const enabledMesh = MeshBuilder.CreateBox("enabled", { size: 1 }, scene);

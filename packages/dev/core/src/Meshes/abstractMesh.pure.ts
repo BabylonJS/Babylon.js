@@ -331,12 +331,22 @@ class _MeshLODCache {
     }
 
     public set(camera: Camera, entry: [Nullable<AbstractMesh>, number]): this {
-        if (this._camera0 === camera || this._camera0 === null) {
+        if (this._camera0 === camera) {
+            this._entry0 = entry;
+            return this;
+        }
+        if (this._camera1 === camera) {
+            this._entry1 = entry;
+            return this;
+        }
+        if (this._camera0 === null) {
+            this._extra?.delete(camera);
             this._camera0 = camera;
             this._entry0 = entry;
             return this;
         }
-        if (this._camera1 === camera || this._camera1 === null) {
+        if (this._camera1 === null) {
+            this._extra?.delete(camera);
             this._camera1 = camera;
             this._entry1 = entry;
             return this;
@@ -354,46 +364,71 @@ class _MeshLODCache {
             entry[1] = -1;
             return entry;
         }
-        if (this._camera0 === null) {
-            const entry: [Nullable<AbstractMesh>, number] = [defaultMesh, -1];
-            this._camera0 = camera;
-            this._entry0 = entry;
-            return entry;
-        }
         if (this._camera1 === camera) {
             const entry = this._entry1!;
             entry[1] = -1;
             return entry;
         }
+        const extra = this._extra;
+        if (this._camera0 === null) {
+            let entry: [Nullable<AbstractMesh>, number] | undefined;
+            if (extra) {
+                entry = extra.get(camera);
+                if (entry) {
+                    extra.delete(camera);
+                    entry[1] = -1;
+                }
+            }
+            if (!entry) {
+                entry = [defaultMesh, -1];
+            }
+            this._camera0 = camera;
+            this._entry0 = entry;
+            return entry;
+        }
         if (this._camera1 === null) {
-            const entry: [Nullable<AbstractMesh>, number] = [defaultMesh, -1];
+            let entry: [Nullable<AbstractMesh>, number] | undefined;
+            if (extra) {
+                entry = extra.get(camera);
+                if (entry) {
+                    extra.delete(camera);
+                    entry[1] = -1;
+                }
+            }
+            if (!entry) {
+                entry = [defaultMesh, -1];
+            }
             this._camera1 = camera;
             this._entry1 = entry;
             return entry;
         }
-        let extra = this._extra;
-        if (!extra) {
-            extra = this._extra = new Map();
+        let map = extra;
+        if (!map) {
+            map = this._extra = new Map();
         }
-        let entry = extra.get(camera);
+        let entry = map.get(camera);
         if (entry) {
             entry[1] = -1;
         } else {
             entry = [defaultMesh, -1];
-            extra.set(camera, entry);
+            map.set(camera, entry);
         }
         return entry;
     }
 
     public delete(camera: Camera): boolean {
         if (this._camera0 === camera) {
-            this._camera0 = null;
-            this._entry0 = null;
+            this._camera0 = this._camera1;
+            this._entry0 = this._entry1;
+            this._camera1 = null;
+            this._entry1 = null;
+            this._extra?.delete(camera);
             return true;
         }
         if (this._camera1 === camera) {
             this._camera1 = null;
             this._entry1 = null;
+            this._extra?.delete(camera);
             return true;
         }
         return this._extra ? this._extra.delete(camera) : false;
