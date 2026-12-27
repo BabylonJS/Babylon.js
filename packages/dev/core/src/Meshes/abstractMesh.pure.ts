@@ -2518,7 +2518,8 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         // Check if all submeshes are using a material that don't allow picking (point/lines rendering)
         // if no submesh can be picked that way, then fallback to BBox picking
-        let anySubmeshSupportIntersect = false;
+        // (without candidates, the ray went through none of the blocks of the submesh octree: this is a miss, not a fallback)
+        let anySubmeshSupportIntersect = len === 0;
         for (let index = 0; index < len; index++) {
             const subMesh = subMeshes.data[index];
             const material = subMesh.getMaterial();
