@@ -14,6 +14,7 @@ import { Tools } from "../Misc/tools.pure";
 
 import { type Collider } from "../Collisions/collider";
 import { AbstractEngine } from "core/Engines/abstractEngine.pure";
+import { Node } from "../node";
 import { RegisterClass } from "../Misc/typeStore";
 
 /**
@@ -68,23 +69,27 @@ export class FlyCamera extends TargetCamera {
     /**
      * Slowly correct the Roll to its original value after a Pitch+Yaw rotation.
      */
+    @serialize()
     public rollCorrect: number = 100;
 
     /**
      * Mimic a banked turn, Rolling the camera when Yawing.
      * It's recommended to use rollCorrect = 10 for faster banking correction.
      */
+    @serialize()
     public bankedTurn: boolean = false;
 
     /**
      * Limit in radians for how much Roll banking will add. (Default: 90°)
      */
+    @serialize()
     public bankedTurnLimit: number = Math.PI / 2;
 
     /**
      * Value of 0 disables the banked Roll.
      * Value of 1 is equal to the Yaw angle in radians.
      */
+    @serialize()
     public bankedTurnMultiplier: number = 1;
 
     /**
@@ -478,5 +483,10 @@ export function RegisterFlyCamera(): void {
     }
     _Registered = true;
 
+    Node.AddNodeConstructor("FlyCamera", (name, scene) => {
+        return () => new FlyCamera(name, Vector3.Zero(), scene);
+    });
+
+    // Register Class Name
     RegisterClass("BABYLON.FlyCamera", FlyCamera);
 }
