@@ -9,6 +9,7 @@ import { type PrePassRenderer } from "./prePassRenderer";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { Logger } from "../Misc/logger";
+import { ShaderLanguage } from "../Materials/shaderLanguage";
 import { ThinDepthPeelingRenderer } from "./thinDepthPeelingRenderer.pure";
 import { RegisterDepthPeelingSceneComponent } from "./depthPeelingSceneComponent.pure";
 
@@ -60,7 +61,13 @@ export class DepthPeelingRenderer extends ThinDepthPeelingRenderer {
 
         this._prePassEffectConfiguration = new DepthPeelingEffectConfiguration();
         this._createTextures();
-        this._createEffects("oitFinal", ["uFrontColor", "uBackColor"]);
+        this._createEffects("oitFinal", ["uFrontColor", "uBackColor"], async () => {
+            if (this._shaderLanguage === ShaderLanguage.WGSL) {
+                await import("../ShadersWGSL/oitFinal.fragment");
+            } else {
+                await import("../Shaders/oitFinal.fragment");
+            }
+        });
     }
 
     protected override _createTextures() {
