@@ -269,7 +269,13 @@ export class Stage<T extends Function> extends Array<{ index: number; component:
      * @returns A new instance of a Stage
      */
     static Create<T extends Function>(): Stage<T> {
-        return new Stage<T>();
+        const stage = new Stage<T>();
+        // When downleveled to ES5 (`babylon.es5.js`), `_super.apply(this, ...)` invokes `Array.apply`,
+        // which returns a fresh `Array` with `Array.prototype` rather than `Stage.prototype`.
+        if (!(stage instanceof Stage)) {
+            Object.setPrototypeOf(stage, Stage.prototype);
+        }
+        return stage;
     }
 
     /**

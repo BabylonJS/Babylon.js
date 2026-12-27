@@ -1,3 +1,6 @@
+import * as fs from "fs";
+import * as path from "path";
+import * as ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import { Effect } from "core/Materials/effect";
 import { ShaderMaterial } from "core/Materials/shaderMaterial";
@@ -118,5 +121,52 @@ describe("Stage and Scene stage iteration", () => {
             scene.dispose();
             engine.dispose();
         }
+    });
+
+    it("preserves Stage.prototype methods and Array.isArray when transpiled to ES5 (babylon.es5.js / Babylon Native)", () => {
+        const sourcePath = path.resolve(__dirname, "../../../src/sceneComponent.ts");
+        const sourceText = fs.readFileSync(sourcePath, "utf8");
+        const transpiled = ts.transpileModule(sourceText, {
+            compilerOptions: {
+                target: ts.ScriptTarget.ES5,
+                module: ts.ModuleKind.CommonJS,
+                downlevelIteration: true,
+            },
+        }).outputText;
+
+        const cjsExports: { Stage?: typeof Stage } = {};
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval
+        new Function("exports", transpiled)(cjsExports);
+        const Es5Stage = cjsExports.Stage!;
+        expect(Es5Stage).toBeDefined();
+
+        const stage = Es5Stage.Create<() => string>();
+        expect(Array.isArray(stage)).toBe(true);
+        expect(stage).toBeInstanceOf(Es5Stage);
+        expect(stage).toBeInstanceOf(Array);
+        expect(typeof stage.registerStep).toBe("function");
+        expect(typeof stage.clear).toBe("function");
+
+        const comp: ISceneComponent = {
+            name: "Es5Comp",
+            scene: null as unknown as Scene,
+            register: () => {},
+            rebuild: () => {},
+            dispose: () => {},
+        };
+        stage.registerStep(5, comp, function (this: ISceneComponent) {
+            return `${this.name}:5`;
+        });
+        stage.registerStep(1, comp, function (this: ISceneComponent) {
+            return `${this.name}:1`;
+        });
+
+        expect(stage.map((s) => s.action())).toEqual(["Es5Comp:1", "Es5Comp:5"]);
+        const sliced = stage.slice(0, 1);
+        expect(Array.isArray(sliced)).toBe(true);
+        expect(sliced).not.toBeInstanceOf(Es5Stage);
+
+        stage.clear();
+        expect(stage.length).toBe(0);
     });
 });
