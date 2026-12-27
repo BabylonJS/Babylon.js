@@ -152,7 +152,10 @@ export class GroundMesh extends Mesh {
             this._computeHeightQuads();
         }
         const facet = this._getFacetAt(x, z);
-        Vector3.TransformNormalFromFloatsToRef(facet.x, facet.y, facet.z, world, ref);
+        // A normal is transformed by the transpose of the inverse of the world matrix, so that it stays orthogonal to a scaled ground
+        const normalMatrix = tmpMat.transposeToRef(TmpVectors.Matrix[6]);
+        Vector3.TransformNormalFromFloatsToRef(facet.x, facet.y, facet.z, normalMatrix, ref);
+        ref.normalize();
         return this;
     }
 

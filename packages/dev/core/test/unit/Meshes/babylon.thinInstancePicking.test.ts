@@ -271,6 +271,24 @@ describe("ThinInstance picking", () => {
             expect(normal!.z).toBeCloseTo(0);
         });
 
+        it("returns a normal orthogonal to the picked face of a thin instance with a non-uniform scaling", () => {
+            // The upper right face of the box is on the line x + y = constant, and on x / 4 + y = constant once scaled
+            box.bakeTransformIntoVertices(Matrix.RotationZ(Math.PI / 4));
+            box.thinInstanceAdd(Matrix.Scaling(4, 1, 1), true);
+            box.thinInstanceEnablePicking = true;
+
+            const info = scene.pickWithRay(new Ray(new Vector3(1, 5, 0), new Vector3(0, -1, 0)))!;
+            expect(info.thinInstanceIndex).toBe(0);
+
+            const expected = new Vector3(1 / 4, 1, 0).normalize();
+            for (const useVerticesNormals of [true, false]) {
+                const normal = info.getNormal(true, useVerticesNormals)!;
+                expect(normal.x).toBeCloseTo(expected.x);
+                expect(normal.y).toBeCloseTo(expected.y);
+                expect(normal.z).toBeCloseTo(0);
+            }
+        });
+
         it("picks thin instances with mirrored non-uniform transforms", () => {
             const transform = Matrix.Compose(new Vector3(-2, 0.5, 1.5), Quaternion.FromEulerAngles(0, 0, Math.PI / 4), new Vector3(3, 1, 0));
             box.thinInstanceAdd(transform, true);

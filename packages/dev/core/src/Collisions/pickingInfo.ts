@@ -123,6 +123,9 @@ export class PickingInfo {
         }
 
         const transformNormalToWorld = (pickedMesh: AbstractMesh, n: Vector3) => {
+            let wm = pickedMesh.getWorldMatrix();
+            let nonUniformScaling = pickedMesh.nonUniformScaling;
+
             if (this.thinInstanceIndex !== -1) {
                 const thinMatrixData = (pickedMesh as Mesh)._thinInstanceDataStorage.matrixData;
                 const index = this.thinInstanceIndex << 4;
@@ -130,13 +133,12 @@ export class PickingInfo {
                 if (thinMatrixData && thinMatrixData.length > index) {
                     const tm = TmpVectors.Matrix[0];
                     Matrix.FromArrayToRef(thinMatrixData, index, tm);
-                    Vector3.TransformNormalToRef(n, tm, n);
+                    wm = tm.multiplyToRef(wm, TmpVectors.Matrix[1]);
+                    nonUniformScaling = true; // The matrix of a thin instance can have any scaling
                 }
             }
 
-            let wm = pickedMesh.getWorldMatrix();
-
-            if (pickedMesh.nonUniformScaling) {
+            if (nonUniformScaling) {
                 TmpVectors.Matrix[0].copyFrom(wm);
                 wm = TmpVectors.Matrix[0];
                 wm.setTranslationFromFloats(0, 0, 0);
