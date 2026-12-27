@@ -342,6 +342,8 @@ class _InternalAbstractMeshDataInfo {
      * Bounding info that is unnafected by the addition of thin instances
      */
     public _rawBoundingInfo: Nullable<BoundingInfo> = null;
+    /** @internal */
+    public _ownedRawBoundingInfo: Nullable<BoundingInfo> = null;
     /** @internal
      * This value will indicate us that at some point, the mesh was specifically used with the opposite winding order
      * We use that as a clue to force the material to sideOrientation = null
@@ -1987,23 +1989,25 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public abstract refreshBoundingInfo(applySkeletonOrOptions: boolean | IMeshDataOptions, applyMorph: boolean): AbstractMesh;
 
-    private static _RefreshMin: Nullable<Vector3> = null;
-    private static _RefreshMax: Nullable<Vector3> = null;
+    private static readonly _RefreshBoundsPool: Array<{ minimum: Vector3; maximum: Vector3 }> = [];
 
     /**
      * @internal
      */
     public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>, isRawGeometry = false): void {
         if (data) {
-            const minimum = (AbstractMesh._RefreshMin ??= new Vector3());
-            const maximum = (AbstractMesh._RefreshMax ??= new Vector3());
-            extractMinAndMaxToRef(data, 0, this.getTotalVertices(), minimum, maximum, bias);
-            if (this._boundingInfo) {
-                this._boundingInfo.reConstruct(minimum, maximum);
-            } else {
-                this._boundingInfo = new BoundingInfo(minimum, maximum);
+            const bounds = AbstractMesh._RefreshBoundsPool.pop() ?? { minimum: new Vector3(), maximum: new Vector3() };
+            try {
+                extractMinAndMaxToRef(data, 0, this.getTotalVertices(), bounds.minimum, bounds.maximum, bias);
+                if (this._boundingInfo) {
+                    this._boundingInfo.reConstruct(bounds.minimum, bounds.maximum);
+                } else {
+                    this._boundingInfo = new BoundingInfo(bounds.minimum, bounds.maximum);
+                }
+                this._hasCustomBoundingInfo = false;
+            } finally {
+                AbstractMesh._RefreshBoundsPool.push(bounds);
             }
-            this._hasCustomBoundingInfo = false;
         }
 
         if (this.subMeshes) {

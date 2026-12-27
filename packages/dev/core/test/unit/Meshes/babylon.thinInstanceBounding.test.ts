@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import "core/Meshes/thinInstanceMesh";
+import { VertexBuffer } from "core/Buffers/buffer";
 import { NullEngine } from "core/Engines/nullEngine";
 import { BoundingInfo } from "core/Culling/boundingInfo";
 import { SubMesh } from "core/Meshes/subMesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
+import { type DeepImmutable, type FloatArray } from "core/types";
 import { Matrix, Quaternion, Vector2, Vector3 } from "core/Maths/math.vector";
 import { extractMinAndMax, extractMinAndMaxIndexed, extractMinAndMaxIndexedToRef, extractMinAndMaxToRef } from "core/Maths/math.functions";
 import { Scene } from "core/scene";
@@ -31,7 +33,7 @@ describe("Zero-allocation bounding refreshes and affine thin-instance bounding f
         const engine = new NullEngine();
         const scene = new Scene(engine);
         try {
-            const box = MeshBuilder.CreateBox("box", { width: 2, height: 3, depth: 4 }, scene);
+            const box = MeshBuilder.CreateBox("box", { width: 2, height: 3, depth: 4, updatable: true }, scene);
             // Add a second partial subMesh to exercise both full-range and partial-range SubMesh._refreshBoundingInfo
             const totalIndices = box.getTotalIndices();
             new SubMesh(0, 0, box.getTotalVertices(), 6, totalIndices - 6, box);
@@ -50,12 +52,63 @@ describe("Zero-allocation bounding refreshes and affine thin-instance bounding f
             expect(initialRawBoundingInfo).toBeInstanceOf(BoundingInfo);
             expect(initialBoundingVectors).toHaveLength(8);
 
+            const basePositions = Float32Array.from(box.getVerticesData(VertexBuffer.PositionKind) as FloatArray);
+            const computeExpectedAggregate = (rawMin: Vector3, rawMax: Vector3, instanceMatrices: Matrix[]) => {
+                const rawBox = new BoundingInfo(rawMin, rawMax).boundingBox.vectors;
+                const aggMin = new Vector3(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY);
+                const aggMax = new Vector3(Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY);
+                for (const mat of instanceMatrices) {
+                    for (const corner of rawBox) {
+                        const transformed = Vector3.TransformCoordinates(corner, mat);
+                        aggMin.minimizeInPlace(transformed);
+                        aggMax.maximizeInPlace(transformed);
+                    }
+                }
+                return { aggMin, aggMax };
+            };
+
             const cloneSpy = vi.spyOn(Vector3.prototype, "clone");
             try {
                 // Subsequent parent + thin-instance refreshes must reuse rawBoundingInfo, boundingVectors, and subMesh snapshots in place
                 m1.setTranslationFromFloats(-12, 15, -20);
                 m1.copyToArray(matrices, 16);
                 box.thinInstanceRefreshBoundingInfo(true);
+
+                // Mutate source vertex positions and force-refresh repeatedly to verify dynamic geometry updates both raw and aggregate bounds
+                const scaledPositions = new Float32Array(basePositions.length);
+                for (let i = 0; i < basePositions.length; i += 3) {
+                    scaledPositions[i] = basePositions[i] * 3;
+                    scaledPositions[i + 1] = basePositions[i + 1] * 2;
+                    scaledPositions[i + 2] = basePositions[i + 2] * 0.5;
+                }
+                box.updateVerticesData(VertexBuffer.PositionKind, scaledPositions);
+                box.thinInstanceRefreshBoundingInfo(true);
+
+                const expectedRawMin1 = new Vector3(-3, -3, -1);
+                const expectedRawMax1 = new Vector3(3, 3, 1);
+                expect(box.rawBoundingInfo!.minimum.asArray()).toEqual(expectedRawMin1.asArray());
+                expect(box.rawBoundingInfo!.maximum.asArray()).toEqual(expectedRawMax1.asArray());
+                const expectedAgg1 = computeExpectedAggregate(expectedRawMin1, expectedRawMax1, [m0, m1]);
+                expect(box.getBoundingInfo().minimum.asArray()).toEqual(expectedAgg1.aggMin.asArray());
+                expect(box.getBoundingInfo().maximum.asArray()).toEqual(expectedAgg1.aggMax.asArray());
+
+                // Second dynamic geometry mutation + forced refresh verifies reused boundingVectors never retain stale geometry
+                const shiftedPositions = new Float32Array(basePositions.length);
+                for (let i = 0; i < basePositions.length; i += 3) {
+                    shiftedPositions[i] = basePositions[i] * 2 + 5;
+                    shiftedPositions[i + 1] = basePositions[i + 1] * 4 - 2;
+                    shiftedPositions[i + 2] = basePositions[i + 2] * 1.5 + 4;
+                }
+                box.updateVerticesData(VertexBuffer.PositionKind, shiftedPositions);
+                box.thinInstanceRefreshBoundingInfo(true);
+
+                const expectedRawMin2 = new Vector3(3, -8, 1);
+                const expectedRawMax2 = new Vector3(7, 4, 7);
+                expect(box.rawBoundingInfo!.minimum.asArray()).toEqual(expectedRawMin2.asArray());
+                expect(box.rawBoundingInfo!.maximum.asArray()).toEqual(expectedRawMax2.asArray());
+                const expectedAgg2 = computeExpectedAggregate(expectedRawMin2, expectedRawMax2, [m0, m1]);
+                expect(box.getBoundingInfo().minimum.asArray()).toEqual(expectedAgg2.aggMin.asArray());
+                expect(box.getBoundingInfo().maximum.asArray()).toEqual(expectedAgg2.aggMax.asArray());
 
                 expect(cloneSpy).not.toHaveBeenCalled();
                 expect(box.rawBoundingInfo).toBe(initialRawBoundingInfo);
@@ -65,6 +118,16 @@ describe("Zero-allocation bounding refreshes and affine thin-instance bounding f
             } finally {
                 cloneSpy.mockRestore();
             }
+
+            // A user-assigned external rawBoundingInfo must not be mutated in place by a forced refresh
+            const sharedExternalRaw = new BoundingInfo(new Vector3(-100, -200, -300), new Vector3(100, 200, 300));
+            box.rawBoundingInfo = sharedExternalRaw;
+            box.thinInstanceRefreshBoundingInfo(true);
+            expect(sharedExternalRaw.minimum.asArray()).toEqual([-100, -200, -300]);
+            expect(sharedExternalRaw.maximum.asArray()).toEqual([100, 200, 300]);
+            expect(box.rawBoundingInfo).not.toBe(sharedExternalRaw);
+            expect(box.rawBoundingInfo!.minimum.asArray()).toEqual([3, -8, 1]);
+            expect(box.rawBoundingInfo!.maximum.asArray()).toEqual([7, 4, 7]);
         } finally {
             scene.dispose();
             engine.dispose();
@@ -125,6 +188,78 @@ describe("Zero-allocation bounding refreshes and affine thin-instance bounding f
             }
             expect(mesh.getBoundingInfo().minimum.asArray()).toEqual(customExpectedMin.asArray());
             expect(mesh.getBoundingInfo().maximum.asArray()).toEqual(customExpectedMax.asArray());
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("preserves outer mesh, subMesh, and geometry snapshot extrema across reentrant nested bounding refreshes", () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const outerMesh = MeshBuilder.CreateBox("outer", { width: 2, height: 4, depth: 6 }, scene);
+            const innerMesh = MeshBuilder.CreateBox("inner", { width: 20, height: 30, depth: 40 }, scene);
+
+            // Add partial subMeshes to both meshes so SubMesh._refreshBoundingInfo exercises indexed extrema + geometry snapshots
+            const outerTotalIndices = outerMesh.getTotalIndices();
+            const outerPartialSub = new SubMesh(0, 0, outerMesh.getTotalVertices(), 0, 6, outerMesh);
+            new SubMesh(0, 0, outerMesh.getTotalVertices(), 6, outerTotalIndices - 6, outerMesh);
+
+            const innerTotalIndices = innerMesh.getTotalIndices();
+            new SubMesh(0, 0, innerMesh.getTotalVertices(), 0, 6, innerMesh);
+            new SubMesh(0, 0, innerMesh.getTotalVertices(), 6, innerTotalIndices - 6, innerMesh);
+
+            const outerPositions = outerMesh.getVerticesData(VertexBuffer.PositionKind) as FloatArray;
+            const outerIndices = outerMesh.getIndices()!;
+            const expectedOuterSub = extractMinAndMaxIndexed(outerPositions, outerIndices, 0, 6, null);
+
+            // Prime subMesh snapshots once so subsequent refresh updates existing snapshots in place
+            outerMesh.refreshBoundingInfo(true);
+            innerMesh.refreshBoundingInfo(true);
+
+            class ReentrantBoundingInfo extends BoundingInfo {
+                private readonly _onBeforeReconstruct: () => void;
+
+                constructor(minimum: DeepImmutable<Vector3>, maximum: DeepImmutable<Vector3>, onBeforeReconstruct: () => void) {
+                    super(minimum, maximum);
+                    this._onBeforeReconstruct = onBeforeReconstruct;
+                }
+
+                public override reConstruct(min: DeepImmutable<Vector3>, max: DeepImmutable<Vector3>, worldMatrix?: DeepImmutable<Matrix>): void {
+                    this._onBeforeReconstruct();
+                    super.reConstruct(min, max, worldMatrix);
+                }
+            }
+
+            let meshNestedCalls = 0;
+            let subMeshNestedCalls = 0;
+            outerMesh.setBoundingInfo(
+                new ReentrantBoundingInfo(new Vector3(-1, -2, -3), new Vector3(1, 2, 3), () => {
+                    meshNestedCalls++;
+                    innerMesh.refreshBoundingInfo(true);
+                })
+            );
+            outerPartialSub.setBoundingInfo(
+                new ReentrantBoundingInfo(expectedOuterSub.minimum, expectedOuterSub.maximum, () => {
+                    subMeshNestedCalls++;
+                    innerMesh.refreshBoundingInfo(true);
+                })
+            );
+
+            outerMesh.refreshBoundingInfo(true);
+
+            expect(meshNestedCalls).toBe(1);
+            expect(subMeshNestedCalls).toBe(1);
+            expect(outerMesh.getBoundingInfo().minimum.asArray()).toEqual([-1, -2, -3]);
+            expect(outerMesh.getBoundingInfo().maximum.asArray()).toEqual([1, 2, 3]);
+            expect(innerMesh.getBoundingInfo().minimum.asArray()).toEqual([-10, -15, -20]);
+            expect(innerMesh.getBoundingInfo().maximum.asArray()).toEqual([10, 15, 20]);
+
+            expect(outerPartialSub.getBoundingInfo().minimum.asArray()).toEqual(expectedOuterSub.minimum.asArray());
+            expect(outerPartialSub.getBoundingInfo().maximum.asArray()).toEqual(expectedOuterSub.maximum.asArray());
+            expect(outerPartialSub._geometryBoundingSnapshot?.minimum.asArray()).toEqual(expectedOuterSub.minimum.asArray());
+            expect(outerPartialSub._geometryBoundingSnapshot?.maximum.asArray()).toEqual(expectedOuterSub.maximum.asArray());
         } finally {
             scene.dispose();
             engine.dispose();

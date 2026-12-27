@@ -62,8 +62,12 @@ export class SubMesh implements ICullable {
     /** @internal The buffers of GPU-written draw arguments bound per render pass (setIndirectDrawBuffer) */
     public _indirectDrawBuffers?: Map<number, { buffer: DataBuffer; byteOffset: number }>;
 
-    private static _RefreshMin: Nullable<Vector3> = null;
-    private static _RefreshMax: Nullable<Vector3> = null;
+    private static readonly _RefreshBoundsPool: Array<{
+        minimum: Vector3;
+        maximum: Vector3;
+        snapshotMinimum: Vector3;
+        snapshotMaximum: Vector3;
+    }> = [];
 
     /**
      * Makes the draw of this sub mesh in a render pass read its arguments from a buffer filled on the GPU (by a compute shader that
@@ -472,61 +476,68 @@ export class SubMesh implements ICullable {
         }
 
         const indices = <IndicesArray>this._renderingMesh.getIndices();
-        let extendMin: Vector3;
-        let extendMax: Vector3;
-        let snapshotSourceMin: Nullable<Vector3> = null;
-        let snapshotSourceMax: Nullable<Vector3> = null;
         const boundingBias = geometry.boundingBias;
         const hasBias = !!boundingBias && (boundingBias.x !== 0 || boundingBias.y !== 0);
         const isDefaultRefresh = this.refreshBoundingInfo === SubMesh.prototype.refreshBoundingInfo;
+        const scratch = SubMesh._RefreshBoundsPool.pop() ?? {
+            minimum: new Vector3(),
+            maximum: new Vector3(),
+            snapshotMinimum: new Vector3(),
+            snapshotMaximum: new Vector3(),
+        };
 
-        //is this the only submesh?
-        if (this.indexStart === 0 && this.indexCount === indices.length) {
-            const boundingInfo = this._renderingMesh.getBoundingInfo();
+        try {
+            let hasSnapshot = false;
+            //is this the only submesh?
+            if (this.indexStart === 0 && this.indexCount === indices.length) {
+                const boundingInfo = this._renderingMesh.getBoundingInfo();
 
-            //the rendering mesh's bounding info can be used, it is the standard submesh for all indices.
-            extendMin = boundingInfo.minimum;
-            extendMax = boundingInfo.maximum;
-            if (isRawGeometry && isDefaultRefresh && !hasBias && indices.length > 0 && geometry.extend) {
-                snapshotSourceMin = geometry.extend.minimum;
-                snapshotSourceMax = geometry.extend.maximum;
-            }
-        } else {
-            extendMin = SubMesh._RefreshMin ??= new Vector3();
-            extendMax = SubMesh._RefreshMax ??= new Vector3();
-            extractMinAndMaxIndexedToRef(data, indices, this.indexStart, this.indexCount, extendMin, extendMax, boundingBias);
-            if (isRawGeometry && isDefaultRefresh && !hasBias && indices && indices.length > 0) {
-                snapshotSourceMin = extendMin;
-                snapshotSourceMax = extendMax;
-            }
-        }
-
-        if (this._boundingInfo) {
-            this._boundingInfo.reConstruct(extendMin, extendMax);
-        } else {
-            this._boundingInfo = new BoundingInfo(extendMin, extendMax);
-        }
-        this._hasCustomBoundingInfo = false;
-        if (snapshotSourceMin && snapshotSourceMax) {
-            if (this._geometryBoundingSnapshot) {
-                this._geometryBoundingSnapshot.minimum.copyFrom(snapshotSourceMin);
-                this._geometryBoundingSnapshot.maximum.copyFrom(snapshotSourceMax);
-                this._geometryBoundingSnapshot.indexStart = this.indexStart;
-                this._geometryBoundingSnapshot.indexCount = this.indexCount;
-                this._geometryBoundingSnapshot.geometryId = geometry.uniqueId;
-                this._geometryBoundingSnapshot.geometryVersion = geometry._boundingSnapshotVersion;
+                //the rendering mesh's bounding info can be used, it is the standard submesh for all indices.
+                scratch.minimum.copyFrom(boundingInfo.minimum);
+                scratch.maximum.copyFrom(boundingInfo.maximum);
+                if (isRawGeometry && isDefaultRefresh && !hasBias && indices.length > 0 && geometry.extend) {
+                    scratch.snapshotMinimum.copyFrom(geometry.extend.minimum);
+                    scratch.snapshotMaximum.copyFrom(geometry.extend.maximum);
+                    hasSnapshot = true;
+                }
             } else {
-                this._geometryBoundingSnapshot = {
-                    minimum: snapshotSourceMin.clone(),
-                    maximum: snapshotSourceMax.clone(),
-                    indexStart: this.indexStart,
-                    indexCount: this.indexCount,
-                    geometryId: geometry.uniqueId,
-                    geometryVersion: geometry._boundingSnapshotVersion,
-                };
+                extractMinAndMaxIndexedToRef(data, indices, this.indexStart, this.indexCount, scratch.minimum, scratch.maximum, boundingBias);
+                if (isRawGeometry && isDefaultRefresh && !hasBias && indices && indices.length > 0) {
+                    scratch.snapshotMinimum.copyFrom(scratch.minimum);
+                    scratch.snapshotMaximum.copyFrom(scratch.maximum);
+                    hasSnapshot = true;
+                }
             }
-        } else {
-            this._geometryBoundingSnapshot = null;
+
+            if (this._boundingInfo) {
+                this._boundingInfo.reConstruct(scratch.minimum, scratch.maximum);
+            } else {
+                this._boundingInfo = new BoundingInfo(scratch.minimum, scratch.maximum);
+            }
+            this._hasCustomBoundingInfo = false;
+            if (hasSnapshot) {
+                if (this._geometryBoundingSnapshot) {
+                    this._geometryBoundingSnapshot.minimum.copyFrom(scratch.snapshotMinimum);
+                    this._geometryBoundingSnapshot.maximum.copyFrom(scratch.snapshotMaximum);
+                    this._geometryBoundingSnapshot.indexStart = this.indexStart;
+                    this._geometryBoundingSnapshot.indexCount = this.indexCount;
+                    this._geometryBoundingSnapshot.geometryId = geometry.uniqueId;
+                    this._geometryBoundingSnapshot.geometryVersion = geometry._boundingSnapshotVersion;
+                } else {
+                    this._geometryBoundingSnapshot = {
+                        minimum: scratch.snapshotMinimum.clone(),
+                        maximum: scratch.snapshotMaximum.clone(),
+                        indexStart: this.indexStart,
+                        indexCount: this.indexCount,
+                        geometryId: geometry.uniqueId,
+                        geometryVersion: geometry._boundingSnapshotVersion,
+                    };
+                }
+            } else {
+                this._geometryBoundingSnapshot = null;
+            }
+        } finally {
+            SubMesh._RefreshBoundsPool.push(scratch);
         }
         return this;
     }

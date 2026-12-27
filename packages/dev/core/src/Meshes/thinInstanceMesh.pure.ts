@@ -84,6 +84,20 @@ function UpdateTransformedDataMinAndMaxToRef(data: FloatArray, count: number, ma
     }
 }
 
+const _ThinRefreshBoundsPool: Array<{ minimum: Vector3; maximum: Vector3 }> = [];
+
+function UpdateOwnedRawBoundingInfo(mesh: Mesh, minimum: Vector3, maximum: Vector3): BoundingInfo {
+    const info = mesh._internalAbstractMeshDataInfo;
+    if (mesh.rawBoundingInfo && mesh.rawBoundingInfo === info._ownedRawBoundingInfo) {
+        mesh.rawBoundingInfo.reConstruct(minimum, maximum);
+        return mesh.rawBoundingInfo;
+    }
+    const owned = new BoundingInfo(minimum, maximum);
+    info._ownedRawBoundingInfo = owned;
+    mesh.rawBoundingInfo = owned;
+    return owned;
+}
+
 function UpdateRawBoundingVectors(vectors: Vector3[], rawBoundingInfo: BoundingInfo): void {
     const sourceVectors = rawBoundingInfo.boundingBox.vectors;
     const sourceLength = sourceVectors.length;
@@ -173,9 +187,16 @@ function TryUpdateBakedVertexAnimationThinInstanceBoundingInfo(mesh: Mesh, vecto
     }
 
     const boundingInfo = mesh.getBoundingInfo();
-    boundingInfo.reConstruct(globalMinimum, globalMaximum);
-    mesh.rawBoundingInfo = new BoundingInfo(rawMinimum, rawMaximum);
-    UpdateRawBoundingVectors(vectors, mesh.rawBoundingInfo);
+    const bounds = _ThinRefreshBoundsPool.pop() ?? { minimum: new Vector3(), maximum: new Vector3() };
+    try {
+        bounds.minimum.copyFrom(globalMinimum);
+        bounds.maximum.copyFrom(globalMaximum);
+        const raw = UpdateOwnedRawBoundingInfo(mesh, rawMinimum, rawMaximum);
+        UpdateRawBoundingVectors(vectors, raw);
+        boundingInfo.reConstruct(bounds.minimum, bounds.maximum);
+    } finally {
+        _ThinRefreshBoundsPool.push(bounds);
+    }
 
     mesh._updateBoundingInfo();
 
@@ -513,12 +534,8 @@ export function RegisterThinInstanceMesh(): void {
                 this.refreshBoundingInfo(applySkeleton, applyMorph);
             }
             const parentBoundingInfo = this.getBoundingInfo();
-            if (this.rawBoundingInfo) {
-                this.rawBoundingInfo.reConstruct(parentBoundingInfo.minimum, parentBoundingInfo.maximum);
-            } else {
-                this.rawBoundingInfo = new BoundingInfo(parentBoundingInfo.minimum, parentBoundingInfo.maximum);
-            }
-            UpdateRawBoundingVectors(vectors, this.rawBoundingInfo);
+            const raw = UpdateOwnedRawBoundingInfo(this, parentBoundingInfo.minimum, parentBoundingInfo.maximum);
+            UpdateRawBoundingVectors(vectors, raw);
         }
 
         const boundingInfo = this.getBoundingInfo();
@@ -672,9 +689,14 @@ export function RegisterThinInstanceMesh(): void {
             }
         }
 
-        TmpVectors.Vector3[0].copyFromFloats(minX, minY, minZ);
-        TmpVectors.Vector3[1].copyFromFloats(maxX, maxY, maxZ);
-        boundingInfo.reConstruct(TmpVectors.Vector3[0], TmpVectors.Vector3[1]);
+        const bounds = _ThinRefreshBoundsPool.pop() ?? { minimum: new Vector3(), maximum: new Vector3() };
+        try {
+            bounds.minimum.copyFromFloats(minX, minY, minZ);
+            bounds.maximum.copyFromFloats(maxX, maxY, maxZ);
+            boundingInfo.reConstruct(bounds.minimum, bounds.maximum);
+        } finally {
+            _ThinRefreshBoundsPool.push(bounds);
+        }
 
         this._updateBoundingInfo();
     };
