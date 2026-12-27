@@ -56,8 +56,11 @@ export function RegisterBufferAlign(): void {
             this._buffer.dispose();
         }
 
-        this._alignedBuffer?.dispose();
-        this._alignedBuffer = undefined;
+        if (this._alignedBuffer) {
+            this._alignedBuffer.dispose();
+            this._alignedBuffer = undefined;
+            Buffer._StateVersion++;
+        }
 
         this._isDisposed = true;
     };

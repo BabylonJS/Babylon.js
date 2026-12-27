@@ -3903,10 +3903,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         _effect: Effect,
         overrideVertexBuffers?: { [kind: string]: Nullable<VertexBuffer> }
     ): void {
+        const boundGeometry = !overrideVertexBuffers && this._currentBoundGeometry?._vertexBuffers === vertexBuffers ? this._currentBoundGeometry : null;
+        this._currentBoundGeometry = null;
         this._currentVertexBuffers = vertexBuffers;
         this._currentIndexBuffer = indexBuffer;
         this._currentOverrideVertexBuffers = overrideVertexBuffers ?? null;
-        this._cacheRenderPipeline.setBuffers(this._currentVertexBuffers, this._currentIndexBuffer, this._currentOverrideVertexBuffers);
+        this._cacheRenderPipeline.setBuffers(this._currentVertexBuffers, this._currentIndexBuffer, this._currentOverrideVertexBuffers, boundGeometry);
     }
 
     /**

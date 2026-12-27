@@ -34,6 +34,7 @@ import { type IStencilStateProperties, type IStencilState } from "../States/ISte
 import { type DrawWrapper } from "../Materials/drawWrapper";
 import { type IDrawContext } from "./IDrawContext";
 import { type VertexBuffer } from "../Meshes/buffer";
+import { type IWebGPUVertexStateOwner } from "../Buffers/buffer.pure";
 import { type IAudioEngine } from "../Audio/Interfaces/IAudioEngine";
 import { type WebRequest } from "core/Misc/webRequest";
 import { type PerformanceMonitor } from "core/Misc/performanceMonitor";
@@ -285,6 +286,8 @@ export abstract class AbstractEngine {
     protected _cachedIndexBuffer: Nullable<DataBuffer>;
     /** @internal */
     protected _cachedEffectForVertexBuffers: Nullable<Effect>;
+    /** @internal */
+    public _currentBoundGeometry: Nullable<IWebGPUVertexStateOwner> = null;
     /** @internal */
     public _currentRenderTarget: Nullable<RenderTargetWrapper> = null;
     /** @internal */

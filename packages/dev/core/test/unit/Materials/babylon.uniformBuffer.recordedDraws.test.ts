@@ -316,4 +316,25 @@ describe("UniformBuffer checks for recorded draws", () => {
             expect(slot.gpu[0]).toBe(1);
         });
     });
+
+    it("compares UBO shadow buffers without WeakMap word-view lookups and supports Object.prototype uniform names", () => {
+        const protoNamed = new UniformBuffer(engine as unknown as Engine, undefined, false, "proto", false, true);
+        protoNamed.addUniform("toString", 1);
+        protoNamed.addUniform("constructor", 1);
+        protoNamed.create();
+        protoNamed.updateFloat("toString", 42);
+        protoNamed.updateFloat("constructor", 7);
+        protoNamed.update();
+
+        draw(owners[0], 1);
+        engine.frameId = 2;
+        const weakMapGetSpy = vi.spyOn(WeakMap.prototype, "get");
+        try {
+            draw(owners[0], 2);
+            const floatArrayLookups = weakMapGetSpy.mock.calls.filter(([key]) => key instanceof Float32Array);
+            expect(floatArrayLookups).toHaveLength(0);
+        } finally {
+            weakMapGetSpy.mockRestore();
+        }
+    });
 });
