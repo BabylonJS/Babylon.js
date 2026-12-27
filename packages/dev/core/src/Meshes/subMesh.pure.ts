@@ -1,14 +1,14 @@
 /** This file must only contain pure code and pure imports */
 
 import { type Nullable, type IndicesArray, type DeepImmutable, type FloatArray } from "../types";
-import { type Matrix, type Vector3 } from "../Maths/math.vector.pure";
+import { type Matrix, Vector3 } from "../Maths/math.vector.pure";
 import { VertexBuffer } from "../Buffers/buffer.pure";
 import { IntersectionInfo } from "../Collisions/intersectionInfo";
 import { type ICullable, BoundingInfo } from "../Culling/boundingInfo";
 import { type Effect } from "../Materials/effect.pure";
 import { Constants } from "../Engines/constants";
 import { type DataBuffer } from "../Buffers/dataBuffer";
-import { extractMinAndMaxIndexed } from "../Maths/math.functions";
+import { extractMinAndMaxIndexedToRef } from "../Maths/math.functions";
 import { type Plane } from "../Maths/math.plane";
 import { DrawWrapper } from "../Materials/drawWrapper";
 import { type IMaterialContext } from "../Engines/IMaterialContext";
@@ -61,6 +61,9 @@ export class SubMesh implements ICullable {
 
     /** @internal The buffers of GPU-written draw arguments bound per render pass (setIndirectDrawBuffer) */
     public _indirectDrawBuffers?: Map<number, { buffer: DataBuffer; byteOffset: number }>;
+
+    private static _RefreshMin: Nullable<Vector3> = null;
+    private static _RefreshMax: Nullable<Vector3> = null;
 
     /**
      * Makes the draw of this sub mesh in a render pass read its arguments from a buffer filled on the GPU (by a compute shader that
@@ -469,9 +472,10 @@ export class SubMesh implements ICullable {
         }
 
         const indices = <IndicesArray>this._renderingMesh.getIndices();
-        let extend: { minimum: Vector3; maximum: Vector3 };
-        let snapshotMinimum: Nullable<Vector3> = null;
-        let snapshotMaximum: Nullable<Vector3> = null;
+        let extendMin: Vector3;
+        let extendMax: Vector3;
+        let snapshotSourceMin: Nullable<Vector3> = null;
+        let snapshotSourceMax: Nullable<Vector3> = null;
         const boundingBias = geometry.boundingBias;
         const hasBias = !!boundingBias && (boundingBias.x !== 0 || boundingBias.y !== 0);
         const isDefaultRefresh = this.refreshBoundingInfo === SubMesh.prototype.refreshBoundingInfo;
@@ -481,37 +485,40 @@ export class SubMesh implements ICullable {
             const boundingInfo = this._renderingMesh.getBoundingInfo();
 
             //the rendering mesh's bounding info can be used, it is the standard submesh for all indices.
-            extend = { minimum: boundingInfo.minimum.clone(), maximum: boundingInfo.maximum.clone() };
+            extendMin = boundingInfo.minimum;
+            extendMax = boundingInfo.maximum;
             if (isRawGeometry && isDefaultRefresh && !hasBias && indices.length > 0 && geometry.extend) {
-                snapshotMinimum = geometry.extend.minimum.clone();
-                snapshotMaximum = geometry.extend.maximum.clone();
+                snapshotSourceMin = geometry.extend.minimum;
+                snapshotSourceMax = geometry.extend.maximum;
             }
         } else {
-            extend = extractMinAndMaxIndexed(data, indices, this.indexStart, this.indexCount, boundingBias);
+            extendMin = SubMesh._RefreshMin ??= new Vector3();
+            extendMax = SubMesh._RefreshMax ??= new Vector3();
+            extractMinAndMaxIndexedToRef(data, indices, this.indexStart, this.indexCount, extendMin, extendMax, boundingBias);
             if (isRawGeometry && isDefaultRefresh && !hasBias && indices && indices.length > 0) {
-                snapshotMinimum = extend.minimum;
-                snapshotMaximum = extend.maximum;
+                snapshotSourceMin = extendMin;
+                snapshotSourceMax = extendMax;
             }
         }
 
         if (this._boundingInfo) {
-            this._boundingInfo.reConstruct(extend.minimum, extend.maximum);
+            this._boundingInfo.reConstruct(extendMin, extendMax);
         } else {
-            this._boundingInfo = new BoundingInfo(extend.minimum, extend.maximum);
+            this._boundingInfo = new BoundingInfo(extendMin, extendMax);
         }
         this._hasCustomBoundingInfo = false;
-        if (snapshotMinimum && snapshotMaximum) {
+        if (snapshotSourceMin && snapshotSourceMax) {
             if (this._geometryBoundingSnapshot) {
-                this._geometryBoundingSnapshot.minimum.copyFrom(snapshotMinimum);
-                this._geometryBoundingSnapshot.maximum.copyFrom(snapshotMaximum);
+                this._geometryBoundingSnapshot.minimum.copyFrom(snapshotSourceMin);
+                this._geometryBoundingSnapshot.maximum.copyFrom(snapshotSourceMax);
                 this._geometryBoundingSnapshot.indexStart = this.indexStart;
                 this._geometryBoundingSnapshot.indexCount = this.indexCount;
                 this._geometryBoundingSnapshot.geometryId = geometry.uniqueId;
                 this._geometryBoundingSnapshot.geometryVersion = geometry._boundingSnapshotVersion;
             } else {
                 this._geometryBoundingSnapshot = {
-                    minimum: snapshotMinimum,
-                    maximum: snapshotMaximum,
+                    minimum: snapshotSourceMin.clone(),
+                    maximum: snapshotSourceMax.clone(),
                     indexStart: this.indexStart,
                     indexCount: this.indexCount,
                     geometryId: geometry.uniqueId,

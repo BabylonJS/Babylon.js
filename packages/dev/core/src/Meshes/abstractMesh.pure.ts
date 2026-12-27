@@ -30,7 +30,7 @@ import { _MeshCollisionData } from "../Collisions/meshCollisionData";
 import { _WarnImport, _IsSideEffectImplemented, _MissingSideEffect, _MissingSideEffectProperty } from "../Misc/devTools";
 import { FromHalfFloat } from "../Misc/halfFloat";
 import { type RawTexture } from "../Materials/Textures/rawTexture";
-import { extractMinAndMax } from "../Maths/math.functions";
+import { extractMinAndMaxToRef } from "../Maths/math.functions";
 import { Color3, Color4 } from "../Maths/math.color.pure";
 import { Epsilon } from "../Maths/math.constants";
 import { type Plane } from "../Maths/math.plane";
@@ -1987,16 +1987,21 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public abstract refreshBoundingInfo(applySkeletonOrOptions: boolean | IMeshDataOptions, applyMorph: boolean): AbstractMesh;
 
+    private static _RefreshMin: Nullable<Vector3> = null;
+    private static _RefreshMax: Nullable<Vector3> = null;
+
     /**
      * @internal
      */
     public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>, isRawGeometry = false): void {
         if (data) {
-            const extend = extractMinAndMax(data, 0, this.getTotalVertices(), bias);
+            const minimum = (AbstractMesh._RefreshMin ??= new Vector3());
+            const maximum = (AbstractMesh._RefreshMax ??= new Vector3());
+            extractMinAndMaxToRef(data, 0, this.getTotalVertices(), minimum, maximum, bias);
             if (this._boundingInfo) {
-                this._boundingInfo.reConstruct(extend.minimum, extend.maximum);
+                this._boundingInfo.reConstruct(minimum, maximum);
             } else {
-                this._boundingInfo = new BoundingInfo(extend.minimum, extend.maximum);
+                this._boundingInfo = new BoundingInfo(minimum, maximum);
             }
             this._hasCustomBoundingInfo = false;
         }
