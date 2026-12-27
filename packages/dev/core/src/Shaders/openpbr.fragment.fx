@@ -374,6 +374,8 @@ void main(void) {
 
         float transmission_roughness_alpha = transmission_roughness * transmission_roughness;
     #endif
+    // Unlit materials skip the background refraction, the environment and the lights: they show the base color and the emission.
+    #ifndef UNLIT
     // __________________ Transmitted Light From Background Refraction ___________________________
     #include<openpbrBackgroundTransmission>
     
@@ -391,6 +393,7 @@ void main(void) {
         #include<openpbrDirectLighting>[0..maxSimultaneousLights]
         
     #endif
+    #endif
 
     // _________________________ Emissive Lighting _______________________________
     vec3 material_surface_emission = vEmissionColor;
@@ -404,6 +407,8 @@ void main(void) {
         material_surface_emission *=  vEmissionColorInfos.y;
     #endif
     material_surface_emission *= vLightingIntensity.y;
+    // Unlit, the emission isn't seen through the coat either.
+    #ifndef UNLIT
     // OpenPBR puts emission beneath the coat. As in the reference open_pbr_surface graph, the coat tints it by
     // coat_color and passes its Fresnel transmission: lerp(1, coat_color * (1 - F_coat(NdotV)), coat_weight).
     // The reflectance has coat_weight folded into F0 and F90, so its Schlick value is coat_weight * F_coat.
@@ -438,12 +443,17 @@ void main(void) {
     #endif
     float coatEmissionFresnel = fresnelSchlickGGX(min(emissionCoatNdotV, 1.0), emissionCoatReflectance.F0, emissionCoatReflectance.F90);
     material_surface_emission *= mix(vec3(1.0), emission_coat_color, emission_coat_weight) - emission_coat_color * coatEmissionFresnel;
+    #endif
 
     // _____________________________ Final Color Composition ________________________
     #define CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION
 
 
-    vec4 finalColor = vec4(material_surface_ibl + material_surface_direct + material_surface_emission, alpha);
+    #ifdef UNLIT
+        vec4 finalColor = vec4(base_color + material_surface_emission, alpha);
+    #else
+        vec4 finalColor = vec4(material_surface_ibl + material_surface_direct + material_surface_emission, alpha);
+    #endif
 
 
     #define CUSTOM_FRAGMENT_BEFORE_FOG

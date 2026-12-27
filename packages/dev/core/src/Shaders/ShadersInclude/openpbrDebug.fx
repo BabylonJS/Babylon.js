@@ -51,7 +51,7 @@ if (vClipSpacePosition.x / vClipSpacePosition.w >= vDebugMode.x) {
         gl_FragColor.rgb = baseGeoInfo.anisotropicBitangent;
         #define DEBUGMODE_NORMALIZE
 // Env
-    #elif DEBUGMODE == 41 && defined(REFLECTION)
+    #elif DEBUGMODE == 41 && defined(REFLECTION) && !defined(UNLIT)
         gl_FragColor.rgb = baseSpecularEnvironmentLight;
         #ifndef GAMMAREFLECTION
             #define DEBUGMODE_GAMMA
@@ -65,7 +65,7 @@ if (vClipSpacePosition.x / vClipSpacePosition.w >= vDebugMode.x) {
         // The specular lobes of the base (dielectric and metal) under the lights, without the coat and fuzz.
         gl_FragColor.rgb = total_direct_specular;
         #define DEBUGMODE_GAMMA
-    #elif DEBUGMODE == 54 && defined(REFLECTION)
+    #elif DEBUGMODE == 54 && defined(REFLECTION) && !defined(UNLIT)
         gl_FragColor.rgb = baseDiffuseEnvironmentLight;
         #ifndef GAMMAREFLECTION
             #define DEBUGMODE_GAMMA
@@ -99,7 +99,7 @@ if (vClipSpacePosition.x / vClipSpacePosition.w >= vDebugMode.x) {
         gl_FragColor.rgb = vec3(specular_ambient_occlusion);
     #elif DEBUGMODE == 82 && defined(MS_BRDF_ENERGY_CONSERVATION) && defined(ENVIRONMENTBRDF)
         gl_FragColor.rgb = getEnergyConservationFactor(debugBaseF0, baseGeoInfo.environmentBrdf);
-    #elif DEBUGMODE == 83 && defined(REFLECTION)
+    #elif DEBUGMODE == 83 && defined(REFLECTION) && !defined(UNLIT)
         gl_FragColor.rgb = mix(dielectricIblColoredFresnel, conductorIblFresnel, base_metalness);
         #define DEBUGMODE_GAMMA
     #elif DEBUGMODE == 87
