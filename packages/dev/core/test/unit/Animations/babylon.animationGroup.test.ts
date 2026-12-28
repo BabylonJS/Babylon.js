@@ -448,6 +448,57 @@ describe("Babylon Animation Group", function () {
 
                 expect(scene._activeAnimatables.length).toBe(0);
             });
+
+            it("does not accumulate the animatables excluded by the mask", () => {
+                const scene = new Scene(subject);
+                const animationGroup = createGroup(scene);
+                animationGroup.mask = new AnimationGroupMask(["node1"]);
+                let endCount = 0;
+                animationGroup.onAnimationGroupEndObservable.add(() => {
+                    endCount++;
+                    animationGroup.start();
+                });
+
+                animationGroup.start();
+                for (let i = 0; i < 45; i++) {
+                    scene._animate(100);
+                }
+
+                expect(endCount).toBe(4);
+                expect(animationGroup.animatables.length).toBe(2);
+                expect(scene._activeAnimatables.length).toBe(2);
+
+                animationGroup.dispose();
+                expect(scene._activeAnimatables.length).toBe(0);
+            });
+        });
+
+        it("releases the animatables excluded by the mask when it ends, without holding up the other animations", () => {
+            const scene = new Scene(subject);
+            const createAnimation = (lastFrame: number) => {
+                const animation = new Animation("animation", "position.x", 10, Animation.ANIMATIONTYPE_FLOAT);
+                animation.setKeys([
+                    { frame: 0, value: 0 },
+                    { frame: lastFrame, value: lastFrame },
+                ]);
+                return animation;
+            };
+            const animationGroup = new AnimationGroup("animationGroup", scene);
+            for (const name of ["excluded0", "included", "excluded1"]) {
+                animationGroup.addTargetedAnimation(createAnimation(10), new TransformNode(name, scene));
+            }
+            animationGroup.mask = new AnimationGroupMask(["included"]);
+            const other = new TransformNode("other", scene);
+
+            animationGroup.start();
+            scene.beginDirectAnimation(other, [createAnimation(100)], 0, 100);
+            for (let frame = 0; frame < 15; frame++) {
+                scene._animate(100);
+                expect(other.position.x).toBeCloseTo(frame);
+            }
+
+            expect(animationGroup.isStarted).toBe(false);
+            expect(scene._activeAnimatables.length).toBe(1);
         });
 
         it("preserves out-of-range frames for the public legacy start contract", () => {

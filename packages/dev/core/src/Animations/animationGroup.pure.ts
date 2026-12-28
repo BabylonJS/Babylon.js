@@ -1087,6 +1087,18 @@ export class AnimationGroup implements IDisposable {
         this.onAnimationGroupLoopObservable.clear();
     }
 
+    // The animatables excluded by the mask are paused and never end by themselves.
+    // They are emptied and not removed, because the scene is looping over its animatables when the last animation ends. It drops them in its next step.
+    private _releasePausedAnimatables(): void {
+        for (const animatable of this._animatables) {
+            if (animatable.paused) {
+                animatable.stop(undefined, undefined, true, true);
+                animatable.onAnimationEnd = null;
+                animatable.restart();
+            }
+        }
+    }
+
     private _checkAnimationGroupEnded(animatable: Animatable, skipOnAnimationEnd = false) {
         this._updateVirtualFrame();
         if (!skipOnAnimationEnd && !this._isStopping) {
@@ -1105,6 +1117,9 @@ export class AnimationGroup implements IDisposable {
                 this._retainedCurrentFrame = this._mapVirtualFrame(this._virtualFrameEnd);
             }
             this._isStarted = false;
+            if (!this._isStopping) {
+                this._releasePausedAnimatables();
+            }
             // Before the notification: an observer that starts the group again adds the new animatables to this list
             this._animatables.length = 0;
             if (!skipOnAnimationEnd) {
