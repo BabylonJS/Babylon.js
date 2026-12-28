@@ -1087,7 +1087,9 @@ export class Texture extends BaseTexture {
             onError: undefined,
             buffer: this._texture?._buffer ?? this._buffer,
             deleteBuffer: this._deleteBuffer,
-            format: this._texture ? this.textureFormat : (this._format ?? undefined),
+            // The format this texture requested, not the one its image was given: loading the same url resolves the same format again, and a
+            // resolved format (RGB for a JPEG on WebGL, -1 while loading) would be serialized as requested and may not exist on another engine.
+            format: this._format ?? undefined,
             mimeType: this.mimeType,
             loaderOptions: this._loaderOptions,
             creationFlags: this._creationFlags,
