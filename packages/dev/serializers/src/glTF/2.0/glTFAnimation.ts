@@ -226,6 +226,89 @@ export class _GLTFAnimation {
     }
 
     /**
+     * Merges the animations of single components of a property, like "position.x" and "position.y", into one animation of the property,
+     * as a glTF animation can have only one channel for each property of a node.
+     * @param targetedAnimations The animations that go into one glTF animation, with their targets
+     * @returns The animations to export, with their targets
+     */
+    private static _MergeComponentAnimations(targetedAnimations: { target: any; animation: Animation }[]): { target: any; animation: Animation }[] {
+        const componentAnimations = new Map<any, { [property: string]: Animation[] }>();
+        const result: { targetedAnimation: { target: any; animation: Animation }; node?: Node; animations?: Animation[] }[] = [];
+        for (const targetedAnimation of targetedAnimations) {
+            const { target, animation } = targetedAnimation;
+            const [property, component] = animation.targetProperty.split(".");
+            if (!component || !["position", "rotation", "scaling"].includes(property) || animation.getKeys().length === 0) {
+                result.push({ targetedAnimation });
+                continue;
+            }
+            const node = target.length === 1 ? target[0] : target;
+            let animationsByProperty = componentAnimations.get(node);
+            if (!animationsByProperty) {
+                animationsByProperty = {};
+                componentAnimations.set(node, animationsByProperty);
+            }
+            const animations = (animationsByProperty[property] ??= []);
+            if (animations.length === 0) {
+                result.push({ targetedAnimation, node, animations });
+            }
+            animations.push(animation);
+        }
+        return result.map(({ targetedAnimation, node, animations }) =>
+            node && animations && animations.length > 1 ? { target: node, animation: _GLTFAnimation._CreateMergedAnimation(node, animations) } : targetedAnimation
+        );
+    }
+
+    private static _CreateMergedAnimation(node: Node, animations: Animation[]): Animation {
+        const { name, framePerSecond, loopMode, targetProperty } = animations[0];
+        const property = targetProperty.split(".")[0];
+        const frames = new Set<number>();
+        let isLinear = true;
+        let isStep = true;
+        const tracks = animations.map((animation) => {
+            const keys = animation.getKeys();
+            // The frames of the keys by the frame in the merged animation, as the animations can have different frame rates.
+            const keyFrames = new Map<number, number>();
+            keys.forEach((key, index) => {
+                const frame = (key.frame * framePerSecond) / animation.framePerSecond;
+                frames.add(frame);
+                keyFrames.set(frame, key.frame);
+                if (index + 1 < keys.length) {
+                    const isStepKey = key.interpolation === AnimationKeyInterpolation.STEP;
+                    const hasTangents = key.outTangent !== undefined && keys[index + 1].inTangent !== undefined;
+                    isStep &&= isStepKey;
+                    isLinear &&= !isStepKey && !hasTangents && !(key.easingFunction ?? animation.getEasingFunction());
+                }
+            });
+            isLinear &&= animation.floatInterpolateFunction === Animation.prototype.floatInterpolateFunction;
+            const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode, useIndependentKeyLookup: true };
+            return {
+                component: animation.targetProperty.split(".")[1] as "x" | "y" | "z",
+                getValue: (frame: number): number => animation._interpolate(keyFrames.get(frame) ?? (frame * animation.framePerSecond) / framePerSecond, state),
+            };
+        });
+
+        const baseValue = _GLTFAnimation._GetBasePositionRotationOrScale(node, _GLTFAnimation._DeduceAnimationInfo(animations[0])!.animationChannelTargetPath, false);
+        const mergedAnimation = new Animation(name, property, framePerSecond, Animation.ANIMATIONTYPE_VECTOR3, loopMode);
+        mergedAnimation._interpolate = (frame) => {
+            const value = Vector3.FromArray(baseValue);
+            for (const { component, getValue } of tracks) {
+                value[component] = getValue(frame);
+            }
+            return value;
+        };
+        // The easing function only makes the exporter sample the curve between the keys, _interpolate does not use it.
+        const easingFunction = isLinear || isStep ? undefined : { ease: (gradient: number) => gradient };
+        const interpolation = isStep && !isLinear ? AnimationKeyInterpolation.STEP : undefined;
+        mergedAnimation.setKeys(
+            Array.from(frames)
+                .sort((a, b) => a - b)
+                .map((frame) => ({ frame, value: mergedAnimation._interpolate(frame, undefined!), interpolation, easingFunction })),
+            true
+        );
+        return mergedAnimation;
+    }
+
+    /**
      * @ignore
      * Create node animations from the transform node animations
      * @param babylonNode
@@ -256,10 +339,13 @@ export class _GLTFAnimation {
         let glTFAnimation: IAnimation;
         if (_GLTFAnimation._IsTransformable(babylonNode)) {
             if (babylonNode.animations) {
-                for (const animation of babylonNode.animations) {
-                    if (shouldExportAnimation && !shouldExportAnimation(animation)) {
-                        continue;
-                    }
+                const animations = babylonNode.animations.filter((animation) => !shouldExportAnimation || shouldExportAnimation(animation));
+                // The running animations share one glTF animation, each of the others gets its own.
+                const runningAnimations = _GLTFAnimation
+                    ._MergeComponentAnimations(animations.filter((animation) => animation.hasRunningRuntimeAnimations).map((animation) => ({ target: babylonNode, animation })))
+                    .map(({ animation }) => animation);
+                const idleAnimations = animations.filter((animation) => !animation.hasRunningRuntimeAnimations);
+                for (const animation of [...runningAnimations, ...idleAnimations]) {
                     const animationInfo = _GLTFAnimation._DeduceAnimationInfo(animation);
                     if (animationInfo) {
                         glTFAnimation = {
@@ -269,7 +355,7 @@ export class _GLTFAnimation {
                         };
                         _GLTFAnimation._AddAnimation(
                             `${animation.name}`,
-                            animation.hasRunningRuntimeAnimations ? runtimeGLTFAnimation : glTFAnimation,
+                            runningAnimations.includes(animation) ? runtimeGLTFAnimation : glTFAnimation,
                             babylonNode,
                             animation,
                             animationInfo.dataAccessorType,
@@ -417,13 +503,12 @@ export class _GLTFAnimation {
                     channels: [],
                     samplers: [],
                 };
-                for (let i = 0; i < animationGroup.targetedAnimations.length; ++i) {
-                    const targetAnimation = animationGroup.targetedAnimations[i];
+                const targetedAnimations = _GLTFAnimation._MergeComponentAnimations(
+                    animationGroup.targetedAnimations.filter(({ animation }) => !shouldExportAnimation || shouldExportAnimation(animation))
+                );
+                for (const targetAnimation of targetedAnimations) {
                     const target = targetAnimation.target;
                     const animation = targetAnimation.animation;
-                    if (shouldExportAnimation && !shouldExportAnimation(animation)) {
-                        continue;
-                    }
 
                     const convertToRightHanded = leftHandedNodes.has(target);
 
