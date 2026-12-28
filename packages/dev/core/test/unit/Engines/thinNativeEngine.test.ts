@@ -1,6 +1,7 @@
 import { ThinNativeEngine } from "core/Engines/thinNativeEngine";
 import { NativeEngine, RegisterNativeEngine } from "core/Engines/nativeEngine.pure";
 import { NativeRenderTargetWrapper } from "core/Engines/Native/nativeRenderTargetWrapper";
+import { DepthCullingState } from "core/States/depthCullingState";
 import { NullEngine } from "core/Engines/nullEngine";
 import { RegisterNativeEngineCubeTexture } from "core/Engines/Native/Extensions/nativeEngine.cubeTexture.pure";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
@@ -329,6 +330,56 @@ describe("ThinNativeEngine", () => {
 
             expect(encodeCommandArgAsUInt32.mock.calls).toEqual([[2], [0]]);
             expect(setDepthWrite.mock.calls).toEqual([[false], [true]]);
+        });
+
+        it.each([
+            ["no mode was set", -1],
+            ["ALPHA_DISABLE", Constants.ALPHA_DISABLE],
+        ])("turns the depth write on again when it restores %s while blending is already off", (_name, mode) => {
+            const engine = Object.create(ThinNativeEngine.prototype) as {
+                _alphaMode: number[];
+                _depthWrite: boolean;
+                _depthCullingState: DepthCullingState;
+                _commandBufferEncoder: object;
+                setAlphaMode: (mode: number, noDepthWriteChange?: boolean) => void;
+                setDepthWrite: (enable: boolean) => void;
+            };
+            const commands: number[][] = [];
+            vi.stubGlobal("_native", { Engine: { COMMAND_SETDEPTHWRITE: 103 } });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaMode = [Constants.ALPHA_DISABLE];
+            engine._depthCullingState = new DepthCullingState();
+            engine._commandBufferEncoder = {
+                startEncodingCommand: (command: number) => commands.push([command]),
+                encodeCommandArgAsUInt32: (value: number) => commands[commands.length - 1].push(value),
+                finishEncodingCommand: () => {},
+            };
+            engine.setDepthWrite(false);
+
+            engine.setAlphaMode(mode, true);
+            expect(commands).toEqual([[103, 0]]);
+
+            engine.setAlphaMode(mode);
+            expect(commands).toEqual([
+                [103, 0],
+                [103, 1],
+            ]);
+            expect(engine._depthWrite).toBe(true);
+            expect(engine._depthCullingState.depthMask).toBe(true);
+
+            // Nothing is encoded when the depth write is already right
+            engine.setAlphaMode(mode);
+            expect(commands.length).toBe(2);
+
+            // The depth mask can be changed without the depth write, and the depth write can be left behind when the depth mask is reset
+            engine._depthCullingState.depthMask = false;
+            engine.setAlphaMode(mode);
+            expect(engine._depthCullingState.depthMask).toBe(true);
+            engine._depthWrite = false;
+            engine.setAlphaMode(mode);
+            expect(engine._depthWrite).toBe(true);
         });
     });
 

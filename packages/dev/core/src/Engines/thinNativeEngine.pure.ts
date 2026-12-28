@@ -1982,6 +1982,13 @@ export class ThinNativeEngine extends ThinEngine {
         }
 
         if (this._alphaMode[targetIndex] === mode) {
+            if (!noDepthWriteChange) {
+                // Make sure we still have the correct depth write according to the alpha mode, as the other engines do
+                const depthWrite = mode === Constants.ALPHA_DISABLE;
+                if (this._depthWrite !== depthWrite || this._depthCullingState.depthMask !== depthWrite) {
+                    this.setDepthWrite(depthWrite);
+                }
+            }
             return;
         }
 
