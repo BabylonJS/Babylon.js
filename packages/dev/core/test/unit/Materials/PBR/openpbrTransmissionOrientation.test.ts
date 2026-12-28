@@ -117,11 +117,15 @@ describe("OpenPBR environment refraction orientation", () => {
             const dispersionDefines = prepareDefines((material) => (material.transmissionDispersionScale = 1));
             expect(dispersionDefines.DISPERSION).toBe(true);
 
-            // The refraction, with and without dispersion, maps its direction with the helper and doesn't rotate or flip it itself.
+            // The refraction, with and without dispersion, takes the refracted direction and maps it with the helper, and doesn't
+            // rotate or flip it itself.
             const lighting = preprocess(environmentLighting, platformName, defines);
-            expect(lighting).toContain(`createReflectionCoordsFromDirection(${positionW},refractedViewVector)`);
+            expect(lighting).toMatch(/iblRefractionDirection(?::vec3f)?=refractedViewVector;/);
+            expect(lighting).toContain(`createReflectionCoordsFromDirection(${positionW},iblRefractionDirection)`);
             expect(lighting).not.toMatch(/iblRefractionCoords\.z\*=|reflectionMatrix\*vec4f?\(iblRefractionCoords/);
-            expect(preprocess(environmentLighting, platformName, dispersionDefines)).toContain(`createReflectionCoordsFromDirection(${positionW},refractedViewVectors[i])`);
+            const dispersionLighting = preprocess(environmentLighting, platformName, dispersionDefines);
+            expect(dispersionLighting).toMatch(/iblRefractionDirection(?::vec3f)?=refractedViewVectors\[i\];/);
+            expect(dispersionLighting).toContain(`createReflectionCoordsFromDirection(${positionW},iblRefractionDirection)`);
 
             // The helper rotates and flips Y with the reflection's cubic mapping, then flips Z as createReflectionCoords does.
             const functions = preprocess(iblFunctions, platformName, defines);

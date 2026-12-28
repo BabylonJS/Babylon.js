@@ -289,14 +289,32 @@ describe("OpenPBRMaterial", () => {
         });
 
         it.each([
-            ["GLSL", openpbrIblFunctionsGLSL.shader, "vec2 reflectionCoords=createReflectionCoords(positionW,mappingNormal)", "normalize(vEyePosition.xyz-positionW)"],
-            ["WGSL", openpbrIblFunctionsWGSL.shader, "let reflectionCoords: vec2f=createReflectionCoords(positionW,mappingNormal)", "normalize(scene.vEyePosition.xyz-positionW)"],
-        ])("converts anisotropic non-cube rays to 2D coordinates in %s", (_language, shader, expectedCoordinates, expectedEyePosition) => {
+            [
+                "GLSL",
+                openpbrIblFunctionsGLSL.shader,
+                "vec2 reflectionCoords=createReflectionCoordsFromDirection(positionW,sampleDirection)",
+                "vec2 createReflectionCoordsFromDirection(in vec3 vPositionW,in vec3 directionW)",
+                "normalize(vEyePosition.xyz-vPositionW)",
+            ],
+            [
+                "WGSL",
+                openpbrIblFunctionsWGSL.shader,
+                "let reflectionCoords: vec2f=createReflectionCoordsFromDirection(positionW,sampleDirection)",
+                "fn createReflectionCoordsFromDirection(vPositionW: vec3f,directionW: vec3f)->vec2f",
+                "normalize(scene.vEyePosition.xyz-vPositionW)",
+            ],
+        ])("converts anisotropic non-cube rays to 2D coordinates in %s", (_language, shader, expectedCoordinates, expectedHelper, expectedEyePosition) => {
+            // The anisotropic samples map their direction with the shared 2D helper.
             expect(shader).toContain(expectedCoordinates);
-            expect(shader).toContain(expectedEyePosition);
-            expect(shader).toMatch(/mappingNormalCandidate(?:: vec3f)?=originalViewDirectionW\+sampleDirection/);
-            expect(shader).toContain("dot(mappingNormalCandidate,mappingNormalCandidate)>Epsilon");
-            expect(shader).toContain("mappingNormal=normalize(cross(originalViewDirectionW,perpendicularAxis))");
+            // The helper reflects the view about the normal halfway between the view and the direction, falls back to a normal
+            // perpendicular to the view when the direction is opposite it, and maps that normal as the 2D reflection does.
+            expect(shader).toContain(expectedHelper);
+            const helper = shader.slice(shader.indexOf(expectedHelper));
+            expect(helper).toContain(expectedEyePosition);
+            expect(helper).toMatch(/mappingNormalCandidate(?:: vec3f)?=originalViewDirectionW\+directionW/);
+            expect(helper).toContain("dot(mappingNormalCandidate,mappingNormalCandidate)>Epsilon");
+            expect(helper).toContain("mappingNormal=normalize(cross(originalViewDirectionW,perpendicularAxis))");
+            expect(helper).toContain("return createReflectionCoords(vPositionW,mappingNormal)");
         });
 
         it("uses the same precomputed conductor Fresnel input in GLSL and WGSL", () => {
