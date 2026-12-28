@@ -43,7 +43,7 @@ const rayleighZenithLength: f32 = 8.4E3;
 const mieZenithLength: f32 = 1.25E3;
 
 const EE: f32 = 1000.0;
-const sunAngularDiameterCos: f32 = 0.999956676946448443553574619906976478926848692873900859324;
+const sunAngularRadiusCos: f32 = 0.99998916921;
 
 const cutoffAngle: f32 = pi / 1.95;
 const steepness: f32 = 1.5;
@@ -179,11 +179,11 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 		var cloudTau: f32 = uniforms.cloudiness * CLOUD_TAU_MAX;
 		var cloudT: f32 = exp(-cloudTau);
 		var cloudG: f32 = CLOUD_G * cloudT;
-		var omegaSun: f32 = 2.0 * pi * (1.0 - sunAngularDiameterCos);
-		var sharpDisk: f32 = smoothstep(sunAngularDiameterCos, sunAngularDiameterCos + 0.00002, cosTheta);
+		var omegaSun: f32 = 2.0 * pi * (1.0 - sunAngularRadiusCos);
+		var sharpDisk: f32 = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + 0.000005, cosTheta);
 		sundiskTerm = cloudT * sharpDisk + (1.0 - cloudT) * omegaSun * cloudPhase(cosTheta, cloudG);
 	} else {
-		sundiskTerm = smoothstep(sunAngularDiameterCos, sunAngularDiameterCos + 0.00002, cosTheta);
+		sundiskTerm = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + 0.000005, cosTheta);
 	}
 	L0 = L0 + (sunE * 19000.0 * Fex) * sundiskTerm;
 

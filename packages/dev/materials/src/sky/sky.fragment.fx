@@ -49,7 +49,7 @@ const float rayleighZenithLength = 8.4E3;
 const float mieZenithLength = 1.25E3;
 
 const float EE = 1000.0;
-const float sunAngularDiameterCos = 0.999956676946448443553574619906976478926848692873900859324;
+const float sunAngularRadiusCos = 0.99998916921;
 
 const float cutoffAngle = pi/1.95;
 const float steepness = 1.5;
@@ -186,11 +186,11 @@ void main(void) {
 		float cloudTau = cloudiness * CLOUD_TAU_MAX;
 		float cloudT = exp(-cloudTau);
 		float cloudG = CLOUD_G * cloudT;
-		float omegaSun = 2.0 * pi * (1.0 - sunAngularDiameterCos);
-		float sharpDisk = smoothstep(sunAngularDiameterCos, sunAngularDiameterCos + 0.00002, cosTheta);
+		float omegaSun = 2.0 * pi * (1.0 - sunAngularRadiusCos);
+		float sharpDisk = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + 0.000005, cosTheta);
 		sundiskTerm = cloudT * sharpDisk + (1.0 - cloudT) * omegaSun * cloudPhase(cosTheta, cloudG);
 	} else {
-		sundiskTerm = smoothstep(sunAngularDiameterCos, sunAngularDiameterCos + 0.00002, cosTheta);
+		sundiskTerm = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + 0.000005, cosTheta);
 	}
 	L0 += (sunE * 19000.0 * Fex) * sundiskTerm;
 	
