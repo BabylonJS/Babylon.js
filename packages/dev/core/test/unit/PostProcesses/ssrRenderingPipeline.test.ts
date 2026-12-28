@@ -102,4 +102,52 @@ describe("SSRRenderingPipeline", () => {
 
         pipeline.dispose();
     });
+
+    it("releases the old blur passes when the last camera is removed and a new one is attached", () => {
+        const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+        const pipeline = new SSRRenderingPipeline("ssr", scene, [camera]);
+        pipeline.blurDispersionStrength = 0.1;
+        const count = engine.postProcesses.length;
+
+        pipeline.removeCamera(camera);
+        expect(camera._getFirstPostProcess()).toBeNull();
+        expect(engine.postProcesses.length).toBe(count);
+
+        const next = new FreeCamera("next", Vector3.Zero(), scene);
+        pipeline.addCamera(next);
+        expect(next._getFirstPostProcess()).not.toBeNull();
+        expect(engine.postProcesses.length).toBe(count);
+        pipeline.dispose();
+        expect(next._getFirstPostProcess()).toBeNull();
+    });
+
+    it("releases all passes when disposed without attaching a camera", () => {
+        const before = engine.postProcesses.length;
+        const pipeline = new SSRRenderingPipeline("ssr", scene, []);
+        pipeline.blurDispersionStrength = 0.1;
+        expect(engine.postProcesses.length).toBe(before + 4);
+
+        pipeline.dispose();
+
+        expect(engine.postProcesses.length).toBe(before);
+    });
+
+    it("releases each shared pass once when disposing a pipeline with two cameras", () => {
+        const cameras = [new FreeCamera("a", Vector3.Zero(), scene), new FreeCamera("b", Vector3.Zero(), scene)];
+        const pipeline = new SSRRenderingPipeline("ssr", scene, cameras);
+        pipeline.blurDispersionStrength = 0.1;
+        const passes = cameras[0]._postProcesses.filter((pass) => pass !== null);
+        expect(passes).toHaveLength(4);
+        const disposed = passes.map((pass) => {
+            const observer = vi.fn();
+            pass.onDisposeObservable.add(observer);
+            return observer;
+        });
+
+        pipeline.dispose();
+
+        disposed.forEach((observer) => expect(observer).toHaveBeenCalledTimes(1));
+        expect(cameras[0]._getFirstPostProcess()).toBeNull();
+        expect(cameras[1]._getFirstPostProcess()).toBeNull();
+    });
 });
