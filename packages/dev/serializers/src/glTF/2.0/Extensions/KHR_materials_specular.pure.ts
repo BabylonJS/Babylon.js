@@ -8,7 +8,6 @@ import { Texture } from "core/Materials/Textures/texture.pure";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial.pure";
 import { WhenTextureReadyAsync } from "core/Misc/textureTools";
 import { Logger } from "core/Misc/logger";
-import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine.pure";
 import { type InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type Nullable } from "core/types";
