@@ -2126,6 +2126,7 @@ export function PrepareUniformsAndSamplersForLight(
     }
     if (iesLightTexture) {
         samplersList.push("iesLightTexture" + lightIndex);
+        uniformsList.push("iesLightMatrix" + lightIndex);
     }
     if (rectAreaLightTexture) {
         samplersList.push("rectAreaLightEmissionTexture" + lightIndex);
@@ -2173,6 +2174,7 @@ export function AddMissingUniformsAndSamplersOfLightKind(
     }
     if (iesLightTexture) {
         addIfMissing(samplersList, "iesLightTexture" + lightIndex);
+        addIfMissing(uniformsList, "iesLightMatrix" + lightIndex);
     }
     if (rectAreaLightTexture) {
         addIfMissing(samplersList, "rectAreaLightEmissionTexture" + lightIndex);

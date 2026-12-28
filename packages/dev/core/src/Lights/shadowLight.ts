@@ -257,6 +257,41 @@ export abstract class ShadowLight extends Light implements IShadowLight {
     }
 
     /**
+     * @internal
+     * Computes the matrix that takes a world space direction to the photometric frame of the light's IES profile. Its z axis
+     * is localNadir, the vertical angle 0. Its x axis, the horizontal angle 0, is the local X axis made perpendicular to z (the
+     * local Z axis when z is along X), and its y axis is the horizontal angle 90, counterclockwise seen from the side opposite
+     * to z. The parent's world matrix orients the frame as it orients the light's direction.
+     * @param localNadir the vertical angle 0, in the space of the light
+     * @param result the matrix to store the result in
+     * @returns result
+     */
+    public _computeIESProfileMatrixToRef(localNadir: Vector3, result: Matrix): Matrix {
+        const parentWorld = this.parent && this.parent.getWorldMatrix ? this.parent.getWorldMatrix() : Matrix.IdentityReadOnly;
+        const nadir = TmpVectors.Vector3[0];
+        const horizontal0 = TmpVectors.Vector3[1];
+        const horizontal90 = TmpVectors.Vector3[2];
+        Vector3.TransformNormalToRef(localNadir, parentWorld, nadir).normalize();
+        Vector3.TransformNormalToRef(Axis.X, parentWorld, horizontal0).normalize();
+        horizontal0.subtractInPlace(nadir.scaleToRef(Vector3.Dot(horizontal0, nadir), horizontal90));
+        if (horizontal0.lengthSquared() < 1e-6) {
+            Vector3.TransformNormalToRef(Axis.Z, parentWorld, horizontal0).normalize();
+            horizontal0.subtractInPlace(nadir.scaleToRef(Vector3.Dot(horizontal0, nadir), horizontal90));
+        }
+        horizontal0.normalize();
+        // Counterclockwise seen from above (from the side opposite to the nadir)
+        if (this.getScene().useRightHandedSystem) {
+            Vector3.CrossToRef(horizontal0, nadir, horizontal90);
+        } else {
+            Vector3.CrossToRef(nadir, horizontal0, horizontal90);
+        }
+
+        // The columns are the axes, so that the matrix projects a direction on each of them.
+        Matrix.FromValuesToRef(horizontal0.x, horizontal90.x, nadir.x, 0, horizontal0.y, horizontal90.y, nadir.y, 0, horizontal0.z, horizontal90.z, nadir.z, 0, 0, 0, 0, 1, result);
+        return result;
+    }
+
+    /**
      * If computeTransformedInformation has been called, returns the ShadowLight absolute position in the world. Otherwise, returns the local position.
      * @returns the position vector in world space
      */

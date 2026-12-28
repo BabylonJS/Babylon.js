@@ -48,9 +48,15 @@ export class SpotLight extends ShadowLight {
     public _lightAngleOffset: number;
 
     private _iesProfileTexture: Nullable<BaseTexture> = null;
+    private readonly _iesProfileMatrix = Matrix.Identity();
 
     /**
-     * Gets or sets the IES profile texture used to create the spotlight
+     * Gets or sets the IES profile texture used to create the spotlight.
+     * Its columns are the vertical angles from 0 at the light's direction to 180 degrees, evenly spaced with the first and last
+     * at the poles, and its rows the horizontal angles from 0 to 360 degrees, each at the center of its row; a texture one texel
+     * high has the same profile at every horizontal angle. The horizontal angle
+     * 0 is along the local X axis of the light (the local Z axis when the direction is along X), so the parent's rotation turns
+     * the profile around the direction, and the angle 90 is counterclockwise from it, seen from behind the light.
      * @see https://playground.babylonjs.com/#UIAXAU#1
      */
     public get iesProfileTexture(): Nullable<BaseTexture> {
@@ -63,6 +69,8 @@ export class SpotLight extends ShadowLight {
         }
 
         this._iesProfileTexture = value;
+        // The defines follow the texture: set, cleared, or replaced by one that is already loaded
+        this._markMeshesAsLightDirty();
 
         if (this._iesProfileTexture && SpotLight._IsTexture(this._iesProfileTexture)) {
             this._iesProfileTexture.onLoadObservable.addOnce(() => {
@@ -415,6 +423,7 @@ export class SpotLight extends ShadowLight {
         }
 
         if (this._iesProfileTexture && this._iesProfileTexture.isReady()) {
+            effect.setMatrix("iesLightMatrix" + lightIndex, this._computeIESProfileMatrixToRef(this.direction, this._iesProfileMatrix));
             effect.setTexture("iesLightTexture" + lightIndex, this._iesProfileTexture);
         }
         return this;

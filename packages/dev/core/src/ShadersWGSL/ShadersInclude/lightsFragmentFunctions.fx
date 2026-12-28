@@ -61,9 +61,20 @@ fn getAttenuation(cosAngle: f32, exponent: f32) -> f32 {
 	return max(0., pow(cosAngle, exponent));
 }
 
-fn getIESAttenuation(cosAngle: f32, iesLightTexture: texture_2d<f32>, iesLightTextureSampler: sampler) -> f32 {
-	var angle = acos(cosAngle) / PI;
-	return textureSampleLevel(iesLightTexture, iesLightTextureSampler, vec2f(angle, 0), 0.).r;
+fn getIESAttenuation(directionToLightCenterW: vec3f, iesLightMatrix: mat4x4f, iesLightTexture: texture_2d<f32>, iesLightTextureSampler: sampler) -> f32 {
+	// iesLightMatrix takes the direction from the light to the surface to the photometric frame of the light: z at the vertical
+	// angle 0 and x at the horizontal angle 0. The profile's u follows the vertical angle and its v the horizontal angle.
+	var photometricDirection: vec3f = (iesLightMatrix * vec4f(-directionToLightCenterW, 0.)).xyz;
+	var verticalAngle: f32 = acos(clamp(photometricDirection.z, -1., 1.)) / PI;
+	// atan2 is undefined along the vertical axis, where every horizontal angle gives the same direction.
+	var horizontalAngle: f32 = 0.;
+	if (dot(photometricDirection.xy, photometricDirection.xy) > 0.) {
+		horizontalAngle = fract(atan2(photometricDirection.y, photometricDirection.x) / (2. * PI));
+	}
+	// The first and last columns hold the poles at their centers: read between them, so that the wrap doesn't blend the poles.
+	var profileWidth: f32 = f32(textureDimensions(iesLightTexture, 0).x);
+	verticalAngle = (verticalAngle * (profileWidth - 1.) + 0.5) / profileWidth;
+	return textureSampleLevel(iesLightTexture, iesLightTextureSampler, vec2f(verticalAngle, horizontalAngle), 0.).r;
 }
 
 fn computeBasicSpotLighting(viewDirectionW: vec3f, lightVectorW: vec3f, vNormal: vec3f, attenuation: f32, diffuseColor: vec3f, specularColor: vec3f, glossiness: f32) -> lightingInfo {
@@ -86,7 +97,7 @@ fn computeBasicSpotLighting(viewDirectionW: vec3f, lightVectorW: vec3f, vNormal:
 	return result;
 }
 
-fn computeIESSpotLighting(viewDirectionW: vec3f, vNormal: vec3f, lightData: vec4f, lightDirection: vec4f, diffuseColor: vec3f, specularColor: vec3f, range: f32, glossiness: f32, iesLightTexture: texture_2d<f32>, iesLightTextureSampler: sampler) -> lightingInfo {
+fn computeIESSpotLighting(viewDirectionW: vec3f, vNormal: vec3f, lightData: vec4f, lightDirection: vec4f, diffuseColor: vec3f, specularColor: vec3f, range: f32, glossiness: f32, iesLightTexture: texture_2d<f32>, iesLightTextureSampler: sampler, iesLightMatrix: mat4x4f) -> lightingInfo {
 	var direction: vec3f = lightData.xyz - fragmentInputs.vPositionW;
 #if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)
 	// Opt-in (StandardMaterial.skipOutOfRangeLighting): see computeLighting.
@@ -108,7 +119,7 @@ fn computeIESSpotLighting(viewDirectionW: vec3f, vNormal: vec3f, lightData: vec4
 
 	if (cosAngle >= lightDirection.w)
 	{
-		attenuation *= getIESAttenuation(dotProduct, iesLightTexture, iesLightTextureSampler);
+		attenuation *= getIESAttenuation(lightVectorW, iesLightMatrix, iesLightTexture, iesLightTextureSampler);
 		return computeBasicSpotLighting(viewDirectionW, lightVectorW, vNormal, attenuation, diffuseColor, specularColor, glossiness);
 	}
 

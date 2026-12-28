@@ -46,11 +46,24 @@ float computeDirectionalLightFalloff_Standard(vec3 lightDirection, vec3 directio
     return falloff;
 }
 
-float computeDirectionalLightFalloff_IES(vec3 lightDirection, vec3 directionToLightCenterW, sampler2D iesLightSampler)
+// The IES profile of the light, in the direction of the surface: see getIESAttenuation in lightsFragmentFunctions.
+float computeDirectionalLightFalloff_IES(vec3 directionToLightCenterW, mat4 iesLightMatrix, sampler2D iesLightSampler)
 {
-    float cosAngle = dot(-lightDirection, directionToLightCenterW);
-	float angle = acos(cosAngle) / PI;
-	return texture2D(iesLightSampler, vec2(angle, 0.)).r;
+    // iesLightMatrix takes the direction from the light to the surface to the photometric frame of the light: z at the vertical
+    // angle 0 and x at the horizontal angle 0. The profile's u follows the vertical angle and its v the horizontal angle.
+    vec3 photometricDirection = (iesLightMatrix * vec4(-directionToLightCenterW, 0.)).xyz;
+    float verticalAngle = acos(clamp(photometricDirection.z, -1., 1.)) / PI;
+    // atan is undefined along the vertical axis, where every horizontal angle gives the same direction.
+    float horizontalAngle = dot(photometricDirection.xy, photometricDirection.xy) > 0. ? fract(atan(photometricDirection.y, photometricDirection.x) / (2. * PI)) : 0.;
+#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
+    // The first and last columns hold the poles at their centers: read between them, so that the wrap doesn't blend the poles.
+    float profileWidth = float(textureSize(iesLightSampler, 0).x);
+    verticalAngle = (verticalAngle * (profileWidth - 1.) + 0.5) / profileWidth;
+    // The horizontal angle wraps around from 1 to 0, so the derivatives must not pick a smaller mip there.
+    return texture2DLodEXT(iesLightSampler, vec2(verticalAngle, horizontalAngle), 0.).r;
+#else
+    return texture2D(iesLightSampler, vec2(verticalAngle, horizontalAngle)).r;
+#endif
 }
 
 float computeDirectionalLightFalloff_Physical(vec3 lightDirection, vec3 directionToLightCenterW, float cosHalfAngle)

@@ -1,7 +1,12 @@
 import { type InternalTexture } from "../internalTexture";
 import { type IInternalTextureLoader } from "./internalTextureLoader";
 import { Constants } from "../../../Engines/constants";
-import { LoadIESData } from "core/Lights/IES/iesLoader";
+import { type IIESTextureData, _LoadIESDataAtSize } from "core/Lights/IES/iesLoader";
+import { Logger } from "core/Misc/logger";
+import { ToHalfFloat } from "core/Misc/halfFloat";
+
+/** The number of columns of the profile texture: 182, with the first and last at the poles. */
+const ProfileTextureWidth = 182;
 
 /**
  * Implementation of the IES Texture Loader.
@@ -31,18 +36,45 @@ export class _IESTextureLoader implements IInternalTextureLoader {
     public loadData(
         data: ArrayBufferView,
         texture: InternalTexture,
-        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void) => void
+        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed?: boolean) => void
     ): void {
         const uint8array = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 
-        const textureData = LoadIESData(uint8array);
+        let textureData: IIESTextureData;
+        try {
+            // An even number of columns keeps each row of half floats a multiple of 4 bytes, the row alignment WebGL reads by
+            // default. The shaders read the columns at any width.
+            textureData = _LoadIESDataAtSize(uint8array, ProfileTextureWidth);
+        } catch (error) {
+            Logger.Error("Failed to load IES profile: " + (error as Error).message);
+            callback(0, 0, false, false, () => {}, true);
+            return;
+        }
 
         callback(textureData.width, textureData.height, !!texture.useMipMaps, false, () => {
             const engine = texture.getEngine();
-            texture.type = Constants.TEXTURETYPE_FLOAT;
+            // An engine that needs power-of-2 textures has already resized the texture: build the profile at that size, as the
+            // shaders read it at any size.
+            if (texture.width !== textureData.width || texture.height !== textureData.height) {
+                textureData = _LoadIESDataAtSize(uint8array, texture.width, texture.height);
+            }
+
+            // Half floats can be filtered linearly everywhere, which 32-bit floats can't without the float32-filterable
+            // feature (WebGPU) or OES_texture_float_linear (WebGL), while the sampler of the texture filters linearly. The
+            // profile is normalized, so half floats keep its precision.
+            const halfFloatData = new Uint16Array(textureData.data.length);
+            for (let index = 0; index < halfFloatData.length; index++) {
+                halfFloatData[index] = ToHalfFloat(textureData.data[index]);
+            }
+
+            texture.type = Constants.TEXTURETYPE_HALF_FLOAT;
             texture.format = Constants.TEXTUREFORMAT_R;
             texture._gammaSpace = false;
-            engine._uploadDataToTextureDirectly(texture, textureData.data);
+            // The rows are the horizontal angles from 0 at v = 0, whatever the texture's invertY, which flips rows on upload.
+            texture.invertY = false;
+            // Upload the profile at the texture's size: the default rounds each dimension to a power of 2, which would read the
+            // data with the wrong stride.
+            engine._uploadDataToTextureDirectly(texture, halfFloatData, 0, 0, undefined, true);
         });
     }
 }
