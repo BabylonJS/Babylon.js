@@ -61,13 +61,20 @@ export class DepthPeelingRenderer extends ThinDepthPeelingRenderer {
 
         this._prePassEffectConfiguration = new DepthPeelingEffectConfiguration();
         this._createTextures();
-        this._createEffects("oitFinal", ["uFrontColor", "uBackColor"], async () => {
-            if (this._shaderLanguage === ShaderLanguage.WGSL) {
-                await import("../ShadersWGSL/oitFinal.fragment");
-            } else {
-                await import("../Shaders/oitFinal.fragment");
-            }
-        });
+    }
+
+    protected override _getFinalEffectOptions() {
+        return {
+            fragmentShader: "oitFinal",
+            samplerNames: ["uFrontColor", "uBackColor"],
+            extraInitializationsAsync: async () => {
+                if (this._shaderLanguage === ShaderLanguage.WGSL) {
+                    await import("../ShadersWGSL/oitFinal.fragment");
+                } else {
+                    await import("../Shaders/oitFinal.fragment");
+                }
+            },
+        };
     }
 
     protected override _createTextures() {

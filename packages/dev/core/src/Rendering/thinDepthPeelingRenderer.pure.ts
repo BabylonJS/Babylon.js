@@ -14,7 +14,7 @@ import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { SmartArray } from "../Misc/smartArray";
 import { type Scene } from "../scene.pure";
 import { ThinTexture } from "../Materials/Textures/thinTexture";
-import { EffectRenderer, EffectWrapper } from "../Materials/effectRenderer.pure";
+import { EffectRenderer, EffectWrapper, type EffectWrapperCreationOptions } from "../Materials/effectRenderer.pure";
 import { type PrePassRenderer } from "./prePassRenderer.pure";
 import { type IMaterialContext } from "../Engines/IMaterialContext";
 import { type DrawWrapper } from "../Materials/drawWrapper";
@@ -160,13 +160,7 @@ export class ThinDepthPeelingRenderer {
             this._shaderLanguage = ShaderLanguage.WGSL;
         }
 
-        this._createEffects("oitFinalSimpleBlend", ["uFrontColor"], async () => {
-            if (this._shaderLanguage === ShaderLanguage.WGSL) {
-                await import("../ShadersWGSL/oitFinalSimpleBlend.fragment");
-            } else {
-                await import("../Shaders/oitFinalSimpleBlend.fragment");
-            }
-        });
+        this._createEffects();
     }
 
     private _createRenderPassIds(): void {
@@ -280,6 +274,8 @@ export class ThinDepthPeelingRenderer {
         for (let i = 0; i < this._depthMrts.length; i++) {
             this._depthMrts[i].dispose(true);
             this._colorMrts[i].dispose(true);
+        }
+        if (this._depthMrts.length) {
             this._blendBackMrt.dispose(true);
         }
 
@@ -288,7 +284,26 @@ export class ThinDepthPeelingRenderer {
         this._depthMrts = [];
     }
 
-    protected _createEffects(finalEffectFragmentShaderName: string, finalEffectSamplerNames: string[], importFinalEffectShaderAsync: () => Promise<void>) {
+    /**
+     * Gets the shader and samplers of the effect that composes the peeled layers. The constructor creates the effect, before the
+     * constructor of a subclass runs, so an override cannot use the state of the subclass
+     * @returns the options of the final effect
+     */
+    protected _getFinalEffectOptions(): Pick<EffectWrapperCreationOptions, "fragmentShader" | "samplerNames" | "extraInitializationsAsync"> {
+        return {
+            fragmentShader: "oitFinalSimpleBlend",
+            samplerNames: ["uFrontColor"],
+            extraInitializationsAsync: async () => {
+                if (this._shaderLanguage === ShaderLanguage.WGSL) {
+                    await import("../ShadersWGSL/oitFinalSimpleBlend.fragment");
+                } else {
+                    await import("../Shaders/oitFinalSimpleBlend.fragment");
+                }
+            },
+        };
+    }
+
+    private _createEffects() {
         this._blendBackEffectWrapper = new EffectWrapper({
             fragmentShader: "oitBackBlend",
             useShaderStore: true,
@@ -321,13 +336,11 @@ export class ThinDepthPeelingRenderer {
         });
 
         this._finalEffectWrapper = new EffectWrapper({
-            fragmentShader: finalEffectFragmentShaderName,
+            ...this._getFinalEffectOptions(),
             useShaderStore: true,
             engine: this._engine,
-            samplerNames: finalEffectSamplerNames,
             uniformNames: [],
             shaderLanguage: this._shaderLanguage,
-            extraInitializationsAsync: importFinalEffectShaderAsync,
         });
 
         this._effectRenderer = new EffectRenderer(this._engine);
@@ -598,6 +611,7 @@ export class ThinDepthPeelingRenderer {
     public dispose() {
         this._disposeTextures();
         this._blendBackEffectWrapper.dispose();
+        this._blendBackEffectWrapperPingPong.dispose();
         this._finalEffectWrapper.dispose();
         this._effectRenderer.dispose();
         this._releaseRenderPassIds();
