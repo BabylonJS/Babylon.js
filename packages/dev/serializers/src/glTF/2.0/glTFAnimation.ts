@@ -163,7 +163,7 @@ export class _GLTFAnimation {
                     convertToRightHanded
                 );
             } else if (interpolationType === AnimationSamplerInterpolation.CUBICSPLINE) {
-                _GLTFAnimation._CreateCubicSplineAnimation(babylonTransformNode, animation, animationChannelTargetPath, inputs, outputs, useQuaternion);
+                _GLTFAnimation._CreateCubicSplineAnimation(babylonTransformNode, animation, animationChannelTargetPath, inputs, outputs, useQuaternion, morphAnimationChannels);
             } else {
                 _GLTFAnimation._CreateLinearOrStepAnimation(babylonTransformNode, animation, animationChannelTargetPath, inputs, outputs, useQuaternion);
             }
@@ -629,7 +629,13 @@ export class _GLTFAnimation {
                         }
 
                         if (convertToRightHanded) {
-                            ConvertToRightHandedRotation(rotationQuaternion);
+                            if (animationData.samplerInterpolation === AnimationSamplerInterpolation.CUBICSPLINE) {
+                                // ConvertToRightHandedRotation may negate a quaternion, but a spline needs its values and tangents to keep their signs.
+                                rotationQuaternion.y *= -1;
+                                rotationQuaternion.z *= -1;
+                            } else {
+                                ConvertToRightHandedRotation(rotationQuaternion);
+                            }
                             if (isCamera) {
                                 Rotate180Y(rotationQuaternion);
                             }
@@ -1022,6 +1028,7 @@ export class _GLTFAnimation {
      * @param inputs Array to store the key frame times
      * @param outputs Array to store the key frame data
      * @param useQuaternion Specifies if quaternions are used in the animation
+     * @param morphAnimationChannels The number of consecutive keys that hold the weights of one keyframe
      */
     private static _CreateCubicSplineAnimation(
         babylonTransformNode: Node,
@@ -1029,15 +1036,24 @@ export class _GLTFAnimation {
         animationChannelTargetPath: AnimationChannelTargetPath,
         inputs: number[],
         outputs: number[][],
-        useQuaternion: boolean
+        useQuaternion: boolean,
+        morphAnimationChannels: number
     ) {
-        animation.getKeys().forEach(function (keyFrame) {
-            inputs.push(keyFrame.frame / animation.framePerSecond); // keyframes in seconds.
-            _GLTFAnimation._AddSplineTangent(_TangentType.INTANGENT, outputs, animationChannelTargetPath, AnimationSamplerInterpolation.CUBICSPLINE, keyFrame, useQuaternion);
-            _GLTFAnimation._AddKeyframeValue(keyFrame, animation, outputs, animationChannelTargetPath, babylonTransformNode, useQuaternion);
-
-            _GLTFAnimation._AddSplineTangent(_TangentType.OUTTANGENT, outputs, animationChannelTargetPath, AnimationSamplerInterpolation.CUBICSPLINE, keyFrame, useQuaternion);
-        });
+        const keyFrames = animation.getKeys();
+        for (let i = 0; i < keyFrames.length; i += morphAnimationChannels) {
+            // glTF stores the in-tangents of all the weights of a keyframe, then their values, then their out-tangents.
+            const keyframe = keyFrames.slice(i, i + morphAnimationChannels);
+            for (const key of keyframe) {
+                inputs.push(key.frame / animation.framePerSecond); // keyframes in seconds.
+                _GLTFAnimation._AddSplineTangent(_TangentType.INTANGENT, animation, outputs, animationChannelTargetPath, key);
+            }
+            for (const key of keyframe) {
+                _GLTFAnimation._AddKeyframeValue(key, animation, outputs, animationChannelTargetPath, babylonTransformNode, useQuaternion);
+            }
+            for (const key of keyframe) {
+                _GLTFAnimation._AddSplineTangent(_TangentType.OUTTANGENT, animation, outputs, animationChannelTargetPath, key);
+            }
+        }
     }
 
     private static _GetBasePositionRotationOrScale(babylonTransformNode: Node, animationChannelTargetPath: AnimationChannelTargetPath, useQuaternion: boolean) {
@@ -1139,7 +1155,7 @@ export class _GLTFAnimation {
 
         for (let i = 0, length = keyFrames.length; i < length; ++i) {
             key = keyFrames[i];
-            if (key.inTangent || key.outTangent) {
+            if (key.inTangent !== undefined || key.outTangent !== undefined) {
                 if (interpolationType) {
                     if (interpolationType !== AnimationSamplerInterpolation.CUBICSPLINE) {
                         interpolationType = AnimationSamplerInterpolation.LINEAR;
@@ -1179,50 +1195,33 @@ export class _GLTFAnimation {
      * Adds an input tangent or output tangent to the output data
      * If an input tangent or output tangent is missing, it uses the zero vector or zero quaternion
      * @param tangentType Specifies which type of tangent to handle (inTangent or outTangent)
+     * @param animation The animation the key frame belongs to
      * @param outputs The animation data by keyframe
      * @param animationChannelTargetPath The target animation channel
-     * @param interpolation The interpolation type
      * @param keyFrame The key frame with the animation data
-     * @param useQuaternion Specifies if quaternions are used
      */
     private static _AddSplineTangent(
         tangentType: _TangentType,
+        animation: Animation,
         outputs: number[][],
         animationChannelTargetPath: AnimationChannelTargetPath,
-        interpolation: AnimationSamplerInterpolation,
-        keyFrame: IAnimationKey,
-        useQuaternion: boolean
+        keyFrame: IAnimationKey
     ) {
+        const tangentValue: Vector3 | Quaternion | number | undefined = tangentType === _TangentType.INTANGENT ? keyFrame.inTangent : keyFrame.outTangent;
         let tangent: number[];
-        const tangentValue: Vector3 | Quaternion | number = tangentType === _TangentType.INTANGENT ? keyFrame.inTangent : keyFrame.outTangent;
-        if (interpolation === AnimationSamplerInterpolation.CUBICSPLINE) {
-            if (animationChannelTargetPath === AnimationChannelTargetPath.ROTATION) {
-                if (tangentValue) {
-                    if (useQuaternion) {
-                        tangent = (tangentValue as Quaternion).asArray();
-                    } else {
-                        const array = tangentValue as Vector3;
-                        tangent = Quaternion.RotationYawPitchRoll(array.y, array.x, array.z).asArray();
-                    }
-                } else {
-                    tangent = [0, 0, 0, 0];
-                }
-            } else if (animationChannelTargetPath === AnimationChannelTargetPath.WEIGHTS) {
-                if (tangentValue) {
-                    tangent = [tangentValue as number];
-                } else {
-                    tangent = [0];
-                }
-            } else {
-                if (tangentValue) {
-                    tangent = (tangentValue as Vector3).asArray();
-                } else {
-                    tangent = [0, 0, 0];
-                }
-            }
-
-            outputs.push(tangent);
+        if (animationChannelTargetPath === AnimationChannelTargetPath.WEIGHTS) {
+            tangent = [(tangentValue as number | undefined) ?? 0];
+        } else if (tangentValue === undefined || typeof tangentValue === "number") {
+            // The animation of a single component keeps the other components constant.
+            const component = animation.targetProperty.split(".")[1];
+            const components = animationChannelTargetPath === AnimationChannelTargetPath.ROTATION ? ["x", "y", "z", "w"] : ["x", "y", "z"];
+            tangent = components.map((name) => (name === component ? (tangentValue ?? 0) : 0));
+        } else {
+            tangent = tangentValue.asArray();
         }
+
+        // Babylon tangents are per frame, glTF tangents are per second.
+        outputs.push(tangent.map((value) => value * animation.framePerSecond));
     }
 
     /**

@@ -6,8 +6,12 @@ import "core/Animations/animatable";
 import { AnimationKeyInterpolation } from "core/Animations/animationKey";
 import { CubicEase, PowerEase, QuadraticEase } from "core/Animations/easing";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Logger } from "core/Misc/logger";
+import { MorphTarget } from "core/Morph/morphTarget";
+import { MorphTargetManager } from "core/Morph/morphTargetManager";
+import { type Scene } from "core/scene";
 import { AnimationChannelTargetPath, type IAccessor, type IAnimationChannelTarget, type IAnimationSampler } from "babylonjs-gltf2interface";
 import { GLTF2Export } from "serializers/glTF/2.0";
 import { _GLTFAnimation } from "serializers/glTF/2.0/glTFAnimation";
@@ -640,6 +644,101 @@ describe("glTF Exporter - animations", () => {
         expect(outputs.slice(12, 16)).toEqual(Quaternion.FromEulerAngles(1.6875, 2.5, 0).asArray().map(Math.fround));
         expect(driver._key).toBe(1);
         expect(dependent._key).toBe(dependentPlaybackKey);
+    });
+
+    it.each([
+        { handedness: "left", useRightHandedSystem: false },
+        { handedness: "right", useRightHandedSystem: true },
+    ])("keeps the curves between spline keys of a $handedness-handed scene", async ({ useRightHandedSystem }) => {
+        const { scene } = testScene;
+        scene.useRightHandedSystem = useRightHandedSystem;
+        const node = CreateBox("animated", {}, scene);
+        const group = new AnimationGroup("group", scene);
+
+        const move = new Animation("move", "position", 30, Animation.ANIMATIONTYPE_VECTOR3);
+        move.setKeys([
+            { frame: 0, value: Vector3.Zero(), inTangent: Vector3.Zero(), outTangent: new Vector3(0.2, 0.3, 0) },
+            { frame: 30, value: new Vector3(1, 0, 0), inTangent: new Vector3(0, 0.3, 0.1), outTangent: Vector3.Zero() },
+        ]);
+        group.addTargetedAnimation(move, node);
+
+        // Two thirds of a turn between keys, at a constant speed. The scalar part changes its sign on the way.
+        const spin = new Animation("spin", "rotationQuaternion", 30, Animation.ANIMATIONTYPE_QUATERNION);
+        const speed = (Math.PI * 4) / 3 / 10;
+        spin.setKeys(
+            [0, 10, 20, 30].map((frame) => {
+                const halfAngle = (frame * speed) / 2;
+                const tangent = new Quaternion(0, Math.cos(halfAngle), 0, -Math.sin(halfAngle)).scale(speed / 2);
+                return { frame, value: new Quaternion(0, Math.sin(halfAngle), 0, Math.cos(halfAngle)), inTangent: tangent, outTangent: tangent };
+            })
+        );
+        group.addTargetedAnimation(spin, node);
+
+        const stretch = new Animation("stretch", "scaling.y", 30, Animation.ANIMATIONTYPE_FLOAT);
+        stretch.setKeys([
+            { frame: 0, value: 1, inTangent: 0, outTangent: 0 },
+            { frame: 30, value: 2, inTangent: 0.2, outTangent: 0 },
+        ]);
+        group.addTargetedAnimation(stretch, node);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+        expect(gltf.animations![0].samplers.map((sampler) => sampler.interpolation)).toEqual(["CUBICSPLINE", "CUBICSPLINE", "CUBICSPLINE"]);
+
+        const getCorner = (animatedScene: Scene, time: number, x: number) => {
+            const animationGroup = animatedScene.animationGroups[0];
+            animationGroup.start();
+            animationGroup.pause();
+            animationGroup.goToFrame(time * animationGroup.targetedAnimations[0].animation.framePerSecond);
+            return Vector3.TransformCoordinates(new Vector3(x, 2, 3), animatedScene.getNodeByName("animated")!.computeWorldMatrix(true));
+        };
+        const imported = CreateTestScene();
+        try {
+            imported.scene.useRightHandedSystem = useRightHandedSystem;
+            gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+            await ImportGltfAsync(imported.scene, gltf);
+            for (const time of [0, 0.1, 0.25, 0.4, 0.5, 0.75, 0.9, 1]) {
+                const expected = getCorner(scene, time, 1);
+                // The exporter mirrors the geometry of a left-handed scene.
+                const actual = getCorner(imported.scene, time, useRightHandedSystem ? 1 : -1);
+                expect(Vector3.Distance(actual, expected), `at ${time} s`).toBeLessThan(1e-4);
+            }
+        } finally {
+            imported.dispose();
+        }
+    });
+
+    it("writes the spline tangents and weights of several morph targets in the glTF order", async () => {
+        const { scene } = testScene;
+        const mesh = CreateBox("morphed", {}, scene);
+        const targets = new MorphTargetManager(scene);
+        mesh.morphTargetManager = targets;
+        const group = new AnimationGroup("weights", scene);
+        const keys = [
+            [
+                { frame: 0, value: 0.25, inTangent: 0, outTangent: 0 },
+                { frame: 30, value: 0.5, inTangent: 0.25, outTangent: 0.5 },
+            ],
+            [
+                { frame: 0, value: 0.75, inTangent: 1, outTangent: 2 },
+                { frame: 30, value: 1, inTangent: 3, outTangent: 4 },
+            ],
+        ];
+        for (const targetKeys of keys) {
+            const target = new MorphTarget("target", 0, scene);
+            target.setPositions(mesh.getVerticesData("position")!);
+            targets.addTarget(target);
+            const animation = new Animation("weight", "influence", 30, Animation.ANIMATIONTYPE_FLOAT);
+            animation.setKeys(targetKeys);
+            group.addTargetedAnimation(animation, target);
+        }
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+
+        const sampler = gltf.animations![0].samplers[0];
+        expect(sampler.interpolation).toBe("CUBICSPLINE");
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 1]);
+        // For each keyframe the in-tangents, the values and the out-tangents of both targets, with tangents per second
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([0, 30, 0.25, 0.75, 0, 60, 7.5, 90, 0.5, 1, 15, 120]);
     });
 
     // https://forum.babylonjs.com/t/the-function-call-is-missing-parameter-shouldexportanimation/55466
