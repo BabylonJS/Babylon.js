@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { VertexBuffer } from "core/Buffers/buffer";
+import { Ray } from "core/Culling/ray";
 import { NullEngine } from "core/Engines/nullEngine";
+import { Vector3 } from "core/Maths/math.vector";
 import { CreateGround } from "core/Meshes/Builders/groundBuilder";
 import { GroundMesh } from "core/Meshes/groundMesh";
 import { Scene } from "core/scene";
@@ -22,47 +24,50 @@ describe("GroundMesh.optimize", () => {
         engine.dispose();
     });
 
-    // A ramp along x and z: the height at any point is x + z / 2
-    function createRamp(): GroundMesh {
+    // Every quad has other heights and another slope than the quads around it
+    function createUnevenGround(): GroundMesh {
         const ground = CreateGround("ground", { width: 8, height: 4, subdivisionsX: 8, subdivisionsY: 4, updatable: true }, scene);
         const positions = ground.getVerticesData(VertexBuffer.PositionKind)!;
         for (let i = 0; i < positions.length; i += 3) {
-            positions[i + 1] = positions[i] + positions[i + 2] / 2;
+            positions[i + 1] = (positions[i] * (positions[i] + positions[i + 2])) / 4;
         }
         ground.updateVerticesData(VertexBuffer.PositionKind, positions, true);
         return ground;
     }
 
-    function getMaximumHeightError(ground: GroundMesh): number {
+    // Compares the heights and the normals with the triangle hit by a vertical ray, on both triangles of every quad
+    function getLargestError(ground: GroundMesh): number {
         const errors: number[] = [];
-        for (let x = -3.75; x < 4; x += 0.5) {
-            for (let z = -1.75; z < 2; z += 0.5) {
-                errors.push(Math.abs(ground.getHeightAtCoordinates(x, z) - (x + z / 2)));
+        for (let x = -3.7; x < 4; x += 0.5) {
+            for (let z = -1.9; z < 2; z += 0.5) {
+                const hit = ground.intersects(new Ray(new Vector3(x, 20, z), Vector3.Down()));
+                errors.push(Math.abs(ground.getHeightAtCoordinates(x, z) - hit.pickedPoint!.y));
+                errors.push(Vector3.Distance(ground.getNormalAtCoordinates(x, z), hit.getNormal(true, false)!));
             }
         }
         return Math.max(...errors);
     }
 
-    it("keeps the heights of the ground", () => {
-        const ground = createRamp();
+    it("keeps the heights and the normals of the ground", () => {
+        const ground = createUnevenGround();
         ground.optimize(2);
 
         expect(ground.subMeshes.length).toBe(2);
-        expect(getMaximumHeightError(ground)).toBeLessThan(1e-5);
+        expect(getLargestError(ground)).toBeLessThan(1e-5);
     });
 
-    it("keeps the heights that were already computed", () => {
-        const ground = createRamp();
-        expect(getMaximumHeightError(ground)).toBeLessThan(1e-5);
+    it("keeps the heights and the normals that were already computed", () => {
+        const ground = createUnevenGround();
+        expect(getLargestError(ground)).toBeLessThan(1e-5);
 
         ground.optimize(2);
 
-        expect(getMaximumHeightError(ground)).toBeLessThan(1e-5);
-        expect(getMaximumHeightError(ground.updateCoordinateHeights())).toBeLessThan(1e-5);
+        expect(getLargestError(ground)).toBeLessThan(1e-5);
+        expect(getLargestError(ground.updateCoordinateHeights())).toBeLessThan(1e-5);
     });
 
     it("keeps the subdivisions, also when the ground is serialized", () => {
-        const ground = createRamp();
+        const ground = createUnevenGround();
         ground.optimize(2);
 
         expect(ground.subdivisionsX).toBe(8);
