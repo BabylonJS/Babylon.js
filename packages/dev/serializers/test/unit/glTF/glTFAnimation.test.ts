@@ -731,11 +731,12 @@ describe("glTF Exporter - animations", () => {
             animation.setKeys(Object.entries(valuesByFrame).map(([frame, value]) => ({ frame: Number(frame), value, interpolation })));
             return animation;
         };
-        const exportChannelsAsync = async (animations: Animation[], source = "an animation group") => {
+        const exportChannelsAsync = async (animations: Animation[], source = "an animation group", rotationQuaternion: Quaternion | null = null) => {
             const { scene } = testScene;
             scene.useRightHandedSystem = true;
             const node = new TransformNode("animated", scene);
             node.position.set(7, 8, 9);
+            node.rotationQuaternion = rotationQuaternion?.clone() ?? null;
             if (source === "running animations") {
                 node.animations.push(...animations);
                 scene.beginAnimation(node, 0, 30);
@@ -782,8 +783,15 @@ describe("glTF Exporter - animations", () => {
             { curve: "spline", input: [0, 0.25, 0.5, 0.75, 1], values: [0, 9, 8, 3, 0] },
             // The third time is the last one before the value changes.
             { curve: "held", input: [0, 0.25, 0.5 - 2 ** -25, 0.5, 0.75, 1], values: [1, 1, 1, 2, 2, 2] },
+            { curve: "held until the last key", input: [0, 0.25, 0.5, 0.75, 1 - 2 ** -24, 1], values: [1, 1, 1, 1, 1, 2] },
         ])("samples the curve of the $curve track merged with a linear one", async ({ curve, input, values }) => {
-            const animation = curve === "held" ? createAnimation("scaling.x", { 0: 1, 15: 2, 30: 2 }) : createAnimation("scaling.x", { 0: 0, 30: curve === "eased" ? 16 : 0 });
+            const valuesByCurve: Record<string, Record<number, number>> = {
+                eased: { 0: 0, 30: 16 },
+                spline: { 0: 0, 30: 0 },
+                held: { 0: 1, 15: 2, 30: 2 },
+                "held until the last key": { 0: 1, 30: 2 },
+            };
+            const animation = createAnimation("scaling.x", valuesByCurve[curve]);
             const keys = animation.getKeys();
             if (curve === "eased") {
                 animation.setEasingFunction(new QuadraticEase());
@@ -802,6 +810,40 @@ describe("glTF Exporter - animations", () => {
             const { input: times, output } = channels[0];
             expect(times).toHaveLength(input.length);
             times.forEach((time, index) => [time, ...output.slice(index * 3, index * 3 + 3)].forEach((value, i) => expect(value).toBeCloseTo(samples[index][i], 5)));
+        });
+
+        it.each(["an animation group", "running animations"])("merges the quaternion components of %s with the ones that are not animated", async (source) => {
+            const base = new Quaternion(0, 0.5, 0, 1);
+            const animations = [
+                createAnimation("rotationQuaternion.x", { 0: 0, 30: 1 }),
+                createAnimation("rotationQuaternion.w", { 0: 1, 30: 0.5, 60: -1 }, 60),
+                createAnimation("rotationQuaternion.z", { 0: 0, 15: 1, 30: -1 }, 30, AnimationKeyInterpolation.STEP),
+            ];
+
+            const channels = await exportChannelsAsync(animations, source, base);
+
+            expect(channels).toHaveLength(1);
+            const { path, interpolation, input, output } = channels[0];
+            expect(path).toBe("rotation");
+            expect(interpolation).toBe("LINEAR");
+            expect(input).toEqual([0, 0.25, 0.5 - 2 ** -25, 0.5, 0.75, 1 - 2 ** -24, 1]);
+            input.forEach((time, index) => {
+                const [x, w, z] = animations.map((animation) => animation.evaluate(time * animation.framePerSecond));
+                const expected = new Quaternion(x, base.y, z, w).normalize().asArray();
+                output.slice(index * 4, index * 4 + 4).forEach((value, component) => expect(value).toBeCloseTo(expected[component], 6));
+            });
+        });
+
+        it.each(["an animation group", "running animations"])("keeps the keys of quaternion components of %s that hold their values", async (source) => {
+            const animations = [
+                createAnimation("rotationQuaternion.w", { 0: 1, 30: 0 }, 30, AnimationKeyInterpolation.STEP),
+                createAnimation("rotationQuaternion.x", { 0: 0, 15: 1, 30: -1 }, 30, AnimationKeyInterpolation.STEP),
+            ];
+
+            const half = Math.fround(Math.SQRT1_2);
+            expect(await exportChannelsAsync(animations, source, Quaternion.Identity())).toEqual([
+                { path: "rotation", interpolation: "STEP", input: [0, 0.5, 1], output: [0, 0, 0, 1, half, 0, 0, half, -1, 0, 0, 0] },
+            ]);
         });
 
         it("merges Euler angles before it converts them to quaternions", async () => {

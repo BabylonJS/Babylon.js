@@ -237,7 +237,7 @@ export class _GLTFAnimation {
         for (const targetedAnimation of targetedAnimations) {
             const { target, animation } = targetedAnimation;
             const [property, component] = animation.targetProperty.split(".");
-            if (!component || !["position", "rotation", "scaling"].includes(property) || animation.getKeys().length === 0) {
+            if (!component || !["position", "rotation", "rotationQuaternion", "scaling"].includes(property) || animation.getKeys().length === 0) {
                 result.push({ targetedAnimation });
                 continue;
             }
@@ -261,17 +261,27 @@ export class _GLTFAnimation {
     private static _CreateMergedAnimation(node: Node, animations: Animation[]): Animation {
         const { name, framePerSecond, loopMode, targetProperty } = animations[0];
         const property = targetProperty.split(".")[0];
+        const { animationChannelTargetPath, useQuaternion } = _GLTFAnimation._DeduceAnimationInfo(animations[0])!;
         const frames = new Set<number>();
-        let isLinear = true;
+        const holdFrames: number[] = [];
+        // Linear components of a quaternion don't turn it at a constant speed, as the linear interpolation of glTF does.
+        let isLinear = !useQuaternion;
         let isStep = true;
         const tracks = animations.map((animation) => {
             const keys = animation.getKeys();
             // The frames of the keys by the frame in the merged animation, as the animations can have different frame rates.
             const keyFrames = new Map<number, number>();
+            let previousTime = Infinity;
             keys.forEach((key, index) => {
-                const frame = (key.frame * framePerSecond) / animation.framePerSecond;
+                // Two keys are at the same frame when their times are the same in the file.
+                const time = Math.fround(key.frame / animation.framePerSecond);
+                const frame = time * framePerSecond;
                 frames.add(frame);
                 keyFrames.set(frame, key.frame);
+                if (time > previousTime && keys[index - 1].interpolation === AnimationKeyInterpolation.STEP) {
+                    holdFrames.push(_GLTFAnimation._PreviousFloat32(time) * framePerSecond);
+                }
+                previousTime = time;
                 if (index + 1 < keys.length) {
                     const isStepKey = key.interpolation === AnimationKeyInterpolation.STEP;
                     const hasTangents = key.outTangent !== undefined && keys[index + 1].inTangent !== undefined;
@@ -282,20 +292,25 @@ export class _GLTFAnimation {
             isLinear &&= animation.floatInterpolateFunction === Animation.prototype.floatInterpolateFunction;
             const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode, useIndependentKeyLookup: true };
             return {
-                component: animation.targetProperty.split(".")[1] as "x" | "y" | "z",
+                component: animation.targetProperty.split(".")[1] as "x" | "y" | "z" | "w",
                 getValue: (frame: number): number => animation._interpolate(keyFrames.get(frame) ?? (frame * animation.framePerSecond) / framePerSecond, state),
             };
         });
 
-        const baseValue = _GLTFAnimation._GetBasePositionRotationOrScale(node, _GLTFAnimation._DeduceAnimationInfo(animations[0])!.animationChannelTargetPath, false);
-        const mergedAnimation = new Animation(name, property, framePerSecond, Animation.ANIMATIONTYPE_VECTOR3, loopMode);
+        const baseValue = _GLTFAnimation._GetBasePositionRotationOrScale(node, animationChannelTargetPath, useQuaternion);
+        const dataType = useQuaternion ? Animation.ANIMATIONTYPE_QUATERNION : Animation.ANIMATIONTYPE_VECTOR3;
+        const mergedAnimation = new Animation(name, property, framePerSecond, dataType, loopMode);
         mergedAnimation._interpolate = (frame) => {
-            const value = Vector3.FromArray(baseValue);
+            const value = useQuaternion ? Quaternion.FromArray(baseValue) : Vector3.FromArray(baseValue);
             for (const { component, getValue } of tracks) {
-                value[component] = getValue(frame);
+                (value as Quaternion)[component] = getValue(frame);
             }
             return value;
         };
+        if (!isStep) {
+            // A value that is held until the next key is repeated right before it.
+            holdFrames.forEach((frame) => frames.add(frame));
+        }
         // The easing function only makes the exporter sample the curve between the keys, _interpolate does not use it.
         const easingFunction = isLinear || isStep ? undefined : { ease: (gradient: number) => gradient };
         const interpolation = isStep && !isLinear ? AnimationKeyInterpolation.STEP : undefined;
