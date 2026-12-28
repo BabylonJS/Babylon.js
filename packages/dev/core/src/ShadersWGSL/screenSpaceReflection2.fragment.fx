@@ -83,7 +83,7 @@ fn computeAttenuationForIntersection(ihitPixel: vec2f, hitUV: vec2f, vsRayOrigin
     // it will drown out those reflections since backward facing pixels are not available 
     // for screen space reflection. Attenuate reflections for angles between 90 degrees 
     // and 100 degrees, and drop all contribution beyond the (-100,100)  degree range
-    var reflectionNormal: vec3f = texelFetch(normalSampler, hitPixel, 0).xyz;
+    var reflectionNormal: vec3f = textureLoad(normalSampler, vec2<i32>(ihitPixel), 0).xyz;
     var directionBasedAttenuation: f32 = smoothstep(-0.17, 0.0, dot(reflectionNormal, -reflectionVector));
 
     attenuation *= directionBasedAttenuation;
