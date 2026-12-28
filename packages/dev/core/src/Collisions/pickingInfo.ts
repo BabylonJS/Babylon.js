@@ -1,5 +1,5 @@
 import { type Nullable, type FloatArray } from "../types";
-import { Matrix, Vector3, Vector2, TmpVectors } from "../Maths/math.vector.pure";
+import { Vector3, Vector2, TmpVectors } from "../Maths/math.vector.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { type TransformNode } from "../Meshes/transformNode";
 import { VertexBuffer } from "../Buffers/buffer.pure";
@@ -7,6 +7,40 @@ import { type Sprite } from "../Sprites/sprite";
 import { type Mesh } from "../Meshes/mesh";
 
 import { type Ray } from "../Culling/ray";
+
+/**
+ * Transforms a normal by the inverse transpose of a matrix, up to a positive factor: the result is not normalized.
+ * The cofactors of the matrix are its inverse transpose multiplied by the determinant, so there is no need for an inversion.
+ * @param normal defines the normal to transform in place
+ * @param m defines the array that contains the matrix
+ * @param offset defines the offset of the matrix in the array
+ */
+function TransformNormalByCofactors(normal: Vector3, m: Float32Array, offset: number): void {
+    const m00 = m[offset];
+    const m01 = m[offset + 1];
+    const m02 = m[offset + 2];
+    const m10 = m[offset + 4];
+    const m11 = m[offset + 5];
+    const m12 = m[offset + 6];
+    const m20 = m[offset + 8];
+    const m21 = m[offset + 9];
+    const m22 = m[offset + 10];
+
+    const c00 = m11 * m22 - m12 * m21;
+    const c01 = m12 * m20 - m10 * m22;
+    const c02 = m10 * m21 - m11 * m20;
+
+    const sign = m00 * c00 + m01 * c01 + m02 * c02 < 0 ? -1 : 1;
+    const x = normal.x * sign;
+    const y = normal.y * sign;
+    const z = normal.z * sign;
+
+    normal.copyFromFloats(
+        x * c00 + y * (m02 * m21 - m01 * m22) + z * (m01 * m12 - m02 * m11),
+        x * c01 + y * (m00 * m22 - m02 * m20) + z * (m02 * m10 - m00 * m12),
+        x * c02 + y * (m01 * m20 - m00 * m21) + z * (m00 * m11 - m01 * m10)
+    );
+}
 
 /**
  * Information about the result of picking within a scene
@@ -123,22 +157,18 @@ export class PickingInfo {
         }
 
         const transformNormalToWorld = (pickedMesh: AbstractMesh, n: Vector3) => {
-            let wm = pickedMesh.getWorldMatrix();
-            let nonUniformScaling = pickedMesh.nonUniformScaling;
-
             if (this.thinInstanceIndex !== -1) {
                 const thinMatrixData = (pickedMesh as Mesh)._thinInstanceDataStorage.matrixData;
                 const index = this.thinInstanceIndex << 4;
 
                 if (thinMatrixData && thinMatrixData.length > index) {
-                    const tm = TmpVectors.Matrix[0];
-                    Matrix.FromArrayToRef(thinMatrixData, index, tm);
-                    wm = tm.multiplyToRef(wm, TmpVectors.Matrix[1]);
-                    nonUniformScaling = true; // The matrix of a thin instance can have any scaling
+                    TransformNormalByCofactors(n, thinMatrixData, index);
                 }
             }
 
-            if (nonUniformScaling) {
+            let wm = pickedMesh.getWorldMatrix();
+
+            if (pickedMesh.nonUniformScaling) {
                 TmpVectors.Matrix[0].copyFrom(wm);
                 wm = TmpVectors.Matrix[0];
                 wm.setTranslationFromFloats(0, 0, 0);

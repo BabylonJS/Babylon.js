@@ -271,21 +271,33 @@ describe("ThinInstance picking", () => {
             expect(normal!.z).toBeCloseTo(0);
         });
 
-        it("returns a normal orthogonal to the picked face of a thin instance with a non-uniform scaling", () => {
-            // The upper right face of the box is on the line x + y = constant, and on x / 4 + y = constant once scaled
-            box.bakeTransformIntoVertices(Matrix.RotationZ(Math.PI / 4));
-            box.thinInstanceAdd(Matrix.Scaling(4, 1, 1), true);
+        it.each([
+            ["a rotation", new Vector3(1, 1, 1), Matrix.Identity()],
+            ["a uniform scaling", new Vector3(3, 3, 3), Matrix.Identity()],
+            ["a non-uniform scaling", new Vector3(4, 1, 0.5), Matrix.Identity()],
+            ["a mirrored non-uniform scaling", new Vector3(4, -1, 0.5), Matrix.Identity()],
+            ["a shear", new Vector3(4, 1, 0.5), Matrix.Scaling(1, 2, 3)],
+        ])("returns a world-space normal orthogonal to the picked face of a thin instance with %s", (_name, scaling, parent) => {
+            // The faces are not aligned with the axes of the scaling
+            box.bakeTransformIntoVertices(Matrix.RotationYawPitchRoll(0.5, 0.6, 0.7));
+            const transform = Matrix.Compose(scaling, Quaternion.FromEulerAngles(0.2, 0.3, 0.4), Vector3.Zero()).multiply(parent);
+            box.thinInstanceAdd(transform, true);
             box.thinInstanceEnablePicking = true;
 
-            const info = scene.pickWithRay(new Ray(new Vector3(1, 5, 0), new Vector3(0, -1, 0)))!;
+            const info = scene.pickWithRay(new Ray(new Vector3(0, 10, 0), new Vector3(0, -1, 0)))!;
             expect(info.thinInstanceIndex).toBe(0);
+            // The normals of the box point outwards, also when they are not turned towards the ray
+            info.ray = null;
 
-            const expected = new Vector3(1 / 4, 1, 0).normalize();
+            const positions = box.getVerticesData(VertexBuffer.PositionKind)!;
+            const indices = box.getIndices()!;
+            const [p0, p1, p2] = [0, 1, 2].map((i) => Vector3.TransformCoordinates(Vector3.FromArray(positions, indices[info.faceId * 3 + i] * 3), transform));
             for (const useVerticesNormals of [true, false]) {
                 const normal = info.getNormal(true, useVerticesNormals)!;
-                expect(normal.x).toBeCloseTo(expected.x);
-                expect(normal.y).toBeCloseTo(expected.y);
-                expect(normal.z).toBeCloseTo(0);
+                expect(normal.length()).toBeCloseTo(1);
+                expect(Vector3.Dot(normal, p1.subtract(p0))).toBeCloseTo(0, 5);
+                expect(Vector3.Dot(normal, p2.subtract(p0))).toBeCloseTo(0, 5);
+                expect(normal.y).toBeGreaterThan(0);
             }
         });
 
