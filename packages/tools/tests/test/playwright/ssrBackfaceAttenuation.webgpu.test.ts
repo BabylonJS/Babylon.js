@@ -10,7 +10,7 @@ test("SSR removes only the reflections of back faces with attenuateBackfaceRefle
     await page.evaluate(evaluateInitEngine, { engineName: "webgpu" });
 
     try {
-        const { off, on } = await page.evaluate(async () => {
+        const { off, turnedOn, on } = await page.evaluate(async () => {
             const BABYLON = window.BABYLON;
             const engine = window.engine!;
             const [width, height] = [160, 100];
@@ -40,10 +40,13 @@ test("SSR removes only the reflections of back faces with attenuateBackfaceRefle
                 shaderError ??= errors;
             });
 
-            const renderAsync = async (attenuateBackfaceReflection: boolean) => {
+            const createPipeline = (attenuateBackfaceReflection: boolean) => {
                 const ssr = new BABYLON.SSRRenderingPipeline("ssr", scene, [camera]);
                 ssr.thickness = 0.4;
                 ssr.attenuateBackfaceReflection = attenuateBackfaceReflection;
+                return ssr;
+            };
+            const renderAsync = async (ssr: InstanceType<typeof BABYLON.SSRRenderingPipeline>) => {
                 const pixels = await new Promise<Uint8Array>((resolve, reject) => {
                     const deadline = performance.now() + 20000;
                     let readyFrames = 0;
@@ -53,7 +56,7 @@ test("SSR removes only the reflections of back faces with attenuateBackfaceRefle
                             reject(new Error(shaderError ?? "Not ready after 20 s"));
                             return;
                         }
-                        // The effects of the pipeline are created by its first renders
+                        // The effects of the pipeline are created by its first renders, and again when the option changes
                         readyFrames = scene.isReady() && ssr.isReady() ? readyFrames + 1 : 0;
                         if (readyFrames === 3) {
                             engine.stopRenderLoop();
@@ -74,25 +77,30 @@ test("SSR removes only the reflections of back faces with attenuateBackfaceRefle
                     }
                     return sum / 36;
                 };
-                const picture = {
+                return {
                     ball: greenAt(88, 40),
                     // The wall reflects the back of the ball, which is not on the screen: SSR draws its front instead
                     inWall: greenAt(76, 29),
                     inFloor: greenAt(88, 63),
                 };
-                ssr.dispose();
-                return picture;
             };
 
-            return { off: await renderAsync(false), on: await renderAsync(true) };
+            const ssr = createPipeline(false);
+            const off = await renderAsync(ssr);
+            ssr.attenuateBackfaceReflection = true;
+            const turnedOn = await renderAsync(ssr);
+            ssr.dispose();
+            return { off, turnedOn, on: await renderAsync(createPipeline(true)) };
         });
 
-        const details = JSON.stringify({ off, on });
+        const details = JSON.stringify({ off, turnedOn, on });
         expect(off.inWall, details).toBeGreaterThan(40);
-        expect(on.inWall, details).toBeLessThan(5);
         expect(off.inFloor, details).toBeGreaterThan(40);
-        expect(Math.abs(on.inFloor - off.inFloor), details).toBeLessThan(2);
-        expect(Math.abs(on.ball - off.ball), details).toBeLessThan(2);
+        for (const attenuated of [turnedOn, on]) {
+            expect(attenuated.inWall, details).toBeLessThan(5);
+            expect(Math.abs(attenuated.inFloor - off.inFloor), details).toBeLessThan(2);
+            expect(Math.abs(attenuated.ball - off.ball), details).toBeLessThan(2);
+        }
     } finally {
         await page.evaluate(evaluateDisposeEngine);
     }
