@@ -15,7 +15,8 @@ var thin_film_ior: f32 = uniforms.vThinFilmIor;
     thin_film_weight *= thinFilmWeightFromTexture;
 #endif
 #ifdef THIN_FILM_THICKNESS
-    thin_film_thickness *= thinFilmThicknessFromTexture;
+    // As KHR_materials_iridescence defines it, the texture picks the thickness between the minimum (in .g) and the maximum (in .r).
+    thin_film_thickness = mix(uniforms.vThinFilmThickness.g, uniforms.vThinFilmThickness.r, thinFilmThicknessFromTexture) * 1000.0f;
 #endif
 // Scalar used to scale the thin film effect based on how different the IOR is from 1.0 (no thin film effect)
 let thin_film_ior_scale: f32 = clamp(2.0f * abs(thin_film_ior - 1.0f), 0.0f, 1.0f);

@@ -1410,8 +1410,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _thinFilmWeightTexture: Sampler = new Sampler("thin_film_weight", "thinFilmWeight", "THIN_FILM_WEIGHT");
 
     /**
-     * Defines the thickness of the thin film layer in μm. If a texture is provided for thinFilmWeightTexture,
-     * this value will act as a multiplier to the texture values.
+     * Defines the thickness of the thin film layer in μm. If thinFilmThicknessTexture is set, this is the maximum
+     * thickness: the thickness when the texture's green channel times its level is 1 (see thinFilmThicknessMin).
      * See OpenPBR's specs for thin_film_thickness
      */
     @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")
@@ -1420,7 +1420,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _thinFilmThickness: Property<number> = new Property<number>("thin_film_thickness", 0.5, "vThinFilmThickness", 2, 0);
 
     /**
-     * Defines the minimum thickness of the thin film layer in μm.
+     * Defines the minimum thickness of the thin film layer in μm, used with thinFilmThicknessTexture. The thickness is
+     * mix(thinFilmThicknessMin, thinFilmThickness, g * level), where g is the texture's green channel and level is the
+     * texture's level, so this minimum applies where that factor is 0 and thinFilmThickness where it is 1.
      */
     @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")
     accessor thinFilmThicknessMin: number;
@@ -1428,7 +1430,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _thinFilmThicknessMin: Property<number> = new Property<number>("thin_film_thickness_min", 0.0, "vThinFilmThickness", 2, 1);
 
     /**
-     * Defines the maximum thickness of the thin film layer in μm.
+     * Defines the thickness texture of the thin film layer. Its green channel, scaled by the texture's level, is the
+     * factor that interpolates the thickness from thinFilmThicknessMin (0) to thinFilmThickness (1).
      */
     @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")
     accessor thinFilmThicknessTexture: Nullable<BaseTexture>;
