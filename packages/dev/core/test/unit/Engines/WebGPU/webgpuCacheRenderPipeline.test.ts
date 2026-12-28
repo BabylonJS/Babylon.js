@@ -12,6 +12,7 @@ import { Logger } from "core/Misc/logger";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Scene } from "core/scene";
 import { Geometry } from "core/Meshes/geometry";
+import { Mesh } from "core/Meshes/mesh";
 import { Buffer, VertexBuffer as ConcreteVertexBuffer } from "core/Buffers/buffer";
 import { WebGPUDataBuffer } from "core/Meshes/WebGPU/webgpuDataBuffer";
 import "core/Buffers/buffer.align";
@@ -864,6 +865,96 @@ describe("WebGPUCacheRenderPipeline", () => {
                 }
             } finally {
                 scene.dispose();
+                nullEngine.dispose();
+            }
+        });
+
+        it("hits cached vertex state across multiple draws from one bindBuffers call and releases all Geometry/Scene/cache references on disposal without another draw", () => {
+            const nullEngine = createEngineWithGpuResources();
+            const webgpuLikeEngine = nullEngine as unknown as WebGPUEngine & { _cacheRenderPipeline: WebGPUCacheRenderPipelineTree };
+            webgpuLikeEngine._cacheRenderPipeline = cache;
+            vi.spyOn(webgpuLikeEngine, "bindBuffers").mockImplementation(function (this: WebGPUEngine, vbs, ib, eff, ov) {
+                WebGPUEngine.prototype.bindBuffers.call(this, vbs, ib, eff, ov);
+            });
+            vi.spyOn(webgpuLikeEngine, "_releaseVertexStateCache").mockImplementation(function (this: WebGPUEngine, vertexStateCache, vertexBuffers) {
+                WebGPUEngine.prototype._releaseVertexStateCache.call(this, vertexStateCache, vertexBuffers);
+            });
+
+            const scene = new Scene(nullEngine);
+            try {
+                const geometry = new Geometry("disposable-geom", scene);
+                const otherGeometry = new Geometry("other-geom", scene);
+                const sceneMesh = new Mesh("scene-mesh", scene);
+                const sceneGeometry = new Geometry("scene-owned-geom", scene, undefined, false, sceneMesh);
+                const posVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), ConcreteVertexBuffer.PositionKind, false);
+                const normVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), ConcreteVertexBuffer.NormalKind, false);
+                geometry.setVerticesBuffer(posVB, 3);
+                geometry.setVerticesBuffer(normVB, 3);
+                otherGeometry.setVerticesBuffer(new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), ConcreteVertexBuffer.PositionKind, false), 3);
+                sceneGeometry.setVerticesBuffer(new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), ConcreteVertexBuffer.PositionKind, false), 3);
+                sceneGeometry.setVerticesBuffer(new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), ConcreteVertexBuffer.NormalKind, false), 3);
+
+                const litEffect = createMockEffect(501, ["position", "normal"]);
+                geometry._bind(litEffect);
+                const trianglePipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                const wireframePipeline = cache.getRenderPipeline(Constants.MATERIAL_WireFrameFillMode, litEffect, 1, 0);
+                expect(wireframePipeline).not.toBe(trianglePipeline);
+
+                // Even while geometry's vertex state cache is actively bound, neither cache nor engine retains a Geometry or Scene reference
+                for (const value of Object.values(cache as unknown as Record<string, unknown>)) {
+                    expect(value).not.toBeInstanceOf(Geometry);
+                    expect(value).not.toBeInstanceOf(Scene);
+                }
+                expect((cache as unknown as { _vertexStateCache: unknown })._vertexStateCache).toBe(geometry._webgpuVertexStateCache);
+                expect(Object.values(geometry._webgpuVertexStateCache).some((v) => v instanceof Geometry || v instanceof Scene)).toBe(false);
+
+                const effectiveBufferDesc = Object.getOwnPropertyDescriptor(ConcreteVertexBuffer.prototype, "effectiveBuffer")!;
+                const effectiveBufferGetterSpy = vi.fn(effectiveBufferDesc.get!);
+                Object.defineProperty(ConcreteVertexBuffer.prototype, "effectiveBuffer", {
+                    ...effectiveBufferDesc,
+                    get: effectiveBufferGetterSpy,
+                });
+                try {
+                    // Single bindBuffers followed by multiple getRenderPipeline calls (e.g. multi-instance loop or multi-pass draws)
+                    geometry._bind(litEffect);
+                    expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0)).toBe(trianglePipeline);
+                    expect(cache.getRenderPipeline(Constants.MATERIAL_WireFrameFillMode, litEffect, 1, 0)).toBe(wireframePipeline);
+                    expect(effectiveBufferGetterSpy).not.toHaveBeenCalled();
+
+                    // Disposing an unrelated geometry must not evict the currently bound geometry's vertex state cache
+                    otherGeometry.dispose();
+                    expect((cache as unknown as { _vertexStateCache: unknown })._vertexStateCache).toBe(geometry._webgpuVertexStateCache);
+                    expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0)).toBe(trianglePipeline);
+                    expect(effectiveBufferGetterSpy).not.toHaveBeenCalled();
+                } finally {
+                    Object.defineProperty(ConcreteVertexBuffer.prototype, "effectiveBuffer", effectiveBufferDesc);
+                }
+
+                // Disposing the bound geometry directly (without wipeCaches or another draw) immediately releases it from the pipeline cache
+                geometry.dispose();
+                expect((cache as unknown as { _vertexStateCache: unknown })._vertexStateCache).toBeNull();
+                expect((cache as unknown as { _vertexBuffers: unknown })._vertexBuffers).toBeNull();
+                expect(cache.vertexBuffers).toHaveLength(0);
+                expect(cache.indexBuffer).toBeNull();
+                expect(geometry._webgpuVertexStateCache.slot0).toBeNull();
+                expect(geometry._webgpuVertexStateCache.slot1).toBeNull();
+
+                // Draw another geometry and then dispose the entire scene while retaining engine + pipeline cache with no further draws
+                sceneGeometry._bind(litEffect);
+                cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                expect((cache as unknown as { _vertexStateCache: unknown })._vertexStateCache).toBe(sceneGeometry._webgpuVertexStateCache);
+
+                scene.dispose();
+                expect((cache as unknown as { _vertexStateCache: unknown })._vertexStateCache).toBeNull();
+                expect((cache as unknown as { _vertexBuffers: unknown })._vertexBuffers).toBeNull();
+                expect(cache.vertexBuffers).toHaveLength(0);
+                expect(cache.indexBuffer).toBeNull();
+                expect(sceneGeometry._webgpuVertexStateCache.slot0).toBeNull();
+                expect(sceneGeometry._webgpuVertexStateCache.slot1).toBeNull();
+            } finally {
+                if (!scene.isDisposed) {
+                    scene.dispose();
+                }
                 nullEngine.dispose();
             }
         });

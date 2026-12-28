@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { type AbstractEngine } from "core/Engines/abstractEngine";
 import { UniformBuffer } from "core/Materials/uniformBuffer";
 import { WebGPUDrawContext } from "core/Engines/WebGPU/webgpuDrawContext";
 
@@ -318,7 +319,7 @@ describe("UniformBuffer checks for recorded draws", () => {
     });
 
     it("compares UBO shadow buffers without WeakMap word-view lookups and supports Object.prototype uniform names", () => {
-        const protoNamed = new UniformBuffer(engine as unknown as Engine, undefined, false, "proto", false, true);
+        const protoNamed = new UniformBuffer(engine as unknown as AbstractEngine, undefined, false, "proto", false, true);
         protoNamed.addUniform("toString", 1);
         protoNamed.addUniform("constructor", 1);
         protoNamed.create();

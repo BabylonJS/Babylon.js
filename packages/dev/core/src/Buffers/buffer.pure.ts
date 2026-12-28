@@ -36,17 +36,15 @@ export interface IWebGPUGeometryVertexStateCache {
 }
 
 /** @internal */
-export interface IWebGPUVertexStateOwner {
+export interface IWebGPUVertexStateCacheHolder {
     /** @internal */
-    _vertexBuffers: { [key: string]: VertexBuffer };
+    version: number;
     /** @internal */
-    _vertexBuffersVersion: number;
+    slot0: Nullable<IWebGPUGeometryVertexStateCache>;
     /** @internal */
-    _webgpuVertexStateSlot0: Nullable<IWebGPUGeometryVertexStateCache>;
+    slot1: Nullable<IWebGPUGeometryVertexStateCache>;
     /** @internal */
-    _webgpuVertexStateSlot1: Nullable<IWebGPUGeometryVertexStateCache>;
-    /** @internal */
-    _webgpuVertexStateNextSlot: number;
+    nextSlot: number;
 }
 
 /**
