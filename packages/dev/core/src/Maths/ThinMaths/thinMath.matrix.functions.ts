@@ -8,6 +8,15 @@ export class MatrixManagement {
     static _UpdateFlagSeed = 0;
 }
 
+type MatrixWithInternalBuffer = IMatrixLike & {
+    /** @internal */
+    readonly _m?: Float32Array | Array<number>;
+};
+
+function GetMatrixArray(matrix: DeepImmutable<IMatrixLike>): Float32Array | Array<number> {
+    return (matrix as MatrixWithInternalBuffer)._m ?? (matrix.asArray() as Float32Array | Array<number>);
+}
+
 function SetMatrixData(
     result: IMatrixLike,
     m0: number,
@@ -27,7 +36,7 @@ function SetMatrixData(
     m14: number,
     m15: number
 ): void {
-    const mat = result.asArray();
+    const mat = GetMatrixArray(result);
     mat[0] = m0;
     mat[1] = m1;
     mat[2] = m2;
@@ -87,15 +96,14 @@ export function ScalingMatrixToRef(x: number, y: number, z: number, result: IMat
 }
 
 /**
- * Multiplies two matrices and stores the result in the target array.
- * @param a defines the first matrix
- * @param b defines the second matrix
+ * Multiplies two 16-element matrix arrays in column-major 4x4 row-vector form and stores the result in the target array.
+ * @param m defines the first matrix buffer
+ * @param otherM defines the second matrix buffer
  * @param output defines the target array
  * @param offset defines the offset in the target array where to store the result (0 by default)
+ * @internal
  */
-export function MultiplyMatricesToArray(a: DeepImmutable<IMatrixLike>, b: DeepImmutable<IMatrixLike>, output: Float32Array | Array<number>, offset = 0): void {
-    const m = a.asArray();
-    const otherM = b.asArray();
+export function MultiplyMatrixArrays(m: ArrayLike<number>, otherM: ArrayLike<number>, output: Float32Array | Array<number>, offset = 0): void {
     const tm0 = m[0],
         tm1 = m[1],
         tm2 = m[2],
@@ -129,6 +137,7 @@ export function MultiplyMatricesToArray(a: DeepImmutable<IMatrixLike>, b: DeepIm
         om13 = otherM[13],
         om14 = otherM[14],
         om15 = otherM[15];
+
     output[offset] = tm0 * om0 + tm1 * om4 + tm2 * om8 + tm3 * om12;
     output[offset + 1] = tm0 * om1 + tm1 * om5 + tm2 * om9 + tm3 * om13;
     output[offset + 2] = tm0 * om2 + tm1 * om6 + tm2 * om10 + tm3 * om14;
@@ -151,6 +160,17 @@ export function MultiplyMatricesToArray(a: DeepImmutable<IMatrixLike>, b: DeepIm
 }
 
 /**
+ * Multiplies two matrices and stores the result in the target array.
+ * @param a defines the first matrix
+ * @param b defines the second matrix
+ * @param output defines the target array
+ * @param offset defines the offset in the target array where to store the result (0 by default)
+ */
+export function MultiplyMatricesToArray(a: DeepImmutable<IMatrixLike>, b: DeepImmutable<IMatrixLike>, output: Float32Array | Array<number>, offset = 0): void {
+    MultiplyMatrixArrays(GetMatrixArray(a), GetMatrixArray(b), output, offset);
+}
+
+/**
  * Multiplies two matrices and stores the result in a third matrix.
  * @param a defines the first matrix
  * @param b defines the second matrix
@@ -158,7 +178,7 @@ export function MultiplyMatricesToArray(a: DeepImmutable<IMatrixLike>, b: DeepIm
  * @param offset defines the offset in the target matrix where to store the result (0 by default)
  */
 export function MultiplyMatricesToRef(a: DeepImmutable<IMatrixLike>, b: DeepImmutable<IMatrixLike>, result: IMatrixLike, offset = 0): void {
-    MultiplyMatricesToArray(a, b, result.asArray(), offset);
+    MultiplyMatrixArrays(GetMatrixArray(a), GetMatrixArray(b), GetMatrixArray(result), offset);
     MarkAsDirty(result);
 }
 
@@ -168,7 +188,7 @@ export function MultiplyMatricesToRef(a: DeepImmutable<IMatrixLike>, b: DeepImmu
  * @param target defines the target matrix
  */
 export function CopyMatrixToRef(matrix: DeepImmutable<IMatrixLike>, target: IMatrixLike) {
-    CopyMatrixToArray(matrix, target.asArray());
+    CopyMatrixToArray(matrix, GetMatrixArray(target));
     MarkAsDirty(target);
 }
 
@@ -179,7 +199,7 @@ export function CopyMatrixToRef(matrix: DeepImmutable<IMatrixLike>, target: IMat
  * @param offset defines the offset in the target array where to start storing values
  */
 export function CopyMatrixToArray(matrix: DeepImmutable<IMatrixLike>, array: Float32Array | Array<number>, offset: number = 0) {
-    const source = matrix.asArray();
+    const source = GetMatrixArray(matrix);
     array[offset] = source[0];
     array[offset + 1] = source[1];
     array[offset + 2] = source[2];
@@ -205,7 +225,7 @@ export function CopyMatrixToArray(matrix: DeepImmutable<IMatrixLike>, array: Flo
  * @returns true if the matrix was inverted successfully, false otherwise
  */
 export function InvertMatrixToRef(source: DeepImmutable<IMatrixLike>, target: IMatrixLike) {
-    const result = InvertMatrixToArray(source, target.asArray());
+    const result = InvertMatrixToArray(source, GetMatrixArray(target));
 
     if (result) {
         MarkAsDirty(target);
@@ -222,7 +242,7 @@ export function InvertMatrixToRef(source: DeepImmutable<IMatrixLike>, target: IM
  */
 export function InvertMatrixToArray(source: DeepImmutable<IMatrixLike>, target: Float32Array | Array<number>) {
     // the inverse of a matrix is the transpose of cofactor matrix divided by the determinant
-    const m = source.asArray();
+    const m = GetMatrixArray(source);
     const m00 = m[0],
         m01 = m[1],
         m02 = m[2],

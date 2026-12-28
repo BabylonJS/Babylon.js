@@ -14,7 +14,7 @@ import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { type VideoTexture } from "../Materials/Textures/videoTexture.pure";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { type Effect } from "../Materials/effect.pure";
-import { DataBuffer } from "../Buffers/dataBuffer";
+import { DataBuffer, RecordDataBufferDynamicUpdate } from "../Buffers/dataBuffer";
 import { type Observer, Observable } from "../Misc/observable.pure";
 import {
     type RenderTargetCreationOptions,
@@ -5423,6 +5423,7 @@ export class ThinNativeEngine extends ThinEngine {
     }
 
     public override updateDynamicVertexBuffer(vertexBuffer: DataBuffer, data: DataArray, byteOffset = 0, byteLength?: number): void {
+        RecordDataBufferDynamicUpdate(vertexBuffer, data, byteOffset, byteLength);
         const buffer = vertexBuffer as NativeDataBuffer;
         const dataView = data instanceof Array ? new Float32Array(data) : ArrayBuffer.isView(data) ? data : new Uint8Array(data);
         const byteView = new Uint8Array(dataView.buffer, dataView.byteOffset, byteLength ?? dataView.byteLength);

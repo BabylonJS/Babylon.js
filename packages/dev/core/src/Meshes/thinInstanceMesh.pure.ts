@@ -256,6 +256,9 @@ export function RegisterThinInstanceMesh(): void {
             if (!this.doNotSyncBoundingInfo) {
                 this.thinInstanceRefreshBoundingInfo(false);
             }
+        } else {
+            this._thinInstanceDataStorage.matrixDataVersion++;
+            this._thinInstanceDataStorage.markPickingMatrixRangeDirty(index, index + 1);
         }
 
         return true;
@@ -318,6 +321,7 @@ export function RegisterThinInstanceMesh(): void {
             this._thinInstanceDataStorage.matrixBufferSize = buffer ? buffer.length : 32 * stride;
             this._thinInstanceDataStorage.matrixData = buffer;
             this._thinInstanceDataStorage.matrixDataVersion++;
+            this._thinInstanceDataStorage.markPickingMatrixRangeDirty(0, 0x7fffffff);
             this._thinInstanceDataStorage.worldMatrices = null;
 
             if (buffer !== null) {
@@ -400,6 +404,7 @@ export function RegisterThinInstanceMesh(): void {
             }
             this._thinInstanceDataStorage.matrixBuffer?.updateDirectly(this._thinInstanceDataStorage.matrixData!, 0, instancesCount);
             this._thinInstanceDataStorage.matrixDataVersion++;
+            this._thinInstanceDataStorage.markPickingMatrixRangeDirty(0, 0x7fffffff);
         } else if (kind === "previousMatrix") {
             if (
                 this.thinInstanceAllowAutomaticStaticBufferRecreation &&
@@ -429,6 +434,11 @@ export function RegisterThinInstanceMesh(): void {
     Mesh.prototype.thinInstancePartialBufferUpdate = function (kind: string, dataOrLength: Float32Array | number, offset: number): void {
         if (kind === "matrix") {
             this._thinInstanceDataStorage.matrixDataVersion++;
+            if (typeof dataOrLength === "number") {
+                this._thinInstanceDataStorage.markPickingMatrixRangeDirty(offset, offset + dataOrLength);
+            } else {
+                this._thinInstanceDataStorage.markPickingMatrixRangeDirty(offset >> 4, (offset + dataOrLength.length + 15) >> 4);
+            }
             if (this._thinInstanceDataStorage.matrixBuffer) {
                 if (typeof dataOrLength === "number") {
                     this._thinInstanceDataStorage.matrixBuffer.updateDirectly(

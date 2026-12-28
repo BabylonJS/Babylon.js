@@ -1528,6 +1528,18 @@ export function AnimationParse(parsedAnimation: any): Animation {
                 break;
             case Animation.ANIMATIONTYPE_QUATERNION:
                 data = Quaternion.FromArray(key.values);
+                // serialize() writes each tangent as a nested array, the flat layout below is still accepted
+                if (key.values.length < 8) {
+                    if (key.values[4]) {
+                        inTangent = Quaternion.FromArray(key.values[4]);
+                    }
+                    if (key.values[5]) {
+                        outTangent = Quaternion.FromArray(key.values[5]);
+                    }
+                    if (key.values[6] != undefined) {
+                        interpolation = key.values[6];
+                    }
+                }
                 if (key.values.length >= 8) {
                     const _inTangent = Quaternion.FromArray(key.values.slice(4, 8));
                     if (!_inTangent.equals(Quaternion.Zero())) {

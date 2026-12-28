@@ -158,7 +158,8 @@ export class GeometryCollectionBlock extends NodeGeometryBlock {
             if (!availables.length) {
                 return null;
             }
-            return availables[Math.round(Math.random() * (availables.length - 1))];
+            // floor, not round: rounding gives the first and last geometry half the chance of the others
+            return availables[Math.floor(Math.random() * availables.length)];
         };
 
         if (this.evaluateContext) {

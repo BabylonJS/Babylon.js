@@ -418,14 +418,15 @@ export function _ProcessRemapGradients(particle: Particle, system: ThinParticleS
 export function _CreateLifeGradientsData(particle: Particle, system: ThinParticleSystem) {
     const ratio = Clamp(system._actualFrame / system.targetStopDuration);
     _GetCurrentGradientToRef(ratio, system._lifeTimeGradients!);
-    const currentGradient = _GradCurrent;
-    const nextGradient = _GradNext;
-    const factorGradient1 = <FactorGradient>currentGradient;
-    const factorGradient2 = <FactorGradient>nextGradient;
-    const lifeTime1 = factorGradient1.getFactor();
-    const lifeTime2 = factorGradient2.getFactor();
-    const gradient = (ratio - factorGradient1.gradient) / (factorGradient2.gradient - factorGradient1.gradient);
-    particle.lifeTime = Lerp(lifeTime1, lifeTime2, gradient);
+    const factorGradient1 = <FactorGradient>_GradCurrent;
+    const factorGradient2 = <FactorGradient>_GradNext;
+    if (factorGradient1 === factorGradient2) {
+        particle.lifeTime = factorGradient1.getFactor();
+    } else {
+        const lifeTime1 = factorGradient1.getFactor();
+        const lifeTime2 = factorGradient2.getFactor();
+        particle.lifeTime = Lerp(lifeTime1, lifeTime2, _GradScale);
+    }
     system._emitPower = RandomRange(system.minEmitPower, system.maxEmitPower);
 }
 

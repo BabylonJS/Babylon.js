@@ -4,18 +4,17 @@ import { WebGPUCacheRenderPipeline } from "./webgpuCacheRenderPipeline";
 
 /** @internal */
 class NodeState {
-    public values: { [id: number]: NodeState };
+    public values: Map<number, NodeState>;
     public pipeline: GPURenderPipeline;
 
     constructor() {
-        this.values = {};
+        this.values = new Map<number, NodeState>();
     }
 
     public count(): [number, number] {
         let countNode = 0,
             countPipeline = this.pipeline ? 1 : 0;
-        for (const value in this.values) {
-            const node = this.values[value];
+        for (const [, node] of this.values) {
             const [childCountNodes, childCoundPipeline] = node.count();
             countNode += childCountNodes;
             countPipeline += childCoundPipeline;
@@ -45,9 +44,8 @@ export class WebGPUCacheRenderPipelineTree extends WebGPUCacheRenderPipeline {
             path.length = curPathLen;
             pipelines.push(path);
         }
-        for (const value in node.values) {
-            const nnode = node.values[value];
-            curPath[curPathLen] = parseInt(value);
+        for (const [value, nnode] of node.values) {
+            curPath[curPathLen] = value;
             WebGPUCacheRenderPipelineTree._GetPipelines(nnode, pipelines, curPath, curPathLen + 1);
         }
     }
@@ -72,7 +70,7 @@ export class WebGPUCacheRenderPipelineTree extends WebGPUCacheRenderPipeline {
         const parentNodes = WebGPUCacheRenderPipelineTree._EffectParentNodes.get(effectUniqueId);
         if (parentNodes) {
             for (const node of parentNodes) {
-                delete node.values[effectUniqueId];
+                node.values.delete(effectUniqueId);
             }
             WebGPUCacheRenderPipelineTree._EffectParentNodes.delete(effectUniqueId);
         }
@@ -87,16 +85,17 @@ export class WebGPUCacheRenderPipelineTree extends WebGPUCacheRenderPipeline {
     protected _getRenderPipeline(param: { token: any; pipeline: Nullable<GPURenderPipeline> }): void {
         let node = this._nodeStack[this._stateDirtyLowestIndex];
         for (let i = this._stateDirtyLowestIndex; i < this._statesLength; ++i) {
-            let nn: NodeState | undefined = node.values[this._states[i]];
+            const state = this._states[i];
+            let nn = node.values.get(state);
             if (!nn) {
                 nn = new NodeState();
-                node.values[this._states[i]] = nn;
+                node.values.set(state, nn);
                 if (i === WebGPUCacheRenderPipeline._ShaderStageIndex) {
-                    const parentNodes = WebGPUCacheRenderPipelineTree._EffectParentNodes.get(this._states[i]);
+                    const parentNodes = WebGPUCacheRenderPipelineTree._EffectParentNodes.get(state);
                     if (parentNodes) {
                         parentNodes.push(node);
                     } else {
-                        WebGPUCacheRenderPipelineTree._EffectParentNodes.set(this._states[i], [node]);
+                        WebGPUCacheRenderPipelineTree._EffectParentNodes.set(state, [node]);
                     }
                 }
             }
