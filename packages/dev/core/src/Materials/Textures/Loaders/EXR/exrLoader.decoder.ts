@@ -1,4 +1,5 @@
 import { type DataCursor, CompressionCodes, DecodeFloat32, GetBytesPerValue, ParseFloat16, ParseFloat32, ParseInt32, ParseInt64, ParseUint16, ParseUint32 } from "./exrLoader.core";
+import { UncompressDwa } from "./exrLoader.compression.dwa";
 import { UncompressPIZ, UncompressPXR, UncompressRAW, UncompressRLE, UncompressZIP } from "./exrLoader.compression";
 import { type IEXRDecoder, type IEXRHeader } from "./exrLoader.interfaces";
 import { Constants } from "core/Engines/constants";
@@ -157,6 +158,18 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
         case CompressionCodes.PXR24_COMPRESSION:
             decoder.lines = 16;
             decoder.uncompress = UncompressPXR;
+            await Tools.LoadScriptAsync(ExrLoaderGlobalConfiguration.FFLATEUrl);
+            break;
+
+        case CompressionCodes.DWAA_COMPRESSION:
+            decoder.lines = 32;
+            decoder.uncompress = UncompressDwa;
+            await Tools.LoadScriptAsync(ExrLoaderGlobalConfiguration.FFLATEUrl);
+            break;
+
+        case CompressionCodes.DWAB_COMPRESSION:
+            decoder.lines = 256;
+            decoder.uncompress = UncompressDwa;
             await Tools.LoadScriptAsync(ExrLoaderGlobalConfiguration.FFLATEUrl);
             break;
 
