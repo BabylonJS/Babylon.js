@@ -348,7 +348,7 @@ export class _GLTFAnimation {
                         let exportAnimation = animation;
                         if (morphTargetManager.numTargets > 1) {
                             const combinedAnimationKeys: IAnimationKey[] = [];
-                            for (const animationKey of _GLTFAnimation._AlignMorphKeys([animation], animation.framePerSecond).get(animation)!) {
+                            for (const animationKey of _GLTFAnimation._AlignMorphKeys([animation], animation.framePerSecond, bakeContext).get(animation)!) {
                                 for (let k = 0; k < morphTargetManager.numTargets; ++k) {
                                     combinedAnimationKeys.push(k === i ? animationKey : _GLTFAnimation._CreateConstantMorphKey(animationKey, 0));
                                 }
@@ -502,7 +502,7 @@ export class _GLTFAnimation {
                     let exportAnimation = sampleAnimations.get(mesh)!;
                     if (morphTargetManager.numTargets > 1) {
                         const animationsByMorphTarget = morphAnimations.get(mesh)!;
-                        const keysByAnimation = _GLTFAnimation._AlignMorphKeys(Array.from(animationsByMorphTarget.values()), exportAnimation.framePerSecond);
+                        const keysByAnimation = _GLTFAnimation._AlignMorphKeys(Array.from(animationsByMorphTarget.values()), exportAnimation.framePerSecond, bakeContext);
                         const sampleAnimationKeys = keysByAnimation.get(exportAnimation)!;
                         const numAnimationKeys = sampleAnimationKeys.length;
                         let combinedAnimation: Nullable<Animation> = null;
@@ -561,36 +561,51 @@ export class _GLTFAnimation {
     /**
      * Gets the keys of the animations of the morph targets of a mesh, all at the same frames, as glTF writes the weights
      * of every target at each keyframe, with one interpolation for all of them.
-     * When stepped keys are mixed with other ones the interpolation is linear, and a stepped value is repeated right before the next key.
+     * When the interpolation is not the same everywhere it is linear: a stepped value is repeated right before the next key, and a spline is sampled.
      * @param animations The animations
      * @param framePerSecond The frame rate of the returned keys
+     * @param bakeContext The sampling interval and remaining sample budget for this export
      * @returns The keys of each animation
      */
-    private static _AlignMorphKeys(animations: Animation[], framePerSecond: number): Map<Animation, IAnimationKey[]> {
+    private static _AlignMorphKeys(animations: Animation[], framePerSecond: number, bakeContext: IAnimationBakeContext): Map<Animation, IAnimationKey[]> {
         const firstKeys = animations[0].getKeys();
         const areAligned = animations.every((animation) => {
             const keys = animation.getKeys();
             return animation.framePerSecond === framePerSecond && keys.length === firstKeys.length && keys.every((key, index) => key.frame === firstKeys[index].frame);
         });
-        // The interpolation of the last key is not used
-        const areSteps = animations.flatMap((animation) => animation.getKeys().slice(0, -1)).map((key) => key.interpolation === AnimationKeyInterpolation.STEP);
-        const isStep = areSteps.every((isStepKey) => isStepKey);
-        if (areAligned && (isStep || !areSteps.includes(true))) {
+        const interpolations = new Set(
+            animations.flatMap((animation) => {
+                const keys = animation.getKeys();
+                return keys.slice(1).map((key, index) => _GLTFAnimation._GetSegmentInterpolation(keys[index], key));
+            })
+        );
+        if (areAligned && interpolations.size <= 1) {
             return new Map(animations.map((animation) => [animation, animation.getKeys()]));
         }
 
         // Take the times of the keys of all the animations, as they are written, and the value each animation has there
+        const isStep = !interpolations.has(AnimationSamplerInterpolation.LINEAR) && !interpolations.has(AnimationSamplerInterpolation.CUBICSPLINE);
         const times = new Set<number>();
         const keyFrames = animations.map((animation) => {
             const framesByTime = new Map<number, number>();
+            const frameStep = bakeContext.sampleInterval * animation.framePerSecond;
             let previousKey: IAnimationKey | undefined;
             let previousTime = 0;
             for (const key of animation.getKeys()) {
                 const time = Math.fround(key.frame / animation.framePerSecond);
                 times.add(time);
                 framesByTime.set(time, key.frame);
-                if (!isStep && previousKey?.interpolation === AnimationKeyInterpolation.STEP && time > previousTime) {
-                    times.add(_GLTFAnimation._PreviousFloat32(time));
+                if (!isStep && previousKey && time > previousTime) {
+                    const interpolation = _GLTFAnimation._GetSegmentInterpolation(previousKey, key);
+                    if (interpolation === AnimationSamplerInterpolation.STEP) {
+                        times.add(_GLTFAnimation._PreviousFloat32(time));
+                    } else if (interpolation === AnimationSamplerInterpolation.CUBICSPLINE) {
+                        const sampleCount = Math.ceil((key.frame - previousKey.frame) / frameStep);
+                        _GLTFAnimation._ReserveSamples(bakeContext, sampleCount);
+                        for (let i = 1; i < sampleCount; ++i) {
+                            times.add(Math.fround((previousKey.frame + i * frameStep) / animation.framePerSecond));
+                        }
+                    }
                 }
                 previousKey = key;
                 previousTime = time;
@@ -824,16 +839,9 @@ export class _GLTFAnimation {
             return Math.max(1, Math.ceil(((keyFrames[index + 1]?.frame ?? startFrame) - startFrame) / frameStep));
         };
 
-        let remainingSamples = bakeContext.remainingSamples;
-        const reserveSamples = (count: number) => {
-            remainingSamples -= count;
-            if (!(remainingSamples >= 0)) {
-                throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate or use shouldExportAnimation to export fewer tracks.");
-            }
-        };
         // Check the known budget before evaluating any samples, including user-supplied easing.
         for (let i = 0; i < keyFrames.length; ++i) {
-            reserveSamples(getSampleCount(i, getSparseSpan(i)) + (needsStepHold(i) || mayStartWithJump(i) ? 1 : 0));
+            _GLTFAnimation._ReserveSamples(bakeContext, getSampleCount(i, getSparseSpan(i)) + (needsStepHold(i) || mayStartWithJump(i) ? 1 : 0));
         }
 
         const quaternionCache = Quaternion.Identity();
@@ -894,7 +902,7 @@ export class _GLTFAnimation {
                 if (_GLTFAnimation._PackedQuaternionChangesArc(start, incomingEnd, sourceFlip !== endNegated, convertToRightHanded, isCamera)) {
                     interiorTime = getInteriorTime(startTime, preJump?.time ?? endTime);
                     if (interiorTime !== undefined) {
-                        reserveSamples(1);
+                        _GLTFAnimation._ReserveSamples(bakeContext, 1);
                         sparseSpan = "midpoint";
                     }
                 }
@@ -937,7 +945,6 @@ export class _GLTFAnimation {
                 }
             }
         }
-        bakeContext.remainingSamples = remainingSamples;
     }
 
     private static _PackedQuaternionChangesArc(start: Quaternion, end: Quaternion, flip: boolean, convertToRightHanded: boolean, isCamera: boolean): boolean {
@@ -965,6 +972,13 @@ export class _GLTFAnimation {
             Math.fround(packedStart.z) * Math.fround(packedEnd.z) +
             Math.fround(packedStart.w) * Math.fround(packedEnd.w);
         return flip !== packedDot < 0;
+    }
+
+    private static _ReserveSamples(bakeContext: IAnimationBakeContext, count: number): void {
+        bakeContext.remainingSamples -= count;
+        if (!(bakeContext.remainingSamples >= 0)) {
+            throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate or use shouldExportAnimation to export fewer tracks.");
+        }
     }
 
     private static _PreviousFloat32(value: number): number {
