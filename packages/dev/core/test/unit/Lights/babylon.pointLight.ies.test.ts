@@ -71,6 +71,36 @@ describe("PointLight IES profile", () => {
         return matrix;
     }
 
+    it("binds the same frame for each effect until the parent, the handedness or the profile's width changes", () => {
+        const parent = new TransformNode("parent", scene);
+        parent.computeWorldMatrix(true);
+        const light = new PointLight("point", Vector3.Zero(), scene);
+        light.parent = parent;
+        const profile = loadedTexture();
+        const getSize = vi.spyOn(profile, "getSize").mockReturnValue({ width: 184, height: 1 } as ReturnType<Texture["getSize"]>);
+        light.iesProfileTexture = profile;
+
+        const first = boundFrame(light);
+        const firstFlag = first.updateFlag;
+        // The shaders read the width of the profile from the last element
+        expect(first.m[15]).toBe(184);
+        const again = boundFrame(light);
+        expect(again).toBe(first);
+        expect(again.updateFlag, "not computed again").toBe(firstFlag);
+
+        parent.rotation.x = Math.PI;
+        parent.computeWorldMatrix(true);
+        const flipped = boundFrame(light);
+        expect(flipped.updateFlag, "computed again for the parent").not.toBe(firstFlag);
+        expect(Vector3.TransformNormal(new Vector3(0, 1, 0), flipped).asArray(), "up is the vertical angle 0").toEqual(closeTo([0, 0, 1]));
+        const flippedFlag = flipped.updateFlag;
+
+        scene.useRightHandedSystem = true;
+        expect(boundFrame(light).updateFlag, "computed again for the handedness").not.toBe(flippedFlag);
+        getSize.mockReturnValue({ width: 256, height: 1 } as ReturnType<Texture["getSize"]>);
+        expect(boundFrame(light).m[15]).toBe(256);
+    });
+
     it("binds the profile once it is loaded, with the vertical angle 0 straight down, oriented by the parent", () => {
         const light = new PointLight("point", Vector3.Zero(), scene);
         // Nothing to bind without a profile, or before it loads

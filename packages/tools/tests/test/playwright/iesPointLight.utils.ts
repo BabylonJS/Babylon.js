@@ -11,6 +11,9 @@ const TargetSize = 41;
 // OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
 const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
 
+/** The engines the tests run on: WebGL1 runs in the WebGL2 project, with WebGL2 disabled. */
+type IESEngineName = "webgl1" | "webgl2" | "webgpu";
+
 /** The materials that support IES profiles. */
 type IESMaterialKind = "standard" | "pbr" | "openpbr" | "node";
 
@@ -27,6 +30,23 @@ TILT=NONE
 0
 10 10 5 2 2`;
 
+/**
+ * A type C profile without horizontal symmetry, the same at every vertical angle, with relative intensities of 1, 0.6, 0.1
+ * and 0.3 at the horizontal angles 0, 90, 180 and 270.
+ */
+const AsymmetricProfile = `IES:LM-63-2002
+[TEST] Asymmetric horizontal profile
+TILT=NONE
+1 1000 1 2 5 1 1 0 0 0
+1 1 10
+0 180
+0 90 180 270 360
+10 10
+6 6
+1 1
+3 3
+10 10`;
+
 /** A setup to render. */
 interface IPointCase {
     /** The material of the wall. */
@@ -37,6 +57,10 @@ interface IPointCase {
     shadow: boolean;
     /** Leaves the profile out, for a plain point light. */
     withoutProfile?: boolean;
+    /** The profile of the light: the sphere profile by default. */
+    profile?: "sphere" | "asymmetric";
+    /** The rotation around Y of the parent of the light, after its pitch. */
+    yaw?: number;
 }
 
 /** What a case rendered. */
@@ -56,7 +80,7 @@ interface IPointResult {
  * @param page the page to prepare
  * @param engineName the engine to create
  */
-async function preparePageAsync(page: Page, engineName: "webgl2" | "webgpu"): Promise<void> {
+async function preparePageAsync(page: Page, engineName: IESEngineName): Promise<void> {
     await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
@@ -78,7 +102,7 @@ async function preparePageAsync(page: Page, engineName: "webgl2" | "webgpu"): Pr
  */
 async function renderCaseAsync(page: Page, pointCase: IPointCase): Promise<IPointResult> {
     return await page.evaluate(
-        async ({ pointCase, profile, readyTimeoutMs, size }) => {
+        async ({ pointCase, profiles, readyTimeoutMs, size }) => {
             const BABYLON = window.BABYLON;
             const engine = window.engine!;
             const scene = new BABYLON.Scene(engine);
@@ -104,6 +128,7 @@ async function renderCaseAsync(page: Page, pointCase: IPointCase): Promise<IPoin
 
             const parent = new BABYLON.TransformNode("parent", scene);
             parent.rotation.x = pointCase.pitch;
+            parent.rotation.y = pointCase.yaw ?? 0;
             const light = new BABYLON.PointLight("point", BABYLON.Vector3.Zero(), scene);
             light.parent = parent;
             light.range = 1000;
@@ -121,7 +146,7 @@ async function renderCaseAsync(page: Page, pointCase: IPointCase): Promise<IPoin
                       undefined,
                       null,
                       null,
-                      new TextEncoder().encode(profile),
+                      new TextEncoder().encode(profiles[pointCase.profile ?? "sphere"]),
                       true,
                       undefined,
                       undefined,
@@ -246,20 +271,22 @@ async function renderCaseAsync(page: Page, pointCase: IPointCase): Promise<IPoin
             scene.dispose();
             return result;
         },
-        { pointCase, profile: SphereProfile, readyTimeoutMs: ReadyTimeoutMs, size: TargetSize }
+        { pointCase, profiles: { sphere: SphereProfile, asymmetric: AsymmetricProfile }, readyTimeoutMs: ReadyTimeoutMs, size: TargetSize }
     );
 }
 
 /**
  * Registers the IES point light tests.
- * @param engineName the engine to run the tests with ("webgl2" or "webgpu")
+ * @param engineName the engine to run the tests with
  */
-export function evaluateIESPointLightTests(engineName: "webgl2" | "webgpu") {
+export function evaluateIESPointLightTests(engineName: IESEngineName) {
     test.afterEach(async ({ page }) => {
         await page.evaluate(evaluateDisposeEngine);
     });
 
-    for (const material of ["standard", "pbr", "openpbr", "node"] as const) {
+    // OpenPBRMaterial needs WebGL2
+    const materials: IESMaterialKind[] = engineName === "webgl1" ? ["standard", "pbr", "node"] : ["standard", "pbr", "openpbr", "node"];
+    for (const material of materials) {
         test(`An IES point light lights a wall below and above it by its profile (${material}, ${engineName})`, async ({ page }) => {
             await preparePageAsync(page, engineName);
             // The wall points below and above the light are at the vertical angles 45 and 135 of the profile, where it has the
@@ -293,6 +320,20 @@ export function evaluateIESPointLightTests(engineName: "webgl2" | "webgpu") {
             // A texture that wraps blends the two poles there, giving about 0.6 for both.
             expect(nadir.center / withoutProfile.center, `the vertical angle 0 reads 1: ${message}`).toBeCloseTo(1, 2);
             expect(zenith.center / withoutProfile.center, `the vertical angle 180 reads 0.2: ${message}`).toBeCloseTo(0.2, 2);
+        });
+
+        test(`An IES point light reads the horizontal angles 90 and 270 (${material}, ${engineName})`, async ({ page }) => {
+            await preparePageAsync(page, engineName);
+            // The wall straight ahead (+Z) is at the horizontal angle 90 of the light, counterclockwise from its local X seen
+            // from above, and at 270 with the parent turned half a turn around Y. Both directions have an x of 0 in the light's
+            // photometric frame. The profile has 0.6 at 90 and 0.3 at 270.
+            const at90 = await renderCaseAsync(page, { material, pitch: 0, shadow: false, profile: "asymmetric" });
+            const at270 = await renderCaseAsync(page, { material, pitch: 0, yaw: Math.PI, shadow: false, profile: "asymmetric" });
+            const message = JSON.stringify({ at90: at90.center, at270: at270.center });
+
+            expect(at90.defines, message).toContain("#define IESLIGHTTEXTURE0");
+            expect(at270.center, message).toBeGreaterThan(0.001);
+            expect(at90.center / at270.center, `the horizontal angle 90 is twice as bright as 270: ${message}`).toBeCloseTo(2, 1);
         });
     }
 
