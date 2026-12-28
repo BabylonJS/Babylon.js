@@ -399,6 +399,36 @@ describe("KTX2 textures uploaded as stored", () => {
         expect(warnings).toEqual([expect.stringContaining("transparent"), expect.stringContaining("transparent")]);
     });
 
+    it("checks only the texels within the level in the blocks of the last column and row of a BC1 RGB level on WebGPU", async () => {
+        const fourColorBlock = [0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        // a three-color block with index 3 at the texels given as [column, row], and 0 elsewhere
+        const threeColorBlock = (...texels: number[][]) => {
+            const block = [0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00];
+            for (const [column, row] of texels) {
+                block[4 + row] |= 3 << (2 * column);
+            }
+            return block;
+        };
+        // a 12x8 texture with its full chain: 3x2 blocks, then the 6x4 level in 2 blocks whose second has 2 columns within the
+        // level, then the 3x2 level in a block with 3 columns and 2 rows within it, then the 1x1 level
+        const bc1 = (secondLevel: number[][], thirdLevel: number[]) =>
+            createKtx2({
+                vkFormat: VK_FORMAT_BC1_RGB_UNORM_BLOCK,
+                width: 12,
+                height: 8,
+                levels: [Uint8Array.from(Array(6).fill(fourColorBlock).flat()), Uint8Array.from(secondLevel.flat()), Uint8Array.from(thirdLevel), Uint8Array.from(fourColorBlock)],
+            });
+        setup();
+        Object.defineProperty(engine, "isWebGPU", { value: true });
+
+        // index 3 only past the right edge of the 6x4 level, and past the right and bottom edges of the 3x2 level
+        expect((await load(bc1([fourColorBlock, threeColorBlock([2, 0], [3, 3])], threeColorBlock([3, 0], [0, 2], [2, 3])))).result.loadFailed).toBe(false);
+        // index 3 within the level: in the first block, which is whole, then in the last column, then in the last row
+        expect((await load(bc1([threeColorBlock([3, 0]), fourColorBlock], fourColorBlock))).result.loadFailed).toBe(true);
+        expect((await load(bc1([fourColorBlock, threeColorBlock([1, 3])], fourColorBlock))).result.loadFailed).toBe(true);
+        expect((await load(bc1([fourColorBlock, fourColorBlock], threeColorBlock([2, 1])))).result.loadFailed).toBe(true);
+    });
+
     it("uploads BC5 with the RGTC2 format when the engine has the rgtc capability, and fails without it", async () => {
         const levels = [level(16, 1), level(16, 2), level(16, 3)];
         const file = createKtx2({ vkFormat: VK_FORMAT_BC5_UNORM_BLOCK, width: 4, height: 4, levels });
