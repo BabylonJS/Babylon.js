@@ -1818,6 +1818,11 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         const serializationObject = super.serialize();
 
         serializationObject.renderTargetSize = this.getRenderSize();
+        // written only when not the default, as the format: some formats exist only with a given type (packed RGB with 10F_11F_11F_REV)
+        const type = this._renderTargetOptions?.type;
+        if (type !== undefined && type !== Constants.TEXTURETYPE_UNSIGNED_BYTE) {
+            serializationObject.textureType = type;
+        }
         serializationObject.renderList = [];
 
         if (this.renderList) {
@@ -1963,9 +1968,16 @@ export function RegisterRenderTargetTexture(): void {
         this._engine.setDepthStencilTexture(this._samplers[channel], this._uniforms[channel], texture, channel);
     };
 
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    Texture._CreateRenderTargetTexture = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean, creationFlags?: number) => {
-        return new RenderTargetTexture(name, renderTargetSize, scene, generateMipMaps);
+    Texture._CreateRenderTargetTexture = (
+        name: string,
+        renderTargetSize: number,
+        scene: Scene,
+        generateMipMaps: boolean,
+        creationFlags?: number,
+        format?: number,
+        type?: number
+    ) => {
+        return new RenderTargetTexture(name, renderTargetSize, scene, { generateMipMaps, format, type });
     };
 }
 

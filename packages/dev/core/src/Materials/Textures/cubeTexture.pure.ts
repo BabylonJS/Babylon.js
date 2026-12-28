@@ -494,6 +494,20 @@ export class CubeTexture extends BaseTexture {
     }
 
     /**
+     * Serialize the texture into a JSON representation that can be parsed later on.
+     * @param allowEmptyName True to force serialization even if name is empty. Default: false
+     * @returns the JSON representation of the texture
+     */
+    public override serialize(allowEmptyName = false): any {
+        const serializationObject = super.serialize(allowEmptyName);
+        // written only when not the default, so that cube textures loaded as RGBA serialize as before
+        if (serializationObject && this._format !== Constants.TEXTUREFORMAT_RGBA) {
+            serializationObject.format = this._format;
+        }
+        return serializationObject;
+    }
+
+    /**
      * Makes a clone, or deep copy, of the cube texture
      * @returns a new cube texture
      */
@@ -585,7 +599,7 @@ export function CubeTextureParse(parsedTexture: any, scene: Scene, rootUrl: stri
                 parsedTexture.files || null,
                 null,
                 null,
-                undefined,
+                parsedTexture.format,
                 prefiltered,
                 parsedTexture.forcedExtension
             );
