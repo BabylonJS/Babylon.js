@@ -1,7 +1,9 @@
 import { NullEngine } from "core/Engines";
 import { VertexBuffer } from "core/Buffers/buffer";
+import { MultiMaterial } from "core/Materials/multiMaterial";
+import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths";
-import { Mesh, MeshBuilder, VertexData } from "core/Meshes";
+import { Mesh, MeshBuilder, SubMesh, VertexData } from "core/Meshes";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -34,6 +36,23 @@ describe("Mesh without an index buffer", () => {
         return mesh;
     };
 
+    // Some faces of the box are not drawn, and the sub meshes are not in the order of the vertices
+    const setSubMeshes = (mesh: Mesh) => {
+        const indexCount = mesh.getTotalIndices();
+        mesh.releaseSubMeshes();
+        for (const [materialIndex, start, count] of [
+            [0, 12, 6],
+            [1, 3, 3],
+        ]) {
+            if (indexCount) {
+                new SubMesh(materialIndex, 0, mesh.getTotalVertices(), start, count, mesh);
+            } else {
+                new SubMesh(materialIndex, start, count, 0, 0, mesh);
+            }
+        }
+        return mesh;
+    };
+
     const getDrawnVertices = (mesh: Mesh) => {
         const positions = mesh.getVerticesData(VertexBuffer.PositionKind)!;
         const indices = mesh.getIndices()!;
@@ -62,6 +81,52 @@ describe("Mesh without an index buffer", () => {
         const merged = Mesh.MergeMeshes(meshes, true, false, undefined, subdivideWithSubMeshes, multiMultiMaterials)!;
 
         expect(getDrawnVertices(merged)).toEqual(drawnVertices);
+    });
+
+    it.each([
+        ["no index buffer", () => createUnIndexedMesh(0)],
+        ["an index buffer", () => MeshBuilder.CreateBox("box", { size: 1 }, scene)],
+    ])("keeps the sub meshes of a mesh with %s when it is merged into a multi material", (_, createMesh) => {
+        const createMaterial = (name: string) => new StandardMaterial(name, scene);
+        const withMultiMaterial = setSubMeshes(createMesh());
+        const multiMaterial = new MultiMaterial("multi", scene);
+        multiMaterial.subMaterials = [createMaterial("first"), createMaterial("second")];
+        withMultiMaterial.material = multiMaterial;
+        const withMaterial = setSubMeshes(createMesh());
+        withMaterial.material = createMaterial("third");
+        const last = createMesh();
+        last.material = createMaterial("fourth");
+        const meshes = [withMultiMaterial, withMaterial, last];
+        const drawnVertices = meshes.flatMap(getDrawnVertices);
+        expect(drawnVertices.length).toBe(9 + 9 + 36);
+
+        const merged = Mesh.MergeMeshes(meshes, true, false, undefined, false, true)!;
+
+        expect(getDrawnVertices(merged)).toEqual(drawnVertices);
+        expect(merged.subMeshes.map((subMesh) => subMesh.getMaterial()!.name)).toEqual(["first", "second", "third", "third", "fourth"]);
+    });
+
+    it("keeps its sub meshes when it is merged without a material", () => {
+        const meshes = [setSubMeshes(createUnIndexedMesh(0)), createUnIndexedMesh(5)];
+        const drawnVertices = meshes.flatMap(getDrawnVertices);
+
+        const merged = Mesh.MergeMeshes(meshes, true, false, undefined, false, true)!;
+
+        expect(getDrawnVertices(merged)).toEqual(drawnVertices);
+    });
+
+    it.each(["convertToFlatShadedMesh", "convertToUnIndexedMesh"] as const)("keeps its sub meshes in %s", (method) => {
+        const mesh = setSubMeshes(createUnIndexedMesh(0));
+        const drawnVertices = getDrawnVertices(mesh);
+        expect(drawnVertices.length).toBe(9);
+
+        mesh[method]();
+
+        expect(getDrawnVertices(mesh)).toEqual(drawnVertices);
+        expect(mesh.subMeshes.map((subMesh) => [subMesh.materialIndex, subMesh.indexStart, subMesh.indexCount])).toEqual([
+            [0, 12, 6],
+            [1, 3, 3],
+        ]);
     });
 
     it.each(["convertToFlatShadedMesh", "convertToUnIndexedMesh"] as const)("keeps its vertices in %s", (method) => {
