@@ -73,7 +73,7 @@ import { EnumerateFloatValues, AreIndices32Bits } from "core/Buffers/bufferUtils
 import { type Bone, type Skeleton } from "core/Bones";
 import { _GLTFAnimation, type IAnimationBakeContext } from "./glTFAnimation";
 import { type MorphTarget } from "core/Morph";
-import { BuildMorphTargetBuffers, type IMorphTargetData } from "./glTFMorphTargetsUtilities";
+import { BuildMorphTargetBuffers, GetMorphTargetAttributes, type IMorphTargetData } from "./glTFMorphTargetsUtilities";
 import { LinesMesh } from "core/Meshes/linesMesh";
 import { GreasedLineBaseMesh } from "core/Meshes/GreasedLine/greasedLineBaseMesh";
 import { Color3, Color4 } from "core/Maths/math.color";
@@ -1901,7 +1901,7 @@ export class GLTFExporter {
                 if (morphTargets) {
                     primitive.targets = [];
                     for (const gltfMorphTarget of morphTargets) {
-                        primitive.targets.push(gltfMorphTarget.attributes);
+                        primitive.targets.push(GetMorphTargetAttributes(gltfMorphTarget, subMesh.verticesStart, subMesh.verticesCount, this._bufferManager, this._accessors));
                     }
                 }
 
