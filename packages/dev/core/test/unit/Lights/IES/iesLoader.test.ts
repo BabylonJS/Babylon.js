@@ -370,6 +370,31 @@ describe("LoadIESData validation", () => {
         expect(() => LoadIESData(new TextEncoder().encode(source))).toThrow(/"2oops"/);
     });
 
+    it("rejects a number too large to represent", () => {
+        const source = new TextDecoder().decode(createTypeCIesData([0, 90], [0], [[4, 2]])).replace(/2$/, "1e309");
+
+        expect(() => LoadIESData(new TextEncoder().encode(source))).toThrow(/"1e309"/);
+    });
+
+    it("rejects a long malformed number without backtracking over its digits", () => {
+        const token = "1".repeat(20000) + "x";
+        const source = new TextDecoder().decode(createTypeCIesData([0, 90], [0], [[4, 2]])).replace(/2$/, token);
+
+        const start = performance.now();
+        expect(() => LoadIESData(new TextEncoder().encode(source))).toThrow(/is not a number/);
+        expect(performance.now() - start).toBeLessThan(250);
+    });
+
+    it("reads numbers separated by commas as it reads numbers separated by whitespace", () => {
+        const spaced = createTypeCIesData([0, 30, 90], [0], [[4, 3, 2]]);
+        const source = new TextDecoder()
+            .decode(spaced)
+            .replace(/4 3 2$/, "4, 3,2")
+            .replace(/0 30 90/, "0,30, 90");
+
+        expect(Array.from(LoadIESData(new TextEncoder().encode(source)).data)).toEqual(Array.from(LoadIESData(spaced).data));
+    });
+
     it("reads every form of decimal number", () => {
         const source = new TextDecoder().decode(createTypeCIesData([0, 90], [0], [[4, 2]])).replace(/4 2$/, "+4.0E0 .2e+1");
 
