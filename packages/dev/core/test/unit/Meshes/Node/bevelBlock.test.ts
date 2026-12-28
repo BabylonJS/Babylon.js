@@ -557,6 +557,44 @@ describe("BevelBlock", () => {
         expect(result.materialInfos?.reduce((sum, materialInfo) => sum + materialInfo.indexCount, 0)).toBe(result.indices!.length);
     });
 
+    it("keeps material info on a mesh with more indices than a call can take as arguments", () => {
+        // Over 125k indices in one material group: spreading the group into
+        // push() threw "RangeError: Maximum call stack size exceeded"
+        const box = buildBox();
+        const boxPositions = Array.from(box.positions!);
+        const boxNormals = Array.from(box.normals!);
+        const boxIndices = Array.from(box.indices!);
+        const boxVertexCount = boxPositions.length / 3;
+        const boxCount = 1000;
+        const source = new VertexData();
+        const positions: number[] = [];
+        const normals: number[] = [];
+        const indices: number[] = [];
+
+        for (let boxIndex = 0; boxIndex < boxCount; boxIndex++) {
+            for (let index = 0; index < boxPositions.length; index += 3) {
+                positions.push(boxPositions[index] + boxIndex * 3, boxPositions[index + 1], boxPositions[index + 2]);
+            }
+            for (const normal of boxNormals) {
+                normals.push(normal);
+            }
+            for (const index of boxIndices) {
+                indices.push(index + boxIndex * boxVertexCount);
+            }
+        }
+
+        source.positions = positions;
+        source.normals = normals;
+        source.indices = indices;
+        source.materialInfos = [createMaterialInfo(1, 0, indices.length, positions.length / 3)];
+
+        const result = buildBeveledVertexData(source, 0.1, 1, 30);
+
+        expect(result.indices!.length).toBeGreaterThan(140000);
+        expect(result.materialInfos?.map((materialInfo) => materialInfo.materialIndex)).toEqual([1]);
+        expect(result.materialInfos![0].indexCount).toBe(result.indices!.length);
+    });
+
     // The left side of the box follows one set of joints and the right side another one
     function buildSkinnedBox() {
         const source = buildBox();
