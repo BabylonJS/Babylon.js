@@ -4,6 +4,8 @@ import { MultiMaterial } from "core/Materials/multiMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths";
 import { Mesh, MeshBuilder, SubMesh, VertexData } from "core/Meshes";
+import { MorphTarget } from "core/Morph/morphTarget";
+import { MorphTargetManager } from "core/Morph/morphTargetManager";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -140,5 +142,65 @@ describe("Mesh without an index buffer", () => {
         expect(getDrawnVertices(mesh)).toEqual(drawnVertices);
         const newNormals = mesh.getVerticesData(VertexBuffer.NormalKind)!;
         expect(normals.every((value, index) => Math.abs(value - newNormals[index]) < 1e-6)).toBe(true);
+    });
+
+    describe.each([
+        ["without an index buffer", () => createUnIndexedMesh(0)],
+        ["that is flat shaded", () => MeshBuilder.CreateBox("box", { size: 1 }, scene).convertToFlatShadedMesh()],
+    ])("%s", (_, createMesh) => {
+        /** The values of a vertex buffer or a morph target, grouped by triangle and vertex in the order they are drawn. */
+        const getTriangles = (data: ArrayLike<number>, size: number) =>
+            Array.from({ length: data.length / size / 3 }, (_triangle, triangle) =>
+                [0, 1, 2].map((vertex) => Array.from({ length: size }, (_component, component) => data[(triangle * 3 + vertex) * size + component]))
+            );
+
+        /** Positive if the front faces of a closed mesh face outwards. */
+        const getVolume = (mesh: Mesh) => {
+            const matrix = mesh.computeWorldMatrix(true);
+            let volume = 0;
+            for (const triangle of getTriangles(mesh.getVerticesData(VertexBuffer.PositionKind)!, 3)) {
+                const [a, b, c] = triangle.map((position) => Vector3.TransformCoordinates(Vector3.FromArray(position), matrix));
+                volume -= Vector3.Dot(a, Vector3.Cross(b, c)) / 6;
+            }
+            // A mirrored world matrix reverses the front faces when the mesh is drawn
+            return volume * Math.sign(matrix.determinant());
+        };
+
+        it("flips its faces with all the data of the vertices", () => {
+            const mesh = createMesh();
+            mesh.releaseSubMeshes();
+            SubMesh.AddToMesh(0, 12, 6, 12, 6, mesh);
+            SubMesh.AddToMesh(1, 3, 3, 3, 3, mesh);
+            const target = new MorphTarget("target", 1, scene);
+            target.setPositions(mesh.getVerticesData(VertexBuffer.PositionKind)!.map((value, index) => value + index));
+            mesh.morphTargetManager = new MorphTargetManager(scene);
+            mesh.morphTargetManager.addTarget(target);
+
+            const getData = () => [
+                getTriangles(mesh.getVerticesData(VertexBuffer.PositionKind)!, 3),
+                getTriangles(mesh.getVerticesData(VertexBuffer.NormalKind)!, 3),
+                getTriangles(mesh.getVerticesData(VertexBuffer.UVKind)!, 2),
+                getTriangles(target.getPositions()!, 3),
+            ];
+            const getRanges = () => mesh.subMeshes.map((subMesh) => [subMesh.materialIndex, subMesh.verticesStart, subMesh.verticesCount]);
+            const expected = getData().map((triangles) => triangles.map(([a, b, c]) => [a, c, b]));
+            const ranges = getRanges();
+
+            mesh.flipFaces();
+
+            expect(getData()).toEqual(expected);
+            expect(getRanges()).toEqual(ranges);
+            expect(mesh.isUnIndexed).toBe(true);
+        });
+
+        it("still faces outwards when a mirrored transform is baked", () => {
+            const mesh = createMesh();
+            mesh.scaling.x = -2;
+            expect(getVolume(mesh)).toBeCloseTo(2);
+
+            mesh.bakeCurrentTransformIntoVertices();
+
+            expect(getVolume(mesh)).toBeCloseTo(2);
+        });
     });
 });

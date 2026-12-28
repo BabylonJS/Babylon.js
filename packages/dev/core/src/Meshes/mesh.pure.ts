@@ -5027,9 +5027,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             : { start: subMesh.indexStart, count: subMesh.indexCount };
     }
 
-    private _convertToUnIndexedMesh(flattenNormals: boolean = false): Mesh {
+    private _convertToUnIndexedMesh(flattenNormals: boolean = false, indices: IndicesArray = this._getDrawnIndices(true)): Mesh {
         const kinds = this.getVerticesDataKinds().filter((kind) => !this.getVertexBuffer(kind)?.getIsInstanced());
-        const indices = this._getDrawnIndices(true);
         const data: { [kind: string]: FloatArray } = {};
 
         const separateVertices = (data: FloatArray, size: number): Float32Array => {
@@ -5160,15 +5159,21 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this.setVerticesData(VertexBuffer.NormalKind, vertexData.normals, this.isVertexBufferUpdatable(VertexBuffer.NormalKind));
         }
 
-        if (vertexData.indices) {
+        const indices = this.isUnIndexed ? Array.from({ length: this.getTotalVertices() }, (_, index) => index) : vertexData.indices;
+        if (indices) {
             let temp;
-            for (i = 0; i < vertexData.indices.length; i += 3) {
+            for (i = 0; i < indices.length; i += 3) {
                 // reassign indices
-                temp = vertexData.indices[i + 1];
-                vertexData.indices[i + 1] = vertexData.indices[i + 2];
-                vertexData.indices[i + 2] = temp;
+                temp = indices[i + 1];
+                indices[i + 1] = indices[i + 2];
+                indices[i + 2] = temp;
             }
-            this.setIndices(vertexData.indices, null, this.isVertexBufferUpdatable(VertexBuffer.PositionKind), true);
+            if (this.isUnIndexed) {
+                // The index buffer is not used to draw the mesh, the vertices have to change places
+                this._convertToUnIndexedMesh(false, indices);
+            } else {
+                this.setIndices(indices, null, this.isVertexBufferUpdatable(VertexBuffer.PositionKind), true);
+            }
         }
 
         return this;
