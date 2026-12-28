@@ -16,13 +16,17 @@ export interface IWebGPUGeometryVertexStateCache {
     /** @internal */
     geometryVersion: number;
     /** @internal */
-    bufferStateVersion: number;
-    /** @internal */
     maxStride: number;
     /** @internal */
     emptyVertexBuffer: VertexBuffer;
     /** @internal */
     hasMissingBuffer: boolean;
+    /** @internal */
+    watchedBuffers: Buffer[];
+    /** @internal */
+    watchedBufferVersions: Int32Array;
+    /** @internal */
+    watchedBufferCount: number;
     /** @internal */
     mergedBuffers: VertexBuffer[];
     /** @internal */
@@ -50,10 +54,10 @@ export interface IWebGPUVertexStateOwner {
  */
 export class Buffer {
     /**
-     * Monotonic version bumped whenever a Buffer or aligned VertexBuffer creates, rebuilds, or disposes its GPU resource.
+     * Monotonic version bumped whenever this Buffer (or a VertexBuffer backed by it) mutates its GPU resource or pipeline layout state.
      * @internal
      */
-    public static _StateVersion = 1;
+    public _stateVersion = 1;
 
     private _engine: AbstractEngine;
     private _buffer: Nullable<DataBuffer>;
@@ -225,7 +229,7 @@ export class Buffer {
             } else {
                 this._buffer = this._engine.createVertexBuffer(data, undefined, this._label);
             }
-            Buffer._StateVersion++;
+            this._stateVersion++;
         } else if (this._updatable) {
             // update buffer
             this._engine.updateDynamicVertexBuffer(this._buffer, data);
@@ -247,15 +251,15 @@ export class Buffer {
                 } else {
                     this._buffer = this._engine.createVertexBuffer(this._buffer.capacity, undefined, this._label);
                 }
-                Buffer._StateVersion++;
+                this._stateVersion++;
                 return;
             }
             Logger.Warn(`Missing data for buffer "${this._label}" ${this._buffer ? "(uniqueId: " + this._buffer.uniqueId + ")" : ""}. Buffer reconstruction failed.`);
             this._buffer = null;
-            Buffer._StateVersion++;
+            this._stateVersion++;
         } else {
             this._buffer = null;
-            Buffer._StateVersion++;
+            this._stateVersion++;
             this.create(this._data);
         }
     }
@@ -330,7 +334,7 @@ export class Buffer {
             this._isDisposed = true;
             this._data = null;
             this._buffer = null;
-            Buffer._StateVersion++;
+            this._stateVersion++;
         }
     }
 }
@@ -684,6 +688,9 @@ export class VertexBuffer {
             ((this._instanced ? 1 : 0) << 6) +
             /* keep 5 bits free */
             (this.byteStride << 12);
+        if (this._buffer) {
+            this._buffer._stateVersion++;
+        }
     }
 
     /** @internal */

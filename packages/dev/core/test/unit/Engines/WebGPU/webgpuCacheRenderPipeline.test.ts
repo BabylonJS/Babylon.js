@@ -751,7 +751,7 @@ describe("WebGPUCacheRenderPipeline", () => {
                 expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0)).toBe(mergedPipeline);
                 expect(cache.vertexBuffers).toEqual([posVB]);
 
-                // Rebuild underlying buffer (e.g. context/device restore) -> invalidates Buffer._StateVersion
+                // Rebuild underlying buffer (e.g. context/device restore) -> invalidates Buffer._stateVersion
                 posVB._rebuild();
                 bindGeometryToCache(geometry, litEffect);
                 expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0)).toBe(mergedPipeline);
@@ -772,6 +772,97 @@ describe("WebGPUCacheRenderPipeline", () => {
                 overrideNormVB.dispose();
             } finally {
                 WebGPUCacheRenderPipeline.LogErrorIfNoVertexBuffer = prevLog;
+                scene.dispose();
+                nullEngine.dispose();
+            }
+        });
+
+        it("invalidates cached Geometry vertex state when VertexBuffer.instanceDivisor toggles stepMode in place", () => {
+            const nullEngine = createEngineWithGpuResources();
+            const scene = new Scene(nullEngine);
+            try {
+                const geometry = new Geometry("divisor-geom", scene);
+                const posVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), ConcreteVertexBuffer.PositionKind, false);
+                const normVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), ConcreteVertexBuffer.NormalKind, false);
+                geometry.setVerticesBuffer(posVB, 3);
+                geometry.setVerticesBuffer(normVB, 3);
+
+                const litEffect = createMockEffect(301, ["position", "normal"]);
+                bindGeometryToCache(geometry, litEffect);
+                const perVertexPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                expect(vi.mocked(device.createRenderPipeline).mock.lastCall?.[0].vertex.buffers).toEqual([
+                    expect.objectContaining({ stepMode: "vertex" }),
+                    expect.objectContaining({ stepMode: "vertex" }),
+                ]);
+
+                // Toggle instanceDivisor in place on the same VertexBuffer and underlying Buffer
+                geometry.getVertexBuffer(ConcreteVertexBuffer.NormalKind)!.instanceDivisor = 1;
+                bindGeometryToCache(geometry, litEffect);
+                const instancedNormalPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0);
+                expect(instancedNormalPipeline).not.toBe(perVertexPipeline);
+                expect(vi.mocked(device.createRenderPipeline).mock.lastCall?.[0].vertex.buffers).toEqual([
+                    expect.objectContaining({ stepMode: "vertex" }),
+                    expect.objectContaining({ stepMode: "instance" }),
+                ]);
+
+                // Toggle back to per-vertex -> returns to the cached per-vertex pipeline
+                geometry.getVertexBuffer(ConcreteVertexBuffer.NormalKind)!.instanceDivisor = 0;
+                bindGeometryToCache(geometry, litEffect);
+                expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, litEffect, 1, 0)).toBe(perVertexPipeline);
+            } finally {
+                scene.dispose();
+                nullEngine.dispose();
+            }
+        });
+
+        it("keeps Geometry vertex state cached when unrelated buffers are created, rebuilt, or disposed, and invalidates on aligned buffer re-creation", () => {
+            const nullEngine = createEngineWithGpuResources();
+            vi.spyOn(nullEngine, "createDynamicVertexBuffer").mockImplementation(() => new WebGPUDataBuffer({} as GPUBuffer));
+            nullEngine._features.forceVertexBufferStrideAndOffsetMultiple4Bytes = true;
+            const scene = new Scene(nullEngine);
+            try {
+                const geometry = new Geometry("scoped-geom", scene);
+                const posVB = new ConcreteVertexBuffer(nullEngine, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), ConcreteVertexBuffer.PositionKind, false);
+                const colors3VB = new ConcreteVertexBuffer(nullEngine, new Uint8Array([255, 0, 0, 0, 255, 0, 0, 0, 255]), "colors3", {
+                    updatable: true,
+                    stride: 3,
+                    size: 3,
+                    type: ConcreteVertexBuffer.UNSIGNED_BYTE,
+                    normalized: true,
+                    useBytes: true,
+                });
+                geometry.setVerticesBuffer(posVB, 3);
+                geometry.setVerticesBuffer(colors3VB, 3);
+
+                const colorEffect = createMockEffect(401, ["position", "colors3"]);
+                bindGeometryToCache(geometry, colorEffect);
+                const pipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, colorEffect, 1, 0);
+
+                // Creating, rebuilding, and disposing an unrelated Buffer must not evict geometry's cached vertex state
+                const unrelatedBuffer = new Buffer(nullEngine, new Float32Array([1, 2, 3, 4]), true, 4);
+                unrelatedBuffer._rebuild();
+                unrelatedBuffer.dispose();
+
+                const effectiveBufferDesc = Object.getOwnPropertyDescriptor(ConcreteVertexBuffer.prototype, "effectiveBuffer")!;
+                const effectiveBufferGetterSpy = vi.fn(effectiveBufferDesc.get!);
+                Object.defineProperty(ConcreteVertexBuffer.prototype, "effectiveBuffer", {
+                    ...effectiveBufferDesc,
+                    get: effectiveBufferGetterSpy,
+                });
+                try {
+                    bindGeometryToCache(geometry, colorEffect);
+                    expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, colorEffect, 1, 0)).toBe(pipeline);
+                    expect(effectiveBufferGetterSpy).not.toHaveBeenCalled();
+
+                    // Updating the 3-byte-stride VertexBuffer recreates its 4-byte-aligned GPU buffer -> invalidates geometry's cache
+                    colors3VB.update(new Uint8Array([0, 0, 255, 255, 0, 0, 0, 255, 0]));
+                    bindGeometryToCache(geometry, colorEffect);
+                    expect(cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, colorEffect, 1, 0)).toBe(pipeline);
+                    expect(effectiveBufferGetterSpy).toHaveBeenCalled();
+                } finally {
+                    Object.defineProperty(ConcreteVertexBuffer.prototype, "effectiveBuffer", effectiveBufferDesc);
+                }
+            } finally {
                 scene.dispose();
                 nullEngine.dispose();
             }

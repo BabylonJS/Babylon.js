@@ -5,7 +5,7 @@ import { Constants } from "../constants";
 import * as WebGPUConstants from "./webgpuConstants";
 import { type Effect } from "../../Materials/effect";
 import { type InternalTexture } from "../../Materials/Textures/internalTexture";
-import { Buffer, type IWebGPUGeometryVertexStateCache, type IWebGPUVertexStateOwner, VertexBuffer } from "../../Buffers/buffer.pure";
+import { type Buffer, type IWebGPUGeometryVertexStateCache, type IWebGPUVertexStateOwner, VertexBuffer } from "../../Buffers/buffer.pure";
 import { type DataBuffer } from "../../Buffers/dataBuffer";
 import { type Nullable } from "../../types";
 import { type WebGPUHardwareTexture } from "./webgpuHardwareTexture";
@@ -1032,42 +1032,66 @@ export abstract class WebGPUCacheRenderPipeline {
         }
     }
 
+    private static _AddWatchedBuffer(watchedBuffers: Buffer[], watchedVersions: Int32Array, watchedCount: number, buffer: Nullable<Buffer> | undefined): number {
+        if (!buffer) {
+            return watchedCount;
+        }
+        for (let w = 0; w < watchedCount; w++) {
+            if (watchedBuffers[w] === buffer) {
+                return watchedCount;
+            }
+        }
+        watchedBuffers[watchedCount] = buffer;
+        watchedVersions[watchedCount] = buffer._stateVersion;
+        return watchedCount + 1;
+    }
+
+    private static _MatchesGeometryVertexStateSlot(
+        slot: Nullable<IWebGPUGeometryVertexStateCache>,
+        effectId: number,
+        geometryVersion: number,
+        maxStride: number,
+        emptyVB: VertexBuffer,
+        logMissing: boolean
+    ): slot is IWebGPUGeometryVertexStateCache {
+        if (
+            !slot ||
+            slot.effectId !== effectId ||
+            slot.geometryVersion !== geometryVersion ||
+            slot.maxStride !== maxStride ||
+            slot.emptyVertexBuffer !== emptyVB ||
+            (slot.hasMissingBuffer && logMissing)
+        ) {
+            return false;
+        }
+        const watchedBuffers = slot.watchedBuffers;
+        const watchedVersions = slot.watchedBufferVersions;
+        const watchedCount = slot.watchedBufferCount;
+        for (let i = 0; i < watchedCount; i++) {
+            if (watchedBuffers[i]._stateVersion !== watchedVersions[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private _setVertexState(effect: Effect): void {
         const currStateLen = this._statesLength;
         let newNumStates = StatePosition.VertexState;
 
         const geometry = this._geometry;
         const overrideVertexBuffers = this._overrideVertexBuffers;
-        const bufferStateVersion = Buffer._StateVersion;
         if (geometry && !overrideVertexBuffers) {
             const effectId = effect.uniqueId;
             const geometryVersion = geometry._vertexBuffersVersion;
             const maxStride = this._kMaxVertexBufferStride;
             const emptyVB = this._emptyVertexBuffer;
             const logMissing = WebGPUCacheRenderPipeline.LogErrorIfNoVertexBuffer;
-            const slot0 = geometry._webgpuVertexStateSlot0;
-            const slot1 = geometry._webgpuVertexStateSlot1;
             let hit: Nullable<IWebGPUGeometryVertexStateCache> = null;
-            if (
-                slot0 &&
-                slot0.effectId === effectId &&
-                slot0.geometryVersion === geometryVersion &&
-                slot0.bufferStateVersion === bufferStateVersion &&
-                slot0.maxStride === maxStride &&
-                slot0.emptyVertexBuffer === emptyVB &&
-                !(slot0.hasMissingBuffer && logMissing)
-            ) {
-                hit = slot0;
-            } else if (
-                slot1 &&
-                slot1.effectId === effectId &&
-                slot1.geometryVersion === geometryVersion &&
-                slot1.bufferStateVersion === bufferStateVersion &&
-                slot1.maxStride === maxStride &&
-                slot1.emptyVertexBuffer === emptyVB &&
-                !(slot1.hasMissingBuffer && logMissing)
-            ) {
-                hit = slot1;
+            if (WebGPUCacheRenderPipeline._MatchesGeometryVertexStateSlot(geometry._webgpuVertexStateSlot0, effectId, geometryVersion, maxStride, emptyVB, logMissing)) {
+                hit = geometry._webgpuVertexStateSlot0;
+            } else if (WebGPUCacheRenderPipeline._MatchesGeometryVertexStateSlot(geometry._webgpuVertexStateSlot1, effectId, geometryVersion, maxStride, emptyVB, logMissing)) {
+                hit = geometry._webgpuVertexStateSlot1;
             }
 
             if (hit) {
@@ -1109,6 +1133,7 @@ export abstract class WebGPUCacheRenderPipeline {
         let currentGPUBuffer;
         let numVertexBuffers = 0;
         let hasMissingBuffer = false;
+        let canCacheGeometry = geometry !== null && !overrideVertexBuffers;
         for (let index = 0; index < attributes.length; index++) {
             const location = locations[index];
             const attributeName = attributes[index];
@@ -1123,6 +1148,8 @@ export abstract class WebGPUCacheRenderPipeline {
                         `No vertex buffer is provided for the "${attributeName}" attribute. A default empty vertex buffer will be used, but this may generate errors in some browsers.`
                     );
                 }
+            } else if (canCacheGeometry && !vertexBuffer._buffer) {
+                canCacheGeometry = false;
             }
 
             const buffer = vertexBuffer.effectiveBuffer?.underlyingResource;
@@ -1154,7 +1181,7 @@ export abstract class WebGPUCacheRenderPipeline {
 
         this.vertexBuffers.length = numVertexBuffers;
 
-        if (geometry && !overrideVertexBuffers) {
+        if (geometry && canCacheGeometry) {
             const stateWordCount = newNumStates - StatePosition.VertexState;
             const effectId = effect.uniqueId;
             let targetSlot: Nullable<IWebGPUGeometryVertexStateCache>;
@@ -1171,6 +1198,7 @@ export abstract class WebGPUCacheRenderPipeline {
                 targetSlot = useSlot1 ? geometry._webgpuVertexStateSlot1 : geometry._webgpuVertexStateSlot0;
             }
 
+            const maxWatched = Math.max(attributes.length * 2, 1);
             if (!targetSlot) {
                 const stateWords = new Int32Array(stateWordCount);
                 for (let i = 0; i < stateWordCount; i++) {
@@ -1183,10 +1211,12 @@ export abstract class WebGPUCacheRenderPipeline {
                 targetSlot = {
                     effectId,
                     geometryVersion: geometry._vertexBuffersVersion,
-                    bufferStateVersion,
                     maxStride: this._kMaxVertexBufferStride,
                     emptyVertexBuffer: this._emptyVertexBuffer,
                     hasMissingBuffer,
+                    watchedBuffers: [],
+                    watchedBufferVersions: new Int32Array(maxWatched),
+                    watchedBufferCount: 0,
                     mergedBuffers,
                     stateWords,
                     stateWordCount,
@@ -1204,17 +1234,30 @@ export abstract class WebGPUCacheRenderPipeline {
                     targetSlot.stateWords[i] = this._states[StatePosition.VertexState + i];
                 }
                 targetSlot.stateWordCount = stateWordCount;
+                if (targetSlot.watchedBufferVersions.length < maxWatched) {
+                    targetSlot.watchedBufferVersions = new Int32Array(maxWatched);
+                }
                 for (let i = 0; i < numVertexBuffers; i++) {
                     targetSlot.mergedBuffers[i] = this.vertexBuffers[i];
                 }
                 targetSlot.mergedBuffers.length = numVertexBuffers;
                 targetSlot.effectId = effectId;
                 targetSlot.geometryVersion = geometry._vertexBuffersVersion;
-                targetSlot.bufferStateVersion = bufferStateVersion;
                 targetSlot.maxStride = this._kMaxVertexBufferStride;
                 targetSlot.emptyVertexBuffer = this._emptyVertexBuffer;
                 targetSlot.hasMissingBuffer = hasMissingBuffer;
             }
+
+            const watchedBuffers = targetSlot.watchedBuffers;
+            const watchedVersions = targetSlot.watchedBufferVersions;
+            let watchedCount = 0;
+            for (let i = 0; i < attributes.length; i++) {
+                const vb = vertexBuffers[attributes[i]] ?? this._emptyVertexBuffer;
+                watchedCount = WebGPUCacheRenderPipeline._AddWatchedBuffer(watchedBuffers, watchedVersions, watchedCount, vb._buffer);
+                watchedCount = WebGPUCacheRenderPipeline._AddWatchedBuffer(watchedBuffers, watchedVersions, watchedCount, vb._alignedBuffer);
+            }
+            watchedBuffers.length = watchedCount;
+            targetSlot.watchedBufferCount = watchedCount;
         }
 
         for (let i = 0; i < this._secondaryBlendStateCount; i++) {
