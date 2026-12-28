@@ -281,13 +281,20 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
         decoder.scanOrder = (y) => decoder.height - 1 - y;
     }
 
-    if (decoder.outputChannels == 4) {
-        decoder.format = Constants.TEXTUREFORMAT_RGBA;
-        decoder.linearSpace = true;
-    } else {
-        decoder.format = Constants.TEXTUREFORMAT_R;
-        decoder.linearSpace = false;
+    switch (decoder.outputChannels) {
+        case 4:
+            decoder.format = Constants.TEXTUREFORMAT_RGBA;
+            break;
+        case 2:
+            decoder.format = Constants.TEXTUREFORMAT_RG;
+            break;
+        default:
+            decoder.format = Constants.TEXTUREFORMAT_R;
+            break;
     }
+
+    // EXR files store linear data, whatever the number of channels
+    decoder.linearSpace = true;
 
     return decoder;
 }
