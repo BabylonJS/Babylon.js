@@ -47,8 +47,6 @@ export class SpotLight extends ShadowLight {
     /** @internal */
     public _lightAngleOffset: number;
 
-    private readonly _iesProfileMatrix = Matrix.Identity();
-
     /**
      * Gets or sets the IES profile texture used to create the spotlight.
      * Its columns are the vertical angles from 0 at the light's direction to 180 degrees, evenly spaced with the first and last
@@ -411,7 +409,7 @@ export class SpotLight extends ShadowLight {
         }
 
         if (this._iesProfileTexture && this._iesProfileTexture.isReady()) {
-            effect.setMatrix("iesLightMatrix" + lightIndex, this._computeIESProfileMatrixToRef(this.direction, this._iesProfileMatrix));
+            effect.setMatrix("iesLightMatrix" + lightIndex, this._getIESProfileMatrix(this.direction, this._iesProfileTexture.getSize().width));
             effect.setTexture("iesLightTexture" + lightIndex, this._iesProfileTexture);
         }
         return this;

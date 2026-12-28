@@ -20,7 +20,6 @@ import { RegisterClass } from "../Misc/typeStore";
  */
 export class PointLight extends ShadowLight {
     private _shadowAngle = Math.PI / 2;
-    private readonly _iesProfileMatrix = Matrix.Identity();
 
     /**
      * Gets or sets the IES profile texture that gives the intensity of the light in each direction, as for a spot light.
@@ -229,7 +228,7 @@ export class PointLight extends ShadowLight {
      */
     public override transferTexturesToEffect(effect: Effect, lightIndex: string): Light {
         if (this._iesProfileTexture && this._iesProfileTexture.isReady()) {
-            effect.setMatrix("iesLightMatrix" + lightIndex, this._computeIESProfileMatrixToRef(Vector3.DownReadOnly, this._iesProfileMatrix));
+            effect.setMatrix("iesLightMatrix" + lightIndex, this._getIESProfileMatrix(Vector3.DownReadOnly, this._iesProfileTexture.getSize().width));
             effect.setTexture("iesLightTexture" + lightIndex, this._iesProfileTexture);
         }
         return this;

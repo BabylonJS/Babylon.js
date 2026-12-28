@@ -4,9 +4,13 @@ import { Constants } from "../../../Engines/constants";
 import { type IIESTextureData, _LoadIESDataAtSize } from "core/Lights/IES/iesLoader";
 import { Logger } from "core/Misc/logger";
 import { ToHalfFloat } from "core/Misc/halfFloat";
+import { Clamp } from "core/Maths/math.scalar.functions";
 
-/** The number of columns of the profile texture: 182, with the first and last at the poles. */
-const ProfileTextureWidth = 182;
+/**
+ * The number of columns of the profile texture, with the first and last at the poles: a multiple of 4, so that each row of
+ * bytes or half floats is a multiple of 4 bytes, the row alignment WebGL reads by default. The shaders read any width.
+ */
+const ProfileTextureWidth = 184;
 
 /**
  * Implementation of the IES Texture Loader.
@@ -42,8 +46,6 @@ export class _IESTextureLoader implements IInternalTextureLoader {
 
         let textureData: IIESTextureData;
         try {
-            // An even number of columns keeps each row of half floats a multiple of 4 bytes, the row alignment WebGL reads by
-            // default. The shaders read the columns at any width.
             textureData = _LoadIESDataAtSize(uint8array, ProfileTextureWidth);
         } catch (error) {
             Logger.Error("Failed to load IES profile: " + (error as Error).message);
@@ -59,22 +61,31 @@ export class _IESTextureLoader implements IInternalTextureLoader {
                 textureData = _LoadIESDataAtSize(uint8array, texture.width, texture.height);
             }
 
-            // Half floats can be filtered linearly everywhere, which 32-bit floats can't without the float32-filterable
-            // feature (WebGPU) or OES_texture_float_linear (WebGL), while the sampler of the texture filters linearly. The
-            // profile is normalized, so half floats keep its precision.
-            const halfFloatData = new Uint16Array(textureData.data.length);
-            for (let index = 0; index < halfFloatData.length; index++) {
-                halfFloatData[index] = ToHalfFloat(textureData.data[index]);
+            // Half floats can be filtered linearly on WebGL2 and WebGPU, which 32-bit floats can't without the
+            // float32-filterable feature (WebGPU) or OES_texture_float_linear (WebGL), while the sampler of the texture filters
+            // linearly. The profile is normalized, so half floats keep its precision. WebGL1 has no single-channel red format:
+            // it reads luminance, as half floats where it can filter them, and as bytes otherwise.
+            const webGL1 = !engine.isWebGPU && engine.version < 2;
+            const halfFloat = !webGL1 || engine.getCaps().textureHalfFloatLinearFiltering;
+            const values = textureData.data;
+            const pixels = halfFloat ? new Uint16Array(values.length) : new Uint8Array(values.length);
+            for (let index = 0; index < values.length; index++) {
+                pixels[index] = halfFloat ? ToHalfFloat(values[index]) : Math.round(Clamp(values[index], 0, 1) * 255);
             }
 
-            texture.type = Constants.TEXTURETYPE_HALF_FLOAT;
-            texture.format = Constants.TEXTUREFORMAT_R;
+            texture.type = halfFloat ? Constants.TEXTURETYPE_HALF_FLOAT : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+            texture.format = webGL1 ? Constants.TEXTUREFORMAT_LUMINANCE : Constants.TEXTUREFORMAT_R;
             texture._gammaSpace = false;
-            // The rows are the horizontal angles from 0 at v = 0, whatever the texture's invertY, which flips rows on upload.
-            texture.invertY = false;
             // Upload the profile at the texture's size: the default rounds each dimension to a power of 2, which would read the
-            // data with the wrong stride.
-            engine._uploadDataToTextureDirectly(texture, halfFloatData, 0, 0, undefined, true);
+            // data with the wrong stride. The rows are the horizontal angles from 0 at v = 0, so the upload doesn't flip them,
+            // but the texture keeps the invertY it was created with, which the texture cache matches it by.
+            const invertY = texture.invertY;
+            texture.invertY = false;
+            try {
+                engine._uploadDataToTextureDirectly(texture, pixels, 0, 0, undefined, true);
+            } finally {
+                texture.invertY = invertY;
+            }
         });
     }
 }

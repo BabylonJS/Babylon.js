@@ -247,13 +247,20 @@ describe("_IESTextureLoader", () => {
      * @param bytes the IES file
      * @param invertY the invertY of the texture
      * @param powerOf2Size the size the engine resizes the texture to, if it needs power-of-2 textures
+     * @param engineKind the kind of engine: WebGL2 by default, or WebGL1, with or without linear filtering of half floats
      * @returns the texture, the size asked for, the upload calls and whether the load failed
      */
-    function load(bytes: Uint8Array, invertY: boolean, powerOf2Size?: [number, number]) {
+    function load(bytes: Uint8Array, invertY: boolean, powerOf2Size?: [number, number], engineKind: "webgl2" | "webgl1" | "webgl1-nohalffloatlinear" = "webgl2") {
         const upload = vi.fn();
         let invertYAtUpload: boolean | undefined;
         upload.mockImplementation((uploaded: InternalTexture) => (invertYAtUpload = uploaded.invertY));
-        const texture = { useMipMaps: false, invertY, getEngine: () => ({ _uploadDataToTextureDirectly: upload }) } as unknown as InternalTexture;
+        const engine = {
+            _uploadDataToTextureDirectly: upload,
+            isWebGPU: false,
+            version: engineKind === "webgl2" ? 2 : 1,
+            getCaps: () => ({ textureHalfFloatLinearFiltering: engineKind !== "webgl1-nohalffloatlinear" }),
+        };
+        const texture = { useMipMaps: false, invertY, getEngine: () => engine } as unknown as InternalTexture;
         let size: number[] = [];
         let failed = false;
 
@@ -273,19 +280,22 @@ describe("_IESTextureLoader", () => {
         // invertY is true by default for a texture, and flips the rows on upload, which would swap 90 and 270 degrees
         const { texture, size, upload, invertYAtUpload } = load(asymmetricProfile(), true);
 
-        // An even width keeps the rows of half floats a multiple of 4 bytes, the row alignment WebGL reads by default.
-        expect(size).toEqual([182, 360]);
+        // A width that is a multiple of 4 keeps the rows of bytes and half floats a multiple of 4 bytes, the row alignment
+        // WebGL reads by default.
+        expect(size).toEqual([184, 360]);
         expect(texture.type).toBe(Constants.TEXTURETYPE_HALF_FLOAT);
         expect(texture.format).toBe(Constants.TEXTUREFORMAT_R);
+        // The upload doesn't flip the rows, but the texture keeps its invertY, which the texture cache matches it by.
         expect(invertYAtUpload).toBe(false);
+        expect(texture.invertY).toBe(true);
         expect(upload).toHaveBeenCalledTimes(1);
         const [, data, , , , useTextureWidthAndHeight] = upload.mock.calls[0] as [InternalTexture, Uint16Array, number, number, number | undefined, boolean];
-        // Rounding each dimension to a power of 2 would upload 256 by 512 texels from the 182 by 360 profile.
+        // Rounding each dimension to a power of 2 would upload 256 by 512 texels from the 184 by 360 profile.
         expect(useTextureWidthAndHeight).toBe(true);
         expect(data).toBeInstanceOf(Uint16Array);
-        expect(data.length).toBe(182 * 360);
-        const expected = _LoadIESDataAtSize(asymmetricProfile(), 182).data;
-        for (const index of [0, 45, 182 * 90 + 45, 182 * 180 + 45, 182 * 270 + 45]) {
+        expect(data.length).toBe(184 * 360);
+        const expected = _LoadIESDataAtSize(asymmetricProfile(), 184).data;
+        for (const index of [0, 45, 184 * 90 + 45, 184 * 180 + 45, 184 * 270 + 45]) {
             expect(FromHalfFloat(data[index]), `texel ${index}`).toBeCloseTo(expected[index], 3);
         }
     });
@@ -311,6 +321,25 @@ describe("_IESTextureLoader", () => {
         }
     });
 
+    it("uploads luminance on WebGL1, which has no red format: half floats where it filters them, and bytes otherwise", () => {
+        for (const [engineKind, type, arrayType] of [
+            ["webgl1", Constants.TEXTURETYPE_HALF_FLOAT, Uint16Array],
+            ["webgl1-nohalffloatlinear", Constants.TEXTURETYPE_UNSIGNED_BYTE, Uint8Array],
+        ] as const) {
+            // WebGL1 needs power-of-2 textures
+            const { texture, upload } = load(asymmetricProfile(), true, [256, 512], engineKind);
+
+            expect(texture.format, engineKind).toBe(Constants.TEXTUREFORMAT_LUMINANCE);
+            expect(texture.type, engineKind).toBe(type);
+            const [, data] = upload.mock.calls[0] as [InternalTexture, Uint16Array | Uint8Array];
+            expect(data, engineKind).toBeInstanceOf(arrayType);
+            expect(data.length, engineKind).toBe(256 * 512);
+            // The first texel is the horizontal angle 0.35 at the vertical angle 0: 1, or 255 as a byte
+            const first = arrayType === Uint16Array ? FromHalfFloat(data[0]) : data[0] / 255;
+            expect(first, engineKind).toBeCloseTo(1, 2);
+        }
+    });
+
     it("fails the load of a truncated file instead of uploading a profile", () => {
         const truncated = new TextDecoder().decode(asymmetricProfile()).replace(/\s*10 10\s*$/, "");
 
@@ -333,5 +362,17 @@ describe("LoadIESData validation", () => {
 
     it("rejects a file whose numbers are not numbers", () => {
         expect(() => LoadIESData(createTypeCIesData([0, 90], [0], [[4, NaN]]))).toThrow(/candela/);
+    });
+
+    it("rejects a number followed by other characters", () => {
+        const source = new TextDecoder().decode(createTypeCIesData([0, 90], [0], [[4, 2]])).replace(/2$/, "2oops");
+
+        expect(() => LoadIESData(new TextEncoder().encode(source))).toThrow(/"2oops"/);
+    });
+
+    it("reads every form of decimal number", () => {
+        const source = new TextDecoder().decode(createTypeCIesData([0, 90], [0], [[4, 2]])).replace(/4 2$/, "+4.0E0 .2e+1");
+
+        expect(Array.from(LoadIESData(new TextEncoder().encode(source)).data.subarray(0, 1))).toEqual([1]);
     });
 });

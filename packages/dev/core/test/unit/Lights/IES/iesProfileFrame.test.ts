@@ -107,4 +107,47 @@ describe("SpotLight IES profile frame", () => {
         expect(toPhotometricFrame(matrix, new Vector3(0, 0, 1)), "the direction is the vertical angle 0").toEqual(closeTo([0, 0, 1]));
         expect(toPhotometricFrame(matrix, new Vector3(1, 0, 0)), "X is the horizontal angle 0").toEqual(closeTo([1, 0, 0]));
     });
+
+    it("computes the frame again only when the parent, the direction, the handedness or the profile's width changes", () => {
+        const parent = new TransformNode("parent", scene);
+        const light = new SpotLight("spot", Vector3.Zero(), new Vector3(0, 0, 1), Math.PI, 1, scene);
+        light.parent = parent;
+        parent.computeWorldMatrix(true);
+        const texture = new Texture(null, scene);
+        vi.spyOn(texture, "isReady").mockReturnValue(true);
+        const getSize = vi.spyOn(texture, "getSize").mockReturnValue({ width: 184, height: 360 } as ReturnType<Texture["getSize"]>);
+        light.iesProfileTexture = texture;
+        const bind = () => {
+            const effect = { setMatrix: vi.fn(), setTexture: vi.fn() };
+            light.transferTexturesToEffect(effect as unknown as Effect, "0");
+            const matrix = effect.setMatrix.mock.calls[0][1] as Matrix;
+            return { matrix, updateFlag: matrix.updateFlag };
+        };
+
+        const first = bind();
+        // The shaders read the width of the profile from the last element
+        expect(first.matrix.m[15]).toBe(184);
+        // Binding again, for another effect, binds the same frame without computing it again
+        expect(bind()).toEqual(first);
+
+        parent.rotation.z = Math.PI / 2;
+        parent.computeWorldMatrix(true);
+        const rolled = bind();
+        expect(rolled.updateFlag).not.toBe(first.updateFlag);
+        // The parent's X axis, now +Y, is the horizontal angle 0, so X is the horizontal angle 270
+        expect(toPhotometricFrame(rolled.matrix, new Vector3(1, 0, 0)), "X after the roll").toEqual(closeTo([0, -1, 0]));
+        expect(bind()).toEqual(rolled);
+
+        light.direction.copyFromFloats(0, 1, 0);
+        const turned = bind();
+        expect(turned.updateFlag).not.toBe(rolled.updateFlag);
+        expect(toPhotometricFrame(turned.matrix, new Vector3(-1, 0, 0)), "the new direction, -X after the roll").toEqual(closeTo([0, 0, 1]));
+
+        scene.useRightHandedSystem = true;
+        const rightHanded = bind();
+        expect(rightHanded.updateFlag).not.toBe(turned.updateFlag);
+
+        getSize.mockReturnValue({ width: 256, height: 512 } as ReturnType<Texture["getSize"]>);
+        expect(bind().matrix.m[15]).toBe(256);
+    });
 });
