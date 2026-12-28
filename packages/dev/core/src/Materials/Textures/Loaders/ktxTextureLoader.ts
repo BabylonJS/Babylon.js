@@ -5,6 +5,37 @@ import { type InternalTexture } from "../../../Materials/Textures/internalTextur
 import { type IInternalTextureLoader } from "./internalTextureLoader";
 import { Logger } from "../../../Misc/logger";
 import { MapSRGBToLinear } from "../../../Misc/textureFormat.functions";
+import { Constants } from "../../../Engines/constants";
+import { FromHalfFloat } from "../../../Misc/halfFloat";
+import { CubeMapToSphericalPolynomialTools } from "../../../Misc/HighDynamicRange/cubemapToSphericalPolynomial";
+import { SphericalPolynomial } from "../../../Maths/sphericalPolynomial.pure";
+import { RegisterBaseTexturePolynomial } from "../baseTexture.polynomial.pure";
+
+/**
+ * Computes the spherical polynomial of the first level of a cube texture from its texels: for a prefiltered texture, the first
+ * level is the unfiltered radiance. Block compressed formats can't be read, so they have none.
+ * @param data the levels of the cube texture, with the faces in the order +X, -X, +Y, -Y, +Z, -Z
+ * @returns the spherical polynomial, or null if the texels can't be read
+ */
+function ComputeSphericalPolynomial(data: IKTX2RawData): Nullable<SphericalPolynomial> {
+    const format = data.format;
+    if (format.compressed || format.format !== Constants.TEXTUREFORMAT_RGBA) {
+        return null;
+    }
+    const faces = data.levels[0].map((image) => (format.type === Constants.TEXTURETYPE_HALF_FLOAT ? Float32Array.from(image as Uint16Array, FromHalfFloat) : image));
+    return CubeMapToSphericalPolynomialTools.ConvertCubeMapToSphericalPolynomial({
+        size: data.width,
+        right: faces[0],
+        left: faces[1],
+        up: faces[2],
+        down: faces[3],
+        front: faces[4],
+        back: faces[5],
+        format: Constants.TEXTUREFORMAT_RGBA,
+        type: format.type === Constants.TEXTURETYPE_UNSIGNED_BYTE ? Constants.TEXTURETYPE_UNSIGNED_BYTE : Constants.TEXTURETYPE_FLOAT,
+        gammaSpace: format.srgb,
+    });
+}
 
 /**
  * Implementation of the KTX Texture Loader.
@@ -23,9 +54,21 @@ export class _KTXTextureLoader implements IInternalTextureLoader {
      * @param texture defines the BabylonJS internal texture
      * @param createPolynomials will be true if polynomials have been requested
      * @param onLoad defines the callback to trigger once the texture is ready
+     * @param onError defines the callback to trigger in case of error
      */
-    public loadCubeData(data: ArrayBufferView | ArrayBufferView[], texture: InternalTexture, createPolynomials: boolean, onLoad: Nullable<(data?: any) => void>): void {
+    public loadCubeData(
+        data: ArrayBufferView | ArrayBufferView[],
+        texture: InternalTexture,
+        createPolynomials: boolean,
+        onLoad: Nullable<(data?: any) => void>,
+        onError?: Nullable<(message?: string, exception?: any) => void>
+    ): void {
         if (Array.isArray(data)) {
+            return;
+        }
+
+        if (KhronosTextureContainer2.IsValid(data)) {
+            this._loadKtx2CubeData(data, texture, createPolynomials, onLoad, onError);
             return;
         }
 
@@ -60,6 +103,66 @@ export class _KTXTextureLoader implements IInternalTextureLoader {
         if (onLoad) {
             onLoad();
         }
+    }
+
+    private _loadKtx2CubeData(
+        data: ArrayBufferView,
+        texture: InternalTexture,
+        createPolynomials: boolean,
+        onLoad: Nullable<(data?: any) => void>,
+        onError?: Nullable<(message?: string, exception?: any) => void>
+    ): void {
+        // the observers of the texture can read its spherical polynomial
+        RegisterBaseTexturePolynomial();
+
+        const engine = texture.getEngine();
+        const fail = (message: string, exception?: any) => onError?.(`Failed to load KTX2 cube texture data: ${message}`, exception);
+        let rawData: Nullable<IKTX2RawData>;
+        try {
+            rawData = KhronosTextureContainer2._ReadRawData(data, texture, 6);
+        } catch (error) {
+            fail(error.message, error);
+            return;
+        }
+        if (!rawData) {
+            fail("only cube textures with levels stored as-is are supported, not Basis Universal or supercompressed ones.");
+            return;
+        }
+        // without explicit LODs, the engine samples a prefiltered texture through three textures that it only fills from DDS data
+        if (texture._isPrefiltered && !engine.getCaps().textureLOD) {
+            fail("a prefiltered cube texture needs the textureLOD capability, which the engine does not have.");
+            return;
+        }
+
+        try {
+            KhronosTextureContainer2._UploadRawData(texture, rawData);
+            engine._setCubeMapTextureParams(texture, texture.generateMipMaps, rawData.levels.length - 1);
+            if (rawData.samplingMode !== null) {
+                engine.updateTextureSamplingMode(rawData.samplingMode, texture);
+            }
+        } catch (error) {
+            // the engine disposes the texture
+            fail(error.message, error);
+            return;
+        }
+
+        // the polynomial is settled before the observers of the texture run, as for DDS
+        const sphericalPolynomial = createPolynomials ? ComputeSphericalPolynomial(rawData) : null;
+        if (sphericalPolynomial) {
+            texture._sphericalPolynomial = sphericalPolynomial;
+        } else if (!createPolynomials && texture._isPrefiltered) {
+            texture._sphericalPolynomial = texture._sphericalPolynomial ?? new SphericalPolynomial();
+        } else if (rawData.format.compressed) {
+            // the texels of block compressed faces can't be read back to compute it later
+            texture._sphericalPolynomialComputed = true;
+        }
+
+        texture.isReady = true;
+        texture.onLoadedObservable.notifyObservers(texture);
+        texture.onLoadedObservable.clear();
+
+        // a prefiltered cube texture takes its texture and spherical polynomial from these
+        onLoad?.({ texture, width: rawData.width, info: { sphericalPolynomial } });
     }
 
     /**

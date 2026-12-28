@@ -7,6 +7,10 @@ import { _KTXTextureLoader } from "core/Materials/Textures/Loaders/ktxTextureLoa
 import { KhronosTextureContainer2 } from "core/Misc/khronosTextureContainer2";
 import { WebGPUTextureHelper } from "core/Engines/WebGPU/webgpuTextureHelper";
 import { ThinEngine } from "core/Engines/thinEngine";
+import { CubeMapToSphericalPolynomialTools } from "core/Misc/HighDynamicRange/cubemapToSphericalPolynomial";
+import { CubeTexture } from "core/Materials/Textures/cubeTexture";
+import { BaseTexture } from "core/Materials/Textures/baseTexture";
+import { Scene } from "core/scene";
 import { Logger } from "core/Misc/logger";
 
 const KTX2_IDENTIFIER = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -17,6 +21,7 @@ const VK_FORMAT_R16G16B16A16_SFLOAT = 97;
 const VK_FORMAT_R32G32B32A32_SFLOAT = 109;
 const VK_FORMAT_BC1_RGB_UNORM_BLOCK = 131;
 const VK_FORMAT_BC5_UNORM_BLOCK = 141;
+const VK_FORMAT_BC6H_UFLOAT_BLOCK = 143;
 const VK_FORMAT_BC7_UNORM_BLOCK = 145;
 const VK_FORMAT_BC7_SRGB_BLOCK = 146;
 const VK_FORMAT_ASTC_4x4_UNORM_BLOCK = 157;
@@ -389,6 +394,246 @@ describe("KTX2 textures uploaded as stored", () => {
         expect(uploadAsync).toHaveBeenCalledTimes(2);
         expect(compressedUploads).toEqual([]);
         expect(uploads).toEqual([]);
+    });
+
+    // the half float bits of an RGBA color, which half floats store exactly
+    const halfColor = (color: number[]) => color.map((value) => (value === 0 ? 0 : ((Math.log2(value) + 15) << 10) | 0));
+    // the RGBA16F bytes of a level of each face of a cube, with the color of each face
+    const cubeLevel = (size: number, faceColors: number[][]) =>
+        new Uint8Array(Uint16Array.from(faceColors.flatMap((color) => Array.from({ length: size * size }, () => halfColor(color)).flat())).buffer);
+    // a 2x2 RGBA16F cube texture with 2 levels: the faces of the first level are white, the second level is black
+    const cubeFile = () =>
+        createKtx2({
+            vkFormat: VK_FORMAT_R16G16B16A16_SFLOAT,
+            width: 2,
+            height: 2,
+            faceCount: 6,
+            levels: [cubeLevel(2, Array(6).fill([1, 0.5, 0.25, 1])), cubeLevel(1, Array(6).fill([0, 0, 0, 1]))],
+        });
+
+    const loadCube = (data: Uint8Array, createPolynomials = false, { generateMipMaps = true, prefiltered = false } = {}) => {
+        const texture = new InternalTexture(engine, InternalTextureSource.Cube);
+        texture.isCube = true;
+        texture.generateMipMaps = generateMipMaps;
+        texture._isPrefiltered = prefiltered;
+        const onLoad = vi.fn();
+        const onError = vi.fn();
+        new _KTXTextureLoader().loadCubeData(data, texture, createPolynomials, onLoad, onError);
+        return { texture, onLoad, onError };
+    };
+
+    it("uploads the six faces of each level of a cube texture, and samples its mipmaps", () => {
+        const { uploads, decodes } = setup();
+        const setCubeMapTextureParams = vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+        const levels = [level(2 * 2 * 8 * 6, 1), level(8 * 6, 2)];
+
+        const { texture, onLoad, onError } = loadCube(createKtx2({ vkFormat: VK_FORMAT_R16G16B16A16_SFLOAT, width: 2, height: 2, faceCount: 6, levels }));
+
+        expect(onError).not.toHaveBeenCalled();
+        expect(uploads.map((upload) => [upload.lod, upload.face, upload.width, upload.data.length])).toEqual([
+            ...[0, 1, 2, 3, 4, 5].map((face) => [0, face, 2, 32]),
+            ...[0, 1, 2, 3, 4, 5].map((face) => [1, face, 1, 8]),
+        ]);
+        // the faces are stored one after the other in each level
+        expect(uploads[1].data).toEqual(Array.from(levels[0].subarray(32, 64)));
+        expect(uploads[7].data).toEqual(Array.from(levels[1].subarray(8, 16)));
+        expect(setCubeMapTextureParams).toHaveBeenCalledExactlyOnceWith(texture, true, 1);
+        expect(decodes).toEqual([]);
+        expect(texture.isReady).toBe(true);
+        expect(texture.width).toBe(2);
+        expect(texture.type).toBe(Constants.TEXTURETYPE_HALF_FLOAT);
+        expect(texture._sphericalPolynomial).toBe(null);
+        expect(onLoad).toHaveBeenCalledExactlyOnceWith({ texture, width: 2, info: { sphericalPolynomial: null } });
+    });
+
+    it("computes the spherical polynomial of a cube texture from its first level when asked", () => {
+        setup();
+        vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+        const white = Float32Array.from({ length: 2 * 2 * 4 }, (_, i) => [1, 0.5, 0.25, 1][i % 4]);
+        const expected = CubeMapToSphericalPolynomialTools.ConvertCubeMapToSphericalPolynomial({
+            size: 2,
+            right: white,
+            left: white,
+            up: white,
+            down: white,
+            front: white,
+            back: white,
+            format: Constants.TEXTUREFORMAT_RGBA,
+            type: Constants.TEXTURETYPE_FLOAT,
+            gammaSpace: false,
+        });
+
+        const { texture, onLoad } = loadCube(cubeFile(), true);
+
+        expect(texture._sphericalPolynomial).toEqual(expected);
+        // the second level is black: a polynomial of it would be zero
+        expect(expected.xx.x).not.toBe(0);
+        expect(onLoad).toHaveBeenCalledExactlyOnceWith({ texture, width: 2, info: { sphericalPolynomial: expected } });
+    });
+
+    it("loads a block compressed cube texture without a spherical polynomial, as its texels can't be read", () => {
+        const { compressedUploads } = setup();
+        vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+
+        const { texture, onError } = loadCube(createKtx2({ vkFormat: VK_FORMAT_BC6H_UFLOAT_BLOCK, width: 4, height: 4, faceCount: 6, levels: [level(16 * 6, 1)] }), true);
+
+        expect(onError).not.toHaveBeenCalled();
+        expect(compressedUploads.map((upload) => [upload.format, upload.face])).toEqual(
+            [0, 1, 2, 3, 4, 5].map((face) => [Constants.TEXTUREFORMAT_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, face])
+        );
+        expect(texture._sphericalPolynomial).toBe(null);
+        expect(texture.isReady).toBe(true);
+    });
+
+    it.each([
+        ["Basis Universal", createKtx2({ vkFormat: 0, width: 4, height: 4, faceCount: 6, levels: [level(96, 1)] })],
+        ["a 2D texture", createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 1, height: 1, levels: [level(4, 1)] })],
+        ["a partial mip chain", createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 4, height: 4, faceCount: 6, levels: [level(64 * 6, 1), level(16 * 6, 2)] })],
+        ["rectangular faces", createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 2, height: 1, faceCount: 6, levels: [level(2 * 4 * 6, 1)] })],
+    ])("fails a cube texture with %s, without uploading or decoding it", (_, file) => {
+        const { compressedUploads, uploads, decodes } = setup();
+
+        const { texture, onLoad, onError } = loadCube(file);
+
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(onLoad).not.toHaveBeenCalled();
+        expect(texture.isReady).toBe(false);
+        expect(compressedUploads).toEqual([]);
+        expect(uploads).toEqual([]);
+        expect(decodes).toEqual([]);
+    });
+
+    it("fails a cube texture larger than the device supports, without uploading it", () => {
+        const { uploads } = setup({ maxCubemapTextureSize: 1 });
+
+        const { onLoad, onError } = loadCube(cubeFile());
+
+        expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("larger than the 1 pixels"), expect.any(Error));
+        expect(onLoad).not.toHaveBeenCalled();
+        expect(uploads).toEqual([]);
+    });
+
+    it("uploads only the first level of a cube texture without mipmaps, and leaves it without mipmaps", () => {
+        const { uploads } = setup();
+        const setCubeMapTextureParams = vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+
+        const { texture, onError } = loadCube(cubeFile(), false, { generateMipMaps: false });
+
+        expect(onError).not.toHaveBeenCalled();
+        expect(uploads.map((upload) => [upload.lod, upload.face])).toEqual([0, 1, 2, 3, 4, 5].map((face) => [0, face]));
+        expect(setCubeMapTextureParams).toHaveBeenCalledExactlyOnceWith(texture, false, 0);
+        expect(texture.generateMipMaps).toBe(false);
+    });
+
+    it("samples a float cube texture with the nearest texel when the device can't filter it", () => {
+        const file = createKtx2({ vkFormat: VK_FORMAT_R32G32B32A32_SFLOAT, width: 2, height: 2, faceCount: 6, levels: [level(2 * 2 * 16 * 6, 1), level(16 * 6, 2)] });
+        const loadWith = (textureFloatLinearFiltering: boolean) => {
+            setup({ textureFloatLinearFiltering });
+            vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+            const updateTextureSamplingMode = vi.spyOn(engine, "updateTextureSamplingMode").mockImplementation(() => {});
+            const { texture, onError } = loadCube(file);
+            expect(onError).not.toHaveBeenCalled();
+            const calls = updateTextureSamplingMode.mock.calls.map(([samplingMode, sampled]) => [samplingMode, sampled === texture]);
+            engine.dispose();
+            return calls;
+        };
+
+        // after the cube texture parameters, which filter linearly
+        expect(loadWith(false)).toEqual([[Constants.TEXTURE_NEAREST_NEAREST_MIPNEAREST, true]]);
+        expect(loadWith(true)).toEqual([]);
+    });
+
+    it("never reads back block compressed faces for the spherical polynomial", () => {
+        setup();
+        vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+        const convert = vi.spyOn(CubeMapToSphericalPolynomialTools, "ConvertCubeMapTextureToSphericalPolynomial").mockReturnValue(null);
+
+        const { texture, onError } = loadCube(createKtx2({ vkFormat: VK_FORMAT_BC6H_UFLOAT_BLOCK, width: 4, height: 4, faceCount: 6, levels: [level(16 * 6, 1)] }));
+        const environment = new BaseTexture(engine, texture);
+
+        expect(onError).not.toHaveBeenCalled();
+        expect(environment.sphericalPolynomial).toBe(null);
+        expect(convert).not.toHaveBeenCalled();
+    });
+
+    it("fails a prefiltered cube texture on an engine without textureLOD, which it could only sample through DDS data", () => {
+        const { uploads } = setup({ textureLOD: false });
+        vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+
+        const prefiltered = loadCube(cubeFile(), false, { prefiltered: true });
+        expect(prefiltered.onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("textureLOD"), undefined);
+        expect(prefiltered.onLoad).not.toHaveBeenCalled();
+        expect(uploads).toEqual([]);
+
+        // a cube texture that is not prefiltered samples its levels with or without explicit LODs
+        const plain = loadCube(cubeFile());
+        expect(plain.onError).not.toHaveBeenCalled();
+        expect(plain.onLoad).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports an upload that throws through onError, and the engine disposes the texture", async () => {
+        setup({ textureLOD: true });
+        vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+        const failure = new Error("the upload failed");
+        vi.spyOn(engine, "_uploadDataToTextureDirectly").mockImplementation(() => {
+            throw failure;
+        });
+        // the WebGL engine binds the cube texture before the loader uploads to it
+        (engine as any)._gl = { TEXTURE_CUBE_MAP: 0x8513 };
+        const scene = new Scene(engine);
+        const onLoad = vi.fn();
+        const releaseTexture = vi.spyOn(engine, "_releaseTexture");
+
+        let cube!: CubeTexture;
+        const error = await new Promise<{ message?: string; exception: any }>((resolve) => {
+            cube = new CubeTexture("environment", scene, {
+                forcedExtension: ".ktx2",
+                buffer: cubeFile(),
+                onLoad,
+                onError: (message, exception) => resolve({ message, exception }),
+            });
+        });
+
+        expect(error.message).toContain("the upload failed");
+        expect(error.exception).toBe(failure);
+        expect(onLoad).not.toHaveBeenCalled();
+        const texture = cube.getInternalTexture()!;
+        expect(texture.isReady).toBe(false);
+        expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(texture);
+        scene.dispose();
+    });
+
+    it("loads a prefiltered CubeTexture from a buffer, with its authored mipmaps and the spherical polynomial of its first level", async () => {
+        // a WebGL 2 engine samples the levels of a prefiltered texture by their LOD
+        const { uploads } = setup({ textureLOD: true });
+        vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+        // the WebGL engine binds the cube texture before the loader uploads to it
+        (engine as any)._gl = { TEXTURE_CUBE_MAP: 0x8513 };
+        const scene = new Scene(engine);
+
+        const cube = await new Promise<CubeTexture>((resolve, reject) => {
+            const created: CubeTexture = new CubeTexture("environment", scene, {
+                forcedExtension: ".ktx2",
+                buffer: cubeFile(),
+                prefiltered: true,
+                createPolynomials: true,
+                lodScale: 0.5,
+                onLoad: () => resolve(created),
+                onError: (message) => reject(new Error(message)),
+            });
+        });
+        const texture = cube.getInternalTexture()!;
+
+        expect(uploads.length).toBe(12);
+        expect(texture._source).toBe(InternalTextureSource.CubePrefiltered);
+        expect(cube.lodGenerationScale).toBe(0.5);
+        expect(cube.gammaSpace).toBe(false);
+        // the irradiance of the first level, which has the same color in every direction; an empty polynomial would be black
+        const irradiance = cube.sphericalPolynomial!.preScaledHarmonics.l00;
+        expect([irradiance.x, irradiance.y, irradiance.z].map((value) => Math.round(value * 1000) / 1000)).toEqual([1, 0.5, 0.25]);
+        expect(cube.sphericalPolynomial).toBe(texture._sphericalPolynomial);
+        expect(cube.isReady()).toBe(true);
+        scene.dispose();
     });
 
     it("maps the RGTC formats to the BC4 and BC5 WebGPU formats", () => {
