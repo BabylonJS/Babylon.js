@@ -148,7 +148,7 @@ export class Texture extends BaseTexture {
      * @internal
      */
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    public static _CreateMirror = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean): MirrorTexture => {
+    public static _CreateMirror = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean, type?: number): MirrorTexture => {
         throw _WarnImport("MirrorTexture");
     };
     /* eslint-disable @typescript-eslint/no-unused-vars */
@@ -161,7 +161,8 @@ export class Texture extends BaseTexture {
         scene: Scene,
         generateMipMaps: boolean,
         creationFlags?: number,
-        format?: number
+        format?: number,
+        type?: number
     ): RenderTargetTexture => {
         throw _WarnImport("RenderTargetTexture");
     };
@@ -1358,7 +1359,7 @@ export class Texture extends BaseTexture {
                     generateMipMaps = false;
                 }
                 if (parsedTexture.mirrorPlane) {
-                    const mirrorTexture = Texture._CreateMirror(parsedTexture.name, parsedTexture.renderTargetSize, scene, generateMipMaps);
+                    const mirrorTexture = Texture._CreateMirror(parsedTexture.name, parsedTexture.renderTargetSize, scene, generateMipMaps, parsedTexture.textureType);
                     mirrorTexture._waitingRenderList = parsedTexture.renderList;
                     mirrorTexture.mirrorPlane = Plane.FromArray(parsedTexture.mirrorPlane);
                     onLoaded(mirrorTexture);
@@ -1383,7 +1384,8 @@ export class Texture extends BaseTexture {
                             scene,
                             generateMipMaps,
                             parsedTexture._creationFlags ?? 0,
-                            parsedTexture.format
+                            parsedTexture.format,
+                            parsedTexture.textureType
                         );
                         renderTargetTexture._waitingRenderList = parsedTexture.renderList;
                     }

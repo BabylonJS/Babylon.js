@@ -2,8 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { ThinEngine } from "core/Engines/thinEngine";
+import { type RenderTargetCreationOptions } from "core/Materials/Textures/textureCreationOptions";
+import { WebGPUTextureHelper } from "core/Engines/WebGPU/webgpuTextureHelper";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { _KTXTextureLoader } from "core/Materials/Textures/Loaders/ktxTextureLoader";
+import { MirrorTexture } from "core/Materials/Textures/mirrorTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { StandardMaterial } from "core/Materials/standardMaterial";
@@ -774,9 +777,43 @@ describe("Texture serialization of how the image is loaded", () => {
         expect(parsed!.serialize().format).toBe(Constants.TEXTUREFORMAT_R);
     });
 
-    it("does not write the RGBA format a render target texture creates its texture with", () => {
-        expect(new RenderTargetTexture("target", 4, scene).serialize()).not.toHaveProperty("format");
-        expect(new RenderTargetTexture("target", 4, scene, { format: Constants.TEXTUREFORMAT_RGBA }).serialize()).not.toHaveProperty("format");
+    it("parses a render target texture with the packed format and type of the serialized render target texture", () => {
+        const format = Constants.TEXTUREFORMAT_RGB;
+        const type = Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
+        const source = new RenderTargetTexture("target", 4, scene, { format, type });
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized).toMatchObject({ format, textureType: type });
+
+        const create = vi.spyOn(engine, "createRenderTargetTexture");
+        const parsed = Texture.Parse(serialized, scene, "");
+        expect(parsed).toBeInstanceOf(RenderTargetTexture);
+        expect(create).toHaveBeenCalledTimes(1);
+        const options = create.mock.calls[0][1] as RenderTargetCreationOptions;
+        expect(options).toMatchObject({ format, type });
+        // WebGPU has RGB only packed with this type: with the default type, creating the texture fails
+        expect(WebGPUTextureHelper.GetWebGPUTextureFormat(options.type!, options.format!)).toBe("rg11b10ufloat");
+        expect(() => WebGPUTextureHelper.GetWebGPUTextureFormat(Constants.TEXTURETYPE_UNSIGNED_BYTE, format)).toThrow();
+        expect(parsed!.serialize()).toMatchObject({ format, textureType: type });
+    });
+
+    it("parses a mirror texture with the type of the serialized mirror texture", () => {
+        const source = new MirrorTexture("mirror", 4, scene, false, Constants.TEXTURETYPE_HALF_FLOAT);
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized.textureType).toBe(Constants.TEXTURETYPE_HALF_FLOAT);
+
+        const create = vi.spyOn(engine, "createRenderTargetTexture");
+        const parsed = Texture.Parse(serialized, scene, "");
+        expect(parsed).toBeInstanceOf(MirrorTexture);
+        expect(create.mock.calls[0][1]).toMatchObject({ type: Constants.TEXTURETYPE_HALF_FLOAT });
+    });
+
+    it("does not write the RGBA format and the unsigned byte type a render target texture creates its texture with", () => {
+        for (const options of [{}, { format: Constants.TEXTUREFORMAT_RGBA, type: Constants.TEXTURETYPE_UNSIGNED_BYTE }]) {
+            const serialized = new RenderTargetTexture("target", 4, scene, options).serialize();
+            expect(serialized).not.toHaveProperty("format");
+            expect(serialized).not.toHaveProperty("textureType");
+        }
+        expect(new MirrorTexture("mirror", 4, scene).serialize()).not.toHaveProperty("textureType");
     });
 
     it.each([
