@@ -80,6 +80,25 @@ function createKtx2(options: IKtx2Options): Uint8Array {
  */
 const level = (byteLength: number, seed: number) => Uint8Array.from({ length: byteLength }, (_, i) => (i * 7 + seed * 31) & 0xff);
 
+/**
+ * @param file a KTX2 file
+ * @param values the 32-bit values to write, by byte offset
+ * @returns a copy of the file with the values written
+ */
+const patch = (file: Uint8Array, values: Array<[number, number]>) => {
+    const copy = file.slice();
+    const view = new DataView(copy.buffer);
+    for (const [byteOffset, value] of values) {
+        view.setUint32(byteOffset, value, true);
+    }
+    return copy;
+};
+
+// a single-level 8x8 RGBA8 texture: the header, the index of one level, then the 256 bytes of the level at byte 104
+const rgba8File = () => createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 8, height: 8, levels: [level(256, 1)] });
+// a 2x2 RGBA8 texture with its 2 levels: the index ends at byte 128, the first level is at byte 128 and the second at byte 144
+const rgba8ChainFile = () => createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 2, height: 2, levels: [level(16, 1), level(4, 2)] });
+
 // a full chain of an 8x8 BC7 texture: 2x2 blocks, then one block for each of the 4x4, 2x2 and 1x1 levels
 const bc7Levels = () => [level(64, 1), level(16, 2), level(16, 3), level(16, 4)];
 
@@ -299,6 +318,82 @@ describe("KTX2 textures uploaded as stored", () => {
         expect(bc5Options).toEqual({ transcodedFormat: Constants.TEXTUREFORMAT_COMPRESSED_RED_GREEN_RGTC2, isInGammaSpace: false, hasAlpha: false, transcoderName: "none" });
     });
 
+    it("fails a mipmapped texture whose size is not a power of two on WebGL 1, which can't sample it", async () => {
+        // a 12x8 BC7 texture with its full chain: 3x2 blocks, then 2x1 blocks, then one block for each of the 3x2 and 1x1 levels
+        const file = createKtx2({ vkFormat: VK_FORMAT_BC7_UNORM_BLOCK, width: 12, height: 8, levels: [level(96, 1), level(32, 2), level(16, 3), level(16, 4)] });
+
+        // the null engine is a WebGL 1 engine
+        const { compressedUploads, warnings } = setup();
+        expect(engine.version).toBe(1);
+        expect((await load(file)).result.loadFailed).toBe(true);
+        expect(warnings).toEqual([expect.stringContaining("not a power of two")]);
+        expect(compressedUploads).toEqual([]);
+        // without mipmaps, it samples the first level
+        expect((await load(file, false)).result.loadFailed).toBe(false);
+        engine.dispose();
+
+        const webGL2 = setup();
+        Object.defineProperty(engine, "version", { value: 2 });
+        expect((await load(file)).result.loadFailed).toBe(false);
+        expect(webGL2.compressedUploads.length).toBe(4);
+    });
+
+    it("uploads the first level of a partial mip chain when the texture has no mipmaps, and still checks the other levels", async () => {
+        const { uploads, warnings } = setup();
+        // an 8x8 RGBA8 texture with 2 of its 4 levels
+        const partial = createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 8, height: 8, levels: [level(256, 1), level(64, 2)] });
+
+        const { texture, result } = await load(partial, false);
+
+        expect(result).toEqual({ width: 8, height: 8, loadMipmap: false, isCompressed: true, loadFailed: false });
+        expect(uploads.map((upload) => [upload.lod, upload.data])).toEqual([[0, Array.from(level(256, 1))]]);
+        expect(texture.generateMipMaps).toBe(false);
+        expect(warnings).toEqual([]);
+
+        // with mipmaps, the texture needs the full chain
+        expect((await load(partial)).result.loadFailed).toBe(true);
+        // the levels that are not uploaded must still be in the file, and the chain can't be longer than the full one
+        expect((await load(partial.subarray(0, partial.byteLength - 1), false)).result.loadFailed).toBe(true);
+        const tooLong = createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 2, height: 2, levels: [level(16, 1), level(4, 2), level(4, 3)] });
+        expect((await load(tooLong, false)).result.loadFailed).toBe(true);
+        expect(uploads.length).toBe(1);
+    });
+
+    it("loads a file whose data format descriptor is outside its levels", async () => {
+        const { uploads } = setup();
+        // 44 bytes of data format descriptor after the level
+        const file = new Uint8Array(rgba8File().byteLength + 44);
+        file.set(rgba8File());
+
+        const { result } = await load(
+            patch(file, [
+                [48, 360],
+                [52, 44],
+            ])
+        );
+
+        expect(result.loadFailed).toBe(false);
+        expect(uploads.length).toBe(1);
+    });
+
+    it("checks only the texels within each level of a BC1 RGB texture on WebGPU, not the padding of the blocks of small levels", async () => {
+        // a four-color block for the 4x4 level of a 4x4 texture, then a block for each of its 2x2 and 1x1 levels
+        const fourColorBlock = Uint8Array.from([0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        // three-color blocks: index 3 only outside the 2x2 texels at the top left, then at texel (1, 1), then at texel (0, 0)
+        const indices3InPadding = Uint8Array.from([0x00, 0x00, 0xff, 0xff, 0x30, 0x30, 0xff, 0xff]);
+        const index3In2x2 = Uint8Array.from([0x00, 0x00, 0xff, 0xff, 0x00, 0x0c, 0x00, 0x00]);
+        const index3In1x1 = Uint8Array.from([0x00, 0x00, 0xff, 0xff, 0x03, 0x00, 0x00, 0x00]);
+        const bc1 = (secondLevel: Uint8Array, lastLevel: Uint8Array) =>
+            createKtx2({ vkFormat: VK_FORMAT_BC1_RGB_UNORM_BLOCK, width: 4, height: 4, levels: [fourColorBlock, secondLevel, lastLevel] });
+        const { warnings } = setup();
+        Object.defineProperty(engine, "isWebGPU", { value: true });
+
+        expect((await load(bc1(indices3InPadding, indices3InPadding))).result.loadFailed).toBe(false);
+        expect((await load(bc1(index3In2x2, indices3InPadding))).result.loadFailed).toBe(true);
+        expect((await load(bc1(indices3InPadding, index3In1x1))).result.loadFailed).toBe(true);
+        expect(warnings).toEqual([expect.stringContaining("transparent"), expect.stringContaining("transparent")]);
+    });
+
     it("uploads BC5 with the RGTC2 format when the engine has the rgtc capability, and fails without it", async () => {
         const levels = [level(16, 1), level(16, 2), level(16, 3)];
         const file = createKtx2({ vkFormat: VK_FORMAT_BC5_UNORM_BLOCK, width: 4, height: 4, levels });
@@ -364,6 +459,25 @@ describe("KTX2 textures uploaded as stored", () => {
         ["a level index past the end of the file", createKtx2({ vkFormat: VK_FORMAT_BC7_UNORM_BLOCK, width: 8, height: 8, levels: bc7Levels() }).subarray(0, 100)],
         ["a cube texture", createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 1, height: 1, faceCount: 6, levels: [level(24, 1)] })],
         ["an array texture", createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 1, height: 1, layerCount: 2, levels: [level(8, 1)] })],
+        ["an array texture of one layer", createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 1, height: 1, layerCount: 1, levels: [level(4, 1)] })],
+        ["a level over the header", patch(rgba8File(), [[80, 0]])],
+        ["a level over the level index", patch(rgba8File(), [[80, 100]])],
+        // the data format descriptor and the key/value data, at the byte offset and length their header fields give
+        [
+            "a level over the data format descriptor",
+            patch(rgba8File(), [
+                [48, 104],
+                [52, 44],
+            ]),
+        ],
+        [
+            "a level over the key/value data",
+            patch(rgba8File(), [
+                [56, 300],
+                [60, 16],
+            ]),
+        ],
+        ["levels over each other", patch(rgba8ChainFile(), [[80 + 24, 128]])],
         ["a 3D texture", createKtx2({ vkFormat: VK_FORMAT_R8G8B8A8_UNORM, width: 1, height: 1, depth: 2, levels: [level(8, 1)] })],
         // the null engine supports 512 pixels
         ["a size larger than the device supports", createKtx2({ vkFormat: VK_FORMAT_BC7_UNORM_BLOCK, width: 1024, height: 4, levels: [level(256 * 16, 1)] })],
