@@ -74,8 +74,6 @@ export class GroundMesh extends Mesh {
      * @param octreeBlocksSize the maximum size of the octree blocks (Default: 32)
      */
     public optimize(chunksCount: number, octreeBlocksSize = 32): void {
-        this._subdivisionsX = chunksCount;
-        this._subdivisionsY = chunksCount;
         this.subdivide(chunksCount);
 
         // Call the octree system optimization if it is defined.
