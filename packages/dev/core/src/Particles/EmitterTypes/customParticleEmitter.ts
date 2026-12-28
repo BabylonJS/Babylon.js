@@ -102,6 +102,11 @@ export class CustomParticleEmitter implements IParticleEmitterType {
 
         DeepCopier.DeepCopy(this, newOne);
 
+        // DeepCopy skips functions.
+        newOne.particlePositionGenerator = this.particlePositionGenerator;
+        newOne.particleDestinationGenerator = this.particleDestinationGenerator;
+        newOne.particleDirectionGenerator = this.particleDirectionGenerator;
+
         return newOne;
     }
 
@@ -145,6 +150,7 @@ export class CustomParticleEmitter implements IParticleEmitterType {
         serializationObject.type = this.getClassName();
         serializationObject.particlePositionGenerator = this.particlePositionGenerator;
         serializationObject.particleDestinationGenerator = this.particleDestinationGenerator;
+        serializationObject.particleDirectionGenerator = this.particleDirectionGenerator;
 
         return serializationObject;
     }
@@ -160,6 +166,10 @@ export class CustomParticleEmitter implements IParticleEmitterType {
 
         if (serializationObject.particleDestinationGenerator) {
             this.particleDestinationGenerator = serializationObject.particleDestinationGenerator;
+        }
+
+        if (serializationObject.particleDirectionGenerator) {
+            this.particleDirectionGenerator = serializationObject.particleDirectionGenerator;
         }
     }
 }

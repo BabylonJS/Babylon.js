@@ -10,7 +10,7 @@ import { InternalTexture, InternalTextureSource } from "../Materials/Textures/in
 import { type Effect } from "../Materials/effect.pure";
 import { Constants } from "./constants";
 import { type IPipelineContext } from "./IPipelineContext";
-import { DataBuffer } from "../Buffers/dataBuffer";
+import { DataBuffer, RecordDataBufferDynamicUpdate } from "../Buffers/dataBuffer";
 import { type IColor4Like, type IViewportLike } from "../Maths/math.like";
 import { type ISceneLike } from "./abstractEngine.pure";
 import { PerformanceConfigurator } from "./performanceConfigurator";
@@ -1312,7 +1312,9 @@ export class NullEngine extends Engine {
      * @param byteOffset the byte offset of the data (optional)
      * @param byteLength the byte length of the data (optional)
      */
-    public override updateDynamicVertexBuffer(vertexBuffer: WebGLBuffer, vertices: FloatArray, byteOffset?: number, byteLength?: number): void {}
+    public override updateDynamicVertexBuffer(vertexBuffer: WebGLBuffer, vertices: FloatArray, byteOffset?: number, byteLength?: number): void {
+        RecordDataBufferDynamicUpdate(vertexBuffer as unknown as DataBuffer, vertices, byteOffset, byteLength);
+    }
 
     /**
      * @internal

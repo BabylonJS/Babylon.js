@@ -324,7 +324,8 @@ export class InputManager {
             return;
         }
 
-        for (const step of scene._pointerMoveStage) {
+        for (let stepIndex = 0; stepIndex < scene._pointerMoveStage.length; stepIndex++) {
+            const step = scene._pointerMoveStage[stepIndex];
             // If _pointerMoveState is defined, we have an active spriteManager and can't use Lazy Picking
             // Therefore, we need to force a pick to update the pickResult
             pickResult = pickResult || this._pickMove(evt);
@@ -1006,7 +1007,8 @@ export class InputManager {
                 }
             }
         } else {
-            for (const step of scene._pointerDownStage) {
+            for (let stepIndex = 0; stepIndex < scene._pointerDownStage.length; stepIndex++) {
+                const step = scene._pointerDownStage[stepIndex];
                 pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, evt, false);
             }
             if (simulated && pickResult?.pickedSprite) {
@@ -1123,7 +1125,8 @@ export class InputManager {
                 actionManager.processTrigger(Constants.ACTION_OnPickOutTrigger, ActionEvent.CreateNew(pressedMesh, evt));
             }
         } else if (pressedSpritePick) {
-            for (const step of scene._pointerUpStage) {
+            for (let stepIndex = 0; stepIndex < scene._pointerUpStage.length; stepIndex++) {
+                const step = scene._pointerUpStage[stepIndex];
                 step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pressedSpritePick, evt, false, true);
             }
         }
@@ -1397,7 +1400,8 @@ export class InputManager {
             }
         } else {
             if (!clickInfo.ignore) {
-                for (const step of scene._pointerUpStage) {
+                for (let stepIndex = 0; stepIndex < scene._pointerUpStage.length; stepIndex++) {
+                    const step = scene._pointerUpStage[stepIndex];
                     pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, evt, clickInfo.doubleClick);
                 }
             }

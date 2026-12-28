@@ -174,7 +174,7 @@ describe("WebXRWebGPUProjectionLayer", () => {
         });
 
         it("repoints the wrapped textures instead of rebuilding when the size is unchanged", () => {
-            const provider = createProvider(createSubImage(512, 512));
+            const provider = createProvider(() => createSubImage(512, 512));
             const first = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
             const second = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
 
@@ -182,8 +182,36 @@ describe("WebXRWebGPUProjectionLayer", () => {
             expect(second).toBe(first);
             // No additional wrapping happened (still just the initial color + depth).
             expect(wrapSpy).toHaveBeenCalledTimes(2);
-            // Color + depth were repointed on the second frame.
+            // Color + depth were repointed on the second frame because the swapchain rotated handles.
             expect(updateSpy).toHaveBeenCalledTimes(2);
+        });
+
+        it("skips repointing wrapped textures when the sub-image GPUTexture handles are unchanged across frames", () => {
+            const persistentSubImage = createSubImage(512, 512);
+            const provider = createProvider(persistentSubImage);
+            const first = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
+            const second = provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
+
+            expect(second).toBe(first);
+            expect(wrapSpy).toHaveBeenCalledTimes(2);
+            expect(updateSpy).not.toHaveBeenCalled();
+        });
+
+        it("repoints only the changed attachment when color rotates while depth is persistent", () => {
+            const sharedDepth = { width: 512, height: 512 };
+            const frame2Color = { width: 512, height: 512 };
+            const subImages = [
+                { ...createSubImage(512, 512), depthStencilTexture: sharedDepth },
+                { ...createSubImage(512, 512), colorTexture: frame2Color, depthStencilTexture: sharedDepth },
+            ];
+            let index = 0;
+            const provider = createProvider(() => subImages[index++]);
+
+            provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
+            provider.getRenderTargetTextureForView({ eye: "left" } as XRView);
+
+            expect(updateSpy).toHaveBeenCalledTimes(1);
+            expect(updateSpy).toHaveBeenCalledWith(wrappedTextures[0], frame2Color);
         });
 
         it("rebuilds the render target when the sub-image size changes", () => {

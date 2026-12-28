@@ -406,7 +406,8 @@ export class RenderingManager {
             }
 
             // Render
-            for (const step of this._scene._beforeRenderingGroupDrawStage) {
+            for (let stepIndex = 0; stepIndex < this._scene._beforeRenderingGroupDrawStage.length; stepIndex++) {
+                const step = this._scene._beforeRenderingGroupDrawStage[stepIndex];
                 step.action(index);
             }
             renderingGroup.render(
@@ -420,7 +421,8 @@ export class RenderingManager {
                 renderTransparentMeshes,
                 customRenderTransparentSubMeshes
             );
-            for (const step of this._scene._afterRenderingGroupDrawStage) {
+            for (let stepIndex = 0; stepIndex < this._scene._afterRenderingGroupDrawStage.length; stepIndex++) {
+                const step = this._scene._afterRenderingGroupDrawStage[stepIndex];
                 step.action(index);
             }
 

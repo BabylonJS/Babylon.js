@@ -1,5 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Matrix, Plane, Quaternion, Vector2, Vector3, Vector4, Viewport } from "core/Maths";
+import { type IMatrixLike } from "core/Maths/math.like";
+import {
+    CopyMatrixToArray,
+    CopyMatrixToRef,
+    InvertMatrixToArray,
+    InvertMatrixToRef,
+    MultiplyMatricesToArray,
+    MultiplyMatricesToRef,
+} from "core/Maths/ThinMaths/thinMath.matrix.functions";
 import { BabylonMathVectorGetAngleBetweenVectorsOnPlaneTestCases } from "./babylon.math.vector.get-angle-between-vectors-on-plane.test-cases";
 
 describe("Babylon Vector tests", () => {
@@ -2686,6 +2695,213 @@ describe("Babylon Vector tests", () => {
                     expect(forward.equals(originalForward)).toBe(true);
                     expect(up.equals(originalUp)).toBe(true);
                 }
+            });
+        });
+
+        describe("Affine and direct-buffer fast paths", () => {
+            it("matches full 4x4 multiplication across affine, projective, aliased, and non-finite matrices without calling asArray on Matrix operands", () => {
+                const a = Matrix.Compose(new Vector3(1.25, -2.5, 0.75), Quaternion.RotationYawPitchRoll(0.7, -0.4, 1.1), new Vector3(12, -5, 33));
+                const b = Matrix.Compose(new Vector3(0.5, 3.0, -1.5), Quaternion.RotationYawPitchRoll(-1.2, 0.3, 0.5), new Vector3(-8, 19, 4));
+
+                const referenceGeneral = (lhs: ReadonlyArray<number> | Float32Array, rhs: ReadonlyArray<number> | Float32Array): Float32Array => {
+                    const out = new Float32Array(16);
+                    for (let r = 0; r < 4; r++) {
+                        const r4 = r * 4;
+                        for (let c = 0; c < 4; c++) {
+                            out[r4 + c] = lhs[r4] * rhs[c] + lhs[r4 + 1] * rhs[4 + c] + lhs[r4 + 2] * rhs[8 + c] + lhs[r4 + 3] * rhs[12 + c];
+                        }
+                    }
+                    return out;
+                };
+
+                const expectedAffine = referenceGeneral(a.m, b.m);
+                const expectedInverse = new Float32Array(16);
+                InvertMatrixToArray(a, expectedInverse);
+
+                const res = new Matrix();
+                const copyTarget = new Matrix();
+                const thinCopyTarget = new Matrix();
+                const invTarget = new Matrix();
+                const thinInvTarget = new Matrix();
+                const thinMulTarget = new Matrix();
+                const rawOut = new Float32Array(20);
+                const rawCopyOut = new Float32Array(20);
+                const rawInvOut = new Float32Array(16);
+
+                const asArraySpy = vi.spyOn(Matrix.prototype, "asArray");
+                try {
+                    a.multiplyToRef(b, res);
+                    copyTarget.copyFrom(res);
+                    res.copyToArray(rawCopyOut, 2);
+                    a.multiplyToArray(b, rawOut, 4);
+                    a.invertToRef(invTarget);
+                    MultiplyMatricesToRef(a, b, thinMulTarget);
+                    MultiplyMatricesToArray(a, b, rawOut, 4);
+                    CopyMatrixToRef(res, thinCopyTarget);
+                    CopyMatrixToArray(res, rawCopyOut, 2);
+                    expect(InvertMatrixToRef(a, thinInvTarget)).toBe(true);
+                    expect(InvertMatrixToArray(a, rawInvOut)).toBe(true);
+
+                    expect(asArraySpy).not.toHaveBeenCalled();
+                } finally {
+                    asArraySpy.mockRestore();
+                }
+
+                for (let i = 0; i < 16; i++) {
+                    expect(res.m[i]).toBe(expectedAffine[i]);
+                    expect(copyTarget.m[i]).toBe(expectedAffine[i]);
+                    expect(thinCopyTarget.m[i]).toBe(expectedAffine[i]);
+                    expect(thinMulTarget.m[i]).toBe(expectedAffine[i]);
+                    expect(rawOut[4 + i]).toBe(expectedAffine[i]);
+                    expect(rawCopyOut[2 + i]).toBe(expectedAffine[i]);
+                    expect(invTarget.m[i]).toBe(expectedInverse[i]);
+                    expect(thinInvTarget.m[i]).toBe(expectedInverse[i]);
+                    expect(rawInvOut[i]).toBe(expectedInverse[i]);
+                }
+
+                // Custom IMatrixLike plain objects without `_m` fall back through `.asArray()` cleanly
+                const makeCustomMatrixLike = (initial?: ArrayLike<number>): { like: IMatrixLike; backing: Float32Array; getCalls: () => number } => {
+                    const backing = new Float32Array(16);
+                    if (initial) {
+                        backing.set(initial);
+                    }
+                    let calls = 0;
+                    const like: IMatrixLike = {
+                        updateFlag: 1,
+                        asArray() {
+                            calls++;
+                            return backing;
+                        },
+                    };
+                    return { like, backing, getCalls: () => calls };
+                };
+
+                const customA = makeCustomMatrixLike(a.m);
+                const customB = makeCustomMatrixLike(b.m);
+                const customOut = makeCustomMatrixLike();
+                const customCopy = makeCustomMatrixLike();
+                const customInv = makeCustomMatrixLike();
+                expect("_m" in customA.like).toBe(false);
+
+                MultiplyMatricesToRef(customA.like, customB.like, customOut.like);
+                const customArrOut = new Float32Array(16);
+                MultiplyMatricesToArray(customA.like, customB.like, customArrOut);
+                CopyMatrixToRef(customOut.like, customCopy.like);
+                const customCopyArr = new Float32Array(16);
+                CopyMatrixToArray(customOut.like, customCopyArr);
+                expect(InvertMatrixToRef(customA.like, customInv.like)).toBe(true);
+                const customInvArr = new Float32Array(16);
+                expect(InvertMatrixToArray(customA.like, customInvArr)).toBe(true);
+
+                expect(customA.getCalls()).toBeGreaterThan(0);
+                expect(customB.getCalls()).toBeGreaterThan(0);
+                expect(customOut.getCalls()).toBeGreaterThan(0);
+                expect(customOut.like.updateFlag).not.toBe(1);
+                for (let i = 0; i < 16; i++) {
+                    expect(customOut.backing[i]).toBe(expectedAffine[i]);
+                    expect(customArrOut[i]).toBe(expectedAffine[i]);
+                    expect(customCopy.backing[i]).toBe(expectedAffine[i]);
+                    expect(customCopyArr[i]).toBe(expectedAffine[i]);
+                    expect(customInv.backing[i]).toBe(expectedInverse[i]);
+                    expect(customInvArr[i]).toBe(expectedInverse[i]);
+                }
+
+                // In-place aliasing: a * b -> a, a * b -> b, and a * a -> a
+                const aliasLeft = a.clone();
+                aliasLeft.multiplyToRef(b, aliasLeft);
+                const aliasRight = b.clone();
+                a.multiplyToRef(aliasRight, aliasRight);
+                const expectedSquare = referenceGeneral(a.m, a.m);
+                const aliasSelf = a.clone();
+                aliasSelf.multiplyToRef(aliasSelf, aliasSelf);
+                for (let i = 0; i < 16; i++) {
+                    expect(aliasLeft.m[i]).toBe(expectedAffine[i]);
+                    expect(aliasRight.m[i]).toBe(expectedAffine[i]);
+                    expect(aliasSelf.m[i]).toBe(expectedSquare[i]);
+                }
+
+                // Projective matrix (non-affine column 3)
+                const proj = Matrix.PerspectiveFovLH(Math.PI / 3, 1.5, 0.1, 100);
+                const expectedProj = referenceGeneral(a.m, proj.m);
+                const projOut = new Matrix();
+                a.multiplyToRef(proj, projOut);
+                for (let i = 0; i < 16; i++) {
+                    expect(projOut.m[i]).toBe(expectedProj[i]);
+                }
+
+                // Non-finite entry inside an otherwise affine matrix propagates IEEE-754 Infinity * 0 = NaN into column 3
+                const nonFinite = a.clone();
+                nonFinite.setRowFromFloats(0, Number.POSITIVE_INFINITY, 0, 0, 0);
+                const expectedNonFinite = referenceGeneral(nonFinite.m, b.m);
+                const nonFiniteOut = new Matrix();
+                nonFinite.multiplyToRef(b, nonFiniteOut);
+                expect(Number.isNaN(expectedNonFinite[3])).toBe(true);
+                expect(Number.isNaN(nonFiniteOut.m[3])).toBe(true);
+            });
+
+            it("computes RotationYawPitchRollToRef identically to Quaternion.RotationYawPitchRoll without clobbering intermediate quaternions", () => {
+                const angles: Array<[number, number, number]> = [
+                    [0, 0, 0],
+                    [0.85, -0.42, 1.37],
+                    [-Math.PI / 2, Math.PI / 3, -Math.PI / 4],
+                    [2.7, 1.5707963267948966, -0.9],
+                ];
+                for (const [yaw, pitch, roll] of angles) {
+                    const q = Quaternion.RotationYawPitchRoll(yaw, pitch, roll);
+                    const expected = Matrix.FromQuaternionToRef(q, new Matrix());
+                    const actual = Matrix.RotationYawPitchRollToRef(yaw, pitch, roll, new Matrix());
+                    for (let i = 0; i < 16; i++) {
+                        expect(actual.m[i]).toBe(expected.m[i]);
+                    }
+                }
+            });
+
+            it("preserves exact affine and projective TransformCoordinatesFromFloatsToRef results including non-finite inputs", () => {
+                const affine = Matrix.Compose(new Vector3(2, -0.5, 1.5), Quaternion.RotationYawPitchRoll(0.4, -0.8, 0.2), new Vector3(7, -3, 11));
+                const proj = Matrix.PerspectiveFovLH(Math.PI / 4, 1.2, 0.5, 200);
+                const vAffine = Vector3.TransformCoordinatesFromFloatsToRef(3, -4, 5, affine, new Vector3());
+                expect(vAffine.x).toBeCloseTo(3 * affine.m[0] + -4 * affine.m[4] + 5 * affine.m[8] + affine.m[12], 6);
+                expect(vAffine.y).toBeCloseTo(3 * affine.m[1] + -4 * affine.m[5] + 5 * affine.m[9] + affine.m[13], 6);
+                expect(vAffine.z).toBeCloseTo(3 * affine.m[2] + -4 * affine.m[6] + 5 * affine.m[10] + affine.m[14], 6);
+
+                const vNan = Vector3.TransformCoordinatesFromFloatsToRef(Number.NaN, 1, 2, affine, new Vector3());
+                expect(Number.isNaN(vNan.x)).toBe(true);
+                expect(Number.isNaN(vNan.y)).toBe(true);
+                expect(Number.isNaN(vNan.z)).toBe(true);
+
+                // Positive and negative infinity on each axis must match the projective formula (Infinity * 0 -> NaN in rw)
+                const referenceProjective = (x: number, y: number, z: number, mat: Matrix): [number, number, number] => {
+                    const m = mat.m;
+                    const rx = x * m[0] + y * m[4] + z * m[8] + m[12];
+                    const ry = x * m[1] + y * m[5] + z * m[9] + m[13];
+                    const rz = x * m[2] + y * m[6] + z * m[10] + m[14];
+                    const rw = 1 / (x * m[3] + y * m[7] + z * m[11] + m[15]);
+                    return [rx * rw, ry * rw, rz * rw];
+                };
+
+                const nonFiniteCoords: Array<[number, number, number]> = [
+                    [Number.POSITIVE_INFINITY, 0, 0],
+                    [Number.NEGATIVE_INFINITY, 0, 0],
+                    [0, Number.POSITIVE_INFINITY, 0],
+                    [0, Number.NEGATIVE_INFINITY, 0],
+                    [0, 0, Number.POSITIVE_INFINITY],
+                    [0, 0, Number.NEGATIVE_INFINITY],
+                ];
+                for (const mat of [Matrix.Identity(), affine, proj]) {
+                    for (const [ix, iy, iz] of nonFiniteCoords) {
+                        const [ex, ey, ez] = referenceProjective(ix, iy, iz, mat);
+                        const actual = Vector3.TransformCoordinatesFromFloatsToRef(ix, iy, iz, mat, new Vector3());
+                        expect(Object.is(actual.x, ex)).toBe(true);
+                        expect(Object.is(actual.y, ey)).toBe(true);
+                        expect(Object.is(actual.z, ez)).toBe(true);
+                    }
+                }
+
+                const vProj = Vector3.TransformCoordinatesFromFloatsToRef(1, 2, 10, proj, new Vector3());
+                const rw = 1 / (1 * proj.m[3] + 2 * proj.m[7] + 10 * proj.m[11] + proj.m[15]);
+                expect(vProj.x).toBe((1 * proj.m[0] + 2 * proj.m[4] + 10 * proj.m[8] + proj.m[12]) * rw);
+                expect(vProj.y).toBe((1 * proj.m[1] + 2 * proj.m[5] + 10 * proj.m[9] + proj.m[13]) * rw);
+                expect(vProj.z).toBe((1 * proj.m[2] + 2 * proj.m[6] + 10 * proj.m[10] + proj.m[14]) * rw);
             });
         });
     });

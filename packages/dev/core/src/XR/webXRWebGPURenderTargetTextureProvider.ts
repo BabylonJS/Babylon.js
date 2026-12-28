@@ -282,11 +282,11 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      */
     protected _updateRenderTargetTextureFromGPUTextures(renderTargetTexture: RenderTargetTexture, colorTexture: GPUTexture, depthStencilTexture: Nullable<GPUTexture>): void {
         const color = renderTargetTexture._texture;
-        if (color) {
+        if (color && color._hardwareTexture?.underlyingResource !== colorTexture) {
             this._webgpuEngine.updateWrappedWebGPUTexture(color, colorTexture);
         }
         const depth = renderTargetTexture.renderTarget?._depthStencilTexture;
-        if (depth && depthStencilTexture) {
+        if (depth && depthStencilTexture && depth._hardwareTexture?.underlyingResource !== depthStencilTexture) {
             this._webgpuEngine.updateWrappedWebGPUTexture(depth, depthStencilTexture);
         }
     }

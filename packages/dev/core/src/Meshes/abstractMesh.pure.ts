@@ -2449,30 +2449,66 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         worldToUse?: Matrix,
         skipBoundingInfo = false
     ): PickingInfo {
-        const pickingInfo = new PickingInfo();
+        return this._intersectsLocalRayCore(ray, fastCheck, trianglePredicate, onlyBoundingInfo, worldToUse, skipBoundingInfo) ?? new PickingInfo();
+    }
+
+    private static readonly _DefaultIntersects = AbstractMesh.prototype.intersects;
+
+    /**
+     * Intersects the mesh with a local-space ray without allocating a PickingInfo when the ray misses.
+     * Delegates to public `intersects` whenever a subclass or instance overrides it.
+     * @internal
+     */
+    public _intersectsLocalRay(
+        ray: Ray,
+        fastCheck?: boolean,
+        trianglePredicate?: TrianglePickingPredicate,
+        onlyBoundingInfo = false,
+        worldToUse?: Matrix,
+        skipBoundingInfo = false
+    ): Nullable<PickingInfo> {
+        if (this.intersects !== AbstractMesh._DefaultIntersects) {
+            const customResult = this.intersects(ray, fastCheck, trianglePredicate, onlyBoundingInfo, worldToUse, skipBoundingInfo);
+            return customResult && customResult.hit ? customResult : null;
+        }
+        return this._intersectsLocalRayCore(ray, fastCheck, trianglePredicate, onlyBoundingInfo, worldToUse, skipBoundingInfo);
+    }
+
+    private _intersectsLocalRayCore(
+        ray: Ray,
+        fastCheck?: boolean,
+        trianglePredicate?: TrianglePickingPredicate,
+        onlyBoundingInfo = false,
+        worldToUse?: Matrix,
+        skipBoundingInfo = false
+    ): Nullable<PickingInfo> {
         const className = this.getClassName();
         const intersectionThreshold = className === "InstancedLinesMesh" || className === "LinesMesh" || className === "GreasedLineMesh" ? (this as any).intersectionThreshold : 0;
         const boundingInfo = this.getBoundingInfo();
         if (!this.subMeshes) {
-            return pickingInfo;
+            return null;
         }
         if (
             !skipBoundingInfo &&
             (!ray.intersectsSphere(boundingInfo.boundingSphere, intersectionThreshold) || !ray.intersectsBox(boundingInfo.boundingBox, intersectionThreshold))
         ) {
-            return pickingInfo;
+            return null;
         }
 
         if (onlyBoundingInfo) {
-            pickingInfo.hit = skipBoundingInfo ? false : true;
-            pickingInfo.pickedMesh = skipBoundingInfo ? null : this;
-            pickingInfo.distance = skipBoundingInfo ? 0 : Vector3.Distance(ray.origin, boundingInfo.boundingSphere.center);
+            if (skipBoundingInfo) {
+                return null;
+            }
+            const pickingInfo = new PickingInfo();
+            pickingInfo.hit = true;
+            pickingInfo.pickedMesh = this;
+            pickingInfo.distance = Vector3.Distance(ray.origin, boundingInfo.boundingSphere.center);
             pickingInfo.subMeshId = 0;
             return pickingInfo;
         }
 
         if (!this._generatePointsArray()) {
-            return pickingInfo;
+            return null;
         }
 
         let intersectInfo: Nullable<IntersectionInfo> = null;
@@ -2482,7 +2518,8 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         // Check if all submeshes are using a material that don't allow picking (point/lines rendering)
         // if no submesh can be picked that way, then fallback to BBox picking
-        let anySubmeshSupportIntersect = false;
+        // (without candidates, the ray went through none of the blocks of the submesh octree: this is a miss, not a fallback)
+        let anySubmeshSupportIntersect = len === 0;
         for (let index = 0; index < len; index++) {
             const subMesh = subMeshes.data[index];
             const material = subMesh.getMaterial();
@@ -2503,6 +2540,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
 
         // no sub mesh support intersection, fallback to BBox that has already be done
         if (!anySubmeshSupportIntersect) {
+            const pickingInfo = new PickingInfo();
             pickingInfo.hit = true;
             pickingInfo.pickedMesh = this;
             pickingInfo.distance = Vector3.Distance(ray.origin, boundingInfo.boundingSphere.center);
@@ -2545,6 +2583,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             const pickedPoint = worldDirection.addInPlace(worldOrigin);
 
             // Return result
+            const pickingInfo = new PickingInfo();
             pickingInfo.hit = true;
             pickingInfo.distance = Vector3.Distance(worldOrigin, pickedPoint);
             pickingInfo.pickedPoint = pickedPoint;
@@ -2557,7 +2596,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             return pickingInfo;
         }
 
-        return pickingInfo;
+        return null;
     }
 
     /**
