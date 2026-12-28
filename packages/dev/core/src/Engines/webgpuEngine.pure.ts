@@ -1174,7 +1174,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     /**
      * Load the glslang and tintWASM libraries and prepare them for use.
-     * @returns a promise that resolves when the engine is ready to use the glslang and tintWASM
+     * @returns a promise that resolves when the engine is ready to use the glslang and tintWASM, and rejects when one of them cannot be loaded (the next call tries again)
      */
     // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
     public prepareGlslangAndTintAsync(): Promise<void> {
@@ -1183,21 +1183,25 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             const twgslOptions = this._twgslOptions ?? this._options?.twgslOptions;
             this._loadedGlslangOptions = glslangOptions ? { ...glslangOptions } : undefined;
             this._loadedTwgslOptions = twgslOptions ? { ...twgslOptions } : undefined;
-            this._workingGlslangAndTintPromise = new Promise<void>((resolve) => {
-                // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                this._initGlslangAsync(glslangOptions).then((glslang: any) => {
-                    this._glslang = glslang;
-                    this._tintWASM = new WebGPUTintWASM();
-                    // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                    this._tintWASM.initTwgsl(twgslOptions).then(() => {
-                        this._glslangAndTintAreFullyLoaded = true;
-                        resolve();
-                    });
-                });
-            });
+            this._workingGlslangAndTintPromise = this._loadGlslangAndTintAsync(glslangOptions, twgslOptions);
         }
 
         return this._workingGlslangAndTintPromise;
+    }
+
+    private async _loadGlslangAndTintAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+        try {
+            this._glslang = await this._initGlslangAsync(glslangOptions);
+            this._tintWASM = new WebGPUTintWASM();
+            await this._tintWASM.initTwgsl(twgslOptions);
+            this._glslangAndTintAreFullyLoaded = true;
+        } catch (error) {
+            // The next call has to load the libraries again
+            this._workingGlslangAndTintPromise = null;
+            this._loadedGlslangOptions = undefined;
+            this._loadedTwgslOptions = undefined;
+            throw error;
+        }
     }
 
     private _validateOrApplyRecoveryCompilerOptions(
@@ -1887,8 +1891,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
     }
 
-    // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
-    private _initGlslangAsync(glslangOptions?: GlslangOptions): Promise<any> {
+    private async _initGlslangAsync(glslangOptions?: GlslangOptions): Promise<any> {
         glslangOptions = glslangOptions || {};
         glslangOptions = {
             ...WebGPUEngine._GlslangDefaultOptions,
@@ -1904,10 +1907,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         if (glslangOptions.jsPath && glslangOptions.wasmPath) {
-            // eslint-disable-next-line github/no-then
-            return Tools.LoadBabylonScriptAsync(glslangOptions.jsPath).then(() => {
-                return (self as any).glslang(Tools.GetBabylonScriptURL(glslangOptions.wasmPath!));
-            });
+            await Tools.LoadBabylonScriptAsync(glslangOptions.jsPath);
+            return (self as any).glslang(Tools.GetBabylonScriptURL(glslangOptions.wasmPath));
         }
 
         throw new Error("glslang is not available");
