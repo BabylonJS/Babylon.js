@@ -486,12 +486,12 @@ export class VideoTexture extends Texture {
         }
 
         this.video.removeEventListener(this._createInternalTextureOnEvent, this._createInternalTexture);
+        this.video.removeEventListener("resize", this._resizeInternalTexture);
         if (!this._settings.independentVideoSource) {
             this.video.removeEventListener("paused", this._updateInternalTexture);
             this.video.removeEventListener("seeked", this._updateInternalTexture);
             this.video.removeEventListener("loadeddata", this._updateInternalTexture);
             this.video.removeEventListener("emptied", this._reset);
-            this.video.removeEventListener("resize", this._resizeInternalTexture);
             this.video.pause();
         }
 
