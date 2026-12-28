@@ -63,4 +63,39 @@ describe("Babylon file loader transitive side effects", () => {
 
         engine.dispose();
     });
+
+    it("parses a FlyCamera with its settings and inputs without importing the camera", () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        const babylonScene = JSON.stringify({
+            producer: { name: "Babylon.js", version: "1.0", exporter_version: "1.0" },
+            cameras: [
+                {
+                    name: "fly",
+                    id: "flyId",
+                    uniqueId: 1,
+                    type: "FlyCamera",
+                    position: [1, 2, 3],
+                    rollCorrect: 10,
+                    bankedTurn: true,
+                    inputsmgr: { FlyCameraMouseInput: { angularSensibility: 500 }, FlyCameraKeyboardInput: { keysForward: [87] } },
+                },
+            ],
+            meshes: [],
+        });
+
+        const container = LoadAssetContainer(scene, babylonScene, "", (message) => {
+            throw new Error(message);
+        });
+
+        expect(container.cameras.length).toBe(1);
+        const camera = container.cameras[0] as unknown as { getClassName(): string; rollCorrect: number; bankedTurn: boolean; angularSensibility: number; keysForward: number[] };
+        expect(camera.getClassName()).toBe("FlyCamera");
+        expect(camera.rollCorrect).toBe(10);
+        expect(camera.bankedTurn).toBe(true);
+        expect(camera.angularSensibility).toBe(500);
+        expect(camera.keysForward).toEqual([87]);
+
+        engine.dispose();
+    });
 });
