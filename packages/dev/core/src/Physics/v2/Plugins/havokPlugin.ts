@@ -38,6 +38,8 @@ import { type IPhysicsShapeProximityCastQuery } from "../../physicsShapeProximit
 import { type IPhysicsShapeCastQuery } from "../../physicsShapeCastQuery";
 import { type ShapeCastResult } from "../../shapeCastResult";
 import { FloatingOriginCurrentScene } from "../../../Materials/floatingOriginMatrixOverrides";
+import { extractMinAndMax } from "../../../Maths/math.functions";
+import { Lerp } from "../../../Maths/math.scalar.functions";
 declare let HK: any;
 
 /**
@@ -1723,50 +1725,60 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
         }
     }
 
+    /**
+     * Fills the square grid of samples of a Havok height field.
+     * @param data - The heights, in rows along X that go from the largest Z to the smallest.
+     * @param numSamplesX - The number of heights in a row.
+     * @param numSamplesZ - The number of rows.
+     * @param numSamples - The number of samples along both axes of the grid. An axis that has fewer heights is interpolated.
+     * @param result - The samples, in rows along Z that go from the smallest X to the largest.
+     */
+    private _sampleHeightField(data: Float32Array, numSamplesX: number, numSamplesZ: number, numSamples: number, result: Float32Array): void {
+        const stepX = (numSamplesX - 1) / (numSamples - 1);
+        const stepZ = (numSamplesZ - 1) / (numSamples - 1);
+        for (let x = 0; x < numSamples; x++) {
+            const col = Math.floor(x * stepX);
+            const nextCol = Math.min(col + 1, numSamplesX - 1);
+            for (let z = 0; z < numSamples; z++) {
+                const row = Math.floor((numSamples - 1 - z) * stepZ);
+                const nextRow = Math.min(row + 1, numSamplesZ - 1);
+                const top = Lerp(data[row * numSamplesX + col], data[row * numSamplesX + nextCol], x * stepX - col);
+                const bottom = Lerp(data[nextRow * numSamplesX + col], data[nextRow * numSamplesX + nextCol], x * stepX - col);
+                result[x * numSamples + z] = Lerp(top, bottom, (numSamples - 1 - z) * stepZ - row);
+            }
+        }
+    }
+
     private _createOptionsFromGroundMesh(options: PhysicsShapeParameters) {
         const mesh = options.groundMesh;
         if (!mesh) {
             return;
         }
-        let pos = <FloatArray>mesh.getVerticesData(VertexBuffer.PositionKind);
-        const transform = mesh.computeWorldMatrix(true);
-        // convert rawVerts to object space
-        const transformedVertices: number[] = [];
-        let index: number;
-        for (index = 0; index < pos.length; index += 3) {
-            Vector3.FromArrayToRef(pos, index, TmpVectors.Vector3[0]);
-            Vector3.TransformCoordinatesToRef(TmpVectors.Vector3[0], transform, TmpVectors.Vector3[1]);
-            TmpVectors.Vector3[1].toArray(transformedVertices, index);
-        }
-        pos = transformedVertices;
+        const pos = <FloatArray>mesh.getVerticesData(VertexBuffer.PositionKind);
 
-        const arraySize = ~~(Math.sqrt(pos.length / 3) - 1);
-        const boundingInfo = mesh.getBoundingInfo();
-        const dim = Math.min(boundingInfo.boundingBox.extendSizeWorld.x, boundingInfo.boundingBox.extendSizeWorld.z);
-        const minX = boundingInfo.boundingBox.minimumWorld.x;
-        const minY = boundingInfo.boundingBox.minimumWorld.y;
-        const minZ = boundingInfo.boundingBox.minimumWorld.z;
+        const squareSubdivisions = ~~(Math.sqrt(pos.length / 3) - 1);
+        const subdivisionsX = mesh.subdivisionsX || squareSubdivisions;
+        const subdivisionsZ = mesh.subdivisionsY || squareSubdivisions;
 
-        const matrix = new Float32Array((arraySize + 1) * (arraySize + 1));
-
-        const elementSize = (dim * 2) / arraySize;
-
-        for (let i = 0; i < matrix.length; i++) {
-            matrix[i] = minY;
-        }
-        for (let i = 0; i < pos.length; i = i + 3) {
-            const x = Math.round((pos[i + 0] - minX) / elementSize);
-            const z = arraySize - Math.round((pos[i + 2] - minZ) / elementSize);
-            const y = pos[i + 1] - minY;
-
-            matrix[z * (arraySize + 1) + x] = y;
+        // The body has the position and the rotation of the mesh, so the heights are the ones of its local space, scaled
+        mesh.computeWorldMatrix(true);
+        const scaling = mesh.absoluteScaling;
+        const { minimum, maximum } = extractMinAndMax(pos, 0, pos.length / 3);
+        const sizeX = maximum.x - minimum.x;
+        const sizeZ = maximum.z - minimum.z;
+        const numSamplesX = subdivisionsX + 1;
+        const heights = new Float32Array(numSamplesX * (subdivisionsZ + 1));
+        for (let i = 0; i < pos.length; i += 3) {
+            const x = Math.round(((pos[i] - minimum.x) / sizeX) * subdivisionsX);
+            const z = Math.round(((maximum.z - pos[i + 2]) / sizeZ) * subdivisionsZ);
+            heights[z * numSamplesX + x] = pos[i + 1] * scaling.y;
         }
 
-        options.numHeightFieldSamplesX = arraySize + 1;
-        options.numHeightFieldSamplesZ = arraySize + 1;
-        options.heightFieldSizeX = boundingInfo.boundingBox.extendSizeWorld.x * 2;
-        options.heightFieldSizeZ = boundingInfo.boundingBox.extendSizeWorld.z * 2;
-        options.heightFieldData = matrix;
+        options.numHeightFieldSamplesX = numSamplesX;
+        options.numHeightFieldSamplesZ = subdivisionsZ + 1;
+        options.heightFieldSizeX = sizeX * scaling.x;
+        options.heightFieldSizeZ = sizeZ * scaling.z;
+        options.heightFieldData = heights;
     }
 
     /**
@@ -1852,27 +1864,18 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                         this._createOptionsFromGroundMesh(options);
                     }
                     if (options.numHeightFieldSamplesX && options.numHeightFieldSamplesZ && options.heightFieldSizeX && options.heightFieldSizeZ && options.heightFieldData) {
-                        const totalNumHeights = options.numHeightFieldSamplesX * options.numHeightFieldSamplesZ;
+                        // Havok only places the samples right when there are as many along X as along Z
+                        const numSamples = Math.max(options.numHeightFieldSamplesX, options.numHeightFieldSamplesZ);
+                        const totalNumHeights = numSamples * numSamples;
                         const numBytes = totalNumHeights * 4;
                         const bufferBegin = this._hknp._malloc(numBytes);
 
                         const heightBuffer = new Float32Array(this._hknp.HEAPU8.buffer, bufferBegin, totalNumHeights);
-                        for (let x = 0; x < options.numHeightFieldSamplesX; x++) {
-                            for (let z = 0; z < options.numHeightFieldSamplesZ; z++) {
-                                const hkBufferIndex = z * options.numHeightFieldSamplesX + x;
-                                const bjsBufferIndex = (options.numHeightFieldSamplesX - 1 - x) * options.numHeightFieldSamplesZ + z;
-                                heightBuffer[hkBufferIndex] = options.heightFieldData[bjsBufferIndex];
-                            }
-                        }
+                        this._sampleHeightField(options.heightFieldData, options.numHeightFieldSamplesX, options.numHeightFieldSamplesZ, numSamples, heightBuffer);
 
-                        const scaleX = options.heightFieldSizeX / (options.numHeightFieldSamplesX - 1);
-                        const scaleZ = options.heightFieldSizeZ / (options.numHeightFieldSamplesZ - 1);
-                        shape._pluginData = this._hknp.HP_Shape_CreateHeightField(
-                            options.numHeightFieldSamplesX,
-                            options.numHeightFieldSamplesZ,
-                            [scaleX, 1, scaleZ],
-                            bufferBegin
-                        )[1];
+                        const scaleX = options.heightFieldSizeX / (numSamples - 1);
+                        const scaleZ = options.heightFieldSizeZ / (numSamples - 1);
+                        shape._pluginData = this._hknp.HP_Shape_CreateHeightField(numSamples, numSamples, [scaleX, 1, scaleZ], bufferBegin)[1];
 
                         this._hknp._free(bufferBegin);
                     } else {
