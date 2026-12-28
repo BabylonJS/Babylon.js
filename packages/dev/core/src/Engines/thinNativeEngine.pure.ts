@@ -1976,6 +1976,11 @@ export class ThinNativeEngine extends ThinEngine {
      * @see https://doc.babylonjs.com/features/featuresDeepDive/materials/advanced/transparent_rendering
      */
     public override setAlphaMode(mode: number, noDepthWriteChange: boolean = false, targetIndex = 0): void {
+        if (mode === -1) {
+            // No mode was set when it was saved (see AbstractEngine._resetAlphaMode): blending was off
+            mode = Constants.ALPHA_DISABLE;
+        }
+
         if (this._alphaMode[targetIndex] === mode) {
             return;
         }

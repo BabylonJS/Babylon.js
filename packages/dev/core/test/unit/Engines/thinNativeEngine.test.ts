@@ -307,6 +307,29 @@ describe("ThinNativeEngine", () => {
             expect(startEncodingCommand).not.toHaveBeenCalled();
             expect(engine._alphaMode[0]).toBeUndefined();
         });
+
+        it("turns the depth write on again when it restores that no mode was set", () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as {
+                _alphaMode: number[];
+                _commandBufferEncoder: object;
+                setAlphaMode: (mode: number) => void;
+                setDepthWrite: (enable: boolean) => void;
+            };
+            const encodeCommandArgAsUInt32 = vi.fn();
+            vi.stubGlobal("_native", { Engine: { COMMAND_SETBLENDMODE: 100, ALPHA_DISABLE: 0, ALPHA_COMBINE: 2 } });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaMode = [-1];
+            engine._commandBufferEncoder = { startEncodingCommand: () => {}, encodeCommandArgAsUInt32, finishEncodingCommand: () => {} };
+            const setDepthWrite = vi.spyOn(engine, "setDepthWrite").mockImplementation(() => {});
+
+            engine.setAlphaMode(Constants.ALPHA_COMBINE);
+            engine.setAlphaMode(-1);
+
+            expect(encodeCommandArgAsUInt32.mock.calls).toEqual([[2], [0]]);
+            expect(setDepthWrite.mock.calls).toEqual([[false], [true]]);
+        });
     });
 
     describe("alpha to coverage", () => {
