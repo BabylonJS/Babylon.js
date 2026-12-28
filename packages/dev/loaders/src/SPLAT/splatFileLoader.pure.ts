@@ -562,16 +562,14 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
      * @returns the loaded splat buffer
      */
     private static _ConvertPLYToSplat(data: ArrayBuffer): Promise<IParsedSplat> {
-        const ubuf = new Uint8Array(data);
-        const header = new TextDecoder().decode(ubuf.slice(0, 1024 * 10));
-        const headerEnd = "end_header\n";
-        const headerEndIndex = header.indexOf(headerEnd);
-        if (headerEndIndex < 0 || !header) {
+        const plyHeader = GaussianSplattingMesh._DecodePlyHeader(data);
+        if (!plyHeader) {
             // standard splat
             return new Promise((resolve) => {
                 resolve({ mode: Mode.Splat, data: data, rawSplat: true });
             });
         }
+        const { header, dataOffset } = plyHeader;
 
         const vertexCount = parseInt(/element vertex (\d+)\n/.exec(header)![1]);
         const faceElement = /element face (\d+)\n/.exec(header);
@@ -587,17 +585,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
 
         let rowVertexOffset = 0;
         let rowChunkOffset = 0;
-        const offsets: Record<string, number> = {
-            double: 8,
-            int: 4,
-            uint: 4,
-            float: 4,
-            short: 2,
-            ushort: 2,
-            uint16: 2,
-            uchar: 1,
-            list: 0,
-        };
+        const offsets = GaussianSplattingMesh._PlyTypeSizes;
 
         type PlyProperty = {
             name: string;
@@ -617,7 +605,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
         let chunkMode = ElementMode.Chunk;
         const vertexProperties: PlyProperty[] = [];
         const chunkProperties: PlyProperty[] = [];
-        const filtered = header.slice(0, headerEndIndex).split("\n");
+        const filtered = header.split("\n");
         const metaData: Partial<IParsedSplat> = {};
         for (const prop of filtered) {
             if (prop.startsWith("property ")) {
@@ -673,7 +661,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
         // The core converter validates the chunk and vertex counts before either reader processes the records.
         // eslint-disable-next-line github/no-then
         return (GaussianSplattingMesh.ConvertPLYWithSHToSplatAsync(data) as any).then(async (splatsData: any) => {
-            const dataView = new DataView(data, headerEndIndex + headerEnd.length);
+            const dataView = new DataView(data, dataOffset);
             let offset = rowChunkLength * chunkCount + rowVertexLength * vertexCount;
             // faces
             const faces: number[] = [];
