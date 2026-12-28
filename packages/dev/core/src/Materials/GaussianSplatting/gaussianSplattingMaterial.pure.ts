@@ -155,6 +155,9 @@ interface IGaussianSplattingPartMotionHistory {
  * @experimental
  */
 export class GaussianSplattingMaterial extends PushMaterial {
+    // The wrapper created by this material: shadowDepthWrapper can be replaced by one this material does not own
+    private _ownShadowDepthWrapper: Nullable<ShadowDepthWrapper>;
+
     /**
      * Instantiates a Gaussian Splatting Material in the given scene
      * @param name The friendly name of the material
@@ -164,7 +167,8 @@ export class GaussianSplattingMaterial extends PushMaterial {
         super(name, scene);
 
         this.backFaceCulling = false;
-        this.shadowDepthWrapper = GaussianSplattingMaterial._MakeGaussianSplattingShadowDepthWrapper(scene!, this.shaderLanguage);
+        this._ownShadowDepthWrapper = GaussianSplattingMaterial._MakeGaussianSplattingShadowDepthWrapper(scene!, this.shaderLanguage);
+        this.shadowDepthWrapper = this._ownShadowDepthWrapper;
     }
 
     /**
@@ -652,7 +656,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
     }
 
     /**
-     * Releases the material and its render-pass motion histories.
+     * Releases the material, the shadow depth material it created and its render-pass motion histories.
      * @param forceDisposeEffect whether associated effects should be disposed
      * @param forceDisposeTextures whether associated textures should be disposed
      * @param notBoundToMesh whether mesh references can be left unchanged
@@ -661,6 +665,11 @@ export class GaussianSplattingMaterial extends PushMaterial {
         this.getScene().getEngine()._onReleaseRenderPassObservable?.remove(this._renderPassObserver);
         this._renderPassObserver = null;
         this._partMotionHistory.clear();
+        if (this._ownShadowDepthWrapper) {
+            this._ownShadowDepthWrapper.dispose();
+            this._ownShadowDepthWrapper.baseMaterial.dispose(forceDisposeEffect, false, notBoundToMesh);
+            this._ownShadowDepthWrapper = null;
+        }
         super.dispose(forceDisposeEffect, forceDisposeTextures, notBoundToMesh);
     }
 

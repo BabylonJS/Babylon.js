@@ -318,3 +318,60 @@ describe("GaussianSplattingMaterial shared attributes", () => {
         expect(options.uniformsNames).toContain("vp_position_info");
     });
 });
+
+describe("GaussianSplattingMaterial shadow depth material", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    const materialNames = () => scene.materials.map((material) => material.name).sort();
+
+    it("leaves the scene when the material is disposed, also with its mesh", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const clone = material.clone("clone");
+        const mesh = new GaussianSplattingMesh("splats", null, scene);
+
+        material.dispose();
+        expect(materialNames()).toEqual(["clone", "gaussianSplattingDepth", "gaussianSplattingDepth", "splats_material"]);
+
+        clone.dispose();
+        mesh.dispose(false, true);
+        expect(materialNames()).toEqual([]);
+    });
+
+    it("is disposed once, when the material is disposed twice", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const wrapper = material.shadowDepthWrapper!;
+        const disposeWrapper = vi.spyOn(wrapper, "dispose");
+        const disposeBaseMaterial = vi.spyOn(wrapper.baseMaterial, "dispose");
+
+        material.dispose();
+        material.dispose();
+
+        expect(disposeWrapper).toHaveBeenCalledTimes(1);
+        expect(disposeBaseMaterial).toHaveBeenCalledTimes(1);
+    });
+
+    it("is disposed without a wrapper that replaced it", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const other = new GaussianSplattingMaterial("other", scene);
+        const wrapper = other.shadowDepthWrapper!;
+        const disposeWrapper = vi.spyOn(wrapper, "dispose");
+        material.shadowDepthWrapper = wrapper;
+
+        material.dispose();
+
+        expect(disposeWrapper).not.toHaveBeenCalled();
+        expect(materialNames()).toEqual(["gaussianSplattingDepth", "other"]);
+        expect(scene.materials).toContain(wrapper.baseMaterial);
+    });
+});

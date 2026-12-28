@@ -208,7 +208,7 @@ describe("Inspector Gaussian splat debug ownership", () => {
         expect(controller.getPlugins(mesh)).toBeUndefined();
     });
 
-    it("releases only Inspector-owned shadow resources when the source material is disposed", () => {
+    it("releases the Inspector-owned shadow resources when the source material was disposed with its own", () => {
         controller.setMode(mesh, "size");
         const temporary = mesh.material as GaussianSplattingMaterial;
         const depth = temporary.shadowDepthWrapper!.baseMaterial;
@@ -216,7 +216,7 @@ describe("Inspector Gaussian splat debug ownership", () => {
         original.dispose();
         controller.setMode(mesh, "normal");
         expect(scene.materials).not.toContain(depth);
-        expect(scene.materials).toContain(originalDepth);
+        expect(scene.materials).not.toContain(originalDepth);
         expect(mesh.material).toBeNull();
     });
 
