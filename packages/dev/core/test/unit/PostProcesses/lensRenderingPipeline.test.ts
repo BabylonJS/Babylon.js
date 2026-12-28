@@ -46,4 +46,28 @@ describe("LensRenderingPipeline", () => {
             engine.dispose();
         }
     });
+
+    it("keeps the second camera tracked when the first is detached twice, then detaches it on disposal", () => {
+        const engine = new NullEngine();
+        try {
+            const scene = new Scene(engine);
+            const first = new FreeCamera("first", Vector3.Zero(), scene);
+            const second = new FreeCamera("second", Vector3.Zero(), scene);
+            const pipeline = new LensRenderingPipeline("lens", {}, scene, 1, [first, second]);
+            const manager = scene.postProcessRenderPipelineManager;
+            manager.detachCamerasFromRenderPipeline("lens", first);
+            manager.detachCamerasFromRenderPipeline("lens", first);
+
+            expect(first._getFirstPostProcess()).toBeNull();
+            expect(second._getFirstPostProcess()).not.toBeNull();
+            expect(pipeline.cameras).toHaveLength(1);
+            expect(pipeline.cameras[0]).toBe(second);
+
+            pipeline.dispose();
+            expect(second._getFirstPostProcess()).toBeNull();
+            expect(pipeline.cameras).toHaveLength(0);
+        } finally {
+            engine.dispose();
+        }
+    });
 });
