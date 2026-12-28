@@ -76,6 +76,9 @@
             #else
                 preInfo{X}.attenuation = computeDistanceLightFalloff(preInfo{X}.lightOffset, preInfo{X}.lightDistanceSquared, light{X}.vLightFalloff.x, light{X}.vLightFalloff.y);
             #endif
+            #ifdef IESLIGHTTEXTURE{X}
+                preInfo{X}.attenuation *= computeDirectionalLightFalloff_IES(preInfo{X}.L, uniforms.iesLightMatrix{X}, iesLightTexture{X}, iesLightTexture{X}Sampler);
+            #endif
         #else
             preInfo{X}.attenuation = 1.0f;
         #endif

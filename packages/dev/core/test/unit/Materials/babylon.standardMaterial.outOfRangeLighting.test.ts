@@ -28,8 +28,8 @@ import "core/Shaders/default.vertex";
 // The opt-in range test, and the unchanged in-range attenuation it guards.
 const RangeTest = /dot\(direction,\s*direction\)\s*>=\s*range\s*\*\s*range/g;
 const Attenuation = /attenuation\s*=\s*max\(0\.,\s*1\.0\s*-\s*length\(direction\)\s*\/\s*range\);/;
-// computeLighting (point lights), computeIESSpotLighting and computeSpotLighting each get the test.
-const LightFunctionsWithRange = 3;
+// computeLighting (point lights), computeIESSpotLighting, computeIESPointLighting and computeSpotLighting each get the test.
+const LightFunctionsWithRange = 4;
 
 const CountRangeTests = (code: string) => (code.match(RangeTest) ?? []).length;
 
@@ -88,7 +88,18 @@ describe("StandardMaterial out-of-range lighting skip", () => {
             expect(code).toMatch(Attenuation);
         });
 
-        it("adds the range test to point, spot and IES spot lighting when the material opts in", () => {
+        it("tests the range of an IES point light before it samples the profile", () => {
+            const code = run(["#define SKIP_OUT_OF_RANGE_LIGHTING"]);
+            const start = code.search(/computeIESPointLighting\s*\(/);
+            expect(start, "computeIESPointLighting is defined").toBeGreaterThanOrEqual(0);
+            const body = code.slice(start, code.indexOf("computeSpotLighting", start));
+
+            const rangeTest = body.search(RangeTest);
+            expect(rangeTest, "the range test").toBeGreaterThanOrEqual(0);
+            expect(body.indexOf("getIESAttenuation"), "the profile, sampled after the range test").toBeGreaterThan(rangeTest);
+        });
+
+        it("adds the range test to point, spot and IES spot and point lighting when the material opts in", () => {
             const code = run(["#define SKIP_OUT_OF_RANGE_LIGHTING"]);
 
             expect(CountRangeTests(code)).toBe(LightFunctionsWithRange);

@@ -137,6 +137,24 @@ lightingInfo computeIESSpotLighting(vec3 viewDirectionW, vec3 vNormal, vec4 ligh
 	return result;
 }
 
+lightingInfo computeIESPointLighting(vec3 viewDirectionW, vec3 vNormal, vec4 lightData, vec3 diffuseColor, vec3 specularColor, float range, float glossiness, sampler2D iesLightSampler, mat4 iesLightMatrix) {
+	vec3 direction = lightData.xyz - vPositionW;
+#if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)
+	// Opt-in (StandardMaterial.skipOutOfRangeLighting): see computeLighting.
+	if (dot(direction, direction) >= range * range) {
+		lightingInfo result;
+		result.diffuse = vec3(0.);
+#ifdef SPECULARTERM
+		result.specular = vec3(0.);
+#endif
+		return result;
+	}
+#endif
+	vec3 lightVectorW = normalize(direction);
+	float attenuation = max(0., 1.0 - length(direction) / range) * getIESAttenuation(lightVectorW, iesLightMatrix, iesLightSampler);
+	return basicSpotLighting(viewDirectionW, lightVectorW, vNormal, attenuation, diffuseColor, specularColor, glossiness);
+}
+
 lightingInfo computeSpotLighting(vec3 viewDirectionW, vec3 vNormal, vec4 lightData, vec4 lightDirection, vec3 diffuseColor, vec3 specularColor, float range, float glossiness) {
 	vec3 direction = lightData.xyz - vPositionW;
 #if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)

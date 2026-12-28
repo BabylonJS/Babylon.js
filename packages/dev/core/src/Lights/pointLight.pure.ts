@@ -1,12 +1,14 @@
 /** This file must only contain pure code and pure imports */
 
-import { serialize } from "../Misc/decorators";
+import { serialize, serializeAsTexture } from "../Misc/decorators";
+import { type Nullable } from "../types";
 import { type Scene } from "../scene.pure";
 import { Matrix, Vector3 } from "../Maths/math.vector.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { Light } from "./light";
 import { ShadowLight } from "./shadowLight";
 import { type Effect } from "../Materials/effect.pure";
+import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { Node } from "../node";
 import { RegisterClass } from "../Misc/typeStore";
 
@@ -18,6 +20,24 @@ import { RegisterClass } from "../Misc/typeStore";
  */
 export class PointLight extends ShadowLight {
     private _shadowAngle = Math.PI / 2;
+    private readonly _iesProfileMatrix = Matrix.Identity();
+
+    /**
+     * Gets or sets the IES profile texture that gives the intensity of the light in each direction, as for a spot light.
+     * Its u coordinate is the vertical angle, from 0 straight down along the local -Y axis of the light to 180 degrees straight
+     * up, and its v coordinate the horizontal angle, from 0 to 360 degrees; a texture one texel high has the same profile at
+     * every horizontal angle. The horizontal angle 0 is along the local X axis, and the angle 90 is counterclockwise from it
+     * seen from above, so the parent's rotation orients the profile.
+     */
+    @serializeAsTexture()
+    public get iesProfileTexture(): Nullable<BaseTexture> {
+        return this._iesProfileTexture;
+    }
+
+    public set iesProfileTexture(value: Nullable<BaseTexture>) {
+        this._setIESProfileTexture(value);
+    }
+
     /**
      * Getter: In case of direction provided, the shadow will not use a cube texture but simulate a spot shadow as a fallback
      * This specifies what angle the shadow will use to be created.
@@ -201,6 +221,38 @@ export class PointLight extends ShadowLight {
         return this;
     }
 
+    /**
+     * Sets the passed Effect "effect" with the Light textures.
+     * @param effect The effect to update
+     * @param lightIndex The index of the light in the effect to update
+     * @returns The light
+     */
+    public override transferTexturesToEffect(effect: Effect, lightIndex: string): Light {
+        if (this._iesProfileTexture && this._iesProfileTexture.isReady()) {
+            effect.setMatrix("iesLightMatrix" + lightIndex, this._computeIESProfileMatrixToRef(Vector3.DownReadOnly, this._iesProfileMatrix));
+            effect.setTexture("iesLightTexture" + lightIndex, this._iesProfileTexture);
+        }
+        return this;
+    }
+
+    /**
+     * Returns whether light related textures are ready to be used in the rendering
+     * @returns true if the light textures are ready
+     */
+    public override areLightTexturesReady(): boolean {
+        return !this._iesProfileTexture || this._iesProfileTexture.isReadyOrNotBlocking();
+    }
+
+    /**
+     * Disposes the light and the associated resources.
+     * @param doNotRecurse Set to true to not recurse into each children (recurse into each children by default)
+     * @param disposeMaterialAndTextures Set to true to also dispose referenced materials and textures (false by default)
+     */
+    public override dispose(doNotRecurse?: boolean, disposeMaterialAndTextures = false): void {
+        super.dispose(doNotRecurse, disposeMaterialAndTextures);
+        this._disposeIESProfileTexture();
+    }
+
     public transferToNodeMaterialEffect(effect: Effect, lightDataUniformName: string) {
         const offset = this._scene.floatingOriginOffset;
         if (this.computeTransformedInformation()) {
@@ -219,6 +271,7 @@ export class PointLight extends ShadowLight {
      */
     public prepareLightSpecificDefines(defines: any, lightIndex: number): void {
         defines["POINTLIGHT" + lightIndex] = true;
+        defines["IESLIGHTTEXTURE" + lightIndex] = this._iesProfileTexture && this._iesProfileTexture.isReady() ? true : false;
     }
 }
 

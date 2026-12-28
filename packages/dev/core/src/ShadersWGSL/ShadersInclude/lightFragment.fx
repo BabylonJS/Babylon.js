@@ -101,6 +101,9 @@
                 #else
                     preInfo.attenuation = computeDistanceLightFalloff(preInfo.lightOffset, preInfo.lightDistanceSquared, light{X}.vLightFalloff.x, light{X}.vLightFalloff.y);
                 #endif
+                #ifdef IESLIGHTTEXTURE{X}
+                    preInfo.attenuation *= computeDirectionalLightFalloff_IES(preInfo.L, uniforms.iesLightMatrix{X}, iesLightTexture{X}, iesLightTexture{X}Sampler);
+                #endif
             #else
                 preInfo.attenuation = 1.0;
             #endif
@@ -259,6 +262,8 @@
                 #endif
             #elif defined(HEMILIGHT{X})
                 info = computeHemisphericLighting(viewDirectionW, normalW, light{X}.vLightData, diffuse{X}.rgb, light{X}.vLightSpecular.rgb, light{X}.vLightGround, glossiness);
+            #elif defined(POINTLIGHT{X}) && defined(IESLIGHTTEXTURE{X})
+                info = computeIESPointLighting(viewDirectionW, normalW, light{X}.vLightData, diffuse{X}.rgb, light{X}.vLightSpecular.rgb, diffuse{X}.a, glossiness, iesLightTexture{X}, iesLightTexture{X}Sampler, uniforms.iesLightMatrix{X});
             #elif defined(POINTLIGHT{X}) || defined(DIRLIGHT{X})
                 info = computeLighting(viewDirectionW, normalW, light{X}.vLightData, diffuse{X}.rgb, light{X}.vLightSpecular.rgb, diffuse{X}.a, glossiness);
             #elif defined(AREALIGHT{X}) && defined(AREALIGHTUSED) && defined(AREALIGHTSUPPORTED)

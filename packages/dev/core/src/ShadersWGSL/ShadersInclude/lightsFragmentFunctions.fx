@@ -136,6 +136,24 @@ fn computeIESSpotLighting(viewDirectionW: vec3f, vNormal: vec3f, lightData: vec4
 	return result;
 }
 
+fn computeIESPointLighting(viewDirectionW: vec3f, vNormal: vec3f, lightData: vec4f, diffuseColor: vec3f, specularColor: vec3f, range: f32, glossiness: f32, iesLightTexture: texture_2d<f32>, iesLightTextureSampler: sampler, iesLightMatrix: mat4x4f) -> lightingInfo {
+	var direction: vec3f = lightData.xyz - fragmentInputs.vPositionW;
+#if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)
+	// Opt-in (StandardMaterial.skipOutOfRangeLighting): see computeLighting.
+	if (dot(direction, direction) >= range * range) {
+		var result: lightingInfo;
+		result.diffuse = vec3f(0.);
+#ifdef SPECULARTERM
+		result.specular = vec3f(0.);
+#endif
+		return result;
+	}
+#endif
+	var lightVectorW: vec3f = normalize(direction);
+	var attenuation: f32 = max(0., 1.0 - length(direction) / range) * getIESAttenuation(lightVectorW, iesLightMatrix, iesLightTexture, iesLightTextureSampler);
+	return computeBasicSpotLighting(viewDirectionW, lightVectorW, vNormal, attenuation, diffuseColor, specularColor, glossiness);
+}
+
 fn computeSpotLighting(viewDirectionW: vec3f, vNormal: vec3f , lightData: vec4f, lightDirection: vec4f, diffuseColor: vec3f, specularColor: vec3f, range: f32, glossiness: f32) -> lightingInfo {
 	var direction: vec3f = lightData.xyz - fragmentInputs.vPositionW;
 #if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)

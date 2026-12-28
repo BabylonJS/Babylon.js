@@ -47,7 +47,6 @@ export class SpotLight extends ShadowLight {
     /** @internal */
     public _lightAngleOffset: number;
 
-    private _iesProfileTexture: Nullable<BaseTexture> = null;
     private readonly _iesProfileMatrix = Matrix.Identity();
 
     /**
@@ -59,24 +58,13 @@ export class SpotLight extends ShadowLight {
      * the profile around the direction, and the angle 90 is counterclockwise from it, seen from behind the light.
      * @see https://playground.babylonjs.com/#UIAXAU#1
      */
+    @serializeAsTexture()
     public get iesProfileTexture(): Nullable<BaseTexture> {
         return this._iesProfileTexture;
     }
 
     public set iesProfileTexture(value: Nullable<BaseTexture>) {
-        if (this._iesProfileTexture === value) {
-            return;
-        }
-
-        this._iesProfileTexture = value;
-        // The defines follow the texture: set, cleared, or replaced by one that is already loaded
-        this._markMeshesAsLightDirty();
-
-        if (this._iesProfileTexture && SpotLight._IsTexture(this._iesProfileTexture)) {
-            this._iesProfileTexture.onLoadObservable.addOnce(() => {
-                this._markMeshesAsLightDirty();
-            });
-        }
+        this._setIESProfileTexture(value);
     }
 
     /**
@@ -482,16 +470,15 @@ export class SpotLight extends ShadowLight {
 
     /**
      * Disposes the light and the associated resources.
+     * @param doNotRecurse Set to true to not recurse into each children (recurse into each children by default)
+     * @param disposeMaterialAndTextures Set to true to also dispose referenced materials and textures (false by default)
      */
-    public override dispose(): void {
-        super.dispose();
+    public override dispose(doNotRecurse?: boolean, disposeMaterialAndTextures = false): void {
+        super.dispose(doNotRecurse, disposeMaterialAndTextures);
         if (this._projectionTexture) {
             this._projectionTexture.dispose();
         }
-        if (this._iesProfileTexture) {
-            this._iesProfileTexture.dispose();
-            this._iesProfileTexture = null;
-        }
+        this._disposeIESProfileTexture();
     }
 
     /**

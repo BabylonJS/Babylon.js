@@ -5,7 +5,10 @@ import { Matrix, TmpVectors, Vector3 } from "../Maths/math.vector.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { Light } from "./light";
 import { Axis } from "../Maths/math.axis";
-import { type Nullable } from "core/types";
+import { type DeepImmutable, type Nullable } from "core/types";
+import { type BaseTexture } from "../Materials/Textures/baseTexture";
+import { type Texture } from "../Materials/Textures/texture";
+import { type Observer } from "../Misc/observable";
 import { Constants } from "core/Engines/constants";
 /**
  * Interface describing all the common properties and methods a shadow light needs to implement.
@@ -215,6 +218,10 @@ export abstract class ShadowLight extends Light implements IShadowLight {
 
     private _needProjectionMatrixCompute: boolean = true;
 
+    /** @internal The IES profile of a light that supports one (spot and point lights) */
+    protected _iesProfileTexture: Nullable<BaseTexture> = null;
+    private _iesProfileLoadObserver: Nullable<Observer<Texture>> = null;
+
     /**
      * Computes the transformed information (transformedPosition and transformedDirection in World space) of the current light
      * @returns true if the information has been computed, false if it does not need to (no parenting)
@@ -257,6 +264,52 @@ export abstract class ShadowLight extends Light implements IShadowLight {
     }
 
     /**
+     * Sets the IES profile texture of a light that supports one.
+     * @param value the profile texture, or null to remove it
+     */
+    protected _setIESProfileTexture(value: Nullable<BaseTexture>): void {
+        if (this._iesProfileTexture === value) {
+            return;
+        }
+
+        this._removeIESProfileLoadObserver();
+        this._iesProfileTexture = value;
+
+        // A clustered light container binds no texture of its own for each light: the light leaves it to render with its profile.
+        if (value && this._clusteredContainer) {
+            (this._clusteredContainer as unknown as { removeLight(light: Light): number }).removeLight(this);
+        }
+
+        // The defines follow the texture: set, cleared, or replaced by one that is already loaded
+        this._markMeshesAsLightDirty();
+        const texture = value as Nullable<Texture>;
+        if (texture && texture.onLoadObservable && !texture.isReady()) {
+            this._iesProfileLoadObserver = texture.onLoadObservable.addOnce(() => {
+                this._iesProfileLoadObserver = null;
+                this._markMeshesAsLightDirty();
+            });
+        }
+    }
+
+    /**
+     * Disposes the IES profile texture of a light that supports one.
+     */
+    protected _disposeIESProfileTexture(): void {
+        this._removeIESProfileLoadObserver();
+        if (this._iesProfileTexture) {
+            this._iesProfileTexture.dispose();
+            this._iesProfileTexture = null;
+        }
+    }
+
+    private _removeIESProfileLoadObserver(): void {
+        if (this._iesProfileLoadObserver) {
+            (this._iesProfileTexture as Texture).onLoadObservable.remove(this._iesProfileLoadObserver);
+            this._iesProfileLoadObserver = null;
+        }
+    }
+
+    /**
      * @internal
      * Computes the matrix that takes a world space direction to the photometric frame of the light's IES profile. Its z axis
      * is localNadir, the vertical angle 0. Its x axis, the horizontal angle 0, is the local X axis made perpendicular to z (the
@@ -266,7 +319,7 @@ export abstract class ShadowLight extends Light implements IShadowLight {
      * @param result the matrix to store the result in
      * @returns result
      */
-    public _computeIESProfileMatrixToRef(localNadir: Vector3, result: Matrix): Matrix {
+    public _computeIESProfileMatrixToRef(localNadir: DeepImmutable<Vector3>, result: Matrix): Matrix {
         const parentWorld = this.parent && this.parent.getWorldMatrix ? this.parent.getWorldMatrix() : Matrix.IdentityReadOnly;
         const nadir = TmpVectors.Vector3[0];
         const horizontal0 = TmpVectors.Vector3[1];
