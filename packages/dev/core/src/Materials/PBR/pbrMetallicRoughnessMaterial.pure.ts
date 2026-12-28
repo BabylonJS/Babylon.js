@@ -108,6 +108,7 @@ export class PBRMetallicRoughnessMaterial extends PBRBaseSimpleMaterial {
     public override serialize(): any {
         const serializationObject = SerializationHelper.Serialize(this);
         serializationObject.customType = "BABYLON.PBRMetallicRoughnessMaterial";
+        serializationObject.uniqueId = this.uniqueId;
 
         if (!this.clearCoat.doNotSerialize) {
             serializationObject.clearCoat = this.clearCoat.serialize();

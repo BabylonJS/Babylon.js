@@ -1,93 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FreeCamera } from "core/Cameras/freeCamera";
-import { Constants } from "core/Engines/constants";
 import { type Engine } from "core/Engines/engine";
-import { type ISceneLike } from "core/Engines/abstractEngine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type Effect } from "core/Materials/effect";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
-import { type InternalTexture } from "core/Materials/Textures/internalTexture";
-import { Texture } from "core/Materials/Textures/texture";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type Mesh } from "core/Meshes/mesh";
 import { Logger } from "core/Misc/logger";
 import { Scene } from "core/scene";
-import { type Nullable } from "core/types";
+import { expectGeneratedNoise, holdBlueNoiseRequests, type NoiseRequests } from "../../Misc/helpers/blueNoiseRequests";
 // Loaded up front so the effects that isReadyForSubMesh starts do not import them after the test ends.
 import "core/Shaders/openpbr.vertex";
 import "core/Shaders/openpbr.fragment";
 
 // The blue noise textures of the scenes, by scene id.
 const NoiseTextures = (OpenPBRMaterial as unknown as { _noiseTextures: Record<number, BaseTexture | undefined> })._noiseTextures;
-
-/** A blue noise texture request that the test answers. */
-type NoiseRequest = {
-    texture: InternalTexture;
-    // the scene the request was made for, whose offline provider loads it
-    scene: Nullable<ISceneLike>;
-    load: () => void;
-    fail: (message: string) => void;
-};
-
-/** The blue noise requests of an engine, and the number of blue noise textures generated in place of failed ones. */
-type NoiseRequests = { requests: NoiseRequest[]; generated: number };
-
-/**
- * Holds back the blue noise texture requests of an engine until the test answers them, as a slow or blocked asset host
- * would. The NullEngine otherwise reports every texture loaded at once. Like the engines, a request reports its failure to
- * the internal texture, which the textures sharing it observe, and then to the texture that made it. load() then stands for
- * the engine's fallback image arriving in the same internal texture, or for a late success.
- * @param engine the engine
- * @param failAtOnce whether a request fails while the texture is constructed, instead of being held back
- * @returns the requests and the count of generated textures, kept up to date
- */
-function holdBlueNoiseRequests(engine: Engine, failAtOnce = false): NoiseRequests {
-    const state: NoiseRequests = { requests: [], generated: 0 };
-    const createTexture = engine.createTexture.bind(engine);
-    vi.spyOn(engine, "createTexture").mockImplementation((...args: Parameters<Engine["createTexture"]>) => {
-        if (!String(args[0]).endsWith("blue_noise_rgb.png")) {
-            return createTexture(...args);
-        }
-        const [url, noMipmap, invertY, scene, samplingMode, onLoad, onError] = args;
-        const texture = createTexture(url, noMipmap, invertY, scene, samplingMode);
-        texture.isReady = false;
-        if (onLoad) {
-            texture.onLoadedObservable.add(onLoad);
-        }
-        const fail = (message: string) => {
-            texture._setError(message);
-            onError?.(message, null);
-        };
-        if (failAtOnce) {
-            fail("blocked");
-        }
-        state.requests.push({
-            texture,
-            scene,
-            load: () => {
-                texture.isReady = true;
-                texture.onLoadedObservable.notifyObservers(texture);
-                texture.onLoadedObservable.clear();
-            },
-            fail,
-        });
-        return texture;
-    });
-    // The WebGL and WebGPU engines upload the data of a raw texture at once and report it ready, which the NullEngine doesn't.
-    const createRawTexture = engine.createRawTexture.bind(engine);
-    vi.spyOn(engine, "createRawTexture").mockImplementation((...args: Parameters<Engine["createRawTexture"]>) => {
-        const texture = createRawTexture(...args);
-        texture.isReady = true;
-        if (args[1] === 256 && args[2] === 256) {
-            state.generated++;
-        }
-        return texture;
-    });
-    return state;
-}
 
 describe("OpenPBR blue noise texture", () => {
     let engine: Engine;
@@ -153,17 +83,6 @@ describe("OpenPBR blue noise texture", () => {
         const call = setTexture.mock.calls.find(([name]) => name === "blueNoiseSampler");
         setTexture.mockRestore();
         return call?.[1];
-    };
-
-    const expectGeneratedNoise = (texture: BaseTexture | undefined) => {
-        expect(texture).toBeDefined();
-        expect(texture!.name).toBe("OpenPBRGeneratedBlueNoise");
-        expect(texture!.isReady()).toBe(true);
-        expect(texture!.getSize()).toEqual({ width: 256, height: 256 });
-        expect(texture!.getInternalTexture()!.format).toBe(Constants.TEXTUREFORMAT_RGBA);
-        expect((texture as Texture).samplingMode).toBe(Constants.TEXTURE_NEAREST_SAMPLINGMODE);
-        expect(texture!.wrapU).toBe(Texture.WRAP_ADDRESSMODE);
-        expect(texture!.wrapV).toBe(Texture.WRAP_ADDRESSMODE);
     };
 
     it("isn't requested by a scene whose materials don't sample it", async () => {

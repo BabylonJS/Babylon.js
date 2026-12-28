@@ -1361,7 +1361,8 @@ export function AnimationGroupMakeAnimationAdditive(
             referenceFrame: referenceFrameOrOptions,
             range: range,
             cloneOriginalAnimationGroup: cloneOriginal,
-            clonedAnimationName: clonedName,
+            cloneOriginalAnimation: cloneOriginal,
+            clonedAnimationGroupName: clonedName,
         };
     }
 

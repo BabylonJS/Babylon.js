@@ -58,7 +58,10 @@ export class SolidParser {
     public static FacePattern3 = /^f\s+((([\d]{1,}\/[\d]{1,}\/[\d]{1,}[\s]?){3,})+)/;
     /** Pattern used to detect a fourth kind of face (f vertex//normal vertex//normal vertex//normal)*/
     public static FacePattern4 = /^f\s+((([\d]{1,}\/\/[\d]{1,}[\s]?){3,})+)/;
-    /** Pattern used to detect a fifth kind of face (f -vertex/-uvs/-normal -vertex/-uvs/-normal -vertex/-uvs/-normal) */
+    /**
+     * Pattern used to detect a fifth kind of face (f -vertex/-uvs/-normal -vertex/-uvs/-normal -vertex/-uvs/-normal)
+     * Kept for backward compatibility; negative indices are now made absolute before the other patterns are tried.
+     */
     public static FacePattern5 = /^f\s+(((-[\d]{1,}\/-[\d]{1,}\/-[\d]{1,}[\s]?){3,})+)/;
     /** Pattern used to detect a line(l vertex vertex) */
     public static LinePattern1 = /^l\s+(([\d]{1,}[\s]?){2,})+/;
@@ -275,12 +278,11 @@ export class SolidParser {
     /**
      * Create triangles from polygons
      * It is important to notice that a triangle is a polygon
-     * We get 5 patterns of face defined in OBJ File :
+     * We get 4 patterns of face defined in OBJ File :
      * facePattern1 = ["1","2","3","4","5","6"]
      * facePattern2 = ["1/1","2/2","3/3","4/4","5/5","6/6"]
      * facePattern3 = ["1/1/1","2/2/2","3/3/3","4/4/4","5/5/5","6/6/6"]
      * facePattern4 = ["1//1","2//2","3//3","4//4","5//5","6//6"]
-     * facePattern5 = ["-1/-1/-1","-2/-2/-2","-3/-3/-3","-4/-4/-4","-5/-5/-5","-6/-6/-6"]
      * Each pattern is divided by the same method
      * @param faces Array[String] The indices of elements
      * @param v Integer The variable to increment
@@ -297,7 +299,6 @@ export class SolidParser {
         //Pattern2 => triangle = ["1/1","2/2","3/3","1/1","3/3","4/4"];
         //Pattern3 => triangle = ["1/1/1","2/2/2","3/3/3","1/1/1","3/3/3","4/4/4"];
         //Pattern4 => triangle = ["1//1","2//2","3//3","1//1","3//3","4//4"];
-        //Pattern5 => triangle = ["-1/-1/-1","-2/-2/-2","-3/-3/-3","-1/-1/-1","-3/-3/-3","-4/-4/-4"];
     }
 
     /**
@@ -433,39 +434,23 @@ export class SolidParser {
         this._triangles.length = 0;
     }
 
-    /*
-     * Create triangles and push the data for each polygon for the pattern 3
-     * In this pattern we get vertice positions, uvs and normals
-     * @param face
-     * @param v
+    /**
+     * Replace the negative indices of a face or line element with the absolute indices they stand for.
+     * A negative index counts back from the last position, uv or normal read so far: -1 is the last one.
+     * @param line The face or line element, such as "f -3/-3 -2/-2 -1/-1"
+     * @returns The element with absolute indices only
      */
-    private _setDataForCurrentFaceWithPattern5(face: Array<string>, v: number) {
-        //Get the indices of triangles for each polygon
-        this._getTriangles(face, v);
-
-        for (let k = 0; k < this._triangles.length; k++) {
-            //triangle[k] = "-1/-1/-1"
-            //Split the data for getting position, uv, and normals
-            const point = this._triangles[k].split("/"); // ["-1", "-1", "-1"]
-            // Set position indice
-            const indicePositionFromObj = this._positions.length + parseInt(point[0]);
-            // Set uv indice
-            const indiceUvsFromObj = this._uvs.length + parseInt(point[1]);
-            // Set normal indice
-            const indiceNormalFromObj = this._normals.length + parseInt(point[2]);
-
-            this._setData({
-                indicePositionFromObj,
-                indiceUvsFromObj,
-                indiceNormalFromObj,
-                positionVectorFromOBJ: this._positions[indicePositionFromObj],
-                textureVectorFromOBJ: this._uvs[indiceUvsFromObj],
-                normalsVectorFromOBJ: this._normals[indiceNormalFromObj],
-                positionColorsFromOBJ: this._getColor(indicePositionFromObj),
-            });
-        }
-        //Reset variable for the next line
-        this._triangles.length = 0;
+    private _resolveRelativeIndices(line: string): string {
+        const counts = [this._positions.length, this._uvs.length, this._normals.length];
+        return line
+            .split(/\s+/)
+            .map((point) =>
+                point
+                    .split("/")
+                    .map((index, kind) => (index.startsWith("-") ? counts[kind] + parseInt(index) + 1 : index))
+                    .join("/")
+            )
+            .join(" ");
     }
 
     private _addPreviousObjMesh() {
@@ -656,8 +641,11 @@ export class SolidParser {
         const lines = lineLines.flat();
         // Look at each line
         for (let i = 0; i < lines.length; i++) {
-            const line = lines[i].trim().replace(/\s\s/g, " ");
+            let line = lines[i].trim().replace(/\s\s/g, " ");
             let result;
+            if (/^[fl]\s.*-/.test(line)) {
+                line = this._resolveRelativeIndices(line);
+            }
             // Comment or newLine
             if (line.length === 0 || line.charAt(0) === "#") {
                 continue;
@@ -715,15 +703,6 @@ export class SolidParser {
                 //Set the data for this face
                 this._setDataForCurrentFaceWithPattern4(
                     result[1].trim().split(" "), // ["1//1", "2//2", "3//3"]
-                    1
-                );
-            } else if ((result = SolidParser.FacePattern5.exec(line)) !== null) {
-                //Value of result:
-                //["f -1/-1/-1 -2/-2/-2 -3/-3/-3", "-1/-1/-1 -2/-2/-2 -3/-3/-3"...]
-
-                //Set the data for this face
-                this._setDataForCurrentFaceWithPattern5(
-                    result[1].trim().split(" "), // ["-1/-1/-1", "-2/-2/-2", "-3/-3/-3"]
                     1
                 );
             } else if ((result = SolidParser.FacePattern2.exec(line)) !== null) {

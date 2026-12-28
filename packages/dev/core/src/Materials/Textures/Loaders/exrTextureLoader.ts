@@ -138,10 +138,10 @@ export class _ExrTextureLoader implements IInternalTextureLoader {
                 const height = header.dataWindow.yMax - header.dataWindow.yMin + 1;
                 callback(width, height, texture.generateMipMaps, false, () => {
                     const engine = texture.getEngine();
-                    texture.format = header.format;
+                    texture.format = decoder.format;
                     texture.type = decoder.textureType;
                     texture.invertY = false;
-                    texture._gammaSpace = !header.linearSpace;
+                    texture._gammaSpace = !decoder.linearSpace;
                     if (decoder.byteArray) {
                         engine._uploadDataToTextureDirectly(texture, decoder.byteArray, 0, 0, undefined, true);
                     }

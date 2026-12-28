@@ -196,6 +196,16 @@ export class TrailMesh extends Mesh {
     }
 
     /**
+     * Stops the trail and releases the resources associated with this mesh.
+     * @param doNotRecurse Set to true to not recurse into each children (recurse into each children by default)
+     * @param disposeMaterialAndTextures Set to true to also dispose referenced materials and textures (false by default)
+     */
+    public override dispose(doNotRecurse?: boolean, disposeMaterialAndTextures = false): void {
+        this.stop();
+        super.dispose(doNotRecurse, disposeMaterialAndTextures);
+    }
+
+    /**
      * Update trailing mesh geometry.
      */
     public update(): void {
@@ -280,6 +290,12 @@ export class TrailMesh extends Mesh {
         super.serialize(serializationObject);
 
         serializationObject.generatorId = this._generator.id;
+        serializationObject.diameter = this.diameter;
+        serializationObject._length = this._length;
+        serializationObject._segments = this._segments;
+        serializationObject._sectionPolygonPointsCount = this._sectionPolygonPointsCount;
+        serializationObject._doNotTaper = this._doNotTaper;
+        serializationObject._autoStart = this._autoStart;
     }
 
     /**

@@ -41,8 +41,13 @@ const PunctualMetal = "slab_metal*=getEnergyConservationFactor(metalLobeFresnel,
 const PunctualCoat = "coatFresnel=min(coatFresnel*getEnergyConservationFactor(vec3(coatFresnel),coatLightEnvironmentBrdf).x,1.0)";
 
 // The lookups of the punctual lobes, at the roughness the light's radius broadens them to.
-const BroadenedBase = "baseLightEnvironmentBrdf=getBroadenedBRDFLookup(baseGeoInfo.environmentBrdf,baseGeoInfo.NdotV,specular_roughness,preInfo0.roughness)";
-const BroadenedCoat = "coatLightEnvironmentBrdf=getBroadenedBRDFLookup(coatGeoInfo.environmentBrdf,coatGeoInfo.NdotV,coat_roughness,preInfoCoat0.roughness)";
+const BroadenedBase = "baseLightEnvironmentBrdf=getBroadenedBRDFLookup(baseGeoInfo.environmentBrdf,baseGeoInfo.NdotV,specular_roughness,baseLightRoughness)";
+const BroadenedCoat = "coatLightEnvironmentBrdf=getBroadenedBRDFLookup(coatGeoInfo.environmentBrdf,coatGeoInfo.NdotV,coat_roughness,coatLightRoughness)";
+// The roughness each lookup takes: the broadened one, or for an anisotropic lobe the isotropic roughness of its average slope.
+const BaseRoughness = "baseLightRoughness=preInfo0.roughness";
+const CoatRoughness = "coatLightRoughness=preInfoCoat0.roughness";
+const AnisotropicBaseRoughness = "baseLightRoughness=getAnisotropicAverageRoughness(preInfo0.roughness,baseGeoInfo.anisotropy)";
+const AnisotropicCoatRoughness = "coatLightRoughness=getAnisotropicAverageRoughness(preInfoCoat0.roughness,coatGeoInfo.anisotropy)";
 // The coat's Fresnel for a punctual light, at the microfacets' V.H like the base lobes.
 const PunctualCoatFresnel = "coatFresnel=fresnelSchlickGGX(preInfoCoat0.VdotH,coatReflectance.F0,coatReflectance.F90)";
 
@@ -153,10 +158,10 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             // Only OpenPBR includes them, so the classic PBR shaders don't carry them.
             expect(pbrFunctionsSource).toContain("getEnergyConservationFactor");
             expect(pbrFunctionsSource).not.toMatch(/getBroadenedBRDFLookup|getGGXDirectionalAlbedoAnalytic/);
-            // Without the compensation, for the anisotropic lobes, and for area lights, which don't broaden the lobes, nothing is looked up.
+            expect(all).toContain(BaseRoughness);
+            expect(all).toContain(CoatRoughness);
+            // Without the compensation, and for area lights, which don't broaden the lobes, nothing is looked up.
             expect(broadenedLookups(statements(source, ["MS_BRDF_ENERGY_CONSERVATION"], platformName))).toEqual([]);
-            expect(broadenedLookups(statements(source, [...Compensation, "ANISOTROPIC", "ANISOTROPIC_BASE"], platformName))).toEqual([BroadenedCoat]);
-            expect(broadenedLookups(statements(source, [...Compensation, "ANISOTROPIC", "ANISOTROPIC_COAT"], platformName))).toEqual([BroadenedBase]);
             expect(broadenedLookups(statements(source, [...Compensation, ...AreaLight], platformName))).toEqual([]);
         });
 
@@ -171,11 +176,24 @@ describe("OpenPBR multiple-scattering energy compensation", () => {
             }
         });
 
-        it(`in ${language}, leaves the anisotropic lobes of punctual lights uncompensated`, () => {
-            // Their alpha is squared twice, so the lookup table's Ess doesn't describe them.
-            expect(compensationStatements(statements(source, [...Compensation, "ANISOTROPIC", "ANISOTROPIC_BASE"], platformName))).toEqual([PunctualCoat]);
-            expect(compensationStatements(statements(source, [...Compensation, "ANISOTROPIC", "ANISOTROPIC_COAT"], platformName))).toEqual([...PunctualSpecular, PunctualMetal]);
-            expect(compensationStatements(statements(source, [...Compensation, "ANISOTROPIC", "ANISOTROPIC_BASE", "ANISOTROPIC_COAT"], platformName))).toEqual([]);
+        it(`in ${language}, compensates the anisotropic lobes of punctual lights as the isotropic lobes of their average slope`, () => {
+            // Every lobe is compensated whatever its anisotropy. Only the roughness its lookup takes changes.
+            for (const [anisotropic, baseRoughness, coatRoughness] of [
+                [["ANISOTROPIC_BASE"], AnisotropicBaseRoughness, CoatRoughness],
+                [["ANISOTROPIC_COAT"], BaseRoughness, AnisotropicCoatRoughness],
+                [["ANISOTROPIC_BASE", "ANISOTROPIC_COAT"], AnisotropicBaseRoughness, AnisotropicCoatRoughness],
+            ] as const) {
+                const all = statements(source, [...Compensation, "ANISOTROPIC", ...anisotropic], platformName);
+                expect(compensationStatements(all), anisotropic.join(",")).toEqual([...PunctualSpecular, PunctualMetal, PunctualCoat]);
+                expect(broadenedLookups(all), anisotropic.join(",")).toEqual([BroadenedBase, BroadenedCoat]);
+                expect(indexOf(all, baseRoughness)).toBeLessThan(indexOf(all, BroadenedBase));
+                expect(indexOf(all, coatRoughness)).toBeLessThan(indexOf(all, BroadenedCoat));
+            }
+            // The average slope is sqrt(alphaT * alphaB) of the lobe drawn, from the same anisotropic roughness, as MaterialX.
+            const functions = preprocess(functionsSource, ["MS_BRDF_ENERGY_CONSERVATION", "ANISOTROPIC"], platformName).replace(/\s+/g, "");
+            expect(functions).toMatch(/getAnisotropicRoughness\(convertRoughnessToAverageSlope\(roughness\),anisotropy\);returnsqrt\(sqrt\(alphaTB\.x\*alphaTB\.y\)\);/);
+            // The lookup hands over to the analytic albedo whichever way the roughness changes: anisotropy narrows the lobe.
+            expect(functions).toMatch(/handover(?::f32)?=clamp\(abs\(lightRoughness-roughness\)\/BROADENED_ALBEDO_HANDOVER,0\.0,1\.0\);/);
             // The area light lobes are isotropic whatever the material's anisotropy.
             expect(compensationStatements(statements(source, [...Compensation, ...AreaLight, "ANISOTROPIC", "ANISOTROPIC_BASE", "ANISOTROPIC_COAT"], platformName))).toEqual(
                 AreaLightStatements

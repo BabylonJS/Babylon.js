@@ -121,7 +121,7 @@ export function evaluateOpenPBRBlueNoiseFallbackTests(engineName: "webgl2" | "we
 
             const failed = await renderAnisotropicSphereAsync(page, engineFallback === "fallback image");
             expect(failed.samplesAnisotropy, "the effect samples the blue noise for anisotropy").toBe(true);
-            expect(failed.noiseName, "the first scene's blue noise texture is the generated one").toBe("OpenPBRGeneratedBlueNoise");
+            expect(failed.noiseName, "the first scene's blue noise texture is the generated one").toBe("GeneratedBlueNoise");
             expect(failed.warningLogged, "the failed blue noise load is logged").toBe(true);
 
             failNoise = false;

@@ -96,7 +96,7 @@ export class LinesMesh extends Mesh {
             this.useVertexAlpha = source.useVertexAlpha;
         }
 
-        this.intersectionThreshold = 0.1;
+        this.intersectionThreshold = source ? source.intersectionThreshold : 0.1;
 
         const defines: string[] = [];
         const options: Partial<IShaderMaterialOptions> = {
@@ -309,6 +309,9 @@ export class LinesMesh extends Mesh {
         super.serialize(serializationObject);
         serializationObject.color = this.color.asArray();
         serializationObject.alpha = this.alpha;
+        serializationObject.useVertexColor = this.useVertexColor;
+        serializationObject.useVertexAlpha = this.useVertexAlpha;
+        serializationObject.intersectionThreshold = this.intersectionThreshold;
     }
 
     /**
@@ -318,10 +321,13 @@ export class LinesMesh extends Mesh {
      * @returns the created ground mesh
      */
     public static override Parse(parsedMesh: any, scene: Scene): LinesMesh {
-        const result = new LinesMesh(parsedMesh.name, scene);
+        const result = new LinesMesh(parsedMesh.name, scene, null, null, undefined, parsedMesh.useVertexColor, parsedMesh.useVertexAlpha);
 
         result.color = Color3.FromArray(parsedMesh.color);
         result.alpha = parsedMesh.alpha;
+        if (parsedMesh.intersectionThreshold !== undefined) {
+            result.intersectionThreshold = parsedMesh.intersectionThreshold;
+        }
 
         return result;
     }

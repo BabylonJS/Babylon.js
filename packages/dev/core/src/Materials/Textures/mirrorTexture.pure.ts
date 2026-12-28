@@ -381,7 +381,7 @@ export function RegisterMirrorTexture(): void {
     }
     _Registered = true;
 
-    Texture._CreateMirror = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean): MirrorTexture => {
-        return new MirrorTexture(name, renderTargetSize, scene, generateMipMaps);
+    Texture._CreateMirror = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean, type?: number): MirrorTexture => {
+        return new MirrorTexture(name, renderTargetSize, scene, generateMipMaps, type);
     };
 }

@@ -23,6 +23,8 @@ export class OBJExport {
         let v = 1;
         // keep track of uv index in case mixed meshes are passed in
         let textureV = 1;
+        // same for the normals, not every mesh has them
+        let normalV = 1;
 
         if (materials) {
             if (!matlibname) {
@@ -67,6 +69,7 @@ export class OBJExport {
             const trunkFaces = g.getIndices();
             let currentV = 0;
             let currentTextureV = 0;
+            let currentNormalV = 0;
 
             if (!trunkVerts || !trunkFaces) {
                 Tools.Warn("There are no position vertices or indices on the mesh!");
@@ -84,6 +87,7 @@ export class OBJExport {
             if (trunkNormals != null) {
                 for (let i = 0; i < trunkNormals.length; i += 3) {
                     output.push("vn " + trunkNormals[i] * handednessSign + " " + trunkNormals[i + 1] + " " + trunkNormals[i + 2]);
+                    currentNormalV++;
                 }
             }
             if (trunkUV != null) {
@@ -93,40 +97,25 @@ export class OBJExport {
                 }
             }
 
-            const blanks: string[] = ["", "", ""];
+            // "v", "v/vt", "v//vn" or "v/vt/vn", a face must not end with an empty reference
+            const getFaceVertex = (index: number) => {
+                let faceVertex = String(index + v);
+                if (trunkUV != null) {
+                    faceVertex += "/" + (index + textureV);
+                }
+                if (trunkNormals != null) {
+                    faceVertex += (trunkUV != null ? "/" : "//") + (index + normalV);
+                }
+                return faceVertex;
+            };
+
             const material = mesh.material || mesh.getScene().defaultMaterial;
 
             const sideOrientation = material._getEffectiveOrientation(mesh);
             const [offset1, offset2] = sideOrientation === Material.ClockWiseSideOrientation ? [2, 1] : [1, 2];
 
             for (let i = 0; i < trunkFaces.length; i += 3) {
-                const indices = [String(trunkFaces[i] + v), String(trunkFaces[i + offset1] + v), String(trunkFaces[i + offset2] + v)];
-                const textureIndices = [String(trunkFaces[i] + textureV), String(trunkFaces[i + offset1] + textureV), String(trunkFaces[i + offset2] + textureV)];
-
-                const facePositions = indices;
-                const faceUVs = trunkUV != null ? textureIndices : blanks;
-                const faceNormals = trunkNormals != null ? indices : blanks;
-
-                output.push(
-                    "f " +
-                        facePositions[0] +
-                        "/" +
-                        faceUVs[0] +
-                        "/" +
-                        faceNormals[0] +
-                        " " +
-                        facePositions[1] +
-                        "/" +
-                        faceUVs[1] +
-                        "/" +
-                        faceNormals[1] +
-                        " " +
-                        facePositions[2] +
-                        "/" +
-                        faceUVs[2] +
-                        "/" +
-                        faceNormals[2]
-                );
+                output.push("f " + getFaceVertex(trunkFaces[i]) + " " + getFaceVertex(trunkFaces[i + offset1]) + " " + getFaceVertex(trunkFaces[i + offset2]));
             }
             //back de previous matrix, to not change the original mesh in the scene
             if (globalposition && inverseTransform) {
@@ -134,6 +123,7 @@ export class OBJExport {
             }
             v += currentV;
             textureV += currentTextureV;
+            normalV += currentNormalV;
         }
         const text: string = output.join("\n");
         return text;

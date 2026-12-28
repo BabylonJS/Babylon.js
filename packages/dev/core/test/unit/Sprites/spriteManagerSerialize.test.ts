@@ -86,4 +86,36 @@ describe("SpriteManager serialization", () => {
 
         await WaitForShadersAsync(manager, parsed);
     });
+
+    it("keeps the rendering group, the layer mask and the picking flag", async () => {
+        const manager = new SpriteManager("players", "textures/player.png", 10, 64, scene);
+        manager.renderingGroupId = 2;
+        manager.layerMask = 0x10000000;
+        manager.isPickable = true;
+
+        const parsed = SpriteManager.Parse(manager.serialize(), scene, "");
+
+        expect(parsed.renderingGroupId).toBe(2);
+        expect(parsed.layerMask).toBe(0x10000000);
+        expect(parsed.isPickable).toBe(true);
+
+        await WaitForShadersAsync(manager, parsed);
+    });
+
+    it("keeps the defaults for data saved without these values", async () => {
+        const manager = new SpriteManager("players", "textures/player.png", 10, 64, scene);
+        const serialized = manager.serialize();
+        delete serialized.renderingGroupId;
+        delete serialized.layerMask;
+        delete serialized.isPickable;
+        scene.defaultRenderableLayerMask = 0x0000ffff;
+
+        const parsed = SpriteManager.Parse(serialized, scene, "");
+
+        expect(parsed.renderingGroupId).toBe(0);
+        expect(parsed.layerMask).toBe(0x0000ffff);
+        expect(parsed.isPickable).toBe(false);
+
+        await WaitForShadersAsync(manager, parsed);
+    });
 });

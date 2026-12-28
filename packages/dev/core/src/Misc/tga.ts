@@ -114,9 +114,15 @@ export function UploadContent(texture: InternalTexture, data: Uint8Array): void 
         let localOffset = 0;
         const pixels = new Uint8Array(pixel_size);
 
-        while (offset < pixel_total && localOffset < pixel_total) {
+        while (offset < data.length && localOffset < pixel_total) {
             c = data[offset++];
             count = (c & 0x7f) + 1;
+
+            // The packet must fit in the image, and all its data must be in the file
+            if (localOffset + count * pixel_size > pixel_total || offset + (c & 0x80 ? 1 : count) * pixel_size > data.length) {
+                Logger.Error("Invalid run-length packet in TGA file - The remaining pixels are not decoded");
+                break;
+            }
 
             // RLE pixels
             if (c & 0x80) {

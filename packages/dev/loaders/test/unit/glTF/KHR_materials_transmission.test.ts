@@ -8,7 +8,7 @@ import { CreateBox, CreateBoxVertexData } from "core/Meshes/Builders/boxBuilder"
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
-import { ImportMeshAsync } from "core/Loading";
+import { ImportMeshAsync, LoadAssetContainerAsync } from "core/Loading";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import type { ObjectRenderer } from "core/Rendering/objectRenderer";
@@ -18,13 +18,15 @@ import { Vector3 } from "core/Maths/math.vector";
 import "core/Rendering/depthPeelingSceneComponent";
 import "core/Rendering/prePassRendererSceneComponent";
 import { OpenPBRMaterialLoadingAdapter } from "loaders/glTF/2.0/openpbrMaterialLoadingAdapter";
+import { TransmissionHelper } from "loaders/glTF/2.0/Extensions/transmissionHelper";
 import "loaders/glTF";
 
 /**
  * Helper to build a minimal glTF JSON with two meshes: one opaque and one with
- * KHR_materials_transmission. Both share the same triangle geometry.
+ * transmission. Both share the same triangle geometry.
+ * @param diffuse Use diffuse transmission instead of specular transmission.
  */
-function buildTransmissionGltf(): string {
+function buildTransmissionGltf(diffuse = false): string {
     // Three vertices of a simple triangle, each VEC3 of float32 = 36 bytes
     const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
     const bytes = new Uint8Array(positions.buffer);
@@ -34,9 +36,10 @@ function buildTransmissionGltf(): string {
     }
     const base64 = btoa(binary);
 
+    const extensions = diffuse ? { KHR_materials_diffuse_transmission: { diffuseTransmissionFactor: 1 } } : { KHR_materials_transmission: { transmissionFactor: 1 } };
     const gltf = {
         asset: { version: "2.0", generator: "test" },
-        extensionsUsed: ["KHR_materials_transmission"],
+        extensionsUsed: Object.keys(extensions),
         scene: 0,
         scenes: [{ nodes: [0, 1] }],
         nodes: [{ mesh: 0 }, { mesh: 1 }],
@@ -46,7 +49,7 @@ function buildTransmissionGltf(): string {
             {
                 name: "transmissive_mat",
                 pbrMetallicRoughness: { baseColorFactor: [0, 1, 0, 1] },
-                extensions: { KHR_materials_transmission: { transmissionFactor: 1.0 } },
+                extensions,
             },
         ],
         accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3", max: [1, 1, 0], min: [0, 0, 0] }],
@@ -126,6 +129,110 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
 
         const helper = getTransmissionHelper(scene);
         expect(helper).toBeDefined();
+    });
+
+    it("should release the shared capture only after the last transmission material is disposed", async () => {
+        const glass = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        glass.addAllToScene();
+        const helper = getTransmissionHelper(scene);
+        const target = helper.getOpaqueTarget() as RenderTargetTexture;
+        const disposed = vi.fn();
+        target.onDisposeObservable.add(disposed);
+
+        const fabric = await LoadAssetContainerAsync(`data:${buildTransmissionGltf(true)}`, scene);
+
+        // A container can use the scene's helper before any of its meshes are in the scene.
+        glass.dispose();
+        expect(getTransmissionHelper(scene)).toBe(helper);
+        expect(disposed).not.toHaveBeenCalled();
+
+        fabric.addAllToScene();
+        fabric.removeAllFromScene();
+        expect(getTransmissionHelper(scene)).toBe(helper);
+        fabric.dispose();
+        expect(disposed).toHaveBeenCalledTimes(1);
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        expect(getTransmissionHelper(scene).getOpaqueTarget()).not.toBe(target);
+    });
+
+    for (const state of ["detached", "in-scene", "resized before cloning", "resized after cloning"]) {
+        it(`should keep the capture for a clone of a source (${state}) disposed before the clone's first frame`, async () => {
+            const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+            if (state === "in-scene") {
+                container.addAllToScene();
+                await scene.whenReadyAsync();
+            }
+            const helper = getTransmissionHelper(scene);
+            if (state === "resized before cloning") {
+                helper.updateOptions({ renderSize: 256 });
+            }
+            const copies = container.instantiateModelsToScene((name) => `copy-${name}`, true, { doNotInstantiate: true });
+            if (state === "resized after cloning") {
+                helper.updateOptions({ renderSize: 256 });
+            }
+            container.dispose();
+            expect(getTransmissionHelper(scene)).toBe(helper);
+            await scene.whenReadyAsync();
+            expect(scene.getMaterialByName("copy-transmissive_mat")?.hasTexture(helper.getOpaqueTarget())).toBe(true);
+
+            copies.dispose(true);
+            expect(getTransmissionHelper(scene)).toBeUndefined();
+        });
+    }
+
+    it("should not register a disposed material again when the mesh-added notification arrives late", async () => {
+        const first = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        const second = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        first.addAllToScene();
+        first.dispose();
+        await nextTick();
+        await nextTick();
+
+        second.dispose();
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+    });
+
+    it("should keep the capture for a transmissive material bound after loading", async () => {
+        const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        container.addAllToScene();
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const box = CreateBox("box", {}, scene);
+        const glass = new PBRMaterial("glass", scene);
+        glass.subSurface.isRefractionEnabled = true;
+        glass.subSurface.refractionIntensity = 1;
+        box.material = glass;
+        await scene.whenReadyAsync();
+        expect(glass.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+
+        container.dispose();
+        expect(getTransmissionHelper(scene)).toBe(helper);
+        glass.dispose();
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+    });
+
+    it("should leave an explicitly created helper to its owner", async () => {
+        const helper = new TransmissionHelper({}, scene);
+        const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        container.dispose();
+        expect(getTransmissionHelper(scene)).toBe(helper);
+        expect(helper.getOpaqueTarget()).not.toBeNull();
+    });
+
+    it("should not let an old material dispose a replacement helper", async () => {
+        const first = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        const original = getTransmissionHelper(scene);
+        original.dispose();
+        const second = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        const replacement = getTransmissionHelper(scene);
+        original.dispose();
+        first.dispose();
+        expect(getTransmissionHelper(scene)).toBe(replacement);
+        second.dispose();
+        expect(getTransmissionHelper(scene)).toBeUndefined();
     });
 
     it("should render the background of each eye in a layer of its own target in multiview, from its first render", async () => {

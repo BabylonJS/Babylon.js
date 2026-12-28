@@ -274,4 +274,69 @@ describe("Babylon RuntimeAnimation", function () {
             expect(getRuntimeLoopMode(group)).toBe(Animation.ANIMATIONLOOPMODE_RELATIVE);
         });
     });
+
+    describe("yoyo loop mode", () => {
+        // One frame per rendered frame: scene.useConstantAnimationDeltaTime advances the animations by 16 ms
+        const framePerSecond = 1000 / 16;
+
+        function startYoyo(from: number, to: number) {
+            const scene = new Scene(engine);
+            scene.useConstantAnimationDeltaTime = true;
+            new FreeCamera("camera", Vector3.Zero(), scene);
+
+            const node = new TransformNode("node", scene);
+            const animation = new Animation("animation", "position.x", framePerSecond, Animation.ANIMATIONTYPE_FLOAT, Animation.ANIMATIONLOOPMODE_YOYO);
+            animation.setKeys([
+                { frame: 0, value: 0 },
+                { frame: 30, value: 30 },
+            ]);
+            node.animations.push(animation);
+
+            const animatable = scene.beginAnimation(node, from, to, true);
+            const play = (frames: number) => {
+                const positions: number[] = [];
+                for (let i = 0; i < frames; i++) {
+                    scene.render();
+                    positions.push(node.position.x);
+                }
+                return positions;
+            };
+            return { animatable, play };
+        }
+
+        it.each([
+            [0, 10],
+            [10, 20],
+            [5, 15],
+            [7, 27],
+            [15, 5],
+        ])("swings between frame %i and frame %i", (from, to) => {
+            const { animatable, play } = startYoyo(from, to);
+            let loops = 0;
+            animatable.onAnimationLoop = () => loops++;
+
+            const swing = Math.abs(to - from);
+            const positions = play(2 * swing);
+
+            for (let i = 0; i < positions.length; i++) {
+                expect(positions[i]).toBeCloseTo(from + (to - from) * Math.abs(Math.sin((i / swing) * Math.PI)), 5);
+            }
+            expect(positions[swing / 2]).toBe(to);
+
+            // The two swings are separated by one loop
+            expect(loops).toBe(1);
+        });
+
+        it("carries on from the same position when the speed ratio changes", () => {
+            const { animatable, play } = startYoyo(0, 10);
+            const before = play(3); // Frames 0, 1 and 2
+            expect(before[2]).toBeCloseTo(10 * Math.sin(0.2 * Math.PI), 5);
+
+            animatable.speedRatio = 0.5;
+
+            const after = play(2); // Frames 2.5 and 3
+            expect(after[0]).toBeCloseTo(10 * Math.sin(0.25 * Math.PI), 5);
+            expect(after[1]).toBeCloseTo(10 * Math.sin(0.3 * Math.PI), 5);
+        });
+    });
 });

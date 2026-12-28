@@ -312,6 +312,10 @@ async function _preparePage(page: Page): Promise<void> {
     await page.evaluate((size) => window.engine!.setSize(size, size), RenderSize);
     await page.evaluate(evaluateCreateScene);
     await page.evaluate(() => {
+        // Create the camera on the empty scene, before any asset loads. A default camera created after loading
+        // frames every mesh loaded so far, so what it sees, and how long each frame takes to render, would
+        // depend on how far the load got before the first render.
+        window.scene!.createDefaultCamera(true);
         const engine = window.scene!.getEngine();
         (window as any).__khrDeltaTime = 0;
         (window as any).__khrLastFrameTime = performance.now();
@@ -378,9 +382,6 @@ async function _loadAsset(page: Page, assetUrl: string, autoStart: boolean = tru
                 const currentFrameTime = performance.now();
                 (window as any).__khrDeltaTime = Math.min(100, currentFrameTime - (window as any).__khrLastFrameTime);
                 (window as any).__khrLastFrameTime = currentFrameTime;
-                if (!window.scene!.activeCamera) {
-                    window.scene!.createDefaultCamera(true);
-                }
                 window.scene!.render();
                 return state;
             });
@@ -431,9 +432,6 @@ async function _runFrames(page: Page, durationMs: number): Promise<string | unde
                     while (performance.now() - start < duration) {
                         await new Promise<void>((resolve) => setTimeout(resolve, frameDuration));
                         const scene = window.scene!;
-                        if (!scene.activeCamera) {
-                            scene.createDefaultCamera(true);
-                        }
                         const currentFrameTime = performance.now();
                         (window as any).__khrDeltaTime = currentFrameTime - (window as any).__khrLastFrameTime;
                         (window as any).__khrLastFrameTime = currentFrameTime;

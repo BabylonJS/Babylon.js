@@ -1,8 +1,11 @@
 import { ArcRotateCamera } from "core/Cameras/arcRotateCamera";
 import { OctreeSceneComponent } from "core/Culling/Octrees/octreeSceneComponent";
+import { Ray } from "core/Culling/ray";
 import { Engine } from "core/Engines/engine";
 import { NullEngine } from "core/Engines/nullEngine";
+import "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths/math.vector";
+import { Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
 
@@ -157,6 +160,38 @@ describe("OctreeSceneComponent", () => {
                 "box_16",
                 "box_28",
             ]);
+        });
+    });
+
+    describe("picking with a submesh octree", () => {
+        it("should not hit a mesh when the ray only crosses empty blocks", () => {
+            const engine = new NullEngine();
+            const scene = new Scene(engine);
+
+            // Two boxes at opposite corners of the bounding box of the merged mesh, each with its own submesh
+            const corners = [-8, 8].map((position) => {
+                const box = MeshBuilder.CreateBox("box", { size: 2 }, scene);
+                box.position.setAll(position);
+                return box;
+            });
+            const mesh = Mesh.MergeMeshes(corners, true, true, undefined, true)!;
+            mesh.createOrUpdateSubmeshesOctree();
+            const wall = MeshBuilder.CreateBox("wall", { width: 40, height: 40, depth: 1 }, scene);
+            wall.position.z = 20;
+            wall.computeWorldMatrix(true);
+
+            const throughBox = new Ray(new Vector3(8, 8, -20), Vector3.Forward());
+            expect(throughBox.intersectsMesh(mesh).pickedPoint!.z).toBeCloseTo(7);
+            expect(scene.pickWithRay(throughBox)!.pickedMesh!.id).toBe(mesh.id);
+
+            const betweenBoxes = new Ray(new Vector3(-6, 6, -20), Vector3.Forward());
+            expect(betweenBoxes.intersectsMesh(mesh).hit).toBe(false);
+            const pick = scene.pickWithRay(betweenBoxes)!;
+            expect(pick.pickedMesh!.id).toBe(wall.id);
+            expect(pick.pickedPoint!.z).toBeCloseTo(19.5);
+
+            scene.dispose();
+            engine.dispose();
         });
     });
 });

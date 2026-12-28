@@ -383,9 +383,14 @@
         {
             vec3 clipSpace = vPositionFromLight.xyz / vPositionFromLight.w;
             vec3 uvDepth = vec3(0.5 * clipSpace.xyz + vec3(0.5));
-            uvDepth.z = ZINCLIP;
+            // Compare a receiver beyond the far plane as if it lay on it, as the other filters do.
+        #ifdef USE_REVERSE_DEPTHBUFFER
+            uvDepth.z = clamp(ZINCLIP, SMALLEST_ABOVE_ZERO, 1.);
+        #else
+            uvDepth.z = clamp(ZINCLIP, 0., GREATEST_LESS_THAN_ONE);
+        #endif
 
-            if (depthMetric < 0.0 || depthMetric > 1.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
+            if (depthMetric < 0.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
                 return 1.0;
             } else {
                 float shadow = TEXTUREFUNC(shadowSampler, uvDepth, 0.);
@@ -403,9 +408,14 @@
         {
             vec3 clipSpace = vPositionFromLight.xyz / vPositionFromLight.w;
             vec3 uvDepth = vec3(0.5 * clipSpace.xyz + vec3(0.5));
-            uvDepth.z = ZINCLIP;
+            // Compare a receiver beyond the far plane as if it lay on it, as the other filters do.
+        #ifdef USE_REVERSE_DEPTHBUFFER
+            uvDepth.z = clamp(ZINCLIP, SMALLEST_ABOVE_ZERO, 1.);
+        #else
+            uvDepth.z = clamp(ZINCLIP, 0., GREATEST_LESS_THAN_ONE);
+        #endif
 
-            if (depthMetric < 0.0 || depthMetric > 1.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
+            if (depthMetric < 0.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
                 return 1.0;
             } else {
                 vec2 uv = uvDepth.xy * shadowMapSizeAndInverse.x;	// uv in texel units
@@ -444,9 +454,14 @@
         {
             vec3 clipSpace = vPositionFromLight.xyz / vPositionFromLight.w;
             vec3 uvDepth = vec3(0.5 * clipSpace.xyz + vec3(0.5));
-            uvDepth.z = ZINCLIP;
+            // Compare a receiver beyond the far plane as if it lay on it, as the other filters do.
+        #ifdef USE_REVERSE_DEPTHBUFFER
+            uvDepth.z = clamp(ZINCLIP, SMALLEST_ABOVE_ZERO, 1.);
+        #else
+            uvDepth.z = clamp(ZINCLIP, 0., GREATEST_LESS_THAN_ONE);
+        #endif
 
-            if (depthMetric < 0.0 || depthMetric > 1.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
+            if (depthMetric < 0.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
                 return 1.0;
             } else {
                 vec2 uv = uvDepth.xy * shadowMapSizeAndInverse.x;	// uv in texel units
@@ -695,17 +710,23 @@
         {
             vec3 clipSpace = vPositionFromLight.xyz / vPositionFromLight.w;
             vec3 uvDepth = vec3(0.5 * clipSpace.xyz + vec3(0.5));
-            uvDepth.z = ZINCLIP;
+            // Compare a receiver beyond the far plane as if it lay on it, as the other filters do.
+        #ifdef USE_REVERSE_DEPTHBUFFER
+            uvDepth.z = clamp(ZINCLIP, SMALLEST_ABOVE_ZERO, 1.);
+        #else
+            uvDepth.z = clamp(ZINCLIP, 0., GREATEST_LESS_THAN_ONE);
+        #endif
 
-            if (depthMetric < 0.0 || depthMetric > 1.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
+            if (depthMetric < 0.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
                 return 1.0;
             } else {
+                float receiverDepth = min(depthMetric, 1.);
                 float blockerDepth = 0.0;
                 float sumBlockerDepth = 0.0;
                 float numBlocker = 0.0;
                 for (int i = 0; i < searchTapCount; i ++) {
                     blockerDepth = TEXTUREFUNC(depthSampler, uvDepth.xy + (lightSizeUV * shadowMapSizeInverse * PoissonSamplers32[i].xy), 0.).r;
-                    if (blockerDepth < depthMetric) {
+                    if (blockerDepth < receiverDepth) {
                         sumBlockerDepth += blockerDepth;
                         numBlocker++;
                     }
@@ -722,7 +743,7 @@
                     float AAOffset = shadowMapSizeInverse * 10.;
                     // Do not dividing by z despite being physically incorrect looks better due to the limited kernel size.
                     // float penumbraRatio = (depthMetric - avgBlockerDepth) / avgBlockerDepth;
-                    float penumbraRatio = ((depthMetric - avgBlockerDepth) + AAOffset);
+                    float penumbraRatio = ((receiverDepth - avgBlockerDepth) + AAOffset);
                     float filterRadius = penumbraRatio * lightSizeUV * shadowMapSizeInverse;
 
                     float random = getRand(vPositionFromLight.xy);
@@ -739,7 +760,7 @@
                     shadow /= float(pcfTapCount);
 
                     // Blocker distance falloff
-                    shadow = mix(shadow, 1., depthMetric - avgBlockerDepth);
+                    shadow = mix(shadow, 1., receiverDepth - avgBlockerDepth);
 
                     // Apply darkness
                     shadow = mix(darkness, 1., shadow);

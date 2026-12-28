@@ -111,6 +111,7 @@ export class WeightedSound {
      */
     public set volume(value: number) {
         if (value !== this._volume) {
+            this._volume = value;
             for (const sound of this._sounds) {
                 sound.setVolume(value);
             }
