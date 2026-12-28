@@ -25,6 +25,8 @@ import { RegisterClass } from "../Misc/typeStore";
 export interface ISelectionOutlineLayerOptions extends IThinSelectionOutlineLayerOptions {
     /**
      * Enable MSAA by choosing the number of samples. Default: 1
+     * Not used with Constants.OUTLINELAYER_SAMPLING_ANTIALIASED: that method renders the selection mask with one sample,
+     * because resolving a multisampled mask averages the selection ids along silhouettes, and it antialiases the outline itself.
      */
     mainTextureSamples?: number;
 }
@@ -56,7 +58,10 @@ export class SelectionOutlineLayer extends EffectLayer {
     }
 
     /**
-     * The thickness of the edges (default: 2.0)
+     * The thickness of the edges (default: 2.0).
+     * With OUTLINELAYER_SAMPLING_ANTIALIASED, the width of the outline drawn outside the selection, in pixels of the mask
+     * texture (screen pixels when mainTextureRatio is 1). It is then clamped to [0, 31], and the cost of the outline pass
+     * grows with its square.
      */
     @serialize()
     public get outlineThickness(): number {
@@ -103,6 +108,26 @@ export class SelectionOutlineLayer extends EffectLayer {
     public set useDepthOcclusion(value: boolean) {
         this._thinEffectLayer.useDepthOcclusion = value;
         this._options.useDepthOcclusion = value;
+    }
+
+    /**
+     * The outline method (see IThinSelectionOutlineLayerOptions.outlineMethod)
+     */
+    public get outlineMethod(): number {
+        return this._thinEffectLayer.outlineMethod;
+    }
+
+    public set outlineMethod(value: number) {
+        this._thinEffectLayer.outlineMethod = value;
+        this._options.outlineMethod = value;
+        if (this._mainTexture) {
+            this._mainTexture.samples = this._getMaskSamples();
+        }
+    }
+
+    private _getMaskSamples(): number {
+        // The antialiased outline needs the selection ids exactly, which a multisample resolve would average
+        return this._thinEffectLayer._isAntialiased ? 1 : this._options.mainTextureSamples;
     }
 
     @serialize("options")
@@ -221,7 +246,7 @@ export class SelectionOutlineLayer extends EffectLayer {
 
         this._postProcesses = [];
 
-        this._mainTexture.samples = this._options.mainTextureSamples;
+        this._mainTexture.samples = this._getMaskSamples();
         this._mainTexture.onAfterUnbindObservable.add(() => {
             // glow layer and highlight layer both call this._scene.postProcessManager.directRender
             // when you call this._scene.postProcessManager.directRender, it has 4 side effects:

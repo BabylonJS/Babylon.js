@@ -1191,4 +1191,15 @@ export class Constants {
      * It is more precise but less optimized.
      */
     public static readonly OUTLINELAYER_SAMPLING_OCTADIRECTIONAL = 1;
+
+    /**
+     * Used for Selection Outline Layer sampling methods
+     *
+     * Antialiased distance search
+     *
+     * This method searches the mask around each pixel for the nearest selection edge and draws an antialiased outline
+     * of exactly the outline thickness outside the selection, without gaps at large thicknesses.
+     * Its cost grows with the square of the thickness over the screen area of the selection.
+     */
+    public static readonly OUTLINELAYER_SAMPLING_ANTIALIASED = 2;
 }

@@ -15,13 +15,187 @@ uniform float outlineThickness;
 uniform float occlusionStrength;
 uniform float occlusionThreshold;
 #endif
+#ifdef OUTLINELAYER_DEPTH_ORDER
+// 1, or -1 when the mask stores camera space Z of a right-handed camera, which decreases away from it
+uniform float outlineDepthSign;
+#endif
 
 #define CUSTOM_FRAGMENT_DEFINITIONS
+
+#ifdef OUTLINELAYER_SAMPLING_ANTIALIASED
+// Largest outline thickness, in mask texels, that the search below covers
+#define OUTLINELAYER_MAX_THICKNESS 31.0
+// Rows (and columns) the search can visit: 2 * (OUTLINELAYER_MAX_THICKNESS + 1) + 1
+#define OUTLINELAYER_MAX_SEARCH_STEPS 65
+
+// Visits offsets 0, 1, -1, 2, -2, ... so the nearest rows and columns come first
+float outlineSearchOffset(int i) {
+    float fi = float(i);
+    return mod(fi, 2.0) == 0.0 ? fi * 0.5 : -(fi + 1.0) * 0.5;
+}
+
+float outlineSelectionId(vec2 mask) {
+    return floor(mask.r + 0.5);
+}
+
+#ifdef OUTLINELAYER_DEPTH_OCCLUSION
+// 1 if the selection texel at uv is hidden in the scene, 0 if it is visible. Any of its 3x3 neighbors of the same
+// selection counts: along silhouettes the depth of a single texel is not reliable.
+float outlineSelectionHidden(vec2 uv, float id, vec2 texelSize) {
+    float hidden = 1.0;
+    for (int i = 0; i < 9; ++i) {
+        vec2 neighborUV = uv + vec2(float(i - (i / 3) * 3 - 1), float(i / 3 - 1)) * texelSize;
+        vec2 maskNeighbor = texture2D(maskSampler, neighborUV).rg;
+        if (outlineSelectionId(maskNeighbor) == id) {
+            hidden = min(hidden, step(occlusionThreshold, abs(maskNeighbor.g - texture2D(depthSampler, neighborUV).r)));
+        }
+    }
+    return hidden;
+}
+#endif
+
+#ifdef OUTLINELAYER_DEPTH_ORDER
+// The depth stored in the mask, as a value that grows away from the camera
+float outlineDepthKey(vec2 mask) {
+    return mask.g * outlineDepthSign;
+}
+
+// The depth of the surface of the texel at uv at its boundary with the texel at uv + stepUV, extrapolated from the two
+// texels behind it, so sloped surfaces compare at the same place. It only extrapolates along one surface: the three texels
+// must belong to the same selection and change depth at the same rate. Two meshes of one selection at different depths,
+// or a crease, change the rate, and the texel's own depth is used.
+float outlineBoundaryDepth(vec2 uv, vec2 mask, vec2 stepUV) {
+    float id = outlineSelectionId(mask);
+    float depth = outlineDepthKey(mask);
+    vec2 maskBehind = texture2D(maskSampler, uv - stepUV).rg;
+    vec2 maskBeyond = texture2D(maskSampler, uv - 2.0 * stepUV).rg;
+    if (outlineSelectionId(maskBehind) == id && outlineSelectionId(maskBeyond) == id) {
+        float slope = depth - outlineDepthKey(maskBehind);
+        float slopeBehind = outlineDepthKey(maskBehind) - outlineDepthKey(maskBeyond);
+        if (abs(slope - slopeBehind) <= 0.25 * max(abs(slope), abs(slopeBehind))) {
+            depth += 0.5 * slope;
+        }
+    }
+    return depth;
+}
+#endif
+
+// Whether the texel at uv, of another selection than idInside, touches selection idInside (one of its four neighbors
+// belongs to it) and owns the boundary between them. With depth order, the nearer side owns each boundary (ties go to the
+// higher id). Both sides estimate their depths at the boundary itself from the same texels, so every boundary has one
+// owner whichever side evaluates it, even between sloped surfaces. Without depth order, both sides share it.
+bool outlineOwnsBoundary(vec2 uv, vec2 mask, float idInside, vec2 texelSize) {
+    float id = outlineSelectionId(mask);
+    bool owns = false;
+    for (int i = 0; i < 4; ++i) {
+        vec2 stepUV = (i == 0 ? vec2(1.0, 0.0) : (i == 1 ? vec2(-1.0, 0.0) : (i == 2 ? vec2(0.0, 1.0) : vec2(0.0, -1.0)))) * texelSize;
+        vec2 maskNeighbor = texture2D(maskSampler, uv + stepUV).rg;
+        if (outlineSelectionId(maskNeighbor) == idInside) {
+#ifdef OUTLINELAYER_DEPTH_ORDER
+            float depth = outlineBoundaryDepth(uv, mask, stepUV);
+            float depthNeighbor = outlineBoundaryDepth(uv + stepUV, maskNeighbor, -stepUV);
+            if (depth < depthNeighbor || (depth == depthNeighbor && id > idInside)) {
+                owns = true;
+            }
+#else
+            owns = true;
+#endif
+        }
+    }
+    return owns;
+}
+
+// Finds the nearest texel whose outline covers the pixel of the given mask texel, and returns its distance, increased by
+// half the thickness when the outline only covers this pixel for half of it. Only texels closer than thickness + 1 count.
+// With visibleOnly, only texels of a selection visible in the scene count.
+float outlineSearch(vec2 centerTexel, vec2 maskCenter, float thickness, vec2 texelSize, bool visibleOnly, out vec2 nearestUV, out vec2 maskNearest) {
+    float idCenter = outlineSelectionId(maskCenter);
+    float nearest = thickness + 1.0;
+    nearestUV = centerTexel * texelSize;
+    maskNearest = maskCenter;
+
+    for (int row = 0; row < OUTLINELAYER_MAX_SEARCH_STEPS; ++row) {
+        float y = outlineSearchOffset(row);
+        if (abs(y) >= nearest) {
+            break;
+        }
+        float rowHalfWidth = sqrt(nearest * nearest - y * y);
+        for (int column = 0; column < OUTLINELAYER_MAX_SEARCH_STEPS; ++column) {
+            float x = outlineSearchOffset(column);
+            if (abs(x) >= rowHalfWidth) {
+                break;
+            }
+            vec2 offset = vec2(x, y);
+            vec2 sampleUV = (centerTexel + offset) * texelSize;
+            vec2 maskSample = texture2D(maskSampler, sampleUV).rg;
+            float idSample = outlineSelectionId(maskSample);
+            if (idSample == 0.0 || idSample == idCenter) {
+                continue;
+            }
+            float key = length(offset);
+            if (idCenter != 0.0) {
+                // A selected pixel only gets the outline of another selection across a boundary the two share
+                if (!outlineOwnsBoundary(sampleUV, maskSample, idCenter, texelSize)) {
+                    continue;
+                }
+#ifndef OUTLINELAYER_DEPTH_ORDER
+                // Without depth testing the mask cannot tell which side is in front, so the boundary is shared: each side
+                // draws half the thickness
+                key += thickness * 0.5;
+#endif
+            }
+            if (key >= nearest) {
+                continue;
+            }
+#ifdef OUTLINELAYER_DEPTH_OCCLUSION
+            if (visibleOnly && outlineSelectionHidden(sampleUV, idSample, texelSize) > 0.0) {
+                continue;
+            }
+#endif
+            nearest = key;
+            nearestUV = sampleUV;
+            maskNearest = maskSample;
+        }
+    }
+
+    return nearest;
+}
+#endif
 
 void main(void) {
 
 #define CUSTOM_FRAGMENT_MAIN_BEGIN
 
+#ifdef OUTLINELAYER_SAMPLING_ANTIALIASED
+    vec2 texelSize = 1.0 / screenSize;
+    float thickness = clamp(outlineThickness, 0.0, OUTLINELAYER_MAX_THICKNESS);
+
+    // Work on the mask texel grid and sample texel centers, so selection ids are read exactly instead of interpolated
+    vec2 centerTexel = floor(vUV * screenSize) + 0.5;
+    vec2 maskCenter = texture2D(maskSampler, centerTexel * texelSize).rg;
+
+    // A texel center at distance d lies d - 0.5 from the mask edge, so a band thickness wide that starts at the edge
+    // covers this pixel by thickness + 1 - d
+    vec2 nearestUV;
+    vec2 maskNearest;
+    float nearest = outlineSearch(centerTexel, maskCenter, thickness, texelSize, false, nearestUV, maskNearest);
+    float finalOutlineMask = clamp(thickness + 1.0 - nearest, 0.0, 1.0);
+
+#ifdef OUTLINELAYER_DEPTH_OCCLUSION
+    if (finalOutlineMask > 0.0) {
+        // The outline is visible where the pixel it covers is visible, or where the selection it comes from is visible
+        float centerHidden = step(occlusionThreshold, abs(maskCenter.g - texture2D(depthSampler, vUV).r));
+        if (centerHidden > 0.0 && outlineSelectionHidden(nearestUV, outlineSelectionId(maskNearest), texelSize) > 0.0) {
+            // The nearest selection is hidden here, but a farther visible one may still reach this pixel
+            vec2 visibleUV;
+            vec2 maskVisible;
+            float nearestVisible = outlineSearch(centerTexel, maskCenter, thickness, texelSize, true, visibleUV, maskVisible);
+            float visibleOutlineMask = clamp(thickness + 1.0 - nearestVisible, 0.0, 1.0);
+            finalOutlineMask = max(visibleOutlineMask, finalOutlineMask * (1.0 - occlusionStrength));
+        }
+    }
+#endif
+#else
     vec2 texelSize = 1.0 / screenSize;
     vec2 sampleOffset = texelSize * outlineThickness;
 
@@ -123,6 +297,7 @@ void main(void) {
 
         finalOutlineMask *= 1.0 - occlusionStrength * occlusionFactor;
     }
+#endif
 #endif
 
     gl_FragColor = vec4(outlineColor, finalOutlineMask);

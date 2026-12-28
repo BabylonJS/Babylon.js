@@ -12,8 +12,13 @@ import { type Effect } from "core/Materials/effect";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { Texture } from "core/Materials/Textures/texture";
 import { VertexBuffer } from "core/Buffers/buffer";
+import { Effect as EffectClass } from "core/Materials/effect";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { Constants } from "core/Engines/constants";
 
 import "core/Engines/AbstractEngine/abstractEngine.states";
+import "core/Engines/AbstractEngine/abstractEngine.alpha";
 import "core/Layers/effectLayerSceneComponent";
 import "core/Shaders/depth.fragment";
 import "core/Shaders/depth.vertex";
@@ -285,5 +290,246 @@ describe("SelectionOutlineLayer", () => {
 
         const parsedLayer = SelectionOutlineLayer.Parse(serialized, scene, "");
         expect(parsedLayer.useDepthOcclusion).toBe(false);
+    });
+
+    const Antialiased = Constants.OUTLINELAYER_SAMPLING_ANTIALIASED;
+
+    it("should keep the tridirectional outline by default, with the merge effect, mask samples and pass area of before", () => {
+        const layer = new SelectionOutlineLayer("outline", scene, { mainTextureSamples: 4 });
+        const thinLayer = getThinLayer(layer) as unknown as { _tracksMergeBounds: boolean };
+
+        expect(layer.outlineMethod).toBe(Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL);
+        const options = getMergeEffectOptions(layer);
+        expect(options.defines.split("\n").sort()).toEqual(["#define OUTLINELAYER_DEPTH_OCCLUSION", "#define OUTLINELAYER_SAMPLING_TRIDIRECTIONAL"]);
+        expect(options.uniformsNames).toEqual(["screenSize", "outlineColor", "outlineThickness", "occlusionStrength", "occlusionThreshold"]);
+        expect(layer.mainTexture.samples).toBe(4);
+        expect(thinLayer._tracksMergeBounds).toBe(false);
+    });
+
+    it("should switch to and from the antialiased outline, with its own merge effect, one mask sample and bounded pass", () => {
+        const layer = new SelectionOutlineLayer("outline", scene, { mainTextureSamples: 4 });
+        const thinLayer = getThinLayer(layer) as unknown as { _tracksMergeBounds: boolean; _disposeMergeEffects: () => void };
+        const disposeMergeEffects = vi.spyOn(thinLayer, "_disposeMergeEffects");
+
+        layer.outlineMethod = Antialiased;
+        expect(disposeMergeEffects).toHaveBeenCalledTimes(1);
+        expect(getMergeEffectOptions(layer).defines).toContain("#define OUTLINELAYER_SAMPLING_ANTIALIASED");
+        expect(getMergeEffectOptions(layer).uniformsNames).toContain("mergeBounds");
+        // A multisample resolve would average the selection ids the antialiased outline reads
+        expect(layer.mainTexture.samples).toBe(1);
+        expect(thinLayer._tracksMergeBounds).toBe(true);
+
+        layer.outlineMethod = Constants.OUTLINELAYER_SAMPLING_OCTADIRECTIONAL;
+        expect(disposeMergeEffects).toHaveBeenCalledTimes(2);
+        expect(getMergeEffectOptions(layer).defines).not.toContain("ANTIALIASED");
+        expect(layer.mainTexture.samples).toBe(4);
+        expect(thinLayer._tracksMergeBounds).toBe(false);
+
+        // The method is saved with the options
+        layer.outlineMethod = Antialiased;
+        expect(SelectionOutlineLayer.Parse(layer.serialize(), scene, "").outlineMethod).toBe(Antialiased);
+    });
+
+    it("should compare camera space depths by sign, in the scene's handedness, also when it changes, for the antialiased outline", () => {
+        const layer = new SelectionOutlineLayer("outline", scene, { outlineMethod: Antialiased, storeCameraSpaceZ: true, useDepthOcclusion: true });
+        layer.occlusionStrength = 0;
+        expect(getMergeEffectOptions(layer).uniformsNames).toContain("outlineDepthSign");
+        const thinLayer = getThinLayer(layer) as unknown as { _internalCompose: (effect: Effect, renderIndex: number) => void; _disposeMergeEffects: () => void };
+        const disposeMergeEffects = vi.spyOn(thinLayer, "_disposeMergeEffects");
+        vi.spyOn(engine, "drawElementsType").mockImplementation(() => {});
+        const composeDepthSign = () => {
+            const floats: Record<string, number> = {};
+            const effect = {
+                setTexture: vi.fn(),
+                setFloat: (name: string, value: number) => (floats[name] = value),
+                setFloat2: vi.fn(),
+                setFloat4: vi.fn(),
+                setColor3: vi.fn(),
+            } as unknown as Effect;
+            thinLayer._internalCompose(effect, 0);
+            return floats["outlineDepthSign"];
+        };
+
+        expect(composeDepthSign()).toBe(1);
+        // Camera space Z decreases away from a right-handed camera; the sign follows the scene without rebuilding the effect
+        scene.useRightHandedSystem = true;
+        expect(composeDepthSign()).toBe(-1);
+        scene.useRightHandedSystem = false;
+        expect(composeDepthSign()).toBe(1);
+        expect(disposeMergeEffects).not.toHaveBeenCalled();
+
+        // A normalized depth grows away from the camera in either handedness
+        const normalized = new SelectionOutlineLayer("outline", scene, { outlineMethod: Antialiased });
+        scene.useRightHandedSystem = true;
+        const normalizedThin = getThinLayer(normalized) as unknown as { _internalCompose: (effect: Effect, renderIndex: number) => void };
+        const floats: Record<string, number> = {};
+        normalizedThin._internalCompose(
+            {
+                setTexture: vi.fn(),
+                setFloat: (name: string, value: number) => (floats[name] = value),
+                setFloat2: vi.fn(),
+                setFloat4: vi.fn(),
+                setColor3: vi.fn(),
+            } as unknown as Effect,
+            0
+        );
+        expect(floats["outlineDepthSign"]).toBe(1);
+    });
+
+    it("should rebuild the merge effect when depth occlusion changes, which decides who owns shared boundaries", () => {
+        const layer = new SelectionOutlineLayer("outline", scene, { outlineMethod: Antialiased });
+        layer.occlusionStrength = 0;
+
+        expect(getMergeEffectOptions(layer).defines).toContain("#define OUTLINELAYER_DEPTH_ORDER");
+        const disposeMergeEffects = vi.spyOn(getThinLayer(layer) as unknown as { _disposeMergeEffects: () => void }, "_disposeMergeEffects");
+        layer.useDepthOcclusion = false;
+        expect(disposeMergeEffects).toHaveBeenCalledTimes(1);
+        expect(getMergeEffectOptions(layer).defines).not.toContain("OUTLINELAYER_DEPTH_ORDER");
+        layer.useDepthOcclusion = false;
+        expect(disposeMergeEffects).toHaveBeenCalledTimes(1);
+        layer.useDepthOcclusion = true;
+        expect(disposeMergeEffects).toHaveBeenCalledTimes(2);
+    });
+
+    describe("merge bounds", () => {
+        const renderAndCaptureCompose = (layer: SelectionOutlineLayer) => {
+            const mergeBounds: Array<[number, number, number, number]> = [];
+            let inCompose = false;
+            let composeDraws = 0;
+            const before = layer.onBeforeComposeObservable.add(() => (inCompose = true));
+            const after = layer.onAfterComposeObservable.add(() => (inCompose = false));
+            const setFloat4 = vi.spyOn(EffectClass.prototype, "setFloat4").mockImplementation(function (this: Effect, name: string, x: number, y: number, z: number, w: number) {
+                if (inCompose && name === "mergeBounds") {
+                    mergeBounds.push([x, y, z, w]);
+                }
+                return this;
+            });
+            const drawElementsType = engine.drawElementsType.bind(engine);
+            const draw = vi.spyOn(engine, "drawElementsType").mockImplementation((fillMode, indexStart, indexCount, instancesCount) => {
+                if (inCompose) {
+                    composeDraws++;
+                }
+                return drawElementsType(fillMode, indexStart, indexCount, instancesCount);
+            });
+            try {
+                scene.render();
+            } finally {
+                layer.onBeforeComposeObservable.remove(before);
+                layer.onAfterComposeObservable.remove(after);
+                setFloat4.mockRestore();
+                draw.mockRestore();
+            }
+            return { mergeBounds, composeDraws };
+        };
+
+        const createSelectedBox = async (thickness: number, alphaBlendingMode = Constants.ALPHA_COMBINE) => {
+            const camera = new FreeCamera("boundsCamera", new Vector3(0, 0, -10), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+            const layer = new SelectionOutlineLayer("outline", scene, { useDepthOcclusion: false, outlineMethod: Antialiased, alphaBlendingMode });
+            layer.outlineThickness = thickness;
+            const box = MeshBuilder.CreateBox("box", { size: 0.5 }, scene);
+            box.position.set(2, 1.5, 0);
+            box.material = new StandardMaterial("boxMaterial", scene);
+            layer.addSelection(box);
+            for (let i = 0; i < 3; ++i) {
+                scene.render();
+                await vi.dynamicImportSettled();
+            }
+            return { layer, box };
+        };
+
+        // The rectangle drawn, in NDC, from the mergeBounds uniform
+        const toRectangle = ([halfWMinus1, halfHMinus1, centerX, centerY]: [number, number, number, number]) => ({
+            minX: centerX - halfWMinus1 - 1,
+            maxX: centerX + halfWMinus1 + 1,
+            minY: centerY - halfHMinus1 - 1,
+            maxY: centerY + halfHMinus1 + 1,
+        });
+
+        it("should draw the outline only around the selection, widened by the thickness", async () => {
+            const { layer, box } = await createSelectedBox(8);
+
+            const tight = renderAndCaptureCompose(layer);
+            expect(tight.composeDraws).toBe(1);
+            expect(tight.mergeBounds).toHaveLength(1);
+            const rectangle = toRectangle(tight.mergeBounds[0]);
+            expect(rectangle.maxX - rectangle.minX).toBeLessThan(1);
+
+            // The rectangle holds the projected box and the thickness + 1 texels the outline reaches beyond it
+            const pad = (2 * 9) / layer.mainTexture.getSize().width;
+            for (const corner of box.getBoundingInfo().boundingBox.vectorsWorld) {
+                const ndc = Vector3.TransformCoordinates(corner, scene.getTransformMatrix());
+                expect(ndc.x - pad).toBeGreaterThan(rectangle.minX);
+                expect(ndc.x + pad).toBeLessThan(rectangle.maxX);
+                expect(ndc.y - pad).toBeGreaterThan(rectangle.minY);
+                expect(ndc.y + pad).toBeLessThan(rectangle.maxY);
+            }
+
+            // A thicker outline widens it
+            layer.outlineThickness = 20;
+            const wider = toRectangle(renderAndCaptureCompose(layer).mergeBounds[0]);
+            expect(wider.maxX - wider.minX).toBeCloseTo(rectangle.maxX - rectangle.minX + (4 * 12) / layer.mainTexture.getSize().width, 5);
+        });
+
+        it("should skip the outline pass when no selected mesh is on screen, and draw it again when one is", async () => {
+            const { layer, box } = await createSelectedBox(2);
+
+            box.position.set(100, 0, 0);
+            expect(renderAndCaptureCompose(layer).composeDraws).toBe(0);
+
+            box.position.set(0, 0, 0);
+            const back = renderAndCaptureCompose(layer);
+            expect(back.composeDraws).toBe(1);
+            expect(back.mergeBounds[0][0]).toBeLessThan(0);
+        });
+
+        it("should draw the outline over the whole screen when it cannot bound the selection", async () => {
+            const { layer, box } = await createSelectedBox(2);
+
+            // A mesh always selected as active may have bounds that do not hold its geometry
+            box.alwaysSelectAsActiveMesh = true;
+            const fullScreen = renderAndCaptureCompose(layer);
+            expect(fullScreen.composeDraws).toBe(1);
+            expect(fullScreen.mergeBounds).toEqual([[0, 0, 0, 0]]);
+
+            box.alwaysSelectAsActiveMesh = false;
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+        });
+
+        it("should draw the outline over the whole screen with a blend mode that changes pixels without outline", async () => {
+            // The outline color is drawn with zero alpha away from the outline, which only leaves the pixel unchanged when
+            // blended by its alpha
+            for (const alphaBlendingMode of [Constants.ALPHA_ONEONE, Constants.ALPHA_PREMULTIPLIED, Constants.ALPHA_DISABLE]) {
+                const { layer, box } = await createSelectedBox(2, alphaBlendingMode);
+                expect(renderAndCaptureCompose(layer).mergeBounds).toEqual([[0, 0, 0, 0]]);
+
+                box.position.set(100, 0, 0);
+                expect(renderAndCaptureCompose(layer).composeDraws).toBe(1);
+                layer.dispose();
+            }
+            const { layer } = await createSelectedBox(2, Constants.ALPHA_ADD);
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+        });
+
+        it("should draw the outline over the whole screen when the blend equation set for compose is not additive", async () => {
+            const { layer } = await createSelectedBox(2);
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+
+            // MIN ignores the blend factors, so the zero alpha of pixels without outline no longer leaves them unchanged
+            const observer = layer.onBeforeComposeObservable.add(() => engine.setAlphaEquation(Constants.ALPHA_EQUATION_MIN));
+            expect(renderAndCaptureCompose(layer).mergeBounds).toEqual([[0, 0, 0, 0]]);
+            layer.onBeforeComposeObservable.remove(observer);
+            engine.setAlphaEquation(Constants.ALPHA_EQUATION_ADD);
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+        });
+
+        it("should not bound the pass of the default outline", async () => {
+            const { layer } = await createSelectedBox(2);
+            layer.outlineMethod = Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL;
+            const captured = renderAndCaptureCompose(layer);
+            expect(captured.composeDraws).toBe(1);
+            expect(captured.mergeBounds).toEqual([]);
+        });
     });
 });
