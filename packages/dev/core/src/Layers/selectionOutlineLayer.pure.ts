@@ -14,7 +14,7 @@ import { ThinSelectionOutlineLayer, type IThinSelectionOutlineLayerOptions } fro
 import { DepthRenderer } from "../Rendering/depthRenderer.pure";
 import { RegisterDepthRendererSceneComponent } from "../Rendering/depthRendererSceneComponent.pure";
 
-import { type Color3 } from "../Maths/math.color.pure";
+import { Color3 } from "../Maths/math.color.pure";
 import { type Nullable } from "../types";
 import { RegisterClass } from "../Misc/typeStore";
 
@@ -55,6 +55,14 @@ export class SelectionOutlineLayer extends EffectLayer {
 
     public set outlineColor(value: Color3) {
         this._thinEffectLayer.outlineColor = value;
+    }
+
+    /**
+     * The outline colors, indexed by the color index given to addSelection. Index 0 is outlineColor, and indices without
+     * a color use outlineColor. At most ThinSelectionOutlineLayer.MaxOutlineColors (8) colors are used.
+     */
+    public get outlineColors(): Color3[] {
+        return this._thinEffectLayer.outlineColors;
     }
 
     /**
@@ -126,8 +134,17 @@ export class SelectionOutlineLayer extends EffectLayer {
     }
 
     private _getMaskSamples(): number {
-        // The antialiased outline needs the selection ids exactly, which a multisample resolve would average
-        return this._thinEffectLayer._isAntialiased ? 1 : this._options.mainTextureSamples;
+        // The antialiased outline and the outline colors need the selection ids and color indices exactly, which a
+        // multisample resolve would average
+        return this._thinEffectLayer._isAntialiased || this._thinEffectLayer._usesSelectionColors ? 1 : this._options.mainTextureSamples;
+    }
+
+    /**
+     * Gets the format of the mask texture: it needs a channel for the color indices once a selection has a color.
+     * @returns the texture format the mask is created with
+     */
+    protected override _getMainTextureFormat(): number {
+        return this._thinEffectLayer._usesSelectionColors ? Constants.TEXTUREFORMAT_RGBA : super._getMainTextureFormat();
     }
 
     @serialize("options")
@@ -361,9 +378,15 @@ export class SelectionOutlineLayer extends EffectLayer {
      *
      * If a group of meshes is provided, they will outline as a single unit
      * @param meshOrGroup Meshes to add to the selection
+     * @param colorIndex Index in outlineColors of the color to outline them with (default: 0, outlineColor)
      */
-    public addSelection(meshOrGroup: AbstractMesh | AbstractMesh[]): void {
-        this._thinEffectLayer.addSelection(meshOrGroup);
+    public addSelection(meshOrGroup: AbstractMesh | AbstractMesh[], colorIndex = 0): void {
+        const usedSelectionColors = this._thinEffectLayer._usesSelectionColors;
+        this._thinEffectLayer.addSelection(meshOrGroup, colorIndex);
+        if (!usedSelectionColors && this._thinEffectLayer._usesSelectionColors && this._mainTexture) {
+            // The first selection with a color: the mask needs a channel for the color index
+            this._recreateTextureAndPostProcesses();
+        }
     }
 
     /**
@@ -391,28 +414,34 @@ export class SelectionOutlineLayer extends EffectLayer {
     public serialize(): any {
         const serializationObject = SerializationHelper.Serialize(this);
         serializationObject.customType = "BABYLON.SelectionOutlineLayer";
+        // Indices without a color are written as null, and keep falling back to outlineColor when parsed
+        serializationObject.outlineColors = Array.from(this.outlineColors, (color) => (color ? color.asArray() : null));
 
         // Selected meshes
         serializationObject.selection = [];
 
         const selection = this._thinEffectLayer._selection;
         if (selection) {
-            const meshUniqueIdToSelectionId = this._thinEffectLayer._meshUniqueIdToSelectionId;
+            // Instances and thin instances get their selection id from a vertex buffer, so take it from the lists that follow
+            // the selection rather than from the meshes
+            const selectionIds = this._thinEffectLayer._selectionIds;
+            const colorIndices = this._thinEffectLayer._selectionColorIndices;
 
-            // selection can be sparse since _removeMesh can remove entries
             const selectionMap: {
-                [uniqueId: number]: {
+                [selectionId: number]: {
                     meshIds: string[];
+                    colorIndex: number;
                 };
             } = {};
 
             for (let i = 0; i < selection.length; ++i) {
                 const mesh = selection[i];
-                const selectionId = meshUniqueIdToSelectionId[mesh.uniqueId];
+                const selectionId = selectionIds[i];
 
                 if (!selectionMap[selectionId]) {
                     selectionMap[selectionId] = {
                         meshIds: [],
+                        colorIndex: colorIndices[i],
                     };
                 }
                 selectionMap[selectionId].meshIds.push(mesh.id);
@@ -438,7 +467,17 @@ export class SelectionOutlineLayer extends EffectLayer {
             rootUrl
         );
 
-        const selectionMap = parsedSelectionOutlineLayer.selection as { [uniqueId: number]: { meshIds: string[] } };
+        if (parsedSelectionOutlineLayer.outlineColors) {
+            const outlineColors = parsedSelectionOutlineLayer.outlineColors as Nullable<number[]>[];
+            for (let i = 0; i < outlineColors.length; ++i) {
+                const color = outlineColors[i];
+                if (color) {
+                    selectionOutlineLayer.outlineColors[i] = Color3.FromArray(color);
+                }
+            }
+        }
+
+        const selectionMap = parsedSelectionOutlineLayer.selection as { [selectionId: number]: { meshIds: string[]; colorIndex?: number } };
 
         // Selected meshes
         for (const outlinedMeshes of Object.values(selectionMap)) {
@@ -451,7 +490,7 @@ export class SelectionOutlineLayer extends EffectLayer {
                 }
             }
 
-            selectionOutlineLayer.addSelection(meshes);
+            selectionOutlineLayer.addSelection(meshes, outlinedMeshes.colorIndex ?? 0);
         }
 
         return selectionOutlineLayer;

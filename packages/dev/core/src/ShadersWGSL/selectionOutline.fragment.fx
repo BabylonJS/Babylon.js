@@ -11,7 +11,11 @@ varying vUV: vec2f;
 
 // uniforms
 uniform screenSize: vec2f;
+#ifdef OUTLINELAYER_COLORS
+uniform outlineColors: array<vec4f, OUTLINELAYER_MAX_COLORS>;
+#else
 uniform outlineColor: vec3f;
+#endif
 uniform outlineThickness: f32;
 #ifdef OUTLINELAYER_DEPTH_OCCLUSION
 uniform occlusionStrength: f32;
@@ -23,6 +27,30 @@ uniform outlineDepthSign: f32;
 #endif
 
 #define CUSTOM_FRAGMENT_DEFINITIONS
+
+#ifdef OUTLINELAYER_COLORS
+// The blue channel, which holds the color index, of the selected texel that weighs most in a bilinear sample of the mask at
+// uv. Each texel is read at its center, so its color index is not blended with its neighbors': a blend of indices 0 and 7
+// would read as 4.
+fn outlineColorChannel(uv: vec2f) -> f32 {
+    let position: vec2f = uv * uniforms.screenSize - 0.5;
+    let base: vec2f = floor(position);
+    let weights: vec2f = position - base;
+    var bestWeight: f32 = -1.0;
+    var color: f32 = 0.0;
+    for (var i: i32 = 0; i < 4; i++) {
+        let corner: vec2f = vec2f(f32(i % 2), f32(i / 2));
+        let mask: vec4f = textureSampleLevel(maskSampler, maskSamplerSampler, (base + corner + 0.5) / uniforms.screenSize, 0.0);
+        let axisWeights: vec2f = mix(1.0 - weights, weights, corner);
+        let weight: f32 = axisWeights.x * axisWeights.y;
+        if (mask.r >= 0.5 && weight > bestWeight) {
+            bestWeight = weight;
+            color = mask.b;
+        }
+    }
+    return color;
+}
+#endif
 
 #ifdef OUTLINELAYER_SAMPLING_ANTIALIASED
 // Largest outline thickness, in mask texels, that the search below covers
@@ -188,6 +216,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     // covers this pixel by thickness + 1 - d
     let found: OutlineSearchResult = outlineSearch(centerTexel, maskCenter, thickness, texelSize, false);
     var finalOutlineMask: f32 = clamp(thickness + 1.0 - found.nearest, 0.0, 1.0);
+#ifdef OUTLINELAYER_COLORS
+    // The outline takes the color of the selection texel it comes from
+    var colorUV: vec2f = found.uv;
+#endif
 
 #ifdef OUTLINELAYER_DEPTH_OCCLUSION
     if (finalOutlineMask > 0.0) {
@@ -197,7 +229,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
             // The nearest selection is hidden here, but a farther visible one may still reach this pixel
             let foundVisible: OutlineSearchResult = outlineSearch(centerTexel, maskCenter, thickness, texelSize, true);
             let visibleOutlineMask: f32 = clamp(thickness + 1.0 - foundVisible.nearest, 0.0, 1.0);
-            finalOutlineMask = max(visibleOutlineMask, finalOutlineMask * (1.0 - uniforms.occlusionStrength));
+            let hiddenOutlineMask: f32 = finalOutlineMask * (1.0 - uniforms.occlusionStrength);
+            if (visibleOutlineMask >= hiddenOutlineMask) {
+                finalOutlineMask = visibleOutlineMask;
+#ifdef OUTLINELAYER_COLORS
+                colorUV = foundVisible.uv;
+#endif
+            } else {
+                finalOutlineMask = hiddenOutlineMask;
+            }
         }
     }
 #endif
@@ -245,6 +285,49 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     let outlineMask: f32 = step(0.5, edgeStrength); // 0.5 is the outline threshold
 
     var finalOutlineMask: f32 = outlineMask;
+
+#ifdef OUTLINELAYER_COLORS
+    // The outline takes the color of the pixel's own selection or, outside the selections, of the sampled neighbor with the
+    // highest selection id
+    var colorUV: vec2f = fragmentInputs.vUV;
+    var colorId: f32 = maskMiddleCenter.r;
+    if (colorId < 0.5) {
+        if (maskTopCenter.r > colorId) {
+            colorId = maskTopCenter.r;
+            colorUV = fragmentInputs.vUV + vec2f(0.0, sampleOffset.y);
+        }
+        if (maskTopRight.r > colorId) {
+            colorId = maskTopRight.r;
+            colorUV = fragmentInputs.vUV + sampleOffset;
+        }
+        if (maskMiddleRight.r > colorId) {
+            colorId = maskMiddleRight.r;
+            colorUV = fragmentInputs.vUV + vec2f(sampleOffset.x, 0.0);
+        }
+#ifdef OUTLINELAYER_SAMPLING_OCTADIRECTIONAL
+        if (maskTopLeft.r > colorId) {
+            colorId = maskTopLeft.r;
+            colorUV = fragmentInputs.vUV + vec2f(-sampleOffset.x, sampleOffset.y);
+        }
+        if (maskMiddleLeft.r > colorId) {
+            colorId = maskMiddleLeft.r;
+            colorUV = fragmentInputs.vUV + vec2f(-sampleOffset.x, 0.0);
+        }
+        if (maskBottomRight.r > colorId) {
+            colorId = maskBottomRight.r;
+            colorUV = fragmentInputs.vUV + vec2f(sampleOffset.x, -sampleOffset.y);
+        }
+        if (maskBottomCenter.r > colorId) {
+            colorId = maskBottomCenter.r;
+            colorUV = fragmentInputs.vUV + vec2f(0.0, -sampleOffset.y);
+        }
+        if (maskBottomLeft.r > colorId) {
+            colorId = maskBottomLeft.r;
+            colorUV = fragmentInputs.vUV + vec2f(-sampleOffset.x, -sampleOffset.y);
+        }
+#endif
+    }
+#endif
 
 #ifdef OUTLINELAYER_DEPTH_OCCLUSION
     if (outlineMask > 0.0) {
@@ -305,7 +388,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 #endif
 #endif
 
-    fragmentOutputs.color = vec4f(uniforms.outlineColor, finalOutlineMask);
+#ifdef OUTLINELAYER_COLORS
+    // The mask pass stores the color index in the blue channel, as colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
+    let colorIndex: i32 = i32(floor(outlineColorChannel(colorUV) * f32(OUTLINELAYER_MAX_COLORS - 1) + 0.5));
+    let outlineColor: vec3f = uniforms.outlineColors[clamp(colorIndex, 0, OUTLINELAYER_MAX_COLORS - 1)].rgb;
+#else
+    let outlineColor: vec3f = uniforms.outlineColor;
+#endif
+
+    fragmentOutputs.color = vec4f(outlineColor, finalOutlineMask);
 
 #define CUSTOM_FRAGMENT_MAIN_END
 }

@@ -9,7 +9,11 @@ varying vec2 vUV;
 
 // uniforms
 uniform vec2 screenSize;
+#ifdef OUTLINELAYER_COLORS
+uniform vec4 outlineColors[OUTLINELAYER_MAX_COLORS];
+#else
 uniform vec3 outlineColor;
+#endif
 uniform float outlineThickness;
 #ifdef OUTLINELAYER_DEPTH_OCCLUSION
 uniform float occlusionStrength;
@@ -21,6 +25,30 @@ uniform float outlineDepthSign;
 #endif
 
 #define CUSTOM_FRAGMENT_DEFINITIONS
+
+#ifdef OUTLINELAYER_COLORS
+// The blue channel, which holds the color index, of the selected texel that weighs most in a bilinear sample of the mask at
+// uv. Each texel is read at its center, so its color index is not blended with its neighbors': a blend of indices 0 and 7
+// would read as 4.
+float outlineColorChannel(vec2 uv) {
+    vec2 position = uv * screenSize - 0.5;
+    vec2 base = floor(position);
+    vec2 weights = position - base;
+    float bestWeight = -1.0;
+    float color = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 corner = vec2(float(i - (i / 2) * 2), float(i / 2));
+        vec4 mask = texture2D(maskSampler, (base + corner + 0.5) / screenSize);
+        vec2 axisWeights = mix(1.0 - weights, weights, corner);
+        float weight = axisWeights.x * axisWeights.y;
+        if (mask.r >= 0.5 && weight > bestWeight) {
+            bestWeight = weight;
+            color = mask.b;
+        }
+    }
+    return color;
+}
+#endif
 
 #ifdef OUTLINELAYER_SAMPLING_ANTIALIASED
 // Largest outline thickness, in mask texels, that the search below covers
@@ -180,6 +208,10 @@ void main(void) {
     vec2 maskNearest;
     float nearest = outlineSearch(centerTexel, maskCenter, thickness, texelSize, false, nearestUV, maskNearest);
     float finalOutlineMask = clamp(thickness + 1.0 - nearest, 0.0, 1.0);
+#ifdef OUTLINELAYER_COLORS
+    // The outline takes the color of the selection texel it comes from
+    vec2 colorUV = nearestUV;
+#endif
 
 #ifdef OUTLINELAYER_DEPTH_OCCLUSION
     if (finalOutlineMask > 0.0) {
@@ -191,7 +223,15 @@ void main(void) {
             vec2 maskVisible;
             float nearestVisible = outlineSearch(centerTexel, maskCenter, thickness, texelSize, true, visibleUV, maskVisible);
             float visibleOutlineMask = clamp(thickness + 1.0 - nearestVisible, 0.0, 1.0);
-            finalOutlineMask = max(visibleOutlineMask, finalOutlineMask * (1.0 - occlusionStrength));
+            float hiddenOutlineMask = finalOutlineMask * (1.0 - occlusionStrength);
+            if (visibleOutlineMask >= hiddenOutlineMask) {
+                finalOutlineMask = visibleOutlineMask;
+#ifdef OUTLINELAYER_COLORS
+                colorUV = visibleUV;
+#endif
+            } else {
+                finalOutlineMask = hiddenOutlineMask;
+            }
         }
     }
 #endif
@@ -240,6 +280,49 @@ void main(void) {
     float outlineMask = step(0.5, edgeStrength); // 0.5 is the outline threshold
 
     float finalOutlineMask = outlineMask;
+
+#ifdef OUTLINELAYER_COLORS
+    // The outline takes the color of the pixel's own selection or, outside the selections, of the sampled neighbor with the
+    // highest selection id
+    vec2 colorUV = vUV;
+    float colorId = maskMiddleCenter.r;
+    if (colorId < 0.5) {
+        if (maskTopCenter.r > colorId) {
+            colorId = maskTopCenter.r;
+            colorUV = vUV + vec2(0.0, sampleOffset.y);
+        }
+        if (maskTopRight.r > colorId) {
+            colorId = maskTopRight.r;
+            colorUV = vUV + sampleOffset;
+        }
+        if (maskMiddleRight.r > colorId) {
+            colorId = maskMiddleRight.r;
+            colorUV = vUV + vec2(sampleOffset.x, 0.0);
+        }
+#ifdef OUTLINELAYER_SAMPLING_OCTADIRECTIONAL
+        if (maskTopLeft.r > colorId) {
+            colorId = maskTopLeft.r;
+            colorUV = vUV + vec2(-sampleOffset.x, sampleOffset.y);
+        }
+        if (maskMiddleLeft.r > colorId) {
+            colorId = maskMiddleLeft.r;
+            colorUV = vUV + vec2(-sampleOffset.x, 0.0);
+        }
+        if (maskBottomRight.r > colorId) {
+            colorId = maskBottomRight.r;
+            colorUV = vUV + vec2(sampleOffset.x, -sampleOffset.y);
+        }
+        if (maskBottomCenter.r > colorId) {
+            colorId = maskBottomCenter.r;
+            colorUV = vUV + vec2(0.0, -sampleOffset.y);
+        }
+        if (maskBottomLeft.r > colorId) {
+            colorId = maskBottomLeft.r;
+            colorUV = vUV + vec2(-sampleOffset.x, -sampleOffset.y);
+        }
+#endif
+    }
+#endif
 
 #ifdef OUTLINELAYER_DEPTH_OCCLUSION
     if (outlineMask > 0.0) {
@@ -298,6 +381,17 @@ void main(void) {
         finalOutlineMask *= 1.0 - occlusionStrength * occlusionFactor;
     }
 #endif
+#endif
+
+#ifdef OUTLINELAYER_COLORS
+    // The mask pass stores the color index in the blue channel, as colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
+    float colorIndex = floor(outlineColorChannel(colorUV) * float(OUTLINELAYER_MAX_COLORS - 1) + 0.5);
+    vec3 outlineColor = outlineColors[0].rgb;
+    for (int i = 1; i < OUTLINELAYER_MAX_COLORS; ++i) {
+        if (float(i) == colorIndex) {
+            outlineColor = outlineColors[i].rgb;
+        }
+    }
 #endif
 
     gl_FragColor = vec4(outlineColor, finalOutlineMask);

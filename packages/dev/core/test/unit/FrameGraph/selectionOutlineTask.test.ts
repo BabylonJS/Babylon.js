@@ -9,6 +9,7 @@ import { Logger } from "core/Misc/logger";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
+import { MeshBuilder } from "core/Meshes/meshBuilder";
 
 describe("FrameGraphSelectionOutlineLayerTask", () => {
     let engine: NullEngine;
@@ -82,6 +83,35 @@ describe("FrameGraphSelectionOutlineLayerTask", () => {
         await build.mock.results[1].value;
         expect(maskSamples(task)).toBe(1);
         expect(build).toHaveBeenCalledTimes(2);
+    });
+
+    it("should record the graph again with a mask that has a color channel when the first color is used", async () => {
+        const task = createTask(Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL);
+        task.layerTexture = undefined;
+        await graph.buildAsync(false);
+        const maskFormat = () => {
+            const handle = task.objectRendererForLayer.targetTexture as FrameGraphTextureHandle;
+            return graph.textureManager.getTextureCreationOptions(handle).options.formats![0];
+        };
+        expect(maskFormat()).toBe(Constants.TEXTUREFORMAT_RG);
+
+        const build = vi.spyOn(graph, "buildAsync");
+        task.layer.addSelection(MeshBuilder.CreateBox("plain", {}, scene));
+        expect(build).not.toHaveBeenCalled();
+        task.layer.addSelection(MeshBuilder.CreateBox("colored", {}, scene), 1);
+        expect(build).toHaveBeenCalledTimes(1);
+        await build.mock.results[0].value;
+        expect(maskFormat()).toBe(Constants.TEXTUREFORMAT_RGBA);
+        expect(maskSamples(task)).toBe(1);
+    });
+
+    it("should not use a caller's multisampled or two-channel layer texture once colors are used", async () => {
+        const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+        const task = createTask(Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL);
+        task.layer.addSelection(MeshBuilder.CreateBox("colored", {}, scene), 1);
+        await graph.buildAsync(false);
+        expect(maskSamples(task)).toBe(1);
+        expect(warn).toHaveBeenCalledTimes(1);
     });
 
     it("should not build a graph that was never built when the outline method changes", () => {

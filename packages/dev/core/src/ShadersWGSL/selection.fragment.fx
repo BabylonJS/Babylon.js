@@ -1,4 +1,7 @@
-#ifdef INSTANCES
+#ifdef OUTLINELAYER_COLORS
+flat varying vSelectionNumber: f32;
+flat varying vSelectionColorIndex: f32;
+#elif defined(INSTANCES) && !defined(THIN_INSTANCES)
 flat varying vSelectionId: f32;
 #else
 uniform selectionId: f32;
@@ -33,16 +36,23 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     }
 #endif
 
-#ifdef INSTANCES
+#ifdef OUTLINELAYER_COLORS
+    // The selection number, and the color index in the blue channel as colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
+    var id: f32 = floor(fragmentInputs.vSelectionNumber + 0.5);
+    var color: f32 = floor(fragmentInputs.vSelectionColorIndex + 0.5) / f32(OUTLINELAYER_MAX_COLORS - 1);
+#else
+#if defined(INSTANCES) && !defined(THIN_INSTANCES)
     var id: f32 = fragmentInputs.vSelectionId;
 #else
     var id: f32 = uniforms.selectionId;
 #endif
+    var color: f32 = 0.0;
+#endif
 
 #ifdef STORE_CAMERASPACE_Z
-    fragmentOutputs.color = vec4(id, fragmentInputs.vViewPosZ, 0.0, 1.0);
+    fragmentOutputs.color = vec4(id, fragmentInputs.vViewPosZ, color, 1.0);
 #else
-    fragmentOutputs.color = vec4(id, fragmentInputs.vDepthMetric, 0.0, 1.0);
+    fragmentOutputs.color = vec4(id, fragmentInputs.vDepthMetric, color, 1.0);
 #endif
 
 #define CUSTOM_FRAGMENT_MAIN_END
