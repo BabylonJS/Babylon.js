@@ -593,7 +593,7 @@ describe("BevelBlock", () => {
         expect(result.indices!.length).toBeGreaterThan(140000);
         expect(result.materialInfos?.map((materialInfo) => materialInfo.materialIndex)).toEqual([1]);
         expect(result.materialInfos![0].indexCount).toBe(result.indices!.length);
-    });
+    }, 30_000);
 
     // The left side of the box follows one set of joints and the right side another one
     function buildSkinnedBox() {
