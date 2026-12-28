@@ -86,6 +86,23 @@ export function IsStandardVertexAttribute(type: string): boolean {
     return false;
 }
 
+/**
+ * Checks if glTF only allows the format of a vertex buffer with KHR_mesh_quantization.
+ * @param kind the kind of the vertex buffer
+ * @param type the type of the components
+ * @param normalized whether integer components are normalized
+ * @returns true if the extension is needed
+ */
+export function NeedsMeshQuantization(kind: string, type: number, normalized: boolean): boolean {
+    if (type === VertexBuffer.FLOAT) {
+        return false;
+    }
+    if (kind === VertexBuffer.PositionKind || kind === VertexBuffer.NormalKind || kind === VertexBuffer.TangentKind) {
+        return true;
+    }
+    return kind.startsWith("uv") && !(normalized && (type === VertexBuffer.UNSIGNED_BYTE || type === VertexBuffer.UNSIGNED_SHORT));
+}
+
 export function GetAccessorType(kind: string, hasVertexColorAlpha: boolean): AccessorType {
     if (kind == VertexBuffer.ColorKind) {
         return hasVertexColorAlpha ? AccessorType.VEC4 : AccessorType.VEC3;
@@ -364,12 +381,11 @@ export function DataArrayToUint8Array(data: DataArray): Uint8Array {
     return ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
 }
 
-export function GetMinMax(data: DataArray, vertexBuffer: VertexBuffer, start: number, count: number): { min: number[]; max: number[] } {
-    const { byteOffset, byteStride, type, normalized } = vertexBuffer;
-    const size = vertexBuffer.getSize();
+export function GetMinMax(data: DataArray, byteOffset: number, byteStride: number, size: number, type: number, count: number): { min: number[]; max: number[] } {
     const min = new Array<number>(size).fill(Infinity);
     const max = new Array<number>(size).fill(-Infinity);
-    EnumerateFloatValues(data, byteOffset + start * byteStride, byteStride, size, type, count * size, normalized, (values) => {
+    // The bounds of a glTF accessor are the values in the buffer, even if the accessor is normalized.
+    EnumerateFloatValues(data, byteOffset, byteStride, size, type, count * size, false, (values) => {
         for (let i = 0; i < size; i++) {
             min[i] = Math.min(min[i], values[i]);
             max[i] = Math.max(max[i], values[i]);
