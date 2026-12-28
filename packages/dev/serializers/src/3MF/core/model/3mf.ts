@@ -78,6 +78,8 @@ export class MatrixFormatter implements IFormatter<Matrix3d> {
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "model" })
 export class ThreeMfModel implements I3mfModel {
+    // The children are written in the order of the properties below. They are initialized, so that the order doesn't depend on which one is set first.
+
     /**
      *
      */
@@ -104,21 +106,21 @@ export class ThreeMfModel implements I3mfModel {
     /**
      *
      */
-    metadata?: Array<I3mfMetadata>;
+    metadata?: Array<I3mfMetadata> = undefined;
     /**
      *
      */
-    resources?: I3mfResources;
+    resources?: I3mfResources = undefined;
     /**
      *
      */
-    build?: I3mfBuild;
+    build?: I3mfBuild = undefined;
 }
 
 /**
  *
  */
-@XmlName({ ns: ThreeDimModelNamespace, name: "meta" })
+@XmlName({ ns: ThreeDimModelNamespace, name: "metadata" })
 export class ThreeMfMeta implements I3mfMetadata {
     /**
      *
@@ -175,13 +177,13 @@ export class ThreeMfMetadataGroup implements I3mfMetadataGroup {
 @XmlName({ ns: ThreeDimModelNamespace, name: "resources" })
 export class ThreeMfResources implements I3mfResources {
     /**
-     *
+     * Written before the objects, a resource has to be defined before it is referenced.
      */
-    object: Array<I3mfObject> = [];
+    basematerials?: Array<I3mfBaseMaterials> = undefined;
     /**
      *
      */
-    basematerials?: Array<I3mfBaseMaterials>;
+    object: Array<I3mfObject> = [];
 }
 
 /**

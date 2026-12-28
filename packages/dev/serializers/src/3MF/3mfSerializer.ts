@@ -25,11 +25,11 @@ class IncrementalIdFactory {
 
     /**
      * Creates an ID factory with the specified range and increment.
-     * @param from - Starting ID value
+     * @param from - Starting ID value (3MF doesn't allow 0)
      * @param to - Minimum bound for ID generation (throws if exceeded)
      * @param step - Increment value for each ID
      */
-    public constructor(from: number = 0, to: number = Number.MIN_SAFE_INTEGER, step: number = 1) {
+    public constructor(from: number = 1, to: number = Number.MIN_SAFE_INTEGER, step: number = 1) {
         this._from = from;
         this._to = to;
         this._step = step;

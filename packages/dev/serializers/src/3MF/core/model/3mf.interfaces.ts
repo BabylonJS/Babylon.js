@@ -62,7 +62,7 @@ export type ST_Number = number;
 
 /**
  * Resource identifiers used by <object id="...">, property groups, etc.
- * This is usually a positive integer unique within the model.
+ * This is a positive integer unique within the model, 0 is not allowed.
  */
 export type ST_ResourceID = number;
 

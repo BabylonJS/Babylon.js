@@ -103,7 +103,7 @@ export class ThreeMfObjectBuilder {
      */
     public withProperty(id: ST_ResourceIndex, index: number = 0): ThreeMfObjectBuilder {
         this._object.pid = id;
-        this._object.id = index;
+        this._object.pindex = index;
         return this;
     }
 
