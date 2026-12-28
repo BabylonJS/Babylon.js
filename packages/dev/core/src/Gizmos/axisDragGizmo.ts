@@ -226,6 +226,8 @@ export class AxisDragGizmo extends Gizmo implements IAxisDragGizmo {
                     currentSnapDragDistance += event.dragDistance;
                     if (Math.abs(currentSnapDragDistance) > this.snapDistance) {
                         const dragSteps = Math.floor(Math.abs(currentSnapDragDistance) / this.snapDistance);
+                        // Read the direction before taking the remainder, which is 0 when the drag ends on a step
+                        const dragSign = Math.sign(currentSnapDragDistance);
                         currentSnapDragDistance = currentSnapDragDistance % this.snapDistance;
                         delta.normalizeToRef(TmpVectors.Vector3[1]);
                         TmpVectors.Vector3[1].scaleInPlace(this.snapDistance * dragSteps);
@@ -235,7 +237,7 @@ export class AxisDragGizmo extends Gizmo implements IAxisDragGizmo {
                         if (this.dragBehavior.validateDrag(TmpVectors.Vector3[2])) {
                             this.attachedNode.getWorldMatrix().addTranslationFromFloats(TmpVectors.Vector3[1].x, TmpVectors.Vector3[1].y, TmpVectors.Vector3[1].z);
                             this.attachedNode.updateCache();
-                            tmpSnapEvent.snapDistance = this.snapDistance * dragSteps * Math.sign(currentSnapDragDistance);
+                            tmpSnapEvent.snapDistance = this.snapDistance * dragSteps * dragSign;
                             this.onSnapObservable.notifyObservers(tmpSnapEvent);
                             matrixChanged = true;
                         }

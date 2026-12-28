@@ -13,7 +13,7 @@ import { type AbstractEngine } from "../../Engines/abstractEngine.pure";
 import { TimingTools } from "../../Misc/timingTools";
 import { InstantiationTools } from "../../Misc/instantiationTools";
 import { Plane } from "../../Maths/math.plane";
-import { EncodeArrayBufferToBase64 } from "../../Misc/stringTools";
+import { DecodeBase64ToBinary, EncodeArrayBufferToBase64 } from "../../Misc/stringTools";
 import { GenerateBase64StringFromTexture, GenerateBase64StringFromTextureAsync } from "../../Misc/copyTools";
 import { useOpenGLOrientationForUV } from "../../Compat/compatibilityOptions";
 import { type InternalTexture, InternalTextureSource } from "./internalTexture";
@@ -99,6 +99,17 @@ function NameFrom(root: string, url: string): Nullable<string> {
     return null;
 }
 
+// the formats an image decoded from a PNG can be uploaded into
+const PngDecodableFormats: number[] = [
+    Constants.TEXTUREFORMAT_ALPHA,
+    Constants.TEXTUREFORMAT_LUMINANCE,
+    Constants.TEXTUREFORMAT_LUMINANCE_ALPHA,
+    Constants.TEXTUREFORMAT_RGB,
+    Constants.TEXTUREFORMAT_RGBA,
+    Constants.TEXTUREFORMAT_R,
+    Constants.TEXTUREFORMAT_RG,
+];
+
 /** The serialized settings, other than irradianceTexture, that BaseTexture stores on its internal texture. */
 const InternalTextureSettings = ["gammaSpace", "lodGenerationOffset", "lodGenerationScale", "linearSpecularLOD", "isCube", "is3D", "is2DArray"];
 
@@ -137,16 +148,25 @@ export class Texture extends BaseTexture {
      * @internal
      */
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    public static _CreateMirror = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean): MirrorTexture => {
+    public static _CreateMirror = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean, type?: number): MirrorTexture => {
         throw _WarnImport("MirrorTexture");
     };
+    /* eslint-disable @typescript-eslint/no-unused-vars */
     /**
      * @internal
      */
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    public static _CreateRenderTargetTexture = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean, creationFlags?: number): RenderTargetTexture => {
+    public static _CreateRenderTargetTexture = (
+        name: string,
+        renderTargetSize: number,
+        scene: Scene,
+        generateMipMaps: boolean,
+        creationFlags?: number,
+        format?: number,
+        type?: number
+    ): RenderTargetTexture => {
         throw _WarnImport("RenderTargetTexture");
     };
+    /* eslint-enable @typescript-eslint/no-unused-vars */
 
     /**
      * @internal
@@ -1145,6 +1165,8 @@ export class Texture extends BaseTexture {
      */
     public override serialize(): any {
         const savedName = this.name;
+        // render target, dynamic and video textures create their texture instead of loading an image
+        const loadsImage = !!this.url || this._buffer !== null;
 
         if (!Texture.SerializeBuffers) {
             if (this.name.startsWith("data:")) {
@@ -1162,6 +1184,28 @@ export class Texture extends BaseTexture {
             return null;
         }
 
+        // How the image is loaded, also for a texture whose loading is delayed, written only when requested so that textures loaded with the
+        // defaults serialize as before. The format is null unless one was requested (an unset format and RGBA differ for a JPEG). Textures
+        // that create their texture request RGBA by default, which says nothing about loading an image, so it is not written for them.
+        const format = this._format ?? null;
+        const writesFormat = format !== null && (format !== Constants.TEXTUREFORMAT_RGBA || loadsImage);
+        const forcedExtension = this._forcedExtension;
+        const mimeType = this._mimeType;
+        const writeLoad = () => {
+            if (writesFormat) {
+                serializationObject.format = format;
+            }
+            if (forcedExtension) {
+                serializationObject.forcedExtension = forcedExtension;
+            }
+            if (mimeType) {
+                serializationObject.mimeType = mimeType;
+            }
+        };
+        // A base64 string read back from the texture is a PNG: the forced extension and the mime type would pick a loader that may not read
+        // it, and it can only be decoded into an uncompressed color format. The rest is written if nothing could be read back, since the
+        // parse then loads the url (a texture whose loading is delayed has no pixels yet).
+        let writesSourceLoad = true;
         if (Texture.SerializeBuffers || Texture.ForceSerializeBuffers) {
             if (typeof this._buffer === "string" && this._buffer.startsWith("data:")) {
                 serializationObject.base64String = this._buffer;
@@ -1170,8 +1214,24 @@ export class Texture extends BaseTexture {
                 const mimeType = this.mimeType || "image/png";
                 serializationObject.base64String = `data:${mimeType};base64,${EncodeArrayBufferToBase64(this._buffer)}`;
             } else if (Texture.ForceSerializeBuffers || (this.url && this.url.startsWith("blob:")) || this._forceSerialize) {
-                serializationObject.base64String =
-                    !this._engine || this._engine._features.supportSyncTextureRead ? GenerateBase64StringFromTexture(this) : GenerateBase64StringFromTextureAsync(this);
+                writesSourceLoad = false;
+                if (writesFormat && PngDecodableFormats.includes(format)) {
+                    serializationObject.format = format;
+                }
+                if (!this._engine || this._engine._features.supportSyncTextureRead) {
+                    serializationObject.base64String = GenerateBase64StringFromTexture(this);
+                    if (!serializationObject.base64String) {
+                        writeLoad();
+                    }
+                } else {
+                    serializationObject.base64String = (async () => {
+                        const base64String = await GenerateBase64StringFromTextureAsync(this);
+                        if (!base64String) {
+                            writeLoad();
+                        }
+                        return base64String;
+                    })();
+                }
             }
         }
 
@@ -1184,6 +1244,9 @@ export class Texture extends BaseTexture {
         }
         serializationObject.internalTextureLabel = this._texture?.label;
         serializationObject.noMipmap = this._noMipmap;
+        if (writesSourceLoad) {
+            writeLoad();
+        }
 
         this.name = savedName;
 
@@ -1296,7 +1359,7 @@ export class Texture extends BaseTexture {
                     generateMipMaps = false;
                 }
                 if (parsedTexture.mirrorPlane) {
-                    const mirrorTexture = Texture._CreateMirror(parsedTexture.name, parsedTexture.renderTargetSize, scene, generateMipMaps);
+                    const mirrorTexture = Texture._CreateMirror(parsedTexture.name, parsedTexture.renderTargetSize, scene, generateMipMaps, parsedTexture.textureType);
                     mirrorTexture._waitingRenderList = parsedTexture.renderList;
                     mirrorTexture.mirrorPlane = Plane.FromArray(parsedTexture.mirrorPlane);
                     onLoaded(mirrorTexture);
@@ -1320,7 +1383,9 @@ export class Texture extends BaseTexture {
                             parsedTexture.renderTargetSize,
                             scene,
                             generateMipMaps,
-                            parsedTexture._creationFlags ?? 0
+                            parsedTexture._creationFlags ?? 0,
+                            parsedTexture.format,
+                            parsedTexture.textureType
                         );
                         renderTargetTexture._waitingRenderList = parsedTexture.renderList;
                     }
@@ -1334,7 +1399,9 @@ export class Texture extends BaseTexture {
                         generateMipMaps,
                         parsedTexture.invertY,
                         parsedTexture.samplingMode,
-                        parsedTexture.settings || {}
+                        parsedTexture.settings || {},
+                        undefined,
+                        parsedTexture.format
                     );
                     onLoaded(texture);
                     return texture;
@@ -1342,21 +1409,30 @@ export class Texture extends BaseTexture {
                     let texture: Texture;
 
                     if (typeof parsedTexture.base64String === "string" && parsedTexture.base64String && !internalTexture) {
+                        // use the base64 string as the texture name for caching; the actual payload comes from options.buffer
+                        const base64String: string = parsedTexture.base64String;
+                        const noPrefixBase64String = base64String.startsWith("data:") ? base64String.substring(5) : base64String;
+                        // A forced extension or a mime type comes with the source's own data (never with a read back), and can pick a loader
+                        // that reads its data from the buffer, as bytes: give it the bytes. The image loader reads the same data from the url.
+                        const base64Start = base64String.startsWith("data:") ? base64String.indexOf(";base64,") : -1;
+                        const buffer =
+                            (parsedTexture.forcedExtension || parsedTexture.mimeType) && base64Start !== -1
+                                ? new Uint8Array(DecodeBase64ToBinary(base64String.substring(base64Start + 8)))
+                                : base64String;
                         const options: ITextureCreationOptions = {
-                            buffer: parsedTexture.base64String,
+                            buffer,
                             noMipmap: !generateMipMaps,
                             invertY: parsedTexture.invertY,
                             samplingMode: parsedTexture.samplingMode,
                             useSRGBBuffer: parsedTexture._useSRGBBuffer ?? false,
                             creationFlags: parsedTexture._creationFlags ?? 0,
+                            format: parsedTexture.format,
+                            forcedExtension: parsedTexture.forcedExtension,
+                            mimeType: parsedTexture.mimeType,
                             onLoad: () => {
                                 onLoaded(texture);
                             },
                         };
-
-                        // use the base64 string as the texture name for caching; the actual payload comes from options.buffer
-                        const base64String = parsedTexture.base64String;
-                        const noPrefixBase64String = base64String.startsWith("data:") ? base64String.substring(5) : base64String;
 
                         texture = Texture.CreateFromBase64String("", noPrefixBase64String, scene, options);
 
@@ -1380,6 +1456,9 @@ export class Texture extends BaseTexture {
                             samplingMode: parsedTexture.samplingMode,
                             useSRGBBuffer: parsedTexture._useSRGBBuffer ?? false,
                             creationFlags: parsedTexture._creationFlags ?? 0,
+                            format: parsedTexture.format,
+                            forcedExtension: parsedTexture.forcedExtension,
+                            mimeType: parsedTexture.mimeType,
                             onLoad: () => {
                                 onLoaded(texture);
                             },

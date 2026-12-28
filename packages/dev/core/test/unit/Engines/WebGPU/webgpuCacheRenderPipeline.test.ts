@@ -274,6 +274,110 @@ describe("WebGPUCacheRenderPipeline", () => {
                 })
             );
         });
+
+        it("keeps every cached pipeline state key within 31-bit signed Smi bounds across MRT, stencil, float slope scale, and 32-bit textureState", () => {
+            effect = createMockEffect(7, ["position", "normal"]);
+            const sharedBuffer = {};
+            const textures = ["rgba8unorm", "rgba16float", "r32float", "rg16float", "bgra8unorm", "rgba8unorm-srgb", "r16float", "rg8unorm"].map(
+                (textureFormat) => ({ _hardwareTexture: { format: textureFormat } }) as unknown as InternalTexture
+            );
+
+            cache.setMRT(textures);
+            cache.setStencilState(
+                true,
+                Constants.LEQUAL,
+                Constants.INCR,
+                Constants.REPLACE,
+                Constants.KEEP,
+                0xaa,
+                0x55,
+                Constants.GEQUAL,
+                Constants.DECR,
+                Constants.INVERT,
+                Constants.ZERO
+            );
+            cache.setDepthCullingState(true, 1, 2, -1.25, -1000, true, true, Constants.LESS);
+            cache.setAlphaBlendEnabled([true, true], 2);
+            cache.setAlphaBlendFactors(
+                [Constants.GL_ALPHA_FUNCTION_SRC_ALPHA, Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA, 1, Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA, 1, 1, 1, 1],
+                [Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD]
+            );
+            cache.setBuffers(
+                {
+                    position: createMockVertexBuffer(sharedBuffer, 0, 32),
+                    normal: createMockVertexBuffer(sharedBuffer, 12, 32),
+                },
+                null,
+                null
+            );
+
+            cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 4, 0xffffffff >>> 0);
+
+            const paths = WebGPUCacheRenderPipelineTree.GetPipelines();
+            expect(paths).toHaveLength(1);
+            for (const word of paths[0]) {
+                expect(Number.isInteger(word)).toBe(true);
+                expect(word).toBeGreaterThanOrEqual(-0x40000000);
+                expect(word).toBeLessThanOrEqual(0x3fffffff);
+            }
+        });
+
+        it("distinguishes MRT target-0 blend inheritance from an explicitly disabled secondary target blend", () => {
+            const textures = ["rgba8unorm", "rgba8unorm"].map((textureFormat) => ({ _hardwareTexture: { format: textureFormat } }) as unknown as InternalTexture);
+            cache.setMRT(textures);
+            cache.setAlphaBlendFactors(
+                [1, 1, 1, 1, 1, 1, 1, 1],
+                [Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD]
+            );
+
+            // Target 1 inherits target 0's blend when numTargetEnabled === 1.
+            cache.setAlphaBlendEnabled([true], 1);
+            const inheritedPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            // Target 1 explicitly disables blending when numTargetEnabled === 2.
+            cache.setAlphaBlendEnabled([true, false], 2);
+            const disabledSecondaryPipeline = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            expect(disabledSecondaryPipeline).not.toBe(inheritedPipeline);
+            expect(device.createRenderPipeline).toHaveBeenCalledTimes(2);
+            expect(vi.mocked(device.createRenderPipeline).mock.calls[0][0].fragment?.targets).toEqual([
+                expect.objectContaining({ blend: expect.any(Object) }),
+                expect.objectContaining({ blend: expect.any(Object) }),
+            ]);
+            expect(vi.mocked(device.createRenderPipeline).mock.calls[1][0].fragment?.targets).toEqual([
+                expect.objectContaining({ blend: expect.any(Object) }),
+                expect.not.objectContaining({ blend: expect.any(Object) }),
+            ]);
+        });
+
+        it("distinguishes swapped MRT target blend modes, disabled target 0 with blended target 1, and fractional zOffset slope scales", () => {
+            const textures = ["rgba8unorm", "rgba8unorm"].map((textureFormat) => ({ _hardwareTexture: { format: textureFormat } }) as unknown as InternalTexture);
+            cache.setMRT(textures);
+
+            const premul = [1, Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA, 1, Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA];
+            const additive = [1, 1, 1, 1];
+            const addEq = [Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD];
+
+            cache.setAlphaBlendEnabled([true, true], 2);
+            cache.setAlphaBlendFactors([...premul, ...additive], addEq);
+            const p1 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            cache.setAlphaBlendFactors([...additive, ...premul], addEq);
+            const p2 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            cache.setAlphaBlendEnabled([false, true], 1);
+            cache.setAlphaBlendFactors([1, 0, 1, 0, ...additive], addEq);
+            const p3 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            cache.setDepthBiasSlopeScale(-1.25);
+            const p4 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            cache.setDepthBiasSlopeScale(-1.75);
+            const p5 = cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            expect(new Set([p1, p2, p3, p4, p5]).size).toBe(5);
+            expect(device.createRenderPipeline).toHaveBeenCalledTimes(5);
+        });
     });
 
     describe("ReleaseEffect", () => {
