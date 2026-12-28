@@ -1666,6 +1666,10 @@ export class GeometryBufferRenderer {
 
             effectiveMesh._internalAbstractMeshDataInfo._isActiveIntermediate = false;
 
+            if (material._alphaTestDiscardsMesh(effectiveMesh)) {
+                return;
+            }
+
             // Velocity: the history of the eye being rendered (see _getVelocityHistory)
             const velocity = this._enableVelocity || this._enableVelocityLinear;
             const history = velocity ? this._getVelocityHistory(effectiveMesh, renderingMesh) : null;

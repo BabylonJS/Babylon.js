@@ -137,7 +137,7 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
             // The same holds when an already rendered material changes its transparency mode.
             expectAlpha(alphas.vertexAlphaAfterOpaque, 128);
             expectAlpha(alphas.opaqueVertexAlphaAfterBlending, 255);
-            // A geometry opacity texture makes an opaque material blend, but its vertex alpha still doesn't apply.
+            // Nor with a geometry opacity texture, which does not make an opaque material blend.
             expectAlpha(alphas.opaqueVertexAlphaWithOpacityTexture, 255);
             // Vertex alpha doesn't change alpha-tested coverage: the plane is drawn, and opaque.
             expectAlpha(alphas.alphaTestedVertexAlpha, 255);
