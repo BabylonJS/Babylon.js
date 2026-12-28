@@ -815,6 +815,34 @@ export class InstancedMesh extends AbstractMesh {
 }
 
 let _Registered = false;
+const _UploadedCustomInstancedBufferState = /*#__PURE__*/ new WeakMap<VertexBuffer, { version: number; count: number }>();
+const _InstancedValueScratch = /*#__PURE__*/ new Float32Array(16);
+
+function _WriteInstancedAttributeSlot(data: Float32Array, offset: number, stride: number, value: any): boolean {
+    if (value && (value.toArray || value.copyToArray)) {
+        const scratch = stride <= _InstancedValueScratch.length ? _InstancedValueScratch : new Float32Array(stride);
+        if (value.toArray) {
+            value.toArray(scratch, 0);
+        } else {
+            value.copyToArray(scratch, 0);
+        }
+        let changed = false;
+        for (let k = 0; k < stride; k++) {
+            const v = scratch[k];
+            if (!Object.is(data[offset + k], v)) {
+                data[offset + k] = v;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+    const f = Math.fround(value);
+    if (!Object.is(data[offset], f)) {
+        data[offset] = f;
+        return true;
+    }
+    return false;
+}
 /**
  * Register side effects for instancedMesh.
  * Safe to call multiple times; only the first call has an effect.
@@ -842,6 +870,11 @@ export function RegisterInstancedMesh(): void {
     Mesh.prototype.registerInstancedBuffer = function (kind: string, stride: number): void {
         // Remove existing one (shared VBO)
         this._userInstancedBuffersStorage?.vertexBuffers[kind]?.dispose();
+        const storageWithVersions = this._userInstancedBuffersStorage as
+            (typeof this._userInstancedBuffersStorage & { _dataVersions?: { [kind: string]: number | undefined } }) | undefined;
+        if (storageWithVersions?._dataVersions) {
+            storageWithVersions._dataVersions[kind] = undefined;
+        }
 
         // Remove existing per-pass VBOs (WebGPU)
         if (this._userInstancedBuffersStorage?.renderPasses) {
@@ -893,6 +926,9 @@ export function RegisterInstancedMesh(): void {
     };
 
     Mesh.prototype._processInstancedBuffers = function (visibleInstances: Nullable<InstancedMesh[]>, renderSelf: boolean) {
+        if (!this.instancedBuffers || !this._userInstancedBuffersStorage) {
+            return;
+        }
         const instanceCount = visibleInstances ? visibleInstances.length : 0;
 
         // In WebGPU, queue.writeBuffer() writes are all applied before the command buffer executes,
@@ -911,6 +947,11 @@ export function RegisterInstancedMesh(): void {
             perPassVertexBuffers = this._userInstancedBuffersStorage.renderPasses[currentRenderPassId];
         }
 
+        const storageWithVersions = this._userInstancedBuffersStorage as typeof this._userInstancedBuffersStorage & {
+            _dataVersions?: { [kind: string]: number };
+        };
+        const dataVersions = (storageWithVersions._dataVersions ??= {});
+
         let bindingsChanged = false;
         try {
             for (const kind in this.instancedBuffers) {
@@ -924,9 +965,11 @@ export function RegisterInstancedMesh(): void {
                     size *= 2;
                 }
 
+                let dataChanged = dataVersions[kind] === undefined;
                 if (this._userInstancedBuffersStorage.data[kind].length != size) {
                     this._userInstancedBuffersStorage.data[kind] = new Float32Array(size);
                     this._userInstancedBuffersStorage.sizes[kind] = size;
+                    dataChanged = true;
                     if (!usePerPassStorage && this._userInstancedBuffersStorage.vertexBuffers[kind]) {
                         this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
                         this._userInstancedBuffersStorage.vertexBuffers[kind] = null;
@@ -940,13 +983,8 @@ export function RegisterInstancedMesh(): void {
                 let offset = 0;
                 if (renderSelf) {
                     const value = this.instancedBuffers[kind] ?? 0;
-
-                    if (value.toArray) {
-                        value.toArray(data, offset);
-                    } else if (value.copyToArray) {
-                        value.copyToArray(data, offset);
-                    } else {
-                        data[offset] = value;
+                    if (_WriteInstancedAttributeSlot(data, offset, stride, value)) {
+                        dataChanged = true;
                     }
                     if (this.isDisposed()) {
                         return;
@@ -962,13 +1000,8 @@ export function RegisterInstancedMesh(): void {
                     }
 
                     const value = instance.instancedBuffers[kind] ?? 0;
-
-                    if (value.toArray) {
-                        value.toArray(data, offset);
-                    } else if (value.copyToArray) {
-                        value.copyToArray(data, offset);
-                    } else {
-                        data[offset] = value;
+                    if (_WriteInstancedAttributeSlot(data, offset, stride, value)) {
+                        dataChanged = true;
                     }
                     if (this.isDisposed() || instance.isDisposed()) {
                         return;
@@ -977,32 +1010,50 @@ export function RegisterInstancedMesh(): void {
                     offset += stride;
                 }
 
+                const elementCount = offset / stride;
+                const kindVersion = dataChanged ? (dataVersions[kind] = (dataVersions[kind] ?? 0) + 1) : dataVersions[kind];
+
                 // Update vertex buffer (per-pass in WebGPU, shared in WebGL)
                 if (perPassVertexBuffers) {
-                    const vertexBuffer = perPassVertexBuffers[kind];
+                    let vertexBuffer = perPassVertexBuffers[kind];
                     const buffer = vertexBuffer?.getBuffer();
                     if (!vertexBuffer || !buffer || buffer.capacity < offset * Float32Array.BYTES_PER_ELEMENT) {
                         // Another pass may already have recorded a snapshot using its own buffer.
                         vertexBuffer?.dispose();
-                        perPassVertexBuffers[kind] = new VertexBuffer(this.getEngine(), data, kind, true, false, stride, true);
+                        vertexBuffer = new VertexBuffer(this.getEngine(), data, kind, true, false, stride, true);
+                        perPassVertexBuffers[kind] = vertexBuffer;
+                        _UploadedCustomInstancedBufferState.set(vertexBuffer, { version: kindVersion, count: elementCount });
                         bindingsChanged = true;
-                    } else {
-                        vertexBuffer.getWrapperBuffer().updateDirectly(data, 0, offset / stride);
+                    } else if (elementCount > 0) {
+                        const uploaded = _UploadedCustomInstancedBufferState.get(vertexBuffer);
+                        if (!uploaded || uploaded.version !== kindVersion || uploaded.count !== elementCount) {
+                            vertexBuffer.getWrapperBuffer().updateDirectly(data, 0, elementCount);
+                            if (uploaded) {
+                                uploaded.version = kindVersion;
+                                uploaded.count = elementCount;
+                            } else {
+                                _UploadedCustomInstancedBufferState.set(vertexBuffer, { version: kindVersion, count: elementCount });
+                            }
+                        }
                     }
                 } else {
-                    if (!this._userInstancedBuffersStorage.vertexBuffers[kind]) {
-                        this._userInstancedBuffersStorage.vertexBuffers[kind] = new VertexBuffer(
-                            this.getEngine(),
-                            this._userInstancedBuffersStorage.data[kind],
-                            kind,
-                            true,
-                            false,
-                            stride,
-                            true
-                        );
+                    let vertexBuffer = this._userInstancedBuffersStorage.vertexBuffers[kind];
+                    if (!vertexBuffer) {
+                        vertexBuffer = new VertexBuffer(this.getEngine(), this._userInstancedBuffersStorage.data[kind], kind, true, false, stride, true);
+                        this._userInstancedBuffersStorage.vertexBuffers[kind] = vertexBuffer;
+                        _UploadedCustomInstancedBufferState.set(vertexBuffer, { version: kindVersion, count: elementCount });
                         bindingsChanged = true;
-                    } else {
-                        this._userInstancedBuffersStorage.vertexBuffers[kind].updateDirectly(data, 0);
+                    } else if (elementCount > 0) {
+                        const uploaded = _UploadedCustomInstancedBufferState.get(vertexBuffer);
+                        if (!uploaded || uploaded.version !== kindVersion || uploaded.count !== elementCount) {
+                            vertexBuffer.getWrapperBuffer().updateDirectly(data, 0, elementCount);
+                            if (uploaded) {
+                                uploaded.version = kindVersion;
+                                uploaded.count = elementCount;
+                            } else {
+                                _UploadedCustomInstancedBufferState.set(vertexBuffer, { version: kindVersion, count: elementCount });
+                            }
+                        }
                     }
                 }
             }

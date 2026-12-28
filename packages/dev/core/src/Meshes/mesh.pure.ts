@@ -2590,6 +2590,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Fast path for unchanged frozen draws: once this batch revision and array have been validated against the GPU
         // buffer, avoid scanning instances on every submesh draw unless sort state or floating origin changed.
         if (
+            this._instanceDataStorage.isFrozen &&
             instanceStorage._packedValidatedRevision === instanceStorage._batchRevision &&
             instanceStorage._packedValidatedArray === visibleInstances &&
             instanceStorage._packedRenderSelf === renderSelf &&
@@ -2672,11 +2673,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     }
                 }
             }
-            instanceStorage._packedInFrozenMode = true;
+            if (this._instanceDataStorage.isFrozen) {
+                instanceStorage._packedInFrozenMode = true;
+            }
         }
 
-        instanceStorage._packedValidatedRevision = instanceStorage._batchRevision;
-        instanceStorage._packedValidatedArray = visibleInstances;
+        if (this._instanceDataStorage.isFrozen) {
+            instanceStorage._packedValidatedRevision = instanceStorage._batchRevision;
+            instanceStorage._packedValidatedArray = visibleInstances;
+        }
         return false;
     }
 
@@ -2722,13 +2727,14 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const needsTransparentSort = Boolean(
             visibleInstances && Mesh.INSTANCEDMESH_SORT_TRANSPARENT && this._scene.activeCamera && subMesh.getMaterial()?.needAlphaBlendingForMesh(subMesh.getRenderingMesh())
         );
+        const canReusePackedInstances =
+            !this._instanceDataStorage.manualUpdate && !this._instanceDataStorage.forceMatrixUpdates && (instanceDataStorage.isFrozen || !trackPreviousMatrices);
         const packedInputsChanged =
-            !this._instanceDataStorage.manualUpdate &&
-            instanceDataStorage.isFrozen &&
+            canReusePackedInstances &&
             !needUpdateBuffer &&
             this._havePackedInstanceInputsChanged(instanceStorage, renderSelf, visibleInstances, visibleInstanceCount, needsTransparentSort, floatingOriginOffset);
 
-        const shouldPack = !this._instanceDataStorage.manualUpdate && (!instanceDataStorage.isFrozen || needUpdateBuffer || packedInputsChanged);
+        const shouldPack = !this._instanceDataStorage.manualUpdate && (!canReusePackedInstances || needUpdateBuffer || packedInputsChanged);
         // the eye of a rig being rendered: the eyes after the first keep the previous world matrices of their own (see GetEyeIndex)
         const previousWorldEye = trackPreviousMatrices ? GetEyeIndex(this._scene.activeCamera) : 0;
         let submittedInstances = visibleInstances;
@@ -3103,7 +3109,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 this._invalidateInstanceVertexArrayObject();
                 this._invalidateVertexBufferBindings();
             } else {
-                if (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates || packedInputsChanged) {
+                if (!canReusePackedInstances || packedInputsChanged) {
                     instancesBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
                     if (trackPreviousMatrices && (!this._instanceDataStorage.manualUpdate || this._instanceDataStorage.previousManualUpdate)) {
                         instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
