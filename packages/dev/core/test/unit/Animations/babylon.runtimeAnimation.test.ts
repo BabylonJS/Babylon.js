@@ -234,6 +234,20 @@ describe("Babylon RuntimeAnimation", function () {
             expect(step()).toBeCloseTo(60);
             expect(step()).toBeCloseTo(from < to ? 61 : 59);
         });
+
+        it.each([
+            { from: -20, direction: 1 },
+            { from: 150, direction: -1 },
+        ])("starts from the new frame when the range starts out of the keys, at $from", ({ from, direction }) => {
+            const { group, step } = startAnimation(from, 80, 1, true);
+
+            group.goToFrame(60);
+
+            // animate replaces the start with the first key: the range that is played is 0 to 80, also after the loop
+            for (let i = 0; i < 70; i++) {
+                expect(step()).toBeCloseTo((140 + direction * i) % 80);
+            }
+        });
     });
 
     describe("loop mode inheritance for morph targets", () => {
