@@ -16,19 +16,18 @@ function toHalf(value: number): number {
 }
 
 /**
- * Writes a KTX2 file of an RGBA16F cube texture of size 4 with its full chain of 3 levels.
- * @param levels the color of each face of each level, first level first, with the faces in the order +X, -X, +Y, -Y, +Z, -Z
+ * Writes a KTX2 file of an RGBA16F cube texture.
+ * @param size the size of the faces of the first level
+ * @param levels the texels of each face of each level, first level first, with the faces in the order +X, -X, +Y, -Y, +Z, -Z and the
+ * texels of a face first row first
  * @returns the KTX2 file
  */
-function createCubeKtx2(levels: RGBA[][]): number[] {
-    const images = levels.map((faces, level) => {
-        const texelCount = (4 >> level) * (4 >> level);
-        return Buffer.from(Uint16Array.from(faces.flatMap((color) => Array.from({ length: texelCount }, () => color.map(toHalf)).flat())).buffer);
-    });
+function createCubeKtx2(size: number, levels: RGBA[][][]): number[] {
+    const images = levels.map((faces) => Buffer.from(Uint16Array.from(faces.flatMap((texels) => texels.flatMap((color) => color.map(toHalf)))).buffer));
     const indexEnd = 80 + levels.length * 24;
     const data = Buffer.alloc(indexEnd + images.reduce((total, image) => total + image.byteLength, 0));
     Buffer.from([0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a]).copy(data);
-    [VK_FORMAT_R16G16B16A16_SFLOAT, 2, 4, 4, 0, 0, 6, levels.length, 0].forEach((value, index) => data.writeUInt32LE(value, 12 + index * 4));
+    [VK_FORMAT_R16G16B16A16_SFLOAT, 2, size, size, 0, 0, 6, levels.length, 0].forEach((value, index) => data.writeUInt32LE(value, 12 + index * 4));
     let offset = indexEnd;
     images.forEach((image, level) => {
         data.writeUInt32LE(offset, 80 + level * 24);
@@ -38,6 +37,54 @@ function createCubeKtx2(levels: RGBA[][]): number[] {
         offset += image.byteLength;
     });
     return Array.from(data);
+}
+
+/**
+ * Writes a KTX2 file of an RGBA16F cube texture of size 4 with its full chain of 3 levels, each face of each level of one color.
+ * @param levels the color of each face of each level, first level first, with the faces in the order +X, -X, +Y, -Y, +Z, -Z
+ * @returns the KTX2 file
+ */
+function createUniformCubeKtx2(levels: RGBA[][]): number[] {
+    return createCubeKtx2(
+        4,
+        levels.map((faces, level) => faces.map((color) => Array((4 >> level) * (4 >> level)).fill(color)))
+    );
+}
+
+// The texels of each face of a 2x2 cube texture, first row first: a color of the palette for each texel, rotated by the face so that
+// no two faces have the same layout, and an alpha for each face
+const Palette: RGBA[] = [
+    [1, 0, 0, 1],
+    [0, 1, 0, 1],
+    [0, 0, 1, 1],
+    [1, 1, 0, 1],
+];
+const FaceTexels: RGBA[][] = [0, 1, 2, 3, 4, 5].map((face) =>
+    [0, 1, 2, 3].map((texel) => {
+        const [r, g, b] = Palette[(texel + face) % 4];
+        return [r, g, b, Math.pow(2, -face)] as RGBA;
+    })
+);
+
+/**
+ * The direction to the center of a texel of a face of a 2x2 cube texture, by the cube map rules WebGL and WebGPU share: the
+ * major axis selects the face, and its s and t coordinates, from -1 to 1, select the column and the row, first row first.
+ * @param face the face, in the order +X, -X, +Y, -Y, +Z, -Z
+ * @param column the column of the texel, 0 or 1
+ * @param row the row of the texel, 0 or 1
+ * @returns the direction
+ */
+function TexelDirection(face: number, column: number, row: number): number[] {
+    const s = column - 0.5;
+    const t = row - 0.5;
+    return [
+        [1, -t, -s],
+        [-1, -t, s],
+        [s, 1, t],
+        [s, -1, -t],
+        [s, -t, 1],
+        [-s, -t, -1],
+    ][face];
 }
 
 // A color of its own for each face of the first level, then one color for each smaller level
@@ -142,7 +189,7 @@ export function evaluateKtx2CubeMipsTests(engineName: "webgl2" | "webgpu") {
                     scene.dispose();
                     return pixels;
                 },
-                { file: createCubeKtx2([FaceColors, Array(6).fill(LevelColors[0]), Array(6).fill(LevelColors[1])]), directions: FaceDirections, lods: [0, 1, 2] }
+                { file: createUniformCubeKtx2([FaceColors, Array(6).fill(LevelColors[0]), Array(6).fill(LevelColors[1])]), directions: FaceDirections, lods: [0, 1, 2] }
             );
 
             for (let face = 0; face < 6; face++) {
@@ -232,7 +279,7 @@ export function evaluateKtx2CubeMipsTests(engineName: "webgl2" | "webgpu") {
                         hasPolynomial: !!environment.getInternalTexture()?._sphericalPolynomial,
                     };
                 },
-                { file: createCubeKtx2([Array(6).fill([1, 0, 0, 1]), Array(6).fill([0, 1, 0, 1]), Array(6).fill([0, 0, 1, 1])]) }
+                { file: createUniformCubeKtx2([Array(6).fill([1, 0, 0, 1]), Array(6).fill([0, 1, 0, 1]), Array(6).fill([0, 0, 1, 1])]) }
             );
 
             expect(result.prefiltered).toBe(true);
@@ -252,6 +299,119 @@ export function evaluateKtx2CubeMipsTests(engineName: "webgl2" | "webgpu") {
             expect(result.rough[0], `rough ${result.rough}`).toBeGreaterThan(100);
             expect(result.rough[1], `rough ${result.rough}`).toBeLessThan(20);
             expect(result.rough[2], `rough ${result.rough}`).toBeLessThan(20);
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
+
+    test(`KTX2 cube texture faces keep the orientation of their rows and columns (${engineName})`, async ({ page }) => {
+        await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
+        await page.waitForSelector("#babylon-canvas");
+        await page.waitForFunction(() => !!window.BABYLON?.Engine);
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        await page.evaluate(evaluateInitEngine, { engineName });
+        const directions = [0, 1, 2, 3, 4, 5].map((face) => [0, 1].flatMap((row) => [0, 1].map((column) => TexelDirection(face, column, row))));
+        try {
+            const result = await page.evaluate(
+                async ({ file, directions, faceTexels }) => {
+                    const BABYLON = window.BABYLON;
+                    const engine = window.engine!;
+                    const scene = new BABYLON.Scene(engine);
+                    // the polynomial is computed from the texels of the file
+                    const cube = await new Promise<InstanceType<typeof BABYLON.CubeTexture>>((resolve, reject) => {
+                        const loaded: InstanceType<typeof BABYLON.CubeTexture> = new BABYLON.CubeTexture("ktx2Orientation", scene, {
+                            forcedExtension: ".ktx2",
+                            buffer: new Uint8Array(file),
+                            prefiltered: true,
+                            createPolynomials: true,
+                            onLoad: () => resolve(loaded),
+                            onError: (message) => reject(new Error(`The cube texture failed to load: ${message}`)),
+                        });
+                    });
+
+                    const glsl = `varying vec2 vUV; uniform samplerCube cubeSampler; uniform vec3 direction;
+                        void main(void) { gl_FragColor = textureCubeLodEXT(cubeSampler, direction, 0.0); }`;
+                    const wgsl = `varying vUV: vec2f; var cubeSamplerSampler: sampler; var cubeSampler: texture_cube<f32>; uniform direction: vec3f;
+                        @fragment fn main(input: FragmentInputs) -> FragmentOutputs {
+                            fragmentOutputs.color = textureSampleLevel(cubeSampler, cubeSamplerSampler, uniforms.direction, 0.0);
+                        }`;
+                    const wrapper = new BABYLON.EffectWrapper({
+                        engine,
+                        name: "ktx2CubeOrientation",
+                        fragmentShader: engine.isWebGPU ? wgsl : glsl,
+                        samplerNames: ["cubeSampler"],
+                        uniformNames: ["direction"],
+                        shaderLanguage: engine.isWebGPU ? BABYLON.ShaderLanguage.WGSL : BABYLON.ShaderLanguage.GLSL,
+                    });
+                    const renderer = new BABYLON.EffectRenderer(engine);
+                    let direction = directions[0][0];
+                    wrapper.onApplyObservable.add(() => {
+                        wrapper.effect.setTexture("cubeSampler", cube);
+                        wrapper.effect.setFloat3("direction", direction[0], direction[1], direction[2]);
+                    });
+                    while (!wrapper.effect.isReady()) {
+                        await new Promise((resolve) => setTimeout(resolve, 16));
+                    }
+                    const target = engine.createRenderTargetTexture(1, {
+                        generateMipMaps: false,
+                        generateDepthBuffer: false,
+                        type: BABYLON.Constants.TEXTURETYPE_FLOAT,
+                        samplingMode: BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+                    });
+                    const texels: number[][][] = [];
+                    for (const faceDirections of directions) {
+                        const faceRead: number[][] = [];
+                        for (const texelDirection of faceDirections) {
+                            direction = texelDirection;
+                            renderer.render(wrapper, target);
+                            const read = await engine._readTexturePixels(target.texture!, 1, 1);
+                            if (!read) {
+                                throw new Error("No pixels read");
+                            }
+                            faceRead.push(Array.from(read as Float32Array).map((value) => Math.round(value * 100000) / 100000));
+                        }
+                        texels.push(faceRead);
+                    }
+                    target.dispose();
+                    wrapper.dispose();
+                    renderer.dispose();
+
+                    // the polynomial of the faces as the GPU stores them, read back as for any cube texture, and that of the faces with their rows swapped
+                    const fromFile = cube.getInternalTexture()!._sphericalPolynomial!;
+                    const fromGPU = await BABYLON.CubeMapToSphericalPolynomialTools.ConvertCubeMapTextureToSphericalPolynomial(cube)!;
+                    const faceData = (rows: (texels: number[][]) => number[][]) => faceTexels.map((face) => new Float32Array(rows(face).flat()));
+                    const swapRows = (face: number[][]) => [face[2], face[3], face[0], face[1]];
+                    const [right, left, up, down, front, back] = faceData(swapRows);
+                    const fromSwappedRows = BABYLON.CubeMapToSphericalPolynomialTools.ConvertCubeMapToSphericalPolynomial({
+                        size: 2,
+                        right,
+                        left,
+                        up,
+                        down,
+                        front,
+                        back,
+                        format: BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                        type: BABYLON.Constants.TEXTURETYPE_FLOAT,
+                        gammaSpace: false,
+                    });
+                    const coefficients = (polynomial: InstanceType<typeof BABYLON.SphericalPolynomial>) =>
+                        [polynomial.x, polynomial.y, polynomial.z, polynomial.xx, polynomial.yy, polynomial.zz, polynomial.xy, polynomial.yz, polynomial.zx].flatMap((vector) =>
+                            vector.asArray().map((value) => Math.round(value * 10000) / 10000)
+                        );
+                    cube.dispose();
+                    scene.dispose();
+                    return { texels, fromFile: coefficients(fromFile), fromGPU: coefficients(fromGPU), fromSwappedRows: coefficients(fromSwappedRows) };
+                },
+                { file: createCubeKtx2(2, [FaceTexels.map((texels) => texels)]), directions, faceTexels: FaceTexels }
+            );
+
+            // each texel is sampled in the direction the cube map rules give for its face, row and column
+            for (let face = 0; face < 6; face++) {
+                expect(result.texels[face], `face ${face}`).toEqual(FaceTexels[face]);
+            }
+            // the polynomial computed from the file has the orientation of the texture, and a polynomial with the rows swapped is different
+            expect(result.fromFile).toEqual(result.fromGPU);
+            expect(result.fromSwappedRows).not.toEqual(result.fromGPU);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
