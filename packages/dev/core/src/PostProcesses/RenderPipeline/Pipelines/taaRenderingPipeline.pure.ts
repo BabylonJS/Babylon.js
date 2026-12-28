@@ -297,7 +297,12 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
      */
     public removeCamera(camera: Camera): void {
         const index = this._camerasToBeAttached.indexOf(camera);
-        this._camerasToBeAttached.splice(index, 1);
+        if (index !== -1) {
+            this._camerasToBeAttached.splice(index, 1);
+        } else if (this._cameras.indexOf(camera) === -1) {
+            // Not attached by the pipeline manager either: the build detaches those cameras, which are only in _cameras
+            return;
+        }
         // a disabled pipeline does not rebuild before it is enabled again: the history is released now
         this._disposeUnlistedHistories();
         this._buildPipeline();
