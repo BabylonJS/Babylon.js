@@ -455,6 +455,10 @@ export class LensRenderingPipeline extends PostProcessRenderPipeline {
 
         this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
 
+        this._chromaticAberrationPostProcess?.dispose();
+        this._highlightsPostProcess?.dispose();
+        this._depthOfFieldPostProcess?.dispose();
+
         (<any>this._chromaticAberrationPostProcess) = null;
         (<any>this._highlightsPostProcess) = null;
         (<any>this._depthOfFieldPostProcess) = null;
