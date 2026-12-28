@@ -13,7 +13,16 @@ import { MorphTargetManager } from "core/Morph/morphTargetManager";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { Matrix } from "core/Maths/math.vector";
-import { CreateTestScene, CreateTriangleGltf, ExportGltfWithBinaryAsync, ReadAccessor, RoundTripGltfWithBinaryAsync, ToDataUri, type GltfJson } from "./glTFTestUtils";
+import {
+    CreateTestScene,
+    CreateTriangleGltf,
+    ExportGltfWithBinaryAsync,
+    ImportGltfAsync,
+    ReadAccessor,
+    RoundTripGltfWithBinaryAsync,
+    ToDataUri,
+    type GltfJson,
+} from "./glTFTestUtils";
 import { type IAccessor } from "babylonjs-gltf2interface";
 
 const TrianglePositions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
@@ -277,12 +286,14 @@ describe("glTF Exporter - skins and morph targets", () => {
         frames: number[];
         values: number[];
         framePerSecond?: number;
-        interpolation?: AnimationKeyInterpolation;
+        /** For all the keys, or for each of them */
+        interpolation?: AnimationKeyInterpolation | AnimationKeyInterpolation[];
     }
+    const none = AnimationKeyInterpolation.NONE;
     const step = AnimationKeyInterpolation.STEP;
 
     // The keys of each morph target, or the influence of a target that is not animated
-    it.each<{ name: string; tracks: (number | ITrack)[]; expected: { interpolation: string; input: number[]; output: number[] } }>([
+    it.each<{ name: string; tracks: (number | ITrack)[]; withoutGroup?: boolean; expected: { interpolation: string; input: number[]; output: number[] } }>([
         {
             name: "only a target that is not the first is animated",
             tracks: [0.25, { frames: [0, 30, 60], values: [0, 1, 0] }],
@@ -325,25 +336,77 @@ describe("glTF Exporter - skins and morph targets", () => {
             tracks: [0.25, { frames: [0, 60], values: [0, 1], interpolation: step }, { frames: [0, 30, 60], values: [0, 1, 0], interpolation: step }],
             expected: { interpolation: "STEP", input: [0, 1, 2], output: [0.25, 0, 0, 0.25, 0, 1, 0.25, 1, 0] },
         },
-    ])("exports the weights of every morph target at each key when $name", async ({ tracks, expected }) => {
+        {
+            name: "the values are held until a key of a target with another frame rate",
+            // Frame 31 at 100 fps is 9.3 at 30 fps, which converts back to a bit less than 31
+            tracks: [
+                { frames: [0, 31, 200], values: [0, 1, 0], framePerSecond: 100, interpolation: step },
+                { frames: [0, 60], values: [0, 1], interpolation: step },
+            ],
+            expected: { interpolation: "STEP", input: [0, 0.31, 2], output: [0, 0, 1, 0, 0, 1] },
+        },
+        {
+            name: "a held value is mixed with a linear one that has more keys",
+            tracks: [
+                { frames: [0, 60], values: [0, 1], interpolation: step },
+                { frames: [0, 30, 60], values: [0, 1, 0] },
+            ],
+            // The held value is repeated right before the last key, at the previous number that a float can hold
+            expected: { interpolation: "LINEAR", input: [0, 1, 2 - 2 ** -23, 2], output: [0, 0, 0, 1, 0, 0, 1, 0] },
+        },
+        {
+            name: "a held value is mixed with a linear one at the same frames",
+            tracks: [0.25, { frames: [0, 60], values: [0, 1] }, { frames: [0, 60], values: [0, 1], interpolation: step }],
+            expected: { interpolation: "LINEAR", input: [0, 2 - 2 ** -23, 2], output: [0.25, 0, 0, 0.25, 1, 0, 0.25, 1, 1] },
+        },
+        {
+            name: "one of the targets has both held and linear values",
+            tracks: [0.25, { frames: [0, 15, 30, 60], values: [0, 1, 0.5, 1], interpolation: [none, step, none, none] }],
+            expected: { interpolation: "LINEAR", input: [0, 0.5, 1 - 2 ** -24, 1, 2], output: [0.25, 0, 0.25, 1, 0.25, 1, 0.25, 0.5, 0.25, 1] },
+        },
+        {
+            name: "the target with held values is not in a group",
+            tracks: [0, { frames: [0, 30, 60], values: [0, 1, 0], interpolation: step }],
+            withoutGroup: true,
+            expected: { interpolation: "STEP", input: [0, 1, 2], output: [0, 0, 0, 1, 0, 0] },
+        },
+        {
+            name: "the target with both held and linear values is not in a group",
+            tracks: [{ frames: [0, 30, 60], values: [0, 1, 0], interpolation: [step, none, none] }, 0],
+            withoutGroup: true,
+            expected: { interpolation: "LINEAR", input: [0, 1 - 2 ** -24, 1, 2], output: [0, 0, 0, 0, 1, 0, 0, 0] },
+        },
+    ])("exports the weights of every morph target at each key when $name", async ({ tracks, withoutGroup, expected }) => {
         const { scene } = testScene;
         const mesh = new Mesh("morphed", scene);
         mesh.setVerticesData(VertexBuffer.PositionKind, TrianglePositions);
         mesh.setIndices([0, 1, 2]);
         const targets = new MorphTargetManager(scene);
         mesh.morphTargetManager = targets;
-        const group = new AnimationGroup("weights", scene);
+        const animations: (Animation | undefined)[] = [];
         for (const track of tracks) {
             const target = new MorphTarget("target", typeof track === "number" ? track : 0, scene);
             target.setPositions(TrianglePositions);
             targets.addTarget(target);
+            let animation: Animation | undefined;
             if (typeof track !== "number") {
                 const { frames, values, framePerSecond = 30, interpolation } = track;
-                const animation = new Animation("weight", "influence", framePerSecond, Animation.ANIMATIONTYPE_FLOAT);
-                animation.setKeys(frames.map((frame, index) => ({ frame, value: values[index], interpolation })));
-                group.addTargetedAnimation(animation, target);
+                animation = new Animation("weight", "influence", framePerSecond, Animation.ANIMATIONTYPE_FLOAT);
+                animation.setKeys(
+                    frames.map((frame, index) => ({ frame, value: values[index], interpolation: Array.isArray(interpolation) ? interpolation[index] : interpolation }))
+                );
             }
+            animations.push(animation);
         }
+        const group = withoutGroup ? null : new AnimationGroup("weights", scene);
+        animations.forEach((animation, index) => {
+            const target = targets.getTarget(index);
+            if (animation && group) {
+                group.addTargetedAnimation(animation, target);
+            } else if (animation) {
+                target.animations.push(animation);
+            }
+        });
 
         const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
 
@@ -351,9 +414,22 @@ describe("glTF Exporter - skins and morph targets", () => {
         expect(animation.channels.map((channel) => channel.target.path)).toEqual(["weights"]);
         const sampler = animation.samplers[animation.channels[0].sampler];
         expect(sampler.interpolation).toBe(expected.interpolation);
-        expectValuesClose(ReadAccessor(gltf, bin, sampler.input), expected.input);
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual(expected.input.map(Math.fround));
         expect(gltf.accessors[sampler.input]).toMatchObject({ min: [expected.input[0]], max: [expected.input[expected.input.length - 1]] });
         expectValuesClose(ReadAccessor(gltf, bin, sampler.output), expected.output);
+
+        // The loaded weights change like the original ones, between the keys too
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(scene, gltf);
+        const loadedAnimations = scene.animationGroups[scene.animationGroups.length - 1].targetedAnimations.map((targetedAnimation) => targetedAnimation.animation);
+        expect(loadedAnimations).toHaveLength(tracks.length);
+        for (const time of [0.1, 0.3, 0.4, 0.6, 0.9, 1.1, 1.4, 1.6, 1.9]) {
+            const evaluate = (evaluatedAnimation: Animation) => evaluatedAnimation.evaluate(time * evaluatedAnimation.framePerSecond) as number;
+            expectValuesClose(
+                loadedAnimations.map(evaluate),
+                tracks.map((track, index) => (typeof track === "number" ? track : evaluate(animations[index]!)))
+            );
+        }
     });
 
     // https://forum.babylonjs.com/t/gltfexporter-not-working-with-morph-targets/51337
