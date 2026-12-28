@@ -1390,14 +1390,20 @@ export class GLTFExporter {
                     const meshes = vertexBufferToMeshesMap.get(vertexBuffer)!;
                     const { byteOffset, byteStride, componentCount, type, count, normalized, totalVertices, kind } = GetVertexBufferInfo(vertexBuffer, meshes);
 
-                    if (kind === VertexBuffer.PositionKind && (type === VertexBuffer.UNSIGNED_BYTE || type === VertexBuffer.UNSIGNED_SHORT)) {
-                        // An unsigned type cannot hold the negated x, so write these positions as floats.
+                    if (kind === VertexBuffer.PositionKind && type !== VertexBuffer.FLOAT) {
+                        // An unsigned type cannot hold the negated x, and a signed one cannot hold the negated minimum.
+                        const max = normalized ? 1 : type === VertexBuffer.BYTE ? 127 : 32767;
+                        let canNegate = type === VertexBuffer.BYTE || type === VertexBuffer.SHORT;
                         const positions = new Float32Array(vertexBuffer.getFloatData(totalVertices)!);
                         for (let i = 0; i < positions.length; i += componentCount) {
                             positions[i] = -positions[i];
+                            canNegate &&= positions[i] <= max;
                         }
-                        state.setRemappedBufferView(buffer, vertexBuffer, this._bufferManager.createBufferView(positions, componentCount * Float32Array.BYTES_PER_ELEMENT));
-                        continue;
+                        if (!canNegate) {
+                            // Write these positions as floats.
+                            state.setRemappedBufferView(buffer, vertexBuffer, this._bufferManager.createBufferView(positions, componentCount * Float32Array.BYTES_PER_ELEMENT));
+                            continue;
+                        }
                     }
 
                     switch (kind) {

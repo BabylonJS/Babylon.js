@@ -193,7 +193,13 @@ describe("glTF exporter", () => {
                 { name: "UNSIGNED_SHORT normalized", componentType: 5123, normalized: true, createArray: (values: number[]) => new Uint16Array(values), one: 65535 },
                 { name: "UNSIGNED_SHORT", componentType: 5123, normalized: false, createArray: (values: number[]) => new Uint16Array(values), one: 1000 },
                 { name: "UNSIGNED_BYTE", componentType: 5121, normalized: false, createArray: (values: number[]) => new Uint8Array(values), one: 100 },
+                { name: "SHORT", componentType: 5122, normalized: false, createArray: (values: number[]) => new Int16Array(values), one: 32767 },
+                { name: "SHORT normalized with the minimum in", componentType: 5122, normalized: true, createArray: (values: number[]) => new Int16Array(values), one: -32768 },
+                { name: "SHORT with the minimum in", componentType: 5122, normalized: false, createArray: (values: number[]) => new Int16Array(values), one: -32768 },
+                { name: "BYTE with the minimum in", componentType: 5120, normalized: false, createArray: (values: number[]) => new Int8Array(values), one: -128 },
             ];
+
+            const getBounds = (one: number) => ({ min: [Math.min(0, one), Math.min(0, one), 0], max: [Math.max(0, one), Math.max(0, one), 0] });
 
             /** A triangle whose positions, scaled by the node, have the given format. */
             const createQuantizedGltf = ({ componentType, normalized, createArray, one }: (typeof formats)[number]) => {
@@ -201,9 +207,10 @@ describe("glTF exporter", () => {
                 const positions = createArray([0, 0, 0, 0, one, 0, 0, 0, 0, one, 0, 0]);
                 gltf.buffers.push({ byteLength: positions.byteLength, uri: ToDataUri(positions) });
                 gltf.bufferViews.push({ buffer: 1, byteOffset: 0, byteLength: positions.byteLength, byteStride: positions.byteLength / 3 });
-                gltf.accessors.push({ bufferView: 3, componentType, normalized, count: 3, type: "VEC3" as IAccessor["type"], min: [0, 0, 0], max: [one, one, 0] });
+                gltf.accessors.push({ bufferView: 3, componentType, normalized, count: 3, type: "VEC3" as IAccessor["type"], ...getBounds(one) });
                 gltf.meshes[0].primitives[0].attributes.POSITION = 3;
-                gltf.nodes[0].scale = normalized ? [1, 1, 1] : [1 / one, 1 / one, 1 / one];
+                const scale = normalized ? 1 : 1 / Math.abs(one);
+                gltf.nodes[0].scale = [scale, scale, scale];
                 gltf.extensionsUsed = ["KHR_mesh_quantization"];
                 gltf.extensionsRequired = ["KHR_mesh_quantization"];
                 return gltf;
@@ -214,7 +221,7 @@ describe("glTF exporter", () => {
 
                 const accessorIndex = gltf.meshes[0].primitives[0].attributes.POSITION;
                 const { componentType, normalized, one } = format;
-                expect(gltf.accessors[accessorIndex]).toMatchObject({ componentType, normalized, min: [0, 0, 0], max: [one, one, 0] });
+                expect(gltf.accessors[accessorIndex]).toMatchObject({ componentType, normalized, ...getBounds(one) });
                 expect(ReadAccessor(gltf, bin, accessorIndex)).toEqual([0, 0, 0, one, 0, 0, 0, one, 0]);
                 expect(gltf.extensionsUsed).toEqual(["KHR_mesh_quantization"]);
                 expect(gltf.extensionsRequired).toEqual(["KHR_mesh_quantization"]);
