@@ -12,6 +12,9 @@ const TargetSize = 41;
 // OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
 const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
 
+/** The engines the tests run on: WebGL1 runs in the WebGL2 project, with WebGL2 disabled. */
+export type IESEngineName = "webgl1" | "webgl2" | "webgpu";
+
 /** The materials that support IES profiles. */
 export type IESMaterialKind = "standard" | "pbr" | "openpbr" | "node";
 
@@ -71,7 +74,7 @@ interface IIESResult {
  * @param page the page to prepare
  * @param engineName the engine to create
  */
-async function preparePageAsync(page: Page, engineName: "webgl2" | "webgpu"): Promise<void> {
+async function preparePageAsync(page: Page, engineName: IESEngineName): Promise<void> {
     await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
@@ -130,7 +133,8 @@ async function renderCaseAsync(page: Page, iesCase: IIESCase): Promise<IIESResul
                     : new BABYLON.Texture(
                           "profile",
                           scene,
-                          true,
+                          // The default mipmaps of the poles profile, and none for the other, which the glTF loader uses
+                          iesCase.profile === "asymmetric",
                           undefined,
                           undefined,
                           null,
@@ -245,14 +249,16 @@ async function renderCaseAsync(page: Page, iesCase: IIESCase): Promise<IIESResul
 
 /**
  * Registers the IES profile tests.
- * @param engineName the engine to run the tests with ("webgl2" or "webgpu")
+ * @param engineName the engine to run the tests with
  */
-export function evaluateIESProfileTests(engineName: "webgl2" | "webgpu") {
+export function evaluateIESProfileTests(engineName: IESEngineName) {
     test.afterEach(async ({ page }) => {
         await page.evaluate(evaluateDisposeEngine);
     });
 
-    for (const material of ["standard", "pbr", "openpbr", "node"] as const) {
+    // OpenPBRMaterial needs WebGL2
+    const materials: IESMaterialKind[] = engineName === "webgl1" ? ["standard", "pbr", "node"] : ["standard", "pbr", "openpbr", "node"];
+    for (const material of materials) {
         test(`An IES spot light lights a wall by the horizontal angles of its profile (${material}, ${engineName})`, async ({ page }) => {
             await preparePageAsync(page, engineName);
             // The light points at the wall along +Z. Its horizontal angle 0 is along its local X axis, so the wall at x = 1 gets
@@ -292,4 +298,32 @@ export function evaluateIESProfileTests(engineName: "webgl2" | "webgpu") {
             expect(away.center / withoutProfile.center, `the vertical angle 180 reads 0.25: ${message}`).toBeCloseTo(0.25, 2);
         });
     }
+
+    test(`Two default loads of the same IES file share one texture (${engineName})`, async ({ page }) => {
+        await page.route("**/shared-profile.ies", async (route) => await route.fulfill({ contentType: "application/octet-stream", body: PolesProfile }));
+        await preparePageAsync(page, engineName);
+        const result = await page.evaluate(
+            async ({ url, readyTimeoutMs }) => {
+                const BABYLON = window.BABYLON;
+                const scene = new BABYLON.Scene(window.engine!);
+                const first = new BABYLON.Texture(url, scene);
+                const deadline = performance.now() + readyTimeoutMs;
+                while (!first.isReady()) {
+                    if (performance.now() > deadline) {
+                        throw new Error(`The profile did not load within ${readyTimeoutMs} ms`);
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 16));
+                }
+                // A second light with the same profile, created the same way once the first has loaded
+                const second = new BABYLON.Texture(url, scene);
+                const shared = { loaded: !!first.getInternalTexture(), shared: first.getInternalTexture() === second.getInternalTexture() };
+                scene.dispose();
+                return shared;
+            },
+            { url: getGlobalConfig().baseUrl + "/shared-profile.ies", readyTimeoutMs: ReadyTimeoutMs }
+        );
+
+        expect(result.loaded).toBe(true);
+        expect(result.shared, "the second load finds the first in the texture cache").toBe(true);
+    });
 }

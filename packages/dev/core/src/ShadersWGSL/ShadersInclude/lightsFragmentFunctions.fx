@@ -65,15 +65,20 @@ fn getIESAttenuation(directionToLightCenterW: vec3f, iesLightMatrix: mat4x4f, ie
 	// iesLightMatrix takes the direction from the light to the surface to the photometric frame of the light: z at the vertical
 	// angle 0 and x at the horizontal angle 0. The profile's u follows the vertical angle and its v the horizontal angle.
 	var photometricDirection: vec3f = (iesLightMatrix * vec4f(-directionToLightCenterW, 0.)).xyz;
-	var verticalAngle: f32 = acos(clamp(photometricDirection.z, -1., 1.)) / PI;
-	// atan2 is undefined along the vertical axis, where every horizontal angle gives the same direction.
+	// The first and last columns hold the poles at their centers: read between them, so that the wrap doesn't blend the poles. The
+	// last element of iesLightMatrix is the width of the profile.
+	var profileWidth: f32 = iesLightMatrix[3][3];
+	var verticalAngle: f32 = (acos(clamp(photometricDirection.z, -1., 1.)) / PI * (profileWidth - 1.) + 0.5) / profileWidth;
+	// acos of the normalized x is defined wherever the direction is off the vertical axis, where every horizontal angle gives
+	// the same direction, and the sign of y picks the half turn.
+	var horizontalLength: f32 = length(photometricDirection.xy);
 	var horizontalAngle: f32 = 0.;
-	if (dot(photometricDirection.xy, photometricDirection.xy) > 0.) {
-		horizontalAngle = fract(atan2(photometricDirection.y, photometricDirection.x) / (2. * PI));
+	if (horizontalLength > 0.) {
+		horizontalAngle = acos(clamp(photometricDirection.x / horizontalLength, -1., 1.)) / (2. * PI);
 	}
-	// The first and last columns hold the poles at their centers: read between them, so that the wrap doesn't blend the poles.
-	var profileWidth: f32 = f32(textureDimensions(iesLightTexture, 0).x);
-	verticalAngle = (verticalAngle * (profileWidth - 1.) + 0.5) / profileWidth;
+	if (photometricDirection.y < 0.) {
+		horizontalAngle = 1. - horizontalAngle;
+	}
 	return textureSampleLevel(iesLightTexture, iesLightTextureSampler, vec2f(verticalAngle, horizontalAngle), 0.).r;
 }
 

@@ -6,6 +6,9 @@ const VerticalResolution = 181;
 /** The number of rows of the profile texture when the profile changes with the horizontal angle: one for each degree. */
 const HorizontalResolution = 360;
 
+/** A decimal number, with an optional sign, fraction and exponent. */
+const NumberSyntax = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
 interface IIESData {
     verticalAngles: number[];
     horizontalAngles: number[];
@@ -28,23 +31,24 @@ function ParseIESData(source: string): IIESData {
     }
 
     // The rest of the file is a list of numbers, which the format lets break across lines anywhere.
-    const values = lines
+    const tokens = lines
         .slice(tiltLineIndex + 1)
         .join(" ")
         .split(/\s+/)
-        .filter((token) => token !== "")
-        .map((token) => parseFloat(token));
+        .filter((token) => token !== "");
     let index = 0;
-    // Reads the next count numbers, which must be there.
+    // Reads the next count numbers, which must be there, each a whole decimal number such as 10, -2.5, .5 or 1.2E+03.
     const read = (count: number, what: string): number[] => {
-        if (!Number.isSafeInteger(count) || count < 0 || index + count > values.length) {
+        if (!Number.isSafeInteger(count) || count < 0 || index + count > tokens.length) {
             throw new Error(`Invalid IES data: the file ends before its ${what}`);
         }
-        const numbers = values.slice(index, index + count);
+        const numbers = tokens.slice(index, index + count).map((token) => {
+            if (!NumberSyntax.test(token)) {
+                throw new Error(`Invalid IES data: "${token}" in its ${what} is not a number`);
+            }
+            return Number(token);
+        });
         index += count;
-        if (numbers.some((value) => !isFinite(value))) {
-            throw new Error(`Invalid IES data: its ${what} are not all numbers`);
-        }
         return numbers;
     };
 

@@ -5,7 +5,7 @@ import { Matrix, TmpVectors, Vector3 } from "../Maths/math.vector.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { Light } from "./light";
 import { Axis } from "../Maths/math.axis";
-import { type Nullable } from "core/types";
+import { type DeepImmutable, type Nullable } from "core/types";
 import { Constants } from "core/Engines/constants";
 /**
  * Interface describing all the common properties and methods a shadow light needs to implement.
@@ -215,6 +215,14 @@ export abstract class ShadowLight extends Light implements IShadowLight {
 
     private _needProjectionMatrixCompute: boolean = true;
 
+    // The photometric frame of the light's IES profile, and what it was computed from
+    private _iesProfileMatrix: Nullable<Matrix> = null;
+    private _iesProfileMatrixParentWorld: Nullable<Matrix> = null;
+    private _iesProfileMatrixParentWorldFlag = -1;
+    private _iesProfileMatrixRightHanded = false;
+    private readonly _iesProfileMatrixNadir = new Vector3(NaN, NaN, NaN);
+    private _iesProfileMatrixWidth = -1;
+
     /**
      * Computes the transformed information (transformedPosition and transformedDirection in World space) of the current light
      * @returns true if the information has been computed, false if it does not need to (no parenting)
@@ -258,6 +266,40 @@ export abstract class ShadowLight extends Light implements IShadowLight {
 
     /**
      * @internal
+     * Gets the matrix that takes a world space direction to the photometric frame of the light's IES profile (see
+     * _computeIESProfileMatrixToRef), with the width of the profile texture as its last element. It is computed again only
+     * when the parent's world matrix, the handedness of the scene, the vertical axis or the width changes.
+     * @param localNadir the vertical angle 0, in the space of the light
+     * @param profileWidth the width of the profile texture
+     * @returns the matrix
+     */
+    public _getIESProfileMatrix(localNadir: DeepImmutable<Vector3>, profileWidth: number): Matrix {
+        const parentWorld = this.parent && this.parent.getWorldMatrix ? this.parent.getWorldMatrix() : null;
+        const rightHanded = this.getScene().useRightHandedSystem;
+        if (!this._iesProfileMatrix) {
+            this._iesProfileMatrix = Matrix.Identity();
+        } else if (
+            parentWorld === this._iesProfileMatrixParentWorld &&
+            (!parentWorld || parentWorld.updateFlag === this._iesProfileMatrixParentWorldFlag) &&
+            rightHanded === this._iesProfileMatrixRightHanded &&
+            this._iesProfileMatrixNadir.equals(localNadir) &&
+            profileWidth === this._iesProfileMatrixWidth
+        ) {
+            return this._iesProfileMatrix;
+        }
+
+        this._iesProfileMatrixParentWorld = parentWorld;
+        this._iesProfileMatrixParentWorldFlag = parentWorld ? parentWorld.updateFlag : -1;
+        this._iesProfileMatrixRightHanded = rightHanded;
+        this._iesProfileMatrixNadir.copyFrom(localNadir);
+        this._iesProfileMatrixWidth = profileWidth;
+        this._computeIESProfileMatrixToRef(localNadir, this._iesProfileMatrix);
+        // The shaders read the width of the profile from the element that a direction, with its w of 0, doesn't use
+        return this._iesProfileMatrix.setRowFromFloats(3, 0, 0, 0, profileWidth);
+    }
+
+    /**
+     * @internal
      * Computes the matrix that takes a world space direction to the photometric frame of the light's IES profile. Its z axis
      * is localNadir, the vertical angle 0. Its x axis, the horizontal angle 0, is the local X axis made perpendicular to z (the
      * local Z axis when z is along X), and its y axis is the horizontal angle 90, counterclockwise seen from the side opposite
@@ -266,7 +308,7 @@ export abstract class ShadowLight extends Light implements IShadowLight {
      * @param result the matrix to store the result in
      * @returns result
      */
-    public _computeIESProfileMatrixToRef(localNadir: Vector3, result: Matrix): Matrix {
+    public _computeIESProfileMatrixToRef(localNadir: DeepImmutable<Vector3>, result: Matrix): Matrix {
         const parentWorld = this.parent && this.parent.getWorldMatrix ? this.parent.getWorldMatrix() : Matrix.IdentityReadOnly;
         const nadir = TmpVectors.Vector3[0];
         const horizontal0 = TmpVectors.Vector3[1];
