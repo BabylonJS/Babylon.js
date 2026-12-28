@@ -51,8 +51,8 @@ function createUniformCubeKtx2(levels: RGBA[][]): number[] {
     );
 }
 
-// The texels of each face of a 2x2 cube texture, first row first: a color of the palette for each texel, rotated by the face so that
-// no two faces have the same layout, and an alpha for each face
+// The texels of each face of a 2x2 cube texture, first row first: a color of the palette for each texel, rotated by the face, and
+// scaled by a power of two of the face so that no two faces have the same colors, in the color channels the spherical polynomial reads
 const Palette: RGBA[] = [
     [1, 0, 0, 1],
     [0, 1, 0, 1],
@@ -61,8 +61,9 @@ const Palette: RGBA[] = [
 ];
 const FaceTexels: RGBA[][] = [0, 1, 2, 3, 4, 5].map((face) =>
     [0, 1, 2, 3].map((texel) => {
+        const scale = Math.pow(2, -face);
         const [r, g, b] = Palette[(texel + face) % 4];
-        return [r, g, b, Math.pow(2, -face)] as RGBA;
+        return [r * scale, g * scale, b * scale, 1] as RGBA;
     })
 );
 
