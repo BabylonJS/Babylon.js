@@ -419,6 +419,8 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
         let transmission_roughness_alpha: f32 = transmission_roughness * transmission_roughness;
     #endif
+    // Unlit materials skip the background refraction, the environment and the lights: they show the base color and the emission.
+    #ifndef UNLIT
     // _____________________________ Coat Darkening _______________________________
     // The coat reflects part of the light leaving the base back down into it, which darkens the base. Following the
     // OpenPBR spec (coat darkening section), the whole base is scaled by mix(1, Delta, coat_weight * coat_darkening)
@@ -481,6 +483,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         #include<openpbrDirectLightingShadow>[0..maxSimultaneousLights]
         #include<openpbrDirectLighting>[0..maxSimultaneousLights]
     #endif
+    #endif
 
     // _________________________ Emissive Lighting _______________________________
     var material_surface_emission: vec3f = uniforms.vEmissionColor;
@@ -494,6 +497,8 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         material_surface_emission *=  uniforms.vEmissionColorInfos.y;
     #endif
     material_surface_emission *= uniforms.vLightingIntensity.y;
+    // Unlit, the emission isn't seen through the coat either.
+    #ifndef UNLIT
     // OpenPBR puts emission beneath the coat. As in the reference open_pbr_surface graph, the coat tints it by
     // coat_color and passes its Fresnel transmission: lerp(1, coat_color * (1 - F_coat(NdotV)), coat_weight).
     // The reflectance has coat_weight folded into F0 and F90, so its Schlick value is coat_weight * F_coat.
@@ -528,11 +533,16 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     #endif
     let coatEmissionFresnel: f32 = fresnelSchlickGGX(min(emissionCoatNdotV, 1.0f), emissionCoatReflectance.F0, emissionCoatReflectance.F90);
     material_surface_emission *= mix(vec3f(1.0f), emission_coat_color, emission_coat_weight) - emission_coat_color * coatEmissionFresnel;
+    #endif
 
     // _____________________________ Final Color Composition ________________________
     #define CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION
 
-    var finalColor: vec4f = vec4f(material_surface_ibl + material_surface_direct + material_surface_emission, alpha);
+    #ifdef UNLIT
+        var finalColor: vec4f = vec4f(base_color + material_surface_emission, alpha);
+    #else
+        var finalColor: vec4f = vec4f(material_surface_ibl + material_surface_direct + material_surface_emission, alpha);
+    #endif
 
     #define CUSTOM_FRAGMENT_BEFORE_FOG
 
