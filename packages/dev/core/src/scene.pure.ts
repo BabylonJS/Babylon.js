@@ -7479,7 +7479,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._defaultMaterial.dispose();
         }
         this._disposeList(this.multiMaterials);
-        this._disposeList(this.materials);
+        this._disposeList(this.materials, (item) => {
+            // Disposing a material can dispose others, like the depth material it created for its shadows
+            if (this.materials.includes(item)) {
+                item.dispose();
+            }
+        });
 
         // Release meshes
         this._disposeList(this.meshes, (item) => item.dispose(true));

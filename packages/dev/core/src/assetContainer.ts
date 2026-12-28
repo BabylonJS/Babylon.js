@@ -1076,7 +1076,10 @@ export class AssetContainer extends AbstractAssetContainer {
 
         const materials = this.materials.slice(0);
         for (const material of materials) {
-            material.dispose();
+            // Disposing a material can dispose others, like the depth material it created for its shadows
+            if (this.materials.includes(material)) {
+                material.dispose();
+            }
         }
         this.materials.length = 0;
 

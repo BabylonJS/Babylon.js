@@ -1,3 +1,4 @@
+import { AssetContainer } from "core/assetContainer";
 import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
@@ -5,7 +6,9 @@ import { Vector3 } from "core/Maths/math.vector";
 import { type Effect, type IEffectCreationOptions } from "core/Materials/effect";
 import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { type Material } from "core/Materials/material";
 import { type ShaderMaterial } from "core/Materials/shaderMaterial";
+import { StandardMaterial } from "core/Materials/standardMaterial";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type Mesh } from "core/Meshes/mesh";
@@ -344,7 +347,7 @@ describe("GaussianSplattingMaterial shadow depth material", () => {
         expect(materialNames()).toEqual(["clone", "gaussianSplattingDepth", "gaussianSplattingDepth", "splats_material"]);
 
         clone.dispose();
-        mesh.dispose(false, true);
+        mesh.dispose();
         expect(materialNames()).toEqual([]);
     });
 
@@ -373,5 +376,133 @@ describe("GaussianSplattingMaterial shadow depth material", () => {
         expect(disposeWrapper).not.toHaveBeenCalled();
         expect(materialNames()).toEqual(["gaussianSplattingDepth", "other"]);
         expect(scene.materials).toContain(wrapper.baseMaterial);
+    });
+
+    it("is kept until the last material that uses its wrapper is disposed", () => {
+        // Like the materials of a loaded asset container, these are not in the materials of the scene
+        scene._executeWithBlockedEntityCollection(true, () => {
+            const material = new GaussianSplattingMaterial("material", scene);
+            const wrapper = material.shadowDepthWrapper!;
+            const depthMaterial = wrapper.baseMaterial;
+            const disposeBaseMaterial = vi.spyOn(depthMaterial, "dispose");
+            const first = new GaussianSplattingMaterial("first", scene);
+            const second = new GaussianSplattingMaterial("second", scene);
+            first.shadowDepthWrapper = wrapper;
+            second.shadowDepthWrapper = wrapper;
+            // Changes nothing
+            second.shadowDepthWrapper = wrapper;
+
+            material.dispose();
+            first.dispose();
+
+            expect(disposeBaseMaterial).not.toHaveBeenCalled();
+            // What the wrapper needs to build the depth effect, and its base material to bind the splats
+            expect(depthMaterial.onEffectCreatedObservable.hasObservers()).toBe(true);
+            expect(depthMaterial.onBindObservable.hasObservers()).toBe(true);
+
+            second.dispose();
+            expect(disposeBaseMaterial).toHaveBeenCalledTimes(1);
+        });
+    });
+
+    it("is disposed when the last material that uses its wrapper takes another one", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
+        const borrower = new GaussianSplattingMaterial("borrower", scene);
+        const ownWrapper = borrower.shadowDepthWrapper;
+        borrower.shadowDepthWrapper = material.shadowDepthWrapper;
+        material.dispose();
+        expect(scene.materials).toContain(depthMaterial);
+
+        borrower.shadowDepthWrapper = ownWrapper;
+
+        expect(scene.materials).not.toContain(depthMaterial);
+        expect(materialNames()).toEqual(["borrower", "gaussianSplattingDepth"]);
+    });
+
+    it("is released by a material that is disposed while it takes its wrapper", () => {
+        const previous = new GaussianSplattingMaterial("previous", scene);
+        const material = new GaussianSplattingMaterial("material", scene);
+        const borrower = new GaussianSplattingMaterial("borrower", scene);
+        borrower.shadowDepthWrapper = previous.shadowDepthWrapper;
+        previous.shadowDepthWrapper!.baseMaterial.onDisposeObservable.add(() => borrower.dispose());
+        previous.dispose();
+
+        borrower.shadowDepthWrapper = material.shadowDepthWrapper;
+        material.dispose();
+
+        expect(materialNames()).toEqual([]);
+    });
+
+    it("is kept while the material that created it does not use its wrapper", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const wrapper = material.shadowDepthWrapper;
+
+        material.shadowDepthWrapper = null;
+        expect(materialNames()).toEqual(["gaussianSplattingDepth", "material"]);
+
+        material.shadowDepthWrapper = wrapper;
+        material.dispose();
+        expect(materialNames()).toEqual([]);
+    });
+
+    it.each<[string, (material: Material, depthMaterial: Material) => void]>([
+        ["the material", (material) => material.dispose()],
+        ["the depth material", (_, depthMaterial) => depthMaterial.dispose()],
+    ])("is disposed once when its disposal disposes the material, starting with %s", (_, dispose) => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
+        depthMaterial.onDisposeObservable.add(() => material.dispose());
+        const removed: Material[] = [];
+        scene.onMaterialRemovedObservable.add((removedMaterial) => removed.push(removedMaterial));
+
+        dispose(material, depthMaterial);
+
+        expect(removed.filter((removedMaterial) => removedMaterial === depthMaterial)).toHaveLength(1);
+        expect(materialNames()).toEqual([]);
+    });
+
+    it("is disposed once when its removal from the scene disposes the material", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
+        const disposeBaseMaterial = vi.spyOn(depthMaterial, "dispose");
+        scene.onMaterialRemovedObservable.add((removedMaterial) => {
+            if (removedMaterial === depthMaterial) {
+                material.dispose();
+            }
+        });
+
+        material.dispose();
+
+        expect(disposeBaseMaterial).toHaveBeenCalledTimes(1);
+        expect(materialNames()).toEqual([]);
+    });
+
+    it.each<[string, () => Scene | AssetContainer]>([
+        ["scene", () => scene],
+        [
+            "asset container",
+            () => {
+                const container = new AssetContainer(scene);
+                container.moveAllFromScene();
+                return container;
+            },
+        ],
+    ])("is disposed once with its %s", (_, getOwner) => {
+        const first = new StandardMaterial("first", scene);
+        new GaussianSplattingMaterial("a", scene);
+        // The last material of the scene takes the place of the one that leaves it
+        first.dispose();
+        new GaussianSplattingMaterial("b", scene);
+        const owner = getOwner();
+        const materials = owner.materials.slice();
+        expect(materials.map((material) => material.name)).toEqual(["gaussianSplattingDepth", "a", "b", "gaussianSplattingDepth"]);
+        const removed: Material[] = [];
+        scene.onMaterialRemovedObservable.add((material) => removed.push(material));
+
+        owner.dispose();
+
+        expect(removed).toHaveLength(4);
+        expect(new Set(removed)).toEqual(new Set(materials));
     });
 });

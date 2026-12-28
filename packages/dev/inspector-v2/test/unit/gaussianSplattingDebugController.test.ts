@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
+import { type Material } from "core/Materials/material";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { Mesh } from "core/Meshes/mesh";
 import { Plane } from "core/Maths/math.plane";
@@ -161,6 +162,8 @@ describe("Inspector Gaussian splat debug ownership", () => {
         const renderObserverCount = scene.onBeforeRenderObservable.observers.length;
         const sceneObserverCount = scene.onDisposeObservable.observers.length;
         const meshObserverCount = mesh.onDisposeObservable.observers.length;
+        const removed: Material[] = [];
+        scene.onMaterialRemovedObservable.add((material) => removed.push(material));
         for (let i = 0; i < 3; i++) {
             controller.setMode(mesh, i % 2 ? "overdraw" : "size");
             const temporary = mesh.material as GaussianSplattingMaterial;
@@ -169,7 +172,10 @@ describe("Inspector Gaussian splat debug ownership", () => {
             expect(temporary.reservedDataStore.hidden).toBe(true);
             expect(depth.reservedDataStore.hidden).toBe(true);
             expect(scene.materials).toContain(depth);
+            removed.length = 0;
             controller.setMode(mesh, "normal");
+            expect(removed).toHaveLength(2);
+            expect(new Set(removed)).toEqual(new Set([temporary, depth]));
             expect(scene.materials).not.toContain(temporary);
             expect(scene.materials).not.toContain(depth);
             expect(depth.onEffectCreatedObservable.observers).toHaveLength(0);
