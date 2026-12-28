@@ -707,6 +707,140 @@ describe("glTF Exporter - animations", () => {
         }
     });
 
+    it.each([
+        {
+            label: "linear, as the second key has no in-tangent",
+            keys: [
+                { frame: 0, value: 0, outTangent: 0 },
+                { frame: 30, value: 3 },
+            ],
+            interpolation: "LINEAR",
+            inputs: [0, 1],
+        },
+        {
+            label: "stepped, whatever the tangents are",
+            keys: [
+                { frame: 0, value: 1, inTangent: 0, outTangent: 0, interpolation: AnimationKeyInterpolation.STEP },
+                { frame: 30, value: 3, inTangent: 0, outTangent: 0 },
+            ],
+            interpolation: "STEP",
+            inputs: [0, 1],
+        },
+        {
+            label: "stepped, then linear",
+            keys: [
+                { frame: 0, value: 1, interpolation: AnimationKeyInterpolation.STEP },
+                { frame: 15, value: 3 },
+                { frame: 30, value: 2 },
+            ],
+            interpolation: "LINEAR",
+            inputs: [0, 0.5 - 2 ** -25, 0.5, 1],
+        },
+        {
+            label: "a spline, then linear and stepped",
+            keys: [
+                { frame: 0, value: 0, outTangent: 0.4 },
+                { frame: 15, value: 1, inTangent: -0.2 },
+                { frame: 45, value: 3, interpolation: AnimationKeyInterpolation.STEP },
+                { frame: 60, value: 2 },
+            ],
+            interpolation: "LINEAR",
+            inputs: [0, 0.125, 0.25, 0.375, 0.5, 1.5, 2 - 2 ** -23, 2],
+        },
+    ])("exports the segments of a track as they are played: $label", async ({ keys, interpolation, inputs }) => {
+        const { scene } = testScene;
+        scene.useRightHandedSystem = true;
+        const animation = new Animation("move", "position.x", 30, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys(keys);
+        new AnimationGroup("group", scene).addTargetedAnimation(animation, new TransformNode("animated", scene));
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.125 });
+
+        const sampler = gltf.animations![0].samplers[0];
+        expect(sampler.interpolation).toBe(interpolation);
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual(inputs);
+
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(scene, gltf);
+        const { animation: loaded } = scene.animationGroups[1].targetedAnimations[0];
+        // 0.125 s are 3.75 frames: the samples of the spline and points inside of the other segments
+        for (let frame = 0; frame < keys[keys.length - 1].frame; frame += 3.75) {
+            expect(loaded.evaluate((frame / 30) * loaded.framePerSecond).x, `at frame ${frame}`).toBeCloseTo(animation.evaluate(frame), 5);
+        }
+    });
+
+    it.each([
+        { label: "linear track", tangent: undefined, base: Quaternion.Identity() },
+        { label: "spline track with flat tangents", tangent: 0, base: new Quaternion(0.5, 0.5, 0.5, 0.5) },
+        { label: "spline track over a quaternion that is not normalized", tangent: 0.05, base: new Quaternion(0.6, 0, 0, 1) },
+    ])("exports one unit quaternion per key for a single component: $label", async ({ tangent, base }) => {
+        const { scene } = testScene;
+        scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", scene);
+        node.rotationQuaternion = base.clone();
+        const animation = new Animation("turn", "rotationQuaternion.x", 30, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys([
+            { frame: 0, value: -0.5, inTangent: tangent, outTangent: tangent },
+            { frame: 30, value: 1, inTangent: tangent, outTangent: tangent },
+        ]);
+        new AnimationGroup("group", scene).addTargetedAnimation(animation, node);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.1 });
+
+        const sampler = gltf.animations![0].samplers[0];
+        expect(sampler.interpolation).toBe("LINEAR");
+        expect(gltf.accessors[sampler.output].count).toBe(gltf.accessors[sampler.input].count);
+
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(scene, gltf);
+        const { animation: loaded } = scene.animationGroups[1].targetedAnimations[0];
+        for (let frame = 0; frame <= 30; frame += 3) {
+            const expected = new Quaternion(animation.evaluate(frame), base.y, base.z, base.w).normalize();
+            expect(Math.abs(Quaternion.Dot(loaded.evaluate((frame / 30) * loaded.framePerSecond), expected)), `at frame ${frame}`).toBeCloseTo(1, 6);
+        }
+    });
+
+    it.each([
+        { source: "group", interpolation: "CUBICSPLINE" },
+        { source: "group", interpolation: "STEP" },
+        { source: "target", interpolation: "CUBICSPLINE" },
+        { source: "target", interpolation: "STEP" },
+    ])("keeps the $interpolation interpolation of a morph target from the $source next to one that is not animated", async ({ source, interpolation }) => {
+        const { scene } = testScene;
+        const mesh = CreateBox("morphed", {}, scene);
+        const targets = new MorphTargetManager(scene);
+        mesh.morphTargetManager = targets;
+        for (const name of ["still", "animated"]) {
+            const target = new MorphTarget(name, 0, scene);
+            target.setPositions(mesh.getVerticesData("position")!);
+            targets.addTarget(target);
+        }
+        const animation = new Animation("weight", "influence", 30, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys(
+            interpolation === "STEP"
+                ? [
+                      { frame: 0, value: 0.25, interpolation: AnimationKeyInterpolation.STEP },
+                      { frame: 30, value: 0.5 },
+                  ]
+                : [
+                      { frame: 0, value: 0.25, outTangent: 0 },
+                      { frame: 30, value: 0.5, inTangent: 0.25 },
+                  ]
+        );
+        if (source === "group") {
+            new AnimationGroup("weights", scene).addTargetedAnimation(animation, targets.getTarget(1));
+        } else {
+            targets.getTarget(1).animations.push(animation);
+        }
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+
+        const sampler = gltf.animations![0].samplers[0];
+        expect(sampler.interpolation).toBe(interpolation);
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 1]);
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual(interpolation === "STEP" ? [0, 0.25, 0, 0.5] : [0, 0, 0, 0.25, 0, 0, 0, 7.5, 0, 0.5, 0, 0]);
+    });
+
     it("writes the spline tangents and weights of several morph targets in the glTF order", async () => {
         const { scene } = testScene;
         const mesh = CreateBox("morphed", {}, scene);
@@ -802,6 +936,22 @@ describe("glTF Exporter - animations", () => {
         for (let index = 0; index < outputs.length; index += 4) {
             expect(Math.hypot(...outputs.slice(index, index + 4))).toBeCloseTo(1);
         }
+    });
+
+    it("holds a stepped Euler rotation until the next key", async () => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("rotate", "rotation.y", 30, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys([
+            { frame: 0, value: 0, interpolation: AnimationKeyInterpolation.STEP },
+            { frame: 30, value: Math.PI },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene);
+        const sampler = gltf.animations![0].samplers[0];
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 1 - 2 ** -24, 1]);
+        expect(ReadAccessor(gltf, bin, sampler.output).slice(0, 8)).toEqual([0, 0, 0, 1, 0, 0, 0, 1]);
     });
 
     it("preserves an Euler rotation hold before the first moving segment", async () => {
