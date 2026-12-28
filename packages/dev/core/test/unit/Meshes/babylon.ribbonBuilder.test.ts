@@ -82,6 +82,15 @@ describe("Ribbon based builders", () => {
             }
         });
 
+        it.each([0, -0.5, 2])("closes the tube when the arc is changed to %d", (arc) => {
+            const options = { path: curve, radius: 0.5, tessellation: 6, updatable: true };
+            const tube = CreateTube("tube", { ...options, arc: 0.5 }, scene);
+            CreateTube("tube", { path: curve, arc, instance: tube });
+
+            const expected = CreateTube("expected", { ...options, arc: 1 }, scene);
+            expect(getMaximumDifference(tube, expected)).toBeLessThan(1e-5);
+        });
+
         it.each(sides)("gives the same extruded shape as a new one, with sideOrientation %i", (sideOrientation) => {
             const shape = [new Vector3(-1, -1, 0), new Vector3(1, -1, 0), new Vector3(0, 1, 0)];
             const options = { shape, sideOrientation, closeShape: true, closePath: true, updatable: true };
