@@ -760,6 +760,20 @@ describe("Texture serialization of how the image is loaded", () => {
         expect(loadArguments(create)).toEqual({ url: "color.bin", format: Constants.TEXTUREFORMAT_RGBA, forcedExtension: ".jpg", mimeType: undefined });
     });
 
+    it("parses a render target texture with the format of the serialized render target texture", () => {
+        const source = new RenderTargetTexture("target", 4, scene, { format: Constants.TEXTUREFORMAT_R });
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized.format).toBe(Constants.TEXTUREFORMAT_R);
+
+        const create = vi.spyOn(engine, "createRenderTargetTexture");
+        const parsed = Texture.Parse(serialized, scene, "");
+        expect(parsed).toBeInstanceOf(RenderTargetTexture);
+        // the texture it renders into has the format
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(create.mock.calls[0][1]).toMatchObject({ format: Constants.TEXTUREFORMAT_R });
+        expect(parsed!.serialize().format).toBe(Constants.TEXTUREFORMAT_R);
+    });
+
     it("does not write the RGBA format a render target texture creates its texture with", () => {
         expect(new RenderTargetTexture("target", 4, scene).serialize()).not.toHaveProperty("format");
         expect(new RenderTargetTexture("target", 4, scene, { format: Constants.TEXTUREFORMAT_RGBA }).serialize()).not.toHaveProperty("format");

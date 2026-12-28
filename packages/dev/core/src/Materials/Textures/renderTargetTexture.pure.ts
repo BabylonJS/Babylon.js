@@ -1959,9 +1959,8 @@ export function RegisterRenderTargetTexture(): void {
         this._engine.setDepthStencilTexture(this._samplers[channel], this._uniforms[channel], texture, channel);
     };
 
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    Texture._CreateRenderTargetTexture = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean, creationFlags?: number) => {
-        return new RenderTargetTexture(name, renderTargetSize, scene, generateMipMaps);
+    Texture._CreateRenderTargetTexture = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean, creationFlags?: number, format?: number) => {
+        return new RenderTargetTexture(name, renderTargetSize, scene, { generateMipMaps, format });
     };
 }
 

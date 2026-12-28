@@ -151,13 +151,21 @@ export class Texture extends BaseTexture {
     public static _CreateMirror = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean): MirrorTexture => {
         throw _WarnImport("MirrorTexture");
     };
+    /* eslint-disable @typescript-eslint/no-unused-vars */
     /**
      * @internal
      */
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    public static _CreateRenderTargetTexture = (name: string, renderTargetSize: number, scene: Scene, generateMipMaps: boolean, creationFlags?: number): RenderTargetTexture => {
+    public static _CreateRenderTargetTexture = (
+        name: string,
+        renderTargetSize: number,
+        scene: Scene,
+        generateMipMaps: boolean,
+        creationFlags?: number,
+        format?: number
+    ): RenderTargetTexture => {
         throw _WarnImport("RenderTargetTexture");
     };
+    /* eslint-enable @typescript-eslint/no-unused-vars */
 
     /**
      * @internal
@@ -1374,7 +1382,8 @@ export class Texture extends BaseTexture {
                             parsedTexture.renderTargetSize,
                             scene,
                             generateMipMaps,
-                            parsedTexture._creationFlags ?? 0
+                            parsedTexture._creationFlags ?? 0,
+                            parsedTexture.format
                         );
                         renderTargetTexture._waitingRenderList = parsedTexture.renderList;
                     }
@@ -1388,7 +1397,9 @@ export class Texture extends BaseTexture {
                         generateMipMaps,
                         parsedTexture.invertY,
                         parsedTexture.samplingMode,
-                        parsedTexture.settings || {}
+                        parsedTexture.settings || {},
+                        undefined,
+                        parsedTexture.format
                     );
                     onLoaded(texture);
                     return texture;
