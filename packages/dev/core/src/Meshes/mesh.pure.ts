@@ -2094,7 +2094,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         const totalIndices = this.getTotalIndices();
-        let subdivisionSize = (totalIndices / count) | 0;
+        let subdivisionSize = Math.max((totalIndices / count) | 0, 3); // At least one triangle
         let offset = 0;
 
         // Ensure that subdivisionSize is a multiple of 3
@@ -2108,7 +2108,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 break;
             }
 
-            SubMesh.CreateFromIndices(0, offset, offset + subdivisionSize >= totalIndices ? totalIndices - offset : subdivisionSize, this, undefined, false);
+            // The last submesh takes all the remaining indices
+            const isLast = index + 1 >= count || offset + subdivisionSize >= totalIndices;
+            SubMesh.CreateFromIndices(0, offset, isLast ? totalIndices - offset : subdivisionSize, this, undefined, false);
 
             offset += subdivisionSize;
         }
