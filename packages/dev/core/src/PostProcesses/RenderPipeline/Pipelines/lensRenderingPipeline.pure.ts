@@ -451,7 +451,7 @@ export class LensRenderingPipeline extends PostProcessRenderPipeline {
      * @param disableDepthRender If the scene's depth rendering should be disabled (default: false)
      */
     public override dispose(disableDepthRender: boolean = false): void {
-        this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._scene.cameras);
+        this._detachCameras(this._cameras.slice());
 
         this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
 

@@ -25,4 +25,25 @@ describe("LensRenderingPipeline", () => {
             engine.dispose();
         }
     });
+
+    it("detaches the lens passes even when a camera is temporarily outside the scene", () => {
+        const engine = new NullEngine();
+        try {
+            const scene = new Scene(engine);
+            const active = new FreeCamera("active", Vector3.Zero(), scene);
+            const removed = new FreeCamera("removed", Vector3.Zero(), scene);
+            const pipeline = new LensRenderingPipeline("lens", {}, scene, 1, [active, removed]);
+            scene.removeCamera(removed);
+            expect(removed._getFirstPostProcess()).not.toBeNull();
+
+            pipeline.dispose();
+            scene.addCamera(removed);
+
+            expect(removed._getFirstPostProcess()).toBeNull();
+            expect(active._getFirstPostProcess()).toBeNull();
+            expect(pipeline.cameras).toHaveLength(0);
+        } finally {
+            engine.dispose();
+        }
+    });
 });
