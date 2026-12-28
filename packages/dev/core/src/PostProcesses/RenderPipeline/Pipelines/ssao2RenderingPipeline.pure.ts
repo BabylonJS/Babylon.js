@@ -476,21 +476,19 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
      * @param disableGeometryBufferRenderer Set to true if you want to disable the Geometry Buffer renderer
      */
     public override dispose(disableGeometryBufferRenderer: boolean = false): void {
-        for (let i = 0; i < this._scene.cameras.length; i++) {
-            const camera = this._scene.cameras[i];
+        // The passes are shared. Detach all cameras, then dispose each pass once, even if none were attached.
+        const camera = this._cameras[0];
+        this._detachCameras(this._cameras.slice());
 
-            this._originalColorPostProcess.dispose(camera);
-            this._ssaoPostProcess.dispose(camera);
-            this._blurHPostProcess.dispose(camera);
-            this._blurVPostProcess.dispose(camera);
-            this._ssaoCombinePostProcess.dispose(camera);
-        }
+        this._originalColorPostProcess?.dispose(camera);
+        this._ssaoPostProcess?.dispose(camera);
+        this._blurHPostProcess?.dispose(camera);
+        this._blurVPostProcess?.dispose(camera);
+        this._ssaoCombinePostProcess?.dispose(camera);
 
         if (disableGeometryBufferRenderer && !this._forcedGeometryBuffer) {
             this._scene.disableGeometryBufferRenderer();
         }
-
-        this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._scene.cameras);
 
         this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
 
