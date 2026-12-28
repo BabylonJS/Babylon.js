@@ -7,6 +7,8 @@ import { SubMesh } from "core/Meshes/subMesh";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { VertexBuffer } from "core/Buffers/buffer";
+import { Camera } from "core/Cameras/camera";
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
@@ -308,6 +310,53 @@ describe("glTF exporter", () => {
             expect(persp.perspective.zfar).toBeCloseTo(50);
             expect(ortho.orthographic).toMatchObject({ znear: 0.5, zfar: 20 });
             expect(ortho.orthographic.xmag / ortho.orthographic.ymag).toBeCloseTo(2);
+        });
+
+        it.each([
+            { name: "a horizontal field of view", fov: 1.2, fovMode: Camera.FOVMODE_HORIZONTAL_FIXED, maxZ: 100 },
+            { name: "a wide horizontal field of view", fov: 2.5, fovMode: Camera.FOVMODE_HORIZONTAL_FIXED, maxZ: 100 },
+            { name: "a vertical field of view and no far plane", fov: 0.8, fovMode: Camera.FOVMODE_VERTICAL_FIXED, maxZ: 0 },
+        ])("keeps the projection of a camera with $name", async ({ fov, fovMode, maxZ }) => {
+            const { scene } = testScene;
+            const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+            camera.fov = fov;
+            camera.fovMode = fovMode;
+            camera.maxZ = maxZ;
+
+            const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+
+            expect("zfar" in gltf.cameras![0].perspective!).toBe(maxZ !== 0);
+            const imported = CreateTestScene();
+            try {
+                gltf.buffers = [{ byteLength: bin.byteLength, uri: ToDataUri(new Uint8Array(bin)) }];
+                await ImportGltfAsync(imported.scene, gltf);
+                const projection = imported.scene.cameras[0].getProjectionMatrix().asArray();
+                camera
+                    .getProjectionMatrix()
+                    .asArray()
+                    .forEach((value, index) => expect(projection[index]).toBeCloseTo(value, 5));
+            } finally {
+                imported.dispose();
+            }
+        });
+
+        it.each([
+            { left: 0, right: 10, bottom: 0, top: 4, xmag: 5, ymag: 2 },
+            { left: -10, right: 0, bottom: -4, top: 0, xmag: 5, ymag: 2 },
+            // Bounds that are not set are the ones of the 512x256 canvas.
+            { left: null, right: null, bottom: null, top: null, xmag: 256, ymag: 128 },
+            { left: null, right: 100, bottom: -64, top: null, xmag: 178, ymag: 96 },
+        ])("exports the size of an orthographic camera from $left to $right and from $bottom to $top", async ({ left, right, bottom, top, xmag, ymag }) => {
+            const camera = new FreeCamera("camera", Vector3.Zero(), testScene.scene);
+            camera.mode = Camera.ORTHOGRAPHIC_CAMERA;
+            camera.orthoLeft = left;
+            camera.orthoRight = right;
+            camera.orthoBottom = bottom;
+            camera.orthoTop = top;
+
+            const gltf = await ExportGltfAsync(testScene.scene);
+
+            expect(gltf.cameras![0].orthographic).toMatchObject({ xmag, ymag });
         });
     });
 
