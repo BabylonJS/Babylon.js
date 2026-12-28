@@ -236,6 +236,34 @@ describe("Babylon RuntimeAnimation", function () {
         });
 
         it.each([
+            { from: 50, to: 90, speedRatio: 1, frame: 20, expected: [70, 71] },
+            { from: 50, to: 90, speedRatio: 1, frame: 95, expected: [65, 66] },
+            { from: 50, to: 90, speedRatio: -1, frame: 20, expected: [70, 69] },
+            { from: 90, to: 50, speedRatio: 1, frame: 20, expected: [70, 69] },
+            { from: 90, to: 50, speedRatio: 2, frame: 95, expected: [75, 73] },
+        ])(
+            "plays $frame frames from the start when the frame is out of the range and set before the first step, range $from to $to at speed $speedRatio",
+            ({ from, to, speedRatio, frame, expected }) => {
+                const { group, step } = startAnimation(from, to, speedRatio, true);
+
+                group.goToFrame(frame);
+
+                expect(step()).toBeCloseTo(expected[0]);
+                expect(step()).toBeCloseTo(expected[1]);
+            }
+        );
+
+        it("measures every jump made before the first step from the start of the range", () => {
+            const { group, step } = startAnimation(50, 90, 1, true);
+
+            group.goToFrame(20);
+            group.goToFrame(70);
+
+            expect(step()).toBeCloseTo(70);
+            expect(step()).toBeCloseTo(71);
+        });
+
+        it.each([
             { from: -20, direction: 1 },
             { from: 150, direction: -1 },
         ])("starts from the new frame when the range starts out of the keys, at $from", ({ from, direction }) => {

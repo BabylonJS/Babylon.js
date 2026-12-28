@@ -631,10 +631,22 @@ export class RuntimeAnimation {
 
     /**
      * @internal
-     * Gets the frame the animation starts from: the start of the requested range, or the first key if it is out of the keys (see animate).
+     * Gets the number of frames between the start of the range and the frame to jump to, for an animation that has not been animated yet.
+     * A frame out of the range has no position in it. It is the number of frames to play from the start, in the direction of the animation.
      */
-    public _getStartFrame(from: number): number {
-        return from < this._minFrame || from > this._maxFrame ? this._minFrame : from;
+    public _getJumpFromStart(frame: number, from: number, to: number, speedRatio: number): number {
+        // Same limits as in animate
+        if (from < this._minFrame || from > this._maxFrame) {
+            from = this._minFrame;
+        }
+        if (to < this._minFrame || to > this._maxFrame) {
+            to = this._maxFrame;
+        }
+
+        if (frame < Math.min(from, to) || frame > Math.max(from, to)) {
+            return speedRatio < 0 ? -frame : frame;
+        }
+        return frame - from;
     }
 
     /**
