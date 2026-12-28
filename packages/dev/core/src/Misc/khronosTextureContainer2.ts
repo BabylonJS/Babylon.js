@@ -276,16 +276,27 @@ const RawFormats: { [vkFormat: number]: IKTX2RawFormat } = {
 
 // A BC1 block whose first color is not greater than its second has three colors, and its texels of index 3 are black: opaque in
 // the BC1 RGB formats, transparent in BC1 RGBA, the only BC1 format of WebGPU. Index 3 is the only index with both bits set.
-const HasTransparentBC1Texels = (image: ArrayBufferView): boolean => {
+// Only the texels within the level count: the blocks of a level smaller than 4x4, or at its right or bottom edge, are padded.
+const HasTransparentBC1Texels = (image: ArrayBufferView, width: number, height: number): boolean => {
     const view = new DataView(image.buffer, image.byteOffset, image.byteLength);
-    for (let block = 0; block < image.byteLength; block += 8) {
-        const indices = view.getUint32(block + 4, true);
-        if (view.getUint16(block, true) <= view.getUint16(block + 2, true) && (indices & (indices >>> 1) & 0x55555555) !== 0) {
+    const blocksPerRow = Math.ceil(width / 4);
+    for (let block = 0; block * 8 < image.byteLength; block++) {
+        const texelsPerRow = Math.min(4, width - (block % blocksPerRow) * 4);
+        const rows = Math.min(4, height - Math.floor(block / blocksPerRow) * 4);
+        // the low bit of the 2-bit index of each texel within the level, row by row
+        let texels = 0;
+        for (let row = 0; row < rows; row++) {
+            texels |= (0x55 >> (8 - 2 * texelsPerRow)) << (8 * row);
+        }
+        const indices = view.getUint32(block * 8 + 4, true);
+        if (view.getUint16(block * 8, true) <= view.getUint16(block * 8 + 2, true) && (indices & (indices >>> 1) & texels) !== 0) {
             return true;
         }
     }
     return false;
 };
+
+const IsPowerOfTwo = (value: number) => (value & (value - 1)) === 0;
 
 // WebGL uploads the texels of a float format from an array of its own type: Uint16Array for half floats, Float32Array for floats
 const ToTypedView = (image: Uint8Array, format: IKTX2RawFormat): ArrayBufferView => {
@@ -687,7 +698,8 @@ export class KhronosTextureContainer2 {
         const depth = view.getUint32(28, true);
         const layerCount = view.getUint32(32, true);
         const fileFaceCount = view.getUint32(36, true);
-        if (width === 0 || height === 0 || depth !== 0 || layerCount > 1 || fileFaceCount !== faceCount) {
+        // a layer count of 1 is an array texture of one layer
+        if (width === 0 || height === 0 || depth !== 0 || layerCount !== 0 || fileFaceCount !== faceCount) {
             throw new Error(
                 `KTX2 container - expected a ${faceCount === 6 ? "cube" : "2D"} texture, not ${width}x${height}x${depth} with ${layerCount} layers and ${fileFaceCount} faces.`
             );
@@ -704,17 +716,31 @@ export class KhronosTextureContainer2 {
             throw new Error(`KTX2 container - the size of a block compressed texture must be a multiple of 4, not ${width}x${height}.`);
         }
 
-        // a texture with mipmaps has storage for the full chain: missing levels would be undefined
         const levelCount = Math.max(1, view.getUint32(40, true));
         const fullChainLevelCount = Math.floor(Math.log2(Math.max(width, height))) + 1;
-        if (levelCount !== 1 && levelCount !== fullChainLevelCount) {
-            throw new Error(`KTX2 container - a ${width}x${height} texture needs 1 level or ${fullChainLevelCount} levels, not ${levelCount}.`);
+        if (levelCount > fullChainLevelCount) {
+            throw new Error(`KTX2 container - a ${width}x${height} texture has at most ${fullChainLevelCount} levels, not ${levelCount}.`);
         }
-        if (data.byteLength < headerByteLength + levelCount * 24) {
+        // a texture with mipmaps has storage for the full chain: missing levels would be undefined. Without mipmaps, only the first level is used
+        if (texture.generateMipMaps && levelCount !== 1 && levelCount !== fullChainLevelCount) {
+            throw new Error(
+                `KTX2 container - a ${width}x${height} texture with mipmaps needs 1 level or ${fullChainLevelCount} levels, not ${levelCount}. Load it without mipmaps to use its first level.`
+            );
+        }
+        const indexByteLength = headerByteLength + levelCount * 24;
+        if (data.byteLength < indexByteLength) {
             throw new Error(`KTX2 container - the file is too short (${data.byteLength} bytes) for the index of ${levelCount} levels.`);
         }
 
         const readUint64 = (byteOffset: number) => view.getUint32(byteOffset, true) + view.getUint32(byteOffset + 4, true) * 0x100000000;
+        // the byte ranges a level can't overlap: the header and the level index, the data format descriptor, the key/value data, the
+        // supercompression global data, then each level read before it
+        const ranges = [
+            [0, indexByteLength],
+            [view.getUint32(48, true), view.getUint32(48, true) + view.getUint32(52, true)],
+            [view.getUint32(56, true), view.getUint32(56, true) + view.getUint32(60, true)],
+            [readUint64(64), readUint64(64) + readUint64(72)],
+        ];
         const levels: ArrayBufferView[][] = [];
         for (let level = 0; level < levelCount; level++) {
             const levelWidth = Math.max(1, width >> level);
@@ -727,6 +753,13 @@ export class KhronosTextureContainer2 {
                     `KTX2 container - level ${level} has ${levelByteLength} bytes at offset ${levelByteOffset} of a ${data.byteLength} bytes file, and needs ${imageByteLength * faceCount} bytes.`
                 );
             }
+            const levelByteEnd = levelByteOffset + levelByteLength;
+            if (ranges.some(([start, end]) => levelByteOffset < end && start < levelByteEnd)) {
+                throw new Error(
+                    `KTX2 container - level ${level}, at bytes ${levelByteOffset} to ${levelByteEnd}, overlaps the header, the level index, the other data of the file or another level.`
+                );
+            }
+            ranges.push([levelByteOffset, levelByteEnd]);
             const images: ArrayBufferView[] = [];
             for (let face = 0; face < faceCount; face++) {
                 images.push(ToTypedView(new Uint8Array(data.buffer, data.byteOffset + levelByteOffset + face * imageByteLength, imageByteLength), format));
@@ -739,7 +772,16 @@ export class KhronosTextureContainer2 {
             levels.length = 1;
         }
 
-        if (engine.isWebGPU && format.format === Constants.TEXTUREFORMAT_COMPRESSED_RGB_S3TC_DXT1 && levels.some((images) => images.some(HasTransparentBC1Texels))) {
+        // WebGL 1 samples a texture with mipmaps only if its size is a power of two
+        if (levels.length > 1 && !engine.isWebGPU && engine.version < 2 && !(IsPowerOfTwo(width) && IsPowerOfTwo(height))) {
+            throw new Error(`KTX2 container - WebGL 1 can't sample the mipmaps of a ${width}x${height} texture, whose size is not a power of two. Load it without mipmaps.`);
+        }
+
+        if (
+            engine.isWebGPU &&
+            format.format === Constants.TEXTUREFORMAT_COMPRESSED_RGB_S3TC_DXT1 &&
+            levels.some((images, level) => images.some((image) => HasTransparentBC1Texels(image, Math.max(1, width >> level), Math.max(1, height >> level))))
+        ) {
             throw new Error(`KTX2 container - vkFormat ${vkFormat} has opaque black texels that WebGPU would draw transparent. Store the texture as BC1 RGBA instead.`);
         }
 
