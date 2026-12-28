@@ -20,17 +20,32 @@ type FarPlaneResults = {
     directionalShadowedDepth: number;
     spotShadowedDepth: number;
     gpuErrors: string[];
+    /** Whether the engine rendered with a reverse depth buffer. */
+    reverseDepth: boolean;
 };
 
 /**
  * Render a box over a white floor with each shadow filter, with shadow maps whose far plane lies above the floor, and read
  * the floor's brightness in the box's shadow and beside it. A directional light fits its shadow depth range to the
  * casters (autoCalcShadowZBounds), so the floor around a box standing on it lies past the far plane; a spot light's
- * shadowMaxZ ends above the floor.
+ * shadowMaxZ ends above the floor. Runs once with the default depth buffer and once with a reverse depth buffer, which the
+ * shadow functions handle separately.
  * @param engineName "webgl2" or "webgpu"
  */
 export function testShadowFilterFarPlane(engineName: "webgl2" | "webgpu"): void {
-    test("PCF and PCSS shadow receivers past the shadow map's far plane on " + engineName, async ({ page }) => {
+    for (const reverseDepth of [false, true]) {
+        testDepthMode(engineName, reverseDepth);
+    }
+}
+
+/**
+ * Register the far-plane test for one engine and depth-buffer mode.
+ * @param engineName "webgl2" or "webgpu"
+ * @param reverseDepth whether to render with a reverse depth buffer
+ */
+function testDepthMode(engineName: "webgl2" | "webgpu", reverseDepth: boolean): void {
+    const title = "PCF and PCSS shadow receivers past the shadow map's far plane on " + engineName + (reverseDepth ? " with a reverse depth buffer" : "");
+    test(title, async ({ page }) => {
         await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
         await page.waitForSelector("#babylon-canvas");
         await page.waitForFunction(() => !!window.BABYLON?.Engine);
@@ -39,9 +54,11 @@ export function testShadowFilterFarPlane(engineName: "webgl2" | "webgpu"): void 
 
         let results: FarPlaneResults;
         try {
-            results = await page.evaluate(async () => {
+            results = await page.evaluate(async (reverseDepth) => {
                 const B = window.BABYLON;
                 const engine = window.engine!;
+                // Set before any light or shadow generator exists: lights build their shadow projections from it.
+                engine.useReverseDepthBuffer = reverseDepth;
                 const gpuErrors: string[] = [];
                 const device = (engine as unknown as { _device?: GPUDevice })._device;
                 device?.addEventListener("uncapturederror", (event) => gpuErrors.push((event as GPUUncapturedErrorEvent).error.message));
@@ -115,10 +132,12 @@ export function testShadowFilterFarPlane(engineName: "webgl2" | "webgpu"): void 
                     // A small light keeps the penumbra off the point beside the shadow.
                     ["PCSS", (generator) => ((generator.useContactHardeningShadow = true), (generator.contactHardeningLightSizeUVRatio = 0.02))],
                 ];
-                // The depth of a world point in the generator's shadow map, mapped to 0 at the near plane and 1 at the far plane.
+                // The depth of a world point in the generator's shadow map, mapped to 0 at the near plane and 1 at the far plane
+                // in either depth-buffer mode (a reverse depth buffer maps the near plane to 1 and the far plane to 0).
                 const shadowMapDepth = (generator: Generator, point: Vector3) => {
                     const clip = B.Vector3.TransformCoordinates(point, generator.getTransformMatrix());
-                    return engine.isNDCHalfZRange ? clip.z : clip.z * 0.5 + 0.5;
+                    const depth = engine.isNDCHalfZRange ? clip.z : clip.z * 0.5 + 0.5;
+                    return reverseDepth ? 1 - depth : depth;
                 };
 
                 // A light from -x and above, at 45 degrees. The unit box stands on the floor at the origin, so its shadow
@@ -173,18 +192,20 @@ export function testShadowFilterFarPlane(engineName: "webgl2" | "webgpu"): void 
                 const directional = await renderFiltersAsync(createDirectional, [directionalShadowed, directionalBeside]);
                 const spot = await renderFiltersAsync(createSpot, [spotShadowed, spotBeside]);
                 return {
+                    reverseDepth: engine.useReverseDepthBuffer,
                     directional: directional.samples,
                     spot: spot.samples,
                     directionalShadowedDepth: directional.shadowedDepth,
                     spotShadowedDepth: spot.shadowedDepth,
                     gpuErrors,
                 };
-            });
+            }, reverseDepth);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
 
         expect(results.gpuErrors).toEqual([]);
+        expect(results.reverseDepth).toBe(reverseDepth);
         // The shadowed floor point lies past the far plane of both shadow maps, the case under test.
         expect(results.directionalShadowedDepth).toBeGreaterThan(1.05);
         expect(results.spotShadowedDepth).toBeGreaterThan(1.05);
@@ -199,7 +220,9 @@ export function testShadowFilterFarPlane(engineName: "webgl2" | "webgpu"): void 
             expect(filtered.length).toBe(5);
             for (const { name, shadowed, beside } of filtered) {
                 const label = `${light} ${name}`;
-                // Beside the shadow, inside the shadow map's frustum and past its far plane, the floor stays lit.
+                // Beside the shadow, inside the shadow map's frustum and past its far plane, the floor stays lit. With a reverse
+                // depth buffer the empty shadow map holds 0, so this checks that a receiver past the far plane compares as lying
+                // on it rather than behind everything.
                 expect(Math.abs(beside - unshadowed.beside), label).toBeLessThan(8);
                 // The box shadows the floor past the far plane. PCSS fades a shadow by the depth between the receiver and
                 // its blockers, a large part of the depth range here, so it is lighter than the others.
