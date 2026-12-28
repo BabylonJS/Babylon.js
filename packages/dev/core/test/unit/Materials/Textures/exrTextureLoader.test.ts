@@ -1,3 +1,4 @@
+import { inflateSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Constants } from "core/Engines/constants";
@@ -7,8 +8,17 @@ import { CompressionCodes } from "core/Materials/Textures/Loaders/EXR/exrLoader.
 import { _ExrTextureLoader, ReadExrDataAsync } from "core/Materials/Textures/Loaders/exrTextureLoader";
 import { FromHalfFloat, ToHalfFloat } from "core/Misc/halfFloat";
 import { Logger } from "core/Misc/logger";
+import { Tools } from "core/Misc/tools";
 
 const HalfPixelType = 1;
+
+// Small images written with OpenEXR. R, G and B are HALF, A and Z are FLOAT, ID is UINT.
+// R = 0.5 + x / 16, G = 0.5 + y / 16, B = 0.75, A = 0.5
+const MixedTypes = {
+    ZIP: "di8xAQIAAABjaGFubmVscwBjaGxpc3QAbgAAAEEAAgAAAAAAAAABAAAAAQAAAEIAAQAAAAAAAAABAAAAAQAAAEcAAQAAAAAAAAABAAAAAQAAAElEAAAAAAAAAAAAAQAAAAEAAABSAAEAAAAAAAAAAQAAAAEAAABaAAIAAAAAAAAAAQAAAAEAAAAAY29tcHJlc3Npb24AY29tcHJlc3Npb24AAQAAAANkYXRhV2luZG93AGJveDJpABAAAAAAAAAAAAAAAAcAAAAHAAAAZGlzcGxheVdpbmRvdwBib3gyaQAQAAAAAAAAAAAAAAAHAAAABwAAAGxpbmVPcmRlcgBsaW5lT3JkZXIAAQAAAABwaXhlbEFzcGVjdFJhdGlvAGZsb2F0AAQAAAAAAIA/c2NyZWVuV2luZG93Q2VudGVyAHYyZgAIAAAAAAAAAAAAAABzY3JlZW5XaW5kb3dXaWR0aABmbG9hdAAEAAAAAACAP3R5cGUAc3RyaW5nAA0AAABzY2FubGluZWltYWdlAJUBAAAAAAAAAAAAAGEAAAB4XmNoIBEwwIHAB4UHBhccDgRsSFhQMAGL0oaGhgYGNBoOSDQHJyDRnFH34DeHZPfsd0SB1VDldVC6xWUPCtzR0AiGrmj60CG1zamH0s2DxBwYaBok5jTCaDqbAwAfohPe",
+    PIZ: "di8xAQIAAABjaGFubmVscwBjaGxpc3QAbgAAAEEAAgAAAAAAAAABAAAAAQAAAEIAAQAAAAAAAAABAAAAAQAAAEcAAQAAAAAAAAABAAAAAQAAAElEAAAAAAAAAAAAAQAAAAEAAABSAAEAAAAAAAAAAQAAAAEAAABaAAIAAAAAAAAAAQAAAAEAAAAAY29tcHJlc3Npb24AY29tcHJlc3Npb24AAQAAAARkYXRhV2luZG93AGJveDJpABAAAAAAAAAAAAAAAAMAAAAfAAAAZGlzcGxheVdpbmRvdwBib3gyaQAQAAAAAAAAAAAAAAADAAAAHwAAAGxpbmVPcmRlcgBsaW5lT3JkZXIAAQAAAABwaXhlbEFzcGVjdFJhdGlvAGZsb2F0AAQAAAAAAIA/c2NyZWVuV2luZG93Q2VudGVyAHYyZgAIAAAAAAAAAAAAAABzY3JlZW5XaW5kb3dXaWR0aABmbG9hdAAEAAAAAACAP3R5cGUAc3RyaW5nAA0AAABzY2FubGluZWltYWdlAJUBAAAAAAAAAAAAAKsDAAAABxwIAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQABAAEAAQABAAAAAAAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABhgIAAAAAAAAAAAEAzAEAAC8FAAAAAAAABAF7FJ7FJ8J8J7FAIF9I8I/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////IcAQIgJIKPEgo8SCjxIKPEgo8SCjxIKPEgo6L//i//4v/+L//i//4v/+L//i//4e2fbAHbPtgHtn2wF2z7YD7Z9sC7YPg4OB9s+2Cds+2OCjw4KPDgo8OCjw4KPDgo8OCjw4KPBTft8Kb9vhTft8Kb9vhTft8Kb9vhTft8Kb9vy2d/+9/5bO//e/8tnf/vf+Wzv/3v/LZ3/73/ls7/97/y2d/+9/5bO//e/4=",
+    PXR24: "di8xAQIAAABjaGFubmVscwBjaGxpc3QAbgAAAEEAAgAAAAAAAAABAAAAAQAAAEIAAQAAAAAAAAABAAAAAQAAAEcAAQAAAAAAAAABAAAAAQAAAElEAAAAAAAAAAAAAQAAAAEAAABSAAEAAAAAAAAAAQAAAAEAAABaAAIAAAAAAAAAAQAAAAEAAAAAY29tcHJlc3Npb24AY29tcHJlc3Npb24AAQAAAAVkYXRhV2luZG93AGJveDJpABAAAAAAAAAAAAAAAAcAAAAHAAAAZGlzcGxheVdpbmRvdwBib3gyaQAQAAAAAAAAAAAAAAAHAAAABwAAAGxpbmVPcmRlcgBsaW5lT3JkZXIAAQAAAABwaXhlbEFzcGVjdFJhdGlvAGZsb2F0AAQAAAAAAIA/c2NyZWVuV2luZG93Q2VudGVyAHYyZgAIAAAAAAAAAAAAAABzY3JlZW5XaW5kb3dXaWR0aABmbG9hdAAEAAAAAACAP3R5cGUAc3RyaW5nAA0AAABzY2FubGluZWltYWdlAJUBAAAAAAAAAAAAAE8AAAB4XsWPsQ3AIBDEMsKNkwQkVrvRqZ7Cgg4ed36QrGvPnB/+wkmFj/+2bbuFSpKkeI47WfWNe3C6/8FJVv/WfjrJ6t/aX+Akq797fwf7NTCt",
+};
 
 /**
  * Builds an uncompressed EXR file with one row of half float pixels.
@@ -58,9 +68,29 @@ function createExr(channels: Record<string, number[]>, compression = Compression
     return new Uint8Array(bytes);
 }
 
+/**
+ * Loads a file into a texture.
+ * @param file defines the content of the file
+ * @returns the texture and the half float pixels it got
+ */
+async function loadTextureAsync(file: Uint8Array): Promise<{ texture: InternalTexture; width: number; height: number; pixels: number[] }> {
+    const engine = new NullEngine();
+    const texture = new InternalTexture(engine, InternalTextureSource.Url);
+    const upload = vi.spyOn(engine, "_uploadDataToTextureDirectly");
+
+    return await new Promise((resolve) => {
+        new _ExrTextureLoader().loadData(file, texture, (width, height, _loadMipmap, _isCompressed, done) => {
+            done();
+            resolve({ texture, width, height, pixels: Array.from(upload.mock.calls[0][1] as Uint16Array).map(FromHalfFloat) });
+            engine.dispose();
+        });
+    });
+}
+
 describe("EXR texture loader", () => {
     afterEach(() => {
         vi.restoreAllMocks();
+        vi.unstubAllGlobals();
     });
 
     it.each([
@@ -70,23 +100,30 @@ describe("EXR texture loader", () => {
         ["RGB", { B: [8, 1], G: [0.5, 2], R: [0.25, 4] }, Constants.TEXTUREFORMAT_RGBA, [0.25, 0.5, 8, 1, 4, 2, 1, 1]],
         ["RGBA", { A: [0, 0.5], B: [8, 1], G: [0.5, 2], R: [0.25, 4] }, Constants.TEXTUREFORMAT_RGBA, [0.25, 0.5, 8, 0, 4, 2, 1, 0.5]],
     ])("uploads %s files as linear data with a matching format", async (_name, channels, format, pixels) => {
-        const engine = new NullEngine();
-        const texture = new InternalTexture(engine, InternalTextureSource.Url);
-        const upload = vi.spyOn(engine, "_uploadDataToTextureDirectly");
+        const result = await loadTextureAsync(createExr(channels));
 
-        await new Promise<void>((resolve) => {
-            new _ExrTextureLoader().loadData(createExr(channels), texture, (width, height, _loadMipmap, _isCompressed, done) => {
-                expect([width, height]).toEqual([2, 1]);
-                done();
-                resolve();
-            });
-        });
+        expect([result.width, result.height]).toEqual([2, 1]);
+        expect(result.texture.format).toBe(format);
+        expect(result.texture.type).toBe(Constants.TEXTURETYPE_HALF_FLOAT);
+        expect(result.texture._gammaSpace).toBe(false);
+        expect(result.pixels).toEqual(pixels);
+    });
 
-        expect(texture.format).toBe(format);
-        expect(texture.type).toBe(Constants.TEXTURETYPE_HALF_FLOAT);
-        expect(texture._gammaSpace).toBe(false);
-        expect(Array.from(upload.mock.calls[0][1] as Uint16Array).map(FromHalfFloat)).toEqual(pixels);
-        engine.dispose();
+    it.each(Object.entries(MixedTypes))("reads channels of different types with %s compression", async (_compression, base64) => {
+        vi.spyOn(Tools, "LoadScriptAsync").mockResolvedValue();
+        vi.stubGlobal("fflate", { unzlibSync: inflateSync });
+        const file = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+
+        const { width, height, data } = await ReadExrDataAsync(file.buffer);
+
+        const expected: number[] = [];
+        for (let y = height - 1; y >= 0; y--) {
+            for (let x = 0; x < width; x++) {
+                expected.push(0.5 + x / 16, 0.5 + y / 16, 0.75, 0.5);
+            }
+        }
+        expect(Array.from(data!)).toEqual(expected);
+        expect((await loadTextureAsync(file)).pixels).toEqual(expected);
     });
 
     it("reports files it can't decode", async () => {
