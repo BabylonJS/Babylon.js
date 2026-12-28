@@ -276,20 +276,31 @@ const RawFormats: { [vkFormat: number]: IKTX2RawFormat } = {
 
 // A BC1 block whose first color is not greater than its second has three colors, and its texels of index 3 are black: opaque in
 // the BC1 RGB formats, transparent in BC1 RGBA, the only BC1 format of WebGPU. Index 3 is the only index with both bits set.
-// Only the texels within the level count: the blocks of a level smaller than 4x4, or at its right or bottom edge, are padded.
+// Only the texels within the level count: the blocks of the last column and row of a level whose size isn't a multiple of 4 are padded.
 const HasTransparentBC1Texels = (image: ArrayBufferView, width: number, height: number): boolean => {
     const view = new DataView(image.buffer, image.byteOffset, image.byteLength);
     const blocksPerRow = Math.ceil(width / 4);
+    const lastRowStart = image.byteLength / 8 - blocksPerRow;
+    // the texels within the level of the blocks of the last column and of the last row, from 1 to 4
+    const lastColumnWidth = width - (blocksPerRow - 1) * 4;
+    const lastRowHeight = height - (Math.ceil(height / 4) - 1) * 4;
     for (let block = 0; block * 8 < image.byteLength; block++) {
-        const texelsPerRow = Math.min(4, width - (block % blocksPerRow) * 4);
-        const rows = Math.min(4, height - Math.floor(block / blocksPerRow) * 4);
-        // the low bit of the 2-bit index of each texel within the level, row by row
-        let texels = 0;
-        for (let row = 0; row < rows; row++) {
-            texels |= (0x55 >> (8 - 2 * texelsPerRow)) << (8 * row);
+        if (view.getUint16(block * 8, true) > view.getUint16(block * 8 + 2, true)) {
+            continue;
         }
         const indices = view.getUint32(block * 8 + 4, true);
-        if (view.getUint16(block * 8, true) <= view.getUint16(block * 8 + 2, true) && (indices & (indices >>> 1) & texels) !== 0) {
+        let index3 = indices & (indices >>> 1) & 0x55555555;
+        if (index3 !== 0 && (lastColumnWidth < 4 || lastRowHeight < 4)) {
+            // the low bit of the index of each texel within the level, row by row
+            const columns = block % blocksPerRow === blocksPerRow - 1 ? lastColumnWidth : 4;
+            const rows = block >= lastRowStart ? lastRowHeight : 4;
+            let texels = 0;
+            for (let row = 0; row < rows; row++) {
+                texels |= (0x55 >> (8 - 2 * columns)) << (8 * row);
+            }
+            index3 &= texels;
+        }
+        if (index3 !== 0) {
             return true;
         }
     }
