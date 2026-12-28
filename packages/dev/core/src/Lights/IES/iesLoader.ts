@@ -6,8 +6,8 @@ const VerticalResolution = 181;
 /** The number of rows of the profile texture when the profile changes with the horizontal angle: one for each degree. */
 const HorizontalResolution = 360;
 
-/** A decimal number, with an optional sign, fraction and exponent. */
-const NumberSyntax = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+/** A decimal number, with an optional sign, fraction and exponent. Each digit run can match in only one way, so a long malformed token fails in linear time. */
+const NumberSyntax = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 interface IIESData {
     verticalAngles: number[];
@@ -30,11 +30,11 @@ function ParseIESData(source: string): IIESData {
         throw new Error("Invalid IES data: no TILT line");
     }
 
-    // The rest of the file is a list of numbers, which the format lets break across lines anywhere.
+    // The rest of the file is a list of numbers, separated by whitespace or commas, which the format lets break across lines anywhere.
     const tokens = lines
         .slice(tiltLineIndex + 1)
         .join(" ")
-        .split(/\s+/)
+        .split(/[\s,]+/)
         .filter((token) => token !== "");
     let index = 0;
     // Reads the next count numbers, which must be there, each a whole decimal number such as 10, -2.5, .5 or 1.2E+03.
@@ -43,10 +43,12 @@ function ParseIESData(source: string): IIESData {
             throw new Error(`Invalid IES data: the file ends before its ${what}`);
         }
         const numbers = tokens.slice(index, index + count).map((token) => {
-            if (!NumberSyntax.test(token)) {
+            const value = NumberSyntax.test(token) ? Number(token) : NaN;
+            // A number too large for a double, such as 1e309, reads as Infinity and would turn the normalized profile into NaN.
+            if (!Number.isFinite(value)) {
                 throw new Error(`Invalid IES data: "${token}" in its ${what} is not a number`);
             }
-            return Number(token);
+            return value;
         });
         index += count;
         return numbers;
