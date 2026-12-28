@@ -926,11 +926,14 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
         const index = this._camerasToBeAttached.indexOf(camera);
         if (index !== -1) {
             this._camerasToBeAttached.splice(index, 1);
-        } else if (this._cameras.indexOf(camera) === -1) {
-            // Not attached by the pipeline manager either: the build detaches those cameras, which are only in _cameras
-            return;
+            this._buildPipeline();
+        } else if (this._cameras.indexOf(camera) !== -1) {
+            // Attached by the pipeline manager only: a build would also detach the other cameras it attached
+            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, camera);
+            if (this._scene.activeCamera && this._cameras.indexOf(this._scene.activeCamera) === -1) {
+                this._scene.autoClear = true;
+            }
         }
-        this._buildPipeline();
     }
 
     /**

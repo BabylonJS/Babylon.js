@@ -674,11 +674,11 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
         const index = this._camerasToBeAttached.indexOf(camera);
         if (index !== -1) {
             this._camerasToBeAttached.splice(index, 1);
-        } else if (this._cameras.indexOf(camera) === -1) {
-            // Not attached by the pipeline manager either: the build detaches those cameras, which are only in _cameras
-            return;
+            this._buildPipeline();
+        } else if (this._cameras.indexOf(camera) !== -1) {
+            // Attached by the pipeline manager only: a build would also detach the other cameras it attached
+            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, camera);
         }
-        this._buildPipeline();
     }
 
     /**
