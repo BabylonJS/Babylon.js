@@ -348,7 +348,7 @@ export class _GLTFAnimation {
                         let exportAnimation = animation;
                         if (morphTargetManager.numTargets > 1) {
                             const combinedAnimationKeys: IAnimationKey[] = [];
-                            for (const animationKey of animation.getKeys()) {
+                            for (const animationKey of _GLTFAnimation._AlignMorphKeys([animation], animation.framePerSecond).get(animation)!) {
                                 for (let k = 0; k < morphTargetManager.numTargets; ++k) {
                                     combinedAnimationKeys.push(k === i ? animationKey : _GLTFAnimation._CreateConstantMorphKey(animationKey, 0));
                                 }
@@ -502,7 +502,8 @@ export class _GLTFAnimation {
                     let exportAnimation = sampleAnimations.get(mesh)!;
                     if (morphTargetManager.numTargets > 1) {
                         const animationsByMorphTarget = morphAnimations.get(mesh)!;
-                        const sampleAnimationKeys = exportAnimation.getKeys();
+                        const keysByAnimation = _GLTFAnimation._AlignMorphKeys(Array.from(animationsByMorphTarget.values()), exportAnimation.framePerSecond);
+                        const sampleAnimationKeys = keysByAnimation.get(exportAnimation)!;
                         const numAnimationKeys = sampleAnimationKeys.length;
                         let combinedAnimation: Nullable<Animation> = null;
                         const animationKeys: IAnimationKey[] = [];
@@ -515,12 +516,12 @@ export class _GLTFAnimation {
                                     combinedAnimation ??= new Animation(
                                         name,
                                         "influence",
-                                        morphTargetAnimation.framePerSecond,
+                                        exportAnimation.framePerSecond,
                                         Animation.ANIMATIONTYPE_FLOAT,
                                         morphTargetAnimation.loopMode,
                                         morphTargetAnimation.enableBlending
                                     );
-                                    animationKeys.push(morphTargetAnimation.getKeys()[i]);
+                                    animationKeys.push(keysByAnimation.get(morphTargetAnimation)![i]);
                                 } else {
                                     animationKeys.push(_GLTFAnimation._CreateConstantMorphKey(sampleAnimationKeys[i], morphTarget.influence));
                                 }
@@ -555,6 +556,57 @@ export class _GLTFAnimation {
                 }
             }
         }
+    }
+
+    /**
+     * Gets the keys of the animations of the morph targets of a mesh, all at the same frames, as glTF writes the weights
+     * of every target at each keyframe, with one interpolation for all of them.
+     * When stepped keys are mixed with other ones the interpolation is linear, and a stepped value is repeated right before the next key.
+     * @param animations The animations
+     * @param framePerSecond The frame rate of the returned keys
+     * @returns The keys of each animation
+     */
+    private static _AlignMorphKeys(animations: Animation[], framePerSecond: number): Map<Animation, IAnimationKey[]> {
+        const firstKeys = animations[0].getKeys();
+        const areAligned = animations.every((animation) => {
+            const keys = animation.getKeys();
+            return animation.framePerSecond === framePerSecond && keys.length === firstKeys.length && keys.every((key, index) => key.frame === firstKeys[index].frame);
+        });
+        // The interpolation of the last key is not used
+        const areSteps = animations.flatMap((animation) => animation.getKeys().slice(0, -1)).map((key) => key.interpolation === AnimationKeyInterpolation.STEP);
+        const isStep = areSteps.every((isStepKey) => isStepKey);
+        if (areAligned && (isStep || !areSteps.includes(true))) {
+            return new Map(animations.map((animation) => [animation, animation.getKeys()]));
+        }
+
+        // Take the times of the keys of all the animations, as they are written, and the value each animation has there
+        const times = new Set<number>();
+        const keyFrames = animations.map((animation) => {
+            const framesByTime = new Map<number, number>();
+            let previousKey: IAnimationKey | undefined;
+            let previousTime = 0;
+            for (const key of animation.getKeys()) {
+                const time = Math.fround(key.frame / animation.framePerSecond);
+                times.add(time);
+                framesByTime.set(time, key.frame);
+                if (!isStep && previousKey?.interpolation === AnimationKeyInterpolation.STEP && time > previousTime) {
+                    times.add(_GLTFAnimation._PreviousFloat32(time));
+                }
+                previousKey = key;
+                previousTime = time;
+            }
+            return framesByTime;
+        });
+        const sortedTimes = Array.from(times).sort((a, b) => a - b);
+        const interpolation = isStep ? AnimationKeyInterpolation.STEP : undefined;
+
+        return new Map(
+            animations.map((animation, index) => {
+                const state = { key: 0, repeatCount: 0, loopMode: animation.loopMode, useIndependentKeyLookup: true };
+                const getValue = (time: number): number => animation._interpolate(keyFrames[index].get(time) ?? time * animation.framePerSecond, state);
+                return [animation, sortedTimes.map((time) => ({ frame: time * framePerSecond, value: getValue(time), interpolation }))];
+            })
+        );
     }
 
     private static _AddAnimation(
