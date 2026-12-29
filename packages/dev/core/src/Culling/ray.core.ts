@@ -1030,7 +1030,7 @@ function SyncThinInstancePickingSpheres(
 
     if (
         !fullRebuild &&
-        storage.pickingMatrixVersion === storage.matrixDataVersion &&
+        storage.pickingMatrixVersion === storage.pickingMutationVersion &&
         storage.pickingBufferVersion === bufferVersion &&
         storage.pickingCacheCount === instancesCount
     ) {
@@ -1039,7 +1039,7 @@ function SyncThinInstancePickingSpheres(
 
     if (
         frameId === storage.pickingLastFullDirtyFrameId &&
-        storage.matrixDataVersion === storage.pickingBypassMatrixVersion &&
+        storage.pickingMutationVersion === storage.pickingBypassMatrixVersion &&
         bufferVersion === storage.pickingBypassBufferVersion
     ) {
         return false;
@@ -1054,7 +1054,7 @@ function SyncThinInstancePickingSpheres(
         dirtyBlockStart = 0;
         dirtyBlockEnd = numBlocks;
     } else {
-        if (storage.pickingMatrixVersion !== storage.matrixDataVersion) {
+        if (storage.pickingMatrixVersion !== storage.pickingMutationVersion) {
             if (storage.pickingDirtyStart < dirtyStart) {
                 dirtyStart = storage.pickingDirtyStart;
             }
@@ -1116,7 +1116,7 @@ function SyncThinInstancePickingSpheres(
 
     const dirtyBlocks = dirtyBlockEnd > dirtyBlockStart ? dirtyBlockEnd - dirtyBlockStart : 0;
     const isBulkDirty = dirtyBlocks > numBlocks >> 1;
-    const hasNewUpdate = storage.matrixDataVersion !== storage.pickingBypassMatrixVersion || bufferVersion !== storage.pickingBypassBufferVersion;
+    const hasNewUpdate = storage.pickingMutationVersion !== storage.pickingBypassMatrixVersion || bufferVersion !== storage.pickingBypassBufferVersion;
     if (
         isBulkDirty &&
         hasNewUpdate &&
@@ -1125,7 +1125,7 @@ function SyncThinInstancePickingSpheres(
         frameId - storage.pickingLastFullDirtyFrameId <= 2
     ) {
         storage.pickingLastFullDirtyFrameId = frameId;
-        storage.pickingBypassMatrixVersion = storage.matrixDataVersion;
+        storage.pickingBypassMatrixVersion = storage.pickingMutationVersion;
         storage.pickingBypassBufferVersion = bufferVersion;
         return false;
     }
@@ -1245,7 +1245,7 @@ function SyncThinInstancePickingSpheres(
 
     storage.pickingMatrixRef = thinMatrixData;
     storage.pickingDataBufferRef = dataBuffer;
-    storage.pickingMatrixVersion = storage.matrixDataVersion;
+    storage.pickingMatrixVersion = storage.pickingMutationVersion;
     storage.pickingBufferVersion = bufferVersion;
     storage.pickingCacheCount = instancesCount;
     storage.pickingDirtyStart = 0x7fffffff;

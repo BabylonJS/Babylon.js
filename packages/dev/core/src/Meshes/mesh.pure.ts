@@ -250,8 +250,8 @@ class _ThinInstanceDataStorage {
     public worldMatrices: Nullable<Matrix[]> = null;
     /** @internal */
     public masterMeshPreviousWorldMatrix: Nullable<Matrix> = null;
-    /** @internal the version of the matrices, increased each time they are given to the matrix buffer */
-    public matrixDataVersion = 0;
+    /** @internal CPU mutation version for picking, including staged edits that have not been uploaded */
+    public pickingMutationVersion = 0;
     /** @internal the automatic previous matrices: the matrices drawn in the last frame, and their version */
     public previousMatrixSnapshot: Nullable<Float32Array> = null;
     /** @internal */
@@ -351,7 +351,10 @@ class _ThinInstanceDataStorage {
 // when they changed, and uploaded only when the buffer does not hold them: a steady frame copies and uploads nothing, and allocates nothing
 function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, frameId: number): void {
     const buffer = storage.previousMatrixBuffer!;
-    const matrixData = storage.matrixData!;
+    // Velocity may have been enabled after the matrix buffer was created. From now on, only uploads change this copy.
+    const current = storage.matrixBuffer!.getBuffer()!;
+    const mirror = (current._dynamicUploadMirror ??= { data: new Float32Array(storage.matrixData!), dirty: true });
+    const matrixData = mirror.data;
     const instancesCount = Math.min(storage.instancesCount, Math.floor(matrixData.length / 16));
     let snapshot = storage.previousMatrixSnapshot;
     if (storage.previousMatrixHistoryBuffer !== buffer) {
@@ -373,7 +376,8 @@ function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, 
             if (instancesCount > 0) {
                 buffer.updateDirectly(matrixData, 0, instancesCount);
             }
-            storage.previousMatrixBufferVersion = storage.matrixDataVersion;
+            // The first draw seeds both buffers with the same matrices.
+            storage.previousMatrixBufferVersion = storage.previousMatrixSnapshotVersion + 1;
             storage.previousMatrixBufferUploadedCount = instancesCount;
         }
     } else if (storage.previousMatrixFrameId !== frameId) {
@@ -396,12 +400,13 @@ function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, 
             }
         }
     }
-    if (storage.previousMatrixSnapshotVersion !== storage.matrixDataVersion) {
+    if (mirror.dirty || !snapshot) {
         if (!snapshot || snapshot.length !== matrixData.length) {
             snapshot = storage.previousMatrixSnapshot = new Float32Array(matrixData.length);
         }
         snapshot.set(matrixData);
-        storage.previousMatrixSnapshotVersion = storage.matrixDataVersion;
+        storage.previousMatrixSnapshotVersion++;
+        mirror.dirty = false;
     }
 }
 
