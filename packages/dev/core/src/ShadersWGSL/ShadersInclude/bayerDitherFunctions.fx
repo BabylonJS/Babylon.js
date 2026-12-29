@@ -1,3 +1,7 @@
+// WGSL functions can't be declared twice, and several parts of a shader may include this file
+#ifndef BAYERDITHERFUNCTIONS_DECLARED
+#define BAYERDITHERFUNCTIONS_DECLARED
+
 // from https://www.shadertoy.com/view/Mlt3z8
 
 // Generates the basic 2x2 Bayer permutation matrix:
@@ -23,3 +27,4 @@ fn bayerDither8(_P: vec2f) -> f32 {
     var P4: vec2f = floor(0.25 * ((_P)%(8.0))); // (P >> 2) & 1
     return 4.0 * (4.0 * bayerDither2(P1) + bayerDither2(P2)) + bayerDither2(P4);
 }
+#endif
