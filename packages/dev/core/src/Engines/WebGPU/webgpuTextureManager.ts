@@ -877,8 +877,9 @@ export class WebGPUTextureManager {
         let gpuTexture: Nullable<GPUTexture>;
         if (WebGPUTextureHelper.IsHardwareTexture(gpuOrHdwTexture)) {
             gpuTexture = gpuOrHdwTexture.underlyingResource;
-            if (!(invertY && !premultiplyAlpha && layers === 1 && faceIndex === 0)) {
-                // we optimize only for the most likely case (invertY=true, premultiplyAlpha=false, layers=1, faceIndex=0) to avoid dealing with big caches
+            if (!(invertY && !premultiplyAlpha && layers === 1 && faceIndex === 0 && mipLevel === 0)) {
+                // we optimize only for the most likely case (invertY=true, premultiplyAlpha=false, layers=1, faceIndex=0, mipLevel=0) to avoid dealing with big caches:
+                // the cached texture, render pass and bind group are those of the first level
                 gpuOrHdwTexture = undefined as any;
             }
         } else {

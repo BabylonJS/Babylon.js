@@ -207,7 +207,10 @@ export class PostProcessRenderPipeline {
         }
 
         for (let i = 0; i < cams.length; i++) {
-            this._cameras.splice(this._cameras.indexOf(cams[i]), 1);
+            const index = this._cameras.indexOf(cams[i]);
+            if (index !== -1) {
+                this._cameras.splice(index, 1);
+            }
         }
     }
 

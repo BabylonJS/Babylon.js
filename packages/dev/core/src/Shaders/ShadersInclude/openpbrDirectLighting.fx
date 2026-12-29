@@ -156,11 +156,13 @@
                     // This is a hack to try to boost the separation of the dispersion effect.
                     // Especially with refraction, this effect is very subtle and we might question
                     // if it's needed for analytical lights at all...
-                    float diff = min(dispersion_iors[2] - dispersion_iors[0], max(dispersion_iors[0] - 1.0, 1.0));
-                    dispersion_iors[2] += diff;
-                    dispersion_iors[0] -= diff;
+                    // Spread a copy: dispersion_iors is shared by every light, so spreading it in place would widen it again for each one.
+                    vec3 dispersion_iors_local = dispersion_iors;
+                    float diff = min(dispersion_iors_local[2] - dispersion_iors_local[0], max(dispersion_iors_local[0] - 1.0, 1.0));
+                    dispersion_iors_local[2] += diff;
+                    dispersion_iors_local[0] -= diff;
                     for (int i = 0; i < 3; i++) {
-                        float eta = 1.0 / dispersion_iors[i];
+                        float eta = 1.0 / dispersion_iors_local[i];
                 #elif defined(GEOMETRY_THIN_WALLED)
                     float eta = 1.0;
                 #else
