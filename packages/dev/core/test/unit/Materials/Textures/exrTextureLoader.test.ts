@@ -141,6 +141,21 @@ function createPixels(width: number, height: number, getPixel: (x: number, y: nu
     return pixels;
 }
 
+/**
+ * Changes the number of AC coefficients in a DWAA file to a value that is far too high.
+ * @returns the bytes of the file
+ */
+function createExrWithWrongAcCount(): Uint8Array<ArrayBuffer> {
+    const file = decodeFile(DwaaImage);
+    const viewer = new DataView(file.buffer);
+    const offset = { value: 0 };
+    GetExrHeader(viewer, offset);
+    const block = Number(viewer.getBigUint64(offset.value, true));
+    // The number of AC coefficients is the ninth of the 64-bit values after the line and the size of the block
+    viewer.setBigUint64(block + 8 + 8 * 8, BigInt(2 ** 31), true);
+    return file;
+}
+
 describe("EXR texture loader", () => {
     beforeEach(() => {
         vi.spyOn(Tools, "LoadScriptAsync").mockResolvedValue();
@@ -254,6 +269,7 @@ describe("EXR texture loader", () => {
     it.each([
         ["with an unsupported compression", createExr({ R: [0.25, 4] }, CompressionCodes.B44_COMPRESSION), "B44_COMPRESSION is unsupported"],
         ["with UINT channels only", createExr({ R: new Uint32Array([1, 2]) }), "EXRLoader.parse: file contains unsupported data channels."],
+        ["with too many AC coefficients in a DWAA block", createExrWithWrongAcCount(), "DWA compressed block has too many AC coefficients"],
     ])("reports files %s", async (_name, file, message) => {
         const engine = new NullEngine();
         const texture = new InternalTexture(engine, InternalTextureSource.Url);

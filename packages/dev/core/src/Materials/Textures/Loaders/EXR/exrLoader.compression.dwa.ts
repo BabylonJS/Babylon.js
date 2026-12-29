@@ -310,6 +310,12 @@ export function UncompressDwa(decoder: IEXRDecoder): DataView {
 
     let ac: Uint16Array;
     if (isAcHuffman && acSize) {
+        // Each block of 8x8 pixels has at most 63 AC coefficients per channel
+        const maxAcCount = 63 * Math.ceil(width / 8) * Math.ceil(lines / 8) * inputChannels.length;
+        if (acCount > maxAcCount) {
+            throw new Error("DWA compressed block has too many AC coefficients");
+        }
+
         ac = new Uint16Array(acCount);
         HufUncompress(array, viewer, { value: offset.value }, acSize, ac, acCount);
         offset.value += acSize;
