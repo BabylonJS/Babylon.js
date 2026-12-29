@@ -7226,6 +7226,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         const bindGroups = this._cacheBindGroups.getBindGroups(webgpuPipelineContext, drawContext, this._currentMaterialContext);
+        if (!bindGroups) {
+            // An external texture can't be imported: its video has no frame, for example
+            if (this._snapshotRendering.record) {
+                bundleList.numDrawCalls--;
+            }
+            return;
+        }
 
         // only a draw announced by _keepInheritedState is recorded
         if (this._recordedDrawContext) {
